@@ -3,9 +3,13 @@ package otel
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/core/network"
@@ -16,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
 	"google.golang.org/grpc"
@@ -32,12 +37,20 @@ type MetricsConfig struct {
 	TLSCACert    string
 	Insecure     bool // Skip TLS when true; ignored if TLSCACert is set
 	PushInterval int  // in seconds
+	// ExportTimeout bounds an HTTP metrics export including retries; zero uses the default.
+	ExportTimeout time.Duration
+
+	VirtualKeyLabels bool // keep virtual_key_id and virtual_key_name on the metrics
+	UserLabels       bool // keep user_id and user_name on the metrics
 }
 
 // MetricsExporter handles OTEL metrics export
 type MetricsExporter struct {
 	provider *sdkmetric.MeterProvider
 	meter    metric.Meter
+
+	virtualKeyLabels bool // keep virtual_key_id and virtual_key_name
+	userLabels       bool // add user_id and user_name to the LLM metrics
 
 	// Bifrost metrics - counters
 	upstreamRequestsTotal *syncInt64Counter
@@ -244,10 +257,12 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 
 	// Create exporter based on protocol
 	var exporter sdkmetric.Exporter
+	readerOpts := []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(time.Duration(config.PushInterval) * time.Second)}
 	if config.Protocol == ProtocolGRPC {
 		exporter, err = createGRPCExporter(ctx, config)
 	} else {
 		exporter, err = createHTTPExporter(ctx, config)
+		readerOpts = append(readerOpts, sdkmetric.WithTimeout(httpMetricsExportTimeout(config)))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create exporter: %w", err)
@@ -256,12 +271,7 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	// Create meter provider with periodic reader
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(
-			sdkmetric.NewPeriodicReader(
-				exporter,
-				sdkmetric.WithInterval(time.Duration(config.PushInterval)*time.Second),
-			),
-		),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(&overflowWarner{Exporter: exporter, serviceName: config.ServiceName}, readerOpts...)),
 	)
 
 	// Set as global provider
@@ -274,14 +284,43 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 
 	// Create metrics exporter
 	m := &MetricsExporter{
-		provider: provider,
-		meter:    meter,
+		provider:         provider,
+		meter:            meter,
+		virtualKeyLabels: config.VirtualKeyLabels,
+		userLabels:       config.UserLabels,
 	}
 
 	// Initialize metrics with lazy loading wrappers
 	m.initMetrics()
 
 	return m, nil
+}
+
+// defaultMetricsExportTimeout bounds an HTTP metrics export when export_timeout is unset.
+// It matches the OTLP SDK default, which stops applying once WithHTTPClient supplies the client.
+const defaultMetricsExportTimeout = 10 * time.Second
+
+func httpMetricsExportTimeout(config *MetricsConfig) time.Duration {
+	if config.ExportTimeout > 0 {
+		return config.ExportTimeout
+	}
+	return defaultMetricsExportTimeout
+}
+
+// boundedHTTPMetricsExporter caps direct exports and shutdown flushes even when
+// the reader is not supplying the export deadline. Client.Timeout only caps an attempt.
+type boundedHTTPMetricsExporter struct {
+	sdkmetric.Exporter
+	timeout time.Duration
+}
+
+func (e boundedHTTPMetricsExporter) Export(ctx context.Context, data *metricdata.ResourceMetrics) error {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= e.timeout {
+		return e.Exporter.Export(ctx, data)
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	return e.Exporter.Export(ctx, data)
 }
 
 // registerTraceExportMetrics observes the existing per-target totals without adding
@@ -317,27 +356,42 @@ func (m *MetricsExporter) registerTraceExportMetrics(target *otelTarget, profile
 }
 
 func createHTTPExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
-	opts := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpointURL(config.Endpoint),
-		// The global proxy when it is enabled for API traffic, else the environment.
-		otlpmetrichttp.WithProxy(network.DefaultProxyFunc(network.ClientPurposeAPI)),
+	client, err := newMetricsHTTPClient(config)
+	if err != nil {
+		return nil, err
 	}
 
+	opts := []otlpmetrichttp.Option{
+		otlpmetrichttp.WithEndpointURL(config.Endpoint),
+		otlpmetrichttp.WithHTTPClient(client),
+	}
 	if len(config.Headers) > 0 {
 		opts = append(opts, otlpmetrichttp.WithHeaders(config.Headers))
 	}
 
+	exporter, err := otlpmetrichttp.New(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return boundedHTTPMetricsExporter{Exporter: exporter, timeout: client.Timeout}, nil
+}
+
+func newMetricsHTTPClient(config *MetricsConfig) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The global proxy when it is enabled for API traffic, else the environment.
+	transport.Proxy = network.DefaultProxyFunc(network.ClientPurposeAPI)
+
 	// The endpoint scheme decides the transport, so Insecure only relaxes certificate
-	// verification. The SDK rejects a TLS config on a plaintext endpoint.
+	// verification.
 	if u, err := url.Parse(config.Endpoint); err == nil && u.Scheme == "https" {
 		tlsConfig, err := buildTLSConfig(config.TLSCACert, config.Insecure)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, otlpmetrichttp.WithTLSClientConfig(tlsConfig))
+		transport.TLSClientConfig = tlsConfig
 	}
 
-	return otlpmetrichttp.New(ctx, opts...)
+	return newExportClient(transport, httpMetricsExportTimeout(config)), nil
 }
 
 func createGRPCExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
@@ -826,6 +880,70 @@ var reservedMetricLabels = func() []string {
 	}
 	return reserved
 }()
+
+// overflowWarnEvery is how many overflowing exports pass between repeated warnings.
+const overflowWarnEvery = 240
+
+// overflowWarner wraps a metrics exporter and logs when the SDK has reached its limit on label
+// sets for a metric, after which it merges every new label set into one series with no labels.
+type overflowWarner struct {
+	sdkmetric.Exporter
+	serviceName string
+	overflowing atomic.Int64 // exports that carried an overflow series
+}
+
+func (w *overflowWarner) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	if names := overflowedMetrics(rm); len(names) > 0 && w.overflowing.Add(1)%overflowWarnEvery == 1 {
+		logger.Warn("otel metrics for service %s: %d metrics reached the SDK limit on label sets (%s); further label sets are merged into one series with no labels. Turning off virtual_key_labels_enabled or user_labels_enabled on the profile reduces the label sets",
+			w.serviceName, len(names), strings.Join(names, ", "))
+	}
+	return w.Exporter.Export(ctx, rm)
+}
+
+// overflowedMetrics names the metrics in rm that carry the SDK's overflow series.
+func overflowedMetrics(rm *metricdata.ResourceMetrics) []string {
+	const overflowKey = "otel.metric.overflow"
+	var names []string
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			overflowed := false
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.DataPoint[int64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			case metricdata.Sum[float64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.DataPoint[float64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			case metricdata.Histogram[float64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.HistogramDataPoint[float64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			}
+			if overflowed {
+				names = append(names, m.Name)
+			}
+		}
+	}
+	return names
+}
+
+// labels returns attrs as this exporter records them: without the virtual key labels unless the
+// profile enabled them. It reuses attrs, so the caller must own it.
+func (m *MetricsExporter) labels(attrs []attribute.KeyValue) []attribute.KeyValue {
+	if m.virtualKeyLabels {
+		return attrs
+	}
+	return slices.DeleteFunc(attrs, func(kv attribute.KeyValue) bool {
+		return kv.Key == "virtual_key_id" || kv.Key == "virtual_key_name"
+	})
+}
+
+// userLabelNames are the labels user_labels_enabled adds to the LLM metrics.
+var userLabelNames = []string{"user_id", "user_name"}
+
+// userAttrs appends the user labels to attrs when the profile enabled them.
+func (m *MetricsExporter) userAttrs(attrs []attribute.KeyValue, userID, userName string) []attribute.KeyValue {
+	if !m.userLabels {
+		return attrs
+	}
+	return append(attrs, attribute.String("user_id", userID), attribute.String("user_name", userName))
+}
 
 // BuildHTTPAttributes builds common HTTP metric attributes
 func BuildHTTPAttributes(path, method, status string) []attribute.KeyValue {

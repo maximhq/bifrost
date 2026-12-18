@@ -276,7 +276,8 @@ function expandScenario(sc) {
       lines.push("if (pm.response.text().indexOf(expected) < 0 && errorMessageOf().indexOf(expected) < 0) { throw new Error('body does not contain ' + expected + ': ' + pm.response.text()); }");
     }
     for (const line of step.check || []) lines.push(line);
-    items.push(item(nextId("call"), name, request(method, url(path), body), events(null, singleTest(name, lines, cleanupTarget))));
+    // step.query, a list of { key, value }, is the call's query string.
+    items.push(item(nextId("call"), name, request(method, url(path, step.query), body), events(null, singleTest(name, lines, cleanupTarget))));
   };
 
   const capture = (label, method, path, body, varName, jsExpr) => {
@@ -998,6 +999,33 @@ const SCENARIOS = [
       { type: "router", ref: "vkdup", scope: "virtual_key", scopeRef: "vk", cel: h.gate(), priority: 10, targets: [h.target("b", h.m("ok", "b"))], expectStatus: 409, expectSubstr: "scope ID '{{scopeid_priority_vk}}'", label: "a taken priority under a virtual key is a 409 naming the virtual key" },
       { type: "cleanup" },
     ]),
+
+  scenario("list-order", "The routers list: lowest priority first, the newer first when two scopes share a priority",
+    "The routers list follows the priorities, as the routing rules list did. The routers are created in an order that neither their priorities nor their ids give, and a virtual key router shares priority 10 with a global router made before it. A page of the list, read with a search only this scenario's routers match, gives them lowest priority first with the newer of the two on 10 first; a later page holds the routers at its place in that order; the full list keeps this scenario's routers in the same order.",
+    (h) => {
+      const ids = (refs) => `[${refs.map((ref) => jsName("list-order", ref)).join(", ")}]`;
+      const assertIds = (want, filtered) => [
+        `var prefix = '${PREFIX}list-order-';`,
+        "var got = ((pm.response.json() || {}).routers || []).map(function (r) { return r.id; })" + (filtered ? ".filter(function (id) { return id.indexOf(prefix) === 0; })" : "") + ";",
+        `var want = ${ids(want)};`,
+        "if (JSON.stringify(got) !== JSON.stringify(want)) { throw new Error('routers listed ' + JSON.stringify(got) + ', want ' + JSON.stringify(want)); }",
+      ];
+      const search = { key: "search", value: `${PREFIX}list-order-` };
+      const list = ["api", "routing", "model-routers"];
+      const order = ["scoped", "early", "mid", "late"];
+      return [
+        { type: "provider", ref: "a" },
+        { type: "vk", ref: "vk", providers: [{ ref: "a" }] },
+        { type: "router", ref: "early", cel: h.gate(), priority: 10, targets: [h.target("a", h.m("ok", "a"))] },
+        { type: "router", ref: "late", cel: h.gate(), priority: 30, targets: [h.target("a", h.m("ok", "a"))] },
+        { type: "router", ref: "mid", cel: h.gate(), priority: 20, targets: [h.target("a", h.m("ok", "a"))] },
+        { type: "router", ref: "scoped", scope: "virtual_key", scopeRef: "vk", cel: h.gate(), priority: 10, targets: [h.target("a", h.m("ok", "a"))] },
+        { type: "api", method: "GET", path: list, query: [search, { key: "limit", value: "10" }], expectStatus: 200, check: assertIds(order, false), label: "a page lists the routers lowest priority first, the newer first on a shared priority" },
+        { type: "api", method: "GET", path: list, query: [search, { key: "limit", value: "2" }, { key: "offset", value: "1" }], expectStatus: 200, check: assertIds(order.slice(1, 3), false), label: "a later page holds the routers at its place in that order" },
+        { type: "api", method: "GET", path: list, expectStatus: 200, check: assertIds(order, true), label: "the full list keeps the routers in that order" },
+        { type: "cleanup" },
+      ];
+    }),
 
   // ----- Lifecycle ---------------------------------------------------------- //
   scenario("enabled-default", "A router whose routing leaves enabled out: a conditional router is on, a classifier router is off",
@@ -1737,20 +1765,6 @@ const SCENARIOS = [
       { type: "router", ref: "r3", cel: h.gate(), priority: 30, targets: [h.target("b", h.m("ok", "b"))] },
       { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "b" }, label: "both classifier routers pass the request on and the third routes it" },
       { type: "trail", has: [`Model router '${h.routerName("r1")}' has no model for tier=COMPLEX; trying the next router`, `Model router '${h.routerName("r2")}' has no model for tier=COMPLEX; trying the next router`], counts: [{ substring: "LLM complexity", count: 2 }], label: "two classifications, one for each router" },
-      { type: "cleanup" },
-    ]),
-
-  scenario("classifier-suggestions-own", "A classifier router with a suggestions block classifies on its own",
-    "Two classifier routers have the same classifier settings, but the second has a suggestions block (off). What a router with a suggestions block classifies is captured for that router, so it does not reuse the first router's answer.",
-    (h) => [
-      { type: "provider", ref: "a" },
-      { type: "provider", ref: "b" },
-      { type: "provider", ref: "cls" },
-      { type: "router", ref: "r1", cel: h.gate(), priority: 10, classifier: { type: "llm" }, emptyTarget: "next_router", targets: [] },
-      { type: "router", ref: "r2", cel: h.gate(), priority: 20, classifier: { type: "llm", suggestions: { enabled: false } }, emptyTarget: "next_router", targets: [] },
-      { type: "router", ref: "r3", cel: h.gate(), priority: 30, targets: [h.target("b", h.m("ok", "b"))] },
-      { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "b" }, label: "both classifier routers pass the request on and the third routes it" },
-      { type: "trail", has: [`Model router '${h.routerName("r1")}' has no model for tier=COMPLEX; trying the next router`, `Model router '${h.routerName("r2")}' has no model for tier=COMPLEX; trying the next router`], counts: [{ substring: "LLM complexity", count: 2 }], label: "the router with a suggestions block classified the request itself" },
       { type: "cleanup" },
     ]),
 

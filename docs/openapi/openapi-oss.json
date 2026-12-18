@@ -40168,7 +40168,7 @@
             "description": "auth_config was changed without the required proof: the first admin account needs a valid setup_token, and re-enabling authentication or changing the admin credentials while dashboard authentication is disabled needs current_password or a valid setup_token; or client_config.mcp_oauth_private_allowlist was changed without an authenticated admin session"
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40499,7 +40499,7 @@
             "description": "A new proxy url was supplied or skip_tls_verify was turned on, and dashboard authentication is disabled or unconfigured (the request was not genuinely authenticated)"
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40625,7 +40625,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `FeatureFlags:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update a feature flag",
-        "description": "Turns a feature flag on or off and persists the override so it survives restarts.\nA flag pinned by config.json or Helm is locked and refused with 409.\n",
+        "description": "Turns a feature flag on or off and persists the override so it survives restarts.\nA flag pinned by config.json or Helm is locked and refused with 409.\nThe override is saved before the gateway applies it, so a refused or failed save\nleaves the flag as it was.\n",
         "tags": [
           "Configuration"
         ],
@@ -40764,7 +40764,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40912,7 +40912,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated caller - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Logout",
-        "description": "Logs out the current user and invalidates the session token.\n",
+        "description": "Logs out the current user and invalidates the session token. WebSocket tickets issued\nfor the session and not used yet stop working as well.\n",
         "tags": [
           "Session"
         ],
@@ -41283,7 +41283,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Add a new provider",
-        "description": "Adds a new provider with the specified configuration.\nSetting network_config.base_url or network_config.allow_private_network requires a\ngenuinely authenticated admin session - it is refused with 403 if dashboard\nauthentication is disabled or unconfigured, even though other management endpoints\nremain reachable in that state. allow_private_network is guarded even without a base\nURL, because it also governs which addresses key-level URLs (Ollama/SGL/VLLM) may reach.\nThe same applies to settings that let a third party read credentials in flight:\nproxy_config.url, proxy_config.ca_cert_pem, network_config.ca_cert_pem,\nnetwork_config.insecure_skip_verify, and any absolute (scheme and host)\ncustom_provider_config.request_path_overrides value.\n",
+        "description": "Adds a new provider with the specified configuration.\nSetting network_config.base_url or network_config.allow_private_network requires a\ngenuinely authenticated admin session - it is refused with 403 if dashboard\nauthentication is disabled or unconfigured, even though other management endpoints\nremain reachable in that state. allow_private_network is guarded even without a base\nURL, because it also governs which addresses key-level URLs (Ollama/SGL/VLLM) may reach.\nThe same applies to settings that let a third party read credentials in flight:\nproxy_config.url, proxy_config.ca_cert_pem, network_config.ca_cert_pem,\nnetwork_config.insecure_skip_verify, and any absolute (scheme and host)\ncustom_provider_config.request_path_overrides value.\n\nThe provider's instance is built once it is stored. A provider that is stored but whose instance\ncannot be built, or that could not be loaded into memory, stays stored and answers 500 with error\ncode `saved_not_applied`. Each request to it tries to build the instance again and fails the same\nway until the stored configuration builds; a provider that could not be loaded into memory is\nserved once it is saved again or Bifrost restarts.\n",
         "tags": [
           "Providers"
         ],
@@ -41340,7 +41340,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -41509,7 +41509,7 @@
             "description": "network_config.base_url, a proxy URL, a CA certificate, or an absolute request path override was changed, or allow_private_network or insecure_skip_verify was turned on, and dashboard authentication is disabled or unconfigured (the request was not genuinely authenticated)"
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -41591,7 +41591,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -41864,7 +41864,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -42061,7 +42061,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -42152,7 +42152,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -43885,7 +43885,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update model catalog attributes",
-        "description": "Batch-updates the additional attributes stored on model catalog (pricing) entries,\nkeyed by model and provider. Every entry must name a model and provider that already\nexist in the catalog; if any is missing, the whole batch is rejected and nothing is\nwritten. An entry with an empty or omitted additional_attributes map clears that\nentry's attributes.\n",
+        "description": "Batch-updates the additional attributes stored on model catalog (pricing) entries,\nkeyed by model and provider. Every entry must name a model and provider that already\nexist in the catalog; if any is missing, the whole batch is rejected with a 500 that does\nnot carry `saved_not_applied`, and nothing is written. An entry with an empty or omitted\nadditional_attributes map clears that entry's attributes.\n",
         "tags": [
           "Providers"
         ],
@@ -43947,7 +43947,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -44027,7 +44027,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create a new plugin",
-        "description": "Creates a new plugin with the specified configuration.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
+        "description": "Creates a new plugin with the specified configuration, then loads it when it is enabled. An enabled\n`semantic_cache` config is validated before it is stored, so one that fails answers 400 and stores\nnothing. A plugin that is stored but then does not load (its `Init` fails, a vector store namespace\nalready holds another dimension), or that could not be loaded into memory, stays stored and answers\n500 with error code `saved_not_applied`; nothing serves it until a later save or a restart loads it.\nA restart loads the same stored configuration, so a plugin that refuses its configuration keeps\nfailing until the configuration is changed.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
         "tags": [
           "Plugins"
         ],
@@ -44093,7 +44093,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -44318,7 +44318,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update a plugin",
-        "description": "Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nThe response `actualName` field shows the plugin name from GetName() (used as the map key),\nwhich may differ from the display name (`name`).\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
+        "description": "Updates a plugin's configuration, then reloads the plugin when it is enabled or stops it when it is\nnot. An enabled `semantic_cache` config is validated before it is stored, so one that fails answers\n400 and changes nothing; a disabled one is not checked, so a cache that no longer passes can still be\ndisabled. When the new configuration is stored but does not load, or could not be loaded into\nmemory, it stays stored, the instance running before keeps serving, and the answer is 500 with error\ncode `saved_not_applied`.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nThe response `actualName` field shows the plugin name from GetName() (used as the map key),\nwhich may differ from the display name (`name`).\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
         "tags": [
           "Plugins"
         ],
@@ -44395,7 +44395,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -44422,7 +44422,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Delete a plugin",
-        "description": "Removes a plugin from the configuration and stops it if running.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\n",
+        "description": "Removes a plugin from the configuration and stops it if running. A delete that is stored but that\nmemory or the running plugins did not follow answers 500 with error code `saved_not_applied`.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\n",
         "tags": [
           "Plugins"
         ],
@@ -44477,7 +44477,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -45309,7 +45309,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Add MCP client",
-        "description": "Adds a new MCP client with the specified configuration.\nNote: tool_pricing is not available when creating a new client; tool\npricing can only be set once the tool list is known. For shared-connection\nclients tools are fetched after client creation; for per-user auth types\nthey are discovered during the create/verify flow itself.\n\nTwo cases require a genuinely authenticated admin session and are refused\nwith 403 when dashboard authentication is disabled or unconfigured, even\nthough other management endpoints stay reachable in that state:\nconnection_type \"stdio\" (which runs the supplied command as a gateway\nsubprocess), and connection_type \"http\"/\"sse\" whose connection_string\nresolves to a loopback, private-network, link-local, or CGNAT address.\nPublic http/sse targets are unaffected. auth_type \"aws_sigv4\" is refused\nthe same way, since it signs requests with Bifrost's own AWS identity.\n\nFor auth_type \"token_exchange\", verification and tool discovery run\nduring the create as the signed-in admin: Bifrost exchanges the\nidentity-provider token on the request or, when it carries none, the\naccess token from the admin's own Bifrost sign-in. A request with\nneither (for example one made with an API key) creates the client in\npending_verification; finish it with\nPOST /api/mcp/client/{id}/verify-exchange.\n\nFor auth_type \"oauth\" and \"per_user_oauth\", the name and endpoint slug\nare checked before the OAuth flow starts, so a conflict returns 409 at\ncreate rather than when the flow is completed, and endpoint_slug is kept\nfor the client the completion creates. OAuth discovery against a private\naddress that mcp_oauth_private_allowlist does not permit returns 400.\n\nauth_type must be one of the MCPAuthType values; any other value returns\n400. per_user_oauth and token_exchange need connection_type \"http\", and\nper_user_headers needs \"http\" or \"openapi\": each call opens its own\nconnection, so all three return 400 on \"sse\" and \"stdio\". An omitted\nauth_type is \"headers\".\n",
+        "description": "Adds a new MCP client with the specified configuration.\nNote: tool_pricing is not available when creating a new client; tool\npricing can only be set once the tool list is known. For shared-connection\nclients tools are fetched after client creation; for per-user auth types\nthey are discovered during the create/verify flow itself.\n\nTwo cases require a genuinely authenticated admin session and are refused\nwith 403 when dashboard authentication is disabled or unconfigured, even\nthough other management endpoints stay reachable in that state:\nconnection_type \"stdio\" (which runs the supplied command as a gateway\nsubprocess), and connection_type \"http\"/\"sse\" whose connection_string\nresolves to a loopback, private-network, link-local, or CGNAT address.\nPublic http/sse targets are unaffected. auth_type \"aws_sigv4\" is refused\nthe same way, since it signs requests with Bifrost's own AWS identity.\n\nFor auth_type \"token_exchange\", verification and tool discovery run\nduring the create as the signed-in admin: Bifrost exchanges the\nidentity-provider token on the request or, when it carries none, the\naccess token from the admin's own Bifrost sign-in. A request with\nneither (for example one made with an API key) creates the client in\npending_verification; finish it with\nPOST /api/mcp/client/{id}/verify-exchange.\n\nFor auth_type \"oauth\" and \"per_user_oauth\", the name and endpoint slug\nare checked before the OAuth flow starts, so a conflict returns 409 at\ncreate rather than when the flow is completed, and endpoint_slug is kept\nfor the client the completion creates. OAuth discovery against a private\naddress that mcp_oauth_private_allowlist does not permit returns 400.\n\nauth_type must be one of the MCPAuthType values; any other value returns\n400. per_user_oauth and token_exchange need connection_type \"http\", and\nper_user_headers needs \"http\" or \"openapi\": each call opens its own\nconnection, so all three return 400 on \"sse\" and \"stdio\". An omitted\nauth_type is \"headers\".\n\nA shared \"http\" or \"sse\" client is connected with its own credential\nbefore it is saved, and one the server refuses is not created (422). An\n\"aws_sigv4\" client whose server names a message endpoint on another\norigin, or answers the signed request with a redirect, is not created\neither and answers 400, since the signer refuses both on every attempt. A\n\"stdio\" client is not started before it is saved: one whose command is\nnot on the gateway's PATH is not created (400), and any other is saved\nfirst and then started; a start that fails answers 500 with code\nsaved_not_applied, and the client is kept, with its connection checker\nretrying. The same answer, with the client kept, follows any other\nconnect that fails once the client is saved.\n",
         "tags": [
           "MCP"
         ],
@@ -51301,7 +51301,7 @@
             }
           },
           "400": {
-            "description": "Bad request",
+            "description": "The request is invalid, or an \"aws_sigv4\" client's server named a message endpoint on another origin or answered the signed request with a redirect, which the signer refuses. Nothing is created.",
             "content": {
               "application/json": {
                 "schema": {
@@ -51324,7 +51324,7 @@
             "description": "The request was not genuinely authenticated (dashboard authentication is disabled or unconfigured) and connection_type is \"stdio\", or is \"http\"/\"sse\" with a connection_string resolving to a loopback, private-network, link-local, or CGNAT address, or auth_type is \"aws_sigv4\"."
           },
           "422": {
-            "description": "A per-user client failed verification during create, and was not\ncreated: per_user_headers sample values were rejected upstream, or\nfor token_exchange the admin credential exchange failed, the\nadmin's Bifrost sign-in has expired (sign in to Bifrost again and\nretry), or the upstream verification connection failed.\n",
+            "description": "The client failed verification during create, and was not created:\na shared \"http\" or \"sse\" client's server refused the connection,\nper_user_headers sample values were rejected upstream, or for\ntoken_exchange the admin credential exchange failed, the admin's\nBifrost sign-in has expired (sign in to Bifrost again and retry), or\nthe upstream verification connection failed.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -51334,7 +51334,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -51363,7 +51363,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Edit MCP client",
-        "description": "Updates an existing MCP client's configuration. All fields are optional\n(PATCH semantics); connection_type, auth_type, connection_string,\nstdio_config, and oauth_config_id are immutable after creation.\nUnlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.\nFor OAuth-based clients, providing oauth_config rotates the stored OAuth\nconfiguration in place and flips every bound token to needs_reauth when\na field actually changes (see MCPClientUpdateRequest.oauth_config).\nOptionally provide vk_configs to manage which virtual keys have access to this MCP server and with which tools. When provided, this fully replaces all existing VK assignments in a single atomic transaction.\nSet disabled: true to shut down the client's connection and workers without removing it. Set disabled: false to reconnect a previously disabled client.\n",
+        "description": "Updates an existing MCP client's configuration. All fields are optional\n(PATCH semantics): a field the request omits keeps its saved value.\nconnection_type, auth_type, connection_string,\nstdio_config, and oauth_config_id are immutable after creation.\nUnlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.\nFor OAuth-based clients, providing oauth_config rotates the stored OAuth\nconfiguration in place and flips every bound token to needs_reauth when\na field actually changes (see MCPClientUpdateRequest.oauth_config).\nOptionally provide vk_configs to manage which virtual keys have access to this MCP server and with which tools. When provided, this fully replaces all existing VK assignments in a single atomic transaction.\nSet disabled: true to shut down the client's connection and workers without removing it. Set disabled: false to reconnect a previously disabled client.\nAn edit that enables an HTTP or SSE client, or changes how an enabled one\nconnects (its headers, TLS settings, credentials, session stickiness or\nmax_protocol_version), is first tried against the server with the edited\nsettings, and one the server refuses changes nothing (422). A client whose\ncallers each sign in (a per-user auth type), or one awaiting its admin's\nverification, is not tried. Once the edit\nis saved, a connect that fails answers 500 with code saved_not_applied\nand the edit stays: a client being enabled, or given a persistent\nconnection, is kept with its connection checker retrying, and an HTTP\nor SSE client that already holds a persistent connection keeps serving\non it and uses the edit from its next reconnect\n(POST /api/mcp/client/{id}/reconnect applies it now). The exception is\na connect that finds the client's OAuth credential needs\nre-authorization: the client is then left with no connection and moves\nto needs_reauth until it is reauthorized. An OpenAPI client is rebuilt\nfrom scratch, so its tool calls fail until a rebuild succeeds; its\nconnection checker retries, and the reconnect route retries now. A\nper-call client uses the edit from its next call, and when the tool\ndiscovery that follows the edit fails, POST\n/api/mcp/client/{id}/refresh-tools retries it. Enabling a \"stdio\"\nclient whose command is not on the gateway's PATH changes nothing\n(400).\n",
         "tags": [
           "MCP"
         ],
@@ -52240,7 +52240,7 @@
                       }
                     ],
                     "additionalProperties": false,
-                    "description": "For `client_credentials` clients only. Omitted preserves the stored\nconfiguration; when sent, it replaces the stored block, and when it\ndiffers from it, Bifrost discovers what was left empty and requests one\ntoken. Round-tripped from a prior GET:\n- a masked `client_id` keeps the stored value;\n- a masked plain-text `client_secret` or `private_key` keeps the stored\n  value, except when `token_url` or `assertion_audience` changes, which\n  requires the secret or key itself (400 otherwise);\n- an `env.` or `vault.` reference is kept as the reference, also when the\n  target changes, since the credential is never sent back.\nSending an `env.` or `vault.` reference requires an authenticated admin\n(403 when dashboard authentication is off); to change other settings,\nomit `client_credentials` and the stored block is kept.\nIf the token request succeeds but reconnecting the live client fails,\nthe change is saved and the response is 200 with status\n`partial_success`; the client retries with the new credentials, so do\nnot resend them.\n"
+                    "description": "For `client_credentials` clients only. Omitted preserves the stored\nconfiguration; when sent, it replaces the stored block, and when it\ndiffers from it, Bifrost discovers what was left empty and requests one\ntoken. Round-tripped from a prior GET:\n- a masked `client_id` keeps the stored value;\n- a masked plain-text `client_secret` or `private_key` keeps the stored\n  value, except when `token_url` or `assertion_audience` changes, which\n  requires the secret or key itself (400 otherwise);\n- an `env.` or `vault.` reference is kept as the reference, also when the\n  target changes, since the credential is never sent back.\nSending an `env.` or `vault.` reference requires an authenticated admin\n(403 when dashboard authentication is off); to change other settings,\nomit `client_credentials` and the stored block is kept.\nA failed discovery or token request answers 400 with nothing changed.\nOn an enabled client the change is then tried against the server, and\na refusal answers 422 with nothing changed. If applying it to the live\nclient then fails, the change is saved and the answer is 500 with code\n`saved_not_applied`: a client with a persistent connection keeps\nserving on it with the previous credentials and uses the saved ones\nfrom its next reconnect, and POST /api/mcp/client/{id}/reconnect\napplies them now; a per-call client uses the saved ones from its next\ncall, and POST /api/mcp/client/{id}/refresh-tools retries the tool\ndiscovery that failed. The same answer follows when the gateway cannot\nread the saved change back. When that read fails before the client\ntakes the change, the client keeps its previous credentials until it\nis saved again or Bifrost restarts: a per-call client calls with them,\nand a client with a persistent connection reconnects with them. When\nit fails once the client has taken it, the client is left as when\napplying the change fails.\n"
                   },
                   "aws_sigv4": {
                     "type": "object",
@@ -52590,7 +52590,7 @@
                       }
                     ],
                     "additionalProperties": false,
-                    "description": "For `aws_sigv4` clients only. Omitted preserves the stored\nconfiguration; when sent, it replaces the stored block. On an enabled\nclient a change applies at once: a persistent connection\n(needs_session_stickiness true) reconnects with the new signing\nsettings, and a per-call client signs its next call with them. A\ndisabled client stores the change and uses it when it is enabled\nagain. A masked plain-text value round-tripped from a prior GET keeps\nthe stored value; an `env.` or `vault.` reference is stored as sent.\nIf applying it fails, the change is still stored and the response is\n200 with status `partial_success`. An HTTP or SSE persistent connection\nkeeps its current settings until it reconnects; an `openapi` client is\nrebuilt from scratch, so its tool calls fail until a rebuild succeeds.\nPOST /api/mcp/client/{id}/reconnect retries.\n"
+                    "description": "For `aws_sigv4` clients only. Omitted preserves the stored\nconfiguration; when sent, it replaces the stored block. On an enabled\nclient a change applies at once: a persistent connection\n(needs_session_stickiness true) reconnects with the new signing\nsettings, and a per-call client signs its next call with them. A\ndisabled client stores the change and uses it when it is enabled\nagain. A masked plain-text value round-tripped from a prior GET keeps\nthe stored value; an `env.` or `vault.` reference is stored as sent.\nOn an enabled HTTP or SSE client a change is first tried against the\nserver, and a failure answers 422 with nothing changed. If applying it\nto the live client then fails, the change is still stored and the\nanswer is 500 with code `saved_not_applied`. An HTTP or SSE persistent\nconnection keeps its current settings until it reconnects, and an\n`openapi` client is rebuilt from scratch, so its tool calls fail until\na rebuild succeeds; POST /api/mcp/client/{id}/reconnect retries either.\nA per-call client signs its next call with the change, and POST\n/api/mcp/client/{id}/refresh-tools retries the tool discovery that\nfailed. The same answer follows when the gateway cannot read the saved\nchange back. When that read fails before the client takes the change,\nthe client keeps its previous settings until it is saved again or\nBifrost restarts: a per-call client signs its calls with them, and a\npersistent connection or an `openapi` client reconnects with them.\nWhen it fails once the client has taken it, an `openapi` client\nalready serves with the change, and any other client is left as when\napplying the change fails.\n"
                   },
                   "disabled": {
                     "type": "boolean",
@@ -52599,7 +52599,7 @@
                   },
                   "tls_config": {
                     "type": "object",
-                    "description": "TLS configuration for HTTP, SSE and OpenAPI connections (for OpenAPI, the HTTP\nclient that calls the API). Not applicable to stdio or inprocess connection types.\nOn an enabled client a change applies at once: a client with a persistent\nconnection reconnects with it, a per-call client uses it from its next call, and\nan OpenAPI client rebuilds the HTTP client that calls the API.\nA per-call client with none, headers or oauth auth also refreshes its tool list\nwith it; a per-user client's tool list picks it up at its next periodic check.\nFor headers and none auth the change is first tried against the server, and a\nfailure answers 422 with nothing changed. If applying it to the live client then\nfails, the change is still stored and the answer is 200 with status\npartial_success. A client with a persistent connection then keeps serving on its\ncurrent connection and uses the stored change from its next reconnect; call\nPOST /api/mcp/client/{id}/reconnect to apply it now. The exception is a redial\nthat finds the client's OAuth credential needs re-authorization: the connection\nis closed and the client moves to needs_reauth until it is reauthorized. A\ndisabled client stores the change and connects with it when it is enabled again.\n",
+                    "description": "TLS configuration for HTTP, SSE and OpenAPI connections (for OpenAPI, the HTTP\nclient that calls the API). Not applicable to stdio or inprocess connection types.\nOn an enabled client a change applies at once: a client with a persistent\nconnection reconnects with it, a per-call client uses it from its next call, and\nan OpenAPI client rebuilds the HTTP client that calls the API.\nA per-call client with none, headers or oauth auth also refreshes its tool list\nwith it; a per-user client's tool list picks it up at its next periodic check.\nOn an enabled HTTP or SSE client, other than a per-user one or one awaiting its\nadmin's verification, the change is first tried against the server with the\nclient's own credential, and a failure answers 422 with nothing changed. If\napplying it to the live client then fails, the change is still stored and the\nanswer is 500 with code saved_not_applied. An HTTP or SSE client with a persistent\nconnection then keeps serving on its current connection and uses the stored change\nfrom its next reconnect; call POST /api/mcp/client/{id}/reconnect to apply it now.\nThe exception is a redial that finds the client's OAuth credential needs\nre-authorization: the connection is closed and the client moves to needs_reauth\nuntil it is reauthorized. An OpenAPI client is rebuilt from scratch, so its tool\ncalls fail until a rebuild succeeds; its connection checker retries, and the\nreconnect route retries now. A per-call client uses the stored change from its next\ncall, and POST /api/mcp/client/{id}/refresh-tools retries the tool discovery that\nfailed. The same 500 follows when the gateway cannot read the saved change back.\nWhen that read fails before the client takes the change, the client keeps its\nprevious settings until it is saved again or Bifrost restarts: a per-call client\ncalls with them, and a client with a persistent connection or an OpenAPI client\nreconnects with them. When it fails once the client has taken it, an OpenAPI\nclient already serves with the change, and any other client is left as when\napplying the change fails. A disabled client stores the change and connects\nwith it when it is enabled again.\n",
                     "properties": {
                       "insecure_skip_verify": {
                         "type": "boolean",
@@ -52673,6 +52673,16 @@
           "403": {
             "description": "The request was not genuinely authenticated (dashboard authentication is disabled or unconfigured) and changes how an aws_sigv4 client signs with Bifrost's own AWS identity: it carries aws_sigv4, or, for an existing aws_sigv4 client, changes the TLS settings or the spec, spec_url or base_url of an OpenAPI client, whether or not aws_sigv4 is sent. That needs an admin session."
           },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Nothing is applied. Either another MCP client already has the requested name, or the request changes oauth_config on a client whose OAuth verification has not completed.\n",
             "content": {
@@ -52683,8 +52693,18 @@
               }
             }
           },
+          "422": {
+            "description": "Nothing is changed: the edit enables the client or changes how it\nconnects, and the MCP server refused the connection with the edited\nsettings.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -52755,8 +52775,18 @@
               }
             }
           },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53027,8 +53057,18 @@
               }
             }
           },
+          "422": {
+            "description": "The MCP server refused the connection with the new OAuth credentials,\nso the client was not saved: a shared \"oauth\" client was not created\nor changed, though the token its sign-in stored stays with its OAuth\nconfig; for a per_user_oauth client, revoking the admin token is\nattempted (a failure is logged, not answered) and the client is left\nas it was.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53113,7 +53153,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53198,16 +53238,6 @@
               }
             }
           },
-          "503": {
-            "description": "OAuth provider not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BifrostError"
-                }
-              }
-            }
-          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -53273,16 +53303,6 @@
           },
           "404": {
             "description": "MCP client not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BifrostError"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "OAuth provider not configured",
             "content": {
               "application/json": {
                 "schema": {
@@ -53413,7 +53433,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53522,7 +53542,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -55569,16 +55589,6 @@
               }
             }
           },
-          "503": {
-            "description": "OAuth provider not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -56392,7 +56402,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns virtual keys from in-memory cache instead of database. Filtering, sorting and pagination parameters are not applied in this mode; combining it with user_id is rejected with a 400.",
+            "description": "If true, lists every virtual key as the database holds it, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read. Metadata filters still apply; other filtering, sorting and pagination parameters are not applied in this mode, and combining it with user_id is rejected with a 400.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56639,7 +56649,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -56777,7 +56787,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns virtual key from in-memory cache instead of database",
+            "description": "If true, returns the virtual key as the database holds it, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56923,7 +56933,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -56995,7 +57005,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57025,7 +57035,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `VirtualKeys:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Rotate virtual key",
-        "description": "Generates a new credential value for the virtual key while leaving its configuration,\nassignments, budgets, and rate limits unchanged.\n\nWhen the client `vk_rotation_cooldown` setting is non-zero, the previous value keeps\nauthenticating until `previous_value_expires_at`. Otherwise, on the node handling the\nrequest, the previous value is invalidated before a successful response is returned.\nIf the cooldown setting cannot be read, rotation proceeds with a zero cooldown, so check\n`previous_value_expires_at` in the response before relying on a grace period. Only the\nmost recently retired value is kept: rotating again during the cooldown replaces it, and\nthe older value stops authenticating immediately.\n\nRotation also revokes the key's MCP OAuth grants (pending authorization codes and active\nrefresh tokens) in the same transaction, regardless of the cooldown. MCP clients that\nauthorized with this virtual key must authorize again.\n\nIn a clustered deployment, peer invalidation is asynchronous. Until each peer processes the\ncluster update and reloads the virtual key, that peer may continue to accept the previous\nvalue. There is no fixed upper bound when a peer is unavailable, so wait for cluster\nconvergence before treating the previous credential as revoked cluster-wide.\n\nThe new credential is returned in `virtual_key.value`. Store it securely and update clients\nthat use the previous value.\n",
+        "description": "Generates a new credential value for the virtual key while leaving its configuration,\nassignments, budgets, and rate limits unchanged.\n\nWhen the client `vk_rotation_cooldown` setting is non-zero, the previous value keeps\nauthenticating until `previous_value_expires_at`. Otherwise, on the node handling the\nrequest, the previous value is invalidated before a response with `loaded: true` is returned.\nIf the cooldown setting cannot be read, rotation proceeds with a zero cooldown, so check\n`previous_value_expires_at` in the response before relying on a grace period. Only the\nmost recently retired value is kept: rotating again during the cooldown replaces it, and\nthe older value stops authenticating immediately.\n\nRotation also revokes the key's MCP OAuth grants (pending authorization codes and active\nrefresh tokens) in the same transaction, regardless of the cooldown. MCP clients that\nauthorized with this virtual key must authorize again.\n\nIn a clustered deployment, peer invalidation is asynchronous. Until each peer processes the\ncluster update and reloads the virtual key, that peer may continue to accept the previous\nvalue. There is no fixed upper bound when a peer is unavailable, so wait for cluster\nconvergence before treating the previous credential as revoked cluster-wide.\n\nThe new credential is returned in `virtual_key.value`. Store it securely and update clients\nthat use the previous value.\n",
         "tags": [
           "Governance"
         ],
@@ -57057,10 +57067,13 @@
                     },
                     {
                       "type": "object",
+                      "required": [
+                        "loaded"
+                      ],
                       "properties": {
-                        "warning": {
-                          "type": "string",
-                          "description": "Set when the new value was saved but the in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts"
+                        "loaded": {
+                          "type": "boolean",
+                          "description": "Whether the gateway applied the new value. `false` when the new value was saved but the gateway could not apply it yet: the response still returns the new value, and the old value may keep working until the key is saved again or Bifrost restarts."
                         }
                       }
                     }
@@ -57183,7 +57196,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57264,7 +57277,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57354,11 +57367,11 @@
                         "type": "string"
                       }
                     },
-                    "warnings": {
+                    "loaded": {
                       "type": "object",
-                      "description": "Map of virtual key ID to warning for keys whose new value was saved but whose in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts",
+                      "description": "Map of the ID of every rotated key to whether the gateway applied its new value. `false` marks a key whose new value was saved but could not be applied yet: its new value is still in `virtual_keys`, and its old value may keep working until the key is saved again or Bifrost restarts. Keys listed in `errors` are not in this map.",
                       "additionalProperties": {
-                        "type": "string"
+                        "type": "boolean"
                       }
                     }
                   }
@@ -57609,7 +57622,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57780,7 +57793,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57852,7 +57865,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58051,7 +58064,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58222,7 +58235,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58294,7 +58307,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58474,7 +58487,7 @@
           {
             "name": "scope",
             "in": "query",
-            "description": "Comma-separated scopes to filter by. `project`, `access_profile` and the legacy `user` are Enterprise only.",
+            "description": "Scope to filter by. Without `from_memory`, a comma-separated list is accepted and returns model limits in any of the listed scopes (for example `team,customer`). With `from_memory=true`, the value is one scope matched exactly, so a comma-separated list matches no model limit. `project`, `access_profile` and the legacy `user` are Enterprise only.",
             "schema": {
               "type": "string"
             }
@@ -58498,7 +58511,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns data from in-memory cache (faster, may lag DB by one poll cycle)",
+            "description": "If true, lists the model configs as the database holds them, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -58598,7 +58611,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58769,7 +58782,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58841,7 +58854,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58878,7 +58891,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns provider governance from in-memory cache instead of database",
+            "description": "If true, lists provider governance as the database holds it, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -58999,7 +59012,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59026,7 +59039,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Governance:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Delete provider governance",
-        "description": "Removes governance settings (budget and rate limits) for a specific provider.\n",
+        "description": "Removes governance settings (budget and rate limits) for a specific provider.\nA provider with no provider-level governance answers 404.\n",
         "tags": [
           "Governance"
         ],
@@ -59061,7 +59074,7 @@
             }
           },
           "404": {
-            "description": "Provider not found",
+            "description": "The provider has no provider-level governance to delete",
             "content": {
               "application/json": {
                 "schema": {
@@ -59071,7 +59084,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59266,7 +59279,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59360,7 +59373,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59421,8 +59434,18 @@
               }
             }
           },
+          "404": {
+            "description": "Pricing override not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59610,7 +59633,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59793,7 +59816,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59871,7 +59894,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60274,7 +60297,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60667,7 +60690,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60750,7 +60773,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60853,7 +60876,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60944,7 +60967,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -63463,7 +63486,7 @@
             }
           },
           "500": {
-            "description": "The suggestions named could not be read, the save failed, or the phrases were saved but the router could not be served; a retry saves nothing more and reaches the reload again",
+            "description": "The suggestions named could not be read, the save failed, or the phrases were saved but the router could not be served (error code `saved_not_applied`); a retry saves nothing more and reaches the reload again",
             "content": {
               "application/json": {
                 "schema": {
@@ -63492,7 +63515,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Routers:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List model routers",
-        "description": "Returns the model routers, oldest first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.",
+        "description": "Returns the model routers by priority, lowest first; among routers of different scopes that share a priority, the newest comes first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.",
         "tags": [
           "Routing"
         ],
@@ -63655,7 +63678,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -63884,7 +63907,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -63956,7 +63979,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -64040,7 +64063,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -64134,7 +64157,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -64292,7 +64315,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -79710,7 +79733,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -80330,7 +80353,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -80964,8 +80987,18 @@
               }
             }
           },
+          "404": {
+            "description": "Prompt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81036,7 +81069,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81332,8 +81365,18 @@
               }
             }
           },
+          "404": {
+            "description": "Prompt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81538,7 +81581,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81844,8 +81887,18 @@
               }
             }
           },
+          "404": {
+            "description": "Prompt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82154,8 +82207,18 @@
               }
             }
           },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82227,7 +82290,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82380,8 +82443,18 @@
               }
             }
           },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82539,8 +82612,18 @@
               }
             }
           },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -84690,7 +84773,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -84755,7 +84838,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -84793,7 +84876,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Webhooks:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Rotate a webhook signing secret",
-        "description": "Generates a new signing secret for the endpoint and returns it once. The\nprevious secret stops verifying immediately — there is no grace window, so\nupdate your receiver in the same change.\n",
+        "description": "Generates a new signing secret for the endpoint and returns it once. The\nprevious secret stops verifying immediately, with no grace window, so\nupdate your receiver in the same change. When the response carries\n`loaded: false`, the new secret is saved but deliveries keep being signed\nwith the previous one until the endpoint is saved again or Bifrost restarts.\n",
         "tags": [
           "Webhooks"
         ],
@@ -87019,7 +87102,7 @@
       "post": {
         "operationId": "agents_post",
         "summary": "Register agent",
-        "description": "Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled defaults to true. Uses management authentication.",
+        "description": "Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled defaults to true. A name another registration already has answers 409. Uses management authentication.",
         "tags": [
           "Agent Gateway"
         ],
@@ -87072,8 +87155,18 @@
               }
             }
           },
+          "409": {
+            "description": "Conflict with the current state of the resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -87319,7 +87412,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -87403,7 +87496,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -91344,7 +91437,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create relay",
-        "description": "Validates and stores a relay, then serves it at `/relay/{name}` immediately. Secrets are written through\nthe config store so vault and encryption hooks apply; the response returns them redacted. A relay that\nstores but cannot go live (an unparseable CA or proxy) is rolled back and reported as 400.\nRequires the config store; returns 503 when it is disabled.\n",
+        "description": "Validates and stores a relay, then serves it at `/relay/{name}` immediately. Secrets are written through\nthe config store so vault and encryption hooks apply; the response returns them redacted. The endpoint\nis compiled before the relay is stored, so one that cannot go live (an unparseable CA or proxy) answers\n400 and stores nothing. A relay that is stored but could not be applied (it could not be loaded, or its\nendpoint did not compile once stored because the global proxy changed meanwhile) stays stored and\nanswers 500 with error code `saved_not_applied`; it is not served until a later save or a restart\nbuilds it. A restart builds the same stored relay, so an endpoint that does not compile keeps failing\nuntil the relay or the global proxy is changed.\nRequires the config store; returns 503 when it is disabled.\n",
         "tags": [
           "Relays"
         ],
@@ -91418,7 +91511,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -91539,7 +91632,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update relay",
-        "description": "Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or\nmust equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the\nstored value, so a client that only ever sees redacted values can save an edit without holding the\ncredential; an `env.` or `vault.` reference is a real change. The new configuration goes live before it\nis stored; if the save fails the previous configuration is restored. Requires the config store; returns\n503 when it is disabled.\n",
+        "description": "Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or\nmust equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the\nstored value, so a client that only ever sees redacted values can save an edit without holding the\ncredential; an `env.` or `vault.` reference is a real change. The new configuration is validated and\nstored first, then served; the previous configuration keeps serving until then, and also when the new\none is stored but could not be applied, which answers 500 with error code `saved_not_applied`. Requires\nthe config store; returns 503 when it is disabled.\n",
         "tags": [
           "Relays"
         ],
@@ -91624,7 +91717,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -91709,7 +91802,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -94575,6 +94668,16 @@
       },
       "InternalError": {
         "description": "Internal server error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/BifrostError"
+            }
+          }
+        }
+      },
+      "SavedNotApplied": {
+        "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
         "content": {
           "application/json": {
             "schema": {
@@ -97487,7 +97590,8 @@
           "machgen",
           "baseten",
           "kimchi",
-          "soniox"
+          "soniox",
+          "coreweave_forge"
         ]
       },
       "Fallback": {
@@ -118312,6 +118416,16 @@
               "account_id"
             ]
           },
+          "coreweave_forge_key_config": {
+            "type": "object",
+            "description": "CoreWeave Forge-specific key configuration",
+            "properties": {
+              "project": {
+                "type": "string",
+                "description": "CoreWeave \"<team>/<project>\" to bill usage to, sent as the OpenAI-Project header. When omitted, Forge bills the default team and project \"inference\"."
+              }
+            }
+          },
           "replicate_key_config": {
             "type": "object",
             "description": "Replicate-specific key configuration",
@@ -123718,12 +123832,9 @@
           "budget": {
             "$ref": "#/components/schemas/BudgetRequestBudgetSnapshot"
           },
-          "live_reload": {
-            "type": "string",
-            "description": "`retrying` when the approval is saved but applying it to live governance state failed and is being\nretried in the background. Omitted otherwise.\n",
-            "enum": [
-              "retrying"
-            ]
+          "loaded": {
+            "type": "boolean",
+            "description": "Returned only by the approve answer: whether the gateway applied the approved override. `false` when\nthe approval is saved but not applied yet, so the previous limit is still enforced until the virtual\nkey or the requester's access profile is saved again or Bifrost restarts. Nothing retries it in the\nbackground.\n"
           }
         }
       },
@@ -124013,38 +124124,6 @@
             "type": "boolean",
             "readOnly": true,
             "description": "True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false."
-          },
-          "tier_boundaries": {
-            "allOf": [
-              {
-                "type": "object",
-                "deprecated": true,
-                "description": "Deprecated score thresholds for the retired lexical complexity classifier.\nThis block is optional and ignored by semantic classification, but remains\naccepted for backward compatibility. When supplied, values must satisfy\n0 < simple_medium < medium_complex < 1.\n",
-                "additionalProperties": false,
-                "required": [
-                  "simple_medium",
-                  "medium_complex"
-                ],
-                "properties": {
-                  "simple_medium": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  },
-                  "medium_complex": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  }
-                }
-              }
-            ],
-            "deprecated": true,
-            "description": "Classifier routers only. Deprecated - stored and returned, but no classifier reads it."
           },
           "keywords": {
             "allOf": [
@@ -124780,9 +124859,6 @@
           }
         ],
         "dependentRequired": {
-          "tier_boundaries": [
-            "keywords"
-          ],
           "classifier": [
             "keywords"
           ],
@@ -124832,38 +124908,6 @@
             "type": "boolean",
             "readOnly": true,
             "description": "True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false."
-          },
-          "tier_boundaries": {
-            "allOf": [
-              {
-                "type": "object",
-                "deprecated": true,
-                "description": "Deprecated score thresholds for the retired lexical complexity classifier.\nThis block is optional and ignored by semantic classification, but remains\naccepted for backward compatibility. When supplied, values must satisfy\n0 < simple_medium < medium_complex < 1.\n",
-                "additionalProperties": false,
-                "required": [
-                  "simple_medium",
-                  "medium_complex"
-                ],
-                "properties": {
-                  "simple_medium": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  },
-                  "medium_complex": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  }
-                }
-              }
-            ],
-            "deprecated": true,
-            "description": "Classifier routers only. Deprecated - stored and returned, but no classifier reads it."
           },
           "keywords": {
             "allOf": [
@@ -125449,7 +125493,7 @@
       },
       "ModelRouterRead": {
         "type": "object",
-        "description": "A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null and its tier_boundaries are 0; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.",
+        "description": "A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.",
         "required": [
           "id",
           "name"
@@ -125486,19 +125530,6 @@
             "type": "boolean",
             "readOnly": true,
             "description": "True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false."
-          },
-          "tier_boundaries": {
-            "type": "object",
-            "deprecated": true,
-            "description": "Classifier routers only. Deprecated - stored and returned, but no classifier reads it. A conditional router returns 0 for both.",
-            "properties": {
-              "simple_medium": {
-                "type": "number"
-              },
-              "medium_complex": {
-                "type": "number"
-              }
-            }
           },
           "keywords": {
             "type": "object",
@@ -126396,32 +126427,6 @@
               }
             ],
             "properties": {
-              "tier_boundaries": {
-                "type": "object",
-                "deprecated": true,
-                "description": "Deprecated score thresholds for the retired lexical complexity classifier.\nThis block is optional and ignored by semantic classification, but remains\naccepted for backward compatibility. When supplied, values must satisfy\n0 < simple_medium < medium_complex < 1.\n",
-                "additionalProperties": false,
-                "required": [
-                  "simple_medium",
-                  "medium_complex"
-                ],
-                "properties": {
-                  "simple_medium": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  },
-                  "medium_complex": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  }
-                }
-              },
               "keywords": {
                 "type": "object",
                 "description": "Reference phrases for semantic complexity classification, one list per tier.\nEach request is embedded and takes the tier of its nearest phrase. Entries\nshould be whole example prompts rather than individual keywords. Each phrase\nis limited to 2000 characters, the normalized lists may contain at most 750\nphrases combined, and the same phrase cannot appear in two tiers. The field\nnames predate semantic classification and are kept for backward compatibility.\n",
@@ -131716,6 +131721,10 @@
             "type": "string",
             "description": "The full key value, shown only once. Send it in the `Authorization` header\nas `Bearer <key>`.\n",
             "example": "bfst-A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2"
+          },
+          "loaded": {
+            "type": "boolean",
+            "description": "Whether the gateway applied the new key. `false` when the key is saved but not usable yet: the full\nkey value is still returned, and the key starts authenticating once it is saved again or Bifrost\nrestarts.\n"
           }
         }
       },
@@ -131978,6 +131987,10 @@
           "secret": {
             "type": "string",
             "description": "The signing secret in whsec_ format. Store it now; it is never returned again."
+          },
+          "loaded": {
+            "type": "boolean",
+            "description": "Whether the gateway applied the change. `false` when the endpoint was saved but the gateway could not apply it yet: the secret is still returned, but until the endpoint is saved again or Bifrost restarts, a new endpoint receives no deliveries and a rotated one keeps being signed with its previous secret."
           }
         }
       },

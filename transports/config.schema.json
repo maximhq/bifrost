@@ -206,6 +206,11 @@
           "description": "Dump full error details to the server console logs. Useful for debugging; may be noisy in production.",
           "default": false
         },
+        "disable_bifrost_user_agent": {
+          "type": "boolean",
+          "description": "Stop sending the bifrost/<version> User-Agent on HTTP requests to provider APIs and on relay requests; the HTTP library's default User-Agent goes out instead. A User-Agent the request already has is kept either way, except that while this is false Go's default Go-http-client/1.1 on relay and most Bedrock requests is replaced. Remote files fetched to pass inline to a provider always send bifrost-fetch/1, and provider sign-in token requests and WebSocket connections to providers never carry bifrost/<version>. Changing it takes a restart.",
+          "default": false
+        },
         "webhook_config": {
           "type": "object",
           "description": "Global webhook delivery settings; per-endpoint tuning lives on each endpoint. Read at server startup.",
@@ -1048,6 +1053,9 @@
         },
         "kimchi": {
           "$ref": "#/$defs/provider"
+        },
+        "coreweave_forge": {
+          "$ref": "#/$defs/provider_with_coreweave_forge_config"
         },
         "cloudflare": {
           "$ref": "#/$defs/provider_with_cloudflare_config"
@@ -1920,22 +1928,6 @@
           "items": {
             "$ref": "#/$defs/provider_pricing_override"
           }
-        },
-        "routing_rules": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          },
-          "deprecated": true,
-          "description": "Deprecated and ignored: routing rules became model routers (top-level model_routers). The gateway drops this key with a warning; rules an earlier release saved in the config store become model routers when it starts. Run `npx @maximhq/bifrost-migration-cli routers --config <path to config.json>` to write the file with its rules as model routers."
-        },
-        "complexity_analyzer_config": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "deprecated": true,
-          "description": "Deprecated and ignored: the Complexity Router's settings are carried by each classifier model router (top-level model_routers). The gateway drops this key with a warning. Run `npx @maximhq/bifrost-migration-cli routers --config <path to config.json>` to copy them into the routers made from routing rules that read complexity_tier."
         },
         "auth_config": {
           "$ref": "#/$defs/auth_config"
@@ -4833,6 +4825,11 @@
                       "description": "Add user_id and user_name labels to every bifrost_* metric. Off by default: these are unbounded, so they multiply metric series by end-user count on top of a virtual_key_id label that already reaches tens of thousands of values in large deployments. Prometheus holds every label combination in memory for the retention period and cannot drop a label afterwards. Per-user attribution is available without this from BigQuery columns or Splunk event fields.",
                       "default": false
                     },
+                    "virtual_key_labels_enabled": {
+                      "type": "boolean",
+                      "description": "Add virtual_key_id and virtual_key_name labels to the bifrost_* metrics, including the MCP, A2A and relay metrics. Off by default: with them on, metric series, scrape size and memory grow with the number of virtual keys. With them off, metrics are still broken down by provider, model, team, customer, business unit and project. Changing this restarts the plugin's counters.",
+                      "default": false
+                    },
                     "push_gateway": {
                       "type": "object",
                       "description": "Configuration for pushing metrics to a Prometheus Push Gateway for multi-node cluster deployments",
@@ -7044,8 +7041,7 @@
         },
         "export_timeout": {
           "type": "integer",
-          "description": "Maximum time in seconds for a single trace export. Bounds how long a slow or unreachable collector can hold an export goroutine; gRPC exports have no other timeout.",
-          "default": 5,
+          "description": "Maximum time in seconds for a trace export or an HTTP metrics export, including HTTP metrics retries. Omit to use 5 seconds for traces and 10 seconds for HTTP metrics. Does not apply to gRPC metrics.",
           "minimum": 1,
           "maximum": 60
         },
@@ -7076,6 +7072,16 @@
             "type": "string"
           },
           "description": "Extra label names to add to the metrics this profile exports, except the http_* metrics. Each label takes its value from the matching x-bf-dim-<name> request header, or from a request context value of the same name set by a plugin; it is empty when neither is present. Names that Bifrost already emits are ignored. Requires metrics_enabled."
+        },
+        "virtual_key_labels_enabled": {
+          "type": "boolean",
+          "description": "Add virtual_key_id and virtual_key_name to this profile's metrics. Off by default: the metrics SDK keeps a limited number of label sets per metric (2,000 by default) and merges every further one into a single series with no labels, so with many virtual keys the per-provider and per-model breakdowns are lost as well.",
+          "default": false
+        },
+        "user_labels_enabled": {
+          "type": "boolean",
+          "description": "Add user_id and user_name to this profile's LLM metrics. Off by default, for the same reason as virtual_key_labels_enabled: label sets then grow with the number of users.",
+          "default": false
         },
         "request_headers": {
           "type": "array",
@@ -7502,6 +7508,24 @@
           "type": "string",
           "description": "What the router is for."
         },
+        "migration": {
+          "type": "object",
+          "description": "Written by the v3 migration CLI. Keep these values when copying the generated router.",
+          "additionalProperties": false,
+          "properties": {
+            "previous_priority": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Original file priority used to recognize an automatic priority move and preserve dashboard edits."
+            },
+            "chain_group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The first router ID of a split chained rule. All pieces fire at most once together per request."
+            }
+          }
+        },
         "mode": {
           "type": "string",
           "enum": [
@@ -7855,7 +7879,7 @@
             "virtual_key"
           ],
           "default": "global",
-          "description": "Scope level. User-scoped routing can be set through the API only. Routing whose scope_id does not resolve is skipped at load with a warning."
+          "description": "Scope level. User-scoped routing can be set through the API only. If scope_id cannot be resolved when applying routing, the entire router entry is skipped with a warning. Any stored version stays in effect."
         },
         "scope_id": {
           "type": [
@@ -9521,6 +9545,28 @@
         }
       ]
     },
+    "coreweave_forge_key": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/base_key"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "coreweave_forge_key_config": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string",
+                  "description": "CoreWeave Forge billing project in <team>/<project> format sent as the OpenAI-Project header (optional)"
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
     "deepseek_key": {
       "allOf": [
         {
@@ -10523,6 +10569,61 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/cloudflare_key"
+          },
+          "minItems": 1,
+          "description": "API keys for this provider"
+        },
+        "network_config": {
+          "$ref": "#/$defs/network_config"
+        },
+        "concurrency_and_buffer_size": {
+          "$ref": "#/$defs/concurrency_and_buffer_size"
+        },
+        "proxy_config": {
+          "$ref": "#/$defs/proxy_config"
+        },
+        "send_back_raw_request": {
+          "type": "boolean",
+          "description": "Include raw request in BifrostResponse (default: false)"
+        },
+        "send_back_raw_response": {
+          "type": "boolean",
+          "description": "Include raw response in BifrostResponse (default: false)"
+        },
+        "store_raw_request_response": {
+          "type": "boolean",
+          "description": "Capture raw request/response for internal logging only; strip from API responses returned to clients (default: false)"
+        },
+        "ignore_provider_cost": {
+          "type": "boolean",
+          "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
+        "injected_tools": {
+          "$ref": "#/$defs/injected_tools"
+        },
+        "passthrough": {
+          "$ref": "#/$defs/passthrough_policy"
+        },
+        "custom_provider_config": {
+          "$ref": "#/$defs/custom_provider_config"
+        }
+      },
+      "additionalProperties": false
+    },
+    "provider_with_coreweave_forge_config": {
+      "type": "object",
+      "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
+        "keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/coreweave_forge_key"
           },
           "minItems": 1,
           "description": "API keys for this provider"
@@ -16922,7 +17023,7 @@
               },
               "primary_key_ids": {
                 "type": "array",
-                "description": "Optional list of key UUIDs to monitor individually. Each key gets its own sub-circuit; the main circuit opens only when all listed keys are exhausted. Leave empty to use a single shared circuit for all keys serving this provider+model.",
+                "description": "Keys the policy covers. [\"*\"] covers every key serving this provider+model with a single shared circuit. A list of key UUIDs monitors each key individually: each gets its own sub-circuit, and the main circuit opens only when all listed keys are exhausted. Empty or missing covers no key, so the policy never opens.",
                 "items": {
                   "type": "string"
                 }

@@ -63,9 +63,9 @@
           "// Only register the content-shape test when the request actually succeeded.",
           "// Otherwise newman reports it as passing (because of an early return) which is misleading next to a failing status.",
           "var __u = (pm.request && pm.request.url && pm.request.url.toString()) || '';",
-          "// Management API (/api/...), OAuth (/oauth2/...) and client gateway sign-in, settings and telemetry (/gateway/<client>/... outside /v1/messages) responses carry no inference content, so the shape check does not apply to them; those rows assert their own bodies.",
+          "// Management API (/api/...), OAuth (/oauth2/...) and client gateway sign-in, settings and telemetry (/gateway/<client>/... outside /v1/messages) responses carry no inference content, so the shape check does not apply to them; those rows assert their own bodies. So does a /metrics scrape, which answers Prometheus text.",
           "// Rows tagged [NO-CONTENT] expect an empty reply (a provider refusal) and assert their own bodies.",
-          "var __skipShape = __rn.indexOf('[NO-CONTENT]') !== -1 || __u.indexOf('/health') !== -1 || __u.indexOf('/.well-known/') !== -1 || __u.indexOf('/api/') !== -1 || __u.indexOf('/oauth2/') !== -1 || (__u.indexOf('/gateway/') !== -1 && __u.indexOf('/v1/messages') === -1) || (__u.indexOf('/files/') !== -1 && (__u.indexOf('/content?') !== -1 || __u.slice(-8) === '/content')) || __u.indexOf('storage.googleapis.com') !== -1 || __u.indexOf('batchPredictionJobs') !== -1 || (__u.indexOf('/genai/v1beta/batches/') !== -1 && __u.indexOf(':cancel') !== -1) || (__u.indexOf('cachedContents') !== -1 && (pm.request.method !== 'GET' || __u.indexOf('/cachedContents/') !== -1)) || __u.indexOf('/v1/containers') !== -1 || __u.indexOf('/upload/v1beta/files') !== -1 || (__u.indexOf('/genai/v1beta/files/') !== -1 && pm.request.method === 'DELETE') || (__u.indexOf('/model-invocation-job/') !== -1 && __u.slice(-5) === '/stop') || (__u.indexOf('/messages/batches/') !== -1 && __u.indexOf('/results') !== -1) || __u.indexOf('/bedrock_passthrough/') !== -1 || (__u.indexOf('/interactions/') !== -1 && pm.request.method === 'DELETE');",
+          "var __skipShape = __rn.indexOf('[NO-CONTENT]') !== -1 || __u.indexOf('/health') !== -1 || __u.slice(-8) === '/metrics' || __u.indexOf('/.well-known/') !== -1 || __u.indexOf('/api/') !== -1 || __u.indexOf('/oauth2/') !== -1 || (__u.indexOf('/gateway/') !== -1 && __u.indexOf('/v1/messages') === -1) || (__u.indexOf('/files/') !== -1 && (__u.indexOf('/content?') !== -1 || __u.slice(-8) === '/content')) || __u.indexOf('storage.googleapis.com') !== -1 || __u.indexOf('batchPredictionJobs') !== -1 || (__u.indexOf('/genai/v1beta/batches/') !== -1 && __u.indexOf(':cancel') !== -1) || (__u.indexOf('cachedContents') !== -1 && (pm.request.method !== 'GET' || __u.indexOf('/cachedContents/') !== -1)) || __u.indexOf('/v1/containers') !== -1 || __u.indexOf('/upload/v1beta/files') !== -1 || (__u.indexOf('/genai/v1beta/files/') !== -1 && pm.request.method === 'DELETE') || (__u.indexOf('/model-invocation-job/') !== -1 && __u.slice(-5) === '/stop') || (__u.indexOf('/messages/batches/') !== -1 && __u.indexOf('/results') !== -1) || __u.indexOf('/bedrock_passthrough/') !== -1 || (__u.indexOf('/interactions/') !== -1 && pm.request.method === 'DELETE');",
           "if (pm.response.code < 400 && !__skipShape && (pm.response.headers.get('content-type') || '').indexOf('text/event-stream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('vnd.amazon.eventstream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('audio/') === -1) {",
           "  pm.test('Response has content (text or tool_use)', function () {",
           "    var j;",
@@ -90,6 +90,9 @@
           "        var cohereContent = j.message.content;",
           "        var cohereHasText = typeof cohereContent === 'string' ? cohereContent.length > 0 : Array.isArray(cohereContent) && cohereContent.some(function (c) { return c && ((c.type === 'text' && c.text) || (c.type === 'thinking' && c.thinking)); });",
           "        hasContent = cohereHasText || (Array.isArray(j.message.tool_calls) && j.message.tool_calls.length > 0);",
+          "    } else if (j.object === 'text_completion' && j.choices && j.choices[0] && typeof j.choices[0].text === 'string') {",
+          "        shape = 'openai-text-completion';",
+          "        hasContent = j.choices[0].text.length > 0;",
           "    } else if (j.choices && j.choices[0] && j.choices[0].message) {",
           "        shape = 'openai-chat-completion';",
           "        hasContent = !!(j.choices[0].message.content || (j.choices[0].message.tool_calls && j.choices[0].message.tool_calls.length));",
@@ -23010,6 +23013,22 @@
             },
             {
               "name": "OpenAI: list models",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('OpenAI model listing returns a list envelope', function () {",
+                      "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                      "  var body = pm.response.json();",
+                      "  pm.expect(body.object).to.equal('list');",
+                      "  pm.expect(body.data).to.be.an('array');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
               "request": {
                 "method": "GET",
                 "header": [
@@ -197041,6 +197060,161 @@
           ]
         },
         {
+          "name": "148.10b genai passthrough ignores a bogus ?key= query credential (passthrough auth strip)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Reply OK.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 16,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?key=bogus-q146",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ],
+              "query": [
+                {
+                  "key": "key",
+                  "value": "bogus-q146"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (body on failure)', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) {}",
+                  "pm.test('gemini accepted the gateway credential, not the query key', function () { pm.expect(j.candidates && j.candidates.length, pm.response.text()).to.be.above(0); });",
+                  "pm.test('no credential material is echoed back', function () { pm.expect(pm.response.text().indexOf('bogus-q146'), 'bogus credential leaked in response').to.equal(-1); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "148.10c genai passthrough streaming ignores a bogus ?key= after alt=sse (passthrough auth strip)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Reply OK.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 16,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=bogus-q146",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                },
+                {
+                  "key": "key",
+                  "value": "bogus-q146"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (body on failure)', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var t = pm.response.text();",
+                  "pm.test('gemini streamed with the gateway credential, alt=sse kept', function () { pm.expect(t.indexOf('data:'), t).to.not.equal(-1); pm.expect(t.indexOf('\"candidates\"'), t).to.not.equal(-1); });",
+                  "pm.test('no credential material is echoed back', function () { pm.expect(pm.response.text().indexOf('bogus-q146'), 'bogus credential leaked in response').to.equal(-1); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "148.10d vertex genai passthrough ignores a bogus ?key= beside the key Bifrost appends (passthrough auth strip)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Reply OK.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 16,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1beta1/projects/{{vertexProject}}/locations/{{vertexLocation}}/publishers/google/models/gemini-2.5-flash:generateContent?key=bogus-q146",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1beta1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "{{vertexLocation}}",
+                "publishers",
+                "google",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ],
+              "query": [
+                {
+                  "key": "key",
+                  "value": "bogus-q146"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (body on failure)', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) {}",
+                  "pm.test('served by vertex', function () { pm.expect(pm.response.headers.get('x-bifrost-provider'), pm.response.text()).to.equal('vertex'); });",
+                  "pm.test('vertex accepted the gateway credential, not the query key', function () { pm.expect(j.candidates && j.candidates.length, pm.response.text()).to.be.above(0); });",
+                  "pm.test('no credential material is echoed back', function () { pm.expect(pm.response.text().indexOf('bogus-q146'), 'bogus credential leaked in response').to.equal(-1); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "148.11 anthropic passthrough web_search_20260209 server tool (passthrough web search)",
           "request": {
             "method": "POST",
@@ -259111,7 +259285,7 @@
     },
     {
       "name": "232. parallel_tool_calls=false reaches Claude as disable_parallel_tool_use (parallel tool use)",
-      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned/none; reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
+      "description": "Customer report: parallel_tool_calls: false (and Anthropic tool_choice.disable_parallel_tool_use) was dropped on the way to Claude on Bedrock, so Claude still answered with several tool calls in one turn. Bedrock Converse has no typed field for it: the only spelling it accepts is a typeless additionalModelRequestFields.tool_choice.disable_parallel_tool_use next to toolConfig.toolChoice (a type there is a ValidationException); with server tools only it carries its own type, and a pinned server tool carries it on the tunneled choice. Per Anthropic, the flag with auto means at most one tool call and with any/tool exactly one, so auto rows assert at most one plus the wire, and forced rows assert exactly one. Native /bedrock routes echo no raw_request, so their forced rows carry the proof. 232.1-232.5 replay the customer report (Sonnet 5 / Opus 5 on /v1/responses and /anthropic). The rest cover every route that reaches Claude: Bedrock Converse on chat, chat stream, Responses, Responses stream and /anthropic; tool_choice omitted/auto/required/pinned (the plain none rows live in 592); reasoning; tools rebuilt from history; server tools; the InvokeModel path a deferred tool takes; native /bedrock InvokeModel and Converse; Nova (no flag); and Anthropic direct.",
       "item": [
         {
           "name": "232.1 [customer report] bedrock/global.anthropic.claude-sonnet-5 /v1/responses parallel_tool_calls=false sends the flag, at most one function_call (parallel tool use)",
@@ -379208,6 +379382,2002 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "451. /metrics is streamed to the scraper, not buffered whole (metrics scrape streaming)",
+      "description": "The gateway served /metrics as promhttp behind fasthttpadaptor. promhttp never flushes, so the adaptor collected the whole exposition in one buffer and the response copied it again before a byte was sent: memory per scrape grew with twice the text size, on top of the gathered families. The telemetry plugin now serves the scrape itself and writes each metric family straight to the connection. The case scrapes /metrics and asserts the body arrives chunked with no Content-Length, with the Prometheus text content type and real content. Red before the fix: the buffered response carried a Content-Length. The request reaches no provider; openai is in the name only so a PROVIDER=openai run keeps the case. The Go-level pin is TestServeMetricsMatchesPromhttp.",
+      "item": [
+        {
+          "name": "451.1 GET /metrics openai gateway scrape is sent chunked with no Content-Length (metrics scrape streaming)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('metrics scrape streaming: scrape succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'GET /metrics failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "pm.test('metrics scrape streaming: Prometheus text exposition', function () {",
+                  "  pm.expect(String(pm.response.headers.get('Content-Type')), 'unexpected content type').to.match(/^text\\/plain; version=0\\.0\\.4/);",
+                  "  pm.expect(pm.response.text(), 'no metric families in the body: ' + pm.response.text().slice(0, 300)).to.include('# TYPE go_goroutines gauge');",
+                  "});",
+                  "pm.test('metrics scrape streaming: body is chunked, not buffered', function () {",
+                  "  pm.expect(pm.response.headers.has('Content-Length'), 'Content-Length ' + pm.response.headers.get('Content-Length') + ' means the whole scrape was buffered before sending').to.eql(false);",
+                  "  pm.expect(String(pm.response.headers.get('Transfer-Encoding')).toLowerCase(), 'Transfer-Encoding header').to.include('chunked');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/metrics",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "metrics"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "452. virtual_key_labels_enabled decides whether metrics are labelled by virtual key (virtual key metric labels) [SERIAL]",
+      "description": "The telemetry plugin labelled 24 metrics with virtual_key_id and virtual_key_name, so the number of series, and with it the gateway's metrics memory and the size of every scrape, grew with the number of virtual keys. The labels are now behind the plugin's virtual_key_labels_enabled setting, off unless set. The folder turns the setting off through the plugins API, sends one chat completion and asserts no series on /metrics carries either label; turns it on, sends another and asserts every openai request series carries both; then puts back what the gateway had. It sets the value both ways because a gateway whose database already held virtual keys has the setting turned on by a migration. The first case reads the stored row before changing it; the last one writes the previous enabled flag and value back, writing false where the row or the field did not exist, which is the same behaviour. Red before the change: the field was not part of the plugin's config, so the update did not return it and the series kept both labels with the setting off. The Go-level pins are TestVirtualKeyLabelsFollowTheSetting, TestTelemetryPluginTakesVirtualKeyLabelsFromStoredConfig and TestKeepVirtualKeyMetricLabelsMigration.",
+      "item": [
+        {
+          "name": "452.1 openai PUT /api/plugins/telemetry turns virtual_key_labels_enabled off (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "pm.collectionVariables.unset('vkMetricLabelsRestoreBody');",
+                  "// Read the stored row first so the last case can put it back. No row means the defaults: enabled, labels off.",
+                  "pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/api/plugins/telemetry', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "  if (err || (res.code !== 200 && res.code !== 404)) { return; }",
+                  "  var row = res.code === 200 ? (res.json() || {}) : {};",
+                  "  var restore = { enabled: res.code === 200 ? row.enabled === true : true, config: { virtual_key_labels_enabled: (row.config || {}).virtual_key_labels_enabled === true } };",
+                  "  pm.collectionVariables.set('vkMetricLabelsRestoreBody', JSON.stringify(restore));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: the stored telemetry row was read before it was changed', function () {",
+                  "  pm.expect(pm.collectionVariables.get('vkMetricLabelsRestoreBody'), 'GET /api/plugins/telemetry answered neither 200 nor 404, so the last case cannot restore the setting').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('virtual key metric labels: PUT /api/plugins/telemetry answers 200 and stores virtual_key_labels_enabled false', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.name, pm.response.text()).to.eql('telemetry');",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": false\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "452.2 openai/gpt-4o-mini chat with the labels off leaves no series labelled by virtual key on /metrics (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: chat completion succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// The reload starts with no series, and the request counter is written after the response is sent, so poll.",
+                  "function scrape(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/metrics', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "    if (err || res.code !== 200) { pm.test('virtual key metric labels: GET /metrics answers 200', function () { pm.expect.fail('scrape failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); }); return; }",
+                  "    var text = res.text();",
+                  "    var lines = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_upstream_requests_total{') === 0 && l.indexOf('provider=\"openai\"') !== -1; });",
+                  "    if (lines.length === 0) {",
+                  "      if (attempt < 10) { setTimeout(function () { scrape(attempt + 1); }, 1000); return; }",
+                  "      pm.test('virtual key metric labels: the openai request series appeared on /metrics', function () { pm.expect.fail('no bifrost_upstream_requests_total series for openai after 10 scrapes: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    pm.test('virtual key metric labels: no series in the scrape carries virtual_key_id or virtual_key_name', function () {",
+                  "      var withKey = text.split('\\n').filter(function (l) { return l.indexOf('virtual_key_id=') !== -1 || l.indexOf('virtual_key_name=') !== -1; });",
+                  "      pm.expect(withKey.length, 'series still labelled by virtual key: ' + withKey.slice(0, 3).join(' | ')).to.eql(0);",
+                  "    });",
+                  "  });",
+                  "}",
+                  "scrape(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 5,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say ok.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "452.3 openai PUT /api/plugins/telemetry turns virtual_key_labels_enabled on (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: PUT /api/plugins/telemetry answers 200 and stores virtual_key_labels_enabled true', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.name, pm.response.text()).to.eql('telemetry');",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": true\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "452.4 openai/gpt-4o-mini chat with the labels on records request series carrying virtual_key_id and virtual_key_name (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: chat completion succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// The reload starts with no series, and the request counter is written after the response is sent, so poll.",
+                  "function scrape(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/metrics', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "    if (err || res.code !== 200) { pm.test('virtual key metric labels: GET /metrics answers 200', function () { pm.expect.fail('scrape failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); }); return; }",
+                  "    var text = res.text();",
+                  "    var lines = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_upstream_requests_total{') === 0 && l.indexOf('provider=\"openai\"') !== -1; });",
+                  "    if (lines.length === 0) {",
+                  "      if (attempt < 10) { setTimeout(function () { scrape(attempt + 1); }, 1000); return; }",
+                  "      pm.test('virtual key metric labels: the openai request series appeared on /metrics', function () { pm.expect.fail('no bifrost_upstream_requests_total series for openai after 10 scrapes: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    pm.test('virtual key metric labels: every openai request series carries virtual_key_id and virtual_key_name', function () {",
+                  "      lines.forEach(function (l) {",
+                  "        pm.expect(l, 'series without virtual_key_id').to.include('virtual_key_id=\"');",
+                  "        pm.expect(l, 'series without virtual_key_name').to.include('virtual_key_name=\"');",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "}",
+                  "scrape(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 5,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say ok.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "452.5 openai PUT /api/plugins/telemetry puts back the setting the gateway had (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Nothing to put back when the first case did not record the previous row.",
+                  "if (!pm.collectionVariables.get('vkMetricLabelsRestoreBody')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var want = JSON.parse(pm.collectionVariables.get('vkMetricLabelsRestoreBody'));",
+                  "pm.test('virtual key metric labels: the previous setting is stored again', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.enabled, pm.response.text()).to.eql(want.enabled);",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(want.config.virtual_key_labels_enabled);",
+                  "});",
+                  "pm.collectionVariables.unset('vkMetricLabelsRestoreBody');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{vkMetricLabelsRestoreBody}}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "495. Bifrost User-Agent opt-out over the API (bifrost-user-agent-optout) [SERIAL]",
+      "description": "HTTP requests to providers carry a bifrost/<version> User-Agent unless client_config.disable_bifrost_user_agent is true. Bifrost reads the setting once at startup, so a change is stored and reported as needing a restart, not applied live. This folder pins the API contract: the stored value defaults to a boolean, a save that turns it on records the restart reason (the folder saves false first, so that save is always a change whatever the gateway started with), a save that omits the key keeps the stored opt-out, and an explicit null is refused with 400 instead of silently re-enabling the header. The outbound header itself is pinned by the core Go tests, because the harness cannot see what a live provider receives. The openai keyword is only a harness filter label; no provider calls are made, and cleanup writes the original client config back.",
+      "item": [
+        {
+          "name": "openai setup: read the stored client config - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('uaOptoutClientConfig');",
+                  "pm.test('bifrost-user-agent-optout: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(cc.disable_bifrost_user_agent, 'the stored client config has no boolean disable_bifrost_user_agent: ' + JSON.stringify(cc)).to.be.a('boolean');",
+                  "  pm.collectionVariables.set('uaOptoutClientConfig', JSON.stringify(cc));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai start from the User-Agent on - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - bifrost-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_bifrost_user_agent = false;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: the opt-out is saved as false first, so the next save is always a change', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai turn the Bifrost User-Agent off - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - bifrost-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_bifrost_user_agent = true;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: the opt-out is saved', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai the change is reported as needing a restart - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: the restart notice names the Bifrost User-Agent', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.client_config.disable_bifrost_user_agent, 'failed: ' + JSON.stringify(body.client_config)).to.equal(true);",
+                  "  pm.expect(body.restart_required, 'failed: ' + JSON.stringify(body.restart_required)).to.be.an('object');",
+                  "  pm.expect(body.restart_required.reason, 'failed: ' + JSON.stringify(body.restart_required)).to.include('Bifrost User-Agent');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai a save without the key keeps the opt-out - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - bifrost-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "delete cc.disable_bifrost_user_agent;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: a save that omits the key succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai the stored opt-out survives the save without the key - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: the stored opt-out is still true', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.disable_bifrost_user_agent, 'failed: ' + JSON.stringify(cc)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai a null opt-out is refused - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - bifrost-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_bifrost_user_agent = null;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: null is refused with 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('disable_bifrost_user_agent');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai the refused null leaves the opt-out in place - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: the stored opt-out is still true after the refused null', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.disable_bifrost_user_agent, 'failed: ' + JSON.stringify(cc)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai cleanup: restore the original client config - bifrost-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - bifrost-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bifrost-user-agent-optout: the original client config is written back', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('uaOptoutClientConfig');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "453. CoreWeave Forge provider (coreweave_forge provider)",
+      "description": "CoreWeave Forge is reached through its OpenAI-compatible serverless inference API for chat completions (sync, streaming, tools, structured outputs, vision, reasoning), text completions (sync and streaming), Responses (through chat completions), and list models. Keys support optional non-secret coreweave_forge_key_config.project routing metadata, and flat-shaped upstream errors surface their provider message. These cases pin chat completions, streaming, text completions, reasoning, flat upstream 404 error messaging, and provider key project config round-tripping.",
+      "item": [
+        {
+          "name": "/v1/chat/completions - answer through the CoreWeave Forge chat API - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by coreweave_forge with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
+                  "  pm.expect(text, 'no finish_reason in stream').to.match(/\"finish_reason\":\"(stop|length)\"/);",
+                  "  var answer = text.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) {",
+                  "    try { var c = JSON.parse(l.slice(6)).choices; c = c && c[0]; return (c && c.delta && typeof c.delta.content === 'string') ? c.delta.content : ''; } catch (e) { return ''; }",
+                  "  }).join('');",
+                  "  pm.expect(answer.trim(), 'no streamed answer text: ' + text).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/completions - text completion served by CoreWeave Forge - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('text completion served by coreweave_forge', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].text, 'empty text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"prompt\": \"The capital of France is\",\n  \"max_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions reasoning - reasoning effort populates reasoning field - coreweave_forge/openai/gpt-oss-120b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reasoning served by coreweave_forge', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  pm.expect(j.choices[0].message.reasoning, 'missing reasoning: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/openai/gpt-oss-120b\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 13 + 29? Answer concisely.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"max_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses reasoning - reasoning effort returns a reasoning output item - coreweave_forge/openai/gpt-oss-120b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reasoning served by coreweave_forge on the Responses route', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  var out = j.output || [];",
+                  "  var reasoning = out.filter(function (o) { return o.type === 'reasoning'; });",
+                  "  pm.expect(reasoning.length, 'missing reasoning output item: ' + pm.response.text()).to.be.above(0);",
+                  "  var parts = (reasoning[0].summary || []).concat(reasoning[0].content || []);",
+                  "  var text = parts.map(function (p) { return (p && typeof p.text === 'string') ? p.text : ''; }).join('').trim();",
+                  "  pm.expect(text, 'empty reasoning text: ' + pm.response.text()).to.not.be.empty;",
+                  "  var msg = out.filter(function (o) { return o.type === 'message'; });",
+                  "  pm.expect(msg.length, 'missing message output item: ' + pm.response.text()).to.be.above(0);",
+                  "  var answer = msg.map(function (o) { return (o.content || []).filter(function (c) { return c && c.type === 'output_text' && typeof c.text === 'string'; }).map(function (c) { return c.text; }).join(''); }).join('').trim();",
+                  "  pm.expect(answer, 'empty answer text: ' + pm.response.text()).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/openai/gpt-oss-120b\",\n  \"input\": \"What is 13 + 29? Answer concisely.\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] /v1/chat/completions - flat upstream error surfaces provider message - coreweave_forge/nope/nope",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('flat upstream 404 surfaces the provider error message', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.eql(404);",
+                  "  var j = pm.response.json();",
+                  "  var msg = j && j.error && j.error.message;",
+                  "  pm.expect(msg, 'wrong error.message: ' + pm.response.text()).to.eql('The requested resource was not found');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/nope/nope\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "POST /api/providers/coreweave_forge/keys - create key with coreweave_forge_key_config.project - coreweave_forge",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('cwForgeKeyId');",
+                  "pm.collectionVariables.set('cwForgeKeyName', 'harness-cw-forge-project-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('coreweave_forge key created with unredacted project config', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.id, 'missing key id: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.collectionVariables.set('cwForgeKeyId', j.id);",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project missing on create: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{cwForgeKeyName}}\",\n  \"value\": \"cw-forge-roundtrip-test-key\",\n  \"models\": [],\n  \"weight\": 1,\n  \"enabled\": false,\n  \"coreweave_forge_key_config\": {\n    \"project\": \"acme-team/forge-proj\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys"
+              ]
+            }
+          }
+        },
+        {
+          "name": "GET /api/providers/coreweave_forge/keys - shows coreweave_forge_key_config.project unredacted - coreweave_forge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GET key returns coreweave_forge_key_config.project unredacted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project missing or redacted on GET: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/coreweave_forge/keys - partial update preserves coreweave_forge_key_config.project - coreweave_forge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('partial update keeps coreweave_forge_key_config.project', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.weight, 'weight not updated: ' + pm.response.text()).to.eql(0.5);",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project dropped on partial update: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{cwForgeKeyName}}\",\n  \"weight\": 0.5\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/providers/coreweave_forge/keys - cleanup coreweave_forge_key_config test key - coreweave_forge",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('cwForgeKeyId')) {",
+                  "  // A create that committed the row but failed afterwards returns no id. Find the key by its unique",
+                  "  // name so this row deletes it; skip only when no such key exists.",
+                  "  var name = pm.collectionVariables.get('cwForgeKeyName');",
+                  "  if (!name) {",
+                  "    pm.execution.skipRequest();",
+                  "  } else {",
+                  "    pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/coreweave_forge/keys', method: 'GET' }, function (err, res) {",
+                  "      var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "      if (err || !res || res.code !== 200 || !j || !Array.isArray(j.keys)) {",
+                  "        var why = err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response');",
+                  "        pm.test('cleanup finds the coreweave_forge test key by name', function () { throw new Error('key lookup failed, key ' + name + ' may be left behind: ' + why); });",
+                  "        pm.execution.skipRequest();",
+                  "        return;",
+                  "      }",
+                  "      var key = j.keys.filter(function (k) { return k.name === name; })[0];",
+                  "      if (key) { pm.collectionVariables.set('cwForgeKeyId', key.id); } else { pm.execution.skipRequest(); }",
+                  "    });",
+                  "  }",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cleanup deletes coreweave_forge test key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.collectionVariables.unset('cwForgeKeyId');",
+                  "  pm.collectionVariables.unset('cwForgeKeyName');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "589. Rotating a switched-off virtual key leaves it switched off (vk-rotation-keeps-inactive)",
+      "description": "Pins what a rotation leaves alone. POST /api/governance/virtual-keys/{vk_id}/rotate replaces the key's value and its rotation fields only: a key switched off with PUT /api/governance/virtual-keys/{vk_id} {\"is_active\": false} is still switched off after it is rotated, and keeps the description that update set.\n\nThe bug this belongs to is a race: the rotation read the key, another request switched it off, and the rotation wrote its earlier copy back, is_active included. Requests here run one after another, so no case can put the update between the rotation's read and its write; the Go tests (TestRotateVirtualKeyKeepsAConcurrentDeactivation, TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails, TestRotateVirtualKeyValue_WritesOnlyRotationColumns) pin that. This case passes with or without the fix and pins the sequential behaviour on the route.\n\nThe case creates a run-scoped virtual key, switches it off, rotates it, reads it back and deletes it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"vk-rotation-keeps-inactive\".",
+      "item": [
+        {
+          "name": "openai virtual key switched off then rotated gets a new value and stays switched off - vk-rotation-keeps-inactive",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "pm.variables.unset('vkRotationKeepsInactiveId');",
+                  "mgmt('POST', '/api/governance/virtual-keys', JSON.stringify({name: 'harness-vk-rotation-keeps-inactive-run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9), description: 'created active'}), function (err, res) {",
+                  "  var vk = (!err && res.code === 200) ? ((res.json() || {}).virtual_key || {}) : {};",
+                  "  pm.test('setup: created the run-scoped virtual key', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "    pm.expect(vk.id, res.text()).to.be.a('string').and.not.empty;",
+                  "  });",
+                  "  pm.variables.set('vkRotationKeepsInactiveId', vk.id || 'missing');",
+                  "  pm.variables.set('vkRotationKeepsInactiveValue', vk.value || '');",
+                  "  if (!vk.id) { return; }",
+                  "  mgmt('PUT', '/api/governance/virtual-keys/' + encodeURIComponent(vk.id), JSON.stringify({is_active: false, description: 'switched off'}), function (err2, res2) {",
+                  "    pm.test('setup: switched the virtual key off', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.equal(200);",
+                  "      pm.expect(((res2.json() || {}).virtual_key || {}).is_active, res2.text()).to.equal(false);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "var id = pm.variables.get('vkRotationKeepsInactiveId');",
+                  "var oldValue = pm.variables.get('vkRotationKeepsInactiveValue');",
+                  "var text = pm.response.text();",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rotated = body.virtual_key || {};",
+                  "pm.test('the rotation returns a new value for a key that is still switched off', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  pm.expect(rotated.value, text).to.be.a('string').and.match(/^sk-bf-/);",
+                  "  pm.expect(rotated.value, 'the value must change').to.not.equal(oldValue);",
+                  "  pm.expect(rotated.is_active, 'rotation must not switch the key back on: ' + text).to.equal(false);",
+                  "  pm.expect(rotated.description, text).to.equal('switched off');",
+                  "});",
+                  "if (!id || id === 'missing') { return; }",
+                  "mgmt('GET', '/api/governance/virtual-keys/' + encodeURIComponent(id), null, function (err, res) {",
+                  "  pm.test('the stored key has the new value and is still switched off', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "    var stored = (res.json() || {}).virtual_key || {};",
+                  "    pm.expect(stored.value, res.text()).to.equal(rotated.value);",
+                  "    pm.expect(stored.is_active, 'rotation must not switch the key back on: ' + res.text()).to.equal(false);",
+                  "    pm.expect(stored.description, res.text()).to.equal('switched off');",
+                  "    pm.expect(stored.rotated_at, res.text()).to.be.a('string').and.not.empty;",
+                  "  });",
+                  "  mgmt('DELETE', '/api/governance/virtual-keys/' + encodeURIComponent(id), null, function (err2, res2) {",
+                  "    pm.test('cleanup: deleted the run-scoped virtual key', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.be.below(300);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkRotationKeepsInactiveId}}/rotate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkRotationKeepsInactiveId}}",
+                "rotate"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "590. Chat rejected in favour of /v1/responses is replayed through Responses (#7275 / PR #10773) (responses-required-replay)",
+      "description": "OpenAI's GPT-5.6 and GPT-6 reasoning models reject a /v1/chat/completions request that carries function tools together with reasoning_effort: 400 \"Function tools with reasoning_effort are not supported for <model> in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\" The compat toggle force_reasoning_only_models_to_responses (folder 168) only routes a model up front when its datasheet row sets supports_reasoning_with_tool_calls: false, and the gpt-6-luna row does not. Core now replays such a rejected chat request through the provider's Responses API, converts the answer or stream back to chat, and serves later chat requests for that provider and model through Responses directly. A request with a chat parameter the Responses API cannot carry (n > 1, stop, seed, logit_bias, penalties, audio, prediction, web_search_options) keeps the provider's error instead of losing that parameter.\n\n590.1 pins the non-streaming replay: 200, converted_request_type responses, Responses-shaped outbound body with the tool and effort low kept, tool call mapped back to chat. Red before the fix (the provider 400 reached the caller). 590.2 is the streaming variant; in a full run 590.1 has already taught the gateway that gpt-6-luna needs Responses, so 590.2 checks the warm path. 590.4 streams on openai/gpt-5.6-luna, which no other row uses, so its first request is rejected and replayed: the streaming replay branch runs even in a full run. Both stream rows require [DONE] to be the last event. 590.3 pins the guard: with seed set, the provider's 400 is returned unchanged. If the datasheet later marks gpt-6-luna for Responses, 590.1 and 590.2 stay green through the compat route.",
+      "item": [
+        {
+          "name": "590.1 openai/gpt-6-luna chat with tools and reasoning_effort is replayed through Responses - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "var rr = ef.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('590.1 the chat request was replayed through Responses', function () {",
+                  "  pm.expect(ef.converted_request_type, 'expected responses: ' + pm.response.text()).to.eql('responses');",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "});",
+                  "if (!rr) { return; }",
+                  "pm.test('590.1 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr.tools[0].name).to.eql('get_weather');",
+                  "});",
+                  "pm.test('590.1 required get_weather call comes back as a chat tool call', function () {",
+                  "  var msg = body.choices && body.choices[0] && body.choices[0].message;",
+                  "  pm.expect(msg, 'assistant message missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(msg.tool_calls, 'tool_calls missing: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(msg.tool_calls[0].function.name).to.eql('get_weather');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "590.2 openai/gpt-6-luna chat stream with tools and reasoning_effort is replayed through Responses - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var converted = false, toolName = null, sawDone = false, lastEvent = null, sawError = false, rr = null;",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0) { return; }",
+                  "  var data = line.slice(6).trim();",
+                  "  if (data !== '') { lastEvent = data; }",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(data); } catch (e) { return; }",
+                  "  if (chunk.error) { sawError = true; }",
+                  "  if ((chunk.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "  if ((chunk.extra_fields || {}).raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (ch) {",
+                  "    ((ch.delta || {}).tool_calls || []).forEach(function (t) {",
+                  "      if (t.function && t.function.name) { toolName = t.function.name; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('590.2 stream carries no error event', function () {",
+                  "  pm.expect(sawError, 'error chunk in stream: ' + text.slice(0, 1500)).to.equal(false);",
+                  "});",
+                  "pm.test('590.2 stream chunks report the replay through Responses', function () {",
+                  "  pm.expect(converted, 'no chunk carried converted_request_type=responses: ' + text.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('590.2 required get_weather call streams back as a chat tool-call delta', function () {",
+                  "  pm.expect(toolName, 'no tool-call delta: ' + text.slice(0, 1500)).to.eql('get_weather');",
+                  "});",
+                  "pm.test('590.2 stream terminates with [DONE]', function () {",
+                  "  pm.expect(sawDone, 'missing [DONE]: ' + text.slice(-800)).to.equal(true);",
+                  "  pm.expect(lastEvent, 'events after [DONE]: ' + text.slice(-800)).to.equal('[DONE]');",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('590.2 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every chunk: ' + text.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(rr && rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "  pm.expect(rr && rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 590.3 openai/gpt-6-luna chat with seed keeps the provider error instead of a replay - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.3 exact status 400: the provider error is returned, not replayed', function () {",
+                  "  pm.expect(pm.response.code, 'expected the provider 400: ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "var text = pm.response.text();",
+                  "pm.test('590.3 the error is the provider asking for /v1/responses', function () {",
+                  "  pm.expect(text, 'unexpected error: ' + text.slice(0, 1500)).to.include('/v1/responses');",
+                  "});",
+                  "pm.test('590.3 no chat answer was served through Responses without seed', function () {",
+                  "  var body = {};",
+                  "  try { body = JSON.parse(text) || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'a replayed answer dropped seed: ' + text.slice(0, 1500)).to.equal(undefined);",
+                  "  pm.expect((body.extra_fields || {}).converted_request_type, 'request was converted: ' + text.slice(0, 1500)).to.not.eql('responses');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"seed\": 7\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "590.4 openai/gpt-5.6-luna chat stream with tools and reasoning_effort is replayed through Responses from a cold start - responses-required-replay - #7275",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('590.4 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var converted = false, toolName = null, sawDone = false, lastEvent = null, sawError = false, rr = null;",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0) { return; }",
+                  "  var data = line.slice(6).trim();",
+                  "  if (data !== '') { lastEvent = data; }",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(data); } catch (e) { return; }",
+                  "  if (chunk.error) { sawError = true; }",
+                  "  if ((chunk.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "  if ((chunk.extra_fields || {}).raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (ch) {",
+                  "    ((ch.delta || {}).tool_calls || []).forEach(function (t) {",
+                  "      if (t.function && t.function.name) { toolName = t.function.name; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('590.4 stream carries no error event', function () {",
+                  "  pm.expect(sawError, 'error chunk in stream: ' + text.slice(0, 1500)).to.equal(false);",
+                  "});",
+                  "pm.test('590.4 stream chunks report the replay through Responses', function () {",
+                  "  pm.expect(converted, 'no chunk carried converted_request_type=responses: ' + text.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('590.4 required get_weather call streams back as a chat tool-call delta', function () {",
+                  "  pm.expect(toolName, 'no tool-call delta: ' + text.slice(0, 1500)).to.eql('get_weather');",
+                  "});",
+                  "pm.test('590.4 stream terminates with [DONE]', function () {",
+                  "  pm.expect(sawDone, 'missing [DONE]: ' + text.slice(-800)).to.equal(true);",
+                  "  pm.expect(lastEvent, 'events after [DONE]: ' + text.slice(-800)).to.equal('[DONE]');",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('590.4 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every chunk: ' + text.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(rr && rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "  pm.expect(rr && rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5.6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "591. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 591.1 pins a plain tools plus tool_choice none request; case 591.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('bedrockEndpointFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var txt = pm.response.text();",
+              "var sent = JSON.parse(pm.request.body.raw);",
+              "var response = pm.response.json();",
+              "var rr = (response.extra_fields || {}).raw_request;",
+              "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+              "pm.test('Converse carries tool_choice none and keeps the tools', function () {",
+              "  pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200);",
+              "  pm.expect(rr, 'missing raw_request: ' + txt).to.be.an('object');",
+              "  var fields = rr.additionalModelRequestFields || {};",
+              "  var choice = fields.tool_choice;",
+              "  if (typeof choice === 'string') { choice = JSON.parse(choice); }",
+              "  pm.expect(choice, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.be.an('object');",
+              "  pm.expect(choice.type, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.equal('none');",
+              "  var tools = (rr.toolConfig || {}).tools || [];",
+              "  pm.expect(tools.some(function (t) { return t.toolSpec && t.toolSpec.name === 'get_weather'; }), 'tools dropped from toolConfig: ' + JSON.stringify(rr)).to.equal(true);",
+              "  pm.expect(rr.toolConfig || {}, 'typed toolChoice must stay unset: ' + JSON.stringify(rr)).not.to.have.property('toolChoice');",
+              "});",
+              "pm.test('mock completion returns through Bifrost', function () {",
+              "  var answered = (response.output || []).some(function (item) {",
+              "    return (item.content || []).some(function (block) { return block.text === 'OK'; });",
+              "  });",
+              "  pm.expect(answered, 'missing mock completion: ' + txt).to.equal(true);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "591.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":\"What is 2+2? Answer in one word.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":64}"
+            }
+          }
+        },
+        {
+          "name": "591.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"function_call\",\"call_id\":\"call_weather_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_weather_1\",\"output\":\"{\\\"temperature_c\\\":18,\\\"sky\\\":\\\"clear\\\"}\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Summarize that result in one sentence. Do not call any tool.\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":256}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "592. Bedrock Responses tool_choice none reaches the live Claude model with the tools kept (bedrock tool choice none live) - #11064 / PR #11163",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions; the typed toolConfig.toolChoice has no \"none\" member and stays unset. The live counterpart of folder 591, which reads the Converse body from a local fixture: these rows hit the production /v1/responses path against the real model and assert both the wire and what came back. 592.1 pins the non-streaming turn, 592.2 the streamed turn (response.completed, no function_call delta), and 592.3 a turn replayed after a tool round trip, where the rebuilt tool history has to survive tool_choice none.",
+      "item": [
+        {
+          "name": "592.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.1 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('592.1 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "592.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var frames = [];",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var rr = null;",
+                  "frames.forEach(function (f) {",
+                  "  var ef = f.extra_fields || (f.response || {}).extra_fields || {};",
+                  "  if (ef.raw_request) { rr = ef.raw_request; }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.2 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = frames.filter(function (f) { return f.type === 'response.output_item.done' && (f.item || {}).type === 'function_call'; }).length;",
+                  "var textOut = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
+                  "pm.test('592.2 stream reaches response.completed', function () {",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), 'missing response.completed: ' + text.slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('592.2 answer is text and no function_call streams back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + text.slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(textOut.length, 'empty text: ' + text.slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\",\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "592.3 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (bedrock tool choice none live) - #11064",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('592.3 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('592.3 replayed tool history reaches Converse', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect(wire.indexOf('toolResult') !== -1, 'no toolResult in the replayed messages: ' + wire.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('592.3 native none survives the replay and the rebuilt tools stay', function () {",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('592.3 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What is the weather in Paris? Answer with the temperature only.\"},{\"type\":\"function_call\",\"call_id\":\"call_replay_23240\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_replay_23240\",\"output\":\"{\\\"temperature\\\":\\\"18\\\",\\\"unit\\\":\\\"celsius\\\"}\"}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "593. Rerank results from a Voyage-style data array (voyage rerank data) (provider error fixture) (#10769)",
+      "description": "Local fixture regression, no live provider calls. Voyage's rerank API returns the ranked list under `data` instead of `results`, and the OpenAI-compatible rerank converter only read `results`, so a custom OpenAI-compatible provider pointed at it returned an empty result list although the upstream call succeeded. The `voyage_fixture` custom provider in `provider_config/provider-error-fixture.config.json` points at `runners/provider-error-fixture.mjs`, whose `/v1/rerank` answers `upstream-rerank-voyage` in Voyage's shape. Run the fixture and a gateway on that config as described for folder 154, with `providerErrorFixture=1`.",
+      "item": [
+        {
+          "name": "593.1 voyage_fixture/upstream-rerank-voyage OpenAI-compatible /v1/rerank reads results from a Voyage-style data array (voyage rerank data) - #10769",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"593.1 voyage_fixture/upstream-rerank-voyage OpenAI-compatible /v1/rerank reads results from a Voyage-style data array (voyage rerank data) - #10769 succeeds\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json();",
+                  "pm.test('the data array becomes the rerank results, highest score first (#10769)', function () {",
+                  "  pm.expect(body.results, 'results missing: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(body.results[0].index, 'top result: ' + JSON.stringify(body.results[0])).to.equal(1);",
+                  "  pm.expect(body.results[0].relevance_score, 'top score: ' + JSON.stringify(body.results[0])).to.be.closeTo(0.9, 1e-9);",
+                  "  pm.expect(body.results[1].index, 'second result: ' + JSON.stringify(body.results[1])).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"voyage_fixture/upstream-rerank-voyage\",\n  \"query\": \"What is Bifrost?\",\n  \"documents\": [\n    \"doc A\",\n    \"doc B\"\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/rerank",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "rerank"
+              ]
+            }
+          }
         }
       ]
     }

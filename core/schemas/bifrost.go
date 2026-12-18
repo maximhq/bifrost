@@ -39,6 +39,8 @@ type BifrostConfig struct {
 	InitialPoolSize          int             // Initial pool size for sync pools in Bifrost. Higher values will reduce memory allocations but will increase memory usage.
 	DropExcessRequests       bool            // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
 	MCPConfig                *MCPConfig      // MCP (Model Context Protocol) configuration for tool integration
+	RelayConfig              *RelaysConfig   // Relay runtime over the account's relays (the Bifrost relay methods); nil builds none
+	AgentConfig              *AgentsConfig   // Agent runtime over the account's agent registrations (the Bifrost agent methods); nil builds none
 	KeySelector              KeySelector     // Custom key selector function
 	KeyPoolFilter            KeyPoolFilter   // Optional hook to filter available keys before selection; nil = all keys eligible
 	SessionAffinity          SessionAffinity // Decides which route and key a session stays on; nil = Bifrost's default affinity with no store, which binds nothing
@@ -53,47 +55,48 @@ type BifrostConfig struct {
 type ModelProvider string
 
 const (
-	OpenAI        ModelProvider = "openai"
-	Azure         ModelProvider = "azure"
-	Anthropic     ModelProvider = "anthropic"
-	Bedrock       ModelProvider = "bedrock"
-	BedrockMantle ModelProvider = "bedrock_mantle"
-	SageMaker     ModelProvider = "sagemaker"
-	Cohere        ModelProvider = "cohere"
-	Vertex        ModelProvider = "vertex"
-	Mistral       ModelProvider = "mistral"
-	Ollama        ModelProvider = "ollama"
-	OpencodeGo    ModelProvider = "opencode-go"
-	OpencodeZen   ModelProvider = "opencode-zen"
-	Groq          ModelProvider = "groq"
-	SGL           ModelProvider = "sgl"
-	Parasail      ModelProvider = "parasail"
-	Perplexity    ModelProvider = "perplexity"
-	Cerebras      ModelProvider = "cerebras"
-	DeepSeek      ModelProvider = "deepseek"
-	Gemini        ModelProvider = "gemini"
-	OpenRouter    ModelProvider = "openrouter"
-	Elevenlabs    ModelProvider = "elevenlabs"
-	HuggingFace   ModelProvider = "huggingface"
-	Nebius        ModelProvider = "nebius"
-	XAI           ModelProvider = "xai"
-	Replicate     ModelProvider = "replicate"
-	VLLM          ModelProvider = "vllm"
-	Runway        ModelProvider = "runway"
-	Runware       ModelProvider = "runware"
-	Fireworks     ModelProvider = "fireworks"
-	Sarvam        ModelProvider = "sarvam"
-	Wafer         ModelProvider = "wafer"
-	GithubCopilot ModelProvider = "github-copilot"
-	Databricks    ModelProvider = "databricks"
-	Cloudflare    ModelProvider = "cloudflare"
-	Typesafe      ModelProvider = "typesafe"
-	MiniMax       ModelProvider = "minimax"
-	BytePlus      ModelProvider = "byteplus"
-	MachGen       ModelProvider = "machgen"
-	Baseten       ModelProvider = "baseten"
-	Kimchi        ModelProvider = "kimchi"
-	Soniox        ModelProvider = "soniox"
+	OpenAI         ModelProvider = "openai"
+	Azure          ModelProvider = "azure"
+	Anthropic      ModelProvider = "anthropic"
+	Bedrock        ModelProvider = "bedrock"
+	BedrockMantle  ModelProvider = "bedrock_mantle"
+	SageMaker      ModelProvider = "sagemaker"
+	Cohere         ModelProvider = "cohere"
+	Vertex         ModelProvider = "vertex"
+	Mistral        ModelProvider = "mistral"
+	Ollama         ModelProvider = "ollama"
+	OpencodeGo     ModelProvider = "opencode-go"
+	OpencodeZen    ModelProvider = "opencode-zen"
+	Groq           ModelProvider = "groq"
+	SGL            ModelProvider = "sgl"
+	Parasail       ModelProvider = "parasail"
+	Perplexity     ModelProvider = "perplexity"
+	Cerebras       ModelProvider = "cerebras"
+	DeepSeek       ModelProvider = "deepseek"
+	Gemini         ModelProvider = "gemini"
+	OpenRouter     ModelProvider = "openrouter"
+	Elevenlabs     ModelProvider = "elevenlabs"
+	HuggingFace    ModelProvider = "huggingface"
+	Nebius         ModelProvider = "nebius"
+	XAI            ModelProvider = "xai"
+	Replicate      ModelProvider = "replicate"
+	VLLM           ModelProvider = "vllm"
+	Runway         ModelProvider = "runway"
+	Runware        ModelProvider = "runware"
+	Fireworks      ModelProvider = "fireworks"
+	Sarvam         ModelProvider = "sarvam"
+	Wafer          ModelProvider = "wafer"
+	GithubCopilot  ModelProvider = "github-copilot"
+	Databricks     ModelProvider = "databricks"
+	Cloudflare     ModelProvider = "cloudflare"
+	Typesafe       ModelProvider = "typesafe"
+	MiniMax        ModelProvider = "minimax"
+	BytePlus       ModelProvider = "byteplus"
+	MachGen        ModelProvider = "machgen"
+	Baseten        ModelProvider = "baseten"
+	Kimchi         ModelProvider = "kimchi"
+	Soniox         ModelProvider = "soniox"
+	CoreWeaveForge ModelProvider = "coreweave_forge"
 )
 
 // SupportedBaseProviders is the list of base providers allowed for custom providers.
@@ -151,6 +154,7 @@ var StandardProviders = []ModelProvider{
 	Baseten,
 	Kimchi,
 	Soniox,
+	CoreWeaveForge,
 }
 
 // RequestType represents the type of request being made to a provider.

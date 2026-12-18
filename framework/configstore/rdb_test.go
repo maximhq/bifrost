@@ -99,10 +99,6 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 
 func testComplexityAnalyzerConfig() *ComplexityAnalyzerConfig {
 	return &ComplexityAnalyzerConfig{
-		TierBoundaries: ComplexityTierBoundaries{
-			SimpleMedium:  0.10,
-			MediumComplex: 0.30,
-		},
 		Keywords: ComplexityEditableKeywordConfig{
 			SimpleKeywords:  []string{"hello"},
 			MediumKeywords:  []string{" Function ", "api", "API", "latency"},
@@ -139,7 +135,6 @@ func legacyComplexReasoningBoundary(mediumComplex float64) float64 {
 type complexityAnalyzerConfigPersistedRecord struct {
 	TierBoundaries persistedComplexityTierBoundaries     `json:"tier_boundaries"`
 	Keywords       legacyComplexityEditableKeywordConfig `json:"keywords"`
-	ConfigHashes   complexityAnalyzerRowHashes           `json:"_config_hashes,omitempty"`
 }
 
 // persistedComplexityTierBoundaries adds the third boundary the pre-semantic
@@ -151,25 +146,23 @@ type persistedComplexityTierBoundaries struct {
 }
 
 // encodeComplexityAnalyzerConfig writes the analyzer row in the pre-semantic
-// shape. The keyword lists are always the frozen released defaults: an older
-// Bifrost scores lexically against whatever is in them, and this version has no
-// lexical keywords of its own to offer -- what an operator edits here is
-// exemplars, which belong to the semantic row.
-func encodeComplexityAnalyzerConfig(config ComplexityAnalyzerConfig) ([]byte, error) {
+// shape, as a release that saved Complexity Router settings left it: the default
+// tier boundaries, and keyword lists that are always the frozen released
+// defaults, since an older Bifrost scores lexically against whatever is in them
+// -- what an operator edits is exemplars, which belong to the semantic row.
+func encodeComplexityAnalyzerConfig(ComplexityAnalyzerConfig) ([]byte, error) {
+	boundaries := DefaultComplexityTierBoundaries()
 	record := complexityAnalyzerConfigPersistedRecord{
 		TierBoundaries: persistedComplexityTierBoundaries{
-			SimpleMedium:     config.TierBoundaries.SimpleMedium,
-			MediumComplex:    config.TierBoundaries.MediumComplex,
-			ComplexReasoning: legacyComplexReasoningBoundary(config.TierBoundaries.MediumComplex),
+			SimpleMedium:     boundaries.SimpleMedium,
+			MediumComplex:    boundaries.MediumComplex,
+			ComplexReasoning: legacyComplexReasoningBoundary(boundaries.MediumComplex),
 		},
 		Keywords: legacyComplexityEditableKeywordConfig{
 			CodeKeywords:      legacyCodeKeywords,
 			ReasoningKeywords: legacyReasoningKeywords,
 			TechnicalKeywords: legacyTechnicalKeywords,
 			SimpleKeywords:    legacySimpleKeywords,
-		},
-		ConfigHashes: complexityAnalyzerRowHashes{
-			TierBoundaries: config.ConfigHashes.TierBoundaries,
 		},
 	}
 	data, err := json.Marshal(record)
@@ -276,7 +269,6 @@ func TestRDBConfigStore_ComplexityAnalyzerConfigRoundTrip(t *testing.T) {
 
 	cfg := testComplexityAnalyzerConfig()
 	cfg.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "tier-hash-1",
 		SimpleKeywords:  "simple-hash-1",
 		MediumKeywords:  "medium-hash-1",
 		ComplexKeywords: "complex-hash-1",
@@ -285,10 +277,6 @@ func TestRDBConfigStore_ComplexityAnalyzerConfigRoundTrip(t *testing.T) {
 
 	got := readStoredComplexityRouterSettings(t, store.DB())
 	require.NotNil(t, got)
-	assert.Equal(t, ComplexityTierBoundaries{
-		SimpleMedium:  0.10,
-		MediumComplex: 0.30,
-	}, got.TierBoundaries)
 	assert.Equal(t, []string{"api", "function", "latency"}, got.Keywords.MediumKeywords)
 	assert.Equal(t, cfg.ConfigHashes, got.ConfigHashes)
 }
@@ -411,13 +399,9 @@ func TestGenerateComplexityAnalyzerConfigHashesCanonicalizesKeywords(t *testing.
 	assert.Equal(t, leftHashes, rightHashes)
 }
 
-func TestMergeComplexityAnalyzerConfigAddsKeywordsAndOverlaysBoundaries(t *testing.T) {
+func TestMergeComplexityAnalyzerConfigAddsKeywords(t *testing.T) {
 	base := testComplexityAnalyzerConfig()
 	file := testComplexityAnalyzerConfig()
-	file.TierBoundaries = ComplexityTierBoundaries{
-		SimpleMedium:  0.20,
-		MediumComplex: 0.40,
-	}
 	file.Keywords.MediumKeywords = []string{"GraphQL", "api", "latency", "kubernetes"}
 	file.Keywords.ComplexKeywords = []string{"tradeoffs", "step by step"}
 	file.Keywords.SimpleKeywords = []string{"hello", "thanks"}
@@ -426,7 +410,6 @@ func TestMergeComplexityAnalyzerConfigAddsKeywordsAndOverlaysBoundaries(t *testi
 	require.NoError(t, err)
 	require.NotNil(t, merged)
 
-	assert.Equal(t, file.TierBoundaries, merged.TierBoundaries)
 	assert.Equal(t, []string{"api", "function", "graphql", "kubernetes", "latency"}, merged.Keywords.MediumKeywords)
 	assert.Equal(t, []string{"step by step", "tradeoffs"}, merged.Keywords.ComplexKeywords)
 	assert.Equal(t, []string{"hello", "thanks"}, merged.Keywords.SimpleKeywords)
@@ -435,19 +418,16 @@ func TestMergeComplexityAnalyzerConfigAddsKeywordsAndOverlaysBoundaries(t *testi
 func TestMergeComplexityAnalyzerConfigByHashesOnlyAppliesChangedSections(t *testing.T) {
 	base := testComplexityAnalyzerConfig()
 	base.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "tier-hash-1",
 		SimpleKeywords:  "simple-hash-1",
 		MediumKeywords:  "medium-hash-1",
 		ComplexKeywords: "complex-hash-1",
 	}
-	base.TierBoundaries.SimpleMedium = 0.12
 	base.Keywords.MediumKeywords = []string{"ui-medium"}
 	base.Keywords.ComplexKeywords = []string{"ui-complex"}
 
 	file := testComplexityAnalyzerConfig()
 	file.ConfigHashes = base.ConfigHashes
 	file.ConfigHashes.MediumKeywords = "medium-hash-2"
-	file.TierBoundaries.SimpleMedium = 0.20
 	file.Keywords.MediumKeywords = []string{"file-medium"}
 	file.Keywords.ComplexKeywords = []string{"file-complex"}
 
@@ -455,7 +435,6 @@ func TestMergeComplexityAnalyzerConfigByHashesOnlyAppliesChangedSections(t *test
 	require.NoError(t, err)
 	require.NotNil(t, merged)
 
-	assert.Equal(t, 0.12, merged.TierBoundaries.SimpleMedium)
 	assert.Equal(t, []string{"file-medium", "ui-medium"}, merged.Keywords.MediumKeywords)
 	assert.Equal(t, []string{"ui-complex"}, merged.Keywords.ComplexKeywords)
 	assert.Equal(t, "medium-hash-2", merged.ConfigHashes.MediumKeywords)
@@ -463,8 +442,8 @@ func TestMergeComplexityAnalyzerConfigByHashesOnlyAppliesChangedSections(t *test
 }
 
 // TestRDBConfigStore_CreateModelRouterRejectsInvalidClassifierSettings pins that a classifier
-// router is refused when its tier boundaries or phrase lists are invalid, while the same settings
-// without the fault are stored.
+// router is refused when its phrase lists are invalid, while the same settings without the fault
+// are stored.
 func TestRDBConfigStore_CreateModelRouterRejectsInvalidClassifierSettings(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -477,42 +456,6 @@ func TestRDBConfigStore_CreateModelRouterRejectsInvalidClassifierSettings(t *tes
 		name   string
 		mutate func(*ComplexityAnalyzerConfig)
 	}{
-		{
-			name: "simple medium below minimum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.SimpleMedium = -0.1
-			},
-		},
-		{
-			name: "simple medium at minimum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.SimpleMedium = 0
-			},
-		},
-		{
-			name: "medium complex at minimum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = 0
-			},
-		},
-		{
-			name: "medium complex at maximum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = 1.0
-			},
-		},
-		{
-			name: "boundaries out of order",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = cfg.TierBoundaries.SimpleMedium - 0.05
-			},
-		},
-		{
-			name: "boundaries equal",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = cfg.TierBoundaries.SimpleMedium
-			},
-		},
 		{
 			name: "empty medium keywords",
 			mutate: func(cfg *ComplexityAnalyzerConfig) {
@@ -2320,6 +2263,67 @@ func TestUpdateVirtualKey_UnresolvablePreviousValueRejected(t *testing.T) {
 	err := store.UpdateVirtualKey(ctx, vk)
 	require.Error(t, err, "unresolvable previous value must not persist")
 	assert.Contains(t, err.Error(), "could not be resolved")
+}
+
+// TestRotateVirtualKeyValue_WritesOnlyRotationColumns: the rotation write takes the row as
+// stored, not a copy the caller read earlier, so fields changed since then are kept; the
+// retired value is the stored one, kept for the cooldown or dropped without one.
+func TestRotateVirtualKeyValue_WritesOnlyRotationColumns(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+		ID:          "vk-rotate",
+		Name:        "Rotate Key",
+		Description: "before",
+		Value:       *schemas.NewSecretVar("vk-first-value"),
+		IsActive:    schemas.Ptr(true),
+	}))
+	edited, err := store.GetVirtualKey(ctx, "vk-rotate")
+	require.NoError(t, err)
+	edited.IsActive = schemas.Ptr(false)
+	edited.Description = "switched off"
+	edited.Metadata = map[string]string{"team": "platform"}
+	require.NoError(t, store.UpdateVirtualKey(ctx, edited))
+
+	before := time.Now().UTC()
+	rotated, err := store.RotateVirtualKeyValue(ctx, "vk-rotate", "vk-second-value", 5*time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, "vk-second-value", rotated.Value.GetValue(), "the returned row carries the plain value")
+	assert.Equal(t, "vk-first-value", rotated.PreviousValue.GetValue())
+
+	stored, err := store.GetVirtualKey(ctx, "vk-rotate")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-second-value", stored.Value.GetValue())
+	assert.Equal(t, rotated.ValueHash, stored.ValueHash)
+	assert.Equal(t, "vk-first-value", stored.PreviousValue.GetValue())
+	assert.NotEmpty(t, stored.PreviousValueHash)
+	require.NotNil(t, stored.RotatedAt)
+	require.NotNil(t, stored.PreviousValueExpiresAt)
+	assert.True(t, stored.HasActivePreviousValue(before))
+	assert.False(t, stored.HasActivePreviousValue(before.Add(6*time.Minute)))
+	assert.False(t, stored.IsActiveValue(), "rotation must not write is_active")
+	assert.Equal(t, "switched off", stored.Description)
+	assert.Equal(t, "Rotate Key", stored.Name)
+	assert.Equal(t, map[string]string{"team": "platform"}, stored.Metadata)
+
+	// Without a cooldown the grace state is cleared, and nothing else changes.
+	_, err = store.RotateVirtualKeyValue(ctx, "vk-rotate", "vk-third-value", 0)
+	require.NoError(t, err)
+	stored, err = store.GetVirtualKey(ctx, "vk-rotate")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-third-value", stored.Value.GetValue())
+	assert.False(t, stored.PreviousValue.IsSet())
+	assert.Empty(t, stored.PreviousValueHash)
+	assert.Nil(t, stored.PreviousValueExpiresAt)
+	require.NotNil(t, stored.RotatedAt)
+	assert.False(t, stored.IsActiveValue())
+	assert.Equal(t, map[string]string{"team": "platform"}, stored.Metadata)
+
+	_, err = store.RotateVirtualKeyValue(ctx, "vk-rotate", "vk-third-value", 0)
+	require.Error(t, err, "rotating to the current value is refused")
+	_, err = store.RotateVirtualKeyValue(ctx, "vk-missing", "vk-any-value", 0)
+	assert.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestVirtualKeyHasActivePreviousValue(t *testing.T) {
@@ -7092,6 +7096,22 @@ func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+// TestDeleteMCPClientConfigRunsInTheCallersTransaction checks that a client delete given a
+// transaction is undone with it.
+func TestDeleteMCPClientConfigRunsInTheCallersTransaction(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	require.NoError(t, store.DB().AutoMigrate(&tables.TableMCPPerUserDiscovery{}))
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	undo := errors.New("the caller's own write failed")
+	require.ErrorIs(t, store.DB().Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, store.DeleteMCPClientConfig(ctx, "github-prod", tx))
+		return undo
+	}), undo)
+	_, err := store.GetMCPClientByID(ctx, "github-prod")
+	require.NoError(t, err, "the client is back with the caller's rollback")
+}
+
 // seedCredentialDiscoveries stores clients "notes" (OAuth config "cfg-notes")
 // and "wiki" (OAuth config "cfg-wiki"), the virtual key vk-1, OAuth tokens and
 // header credentials for alice and vk-1 on notes and for alice on wiki, and a
@@ -8066,5 +8086,25 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 	require.NoError(t, runner.Migrate())
 	for _, model := range models {
 		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
+}
+
+func TestUpdateClientConfig_DisableBifrostUserAgentRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	for _, disabled := range []bool{true, false} {
+		err := store.UpdateClientConfig(ctx, &ClientConfig{
+			EnableLogging:           new(true),
+			InitialPoolSize:         100,
+			LogRetentionDays:        30,
+			MaxRequestBodySizeMB:    50,
+			DisableBifrostUserAgent: disabled,
+		})
+		require.NoError(t, err)
+
+		result, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, disabled, result.DisableBifrostUserAgent)
 	}
 }

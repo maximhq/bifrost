@@ -789,6 +789,8 @@
 			"sessionRouting": "Enrutamiento de sesiones",
 			"sessionRoutingHelp": "Envía prompt_cache_key de cada solicitud a los modelos Gemini como session_id. Vertex dirige las solicitudes con el mismo ID de sesión a una misma réplica, para que reutilicen su caché implícita. Actívalo solo si Google habilitó el enrutamiento de sesiones para el proyecto de esta clave.",
 			"cloudflareAccountIdHelp": "La cuenta de Cloudflare que ejecuta Workers AI.",
+			"coreweaveForgeProject": "Proyecto",
+			"coreweaveForgeProjectHelp": "Proyecto de facturación de CoreWeave en formato <team>/<project> (se envía como el encabezado OpenAI-Project). Déjalo vacío para facturar al proyecto \"inference\" de tu equipo predeterminado.",
 			"oauthTab": "OAuth (token generado)",
 			"oauthHelp": "Bifrost solicita un token de acceso al endpoint de tokens, lo envía como bearer, lo guarda en caché por credencial y lo renueva antes de que caduque. Úsalo con servicios ascendentes que emiten tokens de corta duración en lugar de una clave estática.",
 			"oauthGrantType": "Tipo de concesión",
@@ -2449,6 +2451,10 @@
 			"noDescription": "Sin descripción",
 			"migrated": "Migrado",
 			"migratedHint": "Creado a partir de sus reglas de enrutamiento durante la actualización a v3.0.",
+			"migrationNotice": {
+				"title": "Sus reglas de enrutamiento se han trasladado a los enrutadores",
+				"description": "Las reglas de enrutamiento ahora son enrutadores condicionales. Las reglas de enrutamiento con una condición de nivel de complejidad ahora son enrutadores clasificadores. Cada enrutador migrado conserva la prioridad de su regla."
+			},
 			"deleted": "Enrutador eliminado",
 			"deleteTitle": "¿Eliminar {{name}}?",
 			"deleteDescription": "El enrutador deja de tomar solicitudes y se elimina junto con sus modelos y su enrutamiento. Esta acción no se puede deshacer.",
@@ -2530,16 +2536,14 @@
 					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
-					"offTitle": "Este enrutador está desactivado",
-					"offDetail": "Actívalo para que empiece a aceptar las solicitudes que coinciden con su enrutamiento.",
-					"onTitle": "Este enrutador está activado",
+					"offTitle": "Este enrutador está deshabilitado",
+					"offDetail": "No acepta solicitudes mientras está deshabilitado.",
+					"onTitle": "Este enrutador está habilitado",
 					"noTrafficTitle": "No se enruta tráfico aquí",
 					"noTrafficDetail": "Ninguna solicitud coincidió con el enrutamiento de este enrutador en este periodo.",
 					"servingTitle": "Tomando solicitudes",
 					"servingDetail": "Las solicitudes que coinciden con su enrutamiento se clasifican y se envían al modelo de su nivel.",
-					"conditionalServingDetail": "Las solicitudes que coinciden con su enrutamiento se envían a sus destinos según su peso.",
-					"viewRequests": "Ver solicitudes",
-					"turnOn": "Activar"
+					"conditionalServingDetail": "Las solicitudes que coinciden con su enrutamiento se envían a sus destinos según su peso."
 				}
 			},
 			"models": {

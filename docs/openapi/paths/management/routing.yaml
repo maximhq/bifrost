@@ -613,7 +613,7 @@ model-routers:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List model routers
-    description: Returns the model routers, oldest first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.
+    description: Returns the model routers by priority, lowest first; among routers of different scopes that share a priority, the newest comes first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.
     tags:
       - Routing
     parameters:
@@ -703,7 +703,7 @@ model-routers:
       '409':
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -802,7 +802,7 @@ model-routers-by-id:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -841,7 +841,7 @@ model-routers-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -887,7 +887,7 @@ model-router-reset:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -965,7 +965,7 @@ model-router-targets:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -1020,7 +1020,7 @@ model-router-routing:
       '409':
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -1418,7 +1418,7 @@ model-router-phrases:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '500':
-        description: The suggestions named could not be read, the save failed, or the phrases were saved but the router could not be served; a retry saves nothing more and reaches the reload again
+        description: The suggestions named could not be read, the save failed, or the phrases were saved but the router could not be served (error code `saved_not_applied`); a retry saves nothing more and reaches the reload again
         content:
           application/json:
             schema:

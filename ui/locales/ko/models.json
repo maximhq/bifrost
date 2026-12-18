@@ -789,6 +789,8 @@
 			"sessionRouting": "세션 라우팅",
 			"sessionRoutingHelp": "각 요청의 prompt_cache_key를 Gemini 모델에 session_id로 전달합니다. Vertex는 같은 세션 ID의 요청을 동일한 복제본으로 라우팅해 해당 복제본의 암시적 캐시를 재사용합니다. 이 키의 프로젝트에서 Google이 세션 라우팅을 활성화한 경우에만 사용하세요.",
 			"cloudflareAccountIdHelp": "Workers AI를 실행하는 Cloudflare 계정입니다.",
+			"coreweaveForgeProject": "프로젝트",
+			"coreweaveForgeProjectHelp": "<team>/<project> 형식의 CoreWeave 청구 프로젝트입니다(OpenAI-Project 헤더로 전송). 비워 두면 기본 팀의 \"inference\" 프로젝트로 청구됩니다.",
 			"oauthTab": "OAuth (발급된 토큰)",
 			"oauthHelp": "Bifrost가 토큰 엔드포인트에서 액세스 토큰을 요청해 bearer 토큰으로 전송하고, 자격 증명별로 캐시한 뒤 만료 전에 갱신합니다. 고정 키 대신 수명이 짧은 토큰을 발급하는 업스트림에 사용하세요.",
 			"oauthGrantType": "권한 부여 유형",
@@ -2447,6 +2449,10 @@
 			"noDescription": "설명 없음",
 			"migrated": "마이그레이션됨",
 			"migratedHint": "v3.0으로 업그레이드할 때 라우팅 규칙에서 생성되었습니다.",
+			"migrationNotice": {
+				"title": "라우팅 규칙이 라우터로 이전되었습니다",
+				"description": "라우팅 규칙은 이제 조건부 라우터입니다. 복잡도 계층 조건이 있는 라우팅 규칙은 이제 분류기 라우터입니다. 마이그레이션된 각 라우터는 해당 규칙의 우선순위를 유지합니다."
+			},
 			"deleted": "라우터를 삭제했어요",
 			"deleteTitle": "{{name}}을(를) 삭제할까요?",
 			"deleteDescription": "라우터가 더 이상 요청을 맡지 않으며 모델 및 라우팅과 함께 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
@@ -2526,16 +2532,14 @@
 					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
-					"offTitle": "이 라우터는 꺼져 있습니다",
-					"offDetail": "켜면 라우팅과 일치하는 요청을 처리하기 시작합니다.",
-					"onTitle": "이 라우터는 켜져 있습니다",
+					"offTitle": "이 라우터는 비활성화되어 있습니다",
+					"offDetail": "비활성화되어 있는 동안에는 요청을 처리하지 않습니다.",
+					"onTitle": "이 라우터는 활성화되어 있습니다",
 					"noTrafficTitle": "여기로 라우팅된 트래픽이 없습니다",
 					"noTrafficDetail": "이 기간 동안 이 라우터의 라우팅과 일치한 요청이 없습니다.",
 					"servingTitle": "요청을 맡고 있습니다",
 					"servingDetail": "라우팅과 일치하는 요청은 분류되어 해당 티어의 모델로 전송됩니다.",
-					"conditionalServingDetail": "라우팅과 일치하는 요청은 가중치에 따라 대상으로 전송됩니다.",
-					"viewRequests": "요청 보기",
-					"turnOn": "켜기"
+					"conditionalServingDetail": "라우팅과 일치하는 요청은 가중치에 따라 대상으로 전송됩니다."
 				}
 			},
 			"models": {
