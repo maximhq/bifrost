@@ -483,6 +483,22 @@ func TestTierExamplesSkipShippedDefaults(t *testing.T) {
 	}
 }
 
+// A shipped phrase the administrator moved to another tier is theirs: it is an
+// example of the tier it now sits in. One left in its shipped tier is not.
+func TestTierExamplesKeepAShippedPhraseMovedToAnotherTier(t *testing.T) {
+	defaults := map[string][]string{"SIMPLE": {"what does this error say?"}, "MEDIUM": {"add a log line here"}}
+	got := TierExamples([]Phrase{
+		{Tier: "COMPLEX", Text: "What does this error say?"},
+		{Tier: "MEDIUM", Text: "add a log line here"},
+	}, defaults)
+	if !slices.Equal(got["COMPLEX"], []string{"What does this error say?"}) {
+		t.Errorf("complex examples %v, want the moved shipped phrase", got["COMPLEX"])
+	}
+	if len(got["MEDIUM"]) != 0 {
+		t.Errorf("medium examples %v, want none: its phrase is still in its shipped tier", got["MEDIUM"])
+	}
+}
+
 func TestCustomInstructionsCannotBypassLeakFilter(t *testing.T) {
 	rng := rand.New(rand.NewSource(19))
 	llm := &scriptedLLM{answers: map[string][]string{"refund": {
@@ -516,8 +532,11 @@ func TestInstructionsLimitMatchesConfig(t *testing.T) {
 	if MaxTierPromptChars != configstore.MaxComplexitySuggestionsTierPromptChars {
 		t.Fatalf("suggest.MaxTierPromptChars = %d, configstore allows %d", MaxTierPromptChars, configstore.MaxComplexitySuggestionsTierPromptChars)
 	}
-	if MaxTierExamples > configstore.MaxComplexityDecisionExamples {
-		t.Fatalf("suggest.MaxTierExamples = %d, a decision tier allows only %d examples", MaxTierExamples, configstore.MaxComplexityDecisionExamples)
+	// A decision judge's criteria are generated with at most MaxTierExamples
+	// per tier, and once edited are stored where released gateways read them,
+	// which accept no more than their own bound.
+	if MaxTierExamples > configstore.MaxComplexityDecisionReleasedItems {
+		t.Fatalf("suggest.MaxTierExamples = %d, a suggestion judge's criteria allow only %d examples", MaxTierExamples, configstore.MaxComplexityDecisionReleasedItems)
 	}
 }
 

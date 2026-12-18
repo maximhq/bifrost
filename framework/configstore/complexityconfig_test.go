@@ -1321,7 +1321,8 @@ func TestComplexitySuggestionsTierSettings(t *testing.T) {
 	assert.Empty(t, n.Suggestions.Tier.Prompt, "a blank prompt is generated, not sent blank")
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"enabled":true,"tier":{"classifier":"decision","criteria":{"SIMPLE":{"definiton":"x"}}}}`), &cfg), "definiton")
 
-	tooMany := make([]string, MaxComplexityDecisionExamples+1)
+	// A judge's criteria keep the bound released gateways read them with.
+	tooMany := make([]string, MaxComplexityDecisionReleasedItems+1)
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("example %d", i)
 	}
@@ -1330,6 +1331,7 @@ func TestComplexitySuggestionsTierSettings(t *testing.T) {
 		"criteria for an unknown tier":  {Classifier: "decision", Criteria: map[string]ComplexityDecisionTierCriteria{"HARD": {Definition: "x"}}},
 		"criteria without a definition": {Classifier: "decision", Criteria: map[string]ComplexityDecisionTierCriteria{"SIMPLE": {Examples: []string{"hi"}}}},
 		"too many examples":             {Classifier: "decision", Criteria: map[string]ComplexityDecisionTierCriteria{"SIMPLE": {Definition: "x", Examples: tooMany}}},
+		"too many signals":              {Classifier: "decision", Criteria: map[string]ComplexityDecisionTierCriteria{"SIMPLE": {Definition: "x", Signals: tooMany}}},
 		"unknown classifier":            {Classifier: "lexical"},
 		"provider without model":        {Classifier: "llm", Provider: "openai"},
 		"model without provider":        {Classifier: "decision", Model: "gpt-5"},

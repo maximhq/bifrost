@@ -599,6 +599,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_model_router_targets_and_routing"}, run: migrationAddModelRouterTargetsAndRouting},
 	{IDs: []string{"add_model_router_suggestions_tier_columns"}, run: migrationAddModelRouterSuggestionTierColumns},
 	{IDs: []string{"add_model_router_suggestions_embedding_columns"}, run: migrationAddModelRouterSuggestionEmbeddingColumns},
+	{IDs: []string{"add_model_router_decision_extra_criteria_column"}, run: migrationAddModelRouterDecisionExtraCriteriaColumn},
+	{IDs: []string{"add_model_router_suggestions_examples_enabled_column"}, run: migrationAddModelRouterSuggestionsExamplesEnabledColumn},
 	{IDs: []string{"add_mcp_client_server_type_on_slug_column"}, run: migrationAddMCPClientServerTypeOnSlugColumn},
 	{IDs: []string{"add_mcp_client_metadata_url_columns"}, run: migrationAddMCPClientMetadataURLColumns},
 	{IDs: []string{"add_client_config_mcp_openapi_max_spec_mb_column"}, run: migrationAddClientConfigMCPOpenAPIMaxSpecMBColumn},
@@ -14218,10 +14220,52 @@ var modelRouterSuggestionEmbeddingColumns = []string{"SuggestionsEmbeddingProvid
 // migrationAddModelRouterSuggestionEmbeddingColumns adds the suggestions
 // embedding block's columns. A router without them reads as having no
 // embedding block, which is what every router saved before had: only a
-// decision-model router uses one. Two nullable columns, so the change is
-// metadata-only on Postgres and does not rewrite the table.
+// decision-model router uses one.
 func migrationAddModelRouterSuggestionEmbeddingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	migrationName := "add_model_router_suggestions_embedding_columns"
+	return addModelRouterColumns(ctx, db, logger, "add_model_router_suggestions_embedding_columns", modelRouterSuggestionEmbeddingColumns, nil)
+}
+
+// migrationAddModelRouterDecisionExtraCriteriaColumn adds the column a
+// router's decision signals and examples past the released bound are kept in
+// (see splitReleasedDecisionCriteria). Every router saved before held at most
+// that many, so none has any to move.
+func migrationAddModelRouterDecisionExtraCriteriaColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return addModelRouterColumns(ctx, db, logger, "add_model_router_decision_extra_criteria_column", []string{"DecisionExtraCriteriaJSON"},
+		rollbackModelRouterDecisionExtraCriteriaColumn)
+}
+
+// migrationAddModelRouterSuggestionsExamplesEnabledColumn adds the column a
+// decision-model router's suggestions switch is kept in (see
+// modelRouterToTable). Released gateways refused suggestions on one, so no
+// router saved before has it on.
+func migrationAddModelRouterSuggestionsExamplesEnabledColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return addModelRouterColumns(ctx, db, logger, "add_model_router_suggestions_examples_enabled_column", []string{"SuggestionsExamplesEnabled"},
+		rollbackModelRouterSuggestionsExamplesEnabledColumn)
+}
+
+// rollbackModelRouterDecisionExtraCriteriaColumn refuses to undo
+// migrationAddModelRouterDecisionExtraCriteriaColumn. The column is the only
+// home of each router's decision signals and examples past the released
+// bound; dropping it would delete them. The column is additive and older
+// binaries ignore it, reading the bounded criteria they always read.
+func rollbackModelRouterDecisionExtraCriteriaColumn(*gorm.DB) error {
+	return fmt.Errorf("add_model_router_decision_extra_criteria_column is non-rollbackable: dropping decision_extra_criteria_json would delete every router's decision signals and examples past the released bound; the column is additive and older binaries safely ignore it")
+}
+
+// rollbackModelRouterSuggestionsExamplesEnabledColumn refuses to undo
+// migrationAddModelRouterSuggestionsExamplesEnabledColumn. The column holds
+// whether a decision-model router's suggestions are on; dropping it would
+// turn them off on every such router. The column is additive and older
+// binaries ignore it.
+func rollbackModelRouterSuggestionsExamplesEnabledColumn(*gorm.DB) error {
+	return fmt.Errorf("add_model_router_suggestions_examples_enabled_column is non-rollbackable: dropping suggestions_examples_enabled would turn off every decision-model router's suggestions; the column is additive and older binaries safely ignore it")
+}
+
+// addModelRouterColumns runs one migration adding nullable model_routers
+// columns, each only if missing. Its rollback is the one given, or with none
+// drops the columns. Nullable columns make the change metadata-only on
+// Postgres, so the table is not rewritten.
+func addModelRouterColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger, migrationName string, columns []string, rollback func(*gorm.DB) error) error {
 	logger.Info("[configstore] starting migration %s", migrationName)
 	defer logger.Info("[configstore] finished migration %s", migrationName)
 	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
@@ -14231,7 +14275,7 @@ func migrationAddModelRouterSuggestionEmbeddingColumns(ctx context.Context, db *
 			if err := setMigrationLockTimeout(tx); err != nil {
 				return err
 			}
-			for _, column := range modelRouterSuggestionEmbeddingColumns {
+			for _, column := range columns {
 				if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, column); err != nil {
 					return fmt.Errorf("add %s column to model_routers: %w", column, err)
 				}
@@ -14239,8 +14283,11 @@ func migrationAddModelRouterSuggestionEmbeddingColumns(ctx context.Context, db *
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
+			if rollback != nil {
+				return rollback(tx)
+			}
 			tx = tx.WithContext(ctx)
-			for _, column := range modelRouterSuggestionEmbeddingColumns {
+			for _, column := range columns {
 				if err := dropColumnIfExists(tx, logger, &tables.TableModelRouter{}, column); err != nil {
 					return fmt.Errorf("drop %s column from model_routers: %w", column, err)
 				}

@@ -29,6 +29,7 @@ import {
 	DEFAULT_DECISION_CONFIG,
 	MAX_DECISION_CRITERIA_ITEM_CHARACTERS,
 	MAX_DECISION_EXAMPLES,
+	MAX_DECISION_RELEASED_ITEMS,
 	MAX_DECISION_SIGNALS,
 	MAX_DECISION_PREVIOUS_MESSAGE_COUNT,
 	MAX_LLM_MESSAGE_HISTORY,
@@ -955,7 +956,32 @@ describe("Decision classification guidance", () => {
 		}
 	});
 
-	test("bounds examples at 60 and signals at 12 per tier", () => {
+	test("holds a suggestion judge's criteria to 12 signals and examples per tier", () => {
+		const base = decisionValues(decisionGuidanceFormValues(undefined, DECISION_DEFAULTS));
+		const judge = (n: number) =>
+			analyzerConfigSchema.safeParse({
+				...base,
+				suggestions: {
+					...base.suggestions,
+					tier_classifier: "decision" as const,
+					tier_criteria: {
+						...base.suggestions.tier_criteria,
+						SIMPLE: { definition: "x", signals: [], examples: Array.from({ length: n }, (_, i) => `example ${i}`) },
+						MEDIUM: { definition: "x", signals: Array.from({ length: n }, (_, i) => `signal ${i}`), examples: [] },
+					},
+				},
+			});
+		expect(judge(MAX_DECISION_RELEASED_ITEMS).success).toBe(true);
+		const over = judge(MAX_DECISION_RELEASED_ITEMS + 1);
+		expect(over.success).toBe(false);
+		if (!over.success) {
+			const paths = over.error.issues.map((issue) => issue.path.join("."));
+			expect(paths).toContain("suggestions.tier_criteria.SIMPLE.examples");
+			expect(paths).toContain("suggestions.tier_criteria.MEDIUM.signals");
+		}
+	});
+
+	test("bounds examples at 60 and signals at 30 per tier", () => {
 		const seeded = decisionGuidanceFormValues(undefined, DECISION_DEFAULTS);
 		const items = (n: number, prefix: string) => Array.from({ length: n }, (_, i) => `${prefix} ${i}`);
 		const withMedium = (signals: string[], examples: string[]) =>
@@ -963,7 +989,7 @@ describe("Decision classification guidance", () => {
 				decisionValues({ ...seeded, criteria: { ...seeded.criteria, MEDIUM: { ...seeded.criteria.MEDIUM, signals, examples } } }),
 			);
 		expect(MAX_DECISION_EXAMPLES).toBe(60);
-		expect(MAX_DECISION_SIGNALS).toBe(12);
+		expect(MAX_DECISION_SIGNALS).toBe(30);
 		expect(withMedium(items(MAX_DECISION_SIGNALS, "signal"), items(MAX_DECISION_EXAMPLES, "example")).success).toBe(true);
 		for (const [signals, examples, path] of [
 			[items(MAX_DECISION_SIGNALS, "signal"), items(MAX_DECISION_EXAMPLES + 1, "example"), "decision.criteria.MEDIUM.examples"],
@@ -1006,7 +1032,7 @@ describe("Decision classification guidance", () => {
 
 	test("rejects guidance past the gateway's size bounds", () => {
 		const seeded = decisionGuidanceFormValues(undefined, DECISION_DEFAULTS);
-		const tooMany = Array.from({ length: 13 }, (_, i) => `signal ${i}`);
+		const tooMany = Array.from({ length: MAX_DECISION_SIGNALS + 1 }, (_, i) => `signal ${i}`);
 		expect(
 			analyzerConfigSchema.safeParse(
 				decisionValues({
@@ -1314,6 +1340,30 @@ describe("a model router's classifier form", () => {
 		expect(invalid(withFallback)).toEqual(["llm.model", "llm.provider"]);
 		expect(invalid({ ...withFallback, llm: { ...base.llm, provider: "openai" } })).toEqual(["llm.model"]);
 		expect(invalid({ ...withFallback, llm: llmModel })).toEqual([]);
+	});
+
+	// A semantic fallback is only the semantic classifier's: its fields are
+	// shown only while that is the classifier. One left set after another is
+	// chosen does not put the block it names in use, so that block's hidden
+	// fields do not block the save, and it is not sent.
+	test("a fallback left set counts only while the semantic classifier is chosen", () => {
+		const llmFallback = { ...embedding, fallback: "llm" as const };
+		expect
+			.soft(invalid({ ...base, classifier: "decision", semantic: llmFallback }), "the decision model with a stale llm fallback")
+			.toEqual([]);
+		// The gateway refuses an llm fallback without an llm block on any
+		// classifier, so one with no model is sent as none; with one, as it is.
+		const stale = { ...base, classifier: "decision" as const, semantic: llmFallback };
+		expect.soft(toAnalyzerPayload(stale).semantic?.fallback, "sent without its missing llm").toBe("none");
+		expect.soft(toAnalyzerPayload({ ...stale, llm: llmModel }).semantic?.fallback, "kept with its llm").toBe("llm");
+		const unpicked = { ...base.decision, provider: "", model: "" };
+		const decisionFallback = { ...embedding, fallback: "decision" as const };
+		expect
+			.soft(invalid({ ...base, classifier: "semantic", semantic: decisionFallback, decision: unpicked }), "precondition")
+			.not.toEqual([]);
+		const llm = { ...base, classifier: "llm" as const, llm: llmModel, semantic: decisionFallback, decision: unpicked };
+		expect.soft(invalid(llm), "the llm with a stale decision fallback").toEqual([]);
+		expect.soft(toAnalyzerPayload(llm).decision, "nor is the block sent").toBeUndefined();
 	});
 
 	test("an llm left half picked does not block the save while the llm is not in use", () => {

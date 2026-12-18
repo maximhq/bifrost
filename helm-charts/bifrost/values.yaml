@@ -2106,8 +2106,8 @@ bifrost:
   #     #   criteria:                    # Optional: per-tier overrides; tiers are SIMPLE, MEDIUM, COMPLEX
   #     #     COMPLEX:
   #     #       definition: "..."        # Replaces the shipped definition of this tier (max 500 chars)
-  #     #       signals: ["..."]         # Replaces the shipped signals (max 12 items, 300 chars each)
-  #     #       examples: ["..."]        # Replaces the shipped examples (same limits)
+  #     #       signals: ["..."]         # Replaces the shipped signals (max 30 items, 300 chars each)
+  #     #       examples: ["..."]        # Replaces the shipped examples (max 60 items, 300 chars each)
   #     # llm:                           # Chat-completion classifier: primary with classifier "llm", or semantic's fallback "llm"
   #     #   provider: "openai"           # Provider used for the classification chat completion (must have an enabled key in bifrost.providers)
   #     #   model: "gpt-4o-mini"         # Small, fast chat model: every classification waits on one completion from it
