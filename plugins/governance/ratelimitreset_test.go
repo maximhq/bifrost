@@ -255,7 +255,7 @@ func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 // GetCalendarPeriodStart has no calendar boundary and returns now. The reset
 // target is then "due" again immediately after every reset, so the
 // reset-then-recheck loop in BumpRateLimitUsage never reaches its exit
-// condition and pins one postHookWorker goroutine per request at 100% CPU
+// condition and pins one usage goroutine per request at 100% CPU
 // on nanosecond-resolution clocks (Linux). This test asserts the exit
 // condition directly, which is deterministic on every platform: after one
 // reset, the reset target must no longer be due.

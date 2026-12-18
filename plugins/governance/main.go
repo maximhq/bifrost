@@ -1201,19 +1201,22 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		sessionContinuation := isLiveSessionContinuation(ctx)
 		requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
 
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			// Recover so a billing panic (e.g. an unexpected nil deref) can never
-			// crash the process and lose in-memory counters.
-			defer func() {
-				if r := recover(); r != nil {
-					p.logger.Error("recovered from panic in governance postHookWorker: %v", r)
-				}
+		// Measure here, while core still holds off: once this hook returns, core goes on updating
+		// the response (routing fields, fallback identity, an MCP agent's summed usage), so a
+		// goroutine reading it would race those writes and could bill values meant for the caller.
+		if usageUpdate := p.usageUpdate(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, routingMetadata); usageUpdate != nil {
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				// A panic here cannot reach core's recover, so it would take down the process.
+				defer func() {
+					if r := recover(); r != nil {
+						p.logger.Error("recovered from panic in governance usage update: %v", r)
+					}
+				}()
+				p.tracker.UpdateUsage(p.ctx, usageUpdate)
 			}()
-			// Use the requested model for usage tracking
-			p.postHookWorker(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, routingMetadata)
-		}()
+		}
 	}
 
 	return result, err, nil
@@ -1618,24 +1621,16 @@ func responsesUsageTokens(usage *schemas.ResponsesResponseUsage) (gross, cachedR
 	return usage.TotalTokens, cachedRead
 }
 
-// postHookWorker is a worker function that processes the response and updates usage tracking
-// It is used to avoid blocking the main thread when updating usage tracking
-// Handles both cases: with virtual key and without virtual key (empty string)
-// When virtualKey is empty, the tracker will only update provider-level and model-level usage
-// Parameters:
-//   - result: The Bifrost response to be processed
-//   - provider: The provider of the request
-//   - model: The model of the request
-//   - requestType: The type of the request
-//   - virtualKey: The raw virtual key token of the request (empty string if not present)
-//   - selectedKeyID: The selected provider key ID used for scoped pricing overrides
-//   - requestID: The request ID
-//   - isCacheRead: Whether the request is a cache read
-//   - isBatch: Whether the request is a batch request
-//   - isFinalChunk: Whether the request is the final chunk
-//   - skipRequestCount: Whether this is a session continuation that must not count as a request
-//   - pricingScopes: Prebuilt pricing lookup scopes using governance VK ID (nil if not applicable)
-func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
+// usageUpdate measures what one attempt spent: its cost and tokens, read from the result or the
+// error. Nil for a stream chunk before the final one, which bills nothing, and after a billing
+// panic (an unexpected nil deref, say), which is logged rather than failing the request.
+func (p *GovernancePlugin) usageUpdate(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) (update *UsageUpdate) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.logger.Error("recovered from panic in governance usage measurement: %v", r)
+			update = nil
+		}
+	}()
 	success := responseSucceeded(result)
 	billedReason := "success"
 
@@ -1681,8 +1676,7 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			}
 		}
 
-		// Create usage update for tracker (business logic)
-		usageUpdate := &UsageUpdate{
+		return &UsageUpdate{
 			RequestStartedAt: requestStartedAt,
 			Success:          success,
 			TokensUsed:       int64(tokensUsed),
@@ -1700,11 +1694,8 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			Budgets:          budgets,
 			RateLimits:       rateLimits,
 		}
-
-		// Queue usage update asynchronously using tracker
-		// UpdateUsage handles empty virtual keys gracefully by only updating provider-level and model-level usage
-		p.tracker.UpdateUsage(p.ctx, usageUpdate)
 	}
+	return nil
 }
 
 // GetGovernanceStore returns the governance store
