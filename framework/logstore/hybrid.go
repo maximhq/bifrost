@@ -1951,6 +1951,73 @@ func (h *HybridLogStore) DeleteLogsBatch(ctx context.Context, cutoff time.Time, 
 	return h.inner.DeleteLogsBatch(ctx, cutoff, batchSize)
 }
 
+// PauseMatViews forwards to the inner store, which owns the materialized views, and pauses nothing when it has none.
+func (h *HybridLogStore) PauseMatViews(ctx context.Context) func() {
+	if inner, ok := h.inner.(interface{ PauseMatViews(context.Context) func() }); ok {
+		return inner.PauseMatViews(ctx)
+	}
+	return func() {}
+}
+
+// The usage sync's split read goes to the inner store, which holds every attributed row. A store that cannot
+// split it answers ErrUsageCutUnsupported, and the caller reads everything at once.
+
+// CheckUsageIndexes forwards to the inner store.
+func (h *HybridLogStore) CheckUsageIndexes(ctx context.Context) error {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.CheckUsageIndexes(ctx)
+	}
+	return ErrUsageCutUnsupported
+}
+
+// GetUsageCut forwards to the inner store.
+func (h *HybridLogStore) GetUsageCut(ctx context.Context) (*UsageCut, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.GetUsageCut(ctx)
+	}
+	return nil, ErrUsageCutUnsupported
+}
+
+// WaitUsageCut forwards to the inner store.
+func (h *HybridLogStore) WaitUsageCut(ctx context.Context, cut *UsageCut) error {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.WaitUsageCut(ctx, cut)
+	}
+	return ErrUsageCutUnsupported
+}
+
+// ReadUsageRows forwards to the inner store.
+func (h *HybridLogStore) ReadUsageRows(ctx context.Context, table string, after, upTo int64, since time.Time) ([]UsageRow, int64, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.ReadUsageRows(ctx, table, after, upTo, since)
+	}
+	return nil, 0, ErrUsageCutUnsupported
+}
+
+// ReadUnnumberedUsageRows forwards to the inner store.
+func (h *HybridLogStore) ReadUnnumberedUsageRows(ctx context.Context, table string, since time.Time, after UsageRowKey) ([]UsageRow, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.ReadUnnumberedUsageRows(ctx, table, since, after)
+	}
+	return nil, ErrUsageCutUnsupported
+}
+
+// ReadUsageRowsByID forwards to the inner store.
+func (h *HybridLogStore) ReadUsageRowsByID(ctx context.Context, table string, ids []string) ([]UsageRow, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.ReadUsageRowsByID(ctx, table, ids)
+	}
+	return nil, ErrUsageCutUnsupported
+}
+
+// CountUsageRows forwards to the inner store.
+func (h *HybridLogStore) CountUsageRows(ctx context.Context, table string, since time.Time) (int64, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.CountUsageRows(ctx, table, since)
+	}
+	return 0, ErrUsageCutUnsupported
+}
+
 // RetentionInterval forwards to the inner store.
 func (h *HybridLogStore) RetentionInterval() time.Duration {
 	return h.inner.RetentionInterval()

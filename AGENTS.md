@@ -569,6 +569,10 @@ Rules that follow from the implementation:
 
 Tests to extend, never duplicate: Go sets the prefix with `lib.SetBasePath("/bifrost")` plus `t.Cleanup(func() { lib.SetBasePath("") })` (`lib/basepath_test.go`, `handlers/middlewares_test.go`, `handlers/mcp_test.go`); UI vitest stubs `window.__BIFROST_BASE_PATH__` (`ui/lib/utils/basePath.test.ts`, `port.test.ts`); E2E has its own worker started with `--base-path` under `tests/e2e/features/base-path/`, where every self URL the dashboard shows is asserted against `basePathOf(testInfo)`. A new self URL ships with a case in each layer it touches.
 
+### 21. Every Logs Table Has an `inc_number` Column and Index
+
+Every `framework/logstore` table that holds log rows (`logs`, `mcp_tool_logs`, `agent_logs`, `relay_logs`, any new `*_logs`) needs a nullable `inc_number` column fed by its own `<table>_inc_number_seq` sequence, and a btree index on it in `performanceIndexes`, both added when the table is created. Use `incNumberStep`: one migration step per table, so each table's lock is held briefly. The usage sync reads rows by `inc_number` ranges, and without the index each range read scans the whole table.
+
 ---
 
 ## Warp Tools Cover Every Logs Filter
