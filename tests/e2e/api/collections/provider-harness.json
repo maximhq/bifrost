@@ -447,6 +447,11 @@
       "type": "string"
     },
     {
+      "key": "bedrockHaikuModel",
+      "value": "global.anthropic.claude-haiku-5-5",
+      "type": "string"
+    },
+    {
       "key": "bedrockOpenaiModel",
       "value": "openai.gpt-5.6-sol",
       "type": "string"
@@ -352781,7 +352786,7 @@
     },
     {
       "name": "352. Bedrock Invoke Route Anthropic-Native Document Blocks (#9308)",
-      "description": "Regression for #9308. The Bedrock InvokeModel route (POST /bedrock/model/{modelId}/invoke and /invoke-with-response-stream) accepts Claude's native Anthropic Messages body, and BedrockContentBlock.UnmarshalJSON normalizes Anthropic-shaped blocks into Converse fields. It had no \"document\" case, so a {\"type\":\"document\"} block decoded to an empty block and was dropped with HTTP 200 (the model answered as if nothing was attached). A document nested in tool_result.content was lost a second time when the Converse tool result was flattened to its text. Decode errors on this ingress were also swallowed, so a block that could not be decoded emptied its message instead of failing the request. Cases 1-2 pin a text-source document on the non-streaming and streaming routes (the model must see the secret word), case 3 pins a document inside a tool_result, cases 4-5 pin a url source (the gateway fetches it, as it does for every other Bedrock file_url, and the model must see its content; the document is tests/e2e/api/fixtures/cowork-marker-inline.pdf pinned at the transports/v2.6.0 tag, whose only text is the marker indigo-418, absent from the title, URL and question, so the model can name it only from the fetched bytes), and cases 6-7 pin that a url scheme Bifrost cannot fetch (ftp) fails with a 4xx on both routes instead of being dropped.",
+      "description": "Regression for #9308. The Bedrock InvokeModel route (POST /bedrock/model/{modelId}/invoke and /invoke-with-response-stream) accepts Claude's native Anthropic Messages body, and BedrockContentBlock.UnmarshalJSON normalizes Anthropic-shaped blocks into Converse fields. It had no \"document\" case, so a {\"type\":\"document\"} block decoded to an empty block and was dropped with HTTP 200 (the model answered as if nothing was attached). A document nested in tool_result.content was lost a second time when the Converse tool result was flattened to its text. Decode errors on this ingress were also swallowed, so a block that could not be decoded emptied its message instead of failing the request. Cases 1-2 pin a text-source document on the non-streaming and streaming routes (the model must see the secret word), case 3 pins a document inside a tool_result, cases 4-5 pin a url source (the gateway fetches it, as it does for every other Bedrock file_url, and the model must see its content; the document is tests/e2e/api/fixtures/cowork-marker-inline.pdf pinned at the transports/v2.6.0 tag, whose only text is the marker indigo-418, absent from the title, URL and question, so the model can name it only from the fetched bytes), and cases 6-7 pin that a url scheme Bifrost cannot fetch (ftp) fails with a 4xx on both routes instead of being dropped. Case 9 pins that a long document title is normalized to a name Bedrock accepts on the non-streaming invoke route (the model must still see the secret word), and case 10 pins that citations enabled on an Anthropic-shaped document are honored on the Converse route (the response carries documentChar citations).",
       "item": [
         {
           "name": "Bedrock invoke: Anthropic-native document block reaches the model (Haiku 4.5) - #9308",
@@ -353159,6 +353164,100 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "Bedrock InvokeModel: direct Anthropic shape with document block and normalized long title - #9308",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock InvokeModel keeps the Anthropic document block', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); var j = pm.response.json(); var text = (j.content || []).map(function (b) { return b.text || ''; }).join(' '); pm.expect(text.toUpperCase(), 'document block was dropped before reaching Bedrock: ' + pm.response.text()).to.include('PINEAPPLE'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"title\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_report.pdf!\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"The secret word is PINEAPPLE.\"}},{\"type\":\"text\",\"text\":\"What is the secret word in the attached document? Answer with that one word.\"}]}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockModel}}/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "{{bedrockModel}}",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock Converse: Anthropic-shaped document with citations enabled (Anthropic-shaped document citation flag) - #9308",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock Converse returned HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = pm.response.json(), text = '', citations = [];",
+                  "(((j.output || {}).message || {}).content || []).forEach(function (b) {",
+                  "  if (b.citationsContent) {",
+                  "    (b.citationsContent.content || []).forEach(function (x) { text += x.text || ''; });",
+                  "    (b.citationsContent.citations || []).forEach(function (x) { if (x.location && x.location.documentChar) { citations.push(x.location.documentChar); } });",
+                  "  }",
+                  "});",
+                  "pm.test('document citations preserve source locations', function () {",
+                  "  pm.expect(citations.length, pm.response.text()).to.be.above(0);",
+                  "  citations.forEach(function (a) {",
+                  "    pm.expect(a.documentIndex).to.eql(0);",
+                  "    pm.expect(a.start).to.be.at.least(0);",
+                  "    pm.expect(a.end).to.be.above(a.start);",
+                  "  });",
+                  "});",
+                  "pm.test('generated answer survives citation conversion', function () { pm.expect(text, pm.response.text()).to.match(/4\\.2/); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"document\",\n          \"title\": \"pack\",\n          \"source\": {\n            \"type\": \"text\",\n            \"media_type\": \"text/plain\",\n            \"data\": \"The board approved the 2026 budget of $4.2M.\"\n          },\n          \"citations\": {\n            \"enabled\": true\n          }\n        },\n        {\n          \"text\": \"What budget was approved? Respond in one short sentence and cite the supporting document.\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 128\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"disabled\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockHaikuModel}}/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "{{bedrockHaikuModel}}",
+                "converse"
+              ]
+            }
+          }
         }
       ]
     },
@@ -380971,6 +381070,130 @@
               ]
             }
           }
+        }
+      ]
+    },
+    {
+      "name": "595. Virtual key model listing pages past pages it filters to empty (list-models-vk-paging) (PR #10275)",
+      "description": "The unscoped GET /v1/models walks each provider's listing 1,000 rows a page, and governance filters every page to the models the virtual key allows after the provider has paginated it. The walk used to stop at the first page that came back empty, so a key whose allowed models sit past row 1,000 got an empty or truncated listing, although the page still carried a next_page_token. The case walks the provider-scoped huggingface listing (the largest catalog in the integration profile, as in folder 262), creates a virtual key whose huggingface allowlist names only the last model of that listing, lists the unscoped /v1/models with the key, and asserts the listing is exactly that model. It fails on a gateway that stops at an empty filtered page and passes with PR #10275.",
+      "item": [
+        {
+          "name": "/v1/models - virtual key allowing one huggingface model past row 1,000 lists it - huggingface - #10275",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "// ---- in-script management calls ----",
+                  "// Walk the provider-scoped huggingface listing (1,000 rows a page, the size the aggregate walks",
+                  "// each provider with), pick its last model, and create a virtual key whose huggingface allowlist",
+                  "// names only that model. Every earlier page of the unscoped listing then filters to empty.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var run = 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.unset('listPagingVkId');",
+                  "pm.collectionVariables.unset('listPagingVkValue');",
+                  "pm.collectionVariables.unset('listPagingModel');",
+                  "var scoped = [];",
+                  "var pages = 0;",
+                  "function fail(msg) { pm.test('setup: ' + msg, function () { pm.expect.fail(msg); }); }",
+                  "function createKey() {",
+                  "  if (scoped.length <= 1000) { return fail('scoped huggingface listing has ' + scoped.length + ' rows; the case needs more than one 1,000-row page'); }",
+                  "  var id = scoped[scoped.length - 1];",
+                  "  var model = id.indexOf('huggingface/') === 0 ? id.slice('huggingface/'.length) : id;",
+                  "  pm.collectionVariables.set('listPagingModel', 'huggingface/' + model);",
+                  "  pm.sendRequest({",
+                  "    url: BASE + '/api/governance/virtual-keys',",
+                  "    method: 'POST',",
+                  "    header: { 'Content-Type': 'application/json' },",
+                  "    body: { mode: 'raw', raw: JSON.stringify({",
+                  "      name: 'harness-list-paging-' + run,",
+                  "      provider_configs: [{ provider: 'huggingface', allowed_models: [model], key_ids: ['*'] }]",
+                  "    }) }",
+                  "  }, function (err, res) {",
+                  "    var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "    var vk = (j || {}).virtual_key || {};",
+                  "    var value = (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value;",
+                  "    pm.test('setup: virtual key allowing one huggingface model from row ' + scoped.length + ' created', function () {",
+                  "      pm.expect(err, String(err)).to.not.be.ok;",
+                  "      pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200);",
+                  "      pm.expect(value, res ? res.text() : 'no response').to.be.a('string').and.not.empty;",
+                  "    });",
+                  "    pm.collectionVariables.set('listPagingVkId', vk.id || '');",
+                  "    pm.collectionVariables.set('listPagingVkValue', value || '');",
+                  "  });",
+                  "}",
+                  "function walk(token) {",
+                  "  var url = BASE + '/v1/models?provider=huggingface&page_size=1000' + (token ? '&page_token=' + encodeURIComponent(token) : '');",
+                  "  pm.sendRequest({ url: url, method: 'GET' }, function (err, res) {",
+                  "    if (err) { return fail('scoped listing request error: ' + err); }",
+                  "    if (res.code !== 200) { return fail('scoped page ' + (pages + 1) + ' returned ' + res.code + ': ' + res.text().slice(0, 2000)); }",
+                  "    pages++;",
+                  "    var body = res.json();",
+                  "    (body.data || []).forEach(function (m) { scoped.push(m.id); });",
+                  "    if (body.next_page_token) {",
+                  "      if (pages < 20) { return walk(body.next_page_token); }",
+                  "      return fail('scoped listing still had a next_page_token after ' + pages + ' pages');",
+                  "    }",
+                  "    createKey();",
+                  "  });",
+                  "}",
+                  "walk('');"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var vkId = pm.collectionVariables.get('listPagingVkId');",
+                  "var model = pm.collectionVariables.get('listPagingModel');",
+                  "try {",
+                  "  pm.test('unscoped /v1/models with the virtual key answers 200', function () {",
+                  "    pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  });",
+                  "  pm.test('the allowed model past the first 1,000 rows is listed, and nothing else', function () {",
+                  "    pm.expect(model, 'setup did not pick a model').to.be.a('string').and.not.empty;",
+                  "    var data = pm.response.json().data;",
+                  "    pm.expect(data, 'data is not an array: ' + pm.response.text().slice(0, 2000)).to.be.an('array');",
+                  "    var ids = data.map(function (m) { return m && m.id; });",
+                  "    pm.expect(ids, 'listed: ' + JSON.stringify(ids.slice(0, 20))).to.eql([model]);",
+                  "  });",
+                  "} finally {",
+                  "  // Reused gateways and persistent config stores would otherwise keep the key.",
+                  "  if (vkId) {",
+                  "    pm.sendRequest({ url: BASE + '/api/governance/virtual-keys/' + encodeURIComponent(vkId), method: 'DELETE' }, function (err, res) {",
+                  "      // A failed cleanup is logged, never a failure of the listing case itself.",
+                  "      if (err || !res || res.code !== 200) { console.error('[CLEANUP ERROR] virtual key ' + vkId + ' not deleted: ' + (res ? res.code + ' ' + res.text() : String(err))); }",
+                  "    });",
+                  "  }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{listPagingVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ]
+            }
+          },
+          "response": []
         }
       ]
     },
