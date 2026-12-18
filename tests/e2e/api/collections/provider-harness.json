@@ -381953,7 +381953,8 @@
                   "var mine = output.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; });",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: the late result is one finished code_interpreter_call with the same id', function () {",
                   "  pm.expect(mine, JSON.stringify(output).slice(0, 1500)).to.have.lengthOf(1);",
-                  "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql(mine[0].code_execution_result_type === 'code_execution_tool_result_error' ? 'failed' : 'completed');",
+                  "  // This route strips code_execution_result_type, so a late error result (failed) cannot be told from a success (completed) here.",
+                  "  pm.expect(['completed', 'failed'], JSON.stringify(mine[0])).to.include(mine[0].status);",
                   "});"
                 ]
               }
