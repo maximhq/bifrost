@@ -385,7 +385,7 @@ Emitted for MCP (Model Context Protocol) tool calls executed through Bifrost:
 |--------|------|-------------|
 | `bifrost_mcp_client_operation_duration_seconds` | Histogram | Duration of an MCP tool call, observed by Bifrost (the MCP client). `_count` is call volume; a non-empty `error_type` marks failures. |
 
-Labels: `mcp_client` (server label), `mcp_tool_name`, `mcp_method` (`tools/call`), `error_type` (`auth_required` / `_OTHER` on failure, empty on success), plus the governance labels `virtual_key_id`/`virtual_key_name`, `team_id`/`team_name`, `customer_id`/`customer_name`, `business_unit_id`/`business_unit_name`, `project_id`/`project_name`, and any custom labels. Only tool executions are recorded (lifecycle `ping`/`list_tools` and codemode tools are skipped); provider/model and `network_transport` are not labels here.
+Labels: `mcp_client` (server label), `mcp_tool_name`, `mcp_method` (`tools/call`), `error_type` (`auth_required` / `_OTHER` on failure, empty on success), plus the governance labels `virtual_key_id`/`virtual_key_name` (only with [Virtual Key Labels](#virtual-key-labels) on), `team_id`/`team_name`, `customer_id`/`customer_name`, `business_unit_id`/`business_unit_name`, `project_id`/`project_name`, and any custom labels. Only tool executions are recorded (lifecycle `ping`/`list_tools` and codemode tools are skipped); provider/model and `network_transport` are not labels here.
 
 ### Default Labels
 
@@ -396,7 +396,6 @@ Most request-level Bifrost LLM metrics include these labels (the `bifrost_key_ro
 - `alias` - Alias resolved to this model (empty if none)
 - `method` - Request type (chat, completion, embedding, etc.)
 - `app` - Calling client classified from the User-Agent (`Claude Code`, `Cursor`, `Codex CLI`, `Cline`, `Windsurf`, ..., `API`, or `Other`); empty when no User-Agent was sent
-- `virtual_key_id` / `virtual_key_name` - Virtual key identifiers
 - `routing_engine_used` - Comma-separated list of routing engines that contributed to the decision (e.g. `governance`, `model-router`, `loadbalancing`, `model-catalog`, `core`). `core` is emitted when the Bifrost orchestrator itself makes a routing decision — fallback transitions or retry transitions.
 - `model_router_id` / `model_router_name` - [Router](/features/routers) that took the request (empty when none did)
 - `complexity_tier` - Complexity tier used for routing (`SIMPLE` / `MEDIUM` / `COMPLEX`); empty when no [classifier router](/features/routers#classifier-routers) classified the request
@@ -406,6 +405,8 @@ Most request-level Bifrost LLM metrics include these labels (the `bifrost_key_ro
 - `team_id` / `team_name` - Team identifiers (empty when governance is not used)
 - `customer_id` / `customer_name` - Customer identifiers (empty when governance is not used)
 - `project_id` / `project_name` - Project the request was scoped to (empty when the request named no project). A request is scoped to at most one project, so these stay singular where team and customer identifiers can fan out
+
+`virtual_key_id` / `virtual_key_name` are **not** included by default. See [Virtual Key Labels](#virtual-key-labels).
 
 `user_id` / `user_name` are **not** included by default — see [User Labels](#user-labels).
 
@@ -437,6 +438,32 @@ Enable them with the telemetry plugin's `user_labels_enabled` config field, or t
 
 <Note>
   Values are populated by the enterprise auth middleware that resolves the calling user. On an OSS build with no user resolution, the labels are present but empty.
+</Note>
+
+### Virtual Key Labels
+
+`virtual_key_id` and `virtual_key_name` identify the virtual key that made a request. They are **off by default** on Prometheus metrics, because every virtual key adds its own series, which raises Prometheus memory use and scrape size. With them off, metrics are still broken down by provider, model, team, customer, business unit and project.
+
+Enable them with the telemetry plugin's `virtual_key_labels_enabled` config field, or toggle **Virtual key labels** on the **Observability → Prometheus** page in the UI. The setting applies to the LLM metrics and to the MCP, A2A and relay metrics. A custom label named `virtual_key_id` or `virtual_key_name` is ignored either way.
+
+```json
+{
+  "plugins": [
+    {
+      "name": "telemetry",
+      "enabled": true,
+      "config": {
+        "virtual_key_labels_enabled": true
+      }
+    }
+  ]
+}
+```
+
+In the Helm chart, set `bifrost.plugins.telemetry.config.virtual_key_labels_enabled`.
+
+<Note>
+  On upgrade, a gateway whose config store already holds virtual keys has `virtual_key_labels_enabled: true` written to its stored telemetry config, so existing dashboards keep their labels. A value that is already stored is left as it is. Gateways without a config store are not migrated. If you manage the telemetry plugin in `config.json`, set `virtual_key_labels_enabled: true` in that entry to keep the labels, because the `config.json` entry can replace the stored config, including the migrated value. Changing the setting reloads the plugin, which restarts its counters.
 </Note>
 
 ### Key Rotation Events <sup>v1.5.0-prerelease4+</sup>
