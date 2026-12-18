@@ -158,14 +158,14 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 
 	// Generate compact Python signatures
 	fileContent := generateCompactSignatures(matchedClientName, matchedTools, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
-	lines := strings.Split(fileContent, "\n")
-	totalLines := len(lines)
+	// Drop trailing newlines so the counted lines are exactly the lines returned:
+	// count the visible lines, then add one for the header itself.
+	fileContent = strings.TrimRight(fileContent, "\n")
+	totalLines := strings.Count(fileContent, "\n") + 2
 
 	// Prepend total lines info so LLM knows the file size upfront
-	fileContent = fmt.Sprintf("# Total lines: %d (this is the complete file, no need to paginate)\n%s", totalLines+1, fileContent)
-	// Recalculate lines after prepending
-	lines = strings.Split(fileContent, "\n")
-	totalLines = len(lines)
+	fileContent = fmt.Sprintf("# Total lines: %d (complete)\n%s", totalLines, fileContent)
+	lines := strings.Split(fileContent, "\n")
 
 	// Handle line slicing if provided
 	var startLine, endLine *int
@@ -209,10 +209,16 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 
 		// Slice lines (convert to 0-based indexing)
 		selectedLines := lines[start-1 : end]
+		if start == 1 {
+			// The "(complete)" header would tell the caller to stop paginating
+			// although only part of the file was returned, so a slice that
+			// includes line 1 names its range instead.
+			selectedLines = append([]string{fmt.Sprintf("# Lines %d-%d of %d", start, end, totalLines)}, selectedLines[1:]...)
+		}
 		fileContent = strings.Join(selectedLines, "\n")
 	}
 
-	return createToolResponseMessage(toolCall, fileContent, false), nil
+	return createToolResponseMessage(toolCall, fencedText(fileContent, "python"), false), nil
 }
 
 // serverNames returns the names of the servers in toolsPerClient that expose tools, in no

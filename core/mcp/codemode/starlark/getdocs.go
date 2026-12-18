@@ -127,7 +127,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// Generate detailed documentation using generateTypeDefinitions
 	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 
-	return createToolResponseMessage(toolCall, docContent, false), nil
+	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(docContent, "\n"), "python"), false), nil
 }
 
 // findToolReference returns the tool in tools that toolName refers to, or nil.

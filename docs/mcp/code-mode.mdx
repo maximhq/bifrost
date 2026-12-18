@@ -443,25 +443,40 @@ at most 200 characters, and is sent to the model on every request that reaches t
 ### 1. listToolFiles
 
 Lists all available virtual `.pyi` stub files for connected code mode servers. Its description
-carries the catalogue above.
+carries the catalogue above. The reply, and the `readToolFile` and `getToolDocs` replies below, come
+back wrapped in a Markdown code fence (on `/v1/mcp/tool/execute` too), so their `#` comment lines are
+not rendered as headings. The fence is longer than any backtick run in the content.
 
 **Example output (Server-level binding):**
-```
+````text
+```text
+# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+# Read the server .pyi file before executeToolCode to confirm exact tool names and parameters.
+# Servers with their own usage instructions: youtube. Read their .pyi before calling their tools.
+
 servers/
-  youtube.pyi
   filesystem.pyi
+  youtube.pyi
 ```
+````
 
 **Example output (Tool-level binding):**
-```
+````text
+```text
+# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+# Filenames below use the exact canonical tool identifiers available in executeToolCode.
+# Still call readToolFile before executeToolCode to confirm parameters and return shape.
+# Servers with their own usage instructions: youtube. Read their .pyi before calling their tools.
+
 servers/
-  youtube/
-    search.pyi
-    get_video.pyi
   filesystem/
     read_file.pyi
     write_file.pyi
+  youtube/
+    get_video.pyi
+    search.pyi
 ```
+````
 
 ### 2. readToolFile
 
@@ -473,13 +488,18 @@ Reads a virtual `.pyi` file to get compact Python function signatures for tools.
 - `endLine` (optional): 1-based ending line for partial reads
 
 **Example output:**
+````text
 ```python
+# Total lines: 17 (complete)
 # youtube server tools
 # Usage: youtube.tool_name(param=value)
+# The def names below are the exact callable names to use in executeToolCode.
+# Read this file before executeToolCode to confirm parameters and return shape.
 # Results: the decoded JSON when the server sends JSON (a dict or list, or a number, bool or None), otherwise a str.
 # json.decode(s) parses a str that holds JSON; plain text raises.
 # A call that fails returns an error value: check hasattr(r, "error"); r.error holds the message, and fail(r.error) stops the run.
 # For detailed docs: use getToolDocs(server="youtube", tool="tool_name")
+# Note: Descriptions may be truncated. Use getToolDocs for full details.
 #
 # ---- server instructions (from the upstream handshake) ----
 # Prefer search for discovery; call get_video only with an id search returned.
@@ -488,6 +508,12 @@ Reads a virtual `.pyi` file to get compact Python function signatures for tools.
 def search(query: str, maxResults: int = None) -> dict:  # Search for videos
 def get_video(id: str) -> dict:  # Get video details
 ```
+````
+
+The first line counts the lines of the file, itself included. `(complete)` means the reply holds
+the whole file, so there is nothing left to page through. A read with `startLine`/`endLine`
+returns only the requested lines; when the range includes line 1, that line names the range
+instead, for example `# Lines 1-3 of 17`.
 
 If the server described how its tools should be used when it connected, that guidance appears
 above the signatures, so the model reads it right before writing the call. Servers that said
@@ -511,6 +537,7 @@ Get detailed documentation for a specific tool when the compact signature from `
 - `tool` (required): The tool name (e.g., `"search"`)
 
 **Example output:**
+````text
 ```python
 # ============================================================================
 # Documentation for youtube.search tool
@@ -556,6 +583,7 @@ def search(query: str, maxResults: int = None) -> dict:
     """
     ...
 ```
+````
 
 ### 4. executeToolCode
 
@@ -907,7 +935,8 @@ err := client.UpdateCodeModeLimits(&schemas.MCPCodeModeLimits{MaxToolCalls: 500}
 
 ### Error Handling
 
-Bifrost provides detailed error messages with hints:
+Bifrost provides detailed error messages with hints. A failed run ends with one line naming the
+servers the code can call:
 
 ```
 Execution runtime error:
@@ -917,8 +946,9 @@ code.star:1:10: undefined: youtube
 Hints:
 Variable 'youtube' is not defined.
 Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.
-Available server keys: filesystem, youtubeAPI
 Access tools using: server_name.tool_name(param="value")
+
+Available servers: filesystem, youtubeAPI
 ```
 
 A runtime error also names the script lines that led to it, in the Python traceback layout, one frame per line. Deep recursion keeps only the outermost frame and the innermost five frames, and a `... N more frames ...` line stands in for the N frames left out between them:
