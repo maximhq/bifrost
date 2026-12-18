@@ -1884,6 +1884,22 @@ test.describe('Router suggestions', () => {
       created_at: '2026-11-19T03:00:00Z',
       updated_at: '2026-11-19T03:00:00Z',
     }
+    // A tier signal: one per row, written for its tier from several groups.
+    const SIGNAL = {
+      ...SUGGESTION,
+      id: 'sug-signal-medium',
+      tier: 'MEDIUM',
+      phrases: ['Weigh a few dependent steps before answering'],
+      category: 'signal',
+      reason: '',
+      confidence: '',
+      request_count: 27,
+      nearest_phrase: '',
+      nearest_tier: '',
+      nearest_similarity: 0,
+      example_log_ids: ['log-sig-1'],
+      current_routing: { SIMPLE: 20, MEDIUM: 7 },
+    }
     const RUN = {
       id: 'run-d1',
       router_id: 'default',
@@ -1965,7 +1981,6 @@ test.describe('Router suggestions', () => {
       },
     }
 
-
     test.beforeEach(async ({ page }) => {
       saved = []
       statusCalls = []
@@ -2016,8 +2031,8 @@ test.describe('Router suggestions', () => {
             json: {
               router_id: 'default',
               router_version: 'examples-v1',
-              suggestions: [SUGGESTION],
-              counts: { open: 1 },
+              suggestions: [SUGGESTION, SIGNAL],
+              counts: { open: 2 },
               enabled: true,
               last_run: RUN,
               next_run_at: '2026-11-20T03:00:00Z',
@@ -2122,6 +2137,7 @@ test.describe('Router suggestions', () => {
       await expect.poll(() => tested).toEqual([
         {
           examples: [{ tier: 'SIMPLE', text: 'Diagnose and fix a basic syntax error from its message' }],
+          signals: [],
           suggestion_ids: ['sug-code-errors'],
           max_requests: 80,
           draft_key: expect.stringMatching(/^[0-9a-f]{16}$/),
@@ -2822,6 +2838,110 @@ test.describe('Router suggestions', () => {
         "Suggestions can be accepted once the router's settings have loaded.",
       )
       await expect(page.getByTestId('complexity-suggestion-accept-sug-code-errors')).toBeDisabled()
+    })
+
+    test('should stage a signal dropped on another tier', async ({ page }) => {
+      await page.goto('/workspace/model-routers?router=default&tab=suggestions')
+      const row = page.getByTestId('complexity-suggestion-row-sug-signal-medium')
+      await expect(row).toBeVisible({ timeout: 10000 })
+      await row.dragTo(page.getByTestId('complexity-suggestions-zone-simple'))
+      await expect(page.getByTestId('complexity-suggestion-added-sug-signal-medium')).toHaveText('Added · Simple')
+      await expect(page.getByTestId('complexity-suggestion-accepted-sug-signal-medium')).toContainText('Signal added:')
+      await expect(page.getByTestId('complexity-suggestions-zone-new-simple')).toHaveText('+1 new')
+      // Nothing else was staged with it.
+      await expect(page.getByTestId('complexity-suggestion-added-sug-code-errors')).toHaveCount(0)
+    })
+
+    test('should list signals apart from examples, set a signal to another tier, check it on the whole window, and save it', async ({ page }) => {
+      await page.goto('/workspace/model-routers?router=default&tab=suggestions')
+      const row = page.getByTestId('complexity-suggestion-row-sug-signal-medium')
+      await expect(row).toBeVisible({ timeout: 10000 })
+      // Signals and example groups each have a section that folds.
+      await expect(page.getByTestId('complexity-suggestions-section-signals')).toContainText('Signals')
+      await expect(page.getByTestId('complexity-suggestions-section-signals').getByTestId('complexity-suggestion-row-sug-signal-medium')).toBeVisible()
+      await expect(page.getByTestId('complexity-suggestions-section-examples').getByTestId('complexity-suggestion-row-sug-code-errors')).toBeVisible()
+      await page.getByTestId('complexity-suggestions-section-signals-toggle').click()
+      await expect(row).toBeHidden()
+      await page.getByTestId('complexity-suggestions-section-signals-toggle').click()
+      await expect(row).toBeVisible()
+
+      // The section names what a signal is; its rows carry no tag saying so again.
+      await expect(page.getByTestId('complexity-suggestion-signal-sug-signal-medium')).toHaveCount(0)
+      await expect(page.getByTestId('complexity-suggestion-proposal-sug-signal-medium')).toContainText('Medium')
+      await expect(page.getByTestId('complexity-suggestion-proposal-sug-signal-medium')).toContainText('Tier signal')
+      // A signal is proposed for the tier it was written for, and can go to another.
+      await expect(row).toHaveAttribute('draggable', 'true')
+      await page.getByTestId('complexity-suggestion-set-tier-sug-signal-medium').click()
+      await page.getByTestId('complexity-suggestion-set-tier-sug-signal-medium-simple').click()
+      await expect(page.getByTestId('complexity-suggestion-added-sug-signal-medium')).toHaveText('Added · Simple')
+      await expect(page.getByTestId('complexity-suggestion-accepted-sug-signal-medium')).toContainText('Signal added:')
+      // The tier's zone counts it as one new addition.
+      await expect(page.getByTestId('complexity-suggestions-zone-new-simple')).toHaveText('+1 new')
+
+      await page.getByTestId('complexity-suggestions-draft-review').click()
+      await page.getByTestId('complexity-suggestions-check-all').click()
+      await expect.poll(() => tested).toEqual([
+        {
+          examples: [],
+          signals: [{ tier: 'SIMPLE', text: 'Weigh a few dependent steps before answering' }],
+          suggestion_ids: ['sug-signal-medium'],
+          max_requests: 0,
+          draft_key: expect.stringMatching(/^[0-9a-f]{16}$/),
+        },
+      ])
+      await expect(page.getByTestId('complexity-suggestions-impact-summary')).toBeVisible({ timeout: 10000 })
+
+      await page.getByTestId('complexity-suggestions-draft-apply').click()
+      await expect.poll(() => saved.length).toBe(1)
+      const criteria = (saved[0].decision as { criteria: Record<string, { signals: string[]; examples: string[] }> }).criteria
+      // Added after the chosen tier's shipped signals, which stay; its examples
+      // and the tier it was written for are untouched.
+      expect(criteria.SIMPLE.signals).toEqual(['a lookup', 'Weigh a few dependent steps before answering'])
+      expect(criteria.SIMPLE.examples).toEqual(['Answer a direct everyday question'])
+      expect(criteria.MEDIUM.signals).toEqual(['a draft'])
+      await expect.poll(() => statusCalls).toEqual([{ id: 'sug-signal-medium', status: 'accepted' }])
+    })
+
+    test('should not accept a signal once the draft is switched off the decision model', async ({ page }) => {
+      await page.goto('/workspace/model-routers?router=default&tab=configuration')
+      await page.getByTestId('model-router-classifier-change-button').click({ timeout: 10000 })
+      await page.getByTestId('complexity-router-classifier-option-semantic').click()
+      await page.getByTestId('complexity-router-tab-suggestions').click()
+
+      // The row's Accept is off, and says why.
+      const accept = page.getByTestId('complexity-suggestion-accept-sug-signal-medium')
+      await expect(accept).toBeDisabled({ timeout: 10000 })
+      await expect(accept).toHaveAttribute('title', 'Signals can be accepted only while the classifier is the decision model.')
+
+      // Accept on a selection holding only the signal refuses it, and says why.
+      await page.getByTestId('complexity-suggestion-select-sug-signal-medium').click()
+      await page.getByTestId('complexity-suggestions-bulk-accept').click()
+      await expect(page.getByTestId('complexity-suggestions-accept-refused')).toHaveText(
+        'Signals can be accepted only while the classifier is the decision model.',
+      )
+      await expect(page.getByTestId('complexity-suggestion-added-sug-signal-medium')).toHaveCount(0)
+      // Nothing was added to any list: no tier counts a new entry.
+      await expect(page.getByTestId('complexity-suggestions-zone-new-medium')).toHaveCount(0)
+      expect(saved).toEqual([])
+    })
+
+    test('should offer Apply for phrases kept after the draft moves back to the decision model', async ({ page }) => {
+      await page.goto('/workspace/model-routers?router=default&tab=configuration')
+      await page.getByTestId('model-router-classifier-change-button').click({ timeout: 10000 })
+      await page.getByTestId('complexity-router-classifier-option-semantic').click()
+      await page.getByTestId('complexity-router-tab-suggestions').click()
+      await page.getByTestId('complexity-suggestion-accept-sug-code-errors').click({ timeout: 10000 })
+      await expect(page.getByTestId('complexity-suggestion-added-sug-code-errors')).toBeVisible()
+
+      // Back on the decision model the staged phrases stay in the draft, and
+      // with no examples staged there is nothing to test, so Apply is offered.
+      await page.getByTestId('model-router-tab-configuration').click()
+      await page.getByTestId('model-router-classifier-change-button').click()
+      await page.getByTestId('complexity-router-classifier-option-decision').click()
+      await page.getByTestId('complexity-router-tab-suggestions').click()
+      await expect(page.getByTestId('complexity-suggestions-draft-message')).toHaveText('1 group added from Suggestions. Not live yet.')
+      await expect(page.getByTestId('complexity-suggestions-draft-apply')).toBeVisible()
+      await expect(page.getByTestId('complexity-suggestions-draft-review')).toHaveCount(0)
     })
 
     test('should ask for the embedding model in the suggestion settings', async ({ page }) => {

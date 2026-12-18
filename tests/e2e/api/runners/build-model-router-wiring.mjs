@@ -193,6 +193,7 @@ function classifierBody(sid, c) {
     case "decision": {
       const decision = { provider, model: "decide" };
       if (c.minConfidence != null) decision.min_confidence = c.minConfidence;
+      if (c.criteria) decision.criteria = c.criteria;
       return { classifier: "decision", decision };
     }
     case "semantic": {
@@ -513,6 +514,16 @@ function expandScenario(sc) {
         }
         created.routers.push(step.ref);
         mutation(step.label || `create router ${step.ref}`, "POST", ["api", "routing", "model-routers"], body);
+        break;
+      }
+      case "updateRouter": {
+        // Replaces a router's classifier config (PUT keeps its targets and routing).
+        const body = routerBody(sid, step);
+        delete body.targets;
+        delete body.routing;
+        const path = ["api", "routing", "model-routers", nameSeg(sid, step.ref)];
+        if (step.expectStatus && step.expectStatus !== 200) expectCall(step.label || `update router ${step.ref} is refused`, "PUT", path, body, step);
+        else mutation(step.label || `update router ${step.ref}`, "PUT", path, body, [200]);
         break;
       }
       case "routing": {
@@ -1723,6 +1734,102 @@ const SCENARIOS = [
       { type: "router", ref: "bad", cel: h.gate(), priority: 20, classifier: { type: "decision", minConfidence: 1.5 }, targets: [h.tierTarget("COMPLEX", "cx", h.m("ok", "cx"))], expectStatus: 400, expectSubstr: "min_confidence", label: "min_confidence 1.5 is refused" },
       { type: "cleanup" },
     ]),
+
+  scenario("classifier-decision-signals", "Classifier router (decision): tier signals and examples, drafted and accepted",
+    "A decision router's tier signals and examples are part of what its decision model reads, so adding one moves the requests it describes to its tier. A router given more than 30 signals in a tier is refused. Every example of a tier reaches the decision model, up to its 60, so a request that only the 13th or the 60th example names routes to that tier; a router given more than 60 examples in a tier is refused. Saving the signal through the router update, as the dashboard does, routes the request it names to its tier at once, through chat completions and Responses alike, and removing it the same way stops that on both without a restart; accepting a signal or an example through the phrases API, the route that adds a suggestion to a router, does the same for the request it names, until it is removed. A suggestion run needs the router's suggestions embedding model to cluster with, and an impact check is for decision routers only: a semantic router's is refused. An impact check needs the suggestions embedding model too, and is refused before anything is queued without it; a check the router does not have is not found. The fixture's decision answers the tier whose criteria hold fixture-signal:<word> or fixture-example:<word> for a word in the request.",
+    (h) => {
+      const checkPath = ["api", "routing", "model-routers", h.p("r"), "suggestions", "impact-examples"];
+      const fullSignals = Array.from({ length: 30 }, (_, i) => `a held COMPLEX signal ${i + 1}`);
+      // MEDIUM examples whose last, and only it, names the numbat request.
+      const examplesEndingInNumbat = (n) => [...Array.from({ length: n - 1 }, (_, i) => `a held MEDIUM example ${i + 1}`), "fixture-example:numbat"];
+      const phrasesPath = ["api", "routing", "model-routers", h.p("r"), "phrases"];
+      return [
+        { type: "provider", ref: "a" },
+        { type: "provider", ref: "md" },
+        { type: "provider", ref: "cx" },
+        { type: "provider", ref: "cls" },
+        { type: "router", ref: "r", cel: h.gate(), priority: 10, classifier: { type: "decision" },
+          targets: [h.tierTarget("MEDIUM", "md", h.m("ok", "md")), h.tierTarget("COMPLEX", "cx", h.m("ok", "cx"))] },
+        { type: "send", as: "q1", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "a", model: h.m("ok", "a") }, label: "with no signal for it, the request gets no tier and keeps the requested model" },
+        { type: "log", of: "q1", expect: { router: "r", tier: null }, label: "its row names the router and no tier" },
+        { type: "send", as: "q2", model: h.route("a", h.m("ok", "a")), text: "answer the wombat question", expect: { provider: "a", model: h.m("ok", "a") }, label: "a second request with no tier" },
+        { type: "log", of: "q2", expect: { router: "r", tier: null }, label: "its row names no tier either" },
+
+
+
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", criteria: { COMPLEX: { signals: fullSignals } } }, label: "the COMPLEX tier is given its 30 signals" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", criteria: { COMPLEX: { signals: [...fullSignals, "one too many"] } } }, expectStatus: 400,
+          expectSubstr: "decision criteria COMPLEX signals must have at most 30 items, got 31", label: "a router given 31 signals in a tier is refused" },
+
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", criteria: { MEDIUM: { examples: examplesEndingInNumbat(13) } } }, label: "the MEDIUM tier is given 13 examples, only the 13th naming the numbat request" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "answer the numbat question", expect: { provider: "md" }, label: "the request only the 13th example names routes to the MEDIUM target: examples past the 12th reach the decision model" },
+        { type: "log", expect: { router: "r", tier: "MEDIUM", classifierCall: CLASSIFIER_CALL.decision }, label: "its row records MEDIUM and the decision call" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", criteria: { MEDIUM: { examples: examplesEndingInNumbat(60) } } }, label: "the MEDIUM tier is given its 60 examples, only the 60th naming the numbat request" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "answer the numbat question", expect: { provider: "md" }, label: "the request only the 60th example names routes to the MEDIUM target" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", criteria: { MEDIUM: { examples: examplesEndingInNumbat(61) } } }, expectStatus: 400,
+          expectSubstr: "decision criteria MEDIUM examples must have at most 60 items, got 61", label: "a router given 61 examples in a tier is refused" },
+
+        { type: "updateRouter", ref: "r", classifier: { type: "decision" }, label: "the router goes back to the default criteria" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "answer the numbat question", expect: { provider: "a", model: h.m("ok", "a") }, label: "the numbat request gets no tier again" },
+
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", criteria: { COMPLEX: { signals: ["fixture-signal:quokka"] } } }, label: "the signal is saved into the COMPLEX tier through the router update, as the dashboard saves it" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "cx" }, label: "the request it names routes to the COMPLEX target at once" },
+        { type: "log", expect: { router: "r", tier: "COMPLEX", classifierCall: CLASSIFIER_CALL.decision }, label: "its row records COMPLEX and the decision call" },
+        { type: "send", endpoint: "responses", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "cx" }, label: "Responses: the request it names routes to the COMPLEX target too" },
+        { type: "log", expect: { router: "r", tier: "COMPLEX", classifierCall: CLASSIFIER_CALL.decision }, label: "the Responses row records COMPLEX and the decision call" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision" }, label: "the signal is removed through the router update" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "a", model: h.m("ok", "a") }, label: "the same request gets no tier again, without a restart" },
+        { type: "log", expect: { router: "r", tier: null }, label: "its row names no tier" },
+        { type: "send", endpoint: "responses", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "a", model: h.m("ok", "a") }, label: "Responses: the same request gets no tier again either" },
+        { type: "log", expect: { router: "r", tier: null }, label: "the Responses row names no tier" },
+
+        { type: "api", method: "POST", path: phrasesPath, body: { phrases: {}, signals: { COMPLEX: ["fixture-signal:quokka"] } }, expectStatus: 200,
+          check: [
+            "var out = pm.response.json() || {};",
+            "var added = ((out.signals || {}).added || {}).COMPLEX || [];",
+            "if (added.indexOf('fixture-signal:quokka') < 0) { throw new Error('signals.added=' + pm.response.text()); }",
+            "var held = ((((out.router || {}).decision || {}).criteria || {}).COMPLEX || {}).signals || [];",
+            "if (held.indexOf('fixture-signal:quokka') < 0) { throw new Error('the saved router lacks the signal: ' + pm.response.text()); }",
+          ],
+          label: "the signal is accepted into the COMPLEX tier through the phrases API" },
+        { type: "getRouter", ref: "r", check: ["var held = ((((router.decision || {}).criteria || {}).COMPLEX || {}).signals || []); if (held.indexOf('fixture-signal:quokka') < 0) { throw new Error('signals=' + JSON.stringify(held)); }"], label: "the router as stored holds it" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "cx" }, label: "the request it names now routes to the COMPLEX target" },
+        { type: "log", expect: { router: "r", tier: "COMPLEX", classifierCall: CLASSIFIER_CALL.decision }, label: "its row records COMPLEX and the decision call" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "answer the wombat question", expect: { provider: "a", model: h.m("ok", "a") }, label: "a request the signal does not name still gets no tier" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision" }, label: "the accepted signal is removed" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "plan the quokka migration", expect: { provider: "a", model: h.m("ok", "a") }, label: "and the request it named gets no tier again" },
+        { type: "api", method: "POST", path: phrasesPath, body: { phrases: { MEDIUM: ["fixture-example:wombat"] } }, expectStatus: 200,
+          check: [
+            "var out = pm.response.json() || {};",
+            "var added = (out.added || {}).MEDIUM || [];",
+            "if (added.indexOf('fixture-example:wombat') < 0) { throw new Error('added=' + pm.response.text()); }",
+            "var held = ((((out.router || {}).decision || {}).criteria || {}).MEDIUM || {}).examples || [];",
+            "if (held.indexOf('fixture-example:wombat') < 0) { throw new Error('the saved router lacks the example: ' + pm.response.text()); }",
+          ],
+          label: "an example is accepted into the MEDIUM tier through the phrases API" },
+        { type: "getRouter", ref: "r", check: ["var held = ((((router.decision || {}).criteria || {}).MEDIUM || {}).examples || []); if (held.indexOf('fixture-example:wombat') < 0) { throw new Error('examples=' + JSON.stringify(held)); }"], label: "the router as stored holds the example" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "answer the wombat question", expect: { provider: "md" }, label: "the request the example names now routes to the MEDIUM target" },
+        { type: "log", expect: { router: "r", tier: "MEDIUM", classifierCall: CLASSIFIER_CALL.decision }, label: "its row records MEDIUM and the decision call" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision" }, label: "the accepted example is removed" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), text: "answer the wombat question", expect: { provider: "a", model: h.m("ok", "a") }, label: "and the request it named gets no tier again" },
+        { type: "log", expect: { router: "r", tier: null }, label: "its row names no tier" },
+        { type: "updateRouter", ref: "r", classifier: { type: "decision", suggestions: { enabled: false } }, label: "the router is given suggestion settings without an embedding model" },
+        { type: "api", method: "POST", path: ["api", "routing", "model-routers", h.p("r"), "suggestions", "runs"], body: {}, expectStatus: 409,
+          expectSubstr: "decision-model suggestions need an embedding model to cluster requests with", label: "a suggestion run for a decision router with no embedding model is refused" },
+        { type: "api", method: "POST", path: checkPath, body: { signals: [{ tier: "COMPLEX", text: "fixture-signal:quokka" }], max_requests: 80 }, expectStatus: 409,
+          expectSubstr: "decision-model suggestions need an embedding model to cluster requests with", label: "an impact check of a draft is refused the same way, before anything is queued" },
+        { type: "api", method: "POST", path: checkPath, body: { examples: [], signals: [] }, expectStatus: 400,
+          expectSubstr: "the draft adds no examples or signals", label: "an impact check of an empty draft is refused" },
+        { type: "api", method: "GET", path: [...checkPath, "no-such-check"], expectStatus: 404,
+          expectSubstr: "impact check not found", label: "reading a check the router does not have answers 404" },
+        { type: "api", method: "POST", path: [...checkPath, "no-such-check", "cancel"], expectStatus: 404,
+          expectSubstr: "impact check not found", label: "cancelling a check the router does not have answers 404" },
+        { type: "updateRouter", ref: "r", classifier: { type: "semantic" }, label: "the router moves to the semantic classifier" },
+        { type: "api", method: "POST", path: checkPath, body: { signals: [{ tier: "COMPLEX", text: "fixture-signal:quokka" }] }, expectStatus: 409,
+          expectSubstr: "for decision-model routers", label: "an impact check on a semantic router is refused: its draft is replayed for free instead" },
+        { type: "cleanup" },
+      ];
+    }),
 
   scenario("conditional-no-target", "A conditional router with no targets passes the request to the next router",
     "A conditional router whose condition takes the request but that has no targets passes it on, and the next router routes it.",

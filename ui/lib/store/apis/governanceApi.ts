@@ -1065,17 +1065,18 @@ export const governanceApi = baseApi.injectEndpoints({
 				routerId: string;
 				window?: SuggestionRunWindow;
 				examples: { tier: DecisionTier; text: string }[];
+				signals: { tier: DecisionTier; text: string }[];
 				suggestionIds: string[];
 				// 0 checks the whole window.
 				maxRequests: number;
 				draftKey: string;
 			}
 		>({
-			query: ({ routerId, window, examples, suggestionIds, maxRequests, draftKey }) => ({
+			query: ({ routerId, window, examples, signals, suggestionIds, maxRequests, draftKey }) => ({
 				url: suggestionsUrl(routerId, "/impact-examples"),
 				method: "POST",
 				params: { ...(window ? { window } : {}) },
-				body: { examples, suggestion_ids: suggestionIds, max_requests: maxRequests, draft_key: draftKey },
+				body: { examples, signals, suggestion_ids: suggestionIds, max_requests: maxRequests, draft_key: draftKey },
 			}),
 		}),
 		getComplexityImpactCheck: builder.query<ImpactCheck, { routerId: string; checkId: string }>({

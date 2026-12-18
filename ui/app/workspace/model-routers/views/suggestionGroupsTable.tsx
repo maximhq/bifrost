@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
 import { Input } from "@/components/ui/input";
 import { getLocale } from "@/lib/i18n";
@@ -9,9 +10,18 @@ import { useGetComplexitySuggestionQuery } from "@/lib/store/apis/governanceApi"
 import { COMPLEXITY_TIER_VALUES, DecisionTier, Suggestion, UNMATCHED_TIER } from "@/lib/types/modelRouters";
 import { cn } from "@/lib/utils";
 import { ChevronDown, History, LoaderCircle, X } from "lucide-react";
-import { DragEvent, useEffect, useState } from "react";
+import { DragEvent, ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { proposedTier, routingSplit, StagedSuggestion, SuggestionKind } from "./suggestions.utils";
+import {
+	dragRows,
+	isSignal,
+	listSections,
+	proposedTier,
+	routingSplit,
+	StagedSuggestion,
+	StagingList,
+	SuggestionKind,
+} from "./suggestions.utils";
 
 export type GroupList = "pending" | "dismissed";
 
@@ -54,7 +64,10 @@ const GRID =
 // SuggestionGroupsTable lists a run's groups of similar requests with the
 // tier proposed for each. Accepting a group stages its phrases in the draft
 // phrase lists, from a row, the bulk bar, or by dragging rows onto a tier;
-// the draft is applied with the page's Save.
+// the draft is applied with the page's Save. A decision-model router's tier
+// signals and its example groups are listed in two sections that fold; a
+// signal is proposed for the tier it was written for, and can be set to, or
+// dropped on, another as a group can.
 export default function SuggestionGroupsTable({
 	list,
 	onListChange,
@@ -110,7 +123,7 @@ export default function SuggestionGroupsTable({
 	};
 	// A drag carries the whole selection when it starts on a selected row.
 	const startDrag = (event: DragEvent<HTMLDivElement>, group: Suggestion) => {
-		const rows = selected.has(group.id) ? selectedGroups : [group];
+		const rows = dragRows(group, selected, selectedGroups);
 		event.dataTransfer.effectAllowed = "move";
 		event.dataTransfer.setData("text/plain", rows.map((row) => row.id).join(","));
 		// Deferred so the browser takes its drag image before the rows dim.
@@ -126,6 +139,36 @@ export default function SuggestionGroupsTable({
 			() => tier,
 		);
 	};
+
+	const renderRow = (group: Suggestion) => (
+		<GroupRow
+			key={group.id}
+			group={group}
+			staged={stagedById.get(group.id)}
+			dismissed={!pending}
+			canUpdate={canUpdate}
+			stagingLocked={stagingLocked}
+			selectable={selectable.includes(group)}
+			selected={selected.has(group.id)}
+			expanded={open.has(group.id)}
+			dragging={dragIds?.includes(group.id) ?? false}
+			minSimilarity={minSimilarity}
+			kind={kind}
+			tierLabel={tierLabel}
+			onToggleSelected={() => setSelected((current) => toggle(current, group.id))}
+			onToggleExpanded={() => setOpen((current) => toggle(current, group.id))}
+			onDragStart={(event) => startDrag(event, group)}
+			onDragEnd={() => {
+				setDragIds(null);
+				setOver(null);
+			}}
+			onAccept={(tier) => accept([group], () => tier)}
+			onUnstage={() => onUnstage(group.id)}
+			onEditStaged={(from, to) => onEditStaged(group.id, from, to)}
+			onDismiss={() => onDismiss([group])}
+			onRestore={() => onRestore(group)}
+		/>
+	);
 
 	return (
 		<div className="space-y-3">
@@ -287,36 +330,23 @@ export default function SuggestionGroupsTable({
 							{pending ? t("emptyPending") : t("emptyDismissed")}
 						</p>
 					) : (
-						<div className="divide-y" data-testid="complexity-suggestions-list">
-							{groups.map((group) => (
-								<GroupRow
-									key={group.id}
-									group={group}
-									staged={stagedById.get(group.id)}
-									dismissed={!pending}
-									canUpdate={canUpdate}
-									stagingLocked={stagingLocked}
-									selectable={selectable.includes(group)}
-									selected={selected.has(group.id)}
-									expanded={open.has(group.id)}
-									dragging={dragIds?.includes(group.id) ?? false}
-									minSimilarity={minSimilarity}
-									kind={kind}
-									tierLabel={tierLabel}
-									onToggleSelected={() => setSelected((current) => toggle(current, group.id))}
-									onToggleExpanded={() => setOpen((current) => toggle(current, group.id))}
-									onDragStart={(event) => startDrag(event, group)}
-									onDragEnd={() => {
-										setDragIds(null);
-										setOver(null);
-									}}
-									onAccept={(tier) => accept([group], () => tier)}
-									onUnstage={() => onUnstage(group.id)}
-									onEditStaged={(from, to) => onEditStaged(group.id, from, to)}
-									onDismiss={() => onDismiss([group])}
-									onRestore={() => onRestore(group)}
-								/>
-							))}
+						<div data-testid="complexity-suggestions-list">
+							{(kind === "examples" ? listSections(groups) : [{ key: "all" as const, rows: groups }]).map(({ key, rows }) =>
+								key === "all" ? (
+									<div key={key} className="divide-y">
+										{rows.map(renderRow)}
+									</div>
+								) : (
+									<GroupSection
+										key={key}
+										title={key === "signals" ? t("sectionSignals") : t("sectionExamples")}
+										count={rows.length}
+										testId={`complexity-suggestions-section-${key}`}
+									>
+										{rows.map(renderRow)}
+									</GroupSection>
+								),
+							)}
 						</div>
 					)}
 					{groups.length > 0 && (hasMore || total > groups.length) && (
@@ -406,7 +436,8 @@ function GroupRow({
 		confidence === "medium" ? t("confidence.medium") : confidence === "high" ? t("confidence.high") : (group.confidence ?? "");
 	const accepted = staged !== undefined;
 	const examples = kind === "examples";
-	const draggable = canUpdate && !stagingLocked && !dismissed && !accepted;
+	const signal = isSignal(group);
+	const draggable = canUpdate && !stagingLocked && !dismissed && !accepted && (!signal || examples);
 	const split = routingSplit(group.current_routing);
 	const splitLine = split
 		.map((share) =>
@@ -489,8 +520,8 @@ function GroupRow({
 					)}
 				</div>
 				<div className="min-w-0 space-y-0.5" data-testid={`complexity-suggestion-proposal-${id}`}>
-					<p className="text-sm font-medium">{proposal ? tierLabel(proposal) : t("youDecide")}</p>
-					<p className="text-muted-foreground text-xs">{proposal ? confidenceLabel : t("lowConfidence")}</p>
+					<p className="text-sm font-medium">{signal ? tierLabel(group.tier) : proposal ? tierLabel(proposal) : t("youDecide")}</p>
+					<p className="text-muted-foreground text-xs">{signal ? t("signalFor") : proposal ? confidenceLabel : t("lowConfidence")}</p>
 				</div>
 				<div className="flex flex-nowrap items-center justify-end gap-1.5">
 					{accepted && staged ? (
@@ -528,46 +559,54 @@ function GroupRow({
 					) : (
 						canUpdate && (
 							<>
-								{proposal && (
+								{(signal || proposal) && (
 									<Button
 										type="button"
 										size="sm"
 										className="h-7"
-										disabled={stagingLocked}
-										onClick={() => onAccept(proposal)}
+										// A signal goes only into a decision-model router's signal lists.
+										disabled={stagingLocked || (signal && !examples)}
+										title={signal && !examples ? t("signalsNeedDecision") : undefined}
+										onClick={() => onAccept(signal ? group.tier : (proposal as DecisionTier))}
 										data-testid={`complexity-suggestion-accept-${id}`}
 									>
 										{t("accept")}
 									</Button>
 								)}
-								<DropdownMenu>
-									<DropdownMenuTrigger asChild>
-										<Button
-											type="button"
-											variant="outline"
-											size="sm"
-											className="h-7"
-											disabled={stagingLocked}
-											data-testid={`complexity-suggestion-set-tier-${id}`}
-										>
-											{t("setTier")}
-											<ChevronDown className="size-3" />
-										</Button>
-									</DropdownMenuTrigger>
-									<DropdownMenuContent align="end">
-										<DropdownMenuLabel className="text-muted-foreground text-xs font-normal">{t("addGroupTo")}</DropdownMenuLabel>
-										{COMPLEXITY_TIER_VALUES.map((tier) => (
-											<DropdownMenuItem
-												key={tier}
-												onSelect={() => onAccept(tier)}
-												data-testid={`complexity-suggestion-set-tier-${id}-${tier.toLowerCase()}`}
+								{(!signal || examples) && (
+									<DropdownMenu>
+										<DropdownMenuTrigger asChild>
+											<Button
+												type="button"
+												variant="outline"
+												size="sm"
+												className="h-7"
+												disabled={stagingLocked}
+												data-testid={`complexity-suggestion-set-tier-${id}`}
 											>
-												{tierLabel(tier)}
-												{tier === proposal && <span className="text-muted-foreground ml-auto pl-4 text-xs">{t("proposed")}</span>}
-											</DropdownMenuItem>
-										))}
-									</DropdownMenuContent>
-								</DropdownMenu>
+												{t("setTier")}
+												<ChevronDown className="size-3" />
+											</Button>
+										</DropdownMenuTrigger>
+										<DropdownMenuContent align="end">
+											<DropdownMenuLabel className="text-muted-foreground text-xs font-normal">
+												{signal ? t("addSignalTo") : t("addGroupTo")}
+											</DropdownMenuLabel>
+											{COMPLEXITY_TIER_VALUES.map((tier) => (
+												<DropdownMenuItem
+													key={tier}
+													onSelect={() => onAccept(tier)}
+													data-testid={`complexity-suggestion-set-tier-${id}-${tier.toLowerCase()}`}
+												>
+													{tierLabel(tier)}
+													{tier === (signal ? group.tier : proposal) && (
+														<span className="text-muted-foreground ml-auto pl-4 text-xs">{t("proposed")}</span>
+													)}
+												</DropdownMenuItem>
+											))}
+										</DropdownMenuContent>
+									</DropdownMenu>
+								)}
 								<Button
 									type="button"
 									variant="ghost"
@@ -587,7 +626,7 @@ function GroupRow({
 			</div>
 
 			{accepted && staged && (
-				<AcceptedDetails group={group} staged={staged} kind={kind} canUpdate={canUpdate && !stagingLocked} onEdit={onEditStaged} />
+				<AcceptedDetails group={group} staged={staged} canUpdate={canUpdate && !stagingLocked} onEdit={onEditStaged} />
 			)}
 
 			{expanded && (
@@ -615,11 +654,13 @@ function GroupRow({
 						<div className="space-y-1">
 							<h4 className="font-medium">{t("proposalHeading")}</h4>
 							<p className="text-muted-foreground leading-relaxed">
-								{proposal
-									? examples
-										? t("proposalFromExamples", { tier: tierLabel(proposal) })
-										: t("proposalFrom", { tier: tierLabel(proposal) })
-									: t("proposalNone", { tier: tierLabel(group.tier) })}
+								{signal
+									? t("proposalSignal", { tier: tierLabel(group.tier) })
+									: proposal
+										? examples
+											? t("proposalFromExamples", { tier: tierLabel(proposal) })
+											: t("proposalFrom", { tier: tierLabel(proposal) })
+										: t("proposalNone", { tier: tierLabel(group.tier) })}
 							</p>
 							{group.reason && <p className="text-muted-foreground leading-relaxed italic">“{group.reason}”</p>}
 						</div>
@@ -639,13 +680,11 @@ function GroupRow({
 function AcceptedDetails({
 	group,
 	staged,
-	kind,
 	canUpdate,
 	onEdit,
 }: {
 	group: Suggestion;
 	staged: StagedSuggestion;
-	kind: SuggestionKind;
 	canUpdate: boolean;
 	onEdit: (from: string, to: string) => boolean;
 }) {
@@ -655,7 +694,7 @@ function AcceptedDetails({
 				<StagedPhraseInput
 					key={phrase}
 					phrase={phrase}
-					kind={kind}
+					list={staged.list}
 					disabled={!canUpdate}
 					onCommit={(next) => onEdit(phrase, next)}
 					testId={`complexity-suggestion-phrase-input-${group.id}`}
@@ -669,13 +708,13 @@ function AcceptedDetails({
 // putting the text back on Escape.
 function StagedPhraseInput({
 	phrase,
-	kind,
+	list,
 	disabled,
 	onCommit,
 	testId,
 }: {
 	phrase: string;
-	kind: SuggestionKind;
+	list: StagingList;
 	disabled: boolean;
 	// Reports whether the edit was taken; a refused one puts the phrase back.
 	onCommit: (next: string) => boolean;
@@ -697,7 +736,9 @@ function StagedPhraseInput({
 			<span className="shrink-0 rounded-[3px] bg-emerald-500/15 px-1 font-mono text-[9px] font-semibold tracking-wide text-emerald-700 uppercase dark:text-emerald-300">
 				{t("newTag")}
 			</span>
-			<span className="text-muted-foreground shrink-0">{kind === "examples" ? t("exampleAdded") : t("phraseAdded")}</span>
+			<span className="text-muted-foreground shrink-0">
+				{{ phrases: t("phraseAdded"), examples: t("exampleAdded"), signals: t("signalAdded") }[list]}
+			</span>
 			<Input
 				value={draft}
 				disabled={disabled}
@@ -713,7 +754,7 @@ function StagedPhraseInput({
 						setDraft(phrase);
 					}
 				}}
-				aria-label={kind === "examples" ? t("stagedExampleInputAria") : t("stagedInputAria")}
+				aria-label={{ phrases: t("stagedInputAria"), examples: t("stagedExampleInputAria"), signals: t("stagedSignalInputAria") }[list]}
 				className="h-7 max-w-md text-xs"
 				data-testid={testId}
 			/>
@@ -761,5 +802,25 @@ function GroupExamples({ id, routerId, count }: { id: string; routerId: string; 
 			)}
 			{hidden > 0 && <p className="text-muted-foreground italic">{t("hiddenExamples", { count: hidden })}</p>}
 		</div>
+	);
+}
+// GroupSection is one folding section of the list: a bar with its title and
+// count, open until folded.
+function GroupSection({ title, count, testId, children }: { title: string; count: number; testId: string; children: ReactNode }) {
+	const [open, setOpen] = useState(true);
+	return (
+		<Collapsible open={open} onOpenChange={setOpen} className="border-b last:border-b-0" data-testid={testId}>
+			<CollapsibleTrigger
+				className="bg-muted/20 hover:bg-muted/40 flex w-full items-center gap-2 border-b px-3 py-2 text-left text-sm font-medium"
+				data-testid={`${testId}-toggle`}
+			>
+				{title}
+				<Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+					{new Intl.NumberFormat(getLocale()).format(count)}
+				</Badge>
+				<ChevronDown className={cn("text-muted-foreground ml-auto size-4 transition-transform", open && "rotate-180")} />
+			</CollapsibleTrigger>
+			<CollapsibleContent className="divide-y">{children}</CollapsibleContent>
+		</Collapsible>
 	);
 }
