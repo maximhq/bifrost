@@ -268209,11 +268209,11 @@
       ]
     },
     {
-      "name": "252. Mistral rejects replayed assistant reasoning (mistral-reasoning-replay)",
-      "description": "Mistral validates chat requests strictly and 422s any unknown assistant field (extra_forbidden). Once Bifrost surfaces zai-glm-5-3 thinking blocks as reasoning, clients send that reasoning back on the next turn: reasoning_content on /v1/chat/completions, a thinking block on /anthropic/v1/messages (Claude Code), a reasoning item on /v1/responses. All of them reached Mistral as assistant reasoning_content and failed every follow-up turn. Each case replays one turn of reasoning and must get a 200; the unary chat case also asserts the outbound body carries no reasoning field. Vertex-hosted Mistral shares applyMistralCompatibility and is pinned by the Go unit test only (no Vertex Mistral model in the harness profile).",
+      "name": "252. Mistral assistant reasoning replay (mistral-reasoning-replay)",
+      "description": "Mistral rejects flat assistant reasoning fields with 422 extra_forbidden. Inspect raw_request for native thinking before the answer on Chat, the OpenAI drop-in, Responses and Anthropic Messages. Unary Chat includes an explicit trace matching an encrypted detail. Anthropic SSE checks message_stop. The Vertex preview requires access to the Mistral Medium 3 publisher model.",
       "item": [
         {
-          "name": "mistral/zai-glm-5-3 /v1/chat/completions assistant reasoning_content replay is stripped before Mistral - mistral-reasoning-replay",
+          "name": "mistral/zai-glm-5-3 /v1/chat/completions assistant reasoning_content replay - mistral-reasoning-replay",
           "event": [
             {
               "listen": "test",
@@ -268225,13 +268225,17 @@
                   "  pm.expect(body, 'Mistral rejected a replayed reasoning field (extra_forbidden): ' + body).to.not.include('extra_forbidden');",
                   "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
                   "});",
-                  "pm.test('reasoning_content never reaches the Mistral request body', function () {",
+                  "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
                   "  var raw = pm.response.json().extra_fields.raw_request;",
                   "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
                   "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
                   "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
-                  "  pm.expect(assistant, 'assistant reasoning leaked to Mistral: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
-                  "  pm.expect(assistant.content, 'assistant answer text must survive the strip').to.equal('Hi! What can I help you with today?');",
+                  "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                  "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                  "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting. Respond briefly.' }] },",
+                  "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                  "  ]);",
                   "  pm.expect(pm.response.json().choices, 'no choices returned: ' + body).to.be.an('array').that.is.not.empty;",
                   "});"
                 ]
@@ -268252,7 +268256,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hi! What can I help you with today?\",\"reasoning_content\":\"Simple greeting. Respond briefly.\"},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
+              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hi! What can I help you with today?\",\"reasoning_content\":\"Simple greeting. Respond briefly.\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"text\":\"Simple greeting. Respond briefly.\",\"data\":\"opaque\"}]},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -268268,7 +268272,7 @@
           }
         },
         {
-          "name": "mistral/zai-glm-5-3 /v1/chat/completions streaming assistant reasoning_content replay is stripped before Mistral - mistral-reasoning-replay",
+          "name": "mistral/zai-glm-5-3 /v1/chat/completions streaming assistant reasoning_content replay - mistral-reasoning-replay",
           "event": [
             {
               "listen": "test",
@@ -268284,6 +268288,23 @@
                   "  pm.expect(body, 'no SSE chunks returned: ' + body).to.include('data:');",
                   "  pm.expect(body, 'stream ended with an error frame: ' + body).to.not.include('\"error\"');",
                   "  pm.expect(body, 'stream did not finish: ' + body).to.include('[DONE]');",
+                  "});",
+                  "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
+                  "  var raw;",
+                  "  body.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0 || line.slice(5).trim() === '[DONE]') { return; }",
+                  "    var event = JSON.parse(line.slice(5));",
+                  "    if (event.extra_fields && event.extra_fields.raw_request) { raw = event.extra_fields.raw_request; }",
+                  "  });",
+                  "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
+                  "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                  "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
+                  "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                  "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                  "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting. Respond briefly.' }] },",
+                  "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                  "  ]);",
                   "});"
                 ]
               }
@@ -268295,6 +268316,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
@@ -268315,7 +268340,130 @@
           }
         },
         {
-          "name": "mistral/zai-glm-5-3 /anthropic/v1/messages streaming thinking block replay (Claude Code shape) is stripped before Mistral - mistral-reasoning-replay",
+          "name": "mistral/zai-glm-5-3 /openai/v1/chat/completions text details beside empty thinking - mistral-reasoning-replay - #11397",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text() || '';",
+                  "pm.test('replayed assistant reasoning is not rejected by Mistral', function () {",
+                  "  pm.expect(body, 'Mistral rejected a replayed reasoning field (extra_forbidden): ' + body).to.not.include('extra_forbidden');",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
+                  "});",
+                  "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
+                  "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                  "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
+                  "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                  "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                  "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting.' }, { type: 'text', text: ' Respond briefly.' }] },",
+                  "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                  "  ]);",
+                  "  pm.expect(pm.response.json().choices, 'no choices returned: ' + body).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":[]},{\"type\":\"text\",\"text\":\"Hi! What can I help you with today?\"}],\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"Simple greeting.\"},{\"type\":\"reasoning.encrypted\",\"index\":1,\"data\":\"opaque\"},{\"type\":\"reasoning.text\",\"index\":2,\"text\":\" Respond briefly.\"}]},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "mistral/zai-glm-5-3 /anthropic/v1/messages thinking block replay - mistral-reasoning-replay - #11397",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text() || '';",
+                  "pm.test('replayed assistant reasoning is not rejected by Mistral', function () {",
+                  "  pm.expect(body, 'Mistral rejected a replayed reasoning field (extra_forbidden): ' + body).to.not.include('extra_forbidden');",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
+                  "});",
+                  "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
+                  "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                  "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
+                  "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                  "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                  "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting. Respond briefly.' }] },",
+                  "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                  "  ]);",
+                  "  pm.expect(pm.response.json().type, 'missing Anthropic message: ' + body).to.equal('message');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Simple greeting. Respond briefly.\",\"signature\":\"\"},{\"type\":\"text\",\"text\":\"Hi! What can I help you with today?\"}]},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "mistral/zai-glm-5-3 /anthropic/v1/messages streaming thinking block replay (Claude Code shape) - mistral-reasoning-replay",
           "event": [
             {
               "listen": "test",
@@ -268365,7 +268513,7 @@
           }
         },
         {
-          "name": "mistral/zai-glm-5-3 /v1/responses reasoning item replay is stripped before Mistral - mistral-reasoning-replay",
+          "name": "mistral/zai-glm-5-3 /v1/responses reasoning item replay - mistral-reasoning-replay",
           "event": [
             {
               "listen": "test",
@@ -268381,6 +268529,18 @@
                   "  var json = pm.response.json();",
                   "  pm.expect(json.status, 'response not completed: ' + body).to.equal('completed');",
                   "  pm.expect((json.output || []).some(function (o) { return o.type === 'message'; }), 'no message output: ' + body).to.equal(true);",
+                  "});",
+                  "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
+                  "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                  "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
+                  "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                  "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                  "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting. Respond briefly.' }] },",
+                  "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                  "  ]);",
                   "});"
                 ]
               }
@@ -268392,6 +268552,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
@@ -268409,6 +268573,71 @@
               ]
             }
           }
+        },
+        {
+          "name": "Vertex publisher",
+          "item": [
+            {
+              "name": "[PREVIEW] vertex/mistral-medium-3 /v1/chat/completions assistant reasoning_content replay - mistral-reasoning-replay - #11397",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var body = pm.response.text() || '';",
+                      "pm.test('replayed assistant reasoning is not rejected by Mistral', function () {",
+                      "  pm.expect(body, 'Mistral rejected a replayed reasoning field (extra_forbidden): ' + body).to.not.include('extra_forbidden');",
+                      "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
+                      "});",
+                      "pm.test('Mistral receives thinking before the answer, without flat reasoning fields', function () {",
+                      "  var raw = pm.response.json().extra_fields.raw_request;",
+                      "  var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                      "  pm.expect(parsed, 'missing raw_request: ' + body).to.be.an('object');",
+                      "  pm.expect(parsed.model, 'unexpected Vertex publisher model: ' + body).to.equal('mistral-medium-3');",
+                      "  var assistant = (parsed.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                      "  pm.expect(assistant, 'no assistant message in raw_request: ' + JSON.stringify(raw)).to.not.equal(undefined);",
+                      "  pm.expect(assistant, 'unexpected flat reasoning field: ' + JSON.stringify(assistant)).to.not.have.any.keys('reasoning_content', 'reasoning', 'reasoning_details');",
+                      "  pm.expect(assistant.content, 'assistant history: ' + JSON.stringify(assistant)).to.deep.equal([",
+                      "    { type: 'thinking', thinking: [{ type: 'text', text: 'Simple greeting. Respond briefly.' }] },",
+                      "    { type: 'text', text: 'Hi! What can I help you with today?' }",
+                      "  ]);",
+                      "  pm.expect(pm.response.json().choices, 'no choices returned: ' + body).to.be.an('array').that.is.not.empty;",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\"model\":\"vertex/mistral-medium-3\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hi! What can I help you with today?\",\"reasoning_content\":\"Simple greeting. Respond briefly.\"},{\"role\":\"user\",\"content\":\"Reply with just the word ok.\"}]}"
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/chat/completions",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "chat",
+                    "completions"
+                  ]
+                }
+              }
+            }
+          ]
         }
       ]
     },

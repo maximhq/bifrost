@@ -27,10 +27,16 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 	return &schemas.BifrostChatRequest{
 		Provider:  provider,
 		Model:     model,
-		Input:     ConvertOpenAIMessagesToBifrostMessages(req.Messages),
+		Input:     convertOpenAIMessagesToBifrostMessages(req.Messages, usesMistralChat(ctx, provider, model)),
 		Params:    &params,
 		Fallbacks: schemas.ParseFallbacks(req.Fallbacks),
 	}
+}
+
+// Vertex custom containers use their own OpenAI contract, independent of the model family.
+func usesMistralChat(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
+	return provider == schemas.Mistral || (provider == schemas.Vertex &&
+		schemas.GetVertexEndpoint(ctx) == nil && schemas.IsMistralModelFamily(ctx, model))
 }
 
 // chatToolImagesSupported reports whether a tool's images may move into user
@@ -52,11 +58,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
+	mistral := usesMistralChat(ctx, bifrostReq.Provider, bifrostReq.Model)
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
-		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider)),
+		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider), mistral),
 		Provider: bifrostReq.Provider,
+		mistral:  mistral,
 	}
 
 	// OpenRouter replays reasoning_details (signed thinking, redacted blocks) to the underlying
@@ -290,7 +298,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		}
 
 		// Apply Mistral-specific transformations for Vertex Mistral models
-		if schemas.IsMistralModel(bifrostReq.Model) {
+		if mistral {
 			openaiReq.applyMistralCompatibility(caps)
 		} else if openaiReq.Reasoning != nil && openaiReq.Reasoning.Effort != nil &&
 			*openaiReq.Reasoning.Effort == "none" {
@@ -455,13 +463,64 @@ func (req *OpenAIChatRequest) applyMistralCompatibility(caps schemas.ModelCaps) 
 	if req.Reasoning != nil && req.Reasoning.Effort != nil {
 		req.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(*req.Reasoning.Effort, mistralLegacyEffortControl))
 	}
+}
 
-	// Mistral rejects unknown assistant fields with 422 extra_forbidden, reasoning_content included
-	for i := range req.Messages {
-		if assistantMessage := req.Messages[i].OpenAIChatAssistantMessage; assistantMessage != nil {
-			assistantMessage.Reasoning = nil
+// An explicit trace wins even when a detail has the same text. On fallback
+// from another provider, ignore its flat projection and replay only text parts.
+func mistralThinkingParts(assistant *schemas.ChatAssistantMessage) []schemas.ChatContentBlock {
+	if assistant == nil {
+		return nil
+	}
+	if trace := assistant.Reasoning; trace != nil && *trace != "" && !assistant.HasProjectedReasoning() {
+		return []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: trace}}
+	}
+	var parts []schemas.ChatContentBlock
+	for _, d := range assistant.ReasoningDetails {
+		if d.Type == schemas.BifrostReasoningDetailsTypeText && d.Text != nil && *d.Text != "" {
+			parts = append(parts, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: d.Text})
 		}
 	}
+	return parts
+}
+
+// mistralThinkingContent prepends a ThinkChunk without editing shared history.
+// A native chunk already contains the original reasoning and takes precedence.
+func mistralThinkingContent(content *schemas.ChatMessageContent, assistant *schemas.ChatAssistantMessage) *schemas.ChatMessageContent {
+	var answer []schemas.ChatContentBlock
+	if content != nil && len(content.ContentBlocks) != 0 {
+		answer = content.ContentBlocks
+		invalid := func(block schemas.ChatContentBlock) bool {
+			return block.Type == schemas.ChatContentBlockTypeThinking && !block.HasMistralThinking()
+		}
+		if slices.ContainsFunc(answer, invalid) {
+			answer = slices.DeleteFunc(slices.Clone(answer), invalid)
+			content = nil
+			if len(answer) != 0 {
+				content = &schemas.ChatMessageContent{ContentBlocks: answer}
+			}
+		}
+		for i := range answer {
+			if answer[i].Type == schemas.ChatContentBlockTypeThinking {
+				return content
+			}
+		}
+	}
+	parts := mistralThinkingParts(assistant)
+	if len(parts) == 0 {
+		return content
+	}
+	if content != nil && content.ContentStr != nil && *content.ContentStr != "" {
+		answer = []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: content.ContentStr}}
+	}
+	// The generated chunk contains only strings.
+	thinking, _ := utils.MarshalSorted(parts)
+	blocks := make([]schemas.ChatContentBlock, len(answer)+1)
+	blocks[0] = schemas.ChatContentBlock{
+		Type:              schemas.ChatContentBlockTypeThinking,
+		MistralThinkChunk: &schemas.MistralThinkChunk{Thinking: thinking},
+	}
+	copy(blocks[1:], answer)
+	return &schemas.ChatMessageContent{ContentBlocks: blocks}
 }
 
 // applyMiniMaxCompatibility turns reasoning effort "none", which MiniMax rejects, into thinking:disabled.

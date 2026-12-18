@@ -50,7 +50,7 @@ try {
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
   machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
   coreweaveRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("CoreWeave Forge provider"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge"]) {
+  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge", "anthropic", "mistral", "vertex"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -72,6 +72,17 @@ test("an OpenAI row that replays Gemini items is OpenAI's", () => {
   const rows = (provider) => partitions[provider].filter((n) => n.includes(" / 383.21 "));
   assert.deepEqual(rows("gemini"), [], "383.21 calls OpenAI");
   assert.equal(rows("openai").length, 1, "383.21 is in the openai partition");
+});
+
+test("Mistral replay follows the model host, not the SDK route or publisher name", () => {
+  const replay = (provider) => partitions[provider].filter((row) => row.includes("mistral-reasoning-replay"));
+  for (const path of ["/openai/v1/chat/completions", "/anthropic/v1/messages"]) {
+    assert.ok(replay("mistral").some((row) => row.includes(path) && !row.includes(" streaming ")), `missing Mistral replay on ${path}`);
+  }
+  assert.deepEqual(replay("openai"), []);
+  assert.deepEqual(replay("anthropic"), []);
+  assert.ok(replay("vertex").some((row) => row.includes("vertex/mistral-")), "missing Vertex-hosted replay");
+  assert.ok(!replay("mistral").some((row) => row.includes("vertex/mistral-")), "Vertex requests need Vertex credentials");
 });
 
 test("MachGen rows stay out of the partitions their model ids name", () => {
@@ -165,6 +176,14 @@ const proseFixture = {
             body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "Compare openai and coreweave_forge" }] }) },
           },
         },
+        {
+          name: "openai chat with a nested model",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/openai/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o-mini", metadata: { model: "mistral/other" } }) },
+          },
+        },
       ],
     },
   ],
@@ -174,7 +193,7 @@ const proseScratch = mkdtempSync(join(tmpdir(), "filter-collection-prose-"));
 try {
   const source = join(proseScratch, "fixture.json");
   writeFileSync(source, JSON.stringify(proseFixture));
-  for (const provider of ["openai", "coreweave_forge"]) {
+  for (const provider of ["openai", "coreweave_forge", "mistral"]) {
     const out = join(proseScratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", source, "--out", out, "--provider", provider], { stdio: "pipe" });
     prosePartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -184,8 +203,9 @@ try {
 }
 
 test("a provider named only in a prompt does not claim the row", () => {
-  assert.equal(prosePartitions.openai.length, 1, "the openai row stays in the openai partition");
+  assert.equal(prosePartitions.openai.length, 2, "the prompt and nested metadata must not redirect OpenAI rows");
   assert.deepEqual(prosePartitions.coreweave_forge, [], "the coreweave_forge partition must not claim it");
+  assert.deepEqual(prosePartitions.mistral, [], "a nested model is not the Mistral destination");
 });
 
 // The Interactions folders mix three kinds of rows: native Gemini creates on /genai, translated creates
