@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/streaming"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 const (
@@ -1386,6 +1387,7 @@ type LoggerPlugin struct {
 	mcpToolLogCallback           MCPToolLogCallback // Callback for MCP tool log entries
 	droppedRequests              atomic.Int64
 	droppedDuringMaintenance     atomic.Int64                   // Subset of droppedRequests dropped while the writer was paused for a logstore migration
+	reportedDrops                atomic.Int64                   // droppedRequests as of the last count FlushWrites returned
 	writerPaused                 atomic.Bool                    // Set by batchWriter while it waits out another node's logstore migration
 	maintenanceCapSpent          atomic.Bool                    // batchWriter already paused maintenanceMaxPause for the current migration window
 	cleanupTicker                *time.Ticker                   // Ticker for cleaning up old processing logs
@@ -2218,6 +2220,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		p.logger.Error("context is nil in PostLLMHook")
 		return result, bifrostErr, nil
 	}
+	// Whatever this hook does with the request, the usage sync's hold on its charge ends when the hook
+	// returns, unless a row it parked still holds it (see usageticket.Claim).
+	defer usageticket.End(ctx)
 	requestID, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 	if !ok || requestID == "" {
 		p.logger.Error("request-id not found in context or is empty")
@@ -2542,6 +2547,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
 		entry.ClusterNodeID = &nodeID
 	}
+	// budget_ids and rate_limit_ids are the usage sync's only record of who was charged.
 	if budgetIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string); ok && len(budgetIDs) > 0 {
 		entry.BudgetIDsParsed = budgetIDs
 	}
@@ -2950,6 +2956,9 @@ func (p *LoggerPlugin) Cleanup() error {
 		// After closed is set, so no new row can be held behind this pass, and
 		// before the writer stops, so the released rows are drained with the rest.
 		p.releaseHeldGuardrailRows()
+		// Rows parked for Inject are not written at shutdown, but each holds its request's usage claim,
+		// which would stall a usage sync's drain until its timeout.
+		p.dropParkedInjectRows(time.Now())
 		if p.cleanupTicker != nil {
 			p.cleanupTicker.Stop()
 		}
@@ -3039,6 +3048,9 @@ drainQueue:
 // Multiple entries per traceID are supported (e.g. fallback/retry attempts within the same trace).
 func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *logstore.Log, callback func(entry *logstore.Log)) {
 	entry.MetadataParsed = mergeClientDisconnectMetadata(entry.MetadataParsed, ctx)
+	// The row holds the request's usage claim until it reaches the writer queue (see sendLogToQueue).
+	entry.UsageClaim = usageticket.ClaimOf(ctx)
+	entry.UsageClaim.Park()
 	policy := p.resolveContentPolicy(ctx)
 	// ContentHidden marks entries whose content the API/UI never serves back —
 	// both the retained-in-object-storage case and the dropped-entirely case.
@@ -3085,8 +3097,10 @@ func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *l
 		// The trace may have ended between the check above and this store. Inject
 		// runs after EndTrace, so if it already drained, this fresh slot is
 		// orphaned: reclaim it. If Inject has not drained yet, it wins the
-		// LoadAndDelete below and drains the entry itself.
-		if p.traceAlreadyEnded(ctx, traceID) {
+		// LoadAndDelete below and drains the entry itself. A slot stored after
+		// Cleanup dropped the parked rows is orphaned too: the enqueue below then
+		// releases the row's usage claim instead of leaving it held.
+		if p.traceAlreadyEnded(ctx, traceID) || p.closed.Load() {
 			if val, ok := p.pendingLogsToInject.LoadAndDelete(traceID); ok {
 				orphaned := val.(*pendingInjectEntries)
 				orphaned.mu.Lock()
@@ -3882,6 +3896,8 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 		p.logger.Error("context is nil in PostMCPHook")
 		return resp, bifrostErr, nil
 	}
+	// The tool log is queued before this hook returns, so the usage sync's hold ends with it.
+	defer usageticket.End(ctx)
 
 	// Skip non tool-execute envelopes (Ping/ListTools). The MCP gate stamps
 	// MCPRequestType on both the success response and the error, so a single check
