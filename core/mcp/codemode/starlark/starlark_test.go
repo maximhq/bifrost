@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/canonical/starlark/starlark"
@@ -581,31 +579,6 @@ func TestGeneratePythonErrorHintsNewCases(t *testing.T) {
 	})
 }
 
-func TestCodeModeSandboxToolRoundTrip(t *testing.T) {
-	var called bool
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result := runSandbox(ctx, schemas.MCPCodeModeLimits{}.WithDefaults(), "result = server.echo(value=7)", map[string][]string{"server": {"server-echo"}}, func(_ context.Context, client, tool string, args map[string]interface{}, log func(string)) (interface{}, error) {
-		called = true
-		if client != "server" || tool != "server-echo" || args["value"] != int64(7) {
-			t.Fatalf("wrong call: %s %s %+v", client, tool, args)
-		}
-		log("tool completed")
-		return map[string]interface{}{"value": int64(7)}, nil
-	})
-	if !called || result.Errors != nil {
-		t.Fatalf("tool round trip failed: %+v", result)
-	}
-	if got, ok := result.Result.(map[string]interface{}); !ok || got["value"] != int64(7) {
-		t.Fatalf("result=%#v", result.Result)
-	}
-	if len(result.Logs) != 1 || result.Logs[0] != "tool completed" {
-		t.Fatalf("logs=%v", result.Logs)
-	}
-}
-
-// json and math are predeclared so a script can parse a string result itself; a server bound
-// under either name keeps that name.
 // TestThreadChargeChargesToolResults pins the per-run charge the engine hands each tool call:
 // decoding a tool result is charged to the thread's memory budget.
 func TestThreadChargeChargesToolResults(t *testing.T) {
@@ -614,31 +587,6 @@ func TestThreadChargeChargesToolResults(t *testing.T) {
 	thread.SetMaxAllocs(1024)
 	if err := (*threadBudget)(thread).Charge(100); err == nil {
 		t.Fatal("JSON decoding was not charged to execution budget")
-	}
-}
-
-// TestStarlarkEngineReportsWhetherAResultWasSet pins the engine's result flag: a result set to
-// any value but None is a result, falsy values included, and None or no assignment is none.
-func TestStarlarkEngineReportsWhetherAResultWasSet(t *testing.T) {
-	for _, tc := range []struct {
-		code string
-		want bool
-	}{
-		{"result = 0", true},
-		{"result = False", true},
-		{"result = \"\"", true},
-		{"result = []", true},
-		{"result = None", false},
-		{"x = 1", false},
-		{"result = 1\nfail(\"boom\")", false},
-	} {
-		run := Engine().Run(context.Background(), codemode.Run{Source: tc.code, Limits: schemas.MCPCodeModeLimits{}.WithDefaults()})
-		if run.HasResult != tc.want {
-			t.Fatalf("%q: HasResult = %v, want %v (%+v)", tc.code, run.HasResult, tc.want, run)
-		}
-	}
-	if Engine().Language() != schemas.CodeModeLanguageStarlark {
-		t.Fatalf("language = %q", Engine().Language())
 	}
 }
 
@@ -694,92 +642,6 @@ func TestStarlarkEngineBindsNoToolWithoutACaller(t *testing.T) {
 	}
 }
 
-func TestCodeModeSandboxJSONAndMathModules(t *testing.T) {
-	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
-	returning := func(value interface{}) sandboxToolCaller {
-		return func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error) {
-			return value, nil
-		}
-	}
-
-	t.Run("decode, encode and math are available", func(t *testing.T) {
-		code := "parsed = json.decode(server.echo())\nresult = [len(parsed[\"items\"]), json.encode({\"a\": 1}), math.floor(2.7)]"
-		result := runSandbox(context.Background(), limits, code, map[string][]string{"server": {"server-echo"}}, returning(`{"items":[1,2,3]}`))
-		if result.Errors != nil {
-			t.Fatalf("modules unavailable: %s", result.Errors.Message)
-		}
-		got, _ := sonic.Marshal(result.Result)
-		if string(got) != `[3,"{\"a\":1}",2]` {
-			t.Fatalf("result=%s", got)
-		}
-	})
-
-	t.Run("a server named json keeps its binding", func(t *testing.T) {
-		result := runSandbox(context.Background(), limits, "result = [json.echo(), math.floor(1.5)]", map[string][]string{"json": {"json-echo"}}, returning("from the server"))
-		if result.Errors != nil {
-			t.Fatalf("server binding lost: %s", result.Errors.Message)
-		}
-		got, _ := sonic.Marshal(result.Result)
-		if string(got) != `["from the server",1]` {
-			t.Fatalf("result=%s", got)
-		}
-	})
-
-	t.Run("decoding is charged to the memory budget", func(t *testing.T) {
-		small := limits
-		small.MaxMemoryBytes = 1 << 20
-		payload := "[" + strings.TrimSuffix(strings.Repeat("1,", 200_000), ",") + "]"
-		bindings := map[string][]string{"server": {"server-echo"}}
-		// Control: the payload itself fits, so the decode is what exceeds the budget.
-		if result := runSandbox(context.Background(), small, "result = len(server.echo())", bindings, returning(payload)); result.Errors != nil {
-			t.Fatalf("the payload alone exceeded the budget: %s", result.Errors.Message)
-		}
-		result := runSandbox(context.Background(), small, "result = len(json.decode(server.echo()))", bindings, returning(payload))
-		if result.Errors == nil || !strings.Contains(result.Errors.Message, "exceeded memory allocation limits") {
-			t.Fatalf("a 200,000-element decode was not charged to a 1 MiB budget: %+v", result)
-		}
-	})
-}
-
-// Executions parked in slow tool calls must not block or reject other executions.
-func TestCodeModeSandboxNoGlobalConcurrencyCap(t *testing.T) {
-	const executions = 1000
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	entered := make(chan struct{}, executions)
-	release := make(chan struct{})
-	results := make(chan ExecutionResult, executions)
-	for i := 0; i < executions; i++ {
-		go func() {
-			results <- runSandbox(ctx, schemas.MCPCodeModeLimits{}.WithDefaults(), "result = server.wait()", map[string][]string{"server": {"server-wait"}}, func(callCtx context.Context, _, _ string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
-				entered <- struct{}{}
-				select {
-				case <-release:
-					return int64(1), nil
-				case <-callCtx.Done():
-					return nil, callCtx.Err()
-				}
-			})
-		}()
-	}
-	for i := 0; i < executions; i++ {
-		select {
-		case <-entered:
-		case result := <-results:
-			close(release)
-			t.Fatalf("execution finished before every execution reached its tool call: %+v", result.Errors)
-		case <-ctx.Done():
-			t.Fatal("executions did not run concurrently")
-		}
-	}
-	close(release)
-	for i := 0; i < executions; i++ {
-		if result := <-results; result.Errors != nil || result.Result != int64(1) {
-			t.Fatalf("concurrent execution failed: %+v", result.Errors)
-		}
-	}
-}
-
 func TestCodeModeMemoryBudget(t *testing.T) {
 	// Raise only the computation budget to exercise the independent memory
 	// guard: the normal configuration may reject large operations on cost first.
@@ -798,25 +660,6 @@ func TestCodeModeMemoryBudget(t *testing.T) {
 	}
 }
 
-func TestCodeModeBoundedValues(t *testing.T) {
-	for _, code := range []string{
-		"result = 1 << 128\nfor i in range(6):\n    result *= result",
-		"result = 1 << 1000000000",
-		"result = []\nresult.append(result)",
-		"result = {}\nresult['self'] = result",
-		"result = [0]\nfor i in range(30):\n    result = [result, result]",
-		"result = []\nfor i in range(100):\n    result = [result]",
-		"result = '%1000000000s' % 'x'",
-		"result = '{}'.format('x' * 1000000000)",
-		"result = ''.join(['abc'] * 100000000)",
-	} {
-		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), code, nil, nil)
-		if result.Errors == nil {
-			t.Fatalf("expected bounded execution: %s", code)
-		}
-	}
-}
-
 func TestCodeModeRejectsUnmeteredBuiltin(t *testing.T) {
 	thread := newSandboxThread(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults())
 	defer thread.Cancel("test finished")
@@ -828,198 +671,6 @@ func TestCodeModeRejectsUnmeteredBuiltin(t *testing.T) {
 	_, err := starlark.Call(thread, fn, nil, nil)
 	if called || !errors.Is(err, starlark.ErrSafety) {
 		t.Fatalf("unmetered builtin accepted: called=%v err=%v", called, err)
-	}
-}
-
-func TestCodeModeToolBoundaryLimits(t *testing.T) {
-	bindings := map[string][]string{"server": {"server-echo"}}
-	t.Run("cyclic arguments never call tool", func(t *testing.T) {
-		called := false
-		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "a = []\na.append(a)\nresult = server.echo(value=a)", bindings,
-			func(_ context.Context, _, _ string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
-				called = true
-				return nil, nil
-			})
-		if called || result.Errors == nil {
-			t.Fatalf("cyclic arguments escaped conversion: %+v", result)
-		}
-	})
-	t.Run("tool results", func(t *testing.T) {
-		cycle := map[string]interface{}{}
-		cycle["self"] = cycle
-		for _, value := range []interface{}{cycle, strings.Repeat("x", schemas.DefaultCodeModeMaxValueBytes+1), make([]interface{}, schemas.DefaultCodeModeMaxValueBytes)} {
-			result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = server.echo()", bindings,
-				func(_ context.Context, _, _ string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
-					return value, nil
-				})
-			if result.Errors == nil {
-				t.Fatal("accepted an unbounded tool result")
-			}
-		}
-	})
-	t.Run("call count", func(t *testing.T) {
-		calls := 0
-		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "for i in range(65):\n    server.echo()", bindings,
-			func(_ context.Context, _, _ string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
-				calls++
-				return nil, nil
-			})
-		if calls != 64 || result.Errors == nil || !strings.Contains(result.Errors.Message, "tool call limit") {
-			t.Fatalf("calls=%d, result=%+v", calls, result)
-		}
-	})
-}
-
-func TestCodeModeConfigurableLimits(t *testing.T) {
-	bindings := map[string][]string{"server": {"server-echo"}}
-	echo := func(_ context.Context, _, _ string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
-		return int64(1), nil
-	}
-	nested := func(depth int) string {
-		return "result = 1\nfor i in range(" + strconv.Itoa(depth) + "):\n    result = [result]"
-	}
-	for _, tc := range []struct {
-		name    string
-		limits  schemas.MCPCodeModeLimits
-		code    string
-		wantErr string // empty means the execution must succeed
-	}{
-		{name: "source lowered", limits: schemas.MCPCodeModeLimits{MaxSourceBytes: 16}, code: "result = 1 + 2 + 3 + 4", wantErr: "source limit"},
-		{name: "steps lowered", limits: schemas.MCPCodeModeLimits{MaxSteps: 1000}, code: "for i in range(100000):\n    pass", wantErr: "steps"},
-		{name: "memory lowered", limits: schemas.MCPCodeModeLimits{MaxMemoryBytes: 64 << 10}, code: "result = len([0] * 100000)", wantErr: "allocation"},
-		{name: "logs lowered", limits: schemas.MCPCodeModeLimits{MaxLogBytes: 64}, code: "print('x' * 100)", wantErr: "log limit"},
-		{name: "tool calls lowered", limits: schemas.MCPCodeModeLimits{MaxToolCalls: 2}, code: "for i in range(3):\n    server.echo()", wantErr: "tool call limit"},
-		{name: "value lowered", limits: schemas.MCPCodeModeLimits{MaxValueBytes: 2048}, code: "result = 'x' * 4096", wantErr: "size limit"},
-		{name: "depth lowered", limits: schemas.MCPCodeModeLimits{MaxNestingDepth: 3}, code: nested(5), wantErr: "nesting limit"},
-		{name: "steps at default", limits: schemas.MCPCodeModeLimits{}, code: "for i in range(2000000):\n    pass", wantErr: "steps"},
-		{name: "steps raised", limits: schemas.MCPCodeModeLimits{MaxSteps: 50_000_000}, code: "for i in range(2000000):\n    pass"},
-		{name: "tool calls raised", limits: schemas.MCPCodeModeLimits{MaxToolCalls: 100}, code: "for i in range(65):\n    server.echo()"},
-		{name: "value raised", limits: schemas.MCPCodeModeLimits{MaxValueBytes: 4 << 20, MaxMemoryBytes: 256 << 20, MaxSteps: 50_000_000}, code: "result = 'x' * 300000"},
-		{name: "depth raised", limits: schemas.MCPCodeModeLimits{MaxNestingDepth: 100}, code: nested(80)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result := runSandbox(context.Background(), tc.limits.WithDefaults(), tc.code, bindings, echo)
-			if tc.wantErr == "" {
-				if result.Errors != nil {
-					t.Fatalf("expected success, got %+v", result.Errors)
-				}
-				return
-			}
-			if result.Errors == nil || !strings.Contains(result.Errors.Message, tc.wantErr) {
-				t.Fatalf("expected %q error, got %+v", tc.wantErr, result.Errors)
-			}
-		})
-	}
-}
-
-func TestCodeModeToolLogsDoNotExhaustPrintBudget(t *testing.T) {
-	bindings := map[string][]string{"server": {"server-echo"}}
-	line := "[TOOL] server.echo raw response: " + strings.Repeat("x", 4000)
-	calls := 0
-	result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "for i in range(30):\n    server.echo()\nresult = 1", bindings,
-		func(_ context.Context, _, _ string, _ map[string]interface{}, log func(string)) (interface{}, error) {
-			calls++
-			log(line)
-			return int64(1), nil
-		})
-	if result.Errors != nil || result.Result != int64(1) || calls != 30 {
-		t.Fatalf("tool diagnostics ended the execution: calls=%d result=%+v", calls, result.Errors)
-	}
-	markers := 0
-	for _, l := range result.Logs {
-		if strings.Contains(l, "further tool logs omitted") {
-			markers++
-		}
-	}
-	if markers != 1 {
-		t.Fatalf("expected exactly one omission marker, got %d in %d log lines", markers, len(result.Logs))
-	}
-}
-
-func TestCodeModeUnsupportedStatementHint(t *testing.T) {
-	for _, code := range []string{
-		"try:\n    x = 1\nexcept:\n    pass",
-		"raise ValueError('x')",
-		"x = 1\ntry:\n    x = 2\nfinally:\n    pass",
-	} {
-		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), code, nil, nil)
-		if result.Errors == nil {
-			t.Fatalf("expected a parse error for %q", code)
-		}
-		hints := strings.Join(result.Errors.Hints, "\n")
-		if !strings.Contains(hints, "does NOT support try/except") {
-			t.Fatalf("missing try/except hint for %q: %+v", code, result.Errors)
-		}
-		// The parse error says nothing about dicts or tool calls, so generic advice only buries the hint.
-		if strings.Contains(hints, "Access dict values with brackets") {
-			t.Fatalf("generic hints follow the try/except hint for %q:\n%s", code, hints)
-		}
-	}
-}
-
-func TestCodeModeInboundToolStringsChargedAtRawSize(t *testing.T) {
-	bindings := map[string][]string{"server": {"server-big"}}
-	big := strings.Repeat("x", 300_000)
-	call := func(_ context.Context, _, _ string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
-		return map[string]interface{}{"body": big}, nil
-	}
-	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
-	if result := runSandbox(context.Background(), limits, "result = len(server.big()['body'])", bindings, call); result.Errors != nil || result.Result != int64(300_000) {
-		t.Fatalf("a tool string within the 1 MiB budget was rejected: %+v", result.Errors)
-	}
-	if result := runSandbox(context.Background(), limits, "result = server.big()['body']", bindings, call); result.Errors == nil || !strings.Contains(result.Errors.Message, "size limit") {
-		t.Fatalf("returning the string must still be charged for JSON escaping: %+v", result.Errors)
-	}
-}
-
-func TestCodeModeDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	result := runSandbox(ctx, schemas.MCPCodeModeLimits{}.WithDefaults(), "while True:\n    pass", nil, nil)
-	if result.Errors == nil || !strings.Contains(result.Errors.Message, "deadline") {
-		t.Fatalf("expected deadline error: %+v", result)
-	}
-}
-
-func BenchmarkCodeModeExecution(b *testing.B) {
-	for _, tc := range []struct{ name, code string }{
-		{"scalar", "result = 6 * 7"},
-		{"transform", "result = [x * 2 for x in range(100)]"},
-		{"tool", "result = server.echo(value=7)"},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			bindings := map[string][]string{"server": {"server-echo"}}
-			call := func(_ context.Context, _, _ string, args map[string]interface{}, _ func(string)) (interface{}, error) {
-				return args, nil
-			}
-			b.ReportAllocs()
-			for b.Loop() {
-				result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), tc.code, bindings, call)
-				if result.Errors != nil {
-					b.Fatal(result.Errors.Message)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkCodeModeExecutionManyTools runs one tool call on a server with 800 bound tools, so
-// it measures what binding every tool's callable name costs per run.
-func BenchmarkCodeModeExecutionManyTools(b *testing.B) {
-	tools := make([]string, 800)
-	for i := range tools {
-		tools[i] = "server-tool_" + strconv.Itoa(i)
-	}
-	bindings := map[string][]string{"server": tools}
-	call := func(_ context.Context, _, _ string, args map[string]interface{}, _ func(string)) (interface{}, error) {
-		return args, nil
-	}
-	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
-	b.ReportAllocs()
-	for b.Loop() {
-		if result := runSandbox(context.Background(), limits, "result = server.tool_7(value=7)", bindings, call); result.Errors != nil {
-			b.Fatal(result.Errors.Message)
-		}
 	}
 }
 
@@ -1110,150 +761,6 @@ func TestStubsFallBackWhenTheUnionIsTooComplex(t *testing.T) {
 	}
 }
 
-// A union property renders as the Python union of its members, not Any.
-func TestJSONSchemaToPythonRendersUnions(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		schema map[string]interface{}
-		want   string
-	}{
-		{"consts", map[string]interface{}{"anyOf": []interface{}{
-			map[string]interface{}{"type": "string", "const": "sales"},
-			map[string]interface{}{"type": "string", "const": "inventory"},
-		}}, `Literal["sales", "inventory"]`},
-		{"consts and enums", map[string]interface{}{"oneOf": []interface{}{
-			map[string]interface{}{"const": "a"},
-			map[string]interface{}{"enum": []interface{}{"b", "c"}},
-		}}, `Literal["a", "b", "c"]`},
-		{"types", map[string]interface{}{"anyOf": []interface{}{
-			map[string]interface{}{"type": "string"},
-			map[string]interface{}{"type": "integer"},
-		}}, "str | int"},
-		{"nullable", map[string]interface{}{"oneOf": []interface{}{
-			map[string]interface{}{"type": "string"},
-			map[string]interface{}{"type": "null"},
-		}}, "str | None"},
-		{"duplicates", map[string]interface{}{"anyOf": []interface{}{
-			map[string]interface{}{"type": "string", "format": "date"},
-			map[string]interface{}{"type": "string"},
-		}}, "str"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := jsonSchemaToPython(plainSchema(tc.schema)); got != tc.want {
-				t.Fatalf("jsonSchemaToPython() = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-// Fixed values render as Python literals: strings quoted, numbers and booleans bare, null as
-// None. A value Literal cannot hold (an object or a list) leaves the type to the schema's type.
-func TestJSONSchemaToPythonRendersLiterals(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		schema string
-		want   string
-	}{
-		{"string enum", `{"type": "string", "enum": ["a", "b"]}`, `Literal["a", "b"]`},
-		{"integer enum", `{"type": "integer", "enum": [1, 2, 3]}`, "Literal[1, 2, 3]"},
-		{"number enum", `{"type": "number", "enum": [0.5, 2]}`, "Literal[0.5, 2]"},
-		{"mixed enum with null", `{"enum": ["a", 1, null]}`, `Literal["a", 1, None]`},
-		{"boolean const", `{"const": true}`, "Literal[True]"},
-		{"integer const", `{"const": 7}`, "Literal[7]"},
-		{"const narrows its enum", `{"enum": ["auto", "fixed"], "const": "fixed"}`, `Literal["fixed"]`},
-		{"numeric consts in a union", `{"anyOf": [{"const": 1}, {"const": 2}]}`, "Literal[1, 2]"},
-		{"object const keeps the type", `{"type": "object", "const": {"a": 1}}`, "dict"},
-		{"list in an enum keeps the type", `{"type": "array", "items": {"type": "integer"}, "enum": [[1, 2]]}`, "list[int]"},
-		{"type list", `{"type": ["string", "null"]}`, "str | None"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var decoded map[string]interface{}
-			if err := json.Unmarshal([]byte(tc.schema), &decoded); err != nil {
-				t.Fatal(err)
-			}
-			restored := schemas.NewOrderedMap()
-			if err := sonic.Unmarshal([]byte(tc.schema), restored); err != nil {
-				t.Fatal(err)
-			}
-			for shape, schema := range map[string]jsonSchema{"fresh": plainSchema(decoded), "restored": restored} {
-				if got := jsonSchemaToPython(schema); got != tc.want {
-					t.Fatalf("%s: jsonSchemaToPython() = %q, want %q", shape, got, tc.want)
-				}
-			}
-		})
-	}
-}
-
-// A property-level allOf (what flattening a root allOf leaves on a property its members define
-// differently) renders as its narrowest member: fixed values win, enums intersect, the same type
-// stays, and types that cannot both hold give Any.
-func TestJSONSchemaToPythonRendersAllOf(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		schema string
-		want   string
-	}{
-		{"const and type", `{"allOf": [{"type": "string", "const": "sales"}, {"type": "string"}]}`, `Literal["sales"]`},
-		{"enums intersect", `{"allOf": [{"enum": ["a", "b", "c"]}, {"enum": ["b", "c", "d"]}]}`, `Literal["b", "c"]`},
-		{"same type", `{"allOf": [{"type": "string", "format": "date"}, {"type": "string", "minLength": 1}]}`, "str"},
-		{"own type with untyped members", `{"type": "string", "allOf": [{"minLength": 1}]}`, "str"},
-		{"number narrowed to integer", `{"allOf": [{"type": "number"}, {"type": "integer"}]}`, "int"},
-		{"conflicting types", `{"allOf": [{"type": "string"}, {"type": "integer"}]}`, "Any"},
-		{"disjoint enums", `{"allOf": [{"enum": ["a"]}, {"enum": ["b"]}]}`, "Any"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var decoded map[string]interface{}
-			if err := json.Unmarshal([]byte(tc.schema), &decoded); err != nil {
-				t.Fatal(err)
-			}
-			restored := schemas.NewOrderedMap()
-			if err := sonic.Unmarshal([]byte(tc.schema), restored); err != nil {
-				t.Fatal(err)
-			}
-			for shape, schema := range map[string]jsonSchema{"fresh": plainSchema(decoded), "restored": restored} {
-				if got := jsonSchemaToPython(schema); got != tc.want {
-					t.Fatalf("%s: jsonSchemaToPython() = %q, want %q", shape, got, tc.want)
-				}
-			}
-		})
-	}
-}
-
-// Boolean members follow their operator: true in a union accepts anything (Any), false never
-// matches and drops out; in allOf, true adds nothing and false leaves no valid value (Any).
-// {"not": {}} is how discovery stores false.
-func TestJSONSchemaToPythonBooleanMembers(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		schema string
-		want   string
-	}{
-		{"anyOf with true", `{"anyOf": [true, {"type": "string"}]}`, "Any"},
-		{"oneOf with true", `{"oneOf": [true, {"type": "string"}]}`, "Any"},
-		{"anyOf with false", `{"anyOf": [false, {"type": "string"}]}`, "str"},
-		{"anyOf with never", `{"anyOf": [{"not": {}}, {"type": "string"}]}`, "str"},
-		{"allOf with true", `{"allOf": [true, {"type": "string"}]}`, "str"},
-		{"allOf with false", `{"allOf": [false, {"type": "string"}]}`, "Any"},
-		{"allOf with never", `{"allOf": [{"not": {}}, {"type": "string"}]}`, "Any"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var decoded map[string]interface{}
-			if err := json.Unmarshal([]byte(tc.schema), &decoded); err != nil {
-				t.Fatal(err)
-			}
-			restored := schemas.NewOrderedMap()
-			if err := sonic.Unmarshal([]byte(tc.schema), restored); err != nil {
-				t.Fatal(err)
-			}
-			for shape, schema := range map[string]jsonSchema{"fresh": plainSchema(decoded), "restored": restored} {
-				if got := jsonSchemaToPython(schema); got != tc.want {
-					t.Fatalf("%s: jsonSchemaToPython() = %q, want %q", shape, got, tc.want)
-				}
-			}
-		})
-	}
-}
-
 // BenchmarkStubParameters times a stub's parameter list end to end: flattening a root union, then
 // rendering. "plain" is the common case, a tool with no union, which must not pay for flattening.
 func BenchmarkStubParameters(b *testing.B) {
@@ -1318,155 +825,6 @@ func TestGeneratePythonErrorHintsForStringResults(t *testing.T) {
 			t.Errorf("hints for %q point at a json module a server shadows:\n%s", message, shadowed)
 		}
 	}
-}
-
-// Each hint is keyed on a message Starlark actually produces, so every case runs a real script
-// rather than a hand-typed message that could drift from the interpreter's wording.
-func TestGeneratePythonErrorHintsMatchStarlarkMessages(t *testing.T) {
-	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
-	server := map[string][]string{"srv": {"srv-get"}}
-	returning := func(value interface{}, err error) sandboxToolCaller {
-		return func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error) {
-			return value, err
-		}
-	}
-
-	for _, tc := range []struct {
-		name     string
-		code     string
-		bindings map[string][]string
-		call     sandboxToolCaller
-		want     []string
-		notWant  []string
-	}{
-		{
-			name: "a missing dict key", code: "d = {\"a\": 1}\nx = d[\"x\"]",
-			want: []string{`The dict has no key "x"`, `r.get("x", default)`}, notWant: []string{"Check the error message above"},
-		},
-		{
-			name: "a tool error that mentions a key", code: "r = srv.get()", bindings: server, call: returning(nil, errors.New("API key not found")),
-			notWant: []string{"Dictionary key", "dict has no key"},
-		},
-		{
-			name: "an unknown tool", code: "r = srv.gett()", bindings: server,
-			want: []string{"srv has no tool gett", "readToolFile"}, notWant: []string{"Use dict access syntax"},
-		},
-		{
-			name: "an attribute read on a dict", code: "d = {\"a\": 1}\nx = d.a",
-			want: []string{`r["a"] or r.get("a", default)`},
-		},
-		{
-			name: "a function a module lacks", code: "x = json.parse(\"{}\")",
-			want: []string{"The json module has decode, encode, indent", "floor"},
-		},
-		{
-			name: "a server bound under a module's name", code: "x = json.parse()", bindings: map[string][]string{"json": {"json-get"}},
-			want: []string{"json has no tool parse"}, notWant: []string{"json module"},
-		},
-		{
-			name: "a str method Starlark lacks", code: "x = \"name\".ljust(10)",
-			want: []string{"str has no .ljust method"}, notWant: []string{"json.decode", "server's text"},
-		},
-		{
-			name: "a dict method called on a str result", code: "r = srv.get()\nx = r.get(\"a\")", bindings: server, call: returning(`{"a": 1}`, nil),
-			want: []string{"json.decode("},
-		},
-		{
-			name: "indexing a str result", code: "r = srv.get()\nx = r[\"a\"]", bindings: server, call: returning(`{"a": 1}`, nil),
-			want: []string{"json.decode("},
-		},
-		{
-			name: "an attribute read on a failed call", code: "r = srv.get()\nx = r.email", bindings: server, call: returning(codemode.ToolError{Message: "not found"}, nil),
-			want: []string{`hasattr(r, "error")`}, notWant: []string{"has no tool"},
-		},
-		{
-			name: "an undefined name", code: "x = youtube.search()", bindings: server,
-			want: []string{"Variable 'youtube' is not defined."},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			call := tc.call
-			if call == nil && tc.bindings != nil {
-				call = returning(nil, nil) // a run binds tools only when it has a caller
-			}
-			result := runSandbox(context.Background(), limits, tc.code, tc.bindings, call)
-			if result.Errors == nil {
-				t.Fatalf("expected an error, got result %v", result.Result)
-			}
-			hints := strings.Join(result.Errors.Hints, "\n")
-			for _, want := range tc.want {
-				if !strings.Contains(hints, want) {
-					t.Errorf("hints for %q lack %q:\n%s", result.Errors.Message, want, hints)
-				}
-			}
-			for _, notWant := range tc.notWant {
-				if strings.Contains(hints, notWant) {
-					t.Errorf("hints for %q contain %q:\n%s", result.Errors.Message, notWant, hints)
-				}
-			}
-		})
-	}
-
-	// A name can come from tool data through getattr. The error line already carries it once, so a
-	// hint that repeated it would multiply an oversized reply; a long name gets the generic hint.
-	longName := returning(strings.Repeat("b", 100_000), nil)
-	for _, tc := range []struct{ name, code string }{
-		{name: "a long attribute name on a dict", code: "n = srv.get()\nx = getattr({\"a\": 1}, n)"},
-		{name: "a long attribute name on a server", code: "n = srv.get()\nx = getattr(srv, n)"},
-		{name: "a long method name on a str", code: "n = srv.get()\nx = getattr(\"s\", n)"},
-		{name: "a long missing key", code: "n = srv.get()\nx = {\"a\": 1}[n]"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result := runSandbox(context.Background(), limits, tc.code, server, longName)
-			if result.Errors == nil {
-				t.Fatalf("expected an error, got result %v", result.Result)
-			}
-			if hints := strings.Join(result.Errors.Hints, "\n"); len(hints) > 1024 {
-				t.Fatalf("hints repeat the long name: %d bytes, starting %q", len(hints), hints[:200])
-			}
-		})
-	}
-}
-
-// A failed nested call reaches the script as a tool_error struct: hasattr finds .error, and
-// returned as-is it converts back to {"error": ...}. Using it as a dict raises with a hint.
-func TestCodeModeFailedCallIsAToolErrorValue(t *testing.T) {
-	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
-	bindings := map[string][]string{"srv": {"srv-get"}}
-	failing := func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error) {
-		return codemode.ToolError{Message: "contact 7 not found"}, nil
-	}
-
-	for _, tc := range []struct {
-		name string
-		code string
-		want string
-	}{
-		{name: "detected and read", code: "r = srv.get()\nresult = [hasattr(r, \"error\"), r.error, type(r)]", want: `[true,"contact 7 not found","struct"]`},
-		{name: "returned as-is", code: "result = srv.get()", want: `{"error":"contact 7 not found"}`},
-		{name: "a dict result has no error attribute", code: "result = hasattr({\"error\": \"x\"}, \"error\")", want: `false`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result := runSandbox(context.Background(), limits, tc.code, bindings, failing)
-			if result.Errors != nil {
-				t.Fatalf("unexpected error: %s", result.Errors.Message)
-			}
-			got, _ := sonic.Marshal(result.Result)
-			if string(got) != tc.want {
-				t.Fatalf("result=%s, want %s", got, tc.want)
-			}
-		})
-	}
-
-	t.Run("indexing it raises with a hint", func(t *testing.T) {
-		result := runSandbox(context.Background(), limits, "r = srv.get()\nresult = r[\"email\"]", bindings, failing)
-		if result.Errors == nil {
-			t.Fatalf("indexing an error value succeeded: %v", result.Result)
-		}
-		if hints := strings.Join(result.Errors.Hints, "\n"); !strings.Contains(hints, `hasattr(r, "error")`) {
-			t.Fatalf("hints do not explain the failed call:\n%s", hints)
-		}
-	})
 }
 
 // The try/except hint hands the model a check to copy. Running that exact check against a failed
@@ -1671,4 +1029,25 @@ func TestStubsKeepAToolDescriptionInsideItsComment(t *testing.T) {
 // TestConformance runs every shared code mode case on the Starlark engine.
 func TestConformance(t *testing.T) {
 	codemodeconformance.Run(t, Engine(), codemodeconformance.Cases)
+}
+
+// BenchmarkConformance measures every shared code mode workload on the Starlark engine.
+func BenchmarkConformance(b *testing.B) {
+	codemodeconformance.Bench(b, Engine(), codemodeconformance.Benchmarks)
+}
+
+// TestSchemaConformance renders every shared schema case as a Python type, from a fresh decode
+// and from a stored one.
+func TestSchemaConformance(t *testing.T) {
+	codemodeconformance.RunSchemas(t, codemodeconformance.Starlark, codemodeconformance.SchemaCases, func(t *testing.T, schema string) map[string]string {
+		var decoded map[string]interface{}
+		if err := json.Unmarshal([]byte(schema), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		restored := schemas.NewOrderedMap()
+		if err := sonic.Unmarshal([]byte(schema), restored); err != nil {
+			t.Fatal(err)
+		}
+		return map[string]string{"fresh": jsonSchemaToPython(plainSchema(decoded)), "restored": jsonSchemaToPython(restored)}
+	})
 }

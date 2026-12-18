@@ -198,4 +198,18 @@ func TestBenchEndsACaseThatWaits(t *testing.T) {
 // or a reason whose nearest case does not exist.
 func TestEveryCaseCoversEveryLanguage(t *testing.T) {
 	Validate(t, Cases)
+	for _, c := range SchemaCases {
+		for _, lang := range Languages {
+			if _, ok := c.Want[lang]; !ok {
+				t.Errorf("schema case %q has no %s rendering", c.Name, lang)
+			}
+		}
+	}
+	for _, c := range Benchmarks {
+		for _, lang := range Languages {
+			if _, ok := c.Source[lang]; !ok {
+				t.Errorf("benchmark %q has no %s source", c.Name, lang)
+			}
+		}
+	}
 }
