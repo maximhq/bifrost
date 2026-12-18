@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -191,6 +192,43 @@ func ResolveSessionIDFromHeaders(headers map[string]string) string {
 		return sessionID
 	}
 	return ResolveHarnessSessionID(headers)
+}
+
+// ApplySessionTTLHeader applies an x-bf-session-ttl value to ctx: a Go
+// duration or a whole number of seconds. A value that is neither, is not
+// positive, or is more seconds than a duration holds is ignored so the default
+// session TTL applies. HTTP requests and WebSocket session setup both read the
+// header through this function.
+func ApplySessionTTLHeader(ctx *schemas.BifrostContext, value string) {
+	value = strings.TrimSpace(value)
+	ttl, err := time.ParseDuration(value)
+	if err != nil {
+		seconds, parseErr := strconv.ParseInt(value, 10, 64)
+		if parseErr != nil || seconds <= 0 || seconds > int64(math.MaxInt64/time.Second) {
+			return
+		}
+		ttl = time.Duration(seconds) * time.Second
+	}
+	if ttl > 0 {
+		ctx.SetValue(schemas.BifrostContextKeySessionTTL, ttl)
+	}
+}
+
+// ApplySessionAffinityHeader applies an x-bf-session-affinity value to ctx:
+// on/true/1 or off/false/0 in any case. Off keeps the session id for logs
+// without letting it pin the request; anything else is ignored. HTTP requests
+// and WebSocket session setup both read the header through this function.
+func ApplySessionAffinityHeader(ctx *schemas.BifrostContext, value string) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "1":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+	case "off", "false", "0":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+	default:
+		if logger != nil {
+			logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+		}
+	}
 }
 
 // ResolveSessionIDFromRequest is ResolveSessionIDFromHeaders for callers that
@@ -657,32 +695,12 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
 		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
-			}
+			ApplySessionTTLHeader(bifrostCtx, string(value))
 			return true
 		}
 		// Session affinity: whether this request lets its session decide where it goes.
 		if keyStr == "x-bf-session-affinity" {
-			switch strings.ToLower(strings.TrimSpace(string(value))) {
-			case "on", "true", "1":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
-			case "off", "false", "0":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
-			default:
-				if logger != nil {
-					logger.Warn("x-bf-session-affinity is not on or off, ignoring")
-				}
-			}
+			ApplySessionAffinityHeader(bifrostCtx, string(value))
 			return true
 		}
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-eh-"); ok {
