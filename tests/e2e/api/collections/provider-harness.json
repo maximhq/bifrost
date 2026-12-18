@@ -381331,7 +381331,46 @@
       ]
     },
     {
-      "name": "598. Rapid-MLX local provider (rapidmlx local provider) (#10032 / PR #10033)",
+      "name": "598. Gateway responses carry no Server header (no server header; runs under the openai fork)",
+      "description": "fasthttp adds \"Server: fasthttp\" to every response unless the server sets NoDefaultServerHeader. Pinned on the wire through GET /health, which needs no provider: the reply is 200 and carries no Server header.",
+      "item": [
+        {
+          "name": "GET /health sends no Server header (openai fork)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var LABEL = 'no server header (/health)';",
+                  "pm.test(LABEL + ': /health answers 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "pm.test(LABEL + ': no Server header', function () { pm.expect(pm.response.headers.has('Server'), 'headers: ' + JSON.stringify(pm.response.headers.toJSON())).to.eql(false); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "599. Rapid-MLX local provider (rapidmlx local provider) (#10032 / PR #10033)",
       "description": "Requires a configured rapidmlx key pointing at a running local Rapid-MLX server serving mlx-community/Qwen3.5-4B-MLX-4bit. Pins chat and native Responses routing, with and without SSE. No external API credentials are required. Opt in with INCLUDE_PREVIEW=1 (Newman environment variable include_preview=1) after configuring the server; all four requests are skipped by default.",
       "item": [
         {

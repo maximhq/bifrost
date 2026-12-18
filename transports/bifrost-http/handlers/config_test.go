@@ -1941,10 +1941,10 @@ type recordingToolManagerConfig struct {
 	limits *schemas.MCPCodeModeLimits
 }
 
-// ReloadClientConfigFromConfigStore re-reads the client settings record, then records the code
+// ReloadClientConfig re-reads the client settings record, then records the code
 // mode limits it holds.
-func (r *recordingToolManagerConfig) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
-	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...); err != nil {
+func (r *recordingToolManagerConfig) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := r.stubConfigManager.ReloadClientConfig(ctx, opts...); err != nil {
 		return err
 	}
 	r.calls++

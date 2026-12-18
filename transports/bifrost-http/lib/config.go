@@ -9452,12 +9452,12 @@ func (c *Config) ReloadMCPClient(ctx context.Context, id string, opts ...livesto
 	return NotApplied(livestore.KindMCPClient, id, retryWhileMCPClientBusy(id, func() error { return c.client.ReloadMCPClient(ctx, id) }))
 }
 
-// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller has
+// ReloadMCPClientCredentials reconnects an existing MCP client with the credentials the caller has
 // written: the live store re-reads its row, the discovery store takes the discovery the row holds
 // when it has none for the client, then the runtime reconnects from them, keeping the previous
 // connection when the new one fails, and asked again while another operation holds the client. A
 // failed re-read is a *SavedNotAppliedError; a reconnect that fails is a *NotAppliedError.
-func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+func (c *Config) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -9471,7 +9471,7 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
-	if err := retryWhileMCPClientBusy(id, func() error { return c.client.UpdateMCPClientCredentials(id) }); err != nil {
+	if err := retryWhileMCPClientBusy(id, func() error { return c.client.ReloadMCPClientCredentials(id) }); err != nil {
 		return NotApplied(livestore.KindMCPClient, id, fmt.Errorf("failed to update MCP client credentials: %w", err))
 	}
 	return nil
