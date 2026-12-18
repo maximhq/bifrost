@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"encoding/json"
 	"testing"
+
+	"github.com/maximhq/bifrost/core/schemas"
 
 	"github.com/valyala/fasthttp"
 )
@@ -60,5 +63,26 @@ func TestPrepareSpeechRequestVoiceValidation(t *testing.T) {
 				t.Fatalf("error = %q, want %q", err.Error(), "voice is required for speech completion")
 			}
 		})
+	}
+}
+
+func TestHuggingFaceSpeechWithoutParams(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/v1/audio/speech")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.SetBodyString(`{"model":"huggingface/hf-inference/facebook/mms-tts-eng","input":"hello"}`)
+
+	(&CompletionHandler{}).speech(ctx)
+
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", got, ctx.Response.Body())
+	}
+	var response schemas.BifrostError
+	if err := json.Unmarshal(ctx.Response.Body(), &response); err != nil {
+		t.Fatalf("decode speech error: %v", err)
+	}
+	if response.Error == nil || response.Error.Message != "voice is required for speech completion" {
+		t.Fatalf("unexpected error response: %s", ctx.Response.Body())
 	}
 }
