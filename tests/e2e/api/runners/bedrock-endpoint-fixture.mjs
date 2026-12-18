@@ -30,10 +30,11 @@ if (!appDir) {
 	process.exit(2);
 }
 
-// A real event stream starts with a big-endian 4-byte message length, so the first byte is a
-// control character; the fixture answers InvokeAgent with bytes shaped like that.
+// The job ARN the fixture answers CreateModelInvocationJob with.
 const fixtureJobArn = "arn:aws:bedrock:us-west-2:000000000000:model-invocation-job/fixturejob01";
 
+// A real event stream starts with a big-endian 4-byte message length, so the first byte is a
+// control character; the fixture answers InvokeAgent with bytes shaped like that.
 const eventStream = Buffer.concat([Buffer.from([0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0]), Buffer.from("fixture-event")]);
 
 // ConverseStream requires binary AWS frames, including both CRCs, rather than SSE text.

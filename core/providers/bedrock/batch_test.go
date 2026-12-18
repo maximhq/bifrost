@@ -81,7 +81,11 @@ func TestResolveBedrockBatchModelID(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, *resolveBedrockBatchModelID(tc.ctx, tc.key, &tc.model))
+			got := resolveBedrockBatchModelID(tc.ctx, tc.key, &tc.model)
+			assert.Equal(t, tc.want, *got)
+			if tc.want == tc.model {
+				assert.Same(t, &tc.model, got, "an unchanged model must be the caller's pointer, not a copy")
+			}
 		})
 	}
 }
