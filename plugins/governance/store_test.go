@@ -3995,3 +3995,193 @@ func TestDeleteConfigRacingSeedKeepsPairs(t *testing.T) {
 		}
 	}
 }
+
+// TestRangeOwnersVisitsTheStoredEntities checks that RangeOwners hands over the stored pointers, not
+// copies, so a walk over the configuration does not duplicate it. A virtual key in its rotation grace
+// period is reachable under two values but is visited once, and a model config indexed under two keys is
+// visited once per key.
+func TestRangeOwnersVisitsTheStoredEntities(t *testing.T) {
+	gs := &LocalGovernanceStore{}
+	team := &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}
+	customer := &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "key", Value: *schemas.NewSecretVar("sk-bf-new")}
+	expires := time.Now().Add(time.Hour)
+	vk.PreviousValue = *schemas.NewSecretVar("sk-bf-old")
+	vk.PreviousValueExpiresAt = &expires
+	provider := &configstoreTables.TableProvider{Name: "openai"}
+	modelConfig := &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o"}
+	gs.teams.Store(team.ID, team)
+	gs.customers.Store(customer.ID, customer)
+	gs.storeVirtualKey("sk-bf-new", vk)
+	gs.providers.Store(provider.Name, provider)
+	gs.modelConfigs.Store("gpt-4o", modelConfig)
+	gs.modelConfigs.Store("gpt-4o:openai", modelConfig)
+	_, underOld := gs.virtualKeys.Load("sk-bf-old")
+	require.True(t, underOld, "the fixture needs the key reachable under its previous value")
+
+	// Interface keys holding pointers compare by address, so a copy with equal contents is not found.
+	visits := map[any]int{}
+	gs.RangeOwners(func(owner any) { visits[owner]++ })
+
+	require.Len(t, visits, 5)
+	require.Equal(t, 1, visits[team], "team was not visited once as the stored pointer")
+	require.Equal(t, 1, visits[customer], "customer was not visited once as the stored pointer")
+	require.Equal(t, 1, visits[vk], "a rotating virtual key was not visited once as the stored pointer")
+	require.Equal(t, 1, visits[provider], "provider was not visited once as the stored pointer")
+	require.Equal(t, 2, visits[modelConfig], "a model config was not visited once per key as the stored pointer")
+}
+
+// TestChargeInWindowKeepsLateUsageInItsWindow pins the windowed charge a usage sync makes for a log row found
+// late. The windows below are due but not reset yet, which is where a check followed by ChargeBudgets or
+// ChargeRateLimits went wrong: the charge reset the counter first and billed the row to the next window. The
+// windowed charge leaves the window where it is, and adds a row's requests in one step.
+func TestChargeInWindowKeepsLateUsageInItsWindow(t *testing.T) {
+	ctx := context.Background()
+	store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
+	window := time.Now().Add(-2 * time.Hour)
+	budget := buildBudgetWithUsage("b", 1000, 40, "1h")
+	budget.LastReset = window
+	store.budgets.Store("b", budget)
+	rateLimit := buildRateLimitWithUsage("r", 1_000_000, 400, 1_000, 40)
+	hour := "1h"
+	rateLimit.TokenResetDuration, rateLimit.RequestResetDuration = &hour, &hour
+	rateLimit.TokenLastReset, rateLimit.RequestLastReset = window, window
+	store.rateLimits.Store("r", rateLimit)
+
+	require.True(t, store.ChargeBudgetInWindow("b", 5, window))
+	require.True(t, store.ChargeRateLimitInWindow("r", 7, 0, window))
+	require.True(t, store.ChargeRateLimitInWindow("r", 0, 3, window))
+
+	gotBudget := store.LoadBudget(ctx, "b")
+	require.Equal(t, 45.0, gotBudget.CurrentUsage)
+	require.True(t, gotBudget.LastReset.Equal(window), "the charge moved the budget's window")
+	gotRateLimit := store.LoadRateLimit(ctx, "r")
+	require.Equal(t, int64(407), gotRateLimit.TokenCurrentUsage)
+	require.Equal(t, int64(43), gotRateLimit.RequestCurrentUsage)
+	require.True(t, gotRateLimit.TokenLastReset.Equal(window), "the charge moved the token window")
+	require.True(t, gotRateLimit.RequestLastReset.Equal(window), "the charge moved the request window")
+}
+
+// TestChargeInWindowSkipsAWindowThatMoved checks that a windowed charge for a window the counter has already
+// left charges nothing, so late usage never lands in the window after the one it belongs to.
+func TestChargeInWindowSkipsAWindowThatMoved(t *testing.T) {
+	ctx := context.Background()
+	store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
+	previous := time.Now().Add(-time.Hour)
+	store.budgets.Store("b", buildBudgetWithUsage("b", 1000, 40, "1h"))
+	store.rateLimits.Store("r", buildRateLimitWithUsage("r", 1_000_000, 400, 1_000, 40))
+
+	require.False(t, store.ChargeBudgetInWindow("b", 5, previous))
+	require.False(t, store.ChargeRateLimitInWindow("r", 7, 0, previous))
+	require.False(t, store.ChargeRateLimitInWindow("r", 0, 3, previous))
+	require.False(t, store.ChargeBudgetInWindow("missing", 5, previous))
+
+	require.Equal(t, 40.0, store.LoadBudget(ctx, "b").CurrentUsage)
+	require.Equal(t, int64(400), store.LoadRateLimit(ctx, "r").TokenCurrentUsage)
+	require.Equal(t, int64(40), store.LoadRateLimit(ctx, "r").RequestCurrentUsage)
+}
+
+// TestRangeCountersVisitsEveryStoredCounter checks that RangeCounters hands each stored budget and rate limit to
+// its callback once, as the stored pointer rather than a copy.
+func TestRangeCountersVisitsEveryStoredCounter(t *testing.T) {
+	gs := &LocalGovernanceStore{}
+	budgets := []*configstoreTables.TableBudget{buildBudgetWithUsage("b1", 100, 1, "1h"), buildBudgetWithUsage("b2", 200, 2, "1d")}
+	rateLimits := []*configstoreTables.TableRateLimit{buildRateLimit("r1", 1000, 10), buildRateLimit("r2", 2000, 20)}
+	for _, b := range budgets {
+		gs.budgets.Store(b.ID, b)
+	}
+	for _, r := range rateLimits {
+		gs.rateLimits.Store(r.ID, r)
+	}
+
+	budgetVisits := map[*configstoreTables.TableBudget]int{}
+	rateLimitVisits := map[*configstoreTables.TableRateLimit]int{}
+	gs.RangeCounters(
+		func(b *configstoreTables.TableBudget) { budgetVisits[b]++ },
+		func(r *configstoreTables.TableRateLimit) { rateLimitVisits[r]++ },
+	)
+
+	require.Len(t, budgetVisits, len(budgets))
+	for _, b := range budgets {
+		require.Equal(t, 1, budgetVisits[b], "budget %s was not visited once as the stored pointer", b.ID)
+	}
+	require.Len(t, rateLimitVisits, len(rateLimits))
+	for _, r := range rateLimits {
+		require.Equal(t, 1, rateLimitVisits[r], "rate limit %s was not visited once as the stored pointer", r.ID)
+	}
+}
+
+// TestSetBudgetUsageInMemoryInstallsUsageAndBaseline checks that SetBudgetUsageInMemory sets both the current
+// usage and the database baseline, so the node contributes no delta, leaves the reset boundary where it was,
+// and moves the reset generation so an older dump cannot write the old value back. An unknown budget reports
+// false.
+func TestSetBudgetUsageInMemoryInstallsUsageAndBaseline(t *testing.T) {
+	ctx := context.Background()
+	store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
+	boundary := time.Now().Add(-30 * time.Minute)
+	budget := buildBudgetWithUsage("b", 1000, 40, "1h")
+	budget.LastReset = boundary
+	store.budgets.Store("b", budget)
+	store.LastDBUsagesBudgets["b"] = 35
+	genBefore := store.budgetResetGensSnapshot()["b"]
+
+	require.True(t, store.SetBudgetUsageInMemory(ctx, "b", 12.5))
+
+	got := store.LoadBudget(ctx, "b")
+	require.Equal(t, 12.5, got.CurrentUsage)
+	require.True(t, got.LastReset.Equal(boundary), "setting usage moved the reset boundary")
+	store.LastDBUsagesBudgetsMu.RLock()
+	baseline := store.LastDBUsagesBudgets["b"]
+	store.LastDBUsagesBudgetsMu.RUnlock()
+	require.Equal(t, 12.5, baseline)
+	require.Greater(t, store.budgetResetGensSnapshot()["b"], genBefore, "setting usage did not move the reset generation")
+
+	require.False(t, store.SetBudgetUsageInMemory(ctx, "missing", 1))
+}
+
+// TestSetRateLimitUsageInMemoryInstallsUsageAndBaseline checks that SetRateLimitUsageInMemory sets the current
+// usage and database baseline of each dimension it is given, leaves both window boundaries where they were, and
+// leaves a dimension passed a negative value untouched, usage and baseline alike. An unknown rate limit reports
+// false.
+func TestSetRateLimitUsageInMemoryInstallsUsageAndBaseline(t *testing.T) {
+	ctx := context.Background()
+	tokenBoundary := time.Now().Add(-40 * time.Second)
+	requestBoundary := time.Now().Add(-20 * time.Second)
+
+	for _, tc := range []struct {
+		name                     string
+		tokens, requests         int64
+		wantTokens, wantRequests int64
+	}{
+		{name: "both", tokens: 70, requests: 7, wantTokens: 70, wantRequests: 7},
+		{name: "tokens only", tokens: 70, requests: -1, wantTokens: 70, wantRequests: 40},
+		{name: "requests only", tokens: -1, requests: 7, wantTokens: 400, wantRequests: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newInlineResetStore(t, &errorHookLogger{MockLogger: NewMockLogger()})
+			rateLimit := buildRateLimitWithUsage("r", 1_000_000, 400, 1_000, 40)
+			rateLimit.TokenLastReset, rateLimit.RequestLastReset = tokenBoundary, requestBoundary
+			store.rateLimits.Store("r", rateLimit)
+			store.LastDBUsagesTokensRateLimits["r"] = 400
+			store.LastDBUsagesRequestsRateLimits["r"] = 40
+
+			require.True(t, store.SetRateLimitUsageInMemory(ctx, "r", tc.tokens, tc.requests))
+
+			got := store.LoadRateLimit(ctx, "r")
+			require.Equal(t, tc.wantTokens, got.TokenCurrentUsage)
+			require.Equal(t, tc.wantRequests, got.RequestCurrentUsage)
+			require.True(t, got.TokenLastReset.Equal(tokenBoundary), "setting usage moved the token window")
+			require.True(t, got.RequestLastReset.Equal(requestBoundary), "setting usage moved the request window")
+			store.LastDBUsagesRateLimitsRequestsMu.Lock()
+			store.LastDBUsagesRateLimitsTokensMu.Lock()
+			tokenBaseline := store.LastDBUsagesTokensRateLimits["r"]
+			requestBaseline := store.LastDBUsagesRequestsRateLimits["r"]
+			store.LastDBUsagesRateLimitsTokensMu.Unlock()
+			store.LastDBUsagesRateLimitsRequestsMu.Unlock()
+			require.Equal(t, tc.wantTokens, tokenBaseline)
+			require.Equal(t, tc.wantRequests, requestBaseline)
+
+			require.False(t, store.SetRateLimitUsageInMemory(ctx, "missing", 1, 1))
+		})
+	}
+}

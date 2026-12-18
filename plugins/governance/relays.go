@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 var _ schemas.RelayPlugin = (*GovernancePlugin)(nil)
@@ -91,12 +92,15 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	}
 	// Recorded for the logging plugin, which writes them on the Relay Logs row and on the job
 	// row a job route starts, so a settlement charges the same limits the start call did.
-	if budgetIDs := limitIDsOf(budgets); len(budgetIDs) > 0 {
+	budgetIDs, rateLimitIDs := limitIDsOf(budgets), limitIDsOf(rateLimits)
+	if len(budgetIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
 	}
-	if rateLimitIDs := limitIDsOf(rateLimits); len(rateLimitIDs) > 0 {
+	if len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
+	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+	usageticket.Attach(ctx, ticket)
 	usageUpdate := &UsageUpdate{
 		Success:      true, // a reply was received; the error, if any, is how the stream ended
 		Cost:         cost,
@@ -110,6 +114,7 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
+		defer ticket.Charged()
 		p.tracker.UpdateUsage(p.ctx, usageUpdate)
 	}()
 	return resp, bifrostErr, nil

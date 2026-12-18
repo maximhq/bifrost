@@ -123,6 +123,9 @@ func NewUsageTracker(ctx context.Context, store GovernanceStore, resolver *Budge
 }
 
 // UpdateUsage applies request usage to its resolved budgets and rate limits.
+// The usage sync rebuilds these counters from log rows (framework/logstore/usagecursor.go), so a change
+// to what is charged here must change those rules too. TestUsageSyncMatchesGovernanceChargingForToolsAndRelays
+// fails if they diverge.
 func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 	// Bill for tokens the provider actually processed, even when the
 	// request ultimately failed or was cancelled. A failed request is only
