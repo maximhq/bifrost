@@ -123,11 +123,10 @@ func TestEnableClient_NilExecutionConfig_ReturnsErrorNotPanic(t *testing.T) {
 
 // TestEnableClient_ConnectFailure_StaysUnstableAndItsCheckerRetries drives the
 // real enable path with a dial that fails and pins what the failure branch
-// leaves behind: the ErrMCPEnableConnectFailed sentinel callers match on to
-// keep their persisted disabled=false, an entry built from the enabled record,
-// an Unstable state carrying the failure, and a checker whose tick dials again.
-// The client used to be parked back at Disabled, where its checker stopped
-// instead of dialling, so only a manual reconnect could bring it back up.
+// leaves behind: the errMCPEnableConnectFailed sentinel that marks the enable
+// as one that stands, an entry built from the enabled record, an Unstable state
+// carrying the failure, and a checker whose tick dials again, so the client
+// comes back up without a manual reconnect.
 func TestEnableClient_ConnectFailure_StaysUnstableAndItsCheckerRetries(t *testing.T) {
 	cred := &countingFailureCredStore{}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, nil, nil)
@@ -145,8 +144,8 @@ func TestEnableClient_ConnectFailure_StaysUnstableAndItsCheckerRetries(t *testin
 
 	err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false })
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrMCPEnableConnectFailed),
-		"callers key off this sentinel to keep the persisted disabled=false; got: %v", err)
+	assert.True(t, errors.Is(err, errMCPEnableConnectFailed),
+		"the enable stands with its connect failure reported; got: %v", err)
 
 	m.mu.RLock()
 	state := *m.clientMap[config.ID]
@@ -228,7 +227,7 @@ func TestEnableClient_UpstreamBackAfterFailedEnable_RecoversWithoutAdmin(t *test
 		State:           schemas.MCPConnectionStateDisabled,
 	})
 
-	require.ErrorIs(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false }), ErrMCPEnableConnectFailed)
+	require.ErrorIs(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false }), errMCPEnableConnectFailed)
 
 	cred.down.Store(false)
 	m.checkerManager.mu.RLock()
@@ -311,7 +310,7 @@ func TestEnableClient_ConnectFailure_PreservesNeedsReauth(t *testing.T) {
 
 	err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false })
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrMCPEnableConnectFailed))
+	assert.True(t, errors.Is(err, errMCPEnableConnectFailed))
 
 	m.mu.RLock()
 	state := *m.clientMap[config.ID]
@@ -430,7 +429,7 @@ func TestCheckerReconnect_DoesNotTakeTheSlot(t *testing.T) {
 	finish, ok := m.beginExclusiveClientOp("client-busy")
 	require.True(t, ok)
 	defer finish(nil)
-	assert.ErrorIs(t, m.reconnectFromChecker("client-busy"), errReconnectInProgress)
+	assert.ErrorIs(t, m.reconnectFromChecker("client-busy"), ErrMCPClientBusy)
 }
 
 // blockingCredStore resolves connection headers only when its context ends,

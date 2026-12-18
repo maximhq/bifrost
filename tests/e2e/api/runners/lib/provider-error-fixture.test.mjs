@@ -27,11 +27,11 @@ async function startFixture(t) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
-  const post = async (body, path = "/v1/chat/completions") => {
+  const post = async (body, path = "/v1/chat/completions", headers = {}) => {
     try {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
       });
     } catch (err) {
@@ -92,4 +92,75 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .map((line) => JSON.parse(line.slice(6)))
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
+});
+
+test("embeddings take a string or a non-empty list of strings, and refuse a request without one", async (t) => {
+  const post = await startFixture(t);
+  for (const input of ["say hello", ["TIER=COMPLEX", "say hello"]]) {
+    const res = await post({ model: "embed", input }, "/v1/embeddings");
+    assert.equal(res.status, 200, JSON.stringify(input));
+    const body = await res.json();
+    assert.equal(body.data.length, Array.isArray(input) ? input.length : 1);
+  }
+  for (const body of [{ model: "embed" }, { model: "embed", input: [] }, { model: "embed", input: [1, 2] }, { model: "embed", input: null }]) {
+    const res = await post(body, "/v1/embeddings");
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+});
+
+test("the llm classifier's tier comes from the user message, not the system prompt", async (t) => {
+  const post = await startFixture(t);
+  const classify = async (messages) => {
+    const res = await post({ model: "classify", messages });
+    assert.equal(res.status, 200);
+    return (await res.json()).choices[0].message.content;
+  };
+  assert.equal(await classify([{ role: "system", content: "classify this" }, { role: "user", content: "TIER=COMPLEX design a cache" }]), JSON.stringify({ tier: "COMPLEX" }));
+  assert.equal(await classify([{ role: "system", content: "TIER=SIMPLE" }, { role: "user", content: "design a cache" }]), "no idea", "a marker only in the system prompt gives no tier");
+});
+
+test("the decision classifier's tier comes from the latest user message, not the questions", async (t) => {
+  const post = await startFixture(t);
+  const decide = async (body) => {
+    const res = await post({ model: "decide", ...body }, "/v1/decisions");
+    assert.equal(res.status, 200);
+    return (await res.json()).answers[0].choice;
+  };
+  const questions = [{ type: "choice", name: "tier", instructions: "pick a tier" }];
+  assert.equal(await decide({ input: [{ role: "user", content: "TIER=MEDIUM summarize this" }], questions }), "MEDIUM");
+  assert.equal(
+    await decide({ input: [{ role: "user", content: "summarize this" }], questions: [{ type: "choice", name: "tier", instructions: "TIER=COMPLEX" }] }),
+    "UNKNOWN",
+    "a marker only in the questions gives no tier",
+  );
+});
+
+// The rerank route keys its hit count and error message on the model. One that is not a string,
+// even an object whose toString is not callable, is an unknown model and the fixture keeps serving.
+test("a rerank model that is not a string is an unknown model and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  for (const model of [{ toString: null }, 1, ["upstream-rerank-voyage"]]) {
+    const res = await post({ model, query: "q", documents: [] }, "/v1/rerank", auth);
+    assert.equal(res.status, 404, `model ${JSON.stringify(model)}`);
+    assert.equal((await res.json()).error.code, "model_not_found", `model ${JSON.stringify(model)}`);
+  }
+  const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
+  assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
+  assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
+});
+
+// A rerank body that parses but is not an object (null, a number, an array) is refused as invalid_body
+// instead of being read for a model, and the fixture keeps serving.
+test("a rerank body that is not a JSON object is refused and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  for (const body of [null, 42, []]) {
+    const res = await post(body, "/v1/rerank", auth);
+    assert.equal(res.status, 400, `body ${JSON.stringify(body)}`);
+    assert.equal((await res.json()).error.code, "invalid_body", `body ${JSON.stringify(body)}`);
+  }
+  const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
+  assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
+  assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
 });
