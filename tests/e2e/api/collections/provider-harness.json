@@ -381374,7 +381374,7 @@
       "description": "Regression for #9538 / PR #9543. The Bedrock InvokeModel streaming route (POST /bedrock/model/{id}/invoke-with-response-stream) re-emits Anthropic-native events through toAnthropicInvokeStreamBytes. The initial message_start frame must carry stop_reason and stop_sequence as explicit nulls (as the Anthropic API does), not omit them. The case decodes the base64 bytes envelopes and asserts both properties are present and strictly null.",
       "item": [
         {
-          "name": "Bedrock invoke-with-response-stream: message_start has null stop_reason and stop_sequence (Haiku 4.5) - #9538",
+          "name": "Bedrock invoke-with-response-stream: message_start has null stop_reason and stop_sequence - #9538",
           "event": [
             {
               "listen": "test",
@@ -381418,14 +381418,14 @@
               "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say OK.\"\n    }\n  ]\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/invoke-with-response-stream",
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockHaikuModel}}/invoke-with-response-stream",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "bedrock",
                 "model",
-                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "{{bedrockHaikuModel}}",
                 "invoke-with-response-stream"
               ]
             }
