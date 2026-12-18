@@ -2,9 +2,15 @@
 - feat: OpenAI providers on us.api.openai.com or eu.api.openai.com report their processing region, and cost applies regional_processing_uplift_multiplier_us / _eu; the region rides RoutingInfo per attempt and never appears in a response
 - feat: deferred service tier (BifrostServiceTierDeferred) priced at deferred input, output and cache-read rates for Vertex Interactions; Gemini Interactions forwards and returns the deferred tier on the Responses API
 - feat: OpenAI background responses settle through job accounting, billed once per run including broken streams, with code interpreter and shell container sessions and the image generation tool priced at settlement (CountContainerSessions, RecordServerToolUsage)
+  <Warning>
+  With job accounting on, the create response of a `background: true` run no longer carries usage; the run is billed once from its final read.
+  </Warning>
 - feat: provider request IDs (request-id, x-request-id, apim-request-id and similar) are captured per attempt for logs
 - feat: BifrostContextKeySafeguardsSent marks attempts whose upstream body carried safeguards, cleared between fallback attempts
 - feat: Azure CountTokens for Claude (anthropic count_tokens) and OpenAI (responses/input_tokens) deployments
+  <Warning>
+  `openai.HandleOpenAICountTokensRequest` now takes an auth header map instead of a `schemas.Key`. Pass `openai.BearerAuthHeader(key)`.
+  </Warning>
 - feat: Vertex keys accept use_native_structured_output to send Claude response_format and text.format as native output_config.format instead of a synthetic tool
 - feat: Responses API accepts the flat input_audio shape, the video_read tool with input_video_reference, and persistent reasoning with the clock tool, gated by datasheet flags (supports_video_read, supports_persistent_reasoning) and dropped with an extra_fields entry elsewhere; non-streaming OpenAI Responses now copy dropped tools and params into extra_fields
 - feat: Vertex routes Meta Muse models through the meta publisher Responses API and strips a meta/ prefix from the outgoing model
@@ -16,16 +22,25 @@
   The Bifrost-only `stop` key (`StopString`) on non-streaming chat choices is deprecated. It mirrors `stop_sequence` and will be removed in the next release.
   </Note>
 - feat: MCP OAuth sign-ins accept a return_url and per-user OAuth discovery can fall back to the last signed-in user's credential
+  <Warning>
+  `schemas.OAuth2Provider.InitiateUserOAuthFlow` gains a last `returnURL string` parameter and the interface adds `GetLastUserAccessToken`; `schemas.MCPCredentialStore` adds `TryAdminConnectionHeaders`. Out-of-tree implementations and mocks must be updated. `schemas.ParseMCPServerTypeOnSlug` is removed; use `schemas.MCPServerTypeOnSlug(v).Validate()` or JSON unmarshal.
+  </Warning>
 - fix: per-message effort is forwarded natively on Anthropic, Vertex, Azure/Foundry and Bedrock InvokeModel for Fable 5.1/5.2, Mythos 5.1/5.2, Opus 5/5.5, Sonnet 5.5 and Haiku 5.5, and dropped elsewhere instead of failing the request
 - fix: Bedrock count tokens on InvokeModel counts under the base model ID and strips output_config.effort and eager_input_streaming, returning real AWS counts
 - fix: Databricks routes Claude to the Anthropic Messages API, Gemini to its native API and GPT to the Responses API
 - fix: Bedrock Converse gets "Function tool" for an empty tool description instead of ""
 - fix: Vertex model listing retries a 403 once with X-Goog-User-Project set to the key's project ID
 - fix: Gemini thought signatures travel in reasoning items instead of the call ID, streamed tool calls no longer collide on a fallback ID, and function results stay paired with their calls
+  <Warning>
+  Gemini call IDs no longer carry `_ts_<signature>`. The signature arrives in a reasoning item before the call (`bfts_<call_id>:` in `encrypted_content`) or a `redacted_thinking` block on Anthropic-format output, and must be replayed with the history. Old `_ts_` IDs still replay.
+  </Warning>
 - fix: a trailing signature-only reasoning item after text is dropped at the end of Anthropic-format streams
 - fix: the Bedrock Converse stream encoder no longer emits a duplicate contentBlockStop for a signature-only reasoning item
 - fix: chat and text streams with n>1 accumulate each choice separately
 - fix: gemini - malformed output fails with a retryable 502 (thanks [@StevenACoffman](https://github.com/StevenACoffman)!)
+  <Warning>
+  Gemini answers that finish with `MALFORMED_RESPONSE` or `MALFORMED_FUNCTION_CALL` and no content return a 502 (`malformed_response` / `malformed_function_call`) instead of a successful empty completion.
+  </Warning>
 - fix: bedrock - Invoke responses keep the cache-write TTL usage breakdown (5m / 1h) (thanks [@gauravch-code](https://github.com/gauravch-code)!)
 - fix: a zero provider usage.cost returns as total_cost 0 instead of an empty cost object (thanks [@kunalgoesbyken](https://github.com/kunalgoesbyken)!)
 - fix: anthropic - every custom tool `input_schema` is sent with a `"type":"object"` root; a typeless root (`{}`, a bare `properties`, `description` or `$ref` object) gets `"type":"object"` with its other keys kept instead of a 400 (thanks [@KamilDziemba](https://github.com/KamilDziemba)!)

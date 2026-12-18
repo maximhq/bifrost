@@ -25,6 +25,41 @@
 - **Never Reset Duration** - Budgets and token and request rate limits accept `"never"` as a reset duration, a lifetime cap that no reset clears, on every owner.
 - **Canonical Model Names on Histograms** - `/api/logs/histogram/models` and `/api/logs/histogram/cost` return `canonical_model_names`, a map from each model key to the `model_name` set on the alias it resolved through. Clients can label provider-specific IDs, such as Bedrock model IDs, without their own mapping.
 
+## ⚠️ Breaking Changes
+
+- **Nil-Context Go SDK Calls** - Go SDK requests sent with a `nil` context no longer share state with the client.
+  <Warning>
+  Go SDK users passing a `nil` `*schemas.BifrostContext`: these requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when you share key selection, governance, or custom values across calls.
+  </Warning>
+- **Go Interfaces Gained Methods** - Custom implementations and mocks of three exported interfaces must be updated.
+  <Warning>
+  `schemas.OAuth2Provider`: `InitiateUserOAuthFlow` takes a new last parameter, `returnURL string`, and the interface adds `GetLastUserAccessToken`. `schemas.MCPCredentialStore` adds `TryAdminConnectionHeaders`. `configstore.ConfigStore` adds `GetLastSignedInOauthUserTokens`, `SetOauthStandInToken` and `GetOauthStandInTokensByMCPClientIDs`, and `GetGovernanceConfig`, `GetVirtualKeyProviderConfigs` and `GetVirtualKeyMCPConfigs` take an optional `tx ...*gorm.DB`. Callers compile unchanged. Implementers do not.
+  </Warning>
+- **Go Helper Signatures** - Two exported helpers changed.
+  <Warning>
+  `openai.HandleOpenAICountTokensRequest` takes an auth header map instead of a `schemas.Key`; pass `openai.BearerAuthHeader(key)`. `schemas.ParseMCPServerTypeOnSlug` is removed; use `schemas.MCPServerTypeOnSlug(v).Validate()` or unmarshal the JSON value.
+  </Warning>
+- **Histogram Timezone Validation** - Histogram routes now validate `?timezone=` and bucket weeks from Monday.
+  <Warning>
+  `/api/logs/histogram/*`, the dashboard, MCP, relay log and agent history histograms return 400 for a zone that does not load and for `Local`. Before, any value was ignored. Weekly buckets now start on Monday, UTC included; before, they started on Thursday. Clients that compare weekly totals across the upgrade will see different bucket boundaries.
+  </Warning>
+- **Malformed Gemini Output Is an Error** - Gemini and Vertex Gemini answers that finish with `MALFORMED_RESPONSE` or `MALFORMED_FUNCTION_CALL` and no content now fail.
+  <Warning>
+  These answers return a 502 with error type `malformed_response` or `malformed_function_call`. Before, they returned a successful empty completion (`end_turn` with empty `content` on `/anthropic`). The 502 is retried and can fall back. Clients that treated an empty answer as success now get an error once retries run out.
+  </Warning>
+- **Gemini Call IDs No Longer Carry Thought Signatures** - Tool call IDs from Gemini are short and unmodified.
+  <Warning>
+  The `<id>_ts_<signature>` form is gone. On `/v1/responses` the signature travels in a reasoning item placed before the call (`encrypted_content` starting with `bfts_<call_id>:`). On `/anthropic` it travels in a `redacted_thinking` block. Clients that parsed `_ts_` out of call IDs must read the reasoning item instead, and must replay it with the history. Conversations recorded with the old IDs still replay.
+  </Warning>
+- **No Usage on OpenAI Background Creates** - With job accounting on, a `background: true` create response carries no usage.
+  <Warning>
+  The run is billed once when it settles, from the usage on its final read. Clients that read usage from the create response must read it from the final retrieve instead. Without job accounting, nothing changes.
+  </Warning>
+- **"never" Reset Duration in Mixed-Version Clusters** - Older nodes cannot parse a `"never"` reset duration.
+  <Warning>
+  During a rolling upgrade, a node still on an older version keeps enforcing a budget or rate limit whose reset duration is `"never"`, but logs parse errors for it. Finish upgrading every node before you set `"never"` on any budget or rate limit.
+  </Warning>
+
 ## 🐞 Fixed
 
 - **Histograms in the Viewer's Timezone** - Histogram routes accept `?timezone=` (IANA zone; an unknown zone or `Local` returns 400). Day and longer buckets start at local midnight and weeks start on Monday. The dashboard and logs charts send the viewer's zone and show it in tooltips.
@@ -53,10 +88,7 @@
 - **Bedrock Reasoning Effort for Kimi and GLM** - Bedrock Converse sends reasoning effort to Kimi and GLM models, so OpenAI-format clients such as Codex can control reasoning (thanks [@sszj987-crypto](https://github.com/sszj987-crypto)!)
 - **Flat Error Details** - Provider errors with a FastAPI-style `{"detail": "..."}` body report that message instead of a generic status error (thanks [@aloneangel45](https://github.com/aloneangel45)!)
 - **Repeated Passthrough Request Headers** - Passthrough requests forward every value of a header the client repeats instead of only one (thanks [@Zzzisey](https://github.com/Zzzisey)!)
-- **Nil-Context Go SDK Calls** - Go SDK calls with a nil context get their own request and trace identity and cancellation (thanks [@aloneangel45](https://github.com/aloneangel45)!)
-  <Warning>
-  Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
-  </Warning>
+- **Nil-Context Go SDK Calls** - Go SDK calls with a nil context get their own request and trace identity and cancellation. See Breaking Changes (thanks [@aloneangel45](https://github.com/aloneangel45)!)
 - **OAuth Client Credentials Status** - MCP OAuth `client_credentials` token endpoints that answer with any 2xx status are accepted (thanks [@aplatogg](https://github.com/aplatogg)!)
 - **OpenRouter Model Discovery** - OpenRouter model listing works with the user catalog (`/models/user`) and unfiltered options (thanks [@sszj987-crypto](https://github.com/sszj987-crypto)!)
 - **Anthropic Error Codes** - Optional upstream error codes survive shared HTTP error parsing on Anthropic-compatible routes (thanks [@lmvdz](https://github.com/lmvdz)!)
@@ -78,6 +110,7 @@
 - **add_deferred_tier_pricing_columns** - Adds the deferred-tier rate columns (`input_cost_per_token_deferred`, `output_cost_per_token_deferred`, `cache_read_input_token_cost_deferred` and the rest) to the model pricing table. Reversible: rollback drops the columns. Safe for rolling deploys.
 - **add_on_client_disconnect_json_column** - Adds `on_client_disconnect_json` to the provider table. Reversible: rollback drops the column. Safe for rolling deploys.
 - **add_mcp_last_user_credential_columns** - Adds `last_user_credential` to `config_mcp_clients`, `mcp_last_user_credential` to the client config, and `signed_in_at` / `stood_in_at` to `mcp_oauth_tokens`. Reversible: rollback drops the columns. Safe for rolling deploys.
+- **Lock tables** - None of these migrations touches a lock table. They change small config tables only (`governance_model_pricing`, `mcp_oauth_flows`, `config_client`, `config_keys`, `config_providers`, `config_mcp_clients`, `mcp_oauth_tokens`), each with a bounded 5s lock wait, so no low-traffic window is needed.
 
 ## 🐙 Closed GitHub Issues
 
