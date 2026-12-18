@@ -2537,6 +2537,25 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "HealthVietnam",
+      "description": "Zero-auth, read-only clinical and nutrition reference MCP providing 11 tools across evidence-based medical guides, knowledge graphs, healthcare jobs, and 37 stateless health calculators (BMI with WHO Asia-Pacific cutoffs, eGFR, HbA1c, FIB-4, HOMA-IR, pediatric percentiles, and Vietnam BHYT benefits). Informational and non-diagnostic; avoid sending identifiable PHI. Requires a standard non-scraper User-Agent header.",
+      "category": "Research",
+      "connection_type": "http",
+      "connection_url": "https://healthvietnam.com/mcp",
+      "auth_type": "none",
+      "docs_url": "https://github.com/healthvietnam/healthvietnam.com/tree/main/mcp",
+      "publisher": "HealthVietnam",
+      "tags": [
+        "health",
+        "clinical",
+        "nutrition",
+        "medical",
+        "calculators",
+        "research"
+      ],
+      "icon_url": "https://avatars.githubusercontent.com/u/361448558?v=4"
     }
   ]
 }
