@@ -22,8 +22,8 @@ type engine struct{}
 // Language reports JavaScript.
 func (engine) Language() schemas.CodeModeLanguage { return schemas.CodeModeLanguageJavaScript }
 
-// Run evaluates run.Source as a strict function body on a fresh runtime (see execute), each server of
-// run.Bindings bound as a frozen object of tool functions; an oversized source is refused unread.
+// Run evaluates run.Source as a strict async function body on a fresh runtime (see execute), each server
+// of run.Bindings bound as a frozen object of tool functions; an oversized source is refused unread.
 func (engine) Run(ctx context.Context, run codemode.Run) codemode.Result {
 	if len(run.Source) > run.Limits.MaxSourceBytes {
 		return codemode.Result{Logs: []string{}, Errors: &codemode.ExecutionError{Kind: codemode.ExecutionErrorTypeRuntime, Message: "code exceeds source limit", Hints: hintsFor("code exceeds source limit", "", nil)}}
@@ -161,7 +161,16 @@ func (r *runner) fatal(message string) (qjs.Value, error) {
 
 // thrown is an error the script can catch, its message bounded as every model-facing error is.
 func (r *runner) thrown(message string) error {
-	return errors.New(r.e.cap(message))
+	message = r.e.cap(message)
+	// The bootstrap makes the Error and throws it; returned as it is, the engine throws that same
+	// value into the script, branded as the bridge's own (see trimStack).
+	if _, err := r.e.intrinsics.fail.CallContext(r.e.ctx, message); err != nil {
+		var made *qjs.Error
+		if errors.As(err, &made) {
+			return err
+		}
+	}
+	return errors.New(message)
 }
 
 // callTool runs one tool call with one plain object argument (none sends an empty object), only in the
@@ -176,8 +185,16 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 	if e.fatal != nil || e.closed {
 		return r.refuse()
 	}
+	if e.ctx.Err() != nil {
+		// The run ended (its budget, deadline or a cancellation) while a queued job still ran.
+		e.fail(contextError(endCause(e.ctx)))
+		return r.refuse()
+	}
 	if e.phase != phaseBody {
 		return r.fatal(fmt.Sprintf("code mode tool call outside the script body (during %s)", e.phase))
+	}
+	if e.restrictedJob() {
+		return r.fatal("code mode tool call from a job queued outside the script body")
 	}
 	index := id.Int()
 	if index < 0 || index >= len(r.tools) {
@@ -197,17 +214,17 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 	// A call with no argument sends an empty object, as a Starlark call with no keywords does.
 	args := map[string]interface{}{}
 	if argc == 1 {
-		e.phase = phaseEncodingArgs
+		e.setPhase(phaseEncodingArgs)
 		plain, err := e.isPlainObject(argument)
 		if e.fatal != nil {
 			return r.refuse()
 		}
 		if err != nil {
-			e.phase = phaseBody
+			e.setPhase(phaseBody)
 			return qjs.Value{}, err
 		}
 		if !plain {
-			e.phase = phaseBody
+			e.setPhase(phaseBody)
 			return qjs.Value{}, r.thrown(fmt.Sprintf("%s takes one plain object argument, e.g. %s({...})", name, name))
 		}
 		value, _, err := e.valueToGo(argument)
@@ -218,18 +235,18 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 			return r.fatal(err.Error())
 		}
 		if err != nil {
-			e.phase = phaseBody
+			e.setPhase(phaseBody)
 			return qjs.Value{}, err
 		}
 		decoded, isObject := value.(map[string]interface{})
 		if !isObject || decoded == nil {
-			e.phase = phaseBody
+			e.setPhase(phaseBody)
 			return qjs.Value{}, r.thrown(fmt.Sprintf("%s takes one plain object argument, e.g. %s({...})", name, name))
 		}
 		args = decoded
 	}
 
-	e.phase = phaseAwaitingTool
+	e.setPhase(phaseAwaitingTool)
 	if !e.pauseClock() {
 		return r.refuse()
 	}
@@ -251,11 +268,11 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 	}
 	if toolErr, ok := result.(codemode.ToolError); ok {
 		// The host counted it when it handed the error result over.
-		e.phase = phaseBody
+		e.setPhase(phaseBody)
 		return qjs.Value{}, r.thrown(toolErr.Message)
 	}
 
-	e.phase = phaseDecodingResult
+	e.setPhase(phaseDecodingResult)
 	decoded, err := e.goToValue(result)
 	if e.fatal != nil {
 		return r.refuse()
@@ -266,7 +283,7 @@ func (r *runner) callTool(id, argument, count qjs.Value) (qjs.Value, error) {
 		e.fail(err)
 		return r.refuse()
 	}
-	e.phase = phaseBody
+	e.setPhase(phaseBody)
 	return decoded, nil
 }
 
@@ -319,7 +336,7 @@ func (r *runner) finish(e *execution, value qjs.Value) error {
 func (r *runner) callFailed(name string, callErr error) (qjs.Value, error) {
 	var reported *codemode.ToolReportedError
 	if errors.As(callErr, &reported) {
-		r.e.phase = phaseBody
+		r.e.setPhase(phaseBody)
 		return qjs.Value{}, r.thrown(reported.Message)
 	}
 	// A public refusal or rewrite wins over the upstream failure it may keep as its cause.

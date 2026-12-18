@@ -50,9 +50,75 @@
 		descriptor.configurable = false;
 		return descriptor;
 	};
+	const apply = Reflect.apply;
+	const indexOf = String.prototype.indexOf;
+	const cut = String.prototype.slice;
+	const lastIndexOf = String.prototype.lastIndexOf;
+	const errorStack = Reflect.getOwnPropertyDescriptor(Error.prototype, "stack");
+	const readStack = errorStack === undefined ? undefined : errorStack.get;
+	const Failure = Error;
+	const bridged = new WeakSet();
+	const brand = WeakSet.prototype.add;
+	const unbrand = WeakSet.prototype.delete;
+	// fail throws an Error the bridge made, with message: the gateway throws through it the errors
+	// a script may catch (a tool's error, a call it refused), and only these are branded.
+	const fail = function (message) {
+		const err = new Failure(message);
+		apply(brand, bridged, [err]);
+		throw err;
+	};
+	// trimStack drops every line naming the bootstrap from the stack of an error the bridge made,
+	// so a script that catches it sees its own frames only. Anything else a call throws, a value
+	// the script threw from a getter its argument ran included, is left as it was thrown: it is
+	// looked up by identity in a WeakSet, which runs none of its code, and is trimmed only the
+	// first time it crosses. The bridge's own error is
+	// an ordinary Error, read through the engine's stack getter captured here.
+	// A bootstrap frame is one located in this file: the location is the text in a frame's last
+	// parentheses, or after "at " when it has none. A function's name is never read, so a script
+	// method named after this file keeps its frame.
+	const internalFrame = function (line) {
+		const open = apply(lastIndexOf, line, ["("]);
+		const at = apply(indexOf, line, ["at "]);
+		const location = open >= 0 ? apply(cut, line, [open + 1]) : at >= 0 ? apply(cut, line, [at + 3]) : line;
+		return apply(indexOf, location, ["bifrost-internal.js"]) === 0;
+	};
+	const trimStack = function (err) {
+		// The brand is consumed here: the error is trimmed once, before the script ever sees it, so
+		// one the script caught (and perhaps froze) and threw back across the bridge passes as is.
+		if (!apply(unbrand, bridged, [err]) || readStack === undefined) {
+			return;
+		}
+		const text = apply(readStack, err, []);
+		if (typeof text !== "string") {
+			return;
+		}
+		let kept = "";
+		for (let from = 0; from < text.length; ) {
+			let end = apply(indexOf, text, ["\n", from]);
+			if (end < 0) {
+				end = text.length;
+			}
+			const line = apply(cut, text, [from, end]);
+			if (!internalFrame(line)) {
+				kept = kept === "" ? line : kept + "\n" + line;
+			}
+			from = end + 1;
+		}
+		const descriptor = create(null);
+		descriptor.value = kept;
+		descriptor.writable = true;
+		descriptor.enumerable = false;
+		descriptor.configurable = true;
+		defineProperty(err, "stack", descriptor);
+	};
 	const tool = function (callTool, id) {
 		return freeze(function (argument) {
-			return callTool(id, argument, arguments.length);
+			try {
+				return callTool(id, argument, arguments.length);
+			} catch (err) {
+				trimStack(err);
+				throw err;
+			}
 		});
 	};
 	// install binds the servers. plan is JSON text: a list of
@@ -159,6 +225,10 @@
 	intrinsics.parse = JSON.parse;
 	intrinsics.getPrototypeOf = Object.getPrototypeOf;
 	intrinsics.objectPrototype = Object.prototype;
+	// restricted marks, as the async context, work done outside the script body; the engine
+	// carries it into every job queued meanwhile.
+	intrinsics.restricted = Object.freeze(Object.create(null));
+	intrinsics.fail = fail;
 	intrinsics.allowed = allowed.join(",");
 	{
 		// excerpt converts a value to a string as the language does (a Symbol throws) and keeps at most

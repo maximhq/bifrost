@@ -403,6 +403,8 @@ var fuzzSeeds = []string{
 	`return import("x")`, `return (async () => { for(;;){} })()`, `Promise.resolve().then(() => { for(;;){} }); return 1`,
 	"\x00\xff\xfe", `return [].constructor.constructor("return this")()`, `return eval`, `debugger; return 1`,
 	`return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)`, `const a = []; a[1e9] = 1; return a.length`,
+	`return await 1`, `await new Promise(() => {})`, `const f = () => Promise.resolve().then(f); f()`, `return { then(r) { r(r) } }`,
+	`return { get then() { for (;;) {} } }`, `await Promise.reject(1)`, `const p = (async () => { throw new Error("x") })(); return 1`,
 }
 
 // BenchmarkErrorRendering measures a run that ends on an uncaught exception, from the throw to the

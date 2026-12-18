@@ -34,13 +34,20 @@ func (r *runner) logLine(arguments qjs.Value) (qjs.Value, error) {
 	if e.fatal != nil || e.closed {
 		return r.refuse()
 	}
+	if e.ctx.Err() != nil {
+		e.fail(contextError(endCause(e.ctx)))
+		return r.refuse()
+	}
 	if e.phase != phaseBody {
 		return r.fatal(fmt.Sprintf("code mode log call outside the script body (during %s)", e.phase))
 	}
-	e.phase = phaseLogging
+	if e.restrictedJob() {
+		return r.fatal("code mode log call from a job queued outside the script body")
+	}
+	e.setPhase(phaseLogging)
 	defer func() {
 		if e.phase == phaseLogging {
-			e.phase = phaseBody
+			e.setPhase(phaseBody)
 		}
 	}()
 	countValue, err := arguments.Get("length")
