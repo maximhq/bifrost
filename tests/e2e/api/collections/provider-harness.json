@@ -381374,7 +381374,7 @@
       "description": "Gemini omits `args` for a function call to a tool that takes no parameters. The chat completion converters (final response and stream) left the tool call arguments as an empty string, which OpenAI-shaped clients cannot json-parse; the Responses path already defaulted them to {}. Both rows force a call to a tool declared without parameters and assert that the arguments the client receives parse as an empty JSON object.",
       "item": [
         {
-          "name": "gemini/gemini-3.6-flash /v1/chat/completions tool without parameters returns {} arguments - #8778",
+          "name": "gemini/{{genaiModel}} /v1/chat/completions tool without parameters returns {} arguments - #8778",
           "event": [
             {
               "listen": "test",
@@ -381404,7 +381404,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"gemini/gemini-3.6-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"What time is it? Use the get_time tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Get the current time\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},\"max_tokens\":2048}"
+              "raw": "{\"model\":\"gemini/{{genaiModel}}\",\"messages\":[{\"role\":\"user\",\"content\":\"What time is it? Use the get_time tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Get the current time\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},\"max_tokens\":2048}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -381420,7 +381420,7 @@
           }
         },
         {
-          "name": "gemini/gemini-3.6-flash /v1/chat/completions stream tool without parameters returns {} arguments - #8778",
+          "name": "gemini/{{genaiModel}} /v1/chat/completions stream tool without parameters returns {} arguments - #8778",
           "event": [
             {
               "listen": "test",
@@ -381464,7 +381464,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"gemini/gemini-3.6-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"What time is it? Use the get_time tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Get the current time\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},\"max_tokens\":2048,\"stream\":true}"
+              "raw": "{\"model\":\"gemini/{{genaiModel}}\",\"messages\":[{\"role\":\"user\",\"content\":\"What time is it? Use the get_time tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Get the current time\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},\"max_tokens\":2048,\"stream\":true}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
