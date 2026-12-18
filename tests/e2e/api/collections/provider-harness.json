@@ -381055,6 +381055,8 @@
                 "exec": [
                   "var callId = pm.collectionVariables.get('deferredCodeExecCallId');",
                   "if (!callId || !pm.collectionVariables.get('deferredCodeExecContent')) { pm.execution.skipRequest(); return; }",
+                  "var prior = JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]');",
+                  "function answers(blocks) { return blocks.filter(function (b) { return b.type === 'tool_use'; }).map(function (b) { return { type: 'tool_result', tool_use_id: b.id, content: '12 C, cloudy' }; }); }",
                   "pm.request.body.raw = JSON.stringify({",
                   "  model: 'anthropic/claude-opus-5-5',",
                   "  max_tokens: 2048,",
@@ -381064,8 +381066,8 @@
                   "  ],",
                   "  messages: [",
                   "    { role: 'user', content: \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\" },",
-                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]') },",
-                  "    { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: '12 C, cloudy' }] }",
+                  "    { role: 'assistant', content: prior },",
+                  "    { role: 'user', content: answers(prior) }",
                   "  ]",
                   "});"
                 ]
@@ -381088,9 +381090,10 @@
                   "var late = content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; });",
                   "var again = content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; });",
                   "function hasPayload(c) {",
-                  "  if (!c || !/code_execution_(tool_result_error|result)$/.test(c.type || '')) { return false; }",
-                  "  if (/error$/.test(c.type)) { return !!c.error_code; }",
-                  "  return ['stdout', 'encrypted_stdout', 'return_code'].some(function (k) { return c[k] !== undefined && c[k] !== null; });",
+                  "  var type = (c && c.type) || '';",
+                  "  var out = type === 'encrypted_code_execution_result' ? c.encrypted_stdout : (type === 'code_execution_result' || type === 'bash_code_execution_result') ? c.stdout : null;",
+                  "  if (typeof out !== 'string' || typeof c.return_code !== 'number') { return false; }",
+                  "  return type === 'encrypted_code_execution_result' ? out !== '' : true;",
                   "}",
                   "var withPayload = late.length === 1 && hasPayload(late[0].content);",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 2: the late result comes back without a second server_tool_use', function () {",
@@ -381138,6 +381141,9 @@
                 "exec": [
                   "var callId = pm.collectionVariables.get('deferredCodeExecCallId');",
                   "if (!callId || !pm.collectionVariables.get('deferredCodeExecContent') || !pm.collectionVariables.get('deferredCodeExecContent2')) { pm.execution.skipRequest(); return; }",
+                  "var prior = JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]');",
+                  "var prior2 = JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]');",
+                  "function answers(blocks) { return blocks.filter(function (b) { return b.type === 'tool_use'; }).map(function (b) { return { type: 'tool_result', tool_use_id: b.id, content: '12 C, cloudy' }; }); }",
                   "pm.request.body.raw = JSON.stringify({",
                   "  model: 'anthropic/claude-opus-5-5',",
                   "  max_tokens: 2048,",
@@ -381147,10 +381153,10 @@
                   "  ],",
                   "  messages: [",
                   "    { role: 'user', content: \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\" },",
-                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]') },",
-                  "    { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: '12 C, cloudy' }] },",
-                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]') },",
-                  "    { role: 'user', content: 'Thanks. Summarize that in one sentence.' }",
+                  "    { role: 'assistant', content: prior },",
+                  "    { role: 'user', content: answers(prior) },",
+                  "    { role: 'assistant', content: prior2 },",
+                  "    { role: 'user', content: answers(prior2).concat([{ type: 'text', text: 'Thanks. Summarize that in one sentence.' }]) }",
                   "  ]",
                   "});"
                 ]
@@ -381178,13 +381184,17 @@
                   "var callId = pm.collectionVariables.get('deferredCodeExecCallId');",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 3: the call and its late result each stay in the turn Anthropic sent them in', function () {",
                   "  pm.expect(rr, 'extra_fields.raw_request missing: ' + txt.slice(0, 300)).to.be.an('object');",
-                  "  var answer = turnsWith('tool_result', 'tool_use_id', callId)[0];",
+                  "  var answered = turnsWith('tool_result', 'tool_use_id', callId);",
+                  "  pm.expect(answered, 'want exactly one tool_result for the client call: ' + shape).to.have.lengthOf(1);",
+                  "  var answer = answered[0];",
                   "  pm.expect(answer, 'client tool_result turn not found: ' + shape).to.be.above(0);",
+                  "  pm.expect([turns[answer - 1].role, turns[answer].role, (turns[answer + 1] || {}).role], shape).to.eql(['assistant', 'user', 'assistant']);",
                   "  pm.expect(turnsWith('server_tool_use', 'id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer - 1]);",
                   "  pm.expect(turnsWith('code_execution_tool_result', 'tool_use_id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer + 1]);",
                   "});",
                   "function resultOf(blocks) { return blocks.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }).map(function (b) { return b.content || {}; })[0]; }",
-                  "function payload(c) { return ['type', 'stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'].map(function (k) { return c[k] !== undefined && c[k] !== null ? c[k] : ''; }); }",
+                  "function files(c) { return (Array.isArray(c.content) ? c.content : []).map(function (b) { return b.file_id || ''; }); }",
+                  "function payload(c) { return ['type', 'stdout', 'stderr', 'return_code', 'encrypted_stdout', 'error_code'].map(function (k) { return c[k] !== undefined && c[k] !== null ? c[k] : ''; }).concat([files(c)]); }",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 3: the late result is replayed with its payload', function () {",
                   "  var sent = resultOf(JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]'));",
                   "  var replayed = resultOf([].concat.apply([], turns.map(function (t) { return t.blocks; })));",
@@ -381235,6 +381245,7 @@
                 "exec": [
                   "pm.collectionVariables.unset('deferredCodeExecResponsesItems');",
                   "pm.collectionVariables.unset('deferredCodeExecResponsesItems2');",
+                  "pm.collectionVariables.unset('deferredCodeExecResponsesOutputs');",
                   "pm.collectionVariables.unset('deferredCodeExecResponsesUseId');",
                   "pm.collectionVariables.unset('deferredCodeExecResponsesCallId');",
                   "var txt = pm.response.text() || '';",
@@ -381256,10 +381267,12 @@
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 1: the deferred call is in_progress', function () {",
                   "  pm.expect(use && use.status, JSON.stringify(use)).to.eql('in_progress');",
                   "});",
+                  "var outputs = output.filter(function (o) { return o.type === 'function_call' && o.call_id; }).map(function (o) { return JSON.stringify({ type: 'function_call_output', call_id: o.call_id, output: '12 C, cloudy' }); });",
                   "if (pm.response.code === 200 && ids && use.status === 'in_progress') {",
                   "  pm.collectionVariables.set('deferredCodeExecResponsesItems', output.map(function (o) { return JSON.stringify(o); }).join(','));",
                   "  pm.collectionVariables.set('deferredCodeExecResponsesUseId', use.id);",
                   "  pm.collectionVariables.set('deferredCodeExecResponsesCallId', call.call_id);",
+                  "  pm.collectionVariables.set('deferredCodeExecResponsesOutputs', outputs.join(','));",
                   "}"
                 ]
               }
@@ -381297,7 +381310,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId')) { pm.execution.skipRequest(); return; }"
+                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId') || !pm.collectionVariables.get('deferredCodeExecResponsesOutputs')) { pm.execution.skipRequest(); return; }"
                 ]
               }
             },
@@ -381329,9 +381342,9 @@
                   "var mine = output.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; });",
                   "function hasPayload(o) {",
                   "  var type = o.code_execution_result_type || '';",
-                  "  if (!/code_execution_(tool_result_error|result)$/.test(type)) { return false; }",
-                  "  if (/error$/.test(type)) { return !!o.code_execution_error_code; }",
-                  "  return ['stdout', 'encrypted_stdout', 'return_code'].some(function (k) { var v = o['code_execution_' + k]; return v !== undefined && v !== null; });",
+                  "  var out = type === 'encrypted_code_execution_result' ? o.code_execution_encrypted_stdout : (type === 'code_execution_result' || type === 'bash_code_execution_result') ? o.code_execution_stdout : null;",
+                  "  if (typeof out !== 'string' || typeof o.code_execution_return_code !== 'number') { return false; }",
+                  "  return type === 'encrypted_code_execution_result' ? out !== '' : true;",
                   "}",
                   "var finished = mine.length === 1 && mine[0].status === 'completed' && mine[0].code_execution_result_only === true && hasPayload(mine[0]);",
                   "var bare = !!rr && turnsWith('server_tool_use', 'id', useId).length === 1 && turnsWith('code_execution_tool_result', 'tool_use_id', useId).length === 0;",
@@ -381341,7 +381354,8 @@
                   "  pm.expect(mine[0].code_execution_result_only, JSON.stringify(mine[0])).to.eql(true);",
                   "  pm.expect(hasPayload(mine[0]), 'late result has no payload: ' + JSON.stringify(mine[0])).to.eql(true);",
                   "});",
-                  "if (pm.response.code === 200 && bare && finished) { pm.collectionVariables.set('deferredCodeExecResponsesItems2', output.map(function (o) { return JSON.stringify(o); }).join(',')); }"
+                  "var answers2 = output.filter(function (o) { return o.type === 'function_call' && o.call_id; }).map(function (o) { return JSON.stringify({ type: 'function_call_output', call_id: o.call_id, output: '12 C, cloudy' }); });",
+                  "if (pm.response.code === 200 && bare && finished) { pm.collectionVariables.set('deferredCodeExecResponsesItems2', output.map(function (o) { return JSON.stringify(o); }).concat(answers2).join(',')); }"
                 ]
               }
             }
@@ -381370,7 +381384,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecResponsesItems}},{\"type\":\"function_call_output\",\"call_id\":\"{{deferredCodeExecResponsesCallId}}\",\"output\":\"12 C, cloudy\"}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecResponsesItems}},{{deferredCodeExecResponsesOutputs}}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
             }
           }
         },
@@ -381382,7 +381396,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId') || !pm.collectionVariables.get('deferredCodeExecResponsesItems2')) { pm.execution.skipRequest(); return; }"
+                  "if (!pm.collectionVariables.get('deferredCodeExecResponsesItems') || !pm.collectionVariables.get('deferredCodeExecResponsesCallId') || !pm.collectionVariables.get('deferredCodeExecResponsesOutputs') || !pm.collectionVariables.get('deferredCodeExecResponsesItems2')) { pm.execution.skipRequest(); return; }"
                 ]
               }
             },
@@ -381408,8 +381422,11 @@
                   "var callId = pm.collectionVariables.get('deferredCodeExecResponsesCallId');",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 3: the call and its late result each stay in the turn Anthropic sent them in', function () {",
                   "  pm.expect(rr, 'extra_fields.raw_request missing: ' + txt.slice(0, 300)).to.be.an('object');",
-                  "  var answer = turnsWith('tool_result', 'tool_use_id', callId)[0];",
+                  "  var answered = turnsWith('tool_result', 'tool_use_id', callId);",
+                  "  pm.expect(answered, 'want exactly one tool_result for the client call: ' + shape).to.have.lengthOf(1);",
+                  "  var answer = answered[0];",
                   "  pm.expect(answer, 'client tool_result turn not found: ' + shape).to.be.above(0);",
+                  "  pm.expect([turns[answer - 1].role, turns[answer].role, (turns[answer + 1] || {}).role], shape).to.eql(['assistant', 'user', 'assistant']);",
                   "  pm.expect(turnsWith('server_tool_use', 'id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer - 1]);",
                   "  pm.expect(turnsWith('code_execution_tool_result', 'tool_use_id', useId), shape + ' ' + wire.slice(0, 1500)).to.eql([answer + 1]);",
                   "});",
@@ -381423,6 +381440,7 @@
                   "  var val = function (v) { return v !== undefined && v !== null ? v : ''; };",
                   "  var c = replayed.content || {};",
                   "  pm.expect([c.type].concat(keys.map(function (k) { return val(c[k]); }))).to.eql([sent.code_execution_result_type].concat(keys.map(function (k) { return val(sent['code_execution_' + k]); })));",
+                  "  pm.expect((Array.isArray(c.content) ? c.content : []).map(function (b) { return b.file_id || ''; }), 'file ids of the result').to.eql((sent.code_execution_files || []).map(function (f) { return f.file_id; }));",
                   "});"
                 ]
               }
@@ -381452,7 +381470,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecResponsesItems}},{\"type\":\"function_call_output\",\"call_id\":\"{{deferredCodeExecResponsesCallId}}\",\"output\":\"12 C, cloudy\"},{{deferredCodeExecResponsesItems2}},{\"type\": \"message\", \"role\": \"user\", \"content\": \"Thanks. Summarize that in one sentence.\"}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecResponsesItems}},{{deferredCodeExecResponsesOutputs}},{{deferredCodeExecResponsesItems2}},{\"type\": \"message\", \"role\": \"user\", \"content\": \"Thanks. Summarize that in one sentence.\"}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
             }
           }
         },
@@ -381466,6 +381484,7 @@
                 "exec": [
                   "pm.collectionVariables.unset('deferredCodeExecOpenAIItems');",
                   "pm.collectionVariables.unset('deferredCodeExecOpenAIItems2');",
+                  "pm.collectionVariables.unset('deferredCodeExecOpenAIOutputs');",
                   "pm.collectionVariables.unset('deferredCodeExecOpenAIUseId');",
                   "pm.collectionVariables.unset('deferredCodeExecOpenAICallId');",
                   "var txt = pm.response.text() || '';",
@@ -381487,10 +381506,12 @@
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 1: the deferred call is in_progress', function () {",
                   "  pm.expect(use && use.status, JSON.stringify(use)).to.eql('in_progress');",
                   "});",
+                  "var outputs = output.filter(function (o) { return o.type === 'function_call' && o.call_id; }).map(function (o) { return JSON.stringify({ type: 'function_call_output', call_id: o.call_id, output: '12 C, cloudy' }); });",
                   "if (pm.response.code === 200 && ids && use.status === 'in_progress') {",
                   "  pm.collectionVariables.set('deferredCodeExecOpenAIItems', output.map(function (o) { return JSON.stringify(o); }).join(','));",
                   "  pm.collectionVariables.set('deferredCodeExecOpenAIUseId', use.id);",
                   "  pm.collectionVariables.set('deferredCodeExecOpenAICallId', call.call_id);",
+                  "  pm.collectionVariables.set('deferredCodeExecOpenAIOutputs', outputs.join(','));",
                   "}"
                 ]
               }
@@ -381529,7 +381550,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('deferredCodeExecOpenAIItems') || !pm.collectionVariables.get('deferredCodeExecOpenAICallId')) { pm.execution.skipRequest(); return; }"
+                  "if (!pm.collectionVariables.get('deferredCodeExecOpenAIItems') || !pm.collectionVariables.get('deferredCodeExecOpenAICallId') || !pm.collectionVariables.get('deferredCodeExecOpenAIOutputs')) { pm.execution.skipRequest(); return; }"
                 ]
               }
             },
@@ -381576,7 +381597,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecOpenAIItems}},{\"type\":\"function_call_output\",\"call_id\":\"{{deferredCodeExecOpenAICallId}}\",\"output\":\"12 C, cloudy\"}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"input\":[{\"type\": \"message\", \"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"},{{deferredCodeExecOpenAIItems}},{{deferredCodeExecOpenAIOutputs}}],\"tools\":[{\"type\": \"web_search\", \"web_search_version\": \"web_search_20260209\"}, {\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}]}"
             }
           }
         },
@@ -381657,6 +381678,8 @@
                 "exec": [
                   "var callId = pm.collectionVariables.get('deferredCodeExecAzureCallId');",
                   "if (!callId || !pm.collectionVariables.get('deferredCodeExecAzureContent')) { pm.execution.skipRequest(); return; }",
+                  "var prior = JSON.parse(pm.collectionVariables.get('deferredCodeExecAzureContent') || '[]');",
+                  "function answers(blocks) { return blocks.filter(function (b) { return b.type === 'tool_use'; }).map(function (b) { return { type: 'tool_result', tool_use_id: b.id, content: '12 C, cloudy' }; }); }",
                   "pm.request.body.raw = JSON.stringify({",
                   "  model: 'azure/claude-opus-5',",
                   "  max_tokens: 2048,",
@@ -381666,8 +381689,8 @@
                   "  ],",
                   "  messages: [",
                   "    { role: 'user', content: \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\" },",
-                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecAzureContent') || '[]') },",
-                  "    { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: '12 C, cloudy' }] }",
+                  "    { role: 'assistant', content: prior },",
+                  "    { role: 'user', content: answers(prior) }",
                   "  ]",
                   "});"
                 ]
@@ -381690,9 +381713,10 @@
                   "var late = content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; });",
                   "var again = content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; });",
                   "function hasPayload(c) {",
-                  "  if (!c || !/code_execution_(tool_result_error|result)$/.test(c.type || '')) { return false; }",
-                  "  if (/error$/.test(c.type)) { return !!c.error_code; }",
-                  "  return ['stdout', 'encrypted_stdout', 'return_code'].some(function (k) { return c[k] !== undefined && c[k] !== null; });",
+                  "  var type = (c && c.type) || '';",
+                  "  var out = type === 'encrypted_code_execution_result' ? c.encrypted_stdout : (type === 'code_execution_result' || type === 'bash_code_execution_result') ? c.stdout : null;",
+                  "  if (typeof out !== 'string' || typeof c.return_code !== 'number') { return false; }",
+                  "  return type === 'encrypted_code_execution_result' ? out !== '' : true;",
                   "}",
                   "var withPayload = late.length === 1 && hasPayload(late[0].content);",
                   "pm.test('azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 2: the late result comes back without a second server_tool_use', function () {",
@@ -381752,7 +381776,7 @@
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
                   "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
-                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather' && o.call_id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
@@ -381773,6 +381797,13 @@
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
                   "  });",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: each pending call has its own id, and the stream has one response.completed and no error', function () {",
+                  "  var ids = placed.filter(function (p) { return p.item.status === 'in_progress'; }).map(function (p) { return p.item.id; });",
+                  "  pm.expect(ids.every(function (x) { return !!x; }), 'a pending call has no id: ' + JSON.stringify(ids)).to.eql(true);",
+                  "  pm.expect(ids.filter(function (x, i) { return ids.indexOf(x) === i; }), 'pending calls share an id: ' + JSON.stringify(ids)).to.have.lengthOf(ids.length);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'response.completed'; }), txt.slice(-600)).to.have.lengthOf(1);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'error' || e.type === 'response.failed'; }), txt.slice(-600)).to.have.lengthOf(0);",
                   "});"
                 ]
               }
@@ -381824,7 +381855,7 @@
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
                   "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
-                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather' && o.call_id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
@@ -381845,6 +381876,13 @@
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
                   "  });",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: each pending call has its own id, and the stream has one response.completed and no error', function () {",
+                  "  var ids = placed.filter(function (p) { return p.item.status === 'in_progress'; }).map(function (p) { return p.item.id; });",
+                  "  pm.expect(ids.every(function (x) { return !!x; }), 'a pending call has no id: ' + JSON.stringify(ids)).to.eql(true);",
+                  "  pm.expect(ids.filter(function (x, i) { return ids.indexOf(x) === i; }), 'pending calls share an id: ' + JSON.stringify(ids)).to.have.lengthOf(ids.length);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'response.completed'; }), txt.slice(-600)).to.have.lengthOf(1);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'error' || e.type === 'response.failed'; }), txt.slice(-600)).to.have.lengthOf(0);",
                   "});"
                 ]
               }
@@ -381897,7 +381935,7 @@
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
                   "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
-                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather' && o.call_id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
                   "});",
                   "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
@@ -381918,6 +381956,13 @@
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.above(events.indexOf(opened[0]));",
                   "    pm.expect(events.indexOf(closed[0]), p.item.id).to.be.below(end);",
                   "  });",
+                  "});",
+                  "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: each pending call has its own id, and the stream has one response.completed and no error', function () {",
+                  "  var ids = placed.filter(function (p) { return p.item.status === 'in_progress'; }).map(function (p) { return p.item.id; });",
+                  "  pm.expect(ids.every(function (x) { return !!x; }), 'a pending call has no id: ' + JSON.stringify(ids)).to.eql(true);",
+                  "  pm.expect(ids.filter(function (x, i) { return ids.indexOf(x) === i; }), 'pending calls share an id: ' + JSON.stringify(ids)).to.have.lengthOf(ids.length);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'response.completed'; }), txt.slice(-600)).to.have.lengthOf(1);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'error' || e.type === 'response.failed'; }), txt.slice(-600)).to.have.lengthOf(0);",
                   "});"
                 ]
               }
@@ -381967,7 +382012,7 @@
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: get_weather beside two code executions and no result (model-dependent)', function () {",
                   "  pm.expect(calls, txt.slice(-1500)).to.have.lengthOf.at.least(2);",
                   "  pm.expect(results, JSON.stringify(results)).to.have.lengthOf(0);",
-                  "  pm.expect(clientCalls, txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(clientCalls.filter(function (e) { return e.content_block.id; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: every call block is closed and the message stops', function () {",
                   "  var stopped = events.filter(function (e) { return e.type === 'message_stop'; });",
@@ -381975,6 +382020,10 @@
                   "  var end = events.indexOf(stopped[0]);",
                   "  var indexes = calls.map(function (c) { return c.index; });",
                   "  pm.expect(indexes.filter(function (x, n) { return indexes.indexOf(x) === n; }), 'two calls share a block index').to.have.lengthOf(calls.length);",
+                  "  var callIds = calls.map(function (c) { return c.content_block.id; });",
+                  "  pm.expect(callIds.every(function (x) { return !!x; }), 'a call has no id: ' + JSON.stringify(callIds)).to.eql(true);",
+                  "  pm.expect(callIds.filter(function (x, n) { return callIds.indexOf(x) === n; }), 'two calls share an id: ' + JSON.stringify(callIds)).to.have.lengthOf(calls.length);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'error'; }), txt.slice(-600)).to.have.lengthOf(0);",
                   "  calls.forEach(function (c) {",
                   "    var stops = events.filter(function (e) { return e.type === 'content_block_stop' && e.index === c.index; });",
                   "    pm.expect(stops, 'block ' + c.index).to.have.lengthOf(1);",
