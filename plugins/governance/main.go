@@ -703,20 +703,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
 	if !presentedCredentialFor(ctx, evaluationRequest) && p.vkMandatory() {
-		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
-		if p.isEnterprise {
-			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
-		}
-		return nil, &schemas.BifrostError{
-			Type:       new("virtual_key_required"),
-			StatusCode: new(401),
-			Error: &schemas.ErrorField{
-				Message: message,
-			},
-			// Declared, like every other refusal here: left to ClassifyErrorType, a bare 401 reads
-			// as the provider rejecting Bifrost's key.
-			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
-		}
+		return nil, virtualKeyRequiredError(p.isEnterprise)
 	}
 
 	// Step 2: the access itself: may it be used at all? Whether a credential is real, active and
