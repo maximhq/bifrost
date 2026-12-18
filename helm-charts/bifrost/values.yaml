@@ -64,15 +64,32 @@ deploymentLabels: {}
 podAnnotations: {}
 podLabels: {}
 
+# OpenShift Container Platform 4 support. With enabled: true every pod the chart creates (gateway,
+# PostgreSQL, Redis, Qdrant, Weaviate) runs under the default restricted-v2 SCC, with no anyuid,
+# nonroot-v2 or custom SCC grant:
+# - runAsUser, runAsGroup and fsGroup are dropped from every security context, so the SCC assigns
+#   them from the namespace's UID and supplemental-group ranges (pinned values are rejected).
+# - pods default to runAsNonRoot: true and seccompProfile RuntimeDefault; containers to
+#   allowPrivilegeEscalation: false and dropping ALL capabilities. This also satisfies the pod
+#   security admission "restricted" profile, so no PodSecurity warnings are printed.
+# - bundled Qdrant keeps its snapshots and init marker on the data volume instead of the image's
+#   working directory, which an arbitrary UID cannot write.
+# Use Bifrost image v1.6.4 or later (group-0-writable data directory).
+openshift:
+  enabled: false
+
 # Pod-level security context. Defaults pin UID 1000 and chown fresh PVCs (fsGroup).
-# On OpenShift (restricted-v2), set podSecurityContext.runAsUser, podSecurityContext.fsGroup,
-# and securityContext.runAsUser to null so the SCC can assign an arbitrary UID.
+# On OpenShift, set openshift.enabled: true, which drops runAsUser and fsGroup so the
+# restricted-v2 SCC assigns them (or set the pins to null by hand).
 podSecurityContext:
   fsGroup: 1000
   runAsUser: 1000
   runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
+  allowPrivilegeEscalation: false
   capabilities:
     drop:
       - ALL
@@ -2538,6 +2555,8 @@ postgresql:
         cpu: 250m
         memory: 256Mi
 
+    # Pod and container security contexts for PostgreSQL. With openshift.enabled, fsGroup is
+    # dropped and restricted-v2 defaults are added (see openshift above).
     podSecurityContext:
       fsGroup: 999
 
@@ -2606,6 +2625,11 @@ vectorStore:
       ENABLE_MODULES: ""
       CLUSTER_HOSTNAME: "node1"
 
+    # Pod and container security contexts for Weaviate (empty by default). With
+    # openshift.enabled the chart adds the restricted-v2 defaults (see openshift above).
+    podSecurityContext: {}
+    containerSecurityContext: {}
+
     # Scheduling controls for the Weaviate pod. Useful for pinning it to dedicated
     # or tainted nodes (e.g. non-spot capacity), away from other workloads.
     nodeSelector: {}
@@ -2670,6 +2694,11 @@ vectorStore:
           cpu: 250m
           memory: 256Mi
 
+      # Pod and container security contexts for Redis (empty by default). With
+      # openshift.enabled the chart adds the restricted-v2 defaults (see openshift above).
+      podSecurityContext: {}
+      containerSecurityContext: {}
+
       # Scheduling controls for the Redis pod. Useful for pinning it to dedicated
       # or tainted nodes (e.g. non-spot capacity), away from other workloads.
       nodeSelector: {}
@@ -2706,6 +2735,7 @@ vectorStore:
       #   repository: oliver006/redis_exporter   # default
       #   tag: "v1.97.0"                         # default
       #   pullPolicy: IfNotPresent               # default
+      # containerSecurityContext: {}           # with openshift.enabled, restricted-v2 defaults are added
       # port: 9121                               # default
       # resources:
       #   limits:
@@ -2766,6 +2796,11 @@ vectorStore:
       requests:
         cpu: 500m
         memory: 1Gi
+
+    # Pod and container security contexts for Qdrant (empty by default). With
+    # openshift.enabled the chart adds the restricted-v2 defaults (see openshift above).
+    podSecurityContext: {}
+    containerSecurityContext: {}
 
     # Scheduling controls for the Qdrant pod. Useful for pinning it to dedicated
     # or tainted nodes (e.g. non-spot capacity), away from other workloads.

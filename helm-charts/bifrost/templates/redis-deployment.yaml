@@ -27,10 +27,18 @@ spec:
         prometheus.io/path: "/metrics"
       {{- end }}
     spec:
+      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" .Values.vectorStore.redis.master.podSecurityContext) }}
+      securityContext:
+        {{- . | nindent 8 }}
+      {{- end }}
       containers:
         - name: redis
           image: "{{ .Values.vectorStore.redis.image.repository }}:{{ .Values.vectorStore.redis.image.tag }}"
           imagePullPolicy: {{ .Values.vectorStore.redis.image.pullPolicy }}
+          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" .Values.vectorStore.redis.master.containerSecurityContext) }}
+          securityContext:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - name: redis
               containerPort: 6379
@@ -110,6 +118,10 @@ spec:
         - name: metrics
           image: "{{ $image.repository | default "oliver006/redis_exporter" }}:{{ $image.tag | default "v1.97.0" }}"
           imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          {{- with include "bifrost.containerSecurityContext" (dict "root" $ "sc" .containerSecurityContext) }}
+          securityContext:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - name: metrics
               containerPort: {{ $port }}

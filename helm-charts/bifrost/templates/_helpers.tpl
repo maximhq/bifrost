@@ -38,6 +38,31 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: server
 {{- end }}
 
+{{- /* OpenShift restricted-v2 security contexts, shared by the gateway and every bundled backend.
+       Call with (dict "root" $ "sc" <securityContext map>).
+       restricted-v2 assigns runAsUser (MustRunAsRange) and fsGroup (MustRunAs) from the namespace's
+       openshift.io/sa.scc.uid-range and supplemental-groups annotations, and rejects any value outside
+       them, so with openshift.enabled the pins are dropped and the SCC fills them in. The remaining
+       defaults satisfy both restricted-v2 and the pod security admission "restricted" profile that
+       OpenShift syncs onto namespaces as the warn/audit level, so no SCC grant (anyuid, nonroot-v2)
+       is needed. User-set keys win over the defaults. Without openshift.enabled the map is rendered
+       as given. */ -}}
+{{- define "bifrost.podSecurityContext" -}}
+{{- $sc := deepCopy (.sc | default dict) }}
+{{- if .root.Values.openshift.enabled }}
+{{- $sc = merge (omit $sc "runAsUser" "runAsGroup" "fsGroup") (dict "runAsNonRoot" true "seccompProfile" (dict "type" "RuntimeDefault")) }}
+{{- end }}
+{{- with $sc }}{{ toYaml . }}{{ end }}
+{{- end }}
+
+{{- define "bifrost.containerSecurityContext" -}}
+{{- $sc := deepCopy (.sc | default dict) }}
+{{- if .root.Values.openshift.enabled }}
+{{- $sc = merge (omit $sc "runAsUser" "runAsGroup") (dict "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL"))) }}
+{{- end }}
+{{- with $sc }}{{ toYaml . }}{{ end }}
+{{- end }}
+
 {{- /* Pod topology spread constraints. A constraint that omits labelSelector would count
        no pods at all, so it defaults to this release's server pod selector labels. Only an
        absent key is defaulted: an explicit empty selector ({}) matches every pod in the
