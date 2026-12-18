@@ -769,6 +769,24 @@ func TestToOpenAIChatRequest_MistralKeepsPromptCacheKey(t *testing.T) {
 			}
 		})
 	}
+
+	// /v1/responses reaches Mistral through the chat fallback, so the key must survive that conversion too.
+	t.Run("responses ingress keeps key", func(t *testing.T) {
+		chatReq := (&schemas.BifrostResponsesRequest{
+			Provider: schemas.Mistral,
+			Model:    "mistral-large-latest",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{PromptCacheKey: schemas.Ptr("session-1")},
+		}).ToChatRequest()
+		out := ToOpenAIChatRequest(schemas.NewBifrostContext(nil, schemas.NoDeadline), chatReq)
+		require.NotNil(t, out)
+		require.NotNil(t, out.PromptCacheKey)
+		require.Equal(t, "session-1", *out.PromptCacheKey)
+	})
 }
 
 // TestToOpenAIChatRequest_StripsUnsupportedSamplingParams pins that sampling fields
