@@ -3,6 +3,7 @@ package bedrock
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -3052,13 +3053,21 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	// Ensure tool config is present when tool content exists (similar to Chat Completions)
 	ensureResponsesToolConfigForConversation(ctx, bifrostReq, bedrockReq)
 
+	// Bedrock Converse has no typed toolChoice "none", and dropping toolConfig outright
+	// would also drop the tool definitions that replaying earlier toolUse/toolResult
+	// blocks needs. Claude on Converse reads Anthropic's native tool_choice through
+	// additionalModelRequestFields, so carry the explicit "none" there and leave the
+	// typed field unset. A synthetic structured-output tool is a forced choice of its
+	// own, so that path is left alone.
+	if bifrostReq.Params != nil && responsesStructuredOutputTool == nil &&
+		toolChoiceIsNone(bifrostReq.Params.ToolChoice) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+		applyBedrockToolChoiceNone(bedrockReq)
+	}
+
 	// After the history rebuild, so the flag also covers tools rebuilt from it.
 	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
 		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
-		if !none {
+		if !toolChoiceIsNone(bifrostReq.Params.ToolChoice) {
 			applyBedrockParallelToolUse(bedrockReq)
 		}
 	}
@@ -6166,8 +6175,18 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 			// An Anthropic url source from the invoke ingress; the Converse egress fetches it.
 			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = doc.Source.URL
 		} else if doc.Source.Text != nil {
-			// Plain text content
-			fileBlock.ResponsesInputMessageContentBlockFile.FileData = doc.Source.Text
+			// Encode literal text so a leading "data:" is not parsed as a data URL.
+			textMediaType := "text/plain"
+			if doc.Format != "" {
+				textMediaType = fileType
+			}
+			// Encoded into one buffer: the text can be large.
+			prefix := "data:" + textMediaType + ";base64,"
+			buf := make([]byte, len(prefix)+base64.StdEncoding.EncodedLen(len(*doc.Source.Text)))
+			copy(buf, prefix)
+			base64.StdEncoding.Encode(buf[len(prefix):], []byte(*doc.Source.Text))
+			textDataURL := string(buf)
+			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &textDataURL
 		} else if doc.Source.Bytes != nil {
 			// Base64 encoded bytes (PDF)
 			fileDataURL := *doc.Source.Bytes

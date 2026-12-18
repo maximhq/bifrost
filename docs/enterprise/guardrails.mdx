@@ -63,6 +63,12 @@ icon: "road-barrier"
   <Card title="Dash Security" icon="/media/dash-logo-card.svg" href="/integrations/guardrails/dash-security">
     Interactions policies that monitor or block prompts, responses, and MCP tool calls, and redact prompt and response text.
   </Card>
+  <Card title="Mistral Shieldstral" icon="/media/mistral-logo.svg" href="/integrations/guardrails/mistral-shieldstral">
+    Mistral's open-weight safety classifier, self-hosted, that scores prompts and responses against policies you write as yes/no questions.
+  </Card>
+  <Card title="NVIDIA Content Safety" icon="/media/nvidia-logo.svg" href="/integrations/guardrails/nvidia-content-safety">
+    Nemotron content safety models, hosted by NVIDIA or self-hosted, that rate prompts and responses safe or unsafe by category.
+  </Card>
   <Card title="A10 Guardrails" icon="/media/a10-logo-card.svg" href="/integrations/guardrails/a10">
     Firewall-enforced policies that block or rewrite prompts and completions.
   </Card>
@@ -631,7 +637,7 @@ Profiles are reusable configurations for guardrail providers. External providers
 | Property | Type | Required | Description |
 |----------|------|----------|-------------|
 | `id` | integer | Yes | Unique identifier for the profile |
-| `provider_name` | string | Yes | Provider type: `regex`, `secrets`, `prompt-guardrail`, `presidio`, `azure-pii`, `bedrock`, `azure`, `model-armor`, `crowdstrike-aidr`, `grayswan`, `patronus-ai`, `lakera`, `repelloai-argus`, `singulr-ai`, `noma-security`, `dash-security`, or `a10` |
+| `provider_name` | string | Yes | Provider type: `regex`, `secrets`, `prompt-guardrail`, `presidio`, `azure-pii`, `bedrock`, `azure`, `model-armor`, `crowdstrike-aidr`, `grayswan`, `patronus-ai`, `lakera`, `repelloai-argus`, `singulr-ai`, `noma-security`, `dash-security`, `nvidia-content-safety`, `mistral-shieldstral`, or `a10` |
 | `policy_name` | string | Yes | Descriptive name for the policy |
 | `enabled` | boolean | Yes | Whether the profile is active |
 | `timeout` | integer | No | Provider call timeout in seconds. Over the API, send it inside `config` |
@@ -666,7 +672,7 @@ Profiles are reusable configurations for guardrail providers. External providers
 </Tab>
 <Tab title="API">
 
-Profiles are managed per provider type at `/api/guardrails/{provider}`, where `{provider}` is one of `secrets`, `regex`, `prompt-guardrail`, `presidio`, `azure-pii`, `bedrock`, `azure`, `model-armor`, `crowdstrike-aidr`, `grayswan`, `patronus-ai`, `lakera`, `repelloai-argus`, `singulr-ai`, `noma-security`, `dash-security`, or `a10`. The API assigns the configuration ID after creation.
+Profiles are managed per provider type at `/api/guardrails/{provider}`, where `{provider}` is one of `secrets`, `regex`, `prompt-guardrail`, `presidio`, `azure-pii`, `bedrock`, `azure`, `model-armor`, `crowdstrike-aidr`, `grayswan`, `patronus-ai`, `lakera`, `repelloai-argus`, `singulr-ai`, `noma-security`, `dash-security`, `nvidia-content-safety`, `mistral-shieldstral`, or `a10`. The API assigns the configuration ID after creation.
 
 The request body holds `name`, `enabled`, and `config`, plus `id` when updating. Every provider setting goes inside `config`, including `action`, `timeout` (in seconds), and `sampling_rate`. List and get responses return each profile's settings flattened next to `id`, `name`, and `enabled`, so nest them under `config` again when you send an update.
 

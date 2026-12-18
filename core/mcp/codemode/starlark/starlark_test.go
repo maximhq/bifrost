@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1554,6 +1556,26 @@ func BenchmarkCodeModeExecution(b *testing.B) {
 	}
 }
 
+// BenchmarkCodeModeExecutionManyTools runs one tool call on a server with 800 bound tools, so
+// it measures what binding every tool's callable name costs per run.
+func BenchmarkCodeModeExecutionManyTools(b *testing.B) {
+	tools := make([]string, 800)
+	for i := range tools {
+		tools[i] = "server-tool_" + strconv.Itoa(i)
+	}
+	bindings := map[string][]string{"server": tools}
+	call := func(_ context.Context, _, _ string, args map[string]interface{}, _ func(string)) (interface{}, error) {
+		return args, nil
+	}
+	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+	b.ReportAllocs()
+	for b.Loop() {
+		if result := runSandbox(context.Background(), limits, "result = server.tool_7(value=7)", bindings, call); result.Errors != nil {
+			b.Fatal(result.Errors.Message)
+		}
+	}
+}
+
 func mustStarlarkToGo(t *testing.T, v starlark.Value) interface{} {
 	t.Helper()
 	thread := newSandboxThread(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults())
@@ -1589,6 +1611,50 @@ func BenchmarkCodeModeInProcess(b *testing.B) {
 				result := mode.executeCode(ctx, tc.code)
 				if result.Errors != nil {
 					b.Fatal(result.Errors.Message)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name         string
+		gateway      bool
+		encodedBytes int
+	}{
+		{name: "nongateway-text"},
+		{name: "nongateway-image-1KiB", encodedBytes: 1 << 10},
+		{name: "gateway-text", gateway: true},
+		{name: "gateway-image-1KiB", gateway: true, encodedBytes: 1 << 10},
+		{name: "gateway-image-1MiB", gateway: true, encodedBytes: 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			content := []mcp.Content{mcp.NewTextContent("captured")}
+			if tc.encodedBytes > 0 {
+				content = append(content, mcp.ImageContent{
+					Type: "image", Data: strings.Repeat("A", tc.encodedBytes), MIMEType: "image/png",
+				})
+			}
+			mode, _ := mediaMode(b, &mcp.CallToolResult{Content: content})
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "benchmark-request")
+			ctx.SetValue(schemas.BifrostContextKeyIsMCPGateway, tc.gateway)
+			call := schemas.ChatAssistantMessageToolCall{
+				ID: schemas.Ptr("benchmark-call"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{
+					Name:      schemas.Ptr("executeToolCode"),
+					Arguments: `{"code":"result = shots.capture()"}`,
+				},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				msg, err := mode.handleExecuteToolCode(ctx, call)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if msg == nil || msg.ChatToolMessage == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+					b.Fatal("expected a text reply")
+				}
+				if msg.IsError != nil && *msg.IsError {
+					b.Fatal(*msg.Content.ContentStr)
 				}
 			}
 		})
@@ -3122,6 +3188,258 @@ func TestVFSLookupsIgnoreServersOutsideCodeMode(t *testing.T) {
 	}
 }
 
+func describedTool(name, description string, params ...string) schemas.ChatTool {
+	properties := schemas.NewOrderedMap()
+	for _, p := range params {
+		properties.Set(p, map[string]interface{}{"type": "string", "description": p + " value"})
+	}
+	return schemas.ChatTool{Function: &schemas.ChatToolFunction{
+		Name:        name,
+		Description: schemas.Ptr(description),
+		Parameters:  &schemas.ToolFunctionParameters{Type: "object", Properties: properties},
+	}}
+}
+
+// newServersCodeMode builds a tool-level code mode whose clients are the named code mode
+// servers, with no tools yet.
+func newServersCodeMode(servers ...string) (*StarlarkCodeMode, *testClientManager) {
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{BindingLevel: schemas.CodeModeBindingLevelTool, ToolExecutionTimeout: time.Second}, nil)
+	manager := &testClientManager{clients: map[string]*schemas.MCPClientState{}, tools: map[string][]schemas.ChatTool{}}
+	for _, name := range servers {
+		manager.clients[name] = &schemas.MCPClientState{Name: name, ExecutionConfig: &schemas.MCPClientConfig{ID: name + "-id", Name: name, IsCodeModeClient: true}}
+	}
+	mode.clientManager = manager
+	return mode, manager
+}
+
+func readFileContent(t *testing.T, mode *StarlarkCodeMode, fileName string) string {
+	t.Helper()
+	msg, err := mode.handleReadToolFile(context.Background(), schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-read"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Arguments: fmt.Sprintf(`{"fileName":%q}`, fileName)},
+	})
+	if err != nil || msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatalf("readToolFile(%s) failed: %v", fileName, err)
+	}
+	return *msg.Content.ContentStr
+}
+
+func getToolDocsContent(t *testing.T, mode *StarlarkCodeMode, server, tool string) string {
+	t.Helper()
+	msg, err := mode.handleGetToolDocs(context.Background(), schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-docs"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Arguments: fmt.Sprintf(`{"server":%q,"tool":%q}`, server, tool)},
+	})
+	if err != nil || msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatalf("getToolDocs(%s, %s) failed: %v", server, tool, err)
+	}
+	return *msg.Content.ContentStr
+}
+
+// listedServerFiles returns the files listToolFiles lists for server, as servers/<server>/<file>.
+func listedServerFiles(t *testing.T, mode *StarlarkCodeMode, server string) []string {
+	t.Helper()
+	msg, err := mode.handleListToolFiles(context.Background(), schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("call-list")})
+	if err != nil || msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatalf("listToolFiles failed: %v", err)
+	}
+	// The listing renders a server directory as "  <server>/" followed by its
+	// files, one level deeper.
+	var files []string
+	inServer := false
+	for _, line := range strings.Split(*msg.Content.ContentStr, "\n") {
+		switch {
+		case line == "  "+server+"/":
+			inServer = true
+		case inServer && strings.HasPrefix(line, "    "):
+			files = append(files, "servers/"+server+"/"+strings.TrimSpace(line))
+		default:
+			inServer = false
+		}
+	}
+	return files
+}
+
+// Colliding tools each get a callable name that names exactly that tool: the
+// listed file, the def name and the getToolDocs name in its stub, and the
+// executeToolCode binding all reach the same tool, whatever order the tools
+// are listed in.
+func TestCollidingToolNamesStayConsistent(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	byEmail := describedTool("crm-get-user", "Fetch a user by email", "email")
+	byID := describedTool("crm-get_user", "Look up a user record", "id")
+	byName := describedTool("crm-Get User", "Find a user by name", "name")
+	suffixed := describedTool("crm-get_user_2", "List user groups", "group")
+	descriptions := []string{"Fetch a user by email", "Look up a user record", "Find a user by name", "List user groups"}
+	defLine := regexp.MustCompile(`(?m)^def (\w+)\(`)
+	docsName := regexp.MustCompile(`getToolDocs\(server="crm", tool="([^"]+)"\)`)
+
+	for _, tools := range [][]schemas.ChatTool{{byEmail, byID, byName, suffixed}, {suffixed, byName, byID, byEmail}} {
+		manager.tools["crm"] = tools
+		files := listedServerFiles(t, mode, "crm")
+		if len(files) != len(tools) {
+			t.Fatalf("expected one file per crm tool, got %v", files)
+		}
+		bindings := map[string][]string{}
+		for _, tool := range tools {
+			bindings["crm"] = append(bindings["crm"], tool.Function.Name)
+		}
+		seen := map[string]bool{}
+		for _, file := range files {
+			stub := readFileContent(t, mode, file)
+			// readToolFile matches file names case-insensitively, so the
+			// uppercase path must read the same stub, suffixed names included.
+			upper := "servers/crm/" + strings.ToUpper(strings.TrimSuffix(strings.TrimPrefix(file, "servers/crm/"), ".pyi")) + ".pyi"
+			if got := readFileContent(t, mode, upper); got != stub {
+				t.Fatalf("%s reads another stub than %s:\n%s\nwant:\n%s", upper, file, got, stub)
+			}
+			description := ""
+			for _, d := range descriptions {
+				if strings.Contains(stub, d) {
+					if description != "" {
+						t.Fatalf("%s documents more than one tool:\n%s", file, stub)
+					}
+					description = d
+				}
+			}
+			if description == "" || seen[description] {
+				t.Fatalf("%s does not document its own tool:\n%s", file, stub)
+			}
+			seen[description] = true
+			def := defLine.FindStringSubmatch(stub)
+			if def == nil || "servers/crm/"+def[1]+".pyi" != file {
+				t.Fatalf("%s: def name does not match the file:\n%s", file, stub)
+			}
+			docs := docsName.FindStringSubmatch(stub)
+			if docs == nil || docs[1] != def[1] {
+				t.Fatalf("%s: getToolDocs guidance does not name the tool:\n%s", file, stub)
+			}
+			if doc := getToolDocsContent(t, mode, "crm", docs[1]); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s) documents another tool:\n%s", docs[1], doc)
+			}
+			if doc := getToolDocsContent(t, mode, "crm", strings.ToUpper(docs[1])); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s) documents another tool:\n%s", strings.ToUpper(docs[1]), doc)
+			}
+			var called string
+			result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm."+def[1]+"()", bindings,
+				func(_ context.Context, _, tool string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
+					called = tool
+					return "ok", nil
+				})
+			if result.Errors != nil {
+				t.Fatalf("crm.%s failed: %+v", def[1], result.Errors)
+			}
+			for _, tool := range tools {
+				if tool.Function.Name == called && *tool.Function.Description != description {
+					t.Fatalf("crm.%s called %s, but its stub documents %q", def[1], called, description)
+				}
+			}
+		}
+	}
+}
+
+// A raw name that is itself a valid identifier names its own tool both in the
+// sandbox and in getToolDocs: Get_User is crm-Get_User's raw name, so the
+// hyphen alias of crm-Get-User must not take it.
+func TestExactRawIdentifierBindsItsOwnTool(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	byEmail := describedTool("crm-Get-User", "Fetch a user by email", "email")
+	byID := describedTool("crm-Get_User", "Look up a user record", "id")
+	for _, tools := range [][]schemas.ChatTool{{byEmail, byID}, {byID, byEmail}} {
+		manager.tools["crm"] = tools
+		if doc := getToolDocsContent(t, mode, "crm", "Get_User"); !strings.Contains(doc, "Look up a user record") {
+			t.Fatalf("getToolDocs(Get_User) documents another tool:\n%s", doc)
+		}
+		var called string
+		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm.Get_User()",
+			map[string][]string{"crm": {tools[0].Function.Name, tools[1].Function.Name}},
+			func(_ context.Context, _, tool string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
+				called = tool
+				return "ok", nil
+			})
+		if result.Errors != nil || called != "crm-Get_User" {
+			t.Fatalf("crm.Get_User() called %q (errors %+v), want crm-Get_User", called, result.Errors)
+		}
+	}
+}
+
+// A hyphen alias that executeToolCode binds documents the tool it calls, not
+// another tool whose alias only matches when case is ignored: crm.Get_User
+// calls crm-Get-User, whichever order the server lists the two tools in.
+func TestBoundHyphenAliasDocumentsItsOwnTool(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	byEmail := describedTool("crm-GET-USER", "Fetch a user by email", "email")
+	byID := describedTool("crm-Get-User", "Look up a user record", "id")
+	for _, tools := range [][]schemas.ChatTool{{byEmail, byID}, {byID, byEmail}} {
+		manager.tools["crm"] = tools
+		var called string
+		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm.Get_User()",
+			map[string][]string{"crm": {tools[0].Function.Name, tools[1].Function.Name}},
+			func(_ context.Context, _, tool string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
+				called = tool
+				return "ok", nil
+			})
+		if result.Errors != nil || called != "crm-Get-User" {
+			t.Fatalf("crm.Get_User() called %q (errors %+v), want crm-Get-User", called, result.Errors)
+		}
+		if doc := getToolDocsContent(t, mode, "crm", "Get_User"); !strings.Contains(doc, "Look up a user record") {
+			t.Fatalf("getToolDocs(Get_User) documents another tool:\n%s", doc)
+		}
+		if stub := readFileContent(t, mode, "servers/crm/Get_User.pyi"); !strings.Contains(stub, "Look up a user record") {
+			t.Fatalf("readToolFile(servers/crm/Get_User.pyi) reads another tool:\n%s", stub)
+		}
+	}
+}
+
+// A case-insensitive reference names only the tool whose callable name it
+// lowercases to: SEARCH reads crm-search, not crm-ſearch, even though Unicode
+// case folding maps ſ (U+017F) to s, in both listing orders. Uppercase
+// suffixed names are covered by TestCollidingToolNamesStayConsistent.
+func TestCaseInsensitiveReferenceIgnoresUnicodeFolding(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	longS := describedTool("crm-ſearch", "Search with a long s", "q")
+	plain := describedTool("crm-search", "Search the plain way", "q")
+	for _, tools := range [][]schemas.ChatTool{{longS, plain}, {plain, longS}} {
+		manager.tools["crm"] = tools
+		if stub := readFileContent(t, mode, "servers/crm/SEARCH.pyi"); !strings.Contains(stub, "Search the plain way") {
+			t.Fatalf("readToolFile(servers/crm/SEARCH.pyi) with order %s, %s reads another tool:\n%s", tools[0].Function.Name, tools[1].Function.Name, stub)
+		}
+		if doc := getToolDocsContent(t, mode, "crm", "SEARCH"); !strings.Contains(doc, "Search the plain way") {
+			t.Fatalf("getToolDocs(SEARCH) with order %s, %s documents another tool:\n%s", tools[0].Function.Name, tools[1].Function.Name, doc)
+		}
+	}
+}
+
+// Servers whose names differ only by case: the listed path or server name
+// reads that exact server's file and docs, not an ambiguity error or whichever
+// server map iteration reaches first.
+func TestCaseDistinctServersReadExactServer(t *testing.T) {
+	mode, manager := newServersCodeMode("crm", "CRM")
+	manager.tools["crm"] = []schemas.ChatTool{describedTool("crm-lookup", "Fetch a user by email", "email")}
+	manager.tools["CRM"] = []schemas.ChatTool{describedTool("CRM-lookup", "Look up a user record", "id")}
+	for server, description := range map[string]string{"crm": "Fetch a user by email", "CRM": "Look up a user record"} {
+		files := listedServerFiles(t, mode, server)
+		if len(files) != 1 || files[0] != "servers/"+server+"/lookup.pyi" {
+			t.Fatalf("listToolFiles lists %v for %s", files, server)
+		}
+		for range 20 {
+			if stub := readFileContent(t, mode, files[0]); !strings.Contains(stub, description) {
+				t.Fatalf("readToolFile(%s) did not read %s's tool:\n%s", files[0], server, stub)
+			}
+			if doc := getToolDocsContent(t, mode, server, "lookup"); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s, lookup) did not document %s's tool:\n%s", server, server, doc)
+			}
+		}
+	}
+	// A name that matches neither exactly is still ambiguous.
+	if stub := readFileContent(t, mode, "servers/Crm/lookup.pyi"); !strings.Contains(stub, "Multiple servers match") {
+		t.Fatalf("readToolFile(servers/Crm/lookup.pyi) was not reported as ambiguous:\n%s", stub)
+	}
+	if doc := getToolDocsContent(t, mode, "Crm", "lookup"); !strings.Contains(doc, "Multiple servers match") {
+		t.Fatalf("getToolDocs(Crm, lookup) was not reported as ambiguous:\n%s", doc)
+	}
+}
+
 // scanningClientManager resolves names the way MCPManager does: a linear scan that copies the
 // match, so the benchmarks below show what a per-client lookup costs.
 type scanningClientManager struct {
@@ -3309,5 +3627,965 @@ func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	defer mu.Unlock()
 	if len(seenHeaders) != 1 || seenHeaders[0] != "project.list" {
 		t.Fatalf("expected Mcp-Param-Action=project.list on upstream request, got %v", seenHeaders)
+	}
+}
+
+type mediaClientManager struct {
+	testClientManager
+	conn     *client.Client
+	postHook func(*schemas.BifrostMCPResponse)
+}
+
+func (m *mediaClientManager) AcquireClientConn(_ *schemas.BifrostContext, _ *schemas.MCPClientState) (*client.Client, func(), error) {
+	return m.conn, func() {}, nil
+}
+
+func (m *mediaClientManager) RunWithPluginPipeline(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, op codemcp.MCPOpFunc) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	resp, err := op(req)
+	if err != nil {
+		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: err.Error()}}
+	}
+	if m.postHook != nil {
+		m.postHook(resp)
+	}
+	return resp, nil
+}
+
+func mediaMode(t testing.TB, result *mcp.CallToolResult) (*StarlarkCodeMode, *mediaClientManager) {
+	t.Helper()
+	return mediaModeFunc(t, func() *mcp.CallToolResult { return result })
+}
+
+// mediaModeFunc is mediaMode with a result per call, for tests that tell nested calls apart.
+func mediaModeFunc(t testing.TB, next func() *mcp.CallToolResult) (*StarlarkCodeMode, *mediaClientManager) {
+	t.Helper()
+	const clientName, toolName = "shots", "capture"
+	srv := server.NewMCPServer("media-test", "1.0.0", server.WithToolCapabilities(true))
+	srv.AddTool(mcp.NewTool(toolName), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return next(), nil
+	})
+	conn, err := client.NewInProcessClient(srv)
+	if err != nil {
+		t.Fatalf("NewInProcessClient: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.Start(context.Background()); err != nil {
+		t.Fatalf("client.Start: %v", err)
+	}
+	initReq := mcp.InitializeRequest{}
+	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+	initReq.Params.ClientInfo = mcp.Implementation{Name: "media-test", Version: "1.0.0"}
+	if _, err := conn.Initialize(context.Background(), initReq); err != nil {
+		t.Fatalf("client.Initialize: %v", err)
+	}
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{
+		BindingLevel:         schemas.CodeModeBindingLevelServer,
+		ToolExecutionTimeout: 5 * time.Second,
+	}, nil)
+	manager := &mediaClientManager{
+		testClientManager: testClientManager{
+			clients: map[string]*schemas.MCPClientState{
+				clientName: {
+					Name:            clientName,
+					ExecutionConfig: &schemas.MCPClientConfig{Name: clientName, IsCodeModeClient: true, ToolsToExecute: []string{"*"}},
+				},
+			},
+			tools: map[string][]schemas.ChatTool{
+				clientName: {{Function: &schemas.ChatToolFunction{Name: clientName + "-" + toolName}}},
+			},
+		},
+		conn: conn,
+	}
+	mode.clientManager = manager
+	return mode, manager
+}
+
+func runMediaCode(t *testing.T, mode *StarlarkCodeMode, code string) *schemas.ChatMessage {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyIsMCPGateway, true)
+	return runMediaCodeIn(t, ctx, mode, code)
+}
+
+func runMediaCodeIn(t *testing.T, ctx *schemas.BifrostContext, mode *StarlarkCodeMode, code string) *schemas.ChatMessage {
+	t.Helper()
+	args, err := schemas.MarshalSorted(map[string]string{"code": code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := mode.handleExecuteToolCode(ctx, schemas.ChatAssistantMessageToolCall{
+		ID: schemas.Ptr("media-call"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{
+			Name:      schemas.Ptr("executeToolCode"),
+			Arguments: string(args),
+		},
+	})
+	if err != nil {
+		t.Fatalf("handleExecuteToolCode: %v", err)
+	}
+	return msg
+}
+
+func mediaResponseText(t *testing.T, msg *schemas.ChatMessage) string {
+	t.Helper()
+	if msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatal("expected a text reply")
+	}
+	return *msg.Content.ContentStr
+}
+
+func forwardedResult(msg *schemas.ChatMessage) *mcp.CallToolResult {
+	if msg == nil || msg.ChatToolMessage == nil {
+		return nil
+	}
+	return msg.MCPResult(msg.Content)
+}
+
+func mediaRewrites() map[string]func(*schemas.ChatMessage) *schemas.ChatMessage {
+	return map[string]func(*schemas.ChatMessage) *schemas.ChatMessage{
+		"text in place": func(msg *schemas.ChatMessage) *schemas.ChatMessage {
+			*msg.Content.ContentStr = "[redacted]"
+			return msg
+		},
+		"text replacement": func(msg *schemas.ChatMessage) *schemas.ChatMessage {
+			msg.Content.ContentStr = schemas.Ptr("[redacted]")
+			return msg
+		},
+		"content replacement": func(msg *schemas.ChatMessage) *schemas.ChatMessage {
+			msg.Content = &schemas.ChatMessageContent{ContentStr: schemas.Ptr("[redacted]")}
+			return msg
+		},
+		"message replacement": func(msg *schemas.ChatMessage) *schemas.ChatMessage {
+			replacement := *msg
+			replacement.Content = &schemas.ChatMessageContent{ContentStr: schemas.Ptr("[redacted]")}
+			return &replacement
+		},
+	}
+}
+
+const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+const wavData = "UklGRg=="
+
+func TestExecuteToolCodeForwardsNestedImages(t *testing.T) {
+	mode, _ := mediaMode(t, &mcp.CallToolResult{Content: []mcp.Content{
+		mcp.NewTextContent("captured"),
+		&mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+		mcp.AudioContent{Type: "audio", Data: wavData, MIMEType: "audio/wav"},
+	}})
+	msg := runMediaCode(t, mode, "result = shots.capture()")
+	text := mediaResponseText(t, msg)
+	imageName := schemas.MediaPlaceholder("image/png", len(pngData))
+	audioName := schemas.MediaPlaceholder("audio/wav", len(wavData))
+	if strings.Contains(text, pngData) || strings.Contains(text, wavData) {
+		t.Fatal("encoded media leaked into the text projection")
+	}
+	returned := text
+	if at := strings.Index(returned, "Return value: "); at >= 0 {
+		returned = returned[at:]
+	} else {
+		t.Fatalf("reply has no return value: %s", text)
+	}
+	if end := strings.Index(returned, "\nAttached media:"); end >= 0 {
+		returned = returned[:end]
+	}
+	if !strings.Contains(returned, imageName) || !strings.Contains(returned, audioName) {
+		t.Fatalf("script value lost its media placeholders: %s", text)
+	}
+	if !strings.Contains(text, "Attached media: "+imageName+" "+audioName) {
+		t.Fatalf("reply does not name the attached media: %s", text)
+	}
+	native := forwardedResult(msg)
+	if native == nil || len(native.Content) != 3 {
+		t.Fatalf("forwarded %#v, want text, image and audio", native)
+	}
+	if first, ok := native.Content[0].(mcp.TextContent); !ok || first.Text != text {
+		t.Fatalf("first native block = %#v, want the reply text", native.Content[0])
+	}
+	if image, ok := native.Content[1].(mcp.ImageContent); !ok || image.Data != pngData || image.MIMEType != "image/png" {
+		t.Fatalf("image block = %#v", native.Content[1])
+	}
+	if audio, ok := native.Content[2].(mcp.AudioContent); !ok || audio.Data != wavData || audio.MIMEType != "audio/wav" {
+		t.Fatalf("audio block = %#v", native.Content[2])
+	}
+	if native.IsError || (msg.IsError != nil && *msg.IsError) {
+		t.Fatal("successful reply was marked as an error")
+	}
+}
+
+func TestExecuteToolCodeOutsideGatewayAttachesNoMedia(t *testing.T) {
+	imageName := schemas.MediaPlaceholder("image/png", len(pngData))
+	for _, tc := range []struct {
+		name       string
+		structured any
+		code       string
+		want       string
+	}{
+		{name: "unstructured", code: "result = shots.capture()", want: imageName},
+		// Agent mode also names media under _media, so the script learns it exists.
+		{name: "structured", structured: map[string]any{"title": "page"}, code: "result = shots.capture()", want: `"_media":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode, manager := mediaMode(t, &mcp.CallToolResult{
+				Content:           []mcp.Content{mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}},
+				StructuredContent: tc.structured,
+			})
+			manager.postHook = func(resp *schemas.BifrostMCPResponse) {
+				if forwardedResult(resp.ChatMessage) != nil {
+					t.Fatal("non-gateway nested result retained native media")
+				}
+			}
+			msg := runMediaCodeIn(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), mode, tc.code)
+			if native := forwardedResult(msg); native != nil {
+				t.Fatalf("non-gateway reply carries a native result: %#v", native)
+			}
+			text := mediaResponseText(t, msg)
+			if strings.Contains(text, "Attached media") || strings.Contains(text, pngData) || !strings.Contains(text, tc.want) || !strings.Contains(text, imageName) {
+				t.Fatalf("non-gateway projection = %s", text)
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeForwardsMediaBesideStructuredContent(t *testing.T) {
+	mode, _ := mediaMode(t, &mcp.CallToolResult{
+		Content: []mcp.Content{
+			mcp.NewTextContent(`{"title":"text copy"}`),
+			mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+			&mcp.AudioContent{Type: "audio", Data: wavData, MIMEType: "audio/wav"},
+		},
+		StructuredContent: map[string]any{"title": "Example Domain"},
+	})
+	msg := runMediaCode(t, mode, "r = shots.capture()\nprint(\"media:\", r[\"_media\"][0], r[\"_media\"][1])\nresult = r[\"title\"]")
+	text := mediaResponseText(t, msg)
+	if strings.Contains(text, pngData) || strings.Contains(text, wavData) || strings.Contains(text, "text copy") {
+		t.Fatal("structured projection exposed encoded media or its text copy")
+	}
+	want := "media: " + schemas.MediaPlaceholder("image/png", len(pngData)) + " " + schemas.MediaPlaceholder("audio/wav", len(wavData))
+	if !strings.Contains(text, want) || !strings.Contains(text, "Example Domain") {
+		t.Fatalf("script did not read the structured value and its placeholders: %s", text)
+	}
+	if native := forwardedResult(msg); native == nil || len(native.Content) != 3 {
+		t.Fatalf("forwarded %#v, want text, image and audio", native)
+	}
+}
+
+func TestExecuteToolCodeWithholdsMediaHiddenByStructuredContent(t *testing.T) {
+	for name, structured := range map[string]any{
+		"non-object": []any{"a"},
+		"key taken":  map[string]any{"_media": "server value"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mode, _ := mediaMode(t, &mcp.CallToolResult{
+				Content:           []mcp.Content{mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}},
+				StructuredContent: structured,
+			})
+			msg := runMediaCode(t, mode, "result = shots.capture()\nprint(\"finished\")")
+			if native := forwardedResult(msg); native != nil {
+				t.Fatalf("media absent from the hook projection was forwarded: %#v", native)
+			}
+			text := mediaResponseText(t, msg)
+			if !strings.Contains(text, "Note: 1 media block(s) from nested tool results were not attached") || strings.Contains(text, "Attached media") || strings.Contains(text, pngData) {
+				t.Fatalf("withheld media was not reported: %s", text)
+			}
+		})
+	}
+}
+
+// An in-process server can hand back a typed struct as structuredContent; the script's
+// projection cannot name media beside it, so the collector counts it as withheld.
+func TestMediaCollectorCountsMediaBesideTypedStructuredContent(t *testing.T) {
+	image := mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}
+	result := &mcp.CallToolResult{
+		Content:           []mcp.Content{mcp.NewTextContent("page"), image},
+		StructuredContent: struct{ Title string }{Title: "page"},
+	}
+	msg := createToolResponseMessage(schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("typed")}, "page", false)
+	msg.SetMCPResult(result, msg.Content)
+	collector := &mediaCollector{pending: namedMedia(result)}
+	collector.collect(msg)
+	if len(collector.blocks) != 0 || collector.withheld != 1 || collector.pending != nil {
+		t.Fatalf("collector = %+v, want one withheld block and nothing forwarded", collector)
+	}
+}
+
+// A capture whose media cannot be named still produced something: the run succeeds and says so.
+func TestExecuteToolCodeReportsWithheldMediaFromMediaOnlyRun(t *testing.T) {
+	mode, _ := mediaMode(t, &mcp.CallToolResult{
+		Content:           []mcp.Content{mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}},
+		StructuredContent: []any{"a"},
+	})
+	msg := runMediaCode(t, mode, "shots.capture()")
+	if msg.IsError != nil && *msg.IsError {
+		t.Fatalf("media-only run with withheld media was marked as an error: %s", mediaResponseText(t, msg))
+	}
+	want := "Execution completed successfully.\nNote: 1 media block(s) from nested tool results were not attached because the result's structuredContent could not name them under _media."
+	if text := mediaResponseText(t, msg); text != want {
+		t.Fatalf("reply = %q, want %q", text, want)
+	}
+}
+
+// Outside the gateway nothing is collected, so nothing is reported as withheld either.
+func TestExecuteToolCodeOutsideGatewayReportsNoWithheldMedia(t *testing.T) {
+	mode, _ := mediaMode(t, &mcp.CallToolResult{
+		Content:           []mcp.Content{mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}},
+		StructuredContent: []any{"a"},
+	})
+	msg := runMediaCodeIn(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), mode, "result = shots.capture()")
+	if text := mediaResponseText(t, msg); strings.Contains(text, "Note:") || strings.Contains(text, "Attached media") {
+		t.Fatalf("non-gateway reply mentions media: %s", text)
+	}
+}
+
+func TestExecuteToolCodeWithholdsMediaRedactedByPostHook(t *testing.T) {
+	for _, structured := range []bool{false, true} {
+		name := "content"
+		if structured {
+			name = "structured"
+		}
+		t.Run(name, func(t *testing.T) {
+			for name, rewrite := range mediaRewrites() {
+				t.Run(name, func(t *testing.T) {
+					result := &mcp.CallToolResult{Content: []mcp.Content{
+						mcp.NewTextContent("secret"),
+						mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+					}}
+					if structured {
+						result.StructuredContent = map[string]any{"title": "secret"}
+					}
+					mode, manager := mediaMode(t, result)
+					manager.postHook = func(resp *schemas.BifrostMCPResponse) {
+						text := mediaResponseText(t, resp.ChatMessage)
+						if strings.Contains(text, pngData) || !strings.Contains(text, schemas.MediaPlaceholder("image/png", len(pngData))) {
+							t.Fatal("post-hook did not receive the media placeholder")
+						}
+						if forwardedResult(resp.ChatMessage) == nil {
+							t.Fatal("nested native result was not registered before post-hooks")
+						}
+						resp.ChatMessage = rewrite(resp.ChatMessage)
+					}
+					msg := runMediaCode(t, mode, "result = shots.capture()")
+					if native := forwardedResult(msg); native != nil {
+						t.Fatalf("media survived a redacting post-hook: %#v", native)
+					}
+					if text := mediaResponseText(t, msg); !strings.Contains(text, "[redacted]") || strings.Contains(text, "Attached media") {
+						t.Fatalf("redacted projection changed: %s", text)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeForwardsOnlyMediaNamedBeforePostHooks(t *testing.T) {
+	imageName := schemas.MediaPlaceholder("image/png", len(pngData))
+	for name, tc := range map[string]struct {
+		mutate  func(*mcp.CallToolResult)
+		forward bool
+	}{
+		"unchanged": {mutate: func(*mcp.CallToolResult) {}, forward: true},
+		"appended media": {mutate: func(native *mcp.CallToolResult) {
+			native.Content = append(native.Content, mcp.AudioContent{Type: "audio", Data: wavData, MIMEType: "audio/wav"})
+		}},
+		"replaced media": {mutate: func(native *mcp.CallToolResult) {
+			native.Content[1] = mcp.ImageContent{Type: "image", Data: wavData, MIMEType: "image/png"}
+		}},
+		"removed media": {mutate: func(native *mcp.CallToolResult) {
+			native.Content = native.Content[:1]
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mode, manager := mediaMode(t, &mcp.CallToolResult{Content: []mcp.Content{
+				mcp.NewTextContent("captured"),
+				mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+			}})
+			manager.postHook = func(resp *schemas.BifrostMCPResponse) {
+				native := forwardedResult(resp.ChatMessage)
+				if native == nil {
+					t.Fatal("nested native result was not registered before post-hooks")
+				}
+				text := mediaResponseText(t, resp.ChatMessage)
+				tc.mutate(native)
+				if forwardedResult(resp.ChatMessage) == nil || mediaResponseText(t, resp.ChatMessage) != text {
+					t.Fatal("the mutation changed the hook-visible text")
+				}
+			}
+			msg := runMediaCode(t, mode, "result = shots.capture()")
+			native := forwardedResult(msg)
+			if !tc.forward {
+				if native != nil {
+					t.Fatalf("media the placeholders never named was forwarded: %#v", native)
+				}
+				return
+			}
+			if native == nil || len(native.Content) != 2 {
+				t.Fatalf("forwarded %#v, want the reply text and the named image", native)
+			}
+			if image, ok := native.Content[1].(mcp.ImageContent); !ok || image.Data != pngData {
+				t.Fatalf("image block = %#v", native.Content[1])
+			}
+			if text := mediaResponseText(t, msg); !strings.Contains(text, "Attached media: "+imageName) {
+				t.Fatalf("reply does not name the attached media: %s", text)
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeReplyMediaWithheldWhenReplyTextRewritten(t *testing.T) {
+	for name, rewrite := range mediaRewrites() {
+		t.Run(name, func(t *testing.T) {
+			mode, _ := mediaMode(t, &mcp.CallToolResult{Content: []mcp.Content{
+				mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+			}})
+			msg := runMediaCode(t, mode, "result = shots.capture()")
+			if forwardedResult(msg) == nil {
+				t.Fatal("expected media on the unmodified reply")
+			}
+			msg = rewrite(msg)
+			if native := forwardedResult(msg); native != nil {
+				t.Fatalf("reply media survived an outer rewrite: %#v", native)
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeWithoutMediaKeepsTextResult(t *testing.T) {
+	for _, gateway := range []bool{false, true} {
+		mode, _ := mediaMode(t, mcp.NewToolResultText("plain"))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyIsMCPGateway, gateway)
+		msg := runMediaCodeIn(t, ctx, mode, "result = shots.capture()")
+		if native := forwardedResult(msg); native != nil {
+			t.Fatalf("text-only run carries a native result: %#v", native)
+		}
+		if text := mediaResponseText(t, msg); text != "Execution completed successfully.\nReturn value: \"plain\"" {
+			t.Fatalf("text-only reply changed: %s", text)
+		}
+	}
+}
+
+func TestExecuteToolCodeWithholdsMediaFromFailedRun(t *testing.T) {
+	for name, code := range map[string]string{
+		"runtime failure": "r = shots.capture()\nfail(\"stop\")",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mode, _ := mediaMode(t, &mcp.CallToolResult{Content: []mcp.Content{
+				mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+			}})
+			msg := runMediaCode(t, mode, code)
+			if native := forwardedResult(msg); native != nil {
+				t.Fatalf("failed run forwarded media: %#v", native)
+			}
+			if msg.IsError == nil || !*msg.IsError {
+				t.Fatal("failed run lost its error flag")
+			}
+			if text := mediaResponseText(t, msg); strings.Contains(text, "Attached media") || strings.Contains(text, pngData) {
+				t.Fatal("failed run exposed media")
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeForwardsMediaFromMediaOnlyRun(t *testing.T) {
+	mode, _ := mediaMode(t, &mcp.CallToolResult{Content: []mcp.Content{
+		mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+	}})
+	msg := runMediaCode(t, mode, "shots.capture()")
+	if msg.IsError != nil && *msg.IsError {
+		t.Fatalf("media-only run was marked as an error: %s", mediaResponseText(t, msg))
+	}
+	want := "Execution completed successfully.\nAttached media: " + schemas.MediaPlaceholder("image/png", len(pngData))
+	if text := mediaResponseText(t, msg); text != want {
+		t.Fatalf("media-only reply = %q, want %q", text, want)
+	}
+	native := forwardedResult(msg)
+	if native == nil || len(native.Content) != 2 {
+		t.Fatalf("forwarded %#v, want text and image", native)
+	}
+	if image, ok := native.Content[1].(mcp.ImageContent); !ok || image.Data != pngData {
+		t.Fatalf("image block = %#v", native.Content[1])
+	}
+}
+
+func TestExecuteToolCodeWithholdsNestedErrorMedia(t *testing.T) {
+	for _, clearFlag := range []bool{false, true} {
+		mode, manager := mediaMode(t, &mcp.CallToolResult{
+			IsError: true,
+			Content: []mcp.Content{
+				mcp.NewTextContent("camera offline"),
+				mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+			},
+		})
+		manager.postHook = func(resp *schemas.BifrostMCPResponse) {
+			if resp.ChatMessage.IsError == nil || !*resp.ChatMessage.IsError {
+				t.Fatal("nested result lost its error flag before post-hooks")
+			}
+			if native := forwardedResult(resp.ChatMessage); native == nil || !native.IsError {
+				t.Fatal("nested native result lost its error flag")
+			}
+			if clearFlag {
+				resp.ChatMessage.IsError = schemas.Ptr(false)
+			}
+		}
+		msg := runMediaCode(t, mode, "r = shots.capture()\nif hasattr(r, \"error\"):\n    result = r.error\nelse:\n    result = r")
+		if native := forwardedResult(msg); native != nil {
+			t.Fatalf("nested error forwarded media: %#v", native)
+		}
+		if msg.IsError != nil && *msg.IsError {
+			t.Fatal("handled nested error changed the successful run's error flag")
+		}
+		if text := mediaResponseText(t, msg); !strings.Contains(text, "camera offline") {
+			t.Fatalf("nested error was lost: %s", text)
+		}
+	}
+}
+
+// Eligibility is fixed before post-hooks: a hook that clears the error flags on both the
+// message and the native result can recover the text, but not the failed call's media.
+func TestExecuteToolCodeWithholdsNestedErrorMediaAfterHookClearsNativeFlag(t *testing.T) {
+	mode, manager := mediaMode(t, &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{
+			mcp.NewTextContent("camera offline"),
+			mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"},
+		},
+	})
+	manager.postHook = func(resp *schemas.BifrostMCPResponse) {
+		native := forwardedResult(resp.ChatMessage)
+		if native == nil || !native.IsError {
+			t.Fatal("nested native result lost its error flag before post-hooks")
+		}
+		resp.ChatMessage.IsError = schemas.Ptr(false)
+		native.IsError = false
+	}
+	msg := runMediaCode(t, mode, "result = shots.capture()")
+	if native := forwardedResult(msg); native != nil {
+		t.Fatalf("media from an upstream error was forwarded after a hook cleared its flags: %#v", native)
+	}
+	if text := mediaResponseText(t, msg); !strings.Contains(text, "camera offline") || strings.Contains(text, "Attached media") {
+		t.Fatalf("recovered text changed: %s", text)
+	}
+}
+
+// Media the projection could not name stays withheld when a post-hook clears the structured
+// value but leaves the text alone.
+func TestExecuteToolCodeWithholdsUnnamedMediaAfterHookClearsStructuredContent(t *testing.T) {
+	for name, structured := range map[string]any{
+		"non-object": []any{"a"},
+		"key taken":  map[string]any{"_media": "server value"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mode, manager := mediaMode(t, &mcp.CallToolResult{
+				Content:           []mcp.Content{mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}},
+				StructuredContent: structured,
+			})
+			manager.postHook = func(resp *schemas.BifrostMCPResponse) {
+				native := forwardedResult(resp.ChatMessage)
+				if native == nil {
+					t.Fatal("nested native result was not registered before post-hooks")
+				}
+				native.StructuredContent = nil
+			}
+			msg := runMediaCode(t, mode, "result = shots.capture()")
+			if native := forwardedResult(msg); native != nil {
+				t.Fatalf("media the projection never named was forwarded: %#v", native)
+			}
+			if text := mediaResponseText(t, msg); !strings.Contains(text, "Note: 1 media block(s) from nested tool results were not attached") {
+				t.Fatalf("withheld media was not reported: %s", text)
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeBoundsForwardedMedia(t *testing.T) {
+	const blockLimit = 20
+	for _, multipleCalls := range []bool{false, true} {
+		content := []mcp.Content{mcp.ImageContent{Type: "image", Data: pngData, MIMEType: "image/png"}}
+		code := "for i in range(23):\n    shots.capture()\nresult = i"
+		if !multipleCalls {
+			for range blockLimit + 2 {
+				content = append(content, content[0])
+			}
+			code = "result = len(shots.capture())"
+		}
+		mode, _ := mediaMode(t, &mcp.CallToolResult{Content: content})
+		msg := runMediaCode(t, mode, code)
+		native := forwardedResult(msg)
+		if native == nil || len(native.Content) != blockLimit+1 {
+			t.Fatalf("forwarded %#v, want %d media blocks plus text", native, blockLimit)
+		}
+		if text := mediaResponseText(t, msg); !strings.Contains(text, "3 media block(s)") {
+			t.Fatalf("dropped media not reported: %s", text)
+		}
+	}
+}
+
+func TestExecuteToolCodeBoundsForwardedMediaBytes(t *testing.T) {
+	const byteLimit = 20 << 20
+	for _, tc := range []struct {
+		name string
+		size int
+		kept int
+	}{
+		{name: "exact encoded limit", size: byteLimit / 2, kept: 2},
+		{name: "aggregate encoded limit", size: byteLimit/2 + 1, kept: 1},
+		{name: "single oversized block", size: byteLimit + 1, kept: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := strings.Repeat("A", tc.size)
+			mode, _ := mediaMode(t, &mcp.CallToolResult{Content: []mcp.Content{
+				mcp.ImageContent{Type: "image", Data: data, MIMEType: "image/png"},
+				mcp.AudioContent{Type: "audio", Data: "", MIMEType: "audio/wav"},
+			}})
+			// Three near-limit round trips need the normal budget under race instrumentation.
+			mode.toolExecutionTimeout.Store(schemas.DefaultToolExecutionTimeout)
+			msg := runMediaCode(t, mode, "shots.capture()\nshots.capture()\nshots.capture()\nresult = \"finished\"")
+			native := forwardedResult(msg)
+			if tc.kept == 0 {
+				if native != nil {
+					t.Fatal("oversized media was forwarded")
+				}
+			} else {
+				if native == nil || len(native.Content) != tc.kept+1 {
+					t.Fatalf("forwarded %#v, want %d media blocks plus text", native, tc.kept)
+				}
+				for _, block := range native.Content[1:] {
+					if image, ok := block.(mcp.ImageContent); !ok || image.Data != data {
+						t.Fatal("forwarded media was changed")
+					}
+				}
+			}
+			want := map[int]string{0: "3 media block(s)", 1: "2 media block(s)", 2: "1 media block(s)"}[tc.kept]
+			if text := mediaResponseText(t, msg); !strings.Contains(text, want) || strings.Contains(text, data) {
+				t.Fatalf("encoded-byte drops were not reported safely: %s", truncateDiagnostic(text))
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeForwardsMediaFromMultipleNestedCalls(t *testing.T) {
+	calls := []struct{ image, audio string }{{"Zmlyc3QtaW1hZ2U=", "Zmlyc3QtYXVkaW8="}, {"c2Vjb25kLWltYWdl", "c2Vjb25kLWF1ZGlv"}}
+	call := 0
+	mode, _ := mediaModeFunc(t, func() *mcp.CallToolResult {
+		payload := calls[call%len(calls)]
+		call++
+		return &mcp.CallToolResult{Content: []mcp.Content{
+			mcp.ImageContent{Type: "image", Data: payload.image, MIMEType: "image/png"},
+			&mcp.AudioContent{Type: "audio", Data: payload.audio, MIMEType: "audio/wav"},
+		}}
+	})
+	msg := runMediaCode(t, mode, "result = [shots.capture(), shots.capture()]")
+	native := forwardedResult(msg)
+	if native == nil || len(native.Content) != 5 {
+		t.Fatalf("forwarded %#v, want text plus both calls' image/audio blocks", native)
+	}
+	for i, payload := range calls {
+		index := 1 + 2*i
+		if image, ok := native.Content[index].(mcp.ImageContent); !ok || image.Data != payload.image {
+			t.Fatalf("image block %d = %#v, want call %d's image", index, native.Content[index], i+1)
+		}
+		if audio, ok := native.Content[index+1].(mcp.AudioContent); !ok || audio.Data != payload.audio {
+			t.Fatalf("audio block %d = %#v, want call %d's audio", index+1, native.Content[index+1], i+1)
+		}
+	}
+}
+
+func TestExtractTextFromMCPResponseMediaProjection(t *testing.T) {
+	object := map[string]any{"title": "page"}
+	result := &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.ImageContent{Type: "image", Data: "AAAA", MIMEType: "image/png"},
+			mcp.AudioContent{Type: "audio", Data: "AAAA", MIMEType: "audio/wav"},
+		},
+		StructuredContent: object,
+	}
+	got, err := extractTextFromMCPResponse(result, "capture", 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"_media":["[image/png, 3 bytes returned by the tool, not shown]","[audio/wav, 3 bytes returned by the tool, not shown]"],"title":"page"}`
+	if got != want {
+		t.Fatalf("projection = %q, want %q", got, want)
+	}
+	if _, mutated := object["_media"]; mutated || len(object) != 1 || object["title"] != "page" {
+		t.Fatalf("structured content was mutated: %#v", object)
+	}
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "non-object", value: []any{"a"}, want: `["a"]`},
+		{name: "collision", value: map[string]any{"_media": "server value"}, want: `{"_media":"server value"}`},
+		{name: "null map", value: map[string]any(nil), want: `null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result.StructuredContent = tc.value
+			got, err := extractTextFromMCPResponse(result, "capture", 1024)
+			if err != nil || got != tc.want {
+				t.Fatalf("projection = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractTextFromMCPResponseStructuredMediaLimits(t *testing.T) {
+	for name, content := range map[string][]mcp.Content{
+		"count": {
+			mcp.ImageContent{Data: "AAAA", MIMEType: "image/png"},
+			mcp.ImageContent{Data: "AAAA", MIMEType: "image/png"},
+			mcp.ImageContent{Data: "AAAA", MIMEType: "image/png"},
+		},
+		"placeholder size": {mcp.ImageContent{Data: "AAAA", MIMEType: strings.Repeat("x", 257)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := &mcp.CallToolResult{Content: content, StructuredContent: map[string]any{"ok": true}}
+			if _, err := extractTextFromMCPResponse(result, "capture", 256); err == nil {
+				t.Fatal("oversized structured media projection accepted")
+			}
+		})
+	}
+}
+
+func newOutputTestMode(t *testing.T) *StarlarkCodeMode {
+	t.Helper()
+	return newGithubCodeMode(map[string]string{"search_repos": "Search repositories by query."})
+}
+
+// newGithubCodeMode binds one code-mode server, github, serving a tool per
+// name with the given description.
+func newGithubCodeMode(descriptions map[string]string) *StarlarkCodeMode {
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{
+		BindingLevel:         schemas.CodeModeBindingLevelServer,
+		ToolExecutionTimeout: time.Second,
+	}, nil)
+	tools := make([]schemas.ChatTool, 0, len(descriptions))
+	for name, desc := range descriptions {
+		tools = append(tools, schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: name, Description: schemas.Ptr(desc)}})
+	}
+	slices.SortFunc(tools, func(a, b schemas.ChatTool) int { return strings.Compare(a.Function.Name, b.Function.Name) })
+	mode.clientManager = &testClientManager{
+		clients: map[string]*schemas.MCPClientState{
+			"github": {
+				Name: "github",
+				ExecutionConfig: &schemas.MCPClientConfig{
+					Name:             "github",
+					IsCodeModeClient: true,
+				},
+			},
+		},
+		tools: map[string][]schemas.ChatTool{"github": tools},
+	}
+	return mode
+}
+
+func outputToolCall(t *testing.T, name string, args map[string]interface{}) schemas.ChatAssistantMessageToolCall {
+	t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-" + name),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: string(raw)},
+	}
+}
+
+// replyText returns a reader for a handler's (message, error) pair that fails
+// the test unless the handler produced text content.
+func replyText(t *testing.T) func(*schemas.ChatMessage, error) string {
+	return func(msg *schemas.ChatMessage, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+			t.Fatal("expected tool response content")
+		}
+		return *msg.Content.ContentStr
+	}
+}
+
+// unfence returns the body of a reply that must be one Markdown code fence, so
+// "#" comment lines are not rendered as headings by Markdown clients.
+func unfence(t *testing.T, text, language string) string {
+	t.Helper()
+	open := "```" + language + "\n"
+	if !strings.HasPrefix(text, open) || !strings.HasSuffix(text, "\n```") {
+		t.Fatalf("expected a %q code fence, got:\n%s", language, text)
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(text, open), "\n```")
+}
+
+// The header must state the exact number of lines the caller receives, so a
+// model that trusts it never paginates past the end or misses the last line.
+func TestReadToolFileReportsExactLineCountInFence(t *testing.T) {
+	mode := newOutputTestMode(t)
+	text := replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", map[string]interface{}{"fileName": "servers/github.pyi"})))
+	body := unfence(t, text, "python")
+	lines := strings.Split(body, "\n")
+	if want := fmt.Sprintf("# Total lines: %d (complete)", len(lines)); lines[0] != want {
+		t.Fatalf("header = %q, want %q (body has %d lines)", lines[0], want, len(lines))
+	}
+	if !strings.Contains(body, "def search_repos(") {
+		t.Fatalf("expected the tool signature, got:\n%s", body)
+	}
+
+	last := len(lines)
+	sliced := replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", map[string]interface{}{"fileName": "servers/github.pyi", "startLine": last, "endLine": last + 5})))
+	if got := unfence(t, sliced, "python"); got != lines[last-1] {
+		t.Fatalf("lines %d-%d = %q, want the last line %q", last, last+5, got, lines[last-1])
+	}
+}
+
+func TestListAndDocsRepliesAreFenced(t *testing.T) {
+	mode := newOutputTestMode(t)
+	list := replyText(t)(mode.handleListToolFiles(context.Background(), outputToolCall(t, "listToolFiles", map[string]interface{}{})))
+	if body := unfence(t, list, "text"); !strings.Contains(body, "github.pyi") {
+		t.Fatalf("expected the server file, got:\n%s", body)
+	}
+	docs := replyText(t)(mode.handleGetToolDocs(context.Background(), outputToolCall(t, "getToolDocs", map[string]interface{}{"server": "github", "tool": "search_repos"})))
+	if body := unfence(t, docs, "python"); !strings.Contains(body, "def search_repos(") {
+		t.Fatalf("expected the tool docs, got:\n%s", body)
+	}
+}
+
+func TestFencedTextOutgrowsBacktickRuns(t *testing.T) {
+	// The content is kept as is, a trailing blank line included.
+	got := fencedText("x = \"```\"\ny = \"````\"\n", "python")
+	want := "`````python\nx = \"```\"\ny = \"````\"\n\n`````"
+	if got != want {
+		t.Fatalf("fencedText = %q, want %q", got, want)
+	}
+}
+
+// A description ending in a newline puts a blank line after its stub line. The
+// header must still match the lines returned, and a slice that selects a blank
+// line must return it.
+func TestReadToolFileKeepsBlankLines(t *testing.T) {
+	mode := newGithubCodeMode(map[string]string{"a_tool": "First.\n", "b_tool": "Second.\n"})
+	read := func(args map[string]interface{}) string {
+		args["fileName"] = "servers/github.pyi"
+		return replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", args)))
+	}
+	lines := strings.Split(unfence(t, read(map[string]interface{}{}), "python"), "\n")
+	if want := fmt.Sprintf("# Total lines: %d (complete)", len(lines)); lines[0] != want {
+		t.Fatalf("header = %q, want %q (body has %d lines)", lines[0], want, len(lines))
+	}
+	// blank is the 0-based index of the line after the a_tool stub.
+	blank := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "def a_tool(") }) + 1
+	if blank < 1 || blank >= len(lines) || lines[blank] != "" {
+		t.Fatalf("expected a blank line after the a_tool stub, got:\n%s", strings.Join(lines, "\n"))
+	}
+	// 1-based: lines[blank-1] is line blank, the blank line is line blank+1.
+	if got := unfence(t, read(map[string]interface{}{"startLine": blank, "endLine": blank + 1}), "python"); got != lines[blank-1]+"\n" {
+		t.Fatalf("lines %d-%d = %q, want %q", blank, blank+1, got, lines[blank-1]+"\n")
+	}
+	if got := unfence(t, read(map[string]interface{}{"startLine": blank + 1, "endLine": blank + 1}), "python"); got != "" {
+		t.Fatalf("line %d = %q, want the blank line", blank+1, got)
+	}
+}
+
+// A slice that includes line 1 must not carry the "(complete)" header: the
+// tool description tells the caller to stop paginating on that header.
+func TestReadToolFileSliceFromLineOneNamesItsRange(t *testing.T) {
+	mode := newGithubCodeMode(map[string]string{"a_tool": "First.", "b_tool": "Second.", "c_tool": "Third."})
+	read := func(args map[string]interface{}) []string {
+		args["fileName"] = "servers/github.pyi"
+		return strings.Split(unfence(t, replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", args))), "python"), "\n")
+	}
+	full := read(map[string]interface{}{})
+	if len(full) <= 3 {
+		t.Fatalf("expected more than 3 lines, got:\n%s", strings.Join(full, "\n"))
+	}
+	got := read(map[string]interface{}{"startLine": 1, "endLine": 3})
+	want := append([]string{fmt.Sprintf("# Lines 1-3 of %d", len(full))}, full[1:3]...)
+	if !slices.Equal(got, want) {
+		t.Fatalf("lines 1-3 = %q, want %q", got, want)
+	}
+}
+
+// BenchmarkCodeModeDiscoveryReplies measures the successful listToolFiles,
+// readToolFile and getToolDocs replies for a 40-tool server.
+func BenchmarkCodeModeDiscoveryReplies(b *testing.B) {
+	descriptions := make(map[string]string, 40)
+	for i := range 40 {
+		descriptions["tool_"+strconv.Itoa(i)] = "Look up records by id and return the matching rows. Supports paging."
+	}
+	mode := newGithubCodeMode(descriptions)
+	ctx := context.Background()
+	call := func(name, args string) schemas.ChatAssistantMessageToolCall {
+		return schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("bench"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: args}}
+	}
+	for _, bc := range []struct {
+		name string
+		run  func() (*schemas.ChatMessage, error)
+	}{
+		{"listToolFiles", func() (*schemas.ChatMessage, error) {
+			return mode.handleListToolFiles(ctx, call("listToolFiles", "{}"))
+		}},
+		{"readToolFile", func() (*schemas.ChatMessage, error) {
+			return mode.handleReadToolFile(ctx, call("readToolFile", `{"fileName":"servers/github.pyi"}`))
+		}},
+		{"getToolDocs", func() (*schemas.ChatMessage, error) {
+			return mode.handleGetToolDocs(ctx, call("getToolDocs", `{"server":"github","tool":"tool_7"}`))
+		}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if msg, err := bc.run(); err != nil || msg == nil {
+					b.Fatalf("%s failed: %v", bc.name, err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkExecuteToolCodeDictReply measures a successful executeToolCode call through its
+// handler, including the reply formatting and the JSON encoding of a dictionary result.
+func BenchmarkExecuteToolCodeDictReply(b *testing.B) {
+	mode := newGithubCodeMode(map[string]string{"search_repos": "Search repositories by query."})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	call := schemas.ChatAssistantMessageToolCall{
+		ID: schemas.Ptr("bench"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{
+			Name:      schemas.Ptr("executeToolCode"),
+			Arguments: `{"code":"result = {\"rows\": [{\"id\": i, \"name\": \"repo-\" + str(i), \"stars\": i * 7} for i in range(20)], \"total\": 20}"}`,
+		},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if msg, err := mode.handleExecuteToolCode(ctx, call); err != nil || msg == nil {
+			b.Fatalf("executeToolCode failed: %v", err)
+		}
+	}
+}
+
+func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
+	mode := newOutputTestMode(t)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	ok := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "result = {\"b\": [1, 2], \"a\": \"x\"}"})))
+	if !strings.Contains(ok, "Return value: {\"a\":\"x\",\"b\":[1,2]}") {
+		t.Fatalf("expected a compact sorted JSON return value, got:\n%s", ok)
+	}
+
+	failed := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "fail(\"stop\")"})))
+	if strings.Contains(failed, "Environment:") || !strings.HasSuffix(failed, "\n\nAvailable servers: github") {
+		t.Fatalf("expected a one-line server footer, got:\n%s", failed)
+	}
+	// The footer names the servers, so no hint repeats the list.
+	for _, code := range []string{"result = 1 // 0", "result = foo"} {
+		reply := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": code})))
+		if strings.Count(reply, "github") != 1 || !strings.HasSuffix(reply, "\n\nAvailable servers: github") {
+			t.Fatalf("%s: expected the server list once, in the footer, got:\n%s", code, reply)
+		}
+	}
+
+	bare := NewStarlarkCodeMode(nil, nil)
+	bare.clientManager = &testClientManager{}
+	none := replyText(t)(bare.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "fail(\"stop\")"})))
+	if strings.Contains(none, "Available servers") || strings.Contains(none, "Environment:") {
+		t.Fatalf("expected no server footer without servers, got:\n%s", none)
 	}
 }
