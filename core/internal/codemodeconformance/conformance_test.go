@@ -193,3 +193,9 @@ func TestBenchEndsACaseThatWaits(t *testing.T) {
 		t.Fatal("a benchmark case that waits never finished")
 	}
 }
+
+// TestEveryCaseCoversEveryLanguage fails on a case with no source and no reason for a language,
+// or a reason whose nearest case does not exist.
+func TestEveryCaseCoversEveryLanguage(t *testing.T) {
+	Validate(t, Cases)
+}

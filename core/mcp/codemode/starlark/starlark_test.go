@@ -16,6 +16,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/canonical/starlark/starlark"
 	"github.com/canonical/starlark/syntax"
+	"github.com/maximhq/bifrost/core/internal/codemodeconformance"
 	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -1665,4 +1666,9 @@ func TestStubsKeepAToolDescriptionInsideItsComment(t *testing.T) {
 	if !strings.Contains(docs, "    Returns the input  as is\n") {
 		t.Fatalf("the plain description changed:\n%s", docs)
 	}
+}
+
+// TestConformance runs every shared code mode case on the Starlark engine.
+func TestConformance(t *testing.T) {
+	codemodeconformance.Run(t, Engine(), codemodeconformance.Cases)
 }
