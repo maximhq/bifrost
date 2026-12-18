@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/canonical/starlark/starlark"
+	mcpclient "github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
@@ -277,13 +278,13 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 		}
 
 		responseText = fmt.Sprintf(
-			"Execution %s error:\n\n%s\n\nHints:\n%s%s\n\nEnvironment:\n  Available server keys: %s",
+			"Execution %s error:\n\n%s\n\nHints:\n%s%s",
 			result.Errors.Kind,
 			result.Errors.Message,
 			strings.Join(result.Errors.Hints, "\n"),
 			logsText,
-			strings.Join(result.Environment.ServerKeys, ", "),
 		)
+		responseText += availableServersLine(result.Environment.ServerKeys)
 		s.logger.Debug("%s Error response formatted. Response length: %d chars", codemcp.CodeModeLogPrefix, len(responseText))
 	} else {
 		hasLogs := len(result.Logs) > 0
@@ -303,11 +304,10 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 			responseText = fmt.Sprintf(
 				"Execution completed but produced no data:\n\n"+
 					"The code executed without errors but returned no output (no print output and no result variable).\n\n"+
-					"Hints:\n%s\n\n"+
-					"Environment:\n  Available server keys: %s",
+					"Hints:\n%s",
 				strings.Join(hints, "\n"),
-				strings.Join(result.Environment.ServerKeys, ", "),
 			)
+			responseText += availableServersLine(result.Environment.ServerKeys)
 			s.logger.Debug("%s No-data failure response formatted. Response length: %d chars", codemcp.CodeModeLogPrefix, len(responseText))
 		} else {
 			if hasLogs {
@@ -317,7 +317,7 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 				responseText = completionLine(result.FailedToolCalls)
 			}
 			if hasResult {
-				resultJSON, err := schemas.MarshalSortedIndent(result.Result, "", "  ")
+				resultJSON, err := schemas.MarshalSorted(result.Result)
 				if err == nil {
 					responseText += fmt.Sprintf("\nReturn value: %s", string(resultJSON))
 					s.logger.Debug("%s Added return value to response (JSON length: %d chars)", codemcp.CodeModeLogPrefix, len(resultJSON))
@@ -603,6 +603,15 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		toolWait.End()
 		if callErr != nil && toolCtx.Err() == context.DeadlineExceeded {
 			callErr = fmt.Errorf("MCP tool call timed out after %v: %s", toolExecutionTimeout, effectiveToolName)
+		} else if callErr != nil && s.recoverToolCall != nil {
+			// A dead session or an auth rejection: reconnect and retry once, as a direct
+			// tool call does, inside what is left of this call's budget.
+			retryResponse, budgetExhausted := s.recoverFailedToolCall(toolCtx, client, conn, effectivePrefixedName, callErr, callRequest)
+			if retryResponse != nil {
+				toolResponse, callErr = retryResponse, nil
+			} else if budgetExhausted {
+				callErr = fmt.Errorf("MCP tool call for %s ran out of time during recovery: %v", effectiveToolName, callErr)
+			}
 		}
 		latency := time.Since(startTime).Milliseconds()
 
@@ -723,6 +732,28 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 	}
 
 	return nil, fmt.Errorf("plugin post-hooks returned invalid response")
+}
+
+// recoverFailedToolCall runs the dead-session and auth recovery for a nested tool call that
+// failed with callErr, within what is left of toolCtx. It returns the retried call's response,
+// nil when nothing was recovered, and whether recovery ran out of the call's budget. Kept out
+// of callMCPTool so the retry closure, and what it captures, is only built after a failure.
+func (s *StarlarkCodeMode) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
+	var retryResponse *mcp.CallToolResult
+	recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
+	recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, toolName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client, retryTool *schemas.ChatTool) error {
+		// Use the bindings published by the reconnect, as the direct recovery path does.
+		codemcp.ApplyParamHeaders(retryConn, &callRequest, retryTool)
+		response, err := codemcp.CallUpstreamTool(retryCtx, retryConn, callRequest, false)
+		if err == nil {
+			retryResponse = response
+		}
+		return err
+	})
+	if !recovered {
+		return nil, budgetExhausted
+	}
+	return retryResponse, false
 }
 
 // Bound response decoding before constructing generic JSON containers. The

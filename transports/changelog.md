@@ -1,4 +1,5 @@
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
+[fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
 
 ## 🔒 Security
 
@@ -25,6 +26,8 @@
 
 ## ✨ Features
 
+- **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
+
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>
   Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
@@ -37,6 +40,7 @@
 
   In a cluster, upgrade every serving node before relying on the refusal: nodes still on the old version keep accepting any bucket.
   </Warning>
+- **Bifrost User-Agent** - HTTP requests to provider APIs carry a `bifrost/<version>` User-Agent instead of the HTTP library default, so a provider can identify Bifrost traffic. A User-Agent a request already has is kept. Relay requests whose caller sends no User-Agent (or Go's default `Go-http-client/1.1`) carry it too, and on Bedrock Go's default is replaced as well. Sign-in token requests and WebSocket connections are not covered. Turn it off with `client.disable_bifrost_user_agent` or the new switch in the dashboard client settings; a change takes a restart (thanks [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)!)
 - **Model Routers** - Named model routers classify each request into SIMPLE, MEDIUM or COMPLEX with a semantic, decision-model or LLM classifier, and send each tier to its own weighted provider/model/key targets with fallbacks. A router takes the requests its routing matches (global, team, customer, virtual key or user scope, an optional CEL condition and a priority) after the routing rules run. Routers are managed from the new Routers section in the dashboard, under `/api/routing/model-routers`, or in config.json, and request logs record which router routed each request. The existing Complexity Router config keeps filling `complexity_tier` for routing rules unchanged, and the router page warns about routing rules that still read `complexity_tier`
 - **Complexity Router Phrase Suggestions** - A model router can sample its traffic, cluster it on a schedule within a spend budget and suggest phrases for each tier. The suggestions view shows their impact on past traffic, adds accepted phrases to the router, backfills its window from existing logs, and can classify a test statement against the router's tiers. Runs can also be started on demand through the API. The dashboard view is behind a feature flag
 - **Bifrost MCP Server** - `POST /v1/mcp` serves Bifrost's own HTTP API as MCP tools, so MCP clients such as Claude Code can manage a gateway and call its inference routes. Every tool call runs through the same auth and permission checks as a direct `/api` request. Configured with `client.bifrost_url`, `client.bifrost_mcp_allow_writes` (reads only by default) and `framework.pricing.openapi_url`, or `BIFROST_MCP_SPEC` for air-gapped installs
@@ -79,6 +83,10 @@
 
 ## 🐞 Fixed
 
+- **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
+- **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
+
+- **Anonymous Model Listing** - With auth enforced on inference, a model listing that presents no credential (`GET /v1/models`, `/openai/v1/models`, `/anthropic/v1/models`, `/genai/v1beta/models`) is refused once with the `virtual_key_required` 401 instead of being sent to every configured provider first, which logged one warning per provider for each anonymous request. The refusal no longer names a provider in `extra_fields.provider`
 - **A2A push callback secrets stay the caller's values** - The notification token and callback credentials a client registers for an Agent Gateway push callback are stored exactly as given and sent back as the caller's values (HTTP drops leading whitespace from a token header), even when they start with `env.` or `vault.`; the gateway no longer reads them as references to its own environment or vault, and never writes them to a vault. With an encryption key they are encrypted. On a deployment with vault writes and no encryption key, a registration that carries a token or credentials is refused (JSON-RPC invalid params, REST `400`, naming the encryption key); registrations without them still work. Configure the same encryption key on every node before sending push traffic: a node that cannot decrypt a registration's secrets dead-letters its deliveries with `encryption key unavailable or wrong`.
   <Warning>
   Push registrations stored by an earlier release whose token or credentials start with `env.` or `vault.` are suspended on upgrade: their deliveries dead-letter on the first attempt with an error asking the client to register the push configuration again. Stop every node on an earlier release, including delivery-only nodes, before upgraded nodes take traffic. Dead-lettered deliveries are not retried; clients read the task's current state and re-register with the same task ID and config ID. Bifrost does not delete the shared vault entries earlier releases wrote under `<vault prefix>/config_agent_push_configs/<agent>/`; remove them once no node runs an earlier release. A downgrade target before this release resolves stored secrets again: keep push notifications off on it by setting `"a2a_external_client_url": ""` explicitly (removing the key keeps a URL saved in the database), checking that every node shows no External Client URL and its push ingress returns `503`, and deleting pending push deliveries first.
@@ -150,6 +158,7 @@
 ## 🗄️ Database Migrations
 
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
+- **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.
@@ -174,6 +183,7 @@ This release adds columns to the `logs` table (`logs_add_model_routing_columns`)
 - **add_oauth2_authorize_requests_device_code_columns** - Adds the nullable `device_code_hash` and `user_code_hash` columns to `oauth2_authorize_requests`, with a bounded lock wait on PostgreSQL. Reversible: only short-lived sign-in state is dropped.
 - **add_oauth2_authorize_requests_device_code_indexes** - Builds their unique indexes concurrently on PostgreSQL, so writes are never blocked. Reversible: rolls back by dropping the indexes.
 - **add_client_config_mcp_server_max_protocol_version_column** - Adds `mcp_server_max_protocol_version` to `config_client`. Reversible: without the column `/mcp` serves every version, as before.
+- **add_disable_bifrost_user_agent_column** - Adds `disable_bifrost_user_agent` (default `false`) to `config_client`. Reversible: rolls back by dropping the column.
 - **agent_logs_add_caller_correlation_id_column** - Adds `caller_correlation_id` to `agent_logs`. Non-reversible once any row records a value: the rollback refuses while one does.
 - **logs_add_model_routing_suggestion_tables** - Creates the log-store tables for phrase suggestions. Reversible: rolls back by dropping the tables.
 - **logs_add_model_routing_columns** - Adds model router columns to `logs`. Non-reversible once any log records a router: the router a request was routed by cannot be recaptured, so the rollback refuses while one does.

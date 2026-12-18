@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	core "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func TestPlugin_PreMCPHook(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -71,7 +72,7 @@ func TestPlugin_PostMCPHook(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -121,7 +122,7 @@ func TestPlugin_ShortCircuit(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -162,7 +163,7 @@ func TestPlugin_ShortCircuit_CustomMessage(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -207,7 +208,7 @@ func TestPlugin_RequestModification(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -246,7 +247,7 @@ func TestPlugin_ResponseModification(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -294,7 +295,7 @@ func TestPlugin_MultiplePlugins(t *testing.T) {
 		Logger: core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -341,7 +342,7 @@ func TestPlugin_PluginOrdering(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -402,7 +403,7 @@ func TestPlugin_ErrorHandling(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -432,7 +433,7 @@ func TestPlugin_ErrorInPostHook(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -468,7 +469,7 @@ func TestPlugin_ContextPropagation(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with custom values
 	ctx := createTestContext()
@@ -506,7 +507,7 @@ func TestPlugin_ChatFormat(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -545,7 +546,7 @@ func TestPlugin_ResponsesFormat(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -614,7 +615,7 @@ func TestPlugin_LoggingPlugin(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -670,7 +671,7 @@ func TestPlugin_GovernancePlugin(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -710,7 +711,7 @@ func TestPlugin_CustomTestPlugin(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -740,7 +741,7 @@ func TestPlugin_PreMCPHookShortCircuitsBeforeToolResolution(t *testing.T) {
 		Logger:     core.NewDefaultLogger(schemas.LogLevelInfo),
 	})
 	require.NoError(t, err)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 	missingToolCall := CreateToolCall("missing-tool", "missing-client-echo", map[string]interface{}{"message": "test"})

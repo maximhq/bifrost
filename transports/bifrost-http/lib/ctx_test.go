@@ -41,6 +41,7 @@ type testHandlerStore struct {
 	allowDirectKeys      bool
 	extraFieldsInHeaders bool
 	captureClientIP      bool
+	mcpHeaderAllowlist   schemas.WhiteList
 }
 
 func (s testHandlerStore) GetHeaderMatcher() *HeaderMatcher                      { return s.matcher }
@@ -50,7 +51,7 @@ func (s testHandlerStore) GetAsyncJobExecutor() *logstore.AsyncJobExecutor      
 func (s testHandlerStore) GetAsyncJobResultTTL() int                             { return 0 }
 func (s testHandlerStore) GetSharedTables() *SharedTables                        { return nil }
 func (s testHandlerStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
-	return schemas.WhiteList{}
+	return s.mcpHeaderAllowlist
 }
 func (s testHandlerStore) ShouldAllowPerRequestStorageOverride() bool      { return false }
 func (s testHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return false }
@@ -275,6 +276,91 @@ func TestConvertToBifrostContext_AsyncWebhookHeaderSurvivesStarAllowlist(t *test
 	extraHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
 	if _, ok := extraHeaders["x-bf-async-webhook"]; ok {
 		t.Error("expected reserved x-bf-async-webhook to be consumed, not forwarded as an extra header")
+	}
+}
+
+// TestConvertToBifrostContext_MCPExtraHeadersWithGlobalHeaderFilter pins where a caller's header
+// goes when MCP clients' allowed_extra_headers and the global header filter both apply: a header
+// an MCP client names reaches MCP servers whatever the global filter says and reaches providers
+// only when the global allowlist names it too, and a header only a client's "*" allows goes to
+// MCP servers and through the global filter as any other header does.
+func TestConvertToBifrostContext_MCPExtraHeadersWithGlobalHeaderFilter(t *testing.T) {
+	filter := func(allow, deny []string) *configstoreTables.GlobalHeaderFilterConfig {
+		return &configstoreTables.GlobalHeaderFilterConfig{Allowlist: allow, Denylist: deny}
+	}
+	cases := []struct {
+		name         string
+		filter       *configstoreTables.GlobalHeaderFilterConfig
+		mcpAllowlist schemas.WhiteList
+		wantProvider []string
+		wantMCP      []string
+	}{
+		{"global star, client names the header", filter([]string{"*"}, nil), schemas.WhiteList{"x-agent-token"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global star and denylist, client names the header", filter([]string{"*"}, []string{"x-agent-*"}), schemas.WhiteList{"x-agent-token"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global prefix, client names the header", filter([]string{"x-agent-*"}, nil), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global names the header, client names the header", filter([]string{"x-agent-token"}, nil), schemas.WhiteList{"x-agent-token"}, []string{"x-agent-token"}, []string{"x-agent-token"}},
+		{"global names the header and denies it, client names the header", filter([]string{"x-agent-token"}, []string{"x-agent-token"}), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global star, client names the header by regex", filter([]string{"*"}, nil), schemas.WhiteList{"regex:x-agent-.*"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global star, client star", filter([]string{"*"}, nil), schemas.WhiteList{"*"}, []string{"x-agent-token", "x-other"}, []string{"x-agent-token", "x-other"}},
+		{"global star and denylist, client star", filter([]string{"*"}, []string{"x-agent-*"}), schemas.WhiteList{"*"}, []string{"x-other"}, []string{"x-other"}},
+		{"global star, one client star and one naming the header", filter([]string{"*"}, nil), schemas.WhiteList{"x-agent-token", "*"}, []string{"x-other"}, []string{"x-agent-token", "x-other"}},
+		{"global star, no client allowlist", filter([]string{"*"}, nil), nil, []string{"x-agent-token", "x-other"}, nil},
+		{"no global filter, client names the header", nil, schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global denylist only, client names the header", filter(nil, []string{"x-agent-token"}), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"no global filter, client star", nil, schemas.WhiteList{"*"}, nil, []string{"x-agent-token", "x-other"}},
+	}
+	names := func(headers map[string][]string) []string {
+		var out []string
+		for _, name := range []string{"x-agent-token", "x-other"} {
+			if _, ok := headers[name]; ok {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("X-Agent-Token", "token-1")
+			ctx.Request.Header.Set("X-Other", "other-1")
+
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{matcher: NewHeaderMatcher(tc.filter), mcpHeaderAllowlist: tc.mcpAllowlist})
+			defer cancel()
+
+			providerHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if got := names(providerHeaders); !slices.Equal(got, tc.wantProvider) {
+				t.Errorf("provider headers = %v, want %v", got, tc.wantProvider)
+			}
+			if got := names(mcpHeaders); !slices.Equal(got, tc.wantMCP) {
+				t.Errorf("MCP headers = %v, want %v", got, tc.wantMCP)
+			}
+			if values := mcpHeaders["x-agent-token"]; len(values) > 1 {
+				t.Errorf("x-agent-token carried %d values to MCP servers, want 1", len(values))
+			}
+		})
+	}
+
+	// A header named by a client and by the global allowlist that providers never receive
+	// (the security denylist, a reserved x-bf- name) still reaches MCP servers, once.
+	for _, header := range []string{"cookie", "x-bf-agent-token"} {
+		t.Run("global and client name "+header, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set(header, "value-1")
+
+			store := testHandlerStore{matcher: NewHeaderMatcher(filter([]string{header}, nil)), mcpHeaderAllowlist: schemas.WhiteList{header}}
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, store)
+			defer cancel()
+
+			providerHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if _, ok := providerHeaders[header]; ok {
+				t.Errorf("%s reached providers", header)
+			}
+			if got := mcpHeaders[header]; !slices.Equal(got, []string{"value-1"}) {
+				t.Errorf("MCP %s = %v, want [value-1]", header, got)
+			}
+		})
 	}
 }
 
@@ -524,6 +610,7 @@ func TestConvertToBifrostContext_SessionTTLAndAffinityHeaders(t *testing.T) {
 		{"negative seconds", map[string]string{"x-bf-session-ttl": "-5"}, nil, nil},
 		{"a negative duration", map[string]string{"x-bf-session-ttl": "-1m"}, nil, nil},
 		{"neither a duration nor seconds", map[string]string{"x-bf-session-ttl": "soon"}, nil, nil},
+		{"more seconds than a duration holds", map[string]string{"x-bf-session-ttl": "18446744074"}, nil, nil},
 		{"affinity on", map[string]string{"x-bf-session-affinity": "on"}, nil, true},
 		{"affinity TRUE", map[string]string{"x-bf-session-affinity": "TRUE"}, nil, true},
 		{"affinity 1", map[string]string{"x-bf-session-affinity": "1"}, nil, true},
@@ -1041,6 +1128,28 @@ func BenchmarkConvertToBifrostContextVirtualKeyHeader(b *testing.B) {
 	for b.Loop() {
 		_, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
 		cancel()
+	}
+}
+
+// BenchmarkConvertToBifrostContextMCPExtraHeaders measures the header walk under a "*" global
+// allowlist with no MCP client allowlist (the common case), with a client naming one header, and
+// with a client allowing every header.
+func BenchmarkConvertToBifrostContextMCPExtraHeaders(b *testing.B) {
+	matcher := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"*"}})
+	for name, allowlist := range map[string]schemas.WhiteList{"none": nil, "named": {"x-agent-token"}, "star": {"*"}} {
+		b.Run("mcp="+name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			ctx.Request.Header.Set("User-Agent", "OpenAI/Python 2.8.1")
+			ctx.Request.Header.Set("Anthropic-Beta", "beta-1")
+			ctx.Request.Header.Set("X-Agent-Token", "token-1")
+			store := testHandlerStore{matcher: matcher, mcpHeaderAllowlist: allowlist}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, cancel := ConvertToBifrostContext(ctx, store)
+				cancel()
+			}
+		})
 	}
 }
 
@@ -1875,12 +1984,36 @@ type gateway struct {
 	config     *Config
 	client     *bifrost.Bifrost
 	governance *governance.GovernancePlugin
-	rules      *rules.TestRules
+	rules      *rules.TestStores
+	routing    *routing.RoutingPlugin
 	kv         *livestore.Table[string, string]
 }
 
+// putRule saves a routing rule the way a scenario edits one mid-run: as the model router it
+// becomes, replacing the router served for it.
+func (g *gateway) putRule(rule *configstoreTables.TableRoutingRule) {
+	g.t.Helper()
+	gwServeRulesAsRouters(g.t, g.rules, g.routing, []*configstoreTables.TableRoutingRule{rule})
+}
+
+// deleteRule removes the model router a routing rule became, as deleting it does.
+func (g *gateway) deleteRule(id string) {
+	g.t.Helper()
+	ctx := context.Background()
+	if err := g.rules.ConfigStore().DeleteModelRouter(ctx, id); err != nil {
+		g.t.Fatalf("deleting model router %s: %v", id, err)
+	}
+	if err := g.rules.Live().Refresh(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id, Remove: true}}); err != nil {
+		g.t.Fatalf("refreshing model router %s: %v", id, err)
+	}
+	if err := g.routing.RemoveModelRouter(id); err != nil {
+		g.t.Fatalf("removing model router %s: %v", id, err)
+	}
+}
+
 // gwSetup is what a scenario's gateway starts with: each provider's keys, the governance state
-// (virtual keys, teams, customers), and the routing rules.
+// (virtual keys, teams, customers), and the routing rules. The rules are served as the model
+// routers the upgrade makes of them, since rules themselves no longer route a request.
 type gwSetup struct {
 	keys       map[schemas.ModelProvider][]schemas.Key
 	governance configstore.GovernanceConfig
@@ -1933,21 +2066,17 @@ func newGateway(t *testing.T, u *gwUpstream, setup gwSetup) *gateway {
 	if err != nil {
 		t.Fatalf("governance.Init: %v", err)
 	}
-	ruleStore, err := rules.NewTestRules(ctx, t.TempDir(), logger)
+	ruleStore, err := rules.NewTestStores(ctx, t.TempDir(), logger)
 	if err != nil {
-		t.Fatalf("rules.NewTestRules: %v", err)
+		t.Fatalf("rules.NewTestStores: %v", err)
 	}
 	t.Cleanup(ruleStore.Close)
-	for _, rule := range setup.rules {
-		if err := ruleStore.Put(ctx, rule); err != nil {
-			t.Fatalf("Put %s: %v", rule.ID, err)
-		}
-	}
 	kv := config.SharedTables.Sessions
-	routingPlugin, err := routing.InitFromStore(ctx, &routing.Config{Sessions: kv, Warm: config.SharedTables.Warm}, logger, nil, ruleStore.Store, governancePlugin)
+	routingPlugin, err := routing.Init(ctx, &routing.Config{Sessions: kv, Warm: config.SharedTables.Warm}, logger, nil, ruleStore.Live(), governancePlugin)
 	if err != nil {
-		t.Fatalf("routing.InitFromStore: %v", err)
+		t.Fatalf("routing.Init: %v", err)
 	}
+	gwServeRulesAsRouters(t, ruleStore, routingPlugin, setup.rules)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{
 		Account:         NewBaseAccount(config),
 		Logger:          logger,
@@ -1962,7 +2091,7 @@ func newGateway(t *testing.T, u *gwUpstream, setup gwSetup) *gateway {
 		_ = routingPlugin.Cleanup()
 		_ = governancePlugin.Cleanup()
 	})
-	return &gateway{t: t, up: u, config: config, client: client, governance: governancePlugin, rules: ruleStore, kv: kv}
+	return &gateway{t: t, up: u, config: config, client: client, governance: governancePlugin, rules: ruleStore, routing: routingPlugin, kv: kv}
 }
 
 // gwCall is one chat request as a caller sends it: the model string with or without a provider
@@ -2179,6 +2308,50 @@ func requireShare(t *testing.T, counts map[schemas.ModelProvider]int, n int, pro
 // Routing-rule scenarios from the routing test plan, run through the gateway above with the real routing plugin evaluating the rules, alone or over a virtual
 // key the governance plugin resolves.
 
+// gwServeRulesAsRouters serves the model routers a scenario's routing rules become. The routers
+// are stored the way the upgrade stores them: a rule's fallbacks are written to each of its router's
+// targets as the rule held them, without the checks the routers API applies, so a fallback naming a
+// provider that no longer exists reaches the gateway as it would after an upgrade.
+func gwServeRulesAsRouters(t *testing.T, store *rules.TestStores, plugin *routing.RoutingPlugin, routingRules []*configstoreTables.TableRoutingRule) {
+	t.Helper()
+	ctx := context.Background()
+	stored := make([]configstoreTables.TableRoutingRule, 0, len(routingRules))
+	fallbacks := make(map[string]*string, len(routingRules))
+	for _, rule := range routingRules {
+		stored = append(stored, *rule)
+		fallbacks[rule.ID] = rule.Fallbacks
+	}
+	migration, err := configstore.ModelRoutersFromRoutingRules(stored, nil, nil)
+	if err != nil {
+		t.Fatalf("mapping the routing rules to model routers: %v", err)
+	}
+	for i := range migration.Routers {
+		router := migration.Routers[i]
+		for j := range router.Targets {
+			router.Targets[j].ParsedFallbacks = nil
+		}
+		if err := store.SaveModelRouter(ctx, &router); err != nil {
+			t.Fatalf("saving model router %s: %v", router.ID, err)
+		}
+		if raw := fallbacks[router.ID]; raw != nil {
+			if err := store.ConfigStore().DB().WithContext(ctx).Model(&configstoreTables.TableModelRouterTarget{}).
+				Where("router_id = ?", router.ID).Update("fallbacks", raw).Error; err != nil {
+				t.Fatalf("storing the fallbacks of model router %s: %v", router.ID, err)
+			}
+			if err := store.Live().Refresh(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: router.ID}}); err != nil {
+				t.Fatalf("refreshing model router %s: %v", router.ID, err)
+			}
+		}
+		record, ok := store.Live().Collections.ModelRouters.Get(router.ID)
+		if !ok {
+			t.Fatalf("model router %s is not in the live store", router.ID)
+		}
+		if err := plugin.ReloadModelRouter(&record.Router); err != nil {
+			t.Fatalf("serving model router %s: %v", router.ID, err)
+		}
+	}
+}
+
 // gwRule is a routing rule matching model == "m" at scope (global for ""), targeting target, with
 // fallbacks stored as the config store keeps them (nil for none). It is decoded the way the config
 // store loads a rule, so a fallback naming a provider is resolved when a request uses it.
@@ -2345,7 +2518,7 @@ func TestGatewayRuleFallbackToADeletedProviderIsSkipped(t *testing.T) {
 		gwRule(t, "R1", "", "", gwTarget(gwA, "m", ""), schemas.Ptr(`["gw-c/m","gw-b/m"]`)),
 	}})
 	// Delete C the way the server does: from the transport's config and from core.
-	if err := g.config.RemoveProvider(context.Background(), gwC); err != nil {
+	if err := deleteProviderRow(context.Background(), g.config, gwC); err != nil {
 		t.Fatalf("removing C from the config: %v", err)
 	}
 	if err := g.client.RemoveProvider(gwC); err != nil {
@@ -2357,7 +2530,7 @@ func TestGatewayRuleFallbackToADeletedProviderIsSkipped(t *testing.T) {
 	if index, _ := r.ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index != 1 {
 		t.Fatalf("B should serve as fallback 1, served at index %d", index)
 	}
-	if !strings.Contains(r.trail(), `Rule 'R1': fallback "gw-c/m" skipped: it does not name a known provider`) {
+	if !strings.Contains(r.trail(), `Model router 'R1': fallback "gw-c/m" skipped: it does not name a known provider`) {
 		t.Fatalf("the trail should warn about the deleted provider's fallback:\n%s", r.trail())
 	}
 	if a, b := providerHits(u, keys, gwA, ""), providerHits(u, keys, gwB, ""); a != 3 || b != 1 {
@@ -2405,9 +2578,7 @@ func TestGatewayRuleScopePrecedence(t *testing.T) {
 	}
 	for _, step := range steps {
 		if step.deleteRule != "" {
-			if err := g.rules.Delete(context.Background(), step.deleteRule); err != nil {
-				t.Fatalf("deleting rule %s: %v", step.deleteRule, err)
-			}
+			g.deleteRule(step.deleteRule)
 		}
 		for turn := range 5 {
 			r := g.send(gwCall{model: "m", headers: vkHeaders("vk1", "")})
@@ -2490,9 +2661,7 @@ func TestGatewayRulePinOutsideTheVirtualKeysKeys(t *testing.T) {
 	}
 	g.requireBinding(r, "route", "", "m", "gw-b/m")
 
-	if err := g.rules.Put(context.Background(), gwRule(t, "R1", "", "", gwTarget(gwA, "m", "a1"), nil)); err != nil {
-		t.Fatalf("removing the rule's fallback: %v", err)
-	}
+	g.putRule(gwRule(t, "R1", "", "", gwTarget(gwA, "m", "a1"), nil))
 	u.clearHits()
 	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "")})
 	requireFailedWith(t, r, http.StatusBadRequest)
