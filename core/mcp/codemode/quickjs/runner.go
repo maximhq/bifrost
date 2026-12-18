@@ -349,6 +349,11 @@ func (r *runner) callFailed(name string, callErr error) (qjs.Value, error) {
 		r.e.debug("code mode tool call failed: %v", callErr)
 		return r.fatal(upstream.PublicMessage())
 	}
+	var host *codemode.HostError
+	if errors.As(callErr, &host) {
+		r.e.debug("code mode tool call for %s failed: %v", name, callErr)
+		return r.fatal(host.Message)
+	}
 	// Anything else may carry what only the operator should read: the model sees that the call
 	// failed, and the debug log has why.
 	r.e.debug("code mode tool call for %s failed: %v", name, callErr)

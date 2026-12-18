@@ -336,7 +336,8 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	textEngine, asText := engine.(JSONTextEngine)
 	asText = asText && textEngine.TakesJSONText()
 	result := engine.Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Logger: s.logger, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
-		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ }, asText)
+		value, err := s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ }, asText)
+		return value, s.publicCallError(callCtx, call, err)
 	}})
 	// An engine whose script can catch a failed call counts the failures it raised; the
 	// host counts the error results it handed over.
@@ -722,6 +723,45 @@ func keepsOpError(field *schemas.ErrorField, opErr error) bool {
 	return errors.As(opErr, &upstream) || field.Message == opErr.Error() || (field.Error != nil && errors.Is(field.Error, opErr))
 }
 
+// engineError carries an error the engine's own Charge returned through the host unchanged.
+type engineError struct{ err error }
+
+// Error returns the engine's error text.
+func (e *engineError) Error() string { return e.err.Error() }
+
+// publicCallError is the one rule for what an engine, and so the model, receives of a failed call,
+// whatever the engine's language. A tool's own error, a refusal the host made public and a budget
+// pass as they are, and so does the engine's own error from Charge. A call the upstream or the
+// connection could not complete becomes its public reason, also when its cause wraps a context's
+// end, as a timeout of its own does. Only when ctx, the run's context for the call, has ended does
+// an error that is that end pass, and then as the context's own error with no other text. Anything
+// else becomes only that the call failed. The cause stays reachable through Unwrap and goes to the
+// debug log.
+func (s *Host) publicCallError(ctx context.Context, call ToolCall, err error) error {
+	if err == nil {
+		return nil
+	}
+	var fromEngine *engineError
+	if errors.As(err, &fromEngine) {
+		return fromEngine.err
+	}
+	var reported *ToolReportedError
+	var public *PublicError
+	if errors.As(err, &reported) || errors.As(err, &public) || IsToolResultLimit(err) {
+		return err
+	}
+	var upstream *UpstreamError
+	if errors.As(err, &upstream) {
+		return &HostError{Message: upstream.PublicMessage(), Cause: err}
+	}
+	if ended := ctx.Err(); ended != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return ended
+	}
+	tool := stripClientPrefix(call.Tool, call.Server)
+	s.logger.Debug("%s Tool call failed: %s.%s - %v", codemcp.CodeModeLogPrefix, call.Server, tool, err)
+	return &HostError{Message: fmt.Sprintf("tool call failed for %s.%s", call.Server, tool), Cause: err}
+}
+
 // connectError is a nested call whose connection could not be set up. Its Error is the cause's own
 // text; the model is shown that the server could not be reached, or a sign-in request's own message.
 func connectError(server, tool string, err error) *UpstreamError {
@@ -758,14 +798,18 @@ func (s *Host) recoverFailedToolCall(toolCtx context.Context, client *schemas.MC
 
 // chargeToolResult bounds response decoding before generic JSON containers are built: a result
 // over the run's value limit is refused, and the rest is charged to the run through charge, which
-// the engine supplies (nil charges nothing). The subsequent conversion accounts for the script's
-// values. MCP transports retain their own wire limits.
+// the engine supplies (nil charges nothing); the engine's refusal comes back marked as its own
+// (engineError). The subsequent conversion accounts for the script's values. MCP transports
+// retain their own wire limits.
 func chargeToolResult(limits schemas.MCPCodeModeLimits, charge Budget, size int) error {
 	if size < 0 || size > limits.MaxValueBytes {
 		return ErrToolResultLimit
 	}
 	if charge != nil {
-		return charge.Charge(size)
+		if err := charge.Charge(size); err != nil {
+			// The engine's own error, marked so publicCallError hands it back unchanged.
+			return &engineError{err: err}
+		}
 	}
 	return nil
 }

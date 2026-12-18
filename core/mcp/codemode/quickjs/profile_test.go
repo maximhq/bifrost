@@ -749,6 +749,12 @@ func TestConformance(t *testing.T) {
 	codemodeconformance.Run(t, Engine(), codemodeconformance.Cases)
 }
 
+// TestHostConformance runs the shared host cases with the JavaScript engine: what the model sees of a
+// call the host could not complete.
+func TestHostConformance(t *testing.T) {
+	codemodeconformance.Run(t, Engine(), codemodeconformance.HostCases)
+}
+
 // BenchmarkConformance measures every shared code mode workload on the JavaScript engine.
 func BenchmarkConformance(b *testing.B) {
 	codemodeconformance.Bench(b, Engine(), codemodeconformance.Benchmarks)
