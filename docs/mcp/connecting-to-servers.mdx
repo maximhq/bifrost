@@ -425,7 +425,7 @@ import (
 )
 
 type MyAccount struct {
-    // ... provider fields and methods as in the Go SDK setup guide ...
+    // ... provider fields and methods, and the relay and agent methods, as in the Go SDK setup guide ...
     mu         sync.RWMutex                        // guards mcpClients, which can change while Bifrost runs
     mcpClients map[string]*schemas.MCPClientConfig // by client ID
 }
@@ -1073,7 +1073,7 @@ account.setMCPClient(&schemas.MCPClientConfig{
     ConnectionString: schemas.NewSecretVar("http://localhost:3002/mcp"),
     ToolsToExecute:   []string{"*"},
 })
-err = client.AddMCPClient(context.Background(), "new_client")
+err = client.ReloadMCPClient(context.Background(), "new_client")
 
 // Change a client (its tools, or Disabled to switch it off or on): copy the configuration
 // the Account serves, change the copy, serve it, then apply the change by ID.
@@ -1081,7 +1081,7 @@ current, err := account.GetConfigForMCPClient("filesystem")
 updated := *current
 updated.ToolsToExecute = []string{"read_file", "list_directory"}
 account.setMCPClient(&updated)
-err = client.UpdateMCPClient("filesystem")
+err = client.ReloadMCPClient(context.Background(), "filesystem")
 
 // Changed credentials (headers, OAuth) reconnect the client instead: serve a copy
 // holding the new credentials the same way, then reconnect it by ID.
@@ -1171,7 +1171,7 @@ Serve a copy of the client's configuration with `IsPingAvailable` changed, then 
 updated := *filesystem
 updated.IsPingAvailable = schemas.Ptr(false) // Use listTools instead of ping
 account.setMCPClient(&updated)
-err := client.UpdateMCPClient("filesystem")
+err := client.ReloadMCPClient(context.Background(), "filesystem")
 ```
 
 ### Health Check Behavior
@@ -1389,7 +1389,7 @@ The `disabled` field is a runtime API state and **cannot** be set in `config.jso
 
 The `disabled` state persists across restarts — a disabled client is loaded into memory on boot but its connection is not established until it is explicitly re-enabled. Config changes (name, tools, headers) sent in the same PUT request as a `disabled` change are applied before the connection is shut down or re-established.
 
-If the server cannot be reached when you re-enable a client, the request still enables it and answers with `"status": "partial_success"`. The client shows `unstable` while its connection checker keeps retrying, and turns `healthy` once the server is back, with no second enable needed. You can disable it again at any point.
+Before an HTTP or SSE client is re-enabled, Bifrost connects to its server: if the server cannot be reached or refuses the connection, the request answers `422` and the client stays disabled. A stdio client can only be checked by starting its process, so the request enables it and then starts it. If that start fails, the client stays enabled and the request answers `500` with the code `saved_not_applied`; the client shows `unstable` while its connection checker keeps retrying, and turns `healthy` once the process starts, with no second enable needed. You can disable it again at any point.
 
 ---
 

@@ -80,9 +80,3 @@ func ReadProxySettings(ctx context.Context, db *gorm.DB) (*tables.GlobalProxyCon
 func ReadAuthSettings(ctx context.Context, db *gorm.DB) (*configstore.AuthConfig, error) {
 	return configstore.ReadAuthConfig(ctx, db)
 }
-
-// ReadComplexitySettings reads the complexity analyzer settings, built from the analyzer and
-// semantic rows.
-func ReadComplexitySettings(ctx context.Context, db *gorm.DB) (*configstore.ComplexityAnalyzerConfig, error) {
-	return configstore.ReadComplexityAnalyzerConfig(ctx, db)
-}
