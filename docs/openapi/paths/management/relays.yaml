@@ -292,7 +292,7 @@ relays:
       "503":
         $ref: "../../openapi.yaml#/components/responses/ConfigStoreUnavailable"
 
-relay-by-name:
+relay-by-id:
   get:
     operationId: getRelay
     x-mint:
@@ -309,12 +309,13 @@ relay-by-name:
     tags:
       - Relays
     parameters:
-      - name: name
+      - name: id
         in: path
         required: true
-        description: Relay name
+        description: Relay ID
         schema:
           type: string
+          format: uuid
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -349,8 +350,10 @@ relay-by-name:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update relay
     description: |
-      Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or
-      must equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the
+      Replaces the relay's configuration. The body is the whole relay, not a patch. The relay keeps its ID
+      whatever `id` the body sends. A different `name` renames the relay: it is then served at `/relay/{name}`
+      under the new name, its routes and grants stay with it, and a name another relay holds answers 409. A
+      secret sent back in its redacted form keeps the
       stored value, so a client that only ever sees redacted values can save an edit without holding the
       credential; an `env.` or `vault.` reference is a real change. The new configuration is validated and
       stored first, then served; the previous configuration keeps serving until then, and also when the new
@@ -359,12 +362,13 @@ relay-by-name:
     tags:
       - Relays
     parameters:
-      - name: name
+      - name: id
         in: path
         required: true
-        description: Relay name
+        description: Relay ID
         schema:
           type: string
+          format: uuid
     requestBody:
       required: true
       content:
@@ -389,6 +393,8 @@ relay-by-name:
         $ref: "../../openapi.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../../openapi.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../../openapi.yaml#/components/responses/Conflict"
       "500":
         $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
       "503":
@@ -407,17 +413,18 @@ relay-by-name:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete relay
     description: |
-      Removes the relay and stops serving `/relay/{name}`. Virtual key grants on the relay are deleted with it
+      Removes the relay and stops serving it at `/relay/{name}`. Virtual key grants on the relay are deleted with it
       and the affected keys are reloaded. Requires the config store; returns 503 when it is disabled.
     tags:
       - Relays
     parameters:
-      - name: name
+      - name: id
         in: path
         required: true
-        description: Relay name
+        description: Relay ID
         schema:
           type: string
+          format: uuid
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -451,8 +458,8 @@ relays-usage-preview:
     description: |
       Runs one hypothetical call through the same route matching and usage mapping the relay applies, so a
       mapping can be checked against a sample before it is saved. Nothing is sent to the upstream. Pass
-      `config` to preview an unsaved relay, or `name` to preview a saved one (the config store must be
-      enabled for `name`). The configuration is validated first; a validation failure is reported as 400.
+      `config` to preview an unsaved relay, or `id` to preview a saved one (the config store must be
+      enabled for `id`). The configuration is validated first; a validation failure is reported as 400.
     tags:
       - Relays
     requestBody:
@@ -604,12 +611,13 @@ relay-access-profiles:
     tags:
       - Relays
     parameters:
-      - name: name
+      - name: id
         in: path
         required: true
-        description: Relay name
+        description: Relay ID
         schema:
           type: string
+          format: uuid
       - name: limit
         in: query
         description: Page size, 1 to 100.

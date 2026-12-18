@@ -489,13 +489,14 @@ ProjectMember:
 
 ProjectRelayConfig:
   type: object
-  description: One relay the holder may call at /relay/{relay_name}/..., and which of its routes.
+  description: One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.
   required:
-    - relay_name
+    - relay_id
   properties:
-    relay_name:
+    relay_id:
       type: string
-      description: Name of an existing relay.
+      format: uuid
+      description: ID of an existing relay.
     routes:
       type: array
       uniqueItems: true
@@ -510,11 +511,12 @@ ProjectRelayGrant:
   deprecated: true
   description: 'Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.'
   required:
-    - relay_name
+    - relay_id
   properties:
-    relay_name:
+    relay_id:
       type: string
-      description: Name of an existing relay.
+      format: uuid
+      description: ID of an existing relay.
   additionalProperties: false
 
 Project:
@@ -712,7 +714,7 @@ CreateProjectRequest:
         $ref: '#/ProjectVirtualMCP'
     relay_configs:
       type: array
-      description: Relays that requests scoped to this project may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.
+      description: Relays that requests scoped to this project may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.
       items:
         $ref: '#/ProjectRelayConfig'
     relay_grants:

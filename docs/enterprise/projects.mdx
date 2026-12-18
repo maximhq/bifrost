@@ -193,7 +193,7 @@ Tool allowlists union within the project, and then compose with the caller's own
 
 ### Relays
 
-A project can grant [relays](/relays/overview), one by one, on all of their routes or only some (see [route IDs](/relays/routes#route-ids)). A project with no relays grants none. Over the API and in `config.json`, set them with `relay_configs`, which works as on a [virtual key](/features/governance/virtual-keys#relay-access); the deprecated `relay_grants` still grants each named relay on every route and is ignored when `relay_configs` is set. The grants compose with the caller's own relay access through the project's access rule, the same way MCP access does. A refused call names the project, for example `Relay 'web-search' is not allowed for project 'q3-research'`.
+A project can grant [relays](/relays/overview), one by one, on all of their routes or only some (see [route IDs](/relays/routes#route-ids)). A project with no relays grants none. Over the API and in `config.json`, set them with `relay_configs`, which works as on a [virtual key](/features/governance/virtual-keys#relay-access): the API names each relay by its `relay_id`, and `config.json` by its `relay_name`. The deprecated `relay_grants` still grants each relay it names on every route and is ignored when `relay_configs` is set. The grants compose with the caller's own relay access through the project's access rule, the same way MCP access does. A refused call names the project, for example `Relay 'web-search' is not allowed for project 'q3-research'`.
 
 Where a relay call's cost lands follows the project's [accounting mode](#accounting-modes): the project's budgets, the caller's, or both. The project's detail view lists its relays on the **Relays** tab.
 

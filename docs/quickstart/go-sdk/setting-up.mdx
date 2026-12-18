@@ -88,8 +88,8 @@ func (a *MyAccount) GetConfiguredRelays() ([]string, error) {
     return nil, nil
 }
 
-func (a *MyAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
-    return nil, fmt.Errorf("relay %s not configured", name)
+func (a *MyAccount) GetConfigForRelay(id string) (*schemas.RelayConfig, error) {
+    return nil, fmt.Errorf("relay %s not configured", id)
 }
 
 // This app registers no agents, so the two agent methods serve none.

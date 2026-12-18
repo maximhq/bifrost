@@ -66134,14 +66134,15 @@
                             "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 },
                                 "routes": {
                                   "type": "array",
@@ -66165,12 +66166,13 @@
                               "deprecated": true,
                               "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 }
                               },
                               "additionalProperties": false
@@ -66667,17 +66669,18 @@
                   },
                   "relay_configs": {
                     "type": "array",
-                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
+                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         },
                         "routes": {
                           "type": "array",
@@ -66701,12 +66704,13 @@
                       "deprecated": true,
                       "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         }
                       },
                       "additionalProperties": false
@@ -67173,14 +67177,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -67204,12 +67209,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -67737,14 +67743,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -67768,12 +67775,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -68314,17 +68322,18 @@
                   },
                   "relay_configs": {
                     "type": "array",
-                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.",
+                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         },
                         "routes": {
                           "type": "array",
@@ -68348,12 +68357,13 @@
                       "deprecated": true,
                       "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         }
                       },
                       "additionalProperties": false
@@ -68820,14 +68830,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -68851,12 +68862,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -69451,14 +69463,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -69482,12 +69495,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -70005,14 +70019,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -70036,12 +70051,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -70579,14 +70595,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -70610,12 +70627,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -72815,14 +72833,15 @@
                             "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 },
                                 "routes": {
                                   "type": "array",
@@ -72846,12 +72865,13 @@
                               "deprecated": true,
                               "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 }
                               },
                               "additionalProperties": false
@@ -73920,17 +73940,18 @@
                   },
                   "relay_configs": {
                     "type": "array",
-                    "description": "Relays that requests scoped to this project may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
+                    "description": "Relays that requests scoped to this project may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         },
                         "routes": {
                           "type": "array",
@@ -73954,12 +73975,13 @@
                       "deprecated": true,
                       "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         }
                       },
                       "additionalProperties": false
@@ -74648,14 +74670,15 @@
                           "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -74679,12 +74702,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -75768,14 +75792,15 @@
                           "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -75799,12 +75824,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -76877,14 +76903,15 @@
                     "description": "Replaces the project's relay access. Omit to leave it unchanged; [] clears it. null also clears it, unless relay_grants is sent too, which then applies.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         },
                         "routes": {
                           "type": "array",
@@ -76909,12 +76936,13 @@
                       "deprecated": true,
                       "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         }
                       },
                       "additionalProperties": false
@@ -77607,14 +77635,15 @@
                           "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -77638,12 +77667,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -80404,14 +80434,15 @@
                             "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 },
                                 "routes": {
                                   "type": "array",
@@ -80435,12 +80466,13 @@
                               "deprecated": true,
                               "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 }
                               },
                               "additionalProperties": false
@@ -85568,14 +85600,15 @@
                             "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 },
                                 "routes": {
                                   "type": "array",
@@ -85599,12 +85632,13 @@
                               "deprecated": true,
                               "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                               "required": [
-                                "relay_name"
+                                "relay_id"
                               ],
                               "properties": {
-                                "relay_name": {
+                                "relay_id": {
                                   "type": "string",
-                                  "description": "Name of an existing relay."
+                                  "format": "uuid",
+                                  "description": "ID of an existing relay."
                                 }
                               },
                               "additionalProperties": false
@@ -86104,17 +86138,18 @@
                   },
                   "relay_configs": {
                     "type": "array",
-                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
+                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         },
                         "routes": {
                           "type": "array",
@@ -86138,12 +86173,13 @@
                       "deprecated": true,
                       "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         }
                       },
                       "additionalProperties": false
@@ -86610,14 +86646,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -86641,12 +86678,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -87177,14 +87215,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -87208,12 +87247,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -87757,17 +87797,18 @@
                   },
                   "relay_configs": {
                     "type": "array",
-                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.",
+                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         },
                         "routes": {
                           "type": "array",
@@ -87791,12 +87832,13 @@
                       "deprecated": true,
                       "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
-                        "relay_name"
+                        "relay_id"
                       ],
                       "properties": {
-                        "relay_name": {
+                        "relay_id": {
                           "type": "string",
-                          "description": "Name of an existing relay."
+                          "format": "uuid",
+                          "description": "ID of an existing relay."
                         }
                       },
                       "additionalProperties": false
@@ -88263,14 +88305,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -88294,12 +88337,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -88900,14 +88944,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -88931,12 +88976,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -89457,14 +89503,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -89488,12 +89535,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -90034,14 +90082,15 @@
                           "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "description": "One relay, by ID, the holder may call at /relay/{name}/..., and which of its routes.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               },
                               "routes": {
                                 "type": "array",
@@ -90065,12 +90114,13 @@
                             "deprecated": true,
                             "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
-                              "relay_name"
+                              "relay_id"
                             ],
                             "properties": {
-                              "relay_name": {
+                              "relay_id": {
                                 "type": "string",
-                                "description": "Name of an existing relay."
+                                "format": "uuid",
+                                "description": "ID of an existing relay."
                               }
                             },
                             "additionalProperties": false
@@ -128178,7 +128228,7 @@
         }
       }
     },
-    "/api/relays/{name}": {
+    "/api/relays/{id}": {
       "get": {
         "operationId": "getRelay",
         "x-mint": {
@@ -128191,12 +128241,13 @@
         ],
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
-            "description": "Relay name",
+            "description": "Relay ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -128277,18 +128328,19 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update relay",
-        "description": "Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or\nmust equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the\nstored value, so a client that only ever sees redacted values can save an edit without holding the\ncredential; an `env.` or `vault.` reference is a real change. The new configuration is validated and\nstored first, then served; the previous configuration keeps serving until then, and also when the new\none is stored but could not be applied, which answers 500 with error code `saved_not_applied`. Requires\nthe config store; returns 503 when it is disabled.\n",
+        "description": "Replaces the relay's configuration. The body is the whole relay, not a patch. The relay keeps its ID\nwhatever `id` the body sends. A different `name` renames the relay: it is then served at `/relay/{name}`\nunder the new name, its routes and grants stay with it, and a name another relay holds answers 409. A\nsecret sent back in its redacted form keeps the\nstored value, so a client that only ever sees redacted values can save an edit without holding the\ncredential; an `env.` or `vault.` reference is a real change. The new configuration is validated and\nstored first, then served; the previous configuration keeps serving until then, and also when the new\none is stored but could not be applied, which answers 500 with error code `saved_not_applied`. Requires\nthe config store; returns 503 when it is disabled.\n",
         "tags": [
           "Relays"
         ],
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
-            "description": "Relay name",
+            "description": "Relay ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -128361,6 +128413,16 @@
               }
             }
           },
+          "409": {
+            "description": "Conflict with the current state of the resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
@@ -128389,18 +128451,19 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Delete relay",
-        "description": "Removes the relay and stops serving `/relay/{name}`. Virtual key grants on the relay are deleted with it\nand the affected keys are reloaded. Requires the config store; returns 503 when it is disabled.\n",
+        "description": "Removes the relay and stops serving it at `/relay/{name}`. Virtual key grants on the relay are deleted with it\nand the affected keys are reloaded. Requires the config store; returns 503 when it is disabled.\n",
         "tags": [
           "Relays"
         ],
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
-            "description": "Relay name",
+            "description": "Relay ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -128476,7 +128539,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Preview relay usage",
-        "description": "Runs one hypothetical call through the same route matching and usage mapping the relay applies, so a\nmapping can be checked against a sample before it is saved. Nothing is sent to the upstream. Pass\n`config` to preview an unsaved relay, or `name` to preview a saved one (the config store must be\nenabled for `name`). The configuration is validated first; a validation failure is reported as 400.\n",
+        "description": "Runs one hypothetical call through the same route matching and usage mapping the relay applies, so a\nmapping can be checked against a sample before it is saved. Nothing is sent to the upstream. Pass\n`config` to preview an unsaved relay, or `id` to preview a saved one (the config store must be\nenabled for `id`). The configuration is validated first; a validation failure is reported as 400.\n",
         "tags": [
           "Relays"
         ],
@@ -128700,7 +128763,7 @@
         }
       }
     },
-    "/api/relays/{name}/access-profiles": {
+    "/api/relays/{id}/access-profiles": {
       "get": {
         "operationId": "listAccessProfilesForRelay",
         "x-mint": {
@@ -128716,12 +128779,13 @@
         ],
         "parameters": [
           {
-            "name": "name",
+            "name": "id",
             "in": "path",
             "required": true,
-            "description": "Relay name",
+            "description": "Relay ID",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           },
           {
@@ -149462,6 +149526,11 @@
                 "default": false,
                 "description": "Dump error details in console logs."
               },
+              "disable_bifrost_user_agent": {
+                "type": "boolean",
+                "default": false,
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
+              },
               "dual_credential_conflict_behavior": {
                 "type": "string",
                 "enum": [
@@ -151027,6 +151096,11 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Dump error details in console logs."
+              },
+              "disable_bifrost_user_agent": {
+                "type": "boolean",
+                "default": false,
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",
@@ -158789,8 +158863,10 @@
                 "virtual_key_id": {
                   "type": "string"
                 },
-                "relay_name": {
-                  "type": "string"
+                "relay_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the relay."
                 },
                 "routes": {
                   "type": "array",
@@ -158808,7 +158884,7 @@
               },
               "required": [
                 "virtual_key_id",
-                "relay_name"
+                "relay_id"
               ]
             }
           },
@@ -158822,8 +158898,10 @@
                 "virtual_key_id": {
                   "type": "string"
                 },
-                "relay_name": {
-                  "type": "string"
+                "relay_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the relay."
                 },
                 "created_at": {
                   "type": "string",
@@ -158832,7 +158910,7 @@
               },
               "required": [
                 "virtual_key_id",
-                "relay_name"
+                "relay_id"
               ]
             }
           },
@@ -159449,15 +159527,17 @@
           },
           "relay_configs": {
             "type": "array",
-            "description": "Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "description": "Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_id must be the ID of an existing relay and each route ID one of its routes; an unknown or duplicate relay_id is rejected with 400.",
             "items": {
               "type": "object",
               "required": [
-                "relay_name"
+                "relay_id"
               ],
               "properties": {
-                "relay_name": {
-                  "type": "string"
+                "relay_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the relay."
                 },
                 "routes": {
                   "type": "array",
@@ -159474,15 +159554,17 @@
           "relay_grants": {
             "type": "array",
             "deprecated": true,
-            "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+            "description": "Deprecated: use relay_configs. Grants each relay, by ID, on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
-                "relay_name"
+                "relay_id"
               ],
               "properties": {
-                "relay_name": {
-                  "type": "string"
+                "relay_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the relay."
                 }
               }
             }
@@ -159725,15 +159807,17 @@
           },
           "relay_configs": {
             "type": "array",
-            "description": "Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "description": "Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes; an unknown or duplicate relay_id is rejected with 400.",
             "items": {
               "type": "object",
               "required": [
-                "relay_name"
+                "relay_id"
               ],
               "properties": {
-                "relay_name": {
-                  "type": "string"
+                "relay_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the relay."
                 },
                 "routes": {
                   "type": "array",
@@ -159750,15 +159834,17 @@
           "relay_grants": {
             "type": "array",
             "deprecated": true,
-            "description": "Deprecated: use relay_configs. Replaces the key's relay access with each named relay on every route; ignored when relay_configs is sent.",
+            "description": "Deprecated: use relay_configs. Replaces the key's relay access with each relay, by ID, on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
-                "relay_name"
+                "relay_id"
               ],
               "properties": {
-                "relay_name": {
-                  "type": "string"
+                "relay_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "ID of the relay."
                 }
               }
             }
@@ -171042,7 +171128,7 @@
           "name": {
             "type": "string",
             "pattern": "^[A-Za-z0-9._-]{1,64}$",
-            "description": "Served at `/relay/{name}`. Immutable once created."
+            "description": "Served at `/relay/{name}`. Unique among relays; an update may change it, and the relay keeps its ID, routes and grants."
           },
           "description": {
             "type": "string"
@@ -171316,6 +171402,12 @@
           {
             "type": "object",
             "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "readOnly": true,
+                "description": "The relay's ID, assigned when it is created and kept by every update and rename. The management API addresses the relay by it, and grants name the relay by it, so a relay created again under a deleted relay's name is a new relay with a new ID that no grant of the deleted relay reaches.\n"
+              },
               "url": {
                 "type": "string",
                 "description": "The path callers send requests to, `/relay/{name}`."
@@ -171329,6 +171421,7 @@
               }
             },
             "required": [
+              "id",
               "url"
             ]
           }
@@ -171404,11 +171497,12 @@
       },
       "RelayUsagePreviewRequest": {
         "type": "object",
-        "description": "Exactly one of `config` (an unsaved relay) or `name` (a saved one) selects the configuration to preview.",
+        "description": "Exactly one of `config` (an unsaved relay) or `id` (a saved one) selects the configuration to preview.",
         "properties": {
-          "name": {
+          "id": {
             "type": "string",
-            "description": "Name of a saved relay to preview."
+            "format": "uuid",
+            "description": "ID of a saved relay to preview."
           },
           "config": {
             "$ref": "#/components/schemas/RelayConfig"

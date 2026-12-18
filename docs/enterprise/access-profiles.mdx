@@ -318,9 +318,9 @@ Under **Relays**, pick each [relay](/relays/overview) that holders of the profil
 
 A virtual key governed by the profile takes its relays from here, so the key's own relay grants are not used. A call the profile does not allow is refused with `403`, naming the profile: `Relay 'web-search' is not allowed for access profile 'contractors'`.
 
-Through the API, `relay_configs` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current access, or send `[]` to remove it all. Each entry names a relay and its `routes`, which work as on a [virtual key](/features/governance/virtual-keys#relay-access): `["*"]` for every route, route IDs for only those, and omitted or `[]` for none. To push a change to the users' copies, include `relay_configs` in the propagation fields. See [relay_configs in config.json and Helm](#declaring-profiles-in-config-json-and-helm).
+Through the API, `relay_configs` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current access, or send `[]` to remove it all. Each entry names a relay by its `relay_id` (the relay's `id`, so the grant stays with it through a rename) and its `routes`, which work as on a [virtual key](/features/governance/virtual-keys#relay-access): `["*"]` for every route, route IDs for only those, and omitted or `[]` for none. To push a change to the users' copies, include `relay_configs` in the propagation fields. See [relay_configs in config.json and Helm](#declaring-profiles-in-config-json-and-helm).
 
-`relay_grants` is deprecated but still accepted: each relay it names is granted on every route, and it is ignored when `relay_configs` is also sent. Responses still list `relay_grants`, with only the relays the profile allows on every route.
+`relay_grants` is deprecated but still accepted: each relay it names by `relay_id` is granted on every route, and it is ignored when `relay_configs` is also sent. Responses still list `relay_grants`, with only the relays the profile allows on every route.
 
 ### Assign the profile to users
 

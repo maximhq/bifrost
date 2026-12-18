@@ -609,8 +609,10 @@ VirtualKey:
         properties:
           virtual_key_id:
             type: string
-          relay_name:
+          relay_id:
             type: string
+            format: uuid
+            description: ID of the relay.
           routes:
             type: array
             uniqueItems: true
@@ -623,7 +625,7 @@ VirtualKey:
             format: date-time
         required:
           - virtual_key_id
-          - relay_name
+          - relay_id
     relay_grants:
       type: array
       deprecated: true
@@ -633,14 +635,16 @@ VirtualKey:
         properties:
           virtual_key_id:
             type: string
-          relay_name:
+          relay_id:
             type: string
+            format: uuid
+            description: ID of the relay.
           created_at:
             type: string
             format: date-time
         required:
           - virtual_key_id
-          - relay_name
+          - relay_id
     disable_content_logging:
       type: [boolean, 'null']
       description: >
@@ -825,14 +829,16 @@ CreateVirtualKeyRequest:
         per-provider overrides for budgets, rate limits, model allow/blacklists, and key selection.
     relay_configs:
       type: array
-      description: Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.
+      description: Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_id must be the ID of an existing relay and each route ID one of its routes; an unknown or duplicate relay_id is rejected with 400.
       items:
         type: object
         required:
-          - relay_name
+          - relay_id
         properties:
-          relay_name:
+          relay_id:
             type: string
+            format: uuid
+            description: ID of the relay.
           routes:
             type: array
             uniqueItems: true
@@ -843,14 +849,16 @@ CreateVirtualKeyRequest:
     relay_grants:
       type: array
       deprecated: true
-      description: 'Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.'
+      description: 'Deprecated: use relay_configs. Grants each relay, by ID, on every route; ignored when relay_configs is sent.'
       items:
         type: object
         required:
-          - relay_name
+          - relay_id
         properties:
-          relay_name:
+          relay_id:
             type: string
+            format: uuid
+            description: ID of the relay.
     disable_content_logging:
       type: [boolean, 'null']
       description: >
@@ -1010,14 +1018,16 @@ UpdateVirtualKeyRequest:
         per-provider overrides. Omit to leave the current setting unchanged.
     relay_configs:
       type: array
-      description: Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.
+      description: Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes; an unknown or duplicate relay_id is rejected with 400.
       items:
         type: object
         required:
-          - relay_name
+          - relay_id
         properties:
-          relay_name:
+          relay_id:
             type: string
+            format: uuid
+            description: ID of the relay.
           routes:
             type: array
             uniqueItems: true
@@ -1028,14 +1038,16 @@ UpdateVirtualKeyRequest:
     relay_grants:
       type: array
       deprecated: true
-      description: 'Deprecated: use relay_configs. Replaces the key''s relay access with each named relay on every route; ignored when relay_configs is sent.'
+      description: 'Deprecated: use relay_configs. Replaces the key''s relay access with each relay, by ID, on every route; ignored when relay_configs is sent.'
       items:
         type: object
         required:
-          - relay_name
+          - relay_id
         properties:
-          relay_name:
+          relay_id:
             type: string
+            format: uuid
+            description: ID of the relay.
     disable_content_logging:
       type: [boolean, 'null']
       description: >

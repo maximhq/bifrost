@@ -458,13 +458,13 @@ A virtual key can call a [relay](/relays/overview) only after you grant it that 
 
 The key's details show the granted relays and their routes under **Relay access**, or **No relays granted**.
 
-To grant relay access over the API, send `relay_configs` with [Create virtual key](/api-reference/governance/create-virtual-key) or [Update virtual key](/api-reference/governance/update-virtual-key):
+To grant relay access over the API, send `relay_configs` with [Create virtual key](/api-reference/governance/create-virtual-key) or [Update virtual key](/api-reference/governance/update-virtual-key). Each entry names the relay by its `id`, which [List relays](/api-reference/relays/list-relays) returns, so a grant stays with its relay through a rename:
 
 ```json
 {
   "relay_configs": [
-    { "relay_name": "web-search", "routes": ["*"] },
-    { "relay_name": "translate", "routes": ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"] }
+    { "relay_id": "0b6f3f0e-4c1d-4a8e-9f2a-7d5c3b1e8a90", "routes": ["*"] },
+    { "relay_id": "5e2a9c47-81b3-4f6d-a0e5-3c8d7b2f1e64", "routes": ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"] }
   ]
 }
 ```
@@ -533,7 +533,7 @@ envFrom:
 </Tabs>
 
 <Note>
-`relay_grants` is deprecated but still works everywhere `relay_configs` does: `"relay_grants": [{ "relay_name": "web-search" }]` grants the whole relay, the same as `relay_configs` with `routes: ["*"]`. When a request or file entry has both, `relay_configs` is used and `relay_grants` is ignored. Responses still include `relay_grants`, listing only the relays the key may call on every route. Moving a `config.json` key from `relay_grants` to `relay_configs` with `["*"]` changes nothing, so the key is not synced again.
+`relay_grants` is deprecated but still works everywhere `relay_configs` does: `"relay_grants": [{ "relay_id": "0b6f3f0e-4c1d-4a8e-9f2a-7d5c3b1e8a90" }]` over the API, or `"relay_grants": [{ "relay_name": "web-search" }]` in `config.json`, grants the whole relay, the same as `relay_configs` with `routes: ["*"]`. When a request or file entry has both, `relay_configs` is used and `relay_grants` is ignored. Responses still include `relay_grants`, listing only the relays the key may call on every route. Moving a `config.json` key from `relay_grants` to `relay_configs` with `["*"]` changes nothing, so the key is not synced again.
 </Note>
 
 The key is sent on relay calls the same way as on model calls (`x-bf-vk`, `Authorization: Bearer sk-bf-...` and so on). Bifrost reads it and never forwards it; the relay signs in to the API with its [own credential](/relays/configuration#authentication). See [Relay a POST request](/api-reference/relays/relay-a-post-request) in the API reference.
