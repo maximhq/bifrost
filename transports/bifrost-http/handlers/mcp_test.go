@@ -815,9 +815,9 @@ type credentialsNotLoadedManager struct {
 	*openAPIRecordingManager
 }
 
-// UpdateMCPClientCredentials records the call and reports the saved row as not loaded.
-func (m credentialsNotLoadedManager) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	_ = m.openAPIRecordingManager.UpdateMCPClientCredentials(ctx, id, opts...)
+// ReloadMCPClientCredentials records the call and reports the saved row as not loaded.
+func (m credentialsNotLoadedManager) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	_ = m.openAPIRecordingManager.ReloadMCPClientCredentials(ctx, id, opts...)
 	return savedNotLoadedError()
 }
 
@@ -3070,9 +3070,9 @@ func (m *connectionEditRecorder) VerifyMCPClient(_ context.Context, c *schemas.M
 	return &schemas.MCPDiscovery{}, nil
 }
 
-// UpdateMCPClientCredentials re-reads the client's row and records the record the live client is
+// ReloadMCPClientCredentials re-reads the client's row and records the record the live client is
 // reconnected with, the one memory then holds, and answers applyErr.
-func (m *connectionEditRecorder) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+func (m *connectionEditRecorder) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if err := m.refreshHeld(ctx, id, opts...); err != nil {
 		return err
 	}
@@ -3612,9 +3612,9 @@ func (r *verificationRecorder) SetClientDiscovery(clientID string, _ *schemas.MC
 	r.toolsSet = append(r.toolsSet, clientID)
 }
 
-// UpdateMCPClientCredentials records that the client was asked to reconnect with its stored
+// ReloadMCPClientCredentials records that the client was asked to reconnect with its stored
 // credentials, then re-reads its row, as the server does, and records the record memory then holds.
-func (r *verificationRecorder) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+func (r *verificationRecorder) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	r.mu.Lock()
 	r.verified = append(r.verified, id)
 	r.mu.Unlock()
@@ -5045,10 +5045,10 @@ func (m runtimeUpdateFailingManager) ReloadMCPClient(ctx context.Context, id str
 	return lib.NotApplied(livestore.KindMCPClient, id, errors.New("runtime refused the update"))
 }
 
-// UpdateMCPClientCredentials loads the row through the recorder, then reports the runtime as
+// ReloadMCPClientCredentials loads the row through the recorder, then reports the runtime as
 // refusing it.
-func (m runtimeUpdateFailingManager) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	if err := m.verificationRecorder.UpdateMCPClientCredentials(ctx, id, opts...); err != nil {
+func (m runtimeUpdateFailingManager) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := m.verificationRecorder.ReloadMCPClientCredentials(ctx, id, opts...); err != nil {
 		return err
 	}
 	m.failed.Store(true)
@@ -5139,8 +5139,8 @@ func (m runtimeNotLoadedManager) ReloadMCPClient(context.Context, string, ...liv
 	return savedNotLoadedError()
 }
 
-// UpdateMCPClientCredentials reports the saved row as not loaded.
-func (m runtimeNotLoadedManager) UpdateMCPClientCredentials(context.Context, string, ...livestore.RefreshOption) error {
+// ReloadMCPClientCredentials reports the saved row as not loaded.
+func (m runtimeNotLoadedManager) ReloadMCPClientCredentials(context.Context, string, ...livestore.RefreshOption) error {
 	return savedNotLoadedError()
 }
 

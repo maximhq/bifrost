@@ -326,12 +326,12 @@ func (s *BifrostHTTPServer) SyncMCPServersAfterToolsChange(ctx context.Context, 
 	}
 }
 
-// UpdateMCPClientCredentials reconnects an MCP client with the credentials the handler wrote (see
-// lib.Config.UpdateMCPClientCredentials): a failed re-read is a *lib.SavedNotAppliedError and a
+// ReloadMCPClientCredentials reconnects an MCP client with the credentials the handler wrote (see
+// lib.Config.ReloadMCPClientCredentials): a failed re-read is a *lib.SavedNotAppliedError and a
 // reconnect that fails a *lib.NotAppliedError, the previous connection serving meanwhile. The hosted
 // MCP server is synced whatever that returned.
-func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	err := s.Config.UpdateMCPClientCredentials(ctx, id, opts...)
+func (s *BifrostHTTPServer) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	err := s.Config.ReloadMCPClientCredentials(ctx, id, opts...)
 	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
 		logger.Warn("failed to sync MCP servers after updating client connection: %v", syncErr)
 	}
@@ -509,25 +509,34 @@ func (s *BifrostHTTPServer) ReloadUserAgentMappings(ctx context.Context) error {
 	return reloader.ReloadUserAgentMappings(ctx)
 }
 
-// RefreshPrompts brings the named prompts, with their versions, into memory after a write, or drops
-// them when removed is set. The live store holds prompts whether or not the prompts plugin is
-// loaded, so memory follows the database either way. With no IDs there is nothing to refresh.
-func (s *BifrostHTTPServer) RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
+// ReloadPrompts brings the named prompts, with their versions, into memory after a write. The live
+// store holds prompts whether or not the prompts plugin is loaded, so memory follows the database
+// either way. With no IDs there is nothing to refresh.
+func (s *BifrostHTTPServer) ReloadPrompts(ctx context.Context, promptIDs []string, opts ...livestore.RefreshOption) error {
 	if len(promptIDs) == 0 {
 		return nil
 	}
 	refs := make([]livestore.Ref, 0, len(promptIDs))
 	for _, id := range promptIDs {
-		refs = append(refs, livestore.Ref{Kind: livestore.KindPrompt, ID: id, Remove: removed})
+		refs = append(refs, livestore.Ref{Kind: livestore.KindPrompt, ID: id})
 	}
 	return s.refreshRows(ctx, refs, opts...)
 }
 
-// RefreshFolder brings a created folder into memory, or drops a deleted one when removed is set:
-// the folder's prompts, with their versions, go with it, since the live store follows the folder's
-// links.
-func (s *BifrostHTTPServer) RefreshFolder(ctx context.Context, id string, removed bool, opts ...livestore.RefreshOption) error {
-	return s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindFolder, ID: id, Remove: removed}}, opts...)
+// RemovePrompt drops a deleted prompt, with its versions, from memory without reading the database.
+func (s *BifrostHTTPServer) RemovePrompt(ctx context.Context, id string) error {
+	return s.removeRecord(ctx, livestore.KindPrompt, id)
+}
+
+// ReloadPromptFolder brings a created folder into memory.
+func (s *BifrostHTTPServer) ReloadPromptFolder(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindFolder, ID: id}}, opts...)
+}
+
+// RemovePromptFolder drops a deleted folder from memory without reading the database: the folder's
+// prompts, with their versions, go with it, since the live store follows the folder's links.
+func (s *BifrostHTTPServer) RemovePromptFolder(ctx context.Context, id string) error {
+	return s.removeRecord(ctx, livestore.KindFolder, id)
 }
 
 // getGovernancePlugin safely retrieves the governance plugin with proper locking.
@@ -683,13 +692,13 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 // tiers, its key-scoped model configs; the key is then refreshed in the live store, which re-reads
 // its budgets, rate limit and key-scoped model configs with it, so a model config the write
 // removed stops enforcing too. The caches bound to the key are dropped on every exit, a failed
-// read or refresh included, since the write it follows committed (see dropCallerCaches), and its
+// read or refresh included, since the write it follows committed (see evictCallerLabeledCaches), and its
 // per-user discoveries, which are records, are read again once the key was. The live store is
 // refreshed even without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on, for the key or for any of its tiers, has their limits'
 // open windows moved first; see adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
+	defer s.evictCallerLabeledCaches(schemas.MCPAuthModeVK, id)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
@@ -758,7 +767,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string,
 	}
 	defer func() {
 		for _, ref := range refs {
-			s.dropCallerCaches(schemas.MCPAuthModeVK, ref.ID)
+			s.evictCallerLabeledCaches(schemas.MCPAuthModeVK, ref.ID)
 		}
 	}()
 	_, pluginErr := s.getGovernancePlugin()
@@ -789,13 +798,24 @@ func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error
 	return s.removeRecord(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id))
 }
 
-// ReloadVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller wrote (attached) or
-// removed into memory. Assignments live on the key's record, so the key is refreshed either way,
-// and, as for any change to what the key may reach, its caller-keyed caches are dropped on every
-// exit and its per-user discoveries once the refresh succeeded. id and attached let an
-// implementation that propagates the change tell which one it was.
-func (s *BifrostHTTPServer) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
-	defer s.dropCallerCaches(schemas.MCPAuthModeVK, vkID)
+// ReloadVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller wrote into memory (see
+// refreshVirtualMCPAssignment). id lets an implementation that propagates the change name it.
+func (s *BifrostHTTPServer) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
+	return s.refreshVirtualMCPAssignment(ctx, vkID, opts...)
+}
+
+// RemoveVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller removed into memory
+// (see refreshVirtualMCPAssignment). id lets an implementation that propagates the change name it.
+func (s *BifrostHTTPServer) RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
+	return s.refreshVirtualMCPAssignment(ctx, vkID, opts...)
+}
+
+// refreshVirtualMCPAssignment re-reads key vkID after one of its Virtual MCP assignments changed.
+// Assignments live on the key's record, so the key is refreshed whether one was attached or
+// removed, and, as for any change to what the key may reach, its caller-keyed caches are dropped
+// on every exit and its per-user discoveries once the refresh succeeded.
+func (s *BifrostHTTPServer) refreshVirtualMCPAssignment(ctx context.Context, vkID string, opts ...livestore.RefreshOption) error {
+	defer s.evictCallerLabeledCaches(schemas.MCPAuthModeVK, vkID)
 	if err := s.refreshRow(ctx, livestore.KindVirtualKey, vkID, opts...); err != nil {
 		return err
 	}
@@ -869,9 +889,9 @@ func (s *BifrostHTTPServer) AdoptCalendarAlignmentInMemory(ctx context.Context, 
 // RemoveVirtualKey drops a deleted virtual key from memory without reading its row, with its
 // budgets, rate limit, key-scoped model configs and vk-mode per-user discoveries, which the live
 // store removes with it, and evicts the caches bound to the key on every exit; see
-// dropCallerCaches and removeGoverned.
+// evictCallerLabeledCaches and removeGoverned.
 func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) error {
-	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
+	defer s.evictCallerLabeledCaches(schemas.MCPAuthModeVK, id)
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
@@ -1271,7 +1291,7 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 	return buildErr
 }
 
-// OnKeyDeleted makes memory and the runtime follow a key delete the caller committed: the key's
+// RemoveProviderKey makes memory and the runtime follow a key delete the caller committed: the key's
 // record is dropped without reading the database, and the live store follows its links, re-reading
 // the virtual keys that granted it, so the removal stands whatever the re-read returns (see
 // removeRecord). The provider's instance is then rebuilt without the key, when memory still holds
@@ -1280,7 +1300,7 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 // entries are invalidated and the keyconfig refreshed whatever those returned, with no list-models
 // call (the remaining keys' entries stay valid), and the complexity router's semantic classifier
 // re-armed; a catalog failure is joined to the error.
-func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
+func (s *BifrostHTTPServer) RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
 	if s.Config == nil {
 		return fmt.Errorf("config store not found")
 	}
@@ -1537,10 +1557,10 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context
 }
 
 // EvictCallerCaches drops everything held in memory for one caller, a user or a virtual key, after a
-// write removed it or changed what it may reach: what dropCallerCaches drops, and its per-user
+// write removed it or changed what it may reach: what evictCallerLabeledCaches drops, and its per-user
 // discoveries, which are read again. Other modes hold nothing per caller.
 func (s *BifrostHTTPServer) EvictCallerCaches(ctx context.Context, mode schemas.MCPAuthMode, identity string) {
-	s.dropCallerCaches(mode, identity)
+	s.evictCallerLabeledCaches(mode, identity)
 	if s.Config == nil {
 		return
 	}
@@ -1552,13 +1572,13 @@ func (s *BifrostHTTPServer) EvictCallerCaches(ctx context.Context, mode schemas.
 	}
 }
 
-// dropCallerCaches drops what memory holds for one caller without reading anything: every table and
+// evictCallerLabeledCaches drops what memory holds for one caller without reading anything: every table and
 // cache labeled with the caller (registry.CallerLabel: its MCP OAuth tokens and, for a user, its Cross
 // App Access grants, its header credentials, the gateway tokens verified for it, the logs filter data
 // built for it). A caller whose record a link re-reads keeps them: they hold what was read or verified
 // for it, which a change to another record leaves as it was, and each request checks access against
 // the record. Other modes hold nothing per caller.
-func (s *BifrostHTTPServer) dropCallerCaches(mode schemas.MCPAuthMode, identity string) {
+func (s *BifrostHTTPServer) evictCallerLabeledCaches(mode schemas.MCPAuthMode, identity string) {
 	if identity == "" || (mode != schemas.MCPAuthModeVK && mode != schemas.MCPAuthModeUser) {
 		return
 	}
@@ -1581,14 +1601,14 @@ func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
 	}()
 }
 
-// ReloadClientConfigFromConfigStore re-reads the client settings record after its row was written,
+// ReloadClientConfig re-reads the client settings record after its row was written,
 // through lib.RefreshLiveStore (RefreshRetry unless opts are given), and
 // applies the record to everything that holds a copy: the logs cleaner, the compat plugin, the Bifrost
 // MCP and /mcp, the OAuth allowlist, the auth and CORS middleware, the core client (drop_excess_requests and the
 // usage tokenizers) and its MCP tool manager. The compiled header matcher follows the record by
 // itself. A read that still fails keeps the previous record, applies nothing and returns a
 // *lib.SavedNotAppliedError.
-func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+func (s *BifrostHTTPServer) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
@@ -1723,14 +1743,14 @@ func (s *BifrostHTTPServer) reloadObservabilityPlugins() {
 	s.TracingMiddleware.SetObservabilityPlugins(observabilityPlugins, s.CollectObservabilityLimits())
 }
 
-// UpdateSyncConfig re-reads the framework settings record after its row was written, through
+// ReloadFrameworkConfig re-reads the framework settings record after its row was written, through
 // lib.RefreshLiveStore (RefreshRetry unless opts are given), then
 // rebuilds /v1/mcp and restarts the pricing and live model refreshers from the record, on the node
 // that saved the settings and on every node that re-reads them. A read that still fails keeps the
 // previous record, restarts nothing and returns a *lib.SavedNotAppliedError. The sync the pricing
 // refresher starts with is not part of the save: a sync that fails is logged, and the next one
 // retries it.
-func (s *BifrostHTTPServer) UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+func (s *BifrostHTTPServer) ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
 	}
@@ -2261,25 +2281,25 @@ func (s *BifrostHTTPServer) ReloadPricingFromDBAndPopulateModelPool(ctx context.
 	return nil
 }
 
-// UpsertPricingOverride brings a written pricing override into memory; the model catalog prices
+// ReloadPricingOverride brings the written pricing override id into memory; the model catalog prices
 // with it once the live store holds it. A row gone by the time it is read was deleted meanwhile:
 // its record is dropped and configstore.ErrNotFound returned.
-func (s *BifrostHTTPServer) UpsertPricingOverride(ctx context.Context, override *tables.TablePricingOverride, opts ...livestore.RefreshOption) error {
+func (s *BifrostHTTPServer) ReloadPricingOverride(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindPricingOverride, ID: override.ID}}, opts...); err != nil {
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindPricingOverride, ID: id}}, opts...); err != nil {
 		return err
 	}
-	if _, held := s.Config.LiveStore.Collections.PricingOverrides.Get(override.ID); !held {
+	if _, held := s.Config.LiveStore.Collections.PricingOverrides.Get(id); !held {
 		return configstore.ErrNotFound
 	}
 	return nil
 }
 
-// DeletePricingOverride drops a deleted pricing override from memory, with or without a model
+// RemovePricingOverride drops a deleted pricing override from memory, with or without a model
 // catalog, which prices from the live store and so stops pricing with it.
-func (s *BifrostHTTPServer) DeletePricingOverride(ctx context.Context, id string) error {
+func (s *BifrostHTTPServer) RemovePricingOverride(ctx context.Context, id string) error {
 	return s.removeRecord(ctx, livestore.KindPricingOverride, id)
 }
 

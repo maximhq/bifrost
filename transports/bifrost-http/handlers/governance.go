@@ -82,12 +82,15 @@ type GovernanceManager interface {
 	// ModelConfigIndexKey is the spelling the governance store indexes a config for
 	// (model, provider) under; two configs with the same key shadow each other.
 	ModelConfigIndexKey(model string, provider *string) string
-	UpsertPricingOverride(ctx context.Context, override *configstoreTables.TablePricingOverride, opts ...livestore.RefreshOption) error
-	DeletePricingOverride(ctx context.Context, id string) error
+	ReloadPricingOverride(ctx context.Context, id string, opts ...livestore.RefreshOption) error
+	RemovePricingOverride(ctx context.Context, id string) error
 	// Virtual MCP cache refresh after a write, surgically per operation (mirrors the VK/team callbacks).
 	ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error
 	RemoveVirtualMCP(ctx context.Context, id uint) error
-	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error
+	// ReloadVirtualMCPAssignment and RemoveVirtualMCPAssignment bring a key's attached or detached
+	// Virtual MCP id into memory by re-reading the key.
+	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error
+	RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error
 	// ReloadVirtualKeys reloads many virtual keys exactly as ReloadVirtualKey
 	// reloads one, from batched reads. Enterprise also propagates the reload to
 	// cluster peers. An error means nothing was reloaded, and the caller falls
@@ -5960,7 +5963,7 @@ func (h *GovernanceHandler) createPricingOverride(ctx *fasthttp.RequestCtx) {
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.created", "pricing_override", override.ID, override.Name, nil, override)
 
-	if err := h.manager.UpsertPricingOverride(ctx, &override); err != nil {
+	if err := h.manager.ReloadPricingOverride(ctx, override.ID); err != nil {
 		logger.Error("failed to reload pricing override %s: %v", override.ID, err)
 		SendReloadFailure(ctx, "Pricing override saved")
 		return
@@ -6082,7 +6085,7 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.updated", "pricing_override", override.ID, override.Name, existing, override)
 
-	if err := h.manager.UpsertPricingOverride(ctx, &override); err != nil {
+	if err := h.manager.ReloadPricingOverride(ctx, override.ID); err != nil {
 		logger.Error("failed to reload pricing override %s: %v", override.ID, err)
 		SendReloadFailure(ctx, "Pricing override saved")
 		return
@@ -6114,7 +6117,7 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.deleted", "pricing_override", id, targetName, before, nil)
-	if err := h.manager.DeletePricingOverride(ctx, id); err != nil {
+	if err := h.manager.RemovePricingOverride(ctx, id); err != nil {
 		logger.Error("failed to delete pricing override %s from memory after its delete: %v", id, err)
 		SendReloadFailure(ctx, "Pricing override deleted")
 		return

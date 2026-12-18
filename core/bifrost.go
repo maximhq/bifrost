@@ -5045,7 +5045,7 @@ func (bifrost *Bifrost) ensureLazyMCPManager() {
 // the Account no longer serves is removed. An edit keeps the client's connection unless it enables
 // the client, flips its session stickiness, changes the protocol version it negotiates, or changes
 // what an OpenAPI client is built from; a change to the headers, TLS settings or credentials a
-// running client dials with is applied by UpdateMCPClientCredentials, which redials it. The
+// running client dials with is applied by ReloadMCPClientCredentials, which redials it. The
 // configuration is checked with mcp.ValidateClientConfig first, the check a write runs before
 // storing it, so a configuration it refuses leaves a running client as it was and its error is
 // returned.
@@ -5135,9 +5135,9 @@ func (bifrost *Bifrost) attachMCPManager(manager *mcp.MCPManager) {
 	}
 }
 
-// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials its
+// ReloadMCPClientCredentials reconnects an existing MCP client with the credentials its
 // configuration in the Account now holds, so change them there first.
-func (bifrost *Bifrost) UpdateMCPClientCredentials(id string) error {
+func (bifrost *Bifrost) ReloadMCPClientCredentials(id string) error {
 	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}

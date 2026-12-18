@@ -16,7 +16,7 @@ managerwrite	server	BifrostHTTPServer.OnKeyUpdated via ConfigStore.UpdateStatus	
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForAllKeys via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForKey via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatus	state: the key status a model listing records
-managerwrite	server	BifrostHTTPServer.UpdateSyncConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.ReloadFrameworkConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
 corestore	core	SessionAffinityStore	state: the routes and keys session affinity keeps between requests
 corestore	core/schemas	AgentPushStore	state: the push configs and deliveries the agent runtime owns
 corestore	core/schemas	MCPCredentialStore	state: the per-call MCP credentials the runtime resolves

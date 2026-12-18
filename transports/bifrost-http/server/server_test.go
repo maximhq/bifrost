@@ -623,11 +623,11 @@ func TestVirtualMCPAssignmentsFollowTheKey(t *testing.T) {
 	require.Equal(t, "research", rec.Name)
 
 	require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
-	require.NoError(t, server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, true))
+	require.NoError(t, server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID))
 	require.Equal(t, []uint{def.ID}, assignedVirtualMCPs(t, server, gs, "vk-1"))
 
 	require.NoError(t, store.DetachVirtualMCPFromVirtualKey(ctx, def.ID, "vk-1"))
-	require.NoError(t, server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, false))
+	require.NoError(t, server.RemoveVirtualMCPAssignment(ctx, "vk-1", def.ID))
 	require.Empty(t, assignedVirtualMCPs(t, server, gs, "vk-1"))
 
 	require.NoError(t, store.DeleteVirtualMCP(ctx, def.ID))
@@ -3159,7 +3159,7 @@ func TestApplyBasePath(t *testing.T) {
 	assert.Error(t, s.ApplyBasePath())
 }
 
-// clientConfigOnlyStore serves a fixed client config to ReloadClientConfigFromConfigStore.
+// clientConfigOnlyStore serves a fixed client config to ReloadClientConfig.
 // reloadSnapshotTracer hands a fixed accumulated response to cancelled-stream estimation.
 type reloadSnapshotTracer struct {
 	schemas.NoOpTracer
@@ -3173,7 +3173,7 @@ func (s *reloadSnapshotTracer) GetAccumulatedResponse(string) *schemas.BifrostRe
 // PUT /api/config no longer applies usage_estimation_tokenizers itself: the reload that
 // follows a successful save is the only path that hands the stored list to the client.
 // This pins that the reload does, for enabling a family and for clearing the list.
-func TestReloadClientConfigFromConfigStore_AppliesUsageEstimationTokenizers(t *testing.T) {
+func TestReloadClientConfigAppliesUsageEstimationTokenizers(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
 	t.Cleanup(func() { logger = prevLogger })
@@ -3212,12 +3212,12 @@ func TestReloadClientConfigFromConfigStore_AppliesUsageEstimationTokenizers(t *t
 	require.Equal(t, "cl100k_base", tokenizer(), "no family is enabled before the first reload")
 
 	saveTokenizers([]string{"anthropic", "llama3"})
-	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()))
+	require.NoError(t, server.ReloadClientConfig(context.Background()))
 	assert.Equal(t, []string{"anthropic", "llama3"}, cfg.ClientSettings().UsageEstimationTokenizers, "the live config holds the stored list")
 	assert.Equal(t, "anthropic", tokenizer(), "the client estimates with the stored families")
 
 	saveTokenizers(nil)
-	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()))
+	require.NoError(t, server.ReloadClientConfig(context.Background()))
 	assert.Empty(t, cfg.ClientSettings().UsageEstimationTokenizers)
 	assert.Equal(t, "cl100k_base", tokenizer(), "clearing the stored list returns the client to the base encodings")
 }
@@ -4575,7 +4575,7 @@ func pluginFailedBuildCase(t *testing.T) failedBuildCase {
 
 // mcpFailedBuildCase is a sticky MCP client whose connection carries one X-Key header; its change
 // stores another value, which the upstream refuses, and applies it the way the update handler
-// does (ReloadMCPClient, then UpdateMCPClientCredentials to redial with the new header); the
+// does (ReloadMCPClient, then ReloadMCPClientCredentials to redial with the new header); the
 // repair lets the upstream accept the value. The upstream records the X-Key of each request.
 func mcpFailedBuildCase(t *testing.T) failedBuildCase {
 	ctx := context.Background()
@@ -4622,11 +4622,11 @@ func mcpFailedBuildCase(t *testing.T) failedBuildCase {
 			if err := server.ReloadMCPClient(ctx, docs.ID); err != nil {
 				return err
 			}
-			return server.UpdateMCPClientCredentials(ctx, docs.ID)
+			return server.ReloadMCPClientCredentials(ctx, docs.ID)
 		},
 		repair: func() error {
 			refuseSecond.Store(false)
-			return server.UpdateMCPClientCredentials(ctx, docs.ID)
+			return server.ReloadMCPClientCredentials(ctx, docs.ID)
 		},
 		serving: func() string {
 			_, callErr := client.ExecuteChatMCPTool(schemas.NewBifrostContext(ctx, time.Time{}), &schemas.ChatAssistantMessageToolCall{

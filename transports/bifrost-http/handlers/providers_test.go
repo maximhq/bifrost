@@ -149,8 +149,8 @@ func (m *mockProviderManager) OnKeyUpdated(ctx context.Context, _ schemas.ModelP
 	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID})
 }
 
-// OnKeyDeleted drops the key; the live store re-reads the keys that granted it.
-func (m *mockProviderManager) OnKeyDeleted(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
+// RemoveProviderKey drops the key; the live store re-reads the keys that granted it.
+func (m *mockProviderManager) RemoveProviderKey(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
 	if m.live == nil {
 		return nil
 	}
