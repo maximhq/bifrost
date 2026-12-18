@@ -47,6 +47,8 @@ coverage/
 docs/
 README.md
 *.md
+# ...except the third-party notices, which every image ships under /licenses
+!THIRD_PARTY_NOTICES.md
 
 # CI/CD
 ci/

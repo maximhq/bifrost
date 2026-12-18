@@ -66,6 +66,10 @@ docker build \
 
 echo "Build complete: ${IMAGE_TAG}"
 
+# The image ships the project license and the third-party notices under /licenses.
+docker run --rm --entrypoint sh "${IMAGE_TAG}" -c 'test -f /licenses/LICENSE && test -f /licenses/THIRD_PARTY_NOTICES.md && test -s /licenses/third_party/notices/go-quickjs-LICENSE.txt' \
+  || { echo "The image does not ship the license notices under /licenses"; exit 1; }
+
 # Start docker-compose services (Postgres, Weaviate, Redis, Qdrant)
 echo ""
 echo "=== Starting docker-compose services ==="

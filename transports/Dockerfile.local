@@ -75,6 +75,9 @@
     apk add --no-cache musl libgcc ca-certificates zlib
 
   # Create data directory and set up user
+  # The project license and the notices of the third-party code compiled into the binary.
+  COPY LICENSE THIRD_PARTY_NOTICES.md /licenses/
+  COPY third_party/notices/ /licenses/third_party/notices/
   COPY --from=builder /app/main .
   COPY --from=builder /build/transports/docker-entrypoint.sh .
 

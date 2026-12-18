@@ -70,8 +70,11 @@ WORKDIR /app
 RUN microdnf install -y ca-certificates && \
     microdnf clean all
 
-# Required for Red Hat certification: license file must live under /licenses
+# Required for Red Hat certification: license file must live under /licenses. The notices of
+# the third-party code compiled into the binary ship beside it.
 COPY LICENSE /licenses/LICENSE
+COPY THIRD_PARTY_NOTICES.md /licenses/THIRD_PARTY_NOTICES.md
+COPY third_party/notices/ /licenses/third_party/notices/
 
 COPY --from=builder /app/main .
 COPY --from=builder /app/docker-entrypoint.sh .

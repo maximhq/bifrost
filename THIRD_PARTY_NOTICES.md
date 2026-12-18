@@ -27,6 +27,18 @@ The `Geist-*.woff2` and `GeistMono-*.woff2` files are bundled into the UI build 
 Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)
 ```
 
+## JavaScript code mode engine (compiled into the binary)
+
+The gateway links the JavaScript engine that runs JavaScript code mode scripts. Its notices are kept verbatim under `third_party/notices/` in this repository, and every Docker image ships them under `/licenses/third_party/notices/` with this index at `/licenses/THIRD_PARTY_NOTICES.md`. A standalone binary download carries no notice files; the notices for it are the ones in this repository at the release tag.
+
+### `github.com/go-quickjs/go-quickjs`
+
+Licensed under the MIT License (`third_party/notices/go-quickjs-LICENSE.txt`). Some of its files derive from other projects, which its NOTICE names (`third_party/notices/go-quickjs-NOTICE.txt`): QuickJS (MIT), fdlibm (SunPro notice) and Arm Optimized Routines (MIT) in `go-quickjs-FDLIBM_LICENSE.txt`, V8 (BSD-3-Clause) in `go-quickjs-V8_LICENSE.txt`, the Go programming language (BSD-3-Clause) in `go-quickjs-GO_LICENSE.txt`, Node.js (MIT) in `go-quickjs-NODE_LICENSE.txt`, and the Unicode Character Database (Unicode License v3) in `go-quickjs-UNICODE_LICENSE.txt`. Used unmodified as an upstream dependency. Source: https://github.com/go-quickjs/go-quickjs
+
+### `github.com/go-quickjs/go-intl`
+
+Locale data for the engine's `Intl` and date formatting, licensed under the Unicode License v3 (`third_party/notices/go-intl-LICENSE.txt`), whose copyright and permission notice must accompany copies of the data. Used unmodified as an upstream dependency. Source: https://github.com/go-quickjs/go-intl
+
 ## MPL-2.0 components — Go (compiled into the binary)
 
 ### `github.com/cyphar/filepath-securejoin`
