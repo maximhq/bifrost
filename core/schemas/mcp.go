@@ -54,6 +54,9 @@ var (
 	// each user manages their own auth and there is no shared upstream
 	// connection to "reconnect". Distinct from "not implemented".
 	ErrMCPReconnectNotApplicable = errors.New("reconnect is not applicable for this client type")
+	// ErrMCPStdioCommandUnavailable signals that a stdio client's configured command is not found,
+	// so its process cannot be started.
+	ErrMCPStdioCommandUnavailable = errors.New("the stdio command cannot be started")
 	// ErrMCPClientNotFound signals that no MCP client is registered under the
 	// given ID. Callers that surface this to an operator should map it to a
 	// 404 rather than a generic failure.
@@ -605,8 +608,11 @@ func (c *MCPToolManagerConfig) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	DefaultMaxAgentDepth        = 10
-	DefaultToolExecutionTimeout = 30 * time.Second
+	DefaultMaxAgentDepth = 10
+	// DefaultToolExecutionTimeout bounds one MCP tool call when neither tool_manager_config nor
+	// the client sets a timeout. Tools backed by mail, SSH or remote build servers routinely run
+	// past 30s; 3 minutes still bounds a hung server.
+	DefaultToolExecutionTimeout = 180 * time.Second
 
 	// Byte bounds on forwarded instructions. A gateway aggregating tens of upstreams can
 	// otherwise hand every caller an unbounded prefix, which on the inference path is billed

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -340,7 +341,7 @@ func TestHealthCheckDuringToolExecution(t *testing.T) {
 	require.NoError(t, err, "should register echo tool")
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	clients := manager.GetClients()
 	require.Len(t, clients, 1, "should have bifrostInternal client")

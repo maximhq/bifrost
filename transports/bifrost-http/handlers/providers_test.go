@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,9 +49,31 @@ type mockProviderManager struct {
 	access       schemas.Access
 	resolveCalls int
 	narrowCalls  int
-	// reloadNew is, for each reload, whether it was told the provider was just added.
-	reloadNew []bool
-	remove    func(context.Context, schemas.ModelProvider) error // stands in for the server's config removal
+	remove       func(context.Context, schemas.ModelProvider) error // stands in for the server's config removal
+	// live, when set, is the handler's live store, which the reloads make follow a write as the
+	// server's do (see withLiveProviders).
+	live *livestore.Store
+	// pricingReloads counts the pricing reloads asked for; pricingErr is what each one answers.
+	pricingReloads int
+	pricingErr     error
+}
+
+// withLiveProviders wires a handler's mock provider manager to the handler's live store, so the
+// manager's reloads bring the rows the handler wrote into memory, as the server's do. A handler
+// whose manager is not a *mockProviderManager is returned as it is.
+func withLiveProviders(h *ProviderHandler) *ProviderHandler {
+	if m, ok := h.manager.(*mockProviderManager); ok && h.config != nil {
+		m.live = h.config.LiveStore
+	}
+	return h
+}
+
+// follow re-reads refs into the live store when one is set, as the server's reloads do.
+func (m *mockProviderManager) follow(ctx context.Context, refs ...livestore.Ref) error {
+	if m.live == nil {
+		return nil
+	}
+	return lib.RefreshLiveStore(ctx, m.live, refs)
 }
 
 func (m *mockProviderManager) ResolveAccess(_ *schemas.BifrostContext) (schemas.Access, error) {
@@ -75,20 +98,22 @@ func (m *mockProviderManager) NarrowListModelsProviders(bifrostCtx *schemas.Bifr
 	bifrostCtx.SetValue(schemas.BifrostContextKeyAvailableProviders, providers)
 }
 
-func (m *mockProviderManager) ReloadProvider(_ context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*configstoreTables.TableProvider, error) {
-	m.reloadNew = append(m.reloadNew, isNew)
+// ReloadProvider records the reload, then answers reloadErr or brings the provider's row into memory.
+func (m *mockProviderManager) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error {
 	m.reloadCalls = append(m.reloadCalls, provider)
 	if m.reloadErr != nil {
-		return nil, m.reloadErr
+		return m.reloadErr
 	}
-	return nil, nil
+	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)})
 }
 
+// RemoveProvider answers remove when it is set, and otherwise drops the provider's record, as the
+// server's removal does.
 func (m *mockProviderManager) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	if m.remove != nil {
 		return m.remove(ctx, provider)
 	}
-	return nil
+	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProvider, ID: string(provider), Remove: true})
 }
 
 func (m *mockProviderManager) GetModelsForProvider(provider schemas.ModelProvider) []string {
@@ -105,20 +130,23 @@ func (m *mockProviderManager) GetUnfilteredModelsForProvider(provider schemas.Mo
 	return result
 }
 
-func (m *mockProviderManager) UpsertModelPricingAttributes(_ context.Context, _ []ModelPricingAttributesEntry) error {
-	return nil
+// ReloadPricing counts the reload and answers pricingErr.
+func (m *mockProviderManager) ReloadPricing(_ context.Context) error {
+	m.pricingReloads++
+	return m.pricingErr
 }
 
-func (m *mockProviderManager) OnKeyAdded(_ context.Context, _ schemas.ModelProvider, _ schemas.Key) error {
-	return nil
+// ReloadProviderKey brings the added or updated key's row into memory.
+func (m *mockProviderManager) ReloadProviderKey(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
+	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID})
 }
 
-func (m *mockProviderManager) OnKeyUpdated(_ context.Context, _ schemas.ModelProvider, _ schemas.Key) error {
-	return nil
-}
-
-func (m *mockProviderManager) OnKeyDeleted(_ context.Context, _ schemas.ModelProvider, _ string) error {
-	return nil
+// RemoveProviderKey drops the key; the live store re-reads the keys that granted it.
+func (m *mockProviderManager) RemoveProviderKey(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
+	if m.live == nil {
+		return nil
+	}
+	return lib.RefreshLiveStore(ctx, m.live, []livestore.Ref{{Kind: livestore.KindProviderKey, ID: keyID, Remove: true}})
 }
 
 func (m *mockProviderManager) RefreshLiveModelsForKey(_ context.Context, provider schemas.ModelProvider, keyID string) error {
@@ -142,7 +170,7 @@ func newBareRequestCtx() *fasthttp.RequestCtx {
 
 // providerHandlerForTest builds a handler with fixed provider config and model sets.
 func providerHandlerForTest(t testing.TB, provider schemas.ModelProvider, keys []schemas.Key, filtered, unfiltered []string) *ProviderHandler {
-	return &ProviderHandler{
+	return withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -156,7 +184,7 @@ func providerHandlerForTest(t testing.TB, provider schemas.ModelProvider, keys [
 				provider: unfiltered,
 			},
 		},
-	}
+	})
 }
 
 func TestAddProvider_ReloadsRuntimeEvenWhenModelDiscoveryIsSkipped(t *testing.T) {
@@ -164,10 +192,10 @@ func TestAddProvider_ReloadsRuntimeEvenWhenModelDiscoveryIsSkipped(t *testing.T)
 	lib.SetLogger(&mockLogger{})
 
 	providerManager := &mockProviderManager{}
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 		manager: providerManager,
-	}
+	})
 
 	body, err := sonic.Marshal(providerCreatePayload{
 		Provider: "mock-openai",
@@ -207,11 +235,11 @@ func TestAddProvider_ZeroKeyCustomProviderResolvesByPrefix(t *testing.T) {
 	const name = schemas.ModelProvider("harness-zero-key-direct")
 	t.Cleanup(func() { schemas.UnregisterKnownProvider(name) })
 	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
-	h := &ProviderHandler{
-		config: cfg,
-		// The server removes the configuration, which is what unregisters the prefix.
-		manager: &mockProviderManager{remove: cfg.RemoveProvider},
-	}
+	// The manager's removal drops the provider's record, which is what unregisters the prefix.
+	h := withLiveProviders(&ProviderHandler{
+		config:  cfg,
+		manager: &mockProviderManager{},
+	})
 	body, err := sonic.Marshal(providerCreatePayload{
 		Provider:             name,
 		CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
@@ -251,12 +279,12 @@ func TestDeleteProvider_AnswersServerErrorWhenTheDeleteFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
 		manager: &mockProviderManager{remove: func(context.Context, schemas.ModelProvider) error {
 			return lib.ErrNoConfigStore
 		}},
-	}
+	})
 	ctx := newBareRequestCtx()
 	ctx.Request.Header.SetMethod(fasthttp.MethodDelete)
 	ctx.SetUserValue("provider", string(schemas.OpenAI))
@@ -280,7 +308,7 @@ func TestUpdateProvider_MergesOntoTheStoredProvider(t *testing.T) {
 	})
 	// Written elsewhere: this node's live record does not have it.
 	require.NoError(t, cfg.ConfigStore.UpdateProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}}))
-	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
 	attachBifrostClient(t, cfg)
 
 	reqCtx := newBareRequestCtx()
@@ -317,10 +345,10 @@ func TestAddProvider_CustomProviderBaseTypes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			body, err := sonic.Marshal(providerCreatePayload{
 				Provider:             tc.provider,
 				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: tc.base, IsKeyLess: true},
@@ -351,10 +379,10 @@ func TestAddProvider_RejectsBaseURLComponents(t *testing.T) {
 	lib.SetLogger(&mockLogger{})
 	for _, suffix := range []string{"?x=", "?", "#ignored", "#"} {
 		t.Run(suffix, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			body, err := schemas.MarshalSorted(providerCreatePayload{
 				Provider:             "mock-openai",
 				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
@@ -386,7 +414,7 @@ func TestUpdateProvider_RejectsBaseURLComponents(t *testing.T) {
 		t.Run(suffix, func(t *testing.T) {
 			customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
 			providerManager := &mockProviderManager{}
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 					"mock-openai": {
 						NetworkConfig:            &schemas.NetworkConfig{BaseURL: storedURL},
@@ -395,7 +423,7 @@ func TestUpdateProvider_RejectsBaseURLComponents(t *testing.T) {
 					},
 				}, nil),
 				manager: providerManager,
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			body, err := schemas.MarshalSorted(providerUpdatePayload{
@@ -477,7 +505,9 @@ func TestUpdateProvider_RawRequestResponseMode(t *testing.T) {
 			if ctx.Response.StatusCode() != tt.wantStatus {
 				t.Fatalf("status = %d, want %d: %s", ctx.Response.StatusCode(), tt.wantStatus, ctx.Response.Body())
 			}
-			if got := libtest.Providers(h.config)["mock-openai"].RawRequestResponseMode; got != tt.wantStored {
+			stored, err := h.config.ConfigStore.GetProviderConfig(context.Background(), "mock-openai")
+			require.NoError(t, err)
+			if got := stored.RawRequestResponseMode; got != tt.wantStored {
 				t.Fatalf("stored raw_request_response_mode = %q, want %q", got, tt.wantStored)
 			}
 		})
@@ -501,10 +531,10 @@ func TestProviderWrites_RejectMalformedInjectedTools(t *testing.T) {
 	}
 	for name, tc := range blocks {
 		t.Run("add/"+name, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			ctx := newBareRequestCtx()
 			ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "injected_tools": ` + tc.body + `}`))
 			h.addProvider(ctx)
@@ -518,7 +548,7 @@ func TestProviderWrites_RejectMalformedInjectedTools(t *testing.T) {
 		t.Run("update/"+name, func(t *testing.T) {
 			customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
 			providerManager := &mockProviderManager{}
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 					"mock-openai": {
 						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
@@ -526,7 +556,7 @@ func TestProviderWrites_RejectMalformedInjectedTools(t *testing.T) {
 					},
 				}, nil),
 				manager: providerManager,
-			}
+			})
 			attachBifrostClient(t, h.config)
 			ctx := newBareRequestCtx()
 			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
@@ -566,10 +596,10 @@ func TestProviderWrites_RejectMalformedPassthrough(t *testing.T) {
 	}
 	for name, tc := range blocks {
 		t.Run("add/"+name, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			ctx := newBareRequestCtx()
 			ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "passthrough": ` + tc.body + `}`))
 			h.addProvider(ctx)
@@ -582,7 +612,7 @@ func TestProviderWrites_RejectMalformedPassthrough(t *testing.T) {
 		})
 		t.Run("update/"+name, func(t *testing.T) {
 			providerManager := &mockProviderManager{}
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 					"mock-openai": {
 						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
@@ -590,7 +620,7 @@ func TestProviderWrites_RejectMalformedPassthrough(t *testing.T) {
 					},
 				}, nil),
 				manager: providerManager,
-			}
+			})
 			attachBifrostClient(t, h.config)
 			ctx := newBareRequestCtx()
 			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
@@ -620,10 +650,10 @@ func TestProviderWrites_StorePassthrough(t *testing.T) {
 		{Methods: []string{"POST"}, Path: "/v1/chat/completions"},
 		{Methods: []string{"POST"}, Path: "/v1/models/*/predict"},
 	}}
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config:  libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 		manager: &mockProviderManager{},
-	}
+	})
 	body, err := sonic.Marshal(providerCreatePayload{
 		Provider:             "mock-openai",
 		CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
@@ -674,10 +704,10 @@ func TestAddProvider_RejectsBaseURLWhenAuthBypassed(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 		manager: &mockProviderManager{},
-	}
+	})
 
 	body, err := sonic.Marshal(providerCreatePayload{
 		Provider: "mock-openai",
@@ -717,10 +747,10 @@ func TestAddProvider_RejectsAllowPrivateNetworkWhenAuthBypassed(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
 		manager: &mockProviderManager{},
-	}
+	})
 
 	body, err := sonic.Marshal(providerCreatePayload{
 		Provider:      schemas.Ollama,
@@ -798,10 +828,10 @@ func TestProviderInterceptionGuardWhenAuthBypassed(t *testing.T) {
 					CustomProviderConfig:     customConfig,
 				}
 			}
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config:  libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), providers, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			nc := schemas.NetworkConfig{}
@@ -889,14 +919,14 @@ func TestUpdateProvider_RejectsBaseURLWhenAuthBypassed(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			"mock-openai": {
 				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
 			},
 		}, nil),
 		manager: &mockProviderManager{},
-	}
+	})
 
 	body, err := sonic.Marshal(struct {
 		Keys []schemas.Key `json:"keys"`
@@ -984,7 +1014,7 @@ func TestUpdateProvider_BaseURLGuardComparesStoredConfigWhenAuthBypassed(t *test
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 					"mock-openai": {
 						NetworkConfig:            &schemas.NetworkConfig{BaseURL: tc.storedBaseURL, AllowPrivateNetwork: tc.storedAllowPrivate},
@@ -993,7 +1023,7 @@ func TestUpdateProvider_BaseURLGuardComparesStoredConfigWhenAuthBypassed(t *test
 					},
 				}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			body, err := sonic.Marshal(providerUpdatePayload{
@@ -1033,9 +1063,9 @@ func TestUpdateProvider_BaseURLGuardComparesStoredConfigWhenAuthBypassed(t *test
 	}
 }
 
-// TestProviderWrites_TellTheReloadWhetherTheyAdded pins that the reload after an update, keyless or
-// not, is told the provider is not new, and the add endpoint's reload is told it is.
-func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
+// TestProviderWrites_ReloadTheProviderOnce pins that an update, keyless or not, and an add each
+// reload the provider once.
+func TestProviderWrites_ReloadTheProviderOnce(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
@@ -1045,15 +1075,14 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 		name     string
 		provider schemas.ModelProvider
 		body     providerUpdatePayload
-		isNew    bool
 	}{
-		{name: "edit of a provider with keys", provider: schemas.OpenAI, body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes}, isNew: false},
-		{name: "edit of a keyless provider", provider: "mock-openai", body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes, CustomProviderConfig: keyless}, isNew: false},
+		{name: "edit of a provider with keys", provider: schemas.OpenAI, body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes}},
+		{name: "edit of a keyless provider", provider: "mock-openai", body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes, CustomProviderConfig: keyless}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := &mockProviderManager{}
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 					schemas.OpenAI: {
 						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
@@ -1066,7 +1095,7 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 					schemas.OpenAI: {{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-stored"), Weight: 1}},
 				}),
 				manager: mgr,
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			body, err := sonic.Marshal(tc.body)
@@ -1084,14 +1113,14 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 			}
-			if len(mgr.reloadNew) != 1 || mgr.reloadNew[0] != tc.isNew {
-				t.Fatalf("reloads told the provider is new: got %v, want [%v]", mgr.reloadNew, tc.isNew)
+			if len(mgr.reloadCalls) != 1 || mgr.reloadCalls[0] != tc.provider {
+				t.Fatalf("reloads got %v, want [%s]", mgr.reloadCalls, tc.provider)
 			}
 		})
 	}
 
 	mgr := &mockProviderManager{}
-	h := &ProviderHandler{config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil), manager: mgr}
+	h := withLiveProviders(&ProviderHandler{config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil), manager: mgr})
 	body, err := sonic.Marshal(providerCreatePayload{Provider: "mock-new", CustomProviderConfig: keyless})
 	if err != nil {
 		t.Fatalf("failed to marshal request body: %v", err)
@@ -1104,13 +1133,12 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("add status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
-	if len(mgr.reloadNew) != 1 || !mgr.reloadNew[0] {
-		t.Fatalf("an added provider's reload must be told it is new, got %v", mgr.reloadNew)
+	if len(mgr.reloadCalls) != 1 || mgr.reloadCalls[0] != "mock-new" {
+		t.Fatalf("an added provider is reloaded once, got %v", mgr.reloadCalls)
 	}
 }
 
-// newProviderTestClient builds a client over cfg. A rollback's runtime removal of a provider the
-// client never started answers "not found", which the handler ignores.
+// newProviderTestClient builds a client over cfg.
 func newProviderTestClient(t *testing.T, cfg *lib.Config) *bifrost.Bifrost {
 	t.Helper()
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
@@ -1119,57 +1147,50 @@ func newProviderTestClient(t *testing.T, cfg *lib.Config) *bifrost.Bifrost {
 	return client
 }
 
-func TestAddProvider_ReturnsErrorWhenRuntimeReloadFails(t *testing.T) {
-	SetLogger(&mockLogger{})
-	lib.SetLogger(&mockLogger{})
+// TestAddProviderKeepsAProviderItsReloadCouldNotApply checks that a provider create whose reload
+// fails after the write keeps the provider: an instance that cannot be built is answered with the
+// saved-but-not-applied 500, a catalog that does not follow with the usual 200, and nothing deletes
+// the row.
+func TestAddProviderKeepsAProviderItsReloadCouldNotApply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reloadErr  error
+		wantStatus int
+	}{
+		{"its instance cannot be built", &lib.NotAppliedError{Kind: livestore.KindProvider, ID: "mock-openai", Err: errors.New("unsupported base provider type")}, fasthttp.StatusInternalServerError},
+		{"its catalog does not follow", context.DeadlineExceeded, fasthttp.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			lib.SetLogger(&mockLogger{})
+			providerManager := &mockProviderManager{reloadErr: tc.reloadErr}
+			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
+			h := withLiveProviders(&ProviderHandler{
+				config:  cfg,
+				client:  newProviderTestClient(t, cfg),
+				manager: providerManager,
+			})
+			body, err := sonic.Marshal(providerCreatePayload{
+				Provider:             "mock-openai",
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
+			})
+			require.NoError(t, err)
+			ctx := newBareRequestCtx()
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/api/providers")
+			ctx.Request.SetBody(body)
 
-	providerManager := &mockProviderManager{reloadErr: context.DeadlineExceeded}
-	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
-	h := &ProviderHandler{
-		config:  cfg,
-		client:  newProviderTestClient(t, cfg),
-		manager: providerManager,
-	}
+			h.addProvider(ctx)
 
-	body, err := sonic.Marshal(providerCreatePayload{
-		Provider: "mock-openai",
-		CustomProviderConfig: &schemas.CustomProviderConfig{
-			BaseProviderType: schemas.OpenAI,
-			IsKeyLess:        true,
-		},
-	})
-	if err != nil {
-		t.Fatalf("failed to marshal request body: %v", err)
-	}
-
-	ctx := newBareRequestCtx()
-	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-	ctx.Request.SetRequestURI("/api/providers")
-	ctx.Request.SetBody(body)
-
-	h.addProvider(ctx)
-
-	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
-		t.Fatalf("expected 500, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
-	}
-	if len(providerManager.reloadCalls) != 1 || providerManager.reloadCalls[0] != "mock-openai" {
-		t.Fatalf("expected single provider reload for mock-openai, got %#v", providerManager.reloadCalls)
-	}
-	var bifrostErr schemas.BifrostError
-	if err := json.Unmarshal(ctx.Response.Body(), &bifrostErr); err != nil {
-		t.Fatalf("failed to unmarshal error response: %v", err)
-	}
-	if bifrostErr.Error == nil || bifrostErr.Error.Message == "" {
-		t.Fatalf("expected error message in response, got %#v", bifrostErr)
-	}
-	if bifrostErr.Error.Message != "Failed to initialize provider after add: context deadline exceeded" {
-		t.Fatalf("unexpected error message: %q", bifrostErr.Error.Message)
-	}
-	if _, exists := libtest.Providers(h.config)["mock-openai"]; exists {
-		t.Fatalf("expected provider rollback after reload failure")
-	}
-	if schemas.IsKnownProvider("mock-openai") {
-		t.Fatal("failed reload left a registered provider prefix")
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			if tc.wantStatus != fasthttp.StatusOK {
+				require.Contains(t, string(ctx.Response.Body()), SavedNotAppliedCode)
+			}
+			require.Equal(t, []schemas.ModelProvider{"mock-openai"}, providerManager.reloadCalls)
+			stored, err := cfg.ConfigStore.GetProviderConfig(context.Background(), "mock-openai")
+			require.NoError(t, err, "the row stays")
+			require.NotNil(t, stored)
+		})
 	}
 }
 
@@ -1191,14 +1212,14 @@ func TestUpdateProvider_RejectsKeysInBody(t *testing.T) {
 		BlacklistedModels: []string{"gpt-3.5-turbo"},
 		Weight:            0.8,
 	}
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.OpenAI: {existingKey},
 		}),
 		manager: &mockProviderManager{},
-	}
+	})
 
 	body, err := sonic.Marshal(struct {
 		Keys                     []schemas.Key                    `json:"keys"`
@@ -1262,13 +1283,10 @@ func TestUpdateProvider_RejectsKeysInBody(t *testing.T) {
 // provider-level config saves that legitimately include an empty/null `keys`
 // field, so we assert the guard does NOT fire for those cases.
 //
-// We can't easily run the handler all the way through to a 200 here because
-// `inMemoryStore.UpdateProviderConfig` requires a real *bifrost.Bifrost client
-// that's out of scope for a unit test. Instead, we deliberately send
-// `concurrency: 0` so the handler short-circuits with a deterministic 400
-// from the concurrency validator that lives AFTER the keys-guard. The
-// invariant under test is: the error we get is the concurrency error, not the
-// keys-not-accepted error.
+// The request sends `concurrency: 0` so the handler short-circuits with a
+// deterministic 400 from the concurrency validator that lives AFTER the
+// keys-guard. The invariant under test is: the error we get is the
+// concurrency error, not the keys-not-accepted error.
 func TestUpdateProvider_PassesThroughForEmptyOrAbsentKeys(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
@@ -1304,14 +1322,14 @@ func TestUpdateProvider_PassesThroughForEmptyOrAbsentKeys(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 					schemas.OpenAI: {},
 				}, map[schemas.ModelProvider][]schemas.Key{
 					schemas.OpenAI: {{ID: "key-existing"}},
 				}),
 				manager: &mockProviderManager{},
-			}
+			})
 
 			ctx := newBareRequestCtx()
 			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
@@ -1351,7 +1369,7 @@ func TestProviderHandler_RejectsUnrestorableMaskedHeaders(t *testing.T) {
 	lib.SetLogger(&mockLogger{})
 
 	newHandler := func() *ProviderHandler {
-		return &ProviderHandler{
+		return withLiveProviders(&ProviderHandler{
 			config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 				schemas.OpenAI: {
 					NetworkConfig: &schemas.NetworkConfig{ExtraHeaders: map[string]schemas.SecretVar{
@@ -1362,7 +1380,7 @@ func TestProviderHandler_RejectsUnrestorableMaskedHeaders(t *testing.T) {
 				schemas.OpenAI: {{ID: "key-existing"}},
 			}),
 			manager: &mockProviderManager{},
-		}
+		})
 	}
 	assertMaskedHeaderError := func(t *testing.T, ctx *fasthttp.RequestCtx, header string) {
 		t.Helper()
@@ -1421,7 +1439,7 @@ func TestProviderHandler_RejectsUnrestorableMaskedHeaders(t *testing.T) {
 // field is omitted when there are no headers.
 func TestProviderResponse_ExtraHeadersSecretVars(t *testing.T) {
 	t.Setenv("BF_TEST_RESPONSE_HDR", "resolved-env-secret")
-	h := &ProviderHandler{}
+	h := &ProviderHandler{manager: &mockProviderManager{}}
 	config := configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{
 		BaseURL: "https://upstream.example",
 		ExtraHeaders: map[string]schemas.SecretVar{
@@ -1565,6 +1583,62 @@ func TestListModels_ReturnsExactAccessibleByKeysAndSkipsDisabledKeys(t *testing.
 	}
 	if len(got["gpt-4o-mini"]) != 1 || got["gpt-4o-mini"][0] != "key-b" {
 		t.Fatalf("expected gpt-4o-mini to be accessible by [key-b], got %#v", got["gpt-4o-mini"])
+	}
+}
+
+func TestManagementModelListsRespectVLLMServedName(t *testing.T) {
+	SetLogger(&mockLogger{})
+	keys := []schemas.Key{
+		{ID: "key-a", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "served-a"},
+			Aliases: schemas.KeyAliases{"only-a": {ModelID: "served-a"}, "shared": {ModelID: "served-a"}}},
+		{ID: "key-b", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "served-b"},
+			Aliases: schemas.KeyAliases{"only-b": {ModelID: "served-b"}, "shared": {ModelID: "served-b"}}},
+		{ID: "key-unpinned", Models: schemas.WhiteList{"only-b"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{}},
+	}
+	models := []string{"only-a", "only-b", "shared"}
+	h := providerHandlerForTest(t, schemas.VLLM, keys, models, models)
+	h.config.ModelCatalog = catalogForTest(t, nil)
+
+	for path, handler := range map[string]func(*fasthttp.RequestCtx){
+		"/api/models":         h.listModels,
+		"/api/models/details": h.listModelDetails,
+	} {
+		for _, tc := range []struct {
+			name string
+			keys string
+			want map[string][]string
+		}{
+			{"one key", "key-a", map[string][]string{"only-a": {"key-a"}, "shared": {"key-a"}}},
+			{"both keys", "key-a,key-b", map[string][]string{"only-a": {"key-a"}, "only-b": {"key-b"}, "shared": {"key-a", "key-b"}}},
+			{"unpinned key", "key-unpinned", map[string][]string{"only-b": {"key-unpinned"}}},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				ctx := newBareRequestCtx()
+				ctx.Request.Header.SetMethod("GET")
+				ctx.Request.SetRequestURI(path + "?provider=vllm&keys=" + tc.keys)
+				handler(ctx)
+				if ctx.Response.StatusCode() != fasthttp.StatusOK {
+					t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+
+				var response ListModelsResponse
+				if err := json.Unmarshal(ctx.Response.Body(), &response); err != nil {
+					t.Fatal(err)
+				}
+				got := make(map[string][]string, len(response.Models))
+				for _, model := range response.Models {
+					got[model.Name] = model.AccessibleByKeys
+				}
+				if response.Total != len(tc.want) || len(got) != len(tc.want) {
+					t.Errorf("got total %d and models %v, want %v", response.Total, got, tc.want)
+				}
+				for model, want := range tc.want {
+					if !slices.Equal(got[model], want) {
+						t.Errorf("%s accessible_by_keys = %v, want %v", model, got[model], want)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -3197,7 +3271,7 @@ func accessAllowingAllProviders(configured []string, permits ...schemas.Provider
 func TestListModels_VKFilterListsProviderAllowedOnlyByAllowAll(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI:    {},
 			schemas.Anthropic: {},
@@ -3211,7 +3285,7 @@ func TestListModels_VKFilterListsProviderAllowedOnlyByAllowAll(t *testing.T) {
 				schemas.Anthropic: {"claude-haiku-4-5"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3243,7 +3317,7 @@ func TestListModels_VKFilterListsProviderAllowedOnlyByAllowAll(t *testing.T) {
 func TestListModels_VKFilterHidesBlacklistedModel(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -3254,7 +3328,7 @@ func TestListModels_VKFilterHidesBlacklistedModel(t *testing.T) {
 				schemas.OpenAI: {"gpt-4o", "gpt-4o-mini"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3280,7 +3354,7 @@ func TestListModels_VKFilterHidesBlacklistedModel(t *testing.T) {
 func TestListModels_VKFilterUnionsDuplicateProviderConfigs(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -3291,7 +3365,7 @@ func TestListModels_VKFilterUnionsDuplicateProviderConfigs(t *testing.T) {
 				schemas.OpenAI: {"gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3321,7 +3395,7 @@ func TestListModels_VKFilterRestrictsToAllowedProviderAndModels(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	// Two providers configured; VK only allows openai with specific models.
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI:    {},
 			schemas.Anthropic: {},
@@ -3335,7 +3409,7 @@ func TestListModels_VKFilterRestrictsToAllowedProviderAndModels(t *testing.T) {
 				schemas.Anthropic: {"claude-3-5-sonnet", "claude-3-haiku"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3375,7 +3449,7 @@ func TestListModels_VKFilterRestrictsToAllowedProviderAndModels(t *testing.T) {
 func TestListModels_VKFilterAllowsAllModelsWithWildcard(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -3386,7 +3460,7 @@ func TestListModels_VKFilterAllowsAllModelsWithWildcard(t *testing.T) {
 				schemas.OpenAI: {"gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3409,7 +3483,7 @@ func TestListModels_VKFilterAllowsAllModelsWithWildcard(t *testing.T) {
 func TestListModels_VKFilterDeniesAllModelsWhenAllowedModelsEmpty(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -3420,7 +3494,7 @@ func TestListModels_VKFilterDeniesAllModelsWhenAllowedModelsEmpty(t *testing.T) 
 				schemas.OpenAI: {"gpt-4o", "gpt-4o-mini"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3442,7 +3516,7 @@ func TestListModels_VKFilterDeniesAllModelsWhenAllowedModelsEmpty(t *testing.T) 
 func TestListModels_VKFilterNoProviderConfigsDeniesAll(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI:    {},
 			schemas.Anthropic: {},
@@ -3453,7 +3527,7 @@ func TestListModels_VKFilterNoProviderConfigsDeniesAll(t *testing.T) {
 				schemas.Anthropic: {"claude-3-5-sonnet"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,
@@ -3473,7 +3547,7 @@ func TestListModels_VKFilterNoProviderConfigsDeniesAll(t *testing.T) {
 func TestListModels_VKFilterBlockedExplicitProviderReturnsEmptyResult(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI:    {},
 			schemas.Anthropic: {},
@@ -3484,7 +3558,7 @@ func TestListModels_VKFilterBlockedExplicitProviderReturnsEmptyResult(t *testing
 				schemas.Anthropic: {"claude-3-5-sonnet"},
 			},
 		},
-	}
+	})
 
 	ctx := newBareRequestCtx()
 	ctx.Request.Header.SetMethod("GET")
@@ -3515,12 +3589,12 @@ func requestContextForTest(t testing.TB, ctx *fasthttp.RequestCtx) *schemas.Bifr
 // modelListQueryHandlerForTest builds a handler that answers a management model listing from
 // the given models manager.
 func modelListQueryHandlerForTest(t testing.TB, manager *mockProviderManager) *ProviderHandler {
-	return &ProviderHandler{
+	return withLiveProviders(&ProviderHandler{
 		config: libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, nil),
 		manager: manager,
-	}
+	})
 }
 
 // A key-authenticated management listing is filtered to what that request may reach, resolved
@@ -3705,7 +3779,7 @@ func TestListModels_UnfilteredListingSkipsCallerAccess(t *testing.T) {
 func TestListModels_NoVKFilterReturnsAll(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI:    {},
 			schemas.Anthropic: {},
@@ -3716,7 +3790,7 @@ func TestListModels_NoVKFilterReturnsAll(t *testing.T) {
 				schemas.Anthropic: {"claude-3-5-sonnet"},
 			},
 		},
-	}
+	})
 
 	query := modelListQuery{
 		Limit:       100,

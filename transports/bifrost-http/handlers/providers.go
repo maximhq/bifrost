@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 // validateProviderBaseURLShape keeps appended operation paths in the URL path.
@@ -50,9 +51,13 @@ func validateProviderBaseURLShape(raw string) error {
 
 // ProviderManager applies saved provider, key and model changes to the running server.
 type ProviderManager interface {
-	// ReloadProvider reloads a provider after a write; isNew is set when the add endpoint created
-	// it, and unset when the update endpoint edited it.
-	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*tables.TableProvider, error)
+	// ReloadProvider makes memory and the runtime follow a provider write the handler committed: the
+	// provider is re-read with its keys, its instance is built from the record, and the catalog
+	// follows, whether the write added the provider or edited it. A failed re-read is a
+	// *lib.SavedNotAppliedError; an instance that cannot be built is a *lib.NotAppliedError, with the
+	// write in memory and the instance built before, if any, still serving. Both are saved but not
+	// applied (lib.IsSavedNotApplied).
+	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error
 	// RemoveProvider makes memory and the runtime follow a provider delete the handler committed:
 	// the provider is dropped without reading the database, with the records it owns, the records
 	// that named it are re-read, and the runtime stops serving the provider. A failure means memory
@@ -60,13 +65,20 @@ type ProviderManager interface {
 	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
-	// UpsertModelPricingAttributes writes the additional_attributes JSON on pricing rows, then
-	// reloads pricing; a failed reload after the write is a *lib.SavedNotAppliedError.
-	UpsertModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error
-	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
-	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
-	// OnKeyDeleted follows a key delete whose memory removal already ran.
-	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	// ReloadPricing re-reads the pricing rows into the model catalog after the handler wrote them.
+	// A failure means memory did not follow the saved write.
+	ReloadPricing(ctx context.Context) error
+	// ReloadProviderKey makes memory and the runtime follow a key the handler added or updated: the
+	// key is re-read and the provider's instance rebuilt, then the catalog follows. A failed re-read
+	// is a *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError, both saved but not
+	// applied (lib.IsSavedNotApplied); any other error is the catalog's.
+	ReloadProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
+	// RemoveProviderKey makes memory and the runtime follow a key delete the handler committed: the key is
+	// dropped without reading the database, the live store re-reading the virtual keys that granted
+	// it, the provider's instance is rebuilt and the catalog follows. A failed re-read is a
+	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError; the removal stands
+	// either way.
+	RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
 	// refreshed.
@@ -112,10 +124,9 @@ type ProviderHandler struct {
 // memory is constant and nothing has to be freed when a provider goes away.
 const providerLockStripes = 64
 
-// lockProvider serializes create, update and delete for one provider name and returns the unlock.
-// A rolled-back create removes the configuration before it stops the runtime provider; without
-// this, a concurrent create for the same name could store its configuration in that gap and the
-// rollback would then stop its runtime and unregister its prefix.
+// lockProvider serializes create, update and delete for one provider name and returns the unlock,
+// so a create's existence check, its write and the reload that builds the instance never interleave
+// with another write of the same name on this node.
 func (h *ProviderHandler) lockProvider(provider schemas.ModelProvider) func() {
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(provider))
@@ -523,7 +534,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			}
 		}
 	}
-	defer h.lockProvider(payload.Provider)() // covers the existence check through any rollback
+	defer h.lockProvider(payload.Provider)() // covers the existence check through the reload
 	// Check if provider already exists
 	if _, exists := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider)); exists {
 		SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("Provider %s already exists", payload.Provider))
@@ -583,49 +594,32 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Add provider to store (env vars will be processed by store)
-	if err := h.config.AddProvider(ctx, payload.Provider, config); err != nil {
+	if err := h.createProviderRow(ctx, payload.Provider, config); err != nil {
 		logger.Warn("Failed to add provider %s: %v", payload.Provider, err)
 		if errors.Is(err, lib.ErrAlreadyExists) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
-			return
-		}
-		if lib.IsSavedNotApplied(err) {
-			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
-			SendReloadFailure(ctx, "Provider created")
 			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to add provider: %v", err))
 		return
 	}
 	logger.Info("Provider %s added successfully", payload.Provider)
+	rec := lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 
+	// The provider is saved whatever the reload returns, and nothing undoes the write: a re-read or
+	// an instance build that fails is answered with SendReloadFailure.
 	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
-		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
 		if lib.IsSavedNotApplied(err) {
-			// The provider is saved; only memory did not follow, so the row stays.
-			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+			logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
 			SendReloadFailure(ctx, "Provider created")
 			return
 		}
-		// Configuration first: while it is stored, a request can lazily prepare a stopped provider again.
-		rollbackErr := h.config.RemoveProvider(context.Background(), payload.Provider)
-		h.stopRuntimeProvider(payload.Provider)
-		if rollbackErr != nil && !errors.Is(rollbackErr, lib.ErrNotFound) {
-			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
-			if !lib.IsSavedNotApplied(rollbackErr) { // the delete failed, so the add is still stored
-				lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
-			}
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
-			return
-		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v", err))
-		return
+		logger.Warn("Provider %s added, but this node did not fully apply it: %v", payload.Provider, err)
 	}
 	// Get redacted config for response (in-memory store is now updated by updateKeyStatus)
 	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider))
 	if !ok {
 		logger.Warn("Failed to get redacted config for provider %s: %v", payload.Provider, lib.ErrNotFound)
-		lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 		// Fall back to the saved config, redacted
 		sanitized := config.Redacted()
 		response := h.getProviderResponseFromConfig(payload.Provider, *sanitized, ProviderStatusActive)
@@ -636,7 +630,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	redactedConfig := stored.Config.Redacted()
 	response := h.getProviderResponseFromConfig(payload.Provider, *redactedConfig, ProviderStatusActive)
 
-	lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(redactedConfig))
+	rec.SetAfter(auditProviderConfig(redactedConfig))
 	SendJSON(ctx, response)
 }
 
@@ -860,16 +854,11 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	created := false
 	if _, exists := h.config.LiveStore.Collections.Providers.Get(string(provider)); !exists {
 		// Adding the provider to store
-		if err := h.config.AddProvider(ctx, provider, config); err != nil {
+		if err := h.createProviderRow(ctx, provider, config); err != nil {
 			// In an upsert flow, "already exists" is not fatal — the provider may have been
 			// added concurrently or exist in the DB from a previous failed attempt.
 			if !errors.Is(err, lib.ErrAlreadyExists) {
 				logger.Warn("Failed to add provider %s: %v", provider, err)
-				if lib.IsSavedNotApplied(err) {
-					lib.RecordAuditChange(ctx, "provider.created", "provider", string(provider), string(provider), nil, auditProviderConfig(config.Redacted()))
-					SendReloadFailure(ctx, "Provider created")
-					return
-				}
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to add provider: %v", err))
 				return
 			}
@@ -880,32 +869,35 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Update provider config in store (env vars will be processed by store)
-	if err := h.config.UpdateProviderConfig(ctx, provider, config); err != nil {
+	if err := h.updateProviderRow(ctx, provider, config); err != nil {
 		logger.Warn("Failed to update provider %s: %v", provider, err)
 		if created {
-			// The add above committed this config, whatever the update did.
+			// The add above committed this config, whatever the update did, so it is recorded and
+			// memory follows it before the failed update is answered.
 			lib.RecordAuditChange(ctx, "provider.created", "provider", string(provider), string(provider), nil, auditProviderConfig(config.Redacted()))
-		} else if lib.IsSavedNotApplied(err) {
-			lib.RecordAuditChange(ctx, "provider.updated", "provider", string(provider), string(provider), before, auditProviderConfig(config.Redacted()))
-		}
-		if lib.IsSavedNotApplied(err) {
-			SendReloadFailure(ctx, "Provider updated")
-			return
+			if reloadErr := h.reloadProviderAfterCreate(ctx, provider); reloadErr != nil {
+				logger.Warn("Failed to reload provider %s after its add: %v", provider, reloadErr)
+			}
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider: %v", err))
 		return
 	}
-	rec := lib.RecordAuditChange(ctx, "provider.updated", "provider", string(provider), string(provider), before, auditProviderConfig(config.Redacted()))
-	// Attempt model discovery (also triggers cluster broadcast via ReloadProvider).
-	// For keyless providers, model discovery is skipped but we still need to
-	// call ReloadProvider directly so the config change is broadcast to cluster peers.
+	// One event for the committed writes: an upsert that added the provider records its create.
+	event, saved, eventBefore := "provider.updated", "Provider updated", before
+	if created {
+		event, saved, eventBefore = "provider.created", "Provider created", nil
+	}
+	rec := lib.RecordAuditChange(ctx, event, "provider", string(provider), string(provider), eventBefore, auditProviderConfig(config.Redacted()))
+	// The reload re-reads the provider, rebuilds its instance and runs model discovery; for a
+	// keyless provider discovery is skipped, but the reload still runs so memory, the instance and
+	// cluster peers follow the change.
 	if payload.CustomProviderConfig != nil && payload.CustomProviderConfig.IsKeyLess {
 		ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if _, reloadErr := h.manager.ReloadProvider(ctxWithTimeout, provider, false); reloadErr != nil {
+		if reloadErr := h.manager.ReloadProvider(ctxWithTimeout, provider); reloadErr != nil {
 			logger.Warn("ReloadProvider failed for keyless provider %s: %v", provider, reloadErr)
 			if lib.IsSavedNotApplied(reloadErr) {
-				SendReloadFailure(ctx, "Provider updated")
+				SendReloadFailure(ctx, saved)
 				return
 			}
 		}
@@ -914,15 +906,11 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		if err != nil {
 			logger.Warn("Model discovery failed for provider %s: %v", provider, err)
 			if lib.IsSavedNotApplied(err) {
-				SendReloadFailure(ctx, "Provider updated")
+				SendReloadFailure(ctx, saved)
 				return
 			}
 		}
 	}
-	// A base URL, proxy, or credential fixed here is just as likely to be what
-	// broke the complexity classifier's warmup as a disabled key was.
-	h.rearmComplexitySemanticClassifier(provider)
-
 	// Get redacted config for response (in-memory store is now updated by updateKeyStatus)
 	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(provider))
 	if !ok {
@@ -1029,33 +1017,34 @@ func redactedKeys(keysByProvider map[schemas.ModelProvider][]schemas.Key) []tabl
 		for _, key := range keysByProvider[provider] {
 			redacted := configstore.RedactedKey(key)
 			keys = append(keys, tables.TableKey{
-				KeyID:                  redacted.ID,
-				Name:                   redacted.Name,
-				Value:                  redacted.Value,
-				Models:                 redacted.Models,
-				BlacklistedModels:      redacted.BlacklistedModels,
-				Weight:                 bifrost.Ptr(redacted.Weight),
-				Provider:               string(provider),
-				ConfigHash:             redacted.ConfigHash,
-				Enabled:                redacted.Enabled,
-				Aliases:                redacted.Aliases,
-				UseForBatchAPI:         redacted.UseForBatchAPI,
-				UseAnthropicEndpoints:  redacted.UseAnthropicEndpoints,
-				UseOpenAIEndpoints:     redacted.UseOpenAIEndpoints,
-				DisableContentLogging:  redacted.DisableContentLogging,
-				AzureKeyConfig:         redacted.AzureKeyConfig,
-				VertexKeyConfig:        redacted.VertexKeyConfig,
-				BedrockKeyConfig:       redacted.BedrockKeyConfig,
-				BedrockMantleKeyConfig: redacted.BedrockMantleKeyConfig,
-				SageMakerKeyConfig:     redacted.SageMakerKeyConfig,
-				VLLMKeyConfig:          redacted.VLLMKeyConfig,
-				ReplicateKeyConfig:     redacted.ReplicateKeyConfig,
-				OllamaKeyConfig:        redacted.OllamaKeyConfig,
-				SGLKeyConfig:           redacted.SGLKeyConfig,
-				DatabricksKeyConfig:    redacted.DatabricksKeyConfig,
-				CloudflareKeyConfig:    redacted.CloudflareKeyConfig,
-				AnthropicKeyConfig:     redacted.AnthropicKeyConfig,
-				OAuthKeyConfig:         redacted.OAuthKeyConfig,
+				KeyID:                   redacted.ID,
+				Name:                    redacted.Name,
+				Value:                   redacted.Value,
+				Models:                  redacted.Models,
+				BlacklistedModels:       redacted.BlacklistedModels,
+				Weight:                  bifrost.Ptr(redacted.Weight),
+				Provider:                string(provider),
+				ConfigHash:              redacted.ConfigHash,
+				Enabled:                 redacted.Enabled,
+				Aliases:                 redacted.Aliases,
+				UseForBatchAPI:          redacted.UseForBatchAPI,
+				UseAnthropicEndpoints:   redacted.UseAnthropicEndpoints,
+				UseOpenAIEndpoints:      redacted.UseOpenAIEndpoints,
+				DisableContentLogging:   redacted.DisableContentLogging,
+				AzureKeyConfig:          redacted.AzureKeyConfig,
+				VertexKeyConfig:         redacted.VertexKeyConfig,
+				BedrockKeyConfig:        redacted.BedrockKeyConfig,
+				BedrockMantleKeyConfig:  redacted.BedrockMantleKeyConfig,
+				SageMakerKeyConfig:      redacted.SageMakerKeyConfig,
+				VLLMKeyConfig:           redacted.VLLMKeyConfig,
+				ReplicateKeyConfig:      redacted.ReplicateKeyConfig,
+				OllamaKeyConfig:         redacted.OllamaKeyConfig,
+				SGLKeyConfig:            redacted.SGLKeyConfig,
+				DatabricksKeyConfig:     redacted.DatabricksKeyConfig,
+				CloudflareKeyConfig:     redacted.CloudflareKeyConfig,
+				CoreWeaveForgeKeyConfig: redacted.CoreWeaveForgeKeyConfig,
+				AnthropicKeyConfig:      redacted.AnthropicKeyConfig,
+				OAuthKeyConfig:          redacted.OAuthKeyConfig,
 			})
 		}
 	}
@@ -1794,6 +1783,9 @@ func filterModelsByKeysWithAccessMap(keys []schemas.Key, provider schemas.ModelP
 	for _, model := range models {
 		grantedBy := make([]string, 0, len(matchedKeys))
 		for _, matched := range matchedKeys {
+			if provider == schemas.VLLM && !matched.key.SupportsVLLMModel(model) {
+				continue
+			}
 			if keyAllowsModelForList(matched.key, model, modelCatalog) {
 				grantedBy = append(grantedBy, matched.id)
 			}
@@ -1856,28 +1848,16 @@ func (h *ProviderHandler) listBaseModels(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, ListBaseModelsResponse{Models: baseModels, Total: total})
 }
 
-// stopRuntimeProvider stops a provider the client may have prepared lazily, for a create that is
-// being rolled back. lib.Config registers the prefix before the reload, so an inference request in
-// that window can start workers that removing the configuration alone would leave running. Call it
-// after the configuration is removed, so getProviderQueue cannot prepare the provider again.
-func (h *ProviderHandler) stopRuntimeProvider(provider schemas.ModelProvider) {
-	if err := h.client.RemoveProvider(provider); err != nil && !strings.Contains(err.Error(), "not found") {
-		logger.Error("Failed to stop runtime provider %s during rollback: %v", provider, err)
-	}
-}
-
 // reloadProviderAfterCreate performs a single bounded runtime reload after provider creation.
 // ReloadProvider also refreshes model discovery, so create should not invoke a second discovery pass.
 func (h *ProviderHandler) reloadProviderAfterCreate(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider) error {
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	_, err := h.manager.ReloadProvider(ctxWithTimeout, provider, true)
-	return err
+	return h.manager.ReloadProvider(ctxWithTimeout, provider)
 }
 
-// attemptModelDiscovery performs model discovery with timeout. It runs after an update, which edits
-// a provider the add endpoint created, so the reload is told the provider is not new.
+// attemptModelDiscovery performs model discovery with timeout after an update.
 func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider, customProviderConfig *schemas.CustomProviderConfig) error {
 	// Determine if we should attempt model discovery
 	shouldDiscoverModels := customProviderConfig == nil ||
@@ -1891,11 +1871,50 @@ func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provid
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	_, err := h.manager.ReloadProvider(ctxWithTimeout, provider, false)
-	if err != nil {
+	return h.manager.ReloadProvider(ctxWithTimeout, provider)
+}
+
+// createProviderRow writes a new provider's settings row to the config store. It writes no keys: a
+// provider starts with none, and the key routes add them. A provider memory already holds, or whose
+// row the store already has, is lib.ErrAlreadyExists and writes nothing; memory is left to the
+// manager either way.
+func (h *ProviderHandler) createProviderRow(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	if h.config.IsProviderConfigured(provider) {
+		return fmt.Errorf("provider %s: %w", provider, lib.ErrAlreadyExists)
+	}
+	if err := lib.ValidateCustomProvider(config, provider); err != nil {
 		return err
 	}
+	if h.config.ConfigStore == nil {
+		return lib.ErrNoConfigStore
+	}
+	if err := h.config.ConfigStore.AddProvider(ctx, provider, config); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return lib.ErrNotFound
+		}
+		if errors.Is(err, configstore.ErrAlreadyExists) {
+			return fmt.Errorf("provider/provider key name %s: %w", provider, lib.ErrAlreadyExists)
+		}
+		return fmt.Errorf("failed to update provider config in store: %w", err)
+	}
+	return nil
+}
 
+// updateProviderRow writes a provider's settings to the config store. Only settings are written:
+// the key rows, the config hash (the config.json hash a restart compares, which keeps an
+// operator's edits from being overwritten by the file) and the status stay as stored, so a
+// settings save never brings back a deleted key or drops an added one, wherever that key write
+// ran. A row that is gone is lib.ErrNotFound.
+func (h *ProviderHandler) updateProviderRow(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	if h.config.ConfigStore == nil {
+		return lib.ErrNoConfigStore
+	}
+	if err := h.config.ConfigStore.UpdateProvider(ctx, provider, config); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return lib.ErrNotFound
+		}
+		return fmt.Errorf("failed to update provider config in store: %w", err)
+	}
 	return nil
 }
 
@@ -1996,19 +2015,46 @@ func (h *ProviderHandler) upsertModelCatalogEntries(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	if err := h.manager.UpsertModelPricingAttributes(ctx, payload); err != nil {
-		if lib.IsSavedNotApplied(err) {
-			// The entries are saved; only the pricing reload failed, so the change is recorded.
-			logger.Error("failed to reload pricing after the model catalog update: %v", err)
-			lib.RecordAuditChange(ctx, "model_catalog.updated", "model_catalog", "model_catalog", "Model catalog", nil, map[string]any{"count": len(payload), "entries": payload})
-			SendReloadFailure(ctx, "Model catalog updated")
-			return
-		}
+	if err := h.writeModelPricingAttributes(ctx, payload); err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to upsert catalog entries: %v", err))
 		return
 	}
 	lib.RecordAuditChange(ctx, "model_catalog.updated", "model_catalog", "model_catalog", "Model catalog", nil, map[string]any{"count": len(payload), "entries": payload})
+	if err := h.manager.ReloadPricing(ctx); err != nil {
+		logger.Error("failed to reload pricing after the model catalog update: %v", err)
+		SendReloadFailure(ctx, "Model catalog updated")
+		return
+	}
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
+}
+
+// writeModelPricingAttributes writes the additional_attributes JSON of every entry onto the
+// pricing row keyed by its (model, provider), in one transaction: a missing pricing row rolls back
+// the whole batch. It refuses before writing when there is no model catalog to serve the rows or
+// no config store to hold them.
+func (h *ProviderHandler) writeModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error {
+	if h.config.ModelCatalog == nil {
+		return fmt.Errorf("model catalog not initialized")
+	}
+	if h.configStore == nil {
+		return fmt.Errorf("model catalog requires a config store")
+	}
+	return h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		var missing []string
+		for _, e := range entries {
+			rows, err := h.configStore.UpsertModelPricingAttributes(ctx, e.Model, e.Provider, e.AdditionalAttributes, tx)
+			if err != nil {
+				return err
+			}
+			if rows == 0 {
+				missing = append(missing, fmt.Sprintf("%s/%s", e.Provider, e.Model))
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("no pricing row for one or more (model, provider) entries: %s", strings.Join(missing, ", "))
+		}
+		return nil
+	})
 }
 
 // ListDatasheetEntriesResponse is the response for GET /api/models/datasheet.
