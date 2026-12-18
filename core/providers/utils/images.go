@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"math"
 	"strconv"
 	"strings"
 )
@@ -34,9 +33,15 @@ func ConvertSizeToAspectRatioAndResolution(size string) (aspectRatio, imageSize 
 		imageSize = "4K"
 	}
 
-	ratio := float64(width) / float64(height)
+	// Compare in integers so a size exactly at the tolerance is not lost to float rounding:
+	// |w/h ÷ num/den - 1| <= pct/100  ⇔  100*|w*den - h*num| <= pct*h*num.
+	w, h := int64(width), int64(height)
 	for _, supported := range sizeAspectRatios {
-		if math.Abs(ratio/supported.ratio-1) <= aspectRatioTolerance {
+		diff := w*supported.den - h*supported.num
+		if diff < 0 {
+			diff = -diff
+		}
+		if 100*diff <= aspectRatioTolerancePercent*h*supported.num {
 			aspectRatio = supported.name
 			break
 		}
@@ -47,18 +52,18 @@ func ConvertSizeToAspectRatioAndResolution(size string) (aspectRatio, imageSize 
 
 // sizeAspectRatios are the aspect ratios ConvertSizeToAspectRatioAndResolution can return.
 var sizeAspectRatios = []struct {
-	name  string
-	ratio float64
+	name     string
+	num, den int64
 }{
-	{"1:1", 1},
-	{"3:4", 3.0 / 4},
-	{"4:3", 4.0 / 3},
-	{"9:16", 9.0 / 16},
-	{"16:9", 16.0 / 9},
+	{"1:1", 1, 1},
+	{"3:4", 3, 4},
+	{"4:3", 4, 3},
+	{"9:16", 9, 16},
+	{"16:9", 16, 9},
 }
 
-// aspectRatioTolerance is how far, relative to a supported ratio, a size's width/height may be
+// aspectRatioTolerancePercent is how far, in percent and relative to a supported ratio, a size's width/height may be
 // and still map to it. Common sizes are not exact: OpenAI's 1792x1024 is 1.75, about 1.6% off
 // 16:9. The nearest unsupported ratios (5:4, 4:5, 3:2, 2:3) are more than 6% away from any
 // supported one, so they still map to none.
-const aspectRatioTolerance = 0.03
+const aspectRatioTolerancePercent = 3

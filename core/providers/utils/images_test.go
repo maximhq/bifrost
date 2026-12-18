@@ -20,6 +20,11 @@ func TestConvertSizeToAspectRatioAndResolution(t *testing.T) {
 		// exactly 16:9 and 9:16; they should still map to the nearest supported ratio.
 		{size: "1792x1024", wantAspectRatio: "16:9", wantImageSize: "2K"},
 		{size: "1024x1792", wantAspectRatio: "9:16", wantImageSize: "2K"},
+		// Sizes exactly 3% off 16:9 still match; one pixel further out does not.
+		{size: "1648x900", wantAspectRatio: "16:9", wantImageSize: "2K"},
+		{size: "1552x900", wantAspectRatio: "16:9", wantImageSize: "2K"},
+		{size: "1649x900", wantAspectRatio: "", wantImageSize: "2K"},
+		{size: "1551x900", wantAspectRatio: "", wantImageSize: "2K"},
 		// 3:2, 2:3, 5:4 and 4:5 are not in the supported set and must not be pulled into a
 		// neighbouring ratio.
 		{size: "1536x1024", wantAspectRatio: "", wantImageSize: "2K"},
