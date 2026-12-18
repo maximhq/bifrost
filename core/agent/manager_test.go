@@ -176,24 +176,28 @@ type memoryStore struct {
 	regs map[string]schemas.AgentRegistration
 }
 
-// GetConfiguredAgents lists the name of every stored registration.
+// GetConfiguredAgents lists the ID of every stored registration: the key it is stored under.
 func (s *memoryStore) GetConfiguredAgents() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	names := make([]string, 0, len(s.regs))
-	for name := range s.regs {
-		names = append(names, name)
+	ids := make([]string, 0, len(s.regs))
+	for id := range s.regs {
+		ids = append(ids, id)
 	}
-	return names, nil
+	return ids, nil
 }
 
-// GetConfigForAgent returns the stored registration with this name, or ErrNotFound.
-func (s *memoryStore) GetConfigForAgent(name string) (*schemas.AgentRegistration, error) {
+// GetConfigForAgent returns the registration stored under ID id, or ErrNotFound. A registration
+// stored without an ID is served with its key as its ID.
+func (s *memoryStore) GetConfigForAgent(id string) (*schemas.AgentRegistration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.regs[name]
+	r, ok := s.regs[id]
 	if !ok {
 		return nil, ErrNotFound
+	}
+	if r.ID == "" {
+		r.ID = id
 	}
 	return &r, nil
 }
@@ -272,13 +276,15 @@ func inspect(ctx context.Context, m *Manager, stored *schemas.AgentRegistration,
 	return m.Inspect(ctx, req.AgentCardURL, req.DiscoveryAuth)
 }
 
-// create builds req's registration as the handler does, checks it through the manager, writes it,
-// failing when the name is taken, and rebuilds its runtime from the account.
+// create builds req's registration as the handler does, checks it through the manager, writes it
+// with its name as its ID, failing when the name is taken, and rebuilds its runtime from the
+// account.
 func (s *memoryStore) create(ctx context.Context, m *Manager, req CreateRequest) (schemas.AgentRegistrationView, error) {
 	reg := req.registration(ctx)
 	if err := m.Validate(ctx, reg); err != nil {
 		return schemas.AgentRegistrationView{}, err
 	}
+	reg.ID = reg.Name
 	s.mu.Lock()
 	if _, ok := s.regs[reg.Name]; ok {
 		s.mu.Unlock()
@@ -308,6 +314,7 @@ func (s *memoryStore) update(ctx context.Context, m *Manager, name string, req U
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
 	reg.CreatedAt = stored.CreatedAt
+	reg.ID = stored.ID
 	if err := m.Validate(ctx, reg); err != nil {
 		return schemas.AgentRegistrationView{}, err
 	}
@@ -1181,18 +1188,18 @@ type pointerAccount struct {
 	regs map[string]*schemas.AgentRegistration
 }
 
-// GetConfiguredAgents lists the name of every served registration.
+// GetConfiguredAgents lists the ID of every served registration: the key it is served under.
 func (a *pointerAccount) GetConfiguredAgents() ([]string, error) {
-	names := make([]string, 0, len(a.regs))
-	for name := range a.regs {
-		names = append(names, name)
+	ids := make([]string, 0, len(a.regs))
+	for id := range a.regs {
+		ids = append(ids, id)
 	}
-	return names, nil
+	return ids, nil
 }
 
-// GetConfigForAgent returns the served registration itself, or ErrNotFound.
-func (a *pointerAccount) GetConfigForAgent(name string) (*schemas.AgentRegistration, error) {
-	reg, ok := a.regs[name]
+// GetConfigForAgent returns the registration served under ID id itself, or ErrNotFound.
+func (a *pointerAccount) GetConfigForAgent(id string) (*schemas.AgentRegistration, error) {
+	reg, ok := a.regs[id]
 	if !ok {
 		return nil, ErrNotFound
 	}

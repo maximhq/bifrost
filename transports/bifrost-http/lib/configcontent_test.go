@@ -85,7 +85,7 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		if tc.stored {
 			want = 1
 		}
-		_, agent := c.Agents.Get("helper")
+		_, agent := c.Agents.GetBy(registry.AgentByName, "helper")
 		_, relay := c.Relays.GetBy(registry.RelayByName, "search")
 		_, modelRouter := c.ModelRouters.Get("support")
 		require.Equal(t, want, countRecords(c.MCPClients), "%s: MCP clients load only with a config store", tc.mode)

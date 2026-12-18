@@ -1144,19 +1144,19 @@ func (p *GovernancePlugin) stampMCPToolAccessForCodemode(ctx *schemas.BifrostCon
 	}
 }
 
-// agentEnabled reports whether an agent-gateway registration with this name exists and is enabled.
-func (p *GovernancePlugin) agentEnabled(name string) bool {
-	a, ok := p.live.Collections.Agents.Get(name)
+// agentEnabled reports whether an agent-gateway registration with ID id exists and is enabled.
+func (p *GovernancePlugin) agentEnabled(id string) bool {
+	a, ok := p.live.Collections.Agents.Get(id)
 	return ok && a.Enabled
 }
 
 // defaultAgentPermit is the permit agents allowed by default give a caller identified by a user or
 // a key; nil when there is no such caller or no enabled agent is allowed by default. It names
-// agentName, the agent the request asks for, when that agent is enabled and allowed by default,
-// and no other: the access it joins is asked about that agent only. While any agent is allowed by
+// agentID, the agent the request asks for, when that agent is enabled and allowed by default, and
+// no other: the access it joins is asked about that agent only. While any agent is allowed by
 // default the permit is given even when it names none, so a caller refused another agent is
 // refused that agent, with the default access among the permits that refused.
-func (p *GovernancePlugin) defaultAgentPermit(identity schemas.Identity, agentName string) schemas.Permit {
+func (p *GovernancePlugin) defaultAgentPermit(identity schemas.Identity, agentID string) schemas.Permit {
 	if identity == nil || (identity.User() == nil && identity.VirtualKey() == nil) {
 		return nil
 	}
@@ -1164,8 +1164,8 @@ func (p *GovernancePlugin) defaultAgentPermit(identity schemas.Identity, agentNa
 		return nil
 	}
 	allowedByDefault := make([]string, 0, 1)
-	if a, ok := p.live.Collections.Agents.Get(agentName); ok && a.Enabled && a.AllowByDefault {
-		allowedByDefault = append(allowedByDefault, agentName)
+	if a, ok := p.live.Collections.Agents.Get(agentID); ok && a.Enabled && a.AllowByDefault {
+		allowedByDefault = append(allowedByDefault, agentID)
 	}
 	return grant.NewPermit("agent_default", "agent_default", "default agent access", true, false, nil, nil, grant.WithAgentPermits(allowedByDefault))
 }

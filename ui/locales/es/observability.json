@@ -1512,6 +1512,7 @@
 			"newAgent": "Nuevo agente",
 			"subtitle": "Registra un agente A2A y configura cómo se conecta Bifrost a él.",
 			"name": "Nombre",
+			"renameWarning": "Al guardar, la dirección de este agente pasa a ser /agents/a2a/{{name}}. Quienes llaman deben usar la nueva dirección; /agents/a2a/{{previous}} deja de funcionar.",
 			"grpcUnavailableTitle": "gRPC no está disponible para este nombre",
 			"grpcUnavailableBody": "gRPC enruta por etiqueta DNS, que tiene un límite de 63 caracteres. JSON-RPC y REST siguen funcionando.",
 			"cardUrl": "URL de la tarjeta del agente",

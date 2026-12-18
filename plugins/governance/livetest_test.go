@@ -102,7 +102,7 @@ type liveFixture struct {
 	clientSlugs             map[string]string // endpoint slug -> clientID
 	configuredProviders     map[schemas.ModelProvider]configstore.ProviderConfig
 	providerKeys            map[schemas.ModelProvider][]schemas.Key // keys of providers in configuredProviders
-	enabledAgents           map[string]bool                         // agent name -> allowed by default
+	enabledAgents           map[string]bool                         // agent ID, which is also its name -> allowed by default
 }
 
 // liveHarness is one test's configuration source: a SQLite config store and a live store loaded
@@ -480,16 +480,16 @@ func (h *liveHarness) writeFixture(f *liveFixture) error {
 }
 
 // writeAgents makes the agents in enabled the enabled registrations, each allowed by default as
-// its value says, and disables every other registration. It writes rows only; the caller loads or
-// refreshes the live store.
+// its value says, and disables every other registration. Each agent's ID is its name. It writes
+// rows only; the caller loads or refreshes the live store.
 func (h *liveHarness) writeAgents(enabled map[string]bool) error {
 	if err := h.db.Model(&configstoreTables.TableAgentRegistration{}).Where("1 = 1").Update("enabled", false).Error; err != nil {
 		return err
 	}
 	for name, allowByDefault := range enabled {
-		row := &configstoreTables.TableAgentRegistration{Name: name, AgentCardURL: "https://" + name + ".example/card", Enabled: true, AllowByDefault: allowByDefault}
+		row := &configstoreTables.TableAgentRegistration{ID: name, Name: name, AgentCardURL: "https://" + name + ".example/card", Enabled: true, AllowByDefault: allowByDefault}
 		if err := h.db.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "name"}},
+			Columns:   []clause.Column{{Name: "id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"enabled", "allow_by_default"}),
 		}).Create(row).Error; err != nil {
 			return err
@@ -833,18 +833,19 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 		}
 	}
 	for _, g := range vk.AgentGrants {
-		// The registration exists for the grant's foreign key; whether it is enabled is the
-		// fixture's to say, so one created here is then disabled (the column defaults to enabled).
-		created := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableAgentRegistration{Name: g.AgentName, AgentCardURL: "https://" + g.AgentName + ".example/card"})
+		// The registration exists for the grant's foreign key, under the ID the grant names, which
+		// is also its name; whether it is enabled is the fixture's to say, so one created here is
+		// then disabled (the column defaults to enabled).
+		created := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableAgentRegistration{ID: g.AgentID, Name: g.AgentID, AgentCardURL: "https://" + g.AgentID + ".example/card"})
 		if created.Error != nil {
 			return created.Error
 		}
 		if created.RowsAffected == 1 {
-			if err := h.db.Model(&configstoreTables.TableAgentRegistration{}).Where("name = ?", g.AgentName).Update("enabled", false).Error; err != nil {
+			if err := h.db.Model(&configstoreTables.TableAgentRegistration{}).Where("id = ?", g.AgentID).Update("enabled", false).Error; err != nil {
 				return err
 			}
 		}
-		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: vk.ID, AgentName: g.AgentName}).Error; err != nil {
+		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: vk.ID, AgentID: g.AgentID}).Error; err != nil {
 			return err
 		}
 	}

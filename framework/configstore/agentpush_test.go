@@ -15,10 +15,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// createPushFixtureAgent stores the "fixture" agent, whose ID is also "fixture", for push rows to
+// name.
 func createPushFixtureAgent(t *testing.T, store *RDBConfigStore) {
 	t.Helper()
-	now := time.Now().UTC()
-	require.NoError(t, store.CreateAgentRegistration(context.Background(), &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://example.com", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	createPushAgent(t, store, "fixture")
+}
+
+// createPushAgent stores an agent whose ID and name are both id.
+func createPushAgent(t testing.TB, store *RDBConfigStore, id string) {
+	t.Helper()
+	require.NoError(t, store.DB().Create(&tables.TableAgentRegistration{ID: id, Name: id, AgentCardURL: "https://example.com/" + id, Enabled: true}).Error)
 }
 
 func TestAgentPushConfigCRUD(t *testing.T) {
@@ -27,7 +34,7 @@ func TestAgentPushConfigCRUD(t *testing.T) {
 	createPushFixtureAgent(t, store)
 	now := time.Now().UTC()
 	config := &schemas.AgentPushConfig{
-		AgentName:        "fixture",
+		AgentID:          "fixture",
 		TaskID:           "task-1",
 		ConfigID:         "cfg-1",
 		Tenant:           "downstream-tenant",
@@ -70,16 +77,16 @@ func TestAgentPushConfigCRUD(t *testing.T) {
 	require.Equal(t, "https://client.example/replaced", listed[0].URL)
 	require.Equal(t, "hash-2", listed[0].IngressTokenHash)
 
-	page, total, err := store.ListAgentPushConfigsPaginated(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"fixture"}, TaskID: "task-", ConfigID: "cfg-", URL: "replaced", Limit: 25})
+	page, total, err := store.ListAgentPushConfigsPaginated(ctx, schemas.AgentPushConfigQuery{AgentIDs: []string{"fixture"}, TaskID: "task-", ConfigID: "cfg-", URL: "replaced", Limit: 25})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
 	require.Len(t, page, 1)
-	require.Equal(t, "fixture", page[0].AgentName)
+	require.Equal(t, "fixture", page[0].AgentID)
 	require.Equal(t, "task-1", page[0].TaskID)
 	require.Equal(t, "cfg-1", page[0].ConfigID)
-	names, err := store.ListAgentPushConfigAgentNames(ctx)
+	agentIDs, err := store.ListAgentPushConfigAgentIDs(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []string{"fixture"}, names)
+	require.Equal(t, []string{"fixture"}, agentIDs)
 
 	deleted, err := store.DeleteAgentPushConfig(ctx, "fixture", "task-1", "cfg-1")
 	require.NoError(t, err)
@@ -105,7 +112,7 @@ func TestPendingAgentPushConfigSettlementIsExact(t *testing.T) {
 		{taskID: "__bifrost_pending__:two", hash: "hash-two"},
 	} {
 		require.NoError(t, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-			AgentName:        "fixture",
+			AgentID:          "fixture",
 			TaskID:           pending.taskID,
 			ConfigID:         "shared-config",
 			URL:              "https://client.example/callback",
@@ -143,7 +150,7 @@ func TestAgentPushDeliveryOutbox(t *testing.T) {
 	now := time.Now().UTC()
 	delivery := &schemas.AgentPushDelivery{
 		ID:            "digest-1",
-		AgentName:     "fixture",
+		AgentID:       "fixture",
 		TaskID:        "task-1",
 		ConfigID:      "cfg-1",
 		Payload:       `{"kind":"status-update"}`,
@@ -205,7 +212,7 @@ func TestConcurrentAgentPushDeliveryClaimHasOneWinner(t *testing.T) {
 	createPushFixtureAgent(t, store)
 	now := time.Now().UTC()
 	created, err := store.CreateAgentPushDeliveryIfNotExists(ctx, &schemas.AgentPushDelivery{
-		ID: "claim-race", AgentName: "fixture", TaskID: "task-1", ConfigID: "cfg-1",
+		ID: "claim-race", AgentID: "fixture", TaskID: "task-1", ConfigID: "cfg-1",
 		Payload: `{}`, Status: schemas.AgentPushDeliveryStatusPending, NextAttemptAt: now,
 		CreatedAt: now, UpdatedAt: now,
 	})
@@ -241,7 +248,7 @@ func TestAgentPushDeliveryClaimAndFence(t *testing.T) {
 	createPushFixtureAgent(t, store)
 	now := time.Now().UTC()
 	delivery := &schemas.AgentPushDelivery{
-		ID: "claimed-delivery", AgentName: "fixture", TaskID: "task-1", ConfigID: "cfg-1",
+		ID: "claimed-delivery", AgentID: "fixture", TaskID: "task-1", ConfigID: "cfg-1",
 		Payload: `{}`, Status: schemas.AgentPushDeliveryStatusPending, NextAttemptAt: now,
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -315,7 +322,7 @@ func TestPruneAgentPushDeliveries(t *testing.T) {
 		} {
 			t.Run(status+"/"+age.name, func(t *testing.T) {
 				delivery := &schemas.AgentPushDelivery{
-					ID: status + "-" + age.name, AgentName: "fixture", TaskID: "task-1", ConfigID: "cfg-1",
+					ID: status + "-" + age.name, AgentID: "fixture", TaskID: "task-1", ConfigID: "cfg-1",
 					Status: status, Payload: `{}`, NextAttemptAt: cutoff,
 					CreatedAt: cutoff.Add(-24 * time.Hour), UpdatedAt: age.updatedAt,
 				}
@@ -398,7 +405,7 @@ func TestAgentPushConfigCallerSecretsRoundTripExactBytes(t *testing.T) {
 	for i, form := range forms {
 		configID := fmt.Sprintf("cfg-%d", i)
 		require.NoError(t, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-			AgentName: "fixture", TaskID: "task-forms", ConfigID: configID, URL: "https://client.example/callback",
+			AgentID: "fixture", TaskID: "task-forms", ConfigID: configID, URL: "https://client.example/callback",
 			Token:            &schemas.SecretVar{Val: form, SecretType: schemas.SecretTypePlainText},
 			AuthScheme:       "Bearer",
 			AuthCredentials:  &schemas.SecretVar{Val: form, SecretType: schemas.SecretTypePlainText},
@@ -429,7 +436,7 @@ func TestAgentPushConfigCallerSecretsRoundTripExactBytes(t *testing.T) {
 
 	// NULL and empty secrets stay absent.
 	require.NoError(t, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-		AgentName: "fixture", TaskID: "task-forms", ConfigID: "cfg-null", URL: "https://client.example/callback",
+		AgentID: "fixture", TaskID: "task-forms", ConfigID: "cfg-null", URL: "https://client.example/callback",
 		Token: &schemas.SecretVar{Val: "", SecretType: schemas.SecretTypePlainText}, IngressTokenHash: "hash-null", CreatedAt: now, UpdatedAt: now,
 	}))
 	null, err := store.GetAgentPushConfig(ctx, "fixture", "task-forms", "cfg-null")
@@ -457,7 +464,7 @@ func TestLegacyAgentPushConfigReferenceRowsAreSuspended(t *testing.T) {
 	insert := func(configID string, token, credentials any, status string) {
 		t.Helper()
 		require.NoError(t, store.DB().Exec(
-			"INSERT INTO config_agent_push_configs (agent_name, task_id, config_id, url, tenant, token, auth_scheme, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, 'Bearer', ?, ?, ?, ?, ?)",
+			"INSERT INTO config_agent_push_configs (agent_id, task_id, config_id, url, tenant, token, auth_scheme, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, 'Bearer', ?, ?, ?, ?, ?)",
 			"fixture", "task-legacy", configID, "https://client.example/callback", token, credentials, "hash-"+configID, status, now, now,
 		).Error)
 	}
@@ -497,15 +504,15 @@ func TestDeleteAgentRegistrationCascadesPushRows(t *testing.T) {
 	store := openPushFileStore(t)
 	createPushFixtureAgent(t, store)
 	now := time.Now().UTC()
-	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "other", AgentCardURL: "https://example.com/other", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	createPushAgent(t, store, "other")
 	for _, agentName := range []string{"fixture", "other"} {
 		require.NoError(t, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-			AgentName: agentName, TaskID: "task-1", ConfigID: "cfg-1", URL: "https://client.example/callback",
+			AgentID: agentName, TaskID: "task-1", ConfigID: "cfg-1", URL: "https://client.example/callback",
 			Token:            &schemas.SecretVar{Val: "token-" + agentName, SecretType: schemas.SecretTypePlainText},
 			IngressTokenHash: "hash-" + agentName, CreatedAt: now, UpdatedAt: now,
 		}))
 		created, err := store.CreateAgentPushDeliveryIfNotExists(ctx, &schemas.AgentPushDelivery{
-			ID: "digest-" + agentName, AgentName: agentName, TaskID: "task-1", ConfigID: "cfg-1",
+			ID: "digest-" + agentName, AgentID: agentName, TaskID: "task-1", ConfigID: "cfg-1",
 			Payload: `{"kind":"status-update"}`, Status: schemas.AgentPushDeliveryStatusPending,
 			NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
 		})
@@ -516,7 +523,7 @@ func TestDeleteAgentRegistrationCascadesPushRows(t *testing.T) {
 	count := func(table, agentName string) int64 {
 		t.Helper()
 		var n int64
-		require.NoError(t, store.DB().Table(table).Where("agent_name = ?", agentName).Count(&n).Error)
+		require.NoError(t, store.DB().Table(table).Where("agent_id = ?", agentName).Count(&n).Error)
 		return n
 	}
 	require.Zero(t, count("config_agent_push_configs", "fixture"))
@@ -561,7 +568,7 @@ func TestSaveAgentPushConfigRefusesReferenceTypedSecrets(t *testing.T) {
 	reference := func() *schemas.SecretVar { return schemas.NewSecretVar("env." + pushSecretProbeEnvVar) }
 	require.True(t, reference().IsFromSecret(), "fixture: the value is reference-typed")
 	for _, column := range []string{"token", "auth_credentials"} {
-		config := &schemas.AgentPushConfig{AgentName: "fixture", TaskID: "task-ref", ConfigID: "cfg-" + column, URL: "https://client.example/callback", IngressTokenHash: "hash-" + column, CreatedAt: now, UpdatedAt: now}
+		config := &schemas.AgentPushConfig{AgentID: "fixture", TaskID: "task-ref", ConfigID: "cfg-" + column, URL: "https://client.example/callback", IngressTokenHash: "hash-" + column, CreatedAt: now, UpdatedAt: now}
 		if column == "token" {
 			config.Token = reference()
 		} else {
@@ -589,14 +596,14 @@ func TestLegacyAgentPushConfigPlainRowsReadLikeEarlierReleases(t *testing.T) {
 	insert := func(configID, value, status string, storage any) {
 		t.Helper()
 		require.NoError(t, store.DB().Exec(
-			"INSERT INTO config_agent_push_configs (agent_name, task_id, config_id, url, tenant, token, auth_scheme, auth_credentials, ingress_token_hash, encryption_status, secret_storage, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, 'Bearer', ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO config_agent_push_configs (agent_id, task_id, config_id, url, tenant, token, auth_scheme, auth_credentials, ingress_token_hash, encryption_status, secret_storage, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, 'Bearer', ?, ?, ?, ?, ?, ?)",
 			"fixture", "task-plain", configID, "https://client.example/callback", value, value, "hash-"+configID, status, storage, now, now,
 		).Error)
 	}
 	insert("surrounding", `"legacy-quoted"`, "plain_text", nil)
 	insert("interior", `legacy-"inner"-quotes`, "plain_text", nil)
 	require.NoError(t, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-		AgentName: "fixture", TaskID: "task-plain", ConfigID: "marked", URL: "https://client.example/callback",
+		AgentID: "fixture", TaskID: "task-plain", ConfigID: "marked", URL: "https://client.example/callback",
 		Token: &schemas.SecretVar{Val: `"new-quoted"`, SecretType: schemas.SecretTypePlainText}, IngressTokenHash: "hash-marked", CreatedAt: now, UpdatedAt: now,
 	}))
 	for configID, want := range map[string]string{"surrounding": "legacy-quoted", "interior": `legacy-"inner"-quotes`, "marked": `"new-quoted"`} {
@@ -619,11 +626,11 @@ func TestAgentPushConfigRewrittenByOlderNodeIsReclassified(t *testing.T) {
 	createPushFixtureAgent(t, store)
 	now := time.Now().UTC()
 	require.NoError(t, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-		AgentName: "fixture", TaskID: "task-rewrite", ConfigID: "cfg-1", URL: "https://client.example/callback",
+		AgentID: "fixture", TaskID: "task-rewrite", ConfigID: "cfg-1", URL: "https://client.example/callback",
 		Token: &schemas.SecretVar{Val: "caller-token", SecretType: schemas.SecretTypePlainText}, IngressTokenHash: "hash-rewrite", CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, store.DB().Exec(
-		"UPDATE config_agent_push_configs SET token = ?, encryption_status = ? WHERE agent_name = ? AND task_id = ? AND config_id = ?",
+		"UPDATE config_agent_push_configs SET token = ?, encryption_status = ? WHERE agent_id = ? AND task_id = ? AND config_id = ?",
 		"vault.bifrost/config_agent_push_configs/fixture/token", "plain_text", "fixture", "task-rewrite", "cfg-1",
 	).Error)
 	got, err := store.GetAgentPushConfig(ctx, "fixture", "task-rewrite", "cfg-1")
@@ -649,9 +656,9 @@ func BenchmarkAgentPushConfigDeliveryRead(b *testing.B) {
 			b.Cleanup(func() { _ = cs.Close(context.Background()) })
 			store := cs.(*RDBConfigStore)
 			now := time.Now().UTC()
-			require.NoError(b, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://example.com/card", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+			createPushAgent(b, store, "fixture")
 			require.NoError(b, store.SaveAgentPushConfig(ctx, &schemas.AgentPushConfig{
-				AgentName: "fixture", TaskID: "task-1", ConfigID: "cfg-1", URL: "https://client.example/callback",
+				AgentID: "fixture", TaskID: "task-1", ConfigID: "cfg-1", URL: "https://client.example/callback",
 				Token:            &schemas.SecretVar{Val: "benchmark-callback-token-0123456789", SecretType: schemas.SecretTypePlainText},
 				AuthScheme:       "Bearer",
 				AuthCredentials:  &schemas.SecretVar{Val: "benchmark-callback-credentials-0123456789", SecretType: schemas.SecretTypePlainText},

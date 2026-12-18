@@ -163,9 +163,26 @@ func (m *Manager) pushEnabled() bool {
 }
 
 // pushCallbackURL is the ingress endpoint the upstream agent is registered to
-// push to for one agent.
-func (m *Manager) pushCallbackURL(agentName string) string {
-	return m.externalBaseURL() + "/agents/a2a/" + agentName + GatewayPushCallbackPathSuffix
+// push to for the agent with ID agentID. It names the agent by its ID, so a
+// rename never breaks a callback handed upstream.
+func (m *Manager) pushCallbackURL(agentID string) string {
+	return m.externalBaseURL() + "/agents/a2a/" + agentID + GatewayPushCallbackPathSuffix
+}
+
+// agentName returns the current name of the agent with ID id: the name its
+// runtime was built from, else the name the account serves, else the ID when
+// neither knows the agent.
+func (m *Manager) agentName(id string) string {
+	if runtime, ok := m.runtimes.load(id); ok && runtime.reg != nil {
+		return runtime.reg.Name
+	}
+	if m.account == nil {
+		return id
+	}
+	if reg := m.registration(id); reg != nil {
+		return reg.Name
+	}
+	return id
 }
 
 // mintPushIngressToken creates the independent upstream-facing credential for
@@ -313,7 +330,7 @@ func (h *proxyRequestHandler) CreateTaskPushConfig(ctx context.Context, config *
 	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeCreateTaskPushConfig, config.TaskID, config.ID, redactedPushConfigRequest(config))
 	return forwardUpstream(ctx, h, envelope, func(ctx context.Context, client sdkClient) (*a2a.PushConfig, error) {
-		return m.createPushConfig(ctx, client, h.reg.Name, config)
+		return m.createPushConfig(ctx, client, h.reg.ID, config)
 	}, func(result *a2a.PushConfig) *schemas.BifrostA2AResponse {
 		configID := ""
 		if result != nil {
@@ -324,11 +341,11 @@ func (h *proxyRequestHandler) CreateTaskPushConfig(ctx context.Context, config *
 }
 
 // storedPushConfig builds the locally persisted copy of a push configuration for
-// both the explicit-create and embedded-rewrite paths.
-func storedPushConfig(agentName, taskID, configID, tokenHash string, cfg *a2a.PushConfig) *schemas.AgentPushConfig {
+// both the explicit-create and embedded-rewrite paths, naming the agent by its ID.
+func storedPushConfig(agentID, taskID, configID, tokenHash string, cfg *a2a.PushConfig) *schemas.AgentPushConfig {
 	now := time.Now().UTC()
 	stored := &schemas.AgentPushConfig{
-		AgentName:        agentName,
+		AgentID:          agentID,
 		TaskID:           taskID,
 		ConfigID:         configID,
 		Tenant:           cfg.Tenant,
@@ -354,14 +371,15 @@ func storedPushConfig(agentName, taskID, configID, tokenHash string, cfg *a2a.Pu
 // callback. If persistence fails the upstream registration is best-effort
 // rolled back; if that also fails, the orphaned upstream config is harmless
 // because its ingress token hash was never stored, so its pushes are refused.
-func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentName string, config *a2a.PushConfig) (*a2a.PushConfig, error) {
+// The agent is named by its ID.
+func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentID string, config *a2a.PushConfig) (*a2a.PushConfig, error) {
 	token, hash, err := mintPushIngressToken()
 	if err != nil {
 		return nil, err
 	}
 	// Seal the secrets before the upstream call: a refusal must leave an
 	// existing registration untouched on both sides.
-	stored := storedPushConfig(agentName, string(config.TaskID), config.ID, hash, config)
+	stored := storedPushConfig(agentID, string(config.TaskID), config.ID, hash, config)
 	save, err := m.preparePushConfigSave(stored)
 	if err != nil {
 		return nil, err
@@ -371,7 +389,7 @@ func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentN
 		Tenant: config.Tenant,
 		TaskID: config.TaskID,
 		ID:     config.ID,
-		URL:    m.pushCallbackURL(agentName),
+		URL:    m.pushCallbackURL(agentID),
 		Token:  token,
 	})
 	schemas.AddUpstreamLatency(ctx, time.Since(callStart))
@@ -438,7 +456,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 	if err != nil {
 		return nil, err
 	}
-	agentName := h.reg.Name
+	agentID, agentName := h.reg.ID, h.reg.Name
 	configID := original.ID
 	if configID == "" {
 		raw := make([]byte, 16)
@@ -448,7 +466,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 		configID = hex.EncodeToString(raw)
 	}
 	pendingTaskID := pendingAgentPushConfigTaskIDPrefix + uuid.NewString()
-	stored := storedPushConfig(agentName, pendingTaskID, configID, hash, &original)
+	stored := storedPushConfig(agentID, pendingTaskID, configID, hash, &original)
 	phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.save")
 	saveErr := m.pushStore.SaveAgentPushConfig(ctx, stored)
 	endPhaseSpan(phase)
@@ -458,7 +476,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 	req.Config.PushConfig = &a2a.PushConfig{
 		Tenant: original.Tenant,
 		ID:     configID,
-		URL:    m.pushCallbackURL(agentName),
+		URL:    m.pushCallbackURL(agentID),
 		Token:  token,
 	}
 	settled := false
@@ -471,7 +489,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 			// No task was born: drop the row only if it is still pending; a
 			// concurrent ingress push may already have bound it.
 			phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.delete")
-			_, err := m.pushStore.DeletePendingAgentPushConfig(ctx, agentName, hash, pendingTaskID)
+			_, err := m.pushStore.DeletePendingAgentPushConfig(ctx, agentID, hash, pendingTaskID)
 			endPhaseSpan(phase)
 			if err != nil && m.logger != nil {
 				m.logger.Error("agent gateway: failed to discard pending embedded push configuration (agent=%s): %v", agentName, err)
@@ -481,7 +499,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 		// Binding is conditional on the row still being pending, so it cannot
 		// fight an ingress push that bound the same task id first.
 		phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.bind")
-		err := m.pushStore.BindAgentPushConfigTask(ctx, agentName, hash, pendingTaskID, string(taskID))
+		err := m.pushStore.BindAgentPushConfigTask(ctx, agentID, hash, pendingTaskID, string(taskID))
 		endPhaseSpan(phase)
 		if err != nil && m.logger != nil {
 			m.logger.Error("agent gateway: failed to bind embedded push configuration (agent=%s, task=%s): %v", agentName, taskID, err)
@@ -525,7 +543,7 @@ func (h *proxyRequestHandler) GetTaskPushConfig(ctx context.Context, req *a2a.Ge
 	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeGetTaskPushConfig, req.TaskID, req.ID, req)
 	return runPushLocal(ctx, h, envelope, func(ctx context.Context) (*a2a.PushConfig, error) {
-		stored, err := m.pushStore.GetAgentPushConfigMetadata(ctx, h.reg.Name, string(req.TaskID), req.ID)
+		stored, err := m.pushStore.GetAgentPushConfigMetadata(ctx, h.reg.ID, string(req.TaskID), req.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -552,7 +570,7 @@ func (h *proxyRequestHandler) ListTaskPushConfigs(ctx context.Context, req *a2a.
 	envelope.BifrostA2ATaskRequest = &schemas.BifrostA2ATaskRequest{TaskID: string(req.TaskID)}
 	setA2ARequestBody(envelope, req)
 	return runPushLocal(ctx, h, envelope, func(ctx context.Context) (*a2a.ListTaskPushConfigResponse, error) {
-		stored, err := m.pushStore.ListAgentPushConfigs(ctx, h.reg.Name, string(req.TaskID))
+		stored, err := m.pushStore.ListAgentPushConfigs(ctx, h.reg.ID, string(req.TaskID))
 		if err != nil {
 			return nil, err
 		}
@@ -586,7 +604,7 @@ func (h *proxyRequestHandler) DeleteTaskPushConfig(ctx context.Context, req *a2a
 			return struct{}{}, err
 		}
 		phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.delete")
-		_, err := m.pushStore.DeleteAgentPushConfig(ctx, h.reg.Name, string(req.TaskID), req.ID)
+		_, err := m.pushStore.DeleteAgentPushConfig(ctx, h.reg.ID, string(req.TaskID), req.ID)
 		endPhaseSpan(phase)
 		if err != nil {
 			return struct{}{}, err
@@ -603,8 +621,9 @@ func (h *proxyRequestHandler) DeleteTaskPushConfig(ctx context.Context, req *a2a
 // middleware), verifies the pushed event addresses the config's task, and
 // durably enqueues it for re-originated delivery. It returns the HTTP status
 // the transport should write. Acceptance means queued, not delivered, so a
-// success is 202.
-func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token string, body []byte) (status int, resultErr error) {
+// success is 202. The agent is named by its ID; the caller resolves the path
+// segment a callback URL carries.
+func (m *Manager) AcceptPushCallback(ctx context.Context, agentID, token string, body []byte) (status int, resultErr error) {
 	gateCtx := gateContext(ctx)
 	finish := m.startPushTrace(gateCtx, "a2a.push.callback")
 	defer func() { finish(resultErr, true) }()
@@ -612,7 +631,7 @@ func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token strin
 	if !m.pushEnabled() {
 		return http.StatusNotFound, errors.New("push notifications are not supported")
 	}
-	if _, ok := m.runtimes.load(agentName); !ok {
+	if _, ok := m.runtimes.load(agentID); !ok {
 		return http.StatusNotFound, ErrNotFound
 	}
 	if len(body) > maxPushPayloadSize {
@@ -622,7 +641,7 @@ func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token strin
 		return http.StatusUnauthorized, errors.New("push ingress token is required")
 	}
 	auth := startPhaseSpan(gateCtx, "a2a.push.db.authenticate")
-	config, err := m.pushStore.GetAgentPushConfigByIngressTokenHash(ctx, agentName, hashPushIngressToken(token))
+	config, err := m.pushStore.GetAgentPushConfigByIngressTokenHash(ctx, agentID, hashPushIngressToken(token))
 	endPhaseSpan(auth)
 	if err != nil {
 		return http.StatusInternalServerError, err
@@ -643,7 +662,7 @@ func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token strin
 			return http.StatusBadRequest, errors.New("pushed event does not carry a task id")
 		}
 		bind := startPhaseSpan(gateCtx, "a2a.push.db.bind")
-		err := m.pushStore.BindAgentPushConfigTask(ctx, agentName, hashPushIngressToken(token), config.TaskID, taskID)
+		err := m.pushStore.BindAgentPushConfigTask(ctx, agentID, hashPushIngressToken(token), config.TaskID, taskID)
 		endPhaseSpan(bind)
 		if err != nil {
 			return http.StatusInternalServerError, err
@@ -657,12 +676,13 @@ func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token strin
 	// The delivery ID is a content digest scoped to the Agent and config, so an
 	// upstream retransmission of the same event deduplicates without colliding
 	// with an identical config ID and payload from another Agent.
-	sum := sha256.Sum256([]byte(agentName + "\x00" + config.ConfigID + "\x00" + payload))
+	sum := sha256.Sum256([]byte(agentID + "\x00" + config.ConfigID + "\x00" + payload))
 	deliveryID := hex.EncodeToString(sum[:])
 
 	envelope := &schemas.BifrostA2ARequest{
 		RequestType:           schemas.A2ARequestTypePushNotification,
-		AgentName:             agentName,
+		AgentID:               agentID,
+		AgentName:             m.agentName(agentID),
 		RequestBody:           &payload,
 		BifrostA2ATaskRequest: &schemas.BifrostA2ATaskRequest{TaskID: config.TaskID},
 		BifrostA2APushRequest: &schemas.BifrostA2APushRequest{PushConfigID: config.ConfigID, DeliveryID: deliveryID},
@@ -679,7 +699,7 @@ func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token strin
 		enqueue := startPhaseSpan(gateCtx, "a2a.push.db.enqueue")
 		_, err := m.pushStore.CreateAgentPushDeliveryIfNotExists(gateCtx, &schemas.AgentPushDelivery{
 			ID:            deliveryID,
-			AgentName:     agentName,
+			AgentID:       agentID,
 			TaskID:        config.TaskID,
 			ConfigID:      config.ConfigID,
 			Payload:       payload,
@@ -731,12 +751,9 @@ func pushEventTaskID(body []byte) (string, error) {
 	}
 }
 
-// pushRelay is the durable delivery worker: a single background loop that
-// drains the outbox and re-originates each queued push to the downstream
-// callback. One sequential worker is the concurrency and rate bound; each
-// attempt is further bounded by pushSendTimeout. Its goroutine is registered
-// with the manager's drain group and observes the manager context, so shutdown
-// stops it cleanly and a restart resumes pending rows from the store.
+// ListStoredPushConfigs returns one filtered management page of stored push
+// configurations, without callback secrets and with each agent's current name,
+// and the total before pagination; none without push persistence.
 func (m *Manager) ListStoredPushConfigs(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfigView, int64, error) {
 	if m.pushStore == nil {
 		return []schemas.AgentPushConfigView{}, 0, nil
@@ -747,25 +764,44 @@ func (m *Manager) ListStoredPushConfigs(ctx context.Context, query schemas.Agent
 	}
 	views := make([]schemas.AgentPushConfigView, 0, len(configs))
 	for _, config := range configs {
-		views = append(views, config.Redacted())
+		views = append(views, config.Redacted(m.agentName(config.AgentID)))
 	}
 	return views, total, nil
 }
 
-func (m *Manager) ListStoredPushConfigAgentNames(ctx context.Context) ([]string, error) {
+// ListStoredPushConfigAgents lists the agents holding a stored push
+// configuration, by ID with each one's current name; none without push
+// persistence.
+func (m *Manager) ListStoredPushConfigAgents(ctx context.Context) ([]schemas.AgentPushConfigAgent, error) {
 	if m.pushStore == nil {
-		return []string{}, nil
+		return []schemas.AgentPushConfigAgent{}, nil
 	}
-	return m.pushStore.ListAgentPushConfigAgentNames(ctx)
+	ids, err := m.pushStore.ListAgentPushConfigAgentIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	agents := make([]schemas.AgentPushConfigAgent, 0, len(ids))
+	for _, id := range ids {
+		agents = append(agents, schemas.AgentPushConfigAgent{ID: id, Name: m.agentName(id)})
+	}
+	return agents, nil
 }
 
-func (m *Manager) DeleteStoredPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
+// DeleteStoredPushConfig removes one stored push configuration of the agent
+// with ID agentID, reporting whether it existed; false without push persistence.
+func (m *Manager) DeleteStoredPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error) {
 	if m.pushStore == nil {
 		return false, nil
 	}
-	return m.pushStore.DeleteAgentPushConfig(ctx, agentName, taskID, configID)
+	return m.pushStore.DeleteAgentPushConfig(ctx, agentID, taskID, configID)
 }
 
+// pushRelay is the durable delivery worker: a single background loop that
+// drains the outbox and re-originates each queued push to the downstream
+// callback. One sequential worker is the concurrency and rate bound; each
+// attempt is further bounded by pushSendTimeout. Its goroutine is registered
+// with the manager's drain group and observes the manager context, so shutdown
+// stops it cleanly and a restart resumes pending rows from the store.
 type pushRelay struct {
 	manager *Manager
 	wake    chan struct{}
@@ -874,9 +910,11 @@ func (r *pushRelay) processDue() {
 func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time.Time) {
 	m := r.manager
 	attemptID := fmt.Sprintf("%s-%d", delivery.ID, delivery.Attempts+1)
+	agentName := m.agentName(delivery.AgentID)
 	envelope := &schemas.BifrostA2ARequest{
 		RequestType:           schemas.A2ARequestTypePushDelivery,
-		AgentName:             delivery.AgentName,
+		AgentID:               delivery.AgentID,
+		AgentName:             agentName,
 		RequestBody:           &delivery.Payload,
 		BifrostA2ATaskRequest: &schemas.BifrostA2ATaskRequest{TaskID: delivery.TaskID},
 		BifrostA2APushRequest: &schemas.BifrostA2APushRequest{PushConfigID: delivery.ConfigID, DeliveryID: delivery.ID, AttemptID: attemptID},
@@ -891,7 +929,7 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 	var opErr error
 	_, gateErr := m.RunWithPluginPipeline(gateCtx, envelope, func(*schemas.BifrostA2ARequest, func(*schemas.BifrostA2AEvent)) (*schemas.BifrostA2AResponse, error) {
 		lookup := startPhaseSpan(gateCtx, "a2a.push.db.config")
-		config, err := m.pushStore.GetAgentPushConfig(gateCtx, delivery.AgentName, delivery.TaskID, delivery.ConfigID)
+		config, err := m.pushStore.GetAgentPushConfig(gateCtx, delivery.AgentID, delivery.TaskID, delivery.ConfigID)
 		endPhaseSpan(lookup)
 		if err == nil && config == nil {
 			err = errPushConfigMissing
@@ -925,7 +963,7 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 		delivery.Status = schemas.AgentPushDeliveryStatusDead
 		delivery.LastError = bounded(err.Error())
 		if m.logger != nil {
-			m.logger.Error("push delivery %s (agent=%s) dead-lettered after %d attempts: %s", delivery.ID, delivery.AgentName, delivery.Attempts, delivery.LastError)
+			m.logger.Error("push delivery %s (agent=%s) dead-lettered after %d attempts: %s", delivery.ID, agentName, delivery.Attempts, delivery.LastError)
 		}
 	default:
 		delivery.LastError = bounded(err.Error())

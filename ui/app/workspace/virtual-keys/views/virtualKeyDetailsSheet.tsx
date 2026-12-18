@@ -9,6 +9,7 @@ import { Progress } from "@/components/ui/progress";
 import { DottedSeparator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useAgentNames } from "@/hooks/useAgentNames";
 import { useSheetNavigation } from "@/hooks/useSheetNavigation";
 import { fiscalQuarterNote, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
@@ -101,6 +102,9 @@ export default function VirtualKeyDetailSheet({
 	const { assignedUsers, isManagedByProfile, isOwnerGoverned, managingProfile, displayBudgets, displayRateLimit, isExhausted } =
 		useVirtualKeyUsage(virtualKey);
 	const canUpdateVirtualKeys = useRbac(RbacResource.VirtualKeys, RbacOperation.Update);
+	// Agent grants name agents by ID; without Agent Gateway view access the IDs are shown as they are stored.
+	const canViewAgents = useRbac(RbacResource.AgentGateway, RbacOperation.View);
+	const agentNames = useAgentNames({ skip: !canViewAgents || !virtualKey.agent_grants?.length });
 	const { data: coreConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const deletesAfterExpire = virtualKey.delete_after_expire ?? coreConfig?.client_config?.delete_expired_virtual_keys ?? false;
 	// The list VK carries no Virtual MCP assignments; only the single-VK GET returns them.
@@ -714,8 +718,8 @@ export default function VirtualKeyDetailSheet({
 								) : (
 									<div className="flex flex-wrap gap-1">
 										{virtualKey.agent_grants.map((grant) => (
-											<Badge key={grant.agent_name} variant="secondary" className="text-xs">
-												{grant.agent_name}
+											<Badge key={grant.agent_id} variant="secondary" className="text-xs">
+												{agentNames.get(grant.agent_id) ?? grant.agent_id}
 											</Badge>
 										))}
 									</div>

@@ -80,6 +80,7 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 	require.NoError(t, migrationAddRelayRoutesTable(context.Background(), db, testMigrationLogger), "Failed to migrate relay route table")
 	require.NoError(t, migrationAddRelayGrantRoutesColumn(context.Background(), db, testMigrationLogger), "Failed to migrate relay grant routes")
 	require.NoError(t, migrationRelaysKeyedByID(context.Background(), db, testMigrationLogger), "Failed to key relays by ID")
+	require.NoError(t, migrationAgentsKeyedByID(context.Background(), db, testMigrationLogger), "Failed to key agents by ID")
 
 	// Virtual MCP tables (separate call: the in-batch AutoMigrate above does not create
 	// enterprise_mcp_tool_groups reliably). MCP client create now cross-checks slugs against them.

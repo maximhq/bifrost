@@ -27,8 +27,8 @@ import (
 // config and a client whose agent runtime reads its account: a reload re-reads the registration
 // into the live store, then has the client rebuild the agent; a removal drops the record, the keys
 // that granted it being re-read, then has the client follow it. The other methods reach the
-// client's agent runtime. It records the names reloads and removals are called with, and when err
-// is set answers it instead of reading. A registration the runtime refuses is a *lib.NotAppliedError,
+// client's agent runtime. It records the agent IDs reloads and removals are called with, and when
+// err is set answers it instead of reading. A registration the runtime refuses is a *lib.NotAppliedError,
 // as the server returns it.
 type liveAgentManager struct {
 	config   *lib.Config
@@ -38,31 +38,31 @@ type liveAgentManager struct {
 	removals []string
 }
 
-// ReloadAgentRegistration records name, then refreshes the record and rebuilds the runtime, or
+// ReloadAgentRegistration records id, then refreshes the record and rebuilds the runtime, or
 // answers err.
-func (m *liveAgentManager) ReloadAgentRegistration(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
-	m.reloads = append(m.reloads, name)
+func (m *liveAgentManager) ReloadAgentRegistration(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	m.reloads = append(m.reloads, id)
 	if m.err != nil {
 		return m.err
 	}
-	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: name}}, opts...); err != nil {
+	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: id}}, opts...); err != nil {
 		return err
 	}
-	if err := m.runtime.ReloadAgentRegistration(name); err != nil {
-		return &lib.NotAppliedError{Kind: livestore.KindAgent, ID: name, Err: err}
+	if err := m.runtime.ReloadAgentRegistration(id); err != nil {
+		return &lib.NotAppliedError{Kind: livestore.KindAgent, ID: id, Err: err}
 	}
 	return nil
 }
 
-// RemoveAgentRegistration records name, then drops the record, the keys that granted it being
+// RemoveAgentRegistration records id, then drops the record, the keys that granted it being
 // re-read, and has the runtime follow it, or answers err.
-func (m *liveAgentManager) RemoveAgentRegistration(ctx context.Context, name string) error {
-	m.removals = append(m.removals, name)
+func (m *liveAgentManager) RemoveAgentRegistration(ctx context.Context, id string) error {
+	m.removals = append(m.removals, id)
 	if m.err != nil {
 		return m.err
 	}
-	err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: name, Remove: true}})
-	return errors.Join(err, m.runtime.RemoveAgentRegistration(name))
+	err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: id, Remove: true}})
+	return errors.Join(err, m.runtime.RemoveAgentRegistration(id))
 }
 
 // ValidateAgent checks reg against the client's agent runtime.
@@ -75,29 +75,29 @@ func (m *liveAgentManager) InspectAgent(ctx context.Context, agentCardURL string
 	return m.runtime.InspectAgent(ctx, agentCardURL, discoveryAuth)
 }
 
-// AgentCardHandler returns the card binding of the agent named from the client.
-func (m *liveAgentManager) AgentCardHandler(name, requestOrigin string) (http.Handler, bool) {
-	return m.runtime.AgentCardHandler(name, requestOrigin)
+// AgentCardHandler returns the card binding of the agent with ID id from the client.
+func (m *liveAgentManager) AgentCardHandler(id, requestOrigin string) (http.Handler, bool) {
+	return m.runtime.AgentCardHandler(id, requestOrigin)
 }
 
-// AgentRESTHandler returns the HTTP+JSON binding of the agent named from the client.
-func (m *liveAgentManager) AgentRESTHandler(name string) (http.Handler, bool) {
-	return m.runtime.AgentRESTHandler(name)
+// AgentRESTHandler returns the HTTP+JSON binding of the agent with ID id from the client.
+func (m *liveAgentManager) AgentRESTHandler(id string) (http.Handler, bool) {
+	return m.runtime.AgentRESTHandler(id)
 }
 
-// AgentProtocolHandler returns the JSON-RPC binding of the agent named from the client.
-func (m *liveAgentManager) AgentProtocolHandler(name string) (http.Handler, bool) {
-	return m.runtime.AgentProtocolHandler(name)
+// AgentProtocolHandler returns the JSON-RPC binding of the agent with ID id from the client.
+func (m *liveAgentManager) AgentProtocolHandler(id string) (http.Handler, bool) {
+	return m.runtime.AgentProtocolHandler(id)
 }
 
-// AgentRequestHandler returns the request handler of the agent named from the client.
-func (m *liveAgentManager) AgentRequestHandler(name string) (a2asrv.RequestHandler, bool) {
-	return m.runtime.AgentRequestHandler(name)
+// AgentRequestHandler returns the request handler of the agent with ID id from the client.
+func (m *liveAgentManager) AgentRequestHandler(id string) (a2asrv.RequestHandler, bool) {
+	return m.runtime.AgentRequestHandler(id)
 }
 
 // AcceptAgentPushCallback queues one upstream push through the client's agent runtime.
-func (m *liveAgentManager) AcceptAgentPushCallback(ctx context.Context, agentName, token string, body []byte) (int, error) {
-	return m.runtime.AcceptAgentPushCallback(ctx, agentName, token, body)
+func (m *liveAgentManager) AcceptAgentPushCallback(ctx context.Context, agentID, token string, body []byte) (int, error) {
+	return m.runtime.AcceptAgentPushCallback(ctx, agentID, token, body)
 }
 
 // ListAgentPushConfigs pages through the stored push configurations through the client.
@@ -105,15 +105,15 @@ func (m *liveAgentManager) ListAgentPushConfigs(ctx context.Context, query schem
 	return m.runtime.ListAgentPushConfigs(ctx, query)
 }
 
-// ListAgentPushConfigAgentNames lists the agents holding a stored push configuration through the
+// ListAgentPushConfigAgents lists the agents holding a stored push configuration through the
 // client.
-func (m *liveAgentManager) ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error) {
-	return m.runtime.ListAgentPushConfigAgentNames(ctx)
+func (m *liveAgentManager) ListAgentPushConfigAgents(ctx context.Context) ([]schemas.AgentPushConfigAgent, error) {
+	return m.runtime.ListAgentPushConfigAgents(ctx)
 }
 
 // DeleteAgentPushConfig deletes one stored push configuration through the client.
-func (m *liveAgentManager) DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
-	return m.runtime.DeleteAgentPushConfig(ctx, agentName, taskID, configID)
+func (m *liveAgentManager) DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error) {
+	return m.runtime.DeleteAgentPushConfig(ctx, agentID, taskID, configID)
 }
 
 // agentTestConfig gives c a new config store and a live store loaded from it, and returns it.
@@ -157,7 +157,7 @@ func registerTestAgent(config *lib.Config, runtime *bifrost.Bifrost, name, agent
 	if err := config.ConfigStore.CreateAgentRegistration(ctx, reg); err != nil {
 		return schemas.AgentRegistrationView{}, err
 	}
-	if err := (&liveAgentManager{config: config, runtime: runtime}).ReloadAgentRegistration(ctx, reg.Name); err != nil {
+	if err := (&liveAgentManager{config: config, runtime: runtime}).ReloadAgentRegistration(ctx, reg.ID); err != nil {
 		return schemas.AgentRegistrationView{}, err
 	}
 	return reg.Redacted(), nil
@@ -175,14 +175,25 @@ func agentCardUpstream(t *testing.T) string {
 	return server.URL + a2asrv.WellKnownAgentCardPath
 }
 
-// agentRequest builds a management request for name with body.
-func agentRequest(name, body string) *fasthttp.RequestCtx {
+// agentRequest builds a management request for the agent with ID id with body.
+func agentRequest(id, body string) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
-	if name != "" {
-		ctx.SetUserValue("name", name)
+	if id != "" {
+		ctx.SetUserValue("id", id)
 	}
 	ctx.Request.SetBodyString(body)
 	return ctx
+}
+
+// agentIDNamed returns the ID of the agent the config store holds under name, failing the test when
+// it holds none.
+func agentIDNamed(tb testing.TB, config *lib.Config, name string) string {
+	tb.Helper()
+	ids, err := config.ConfigStore.GetAgentIDsByName(context.Background(), []string{name})
+	require.NoError(tb, err)
+	id, ok := ids[name]
+	require.True(tb, ok, "agent %q is stored", name)
+	return id
 }
 
 // agentStoreFaults wraps a config store and fails its agent registration reads with getErr, or its
@@ -193,19 +204,19 @@ type agentStoreFaults struct {
 }
 
 // GetAgentRegistration answers getErr when set, and the wrapped store's read otherwise.
-func (s agentStoreFaults) GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error) {
+func (s agentStoreFaults) GetAgentRegistration(ctx context.Context, id string) (*schemas.AgentRegistration, error) {
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
-	return s.ConfigStore.GetAgentRegistration(ctx, name)
+	return s.ConfigStore.GetAgentRegistration(ctx, id)
 }
 
 // DeleteAgentRegistration answers deleteErr when set, and the wrapped store's delete otherwise.
-func (s agentStoreFaults) DeleteAgentRegistration(ctx context.Context, name string) error {
+func (s agentStoreFaults) DeleteAgentRegistration(ctx context.Context, id string) error {
 	if s.deleteErr != nil {
 		return s.deleteErr
 	}
-	return s.ConfigStore.DeleteAgentRegistration(ctx, name)
+	return s.ConfigStore.DeleteAgentRegistration(ctx, id)
 }
 
 // TestAgentRoutesWriteTheRowThenHaveTheManagerFollow checks that each agent write route writes the
@@ -225,14 +236,16 @@ func TestAgentRoutesWriteTheRowThenHaveTheManagerFollow(t *testing.T) {
 	h.create(create)
 	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
 	requireSingleAuditChange(t, create, "agent.created")
-	stored, err := config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+	id := agentIDNamed(t, config, "alpha")
+	require.Contains(t, string(create.Response.Body()), `"id":"`+id+`"`, "the answer carries the agent's ID")
+	stored, err := config.ConfigStore.GetAgentRegistration(ctx, id)
 	require.NoError(t, err)
 	require.True(t, stored.AllowByDefault)
-	require.Equal(t, []string{"alpha"}, manager.reloads)
-	record, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	require.Equal(t, []string{id}, manager.reloads)
+	record, ok := config.LiveStore.Collections.Agents.Get(id)
 	require.True(t, ok)
 	require.True(t, record.AllowByDefault)
-	_, ok = runtime.AgentProtocolHandler("alpha")
+	_, ok = runtime.AgentProtocolHandler(id)
 	require.True(t, ok, "the created agent is served")
 
 	list := agentRequest("", "")
@@ -240,37 +253,38 @@ func TestAgentRoutesWriteTheRowThenHaveTheManagerFollow(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, list.Response.StatusCode())
 	require.Contains(t, string(list.Response.Body()), `"name":"alpha"`)
 
-	update := agentRequest("alpha", `{"agent_card_url":`+strconv.Quote(cardURL)+`,"enabled":false}`)
+	update := agentRequest(id, `{"agent_card_url":`+strconv.Quote(cardURL)+`,"enabled":false}`)
 	h.update(update)
 	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), string(update.Response.Body()))
 	requireSingleAuditChange(t, update, "agent.updated")
-	require.Equal(t, []string{"alpha", "alpha"}, manager.reloads)
-	record, ok = config.LiveStore.Collections.Agents.Get("alpha")
+	require.Equal(t, []string{id, id}, manager.reloads)
+	record, ok = config.LiveStore.Collections.Agents.Get(id)
 	require.True(t, ok)
 	require.False(t, record.Enabled)
-	_, ok = runtime.AgentProtocolHandler("alpha")
+	require.Equal(t, "alpha", record.Name, "an update that sends no name keeps the name")
+	_, ok = runtime.AgentProtocolHandler(id)
 	require.False(t, ok, "the disabled agent is no longer served")
 
-	get := agentRequest("alpha", "")
+	get := agentRequest(id, "")
 	h.get(get)
 	require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode())
 	require.Contains(t, string(get.Response.Body()), `"enabled":false`)
 
-	remove := agentRequest("alpha", "")
+	remove := agentRequest(id, "")
 	h.delete(remove)
 	require.Equal(t, fasthttp.StatusNoContent, remove.Response.StatusCode(), string(remove.Response.Body()))
 	requireSingleAuditChange(t, remove, "agent.deleted")
-	require.Equal(t, []string{"alpha"}, manager.removals)
-	_, err = config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+	require.Equal(t, []string{id}, manager.removals)
+	_, err = config.ConfigStore.GetAgentRegistration(ctx, id)
 	require.ErrorIs(t, err, configstore.ErrNotFound)
-	_, ok = config.LiveStore.Collections.Agents.Get("alpha")
+	_, ok = config.LiveStore.Collections.Agents.Get(id)
 	require.False(t, ok, "the deleted agent's record is dropped")
 
-	missing := agentRequest("alpha", "")
+	missing := agentRequest(id, "")
 	h.delete(missing)
 	require.Equal(t, fasthttp.StatusNotFound, missing.Response.StatusCode())
 	require.Empty(t, liveAuditChanges(missing), "a missing agent records nothing")
-	require.Equal(t, []string{"alpha"}, manager.removals, "a missing agent reaches no manager")
+	require.Equal(t, []string{id}, manager.removals, "a missing agent reaches no manager")
 }
 
 // TestAgentReloadFailureAnswersTheSharedFiveHundred checks that an agent write saved whose memory
@@ -297,28 +311,29 @@ func TestAgentReloadFailureAnswersTheSharedFiveHundred(t *testing.T) {
 	require.Contains(t, string(create.Response.Body()), SavedNotAppliedCode)
 	requireSingleAuditChange(t, create, "agent.created")
 	require.Equal(t, [][]string{{"vk-v"}}, reloader.reloadedBatches, "the key the new agent granted is reloaded")
-	_, err = config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+	id := agentIDNamed(t, config, "alpha")
+	_, err = config.ConfigStore.GetAgentRegistration(ctx, id)
 	require.NoError(t, err, "the created row is kept")
 
 	reloader.reloadedBatches = nil
-	update := agentRequest("alpha", `{"agent_card_url":"https://alpha.example/card","enabled":false,"virtual_key_ids":["vk-w"]}`)
+	update := agentRequest(id, `{"agent_card_url":"https://alpha.example/card","enabled":false,"virtual_key_ids":["vk-w"]}`)
 	h.update(update)
 	require.Equal(t, fasthttp.StatusInternalServerError, update.Response.StatusCode(), string(update.Response.Body()))
 	require.Contains(t, string(update.Response.Body()), "Agent updated in database but failed to reload in-memory state")
 	requireSingleAuditChange(t, update, "agent.updated")
 	require.Equal(t, [][]string{{"vk-v", "vk-w"}}, reloader.reloadedBatches, "the keys the update dropped and granted are reloaded")
-	stored, err := config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+	stored, err := config.ConfigStore.GetAgentRegistration(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, []string{"vk-w"}, stored.VirtualKeyIDs, "the updated row is kept")
 
 	reloader.reloadedBatches = nil
-	remove := agentRequest("alpha", "")
+	remove := agentRequest(id, "")
 	h.delete(remove)
 	require.Equal(t, fasthttp.StatusInternalServerError, remove.Response.StatusCode(), string(remove.Response.Body()))
 	require.Contains(t, string(remove.Response.Body()), "Agent deleted in database but failed to reload in-memory state")
 	requireSingleAuditChange(t, remove, "agent.deleted")
 	require.Empty(t, reloader.reloadedBatches, "a delete leaves the keys that granted the agent to its manager")
-	require.Equal(t, []string{"alpha"}, manager.removals)
+	require.Equal(t, []string{id}, manager.removals)
 }
 
 // TestAgentCreateChecksTheNameBeforeTheCard checks that creating an enabled agent with a name
@@ -342,7 +357,7 @@ func TestAgentCreateChecksTheNameBeforeTheCard(t *testing.T) {
 	taken := agentRequest("", `{"name":"alpha","agent_card_url":"`+cardURL+`","enabled":true}`)
 	h.create(taken)
 	require.Equal(t, fasthttp.StatusConflict, taken.Response.StatusCode(), string(taken.Response.Body()))
-	require.Contains(t, string(taken.Response.Body()), "An agent with this name already exists")
+	require.Contains(t, string(taken.Response.Body()), "agent already exists: alpha")
 	require.Zero(t, fetches.Load(), "the card is not fetched")
 
 	free := agentRequest("", `{"name":"beta","agent_card_url":"`+cardURL+`","enabled":true}`)
@@ -357,7 +372,7 @@ func TestAgentCreateChecksTheNameBeforeTheCard(t *testing.T) {
 func TestAgentWriteThatFailsLeavesMemoryAlone(t *testing.T) {
 	config := agentTestConfig(t, &lib.Config{})
 	runtime := newAgentTestRuntime(t, config)
-	_, err := registerTestAgent(config, runtime, "alpha", agentCardUpstream(t), agentRegistrationFields{AllowByDefault: true})
+	alpha, err := registerTestAgent(config, runtime, "alpha", agentCardUpstream(t), agentRegistrationFields{AllowByDefault: true})
 	require.NoError(t, err)
 	manager := &liveAgentManager{config: config, runtime: runtime}
 
@@ -366,20 +381,20 @@ func TestAgentWriteThatFailsLeavesMemoryAlone(t *testing.T) {
 	duplicate := agentRequest("", `{"name":"alpha","agent_card_url":"https://alpha.example/card","enabled":false}`)
 	h.create(duplicate)
 	require.Equal(t, fasthttp.StatusConflict, duplicate.Response.StatusCode())
-	require.Contains(t, string(duplicate.Response.Body()), "An agent with this name already exists")
+	require.Contains(t, string(duplicate.Response.Body()), "agent already exists: alpha")
 	require.Empty(t, liveAuditChanges(duplicate), "a refused write records nothing")
 
 	store := config.ConfigStore
 	config.ConfigStore = agentStoreFaults{ConfigStore: store, getErr: errors.New("registration store unavailable")}
-	update := agentRequest("alpha", `{"agent_card_url":"https://alpha.example/card","enabled":false}`)
+	update := agentRequest(alpha.ID, `{"agent_card_url":"https://alpha.example/card","enabled":false}`)
 	h.update(update)
 	require.Equal(t, fasthttp.StatusInternalServerError, update.Response.StatusCode())
-	remove := agentRequest("alpha", "")
+	remove := agentRequest(alpha.ID, "")
 	h.delete(remove)
 	require.Equal(t, fasthttp.StatusInternalServerError, remove.Response.StatusCode())
 
 	config.ConfigStore = agentStoreFaults{ConfigStore: store, deleteErr: errors.New("delete failed")}
-	remove = agentRequest("alpha", "")
+	remove = agentRequest(alpha.ID, "")
 	h.delete(remove)
 	config.ConfigStore = store
 	require.Equal(t, fasthttp.StatusInternalServerError, remove.Response.StatusCode())
@@ -388,9 +403,9 @@ func TestAgentWriteThatFailsLeavesMemoryAlone(t *testing.T) {
 
 	require.Empty(t, manager.reloads, "no failed write reaches the manager")
 	require.Empty(t, manager.removals, "no failed write reaches the manager")
-	_, ok := runtime.AgentProtocolHandler("alpha")
+	_, ok := runtime.AgentProtocolHandler(alpha.ID)
 	require.True(t, ok, "the agent is still served")
-	record, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	record, ok := config.LiveStore.Collections.Agents.Get(alpha.ID)
 	require.True(t, ok)
 	require.True(t, record.Enabled, "the record is unchanged")
 }
@@ -405,11 +420,12 @@ func TestAgentListAndGetAnswerWithoutSecrets(t *testing.T) {
 	require.NoError(t, err)
 	auth := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"x-api-key": *schemas.NewSecretVar("sk-agent-route-secret")}}
 	now := time.Now().UTC()
-	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", DiscoveryAuth: auth, RuntimeAuth: auth, CreatedAt: now, UpdatedAt: now}))
+	alpha := &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", DiscoveryAuth: auth, RuntimeAuth: auth, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, alpha))
 
 	list := agentRequest("", "")
 	h.list(list)
-	get := agentRequest("alpha", "")
+	get := agentRequest(alpha.ID, "")
 	h.get(get)
 	for route, request := range map[string]*fasthttp.RequestCtx{"list": list, "get": get} {
 		body := string(request.Response.Body())

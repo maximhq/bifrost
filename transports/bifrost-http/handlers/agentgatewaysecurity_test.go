@@ -40,17 +40,18 @@ func TestAgentGatewayReplacementCredentialOrigins(t *testing.T) {
 				origins := []string{"https://runtime.example.com"}
 				config := libtest.Config(t, nil, nil)
 				now := time.Now().UTC()
-				require.NoError(t, config.ConfigStore.CreateAgentRegistration(context.Background(), &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://agent.example.com/card", CredentialOrigins: origins, CreatedAt: now, UpdatedAt: now}))
+				fixture := &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://agent.example.com/card", CredentialOrigins: origins, CreatedAt: now, UpdatedAt: now}
+				require.NoError(t, config.ConfigStore.CreateAgentRegistration(context.Background(), fixture))
 				manager := newAgentTestClient(t, config, schemas.AgentsConfig{})
 				recorder := &liveAgentManager{config: config, runtime: manager}
 				h, err := NewAgentGatewayHandler(recorder, config, pricingOverrideTestGovernanceManager{})
 				require.NoError(t, err)
 				ctx := &fasthttp.RequestCtx{}
-				ctx.SetUserValue("name", "fixture")
+				ctx.SetUserValue("id", fixture.ID)
 				ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, bypassed)
 				ctx.Request.SetBodyString(`{"agent_card_url":"https://agent.example.com/card","enabled":false` + field + `}`)
 				h.update(ctx)
-				stored, err := config.ConfigStore.GetAgentRegistration(context.Background(), "fixture")
+				stored, err := config.ConfigStore.GetAgentRegistration(context.Background(), fixture.ID)
 				require.NoError(t, err)
 				if bypassed && field == `,"credential_origins":["https://replacement.example.com"]` {
 					require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode())
@@ -59,7 +60,7 @@ func TestAgentGatewayReplacementCredentialOrigins(t *testing.T) {
 					return
 				}
 				require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-				require.Equal(t, []string{"fixture"}, recorder.reloads)
+				require.Equal(t, []string{fixture.ID}, recorder.reloads)
 				if bypassed {
 					require.Equal(t, origins, stored.CredentialOrigins)
 				} else if field == `,"credential_origins":["https://replacement.example.com"]` {
@@ -85,7 +86,7 @@ func TestAgentGatewayPublicPolicyComesFromAuthentication(t *testing.T) {
 			ctx.Request.SetBodyString(fmt.Sprintf(`{"name":"fixture","agent_card_url":"https://agent.example.com/card","enabled":false,"require_public_target":%t}`, !bypassed))
 			h.create(ctx)
 			require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-			stored, err := config.ConfigStore.GetAgentRegistration(context.Background(), "fixture")
+			stored, err := config.ConfigStore.GetAgentRegistration(context.Background(), agentIDNamed(t, config, "fixture"))
 			require.NoError(t, err)
 			require.Equal(t, bypassed, stored.RequirePublicTarget)
 		})

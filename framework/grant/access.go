@@ -296,16 +296,16 @@ func (a *Access) IsMCPToolAllowed(toolPattern string) bool {
 }
 
 // IsAgentAllowed implements schemas.Access.
-func (a *Access) IsAgentAllowed(agentName string) bool {
-	if a == nil || agentName == "" {
+func (a *Access) IsAgentAllowed(agentID string) bool {
+	if a == nil || agentID == "" {
 		return false
 	}
 	// Only the granting level decides agents (see Access).
-	base := a.anyBase(func(p schemas.Permit) bool { return allowsAgent(p, agentName) })
+	base := a.anyBase(func(p schemas.Permit) bool { return allowsAgent(p, agentID) })
 	if a.scoping == nil {
 		return base
 	}
-	return a.compose(base, allowsAgent(a.scoping, agentName))
+	return a.compose(base, allowsAgent(a.scoping, agentID))
 }
 
 // IsRelayAllowed implements schemas.Access.
@@ -798,11 +798,11 @@ func (a *Access) DeniedPermitsForModel(provider string, model string) []schemas.
 }
 
 // DeniedPermitsForAgent implements schemas.Access.
-func (a *Access) DeniedPermitsForAgent(agentName string) []schemas.Permit {
+func (a *Access) DeniedPermitsForAgent(agentID string) []schemas.Permit {
 	if a == nil {
 		return nil
 	}
-	return a.deniedBy(func(p schemas.Permit) bool { return allowsAgent(p, agentName) }, false)
+	return a.deniedBy(func(p schemas.Permit) bool { return allowsAgent(p, agentID) }, false)
 }
 
 // DeniedPermitsForRelay implements schemas.Access.

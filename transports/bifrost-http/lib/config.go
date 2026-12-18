@@ -4356,6 +4356,8 @@ func mergeAgentRegistrations(ctx context.Context, config *Config, fileAgents []*
 			if match.ConfigHash == fileHash {
 				continue
 			}
+			// config.json names the agent; the update addresses the stored row by its ID.
+			agent.ID = match.ID
 			if err := config.ConfigStore.UpdateAgentRegistration(ctx, agent); err != nil {
 				logger.Warn("failed to update agent registration %q: %v", agent.Name, err)
 			}
@@ -4404,6 +4406,8 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 			if match.ConfigHash == fileHash {
 				continue
 			}
+			// config.json names the agent; the update addresses the stored row by its ID.
+			agent.ID = match.ID
 			if err := config.ConfigStore.UpdateAgentRegistration(ctx, agent); err != nil {
 				logger.Warn("failed to update agent registration %q: %v", agent.Name, err)
 			}
@@ -4420,7 +4424,7 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 		if keepNames[existing[i].Name] || declaredNames[existing[i].Name] {
 			continue
 		}
-		if err := config.ConfigStore.DeleteAgentRegistration(ctx, existing[i].Name); err != nil {
+		if err := config.ConfigStore.DeleteAgentRegistration(ctx, existing[i].ID); err != nil {
 			logger.Warn("failed to delete agent registration %q: %v", existing[i].Name, err)
 		}
 	}
@@ -6078,12 +6082,12 @@ func updateGovernanceConfigInStore(
 				}
 			}
 			if len(agentGrants) > 0 {
-				names, err := grantableAgentNames(ctx, config.ConfigStore, agentGrants, virtualKey.ID, virtualKey.Name)
+				grants, err := grantableAgentGrants(ctx, config.ConfigStore, agentGrants, virtualKey.ID, virtualKey.Name)
 				if err != nil {
 					return fmt.Errorf("failed to list agents for virtual key agent grants: %w", err)
 				}
-				if len(names) > 0 {
-					if err := config.ConfigStore.ReplaceVirtualKeyAgentGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if len(grants) > 0 {
+					if err := config.ConfigStore.ReplaceVirtualKeyAgentGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 						return fmt.Errorf("failed to create agent grants for virtual key %s: %w", virtualKey.ID, err)
 					}
 				}
@@ -10828,32 +10832,30 @@ func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, 
 	return out
 }
 
-// grantableAgentNames returns the agent names a new key's agent_grants in config.json can grant:
-// each name once, and only agents already stored. Agents are reconciled after governance, so an agent
-// declared in the same file is not stored yet on its first load; that grant belongs on the agent, as
-// agents[].virtual_key_ids, which the agent sync applies. A name with no stored agent is dropped with
-// a warning instead of failing the whole governance sync on the grant table's foreign key.
-func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, grants []configstoreTables.TableVirtualKeyAgentGrant, vkID, vkName string) ([]string, error) {
-	registrations, err := store.ListAgentRegistrations(ctx)
+// grantableAgentGrants returns the grants a new key's agent_grants in config.json can store: each
+// names its agent by agent_name, which resolves to the stored agent's ID, each agent once, and only
+// agents already stored. Agents are reconciled after governance, so an agent declared in the same
+// file is not stored yet on its first load; that grant belongs on the agent, as
+// agents[].virtual_key_ids, which the agent sync applies. A name with no stored agent is dropped
+// with a warning instead of failing the whole governance sync on the grant table's foreign key.
+func grantableAgentGrants(ctx context.Context, store configstore.ConfigStore, grants []configstoreTables.TableVirtualKeyAgentGrant, vkID, vkName string) ([]configstoreTables.TableVirtualKeyAgentGrant, error) {
+	ids, err := store.GetAgentIDsByName(ctx, configstoreTables.AgentGrantNames(grants))
 	if err != nil {
 		return nil, err
 	}
-	stored := make(map[string]bool, len(registrations))
-	for _, r := range registrations {
-		stored[r.Name] = true
-	}
-	out := make([]string, 0, len(grants))
+	out := make([]configstoreTables.TableVirtualKeyAgentGrant, 0, len(grants))
 	seen := make(map[string]bool, len(grants))
 	for _, g := range grants {
 		if seen[g.AgentName] {
 			continue
 		}
 		seen[g.AgentName] = true
-		if !stored[g.AgentName] {
+		id, ok := ids[g.AgentName]
+		if !ok {
 			logger.Warn("virtual key %s (%s): agent_grants names agent %q, which is not stored yet; skipping that grant (declare it as agents[].virtual_key_ids instead)", vkID, vkName, g.AgentName)
 			continue
 		}
-		out = append(out, g.AgentName)
+		out = append(out, configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: vkID, AgentID: id})
 	}
 	return out, nil
 }

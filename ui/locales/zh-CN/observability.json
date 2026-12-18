@@ -1506,6 +1506,7 @@
 			"newAgent": "新建代理",
 			"subtitle": "注册 A2A 代理，并配置 Bifrost 连接它的方式。",
 			"name": "名称",
+			"renameWarning": "保存后，此代理的地址将变为 /agents/a2a/{{name}}。调用方必须使用新地址；/agents/a2a/{{previous}} 将无法再使用。",
 			"grpcUnavailableTitle": "此名称无法使用 gRPC",
 			"grpcUnavailableBody": "gRPC 按 DNS 标签路由，而 DNS 标签最长为 63 个字符。JSON-RPC 和 REST 仍可正常使用。",
 			"cardUrl": "代理卡片 URL",

@@ -189,7 +189,7 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 		set.Agents = make([]string, 0, len(t.AgentGrants))
 	}
 	for _, a := range t.AgentGrants {
-		set.Agents = append(set.Agents, a.AgentName)
+		set.Agents = append(set.Agents, a.AgentID)
 	}
 	if t.RelayConfigs != nil {
 		set.Relays = tables.RelayGrantPermits(t.RelayConfigs)

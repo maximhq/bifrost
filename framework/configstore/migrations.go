@@ -644,6 +644,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_coreweave_forge_key_config_column"}, run: migrationAddCoreWeaveForgeKeyConfigColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 	{IDs: []string{"relays_keyed_by_id"}, run: migrationRelaysKeyedByID},
+	{IDs: []string{"agents_keyed_by_id"}, run: migrationAgentsKeyedByID},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1597,6 +1598,54 @@ func migrationRelaysKeyedByID(ctx context.Context, db *gorm.DB, logger schemas.L
 			},
 			Rollback: func(*gorm.DB) error {
 				return fmt.Errorf("%s is non-rollbackable: older binaries name relays by name in routes, grants and relay jobs", migrationName)
+			},
+		})
+	})
+}
+
+// migrationAgentsKeyedByID keys agent registrations by ID: every registration gets a UUID, which
+// becomes the primary key of config_agent_registrations while the name stays a unique column that
+// can change; a virtual key's agent grants are keyed by (virtual_key_id, agent_id) without the
+// agent's name, push configurations by (agent_id, task_id, config_id), and push deliveries name
+// their agent by ID. With the ID, a rename moves nothing, and an agent registered again under a
+// deleted one's name reaches none of the old one's grants or push configurations. A row naming an
+// agent that no longer exists is dropped and logged. Rebuilding config_agent_registrations drops it
+// while its children still reference it, so on SQLite the migration runs with foreign keys off.
+// Older binaries cannot read the moved tables.
+func migrationAgentsKeyedByID(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "agents_keyed_by_id"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return withoutSQLiteForeignKeys(db, func() error {
+		return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+			ID: migrationName,
+			Migrate: func(tx *gorm.DB) error {
+				tx = tx.WithContext(ctx)
+				if err := setMigrationLockTimeout(tx); err != nil {
+					return err
+				}
+				ids, err := migrator.KeyByUUID(tx, logger, &tables.TableAgentRegistration{}, "ID", "name")
+				if err != nil {
+					return fmt.Errorf("key agent registrations by id: %w", err)
+				}
+				rebuilt, err := migrator.RekeyByParentID(tx, logger, &tables.TableVirtualKeyAgentGrant{}, "agent_name", "agent_id", ids)
+				if err != nil {
+					return err
+				}
+				// The key's has-many foreign key went with the rebuilt grants table.
+				if rebuilt && !tx.Migrator().HasConstraint(&tables.TableVirtualKey{}, "AgentGrants") {
+					if err := tx.Migrator().CreateConstraint(&tables.TableVirtualKey{}, "AgentGrants"); err != nil {
+						return fmt.Errorf("constrain virtual key agent grants to their key: %w", err)
+					}
+				}
+				if _, err := migrator.RekeyByParentID(tx, logger, &tables.TableAgentPushConfig{}, "agent_name", "agent_id", ids); err != nil {
+					return err
+				}
+				_, err = migrator.RekeyByParentID(tx, logger, &tables.TableAgentPushDelivery{}, "agent_name", "agent_id", ids)
+				return err
+			},
+			Rollback: func(*gorm.DB) error {
+				return fmt.Errorf("%s is non-rollbackable: older binaries name agents by name in grants, push configurations and push deliveries", migrationName)
 			},
 		})
 	})

@@ -6896,7 +6896,7 @@ func populateLegacyAgentPushTable(t *testing.T, db *gorm.DB) []agentPushRowSnaps
 		require.NoError(t, db.Exec("ALTER TABLE config_agent_push_configs DROP COLUMN secret_storage").Error)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url, created_at, updated_at) VALUES (?, ?, ?, ?)", "fixture", "https://example.com/card", now, now).Error)
+	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (id, name, agent_card_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", "fixture", "fixture", "https://example.com/card", now, now).Error)
 	shapes := []struct {
 		configID    string
 		token       any
@@ -6912,7 +6912,7 @@ func populateLegacyAgentPushTable(t *testing.T, db *gorm.DB) []agentPushRowSnaps
 		{"empty", "", "", "plain_text"},
 		{"null", nil, nil, "plain_text"},
 	}
-	insert := "INSERT INTO config_agent_push_configs (agent_name, task_id, config_id, url, token, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	insert := "INSERT INTO config_agent_push_configs (agent_id, task_id, config_id, url, token, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	for _, shape := range shapes {
 		require.NoError(t, db.Exec(insert, "fixture", "task", shape.configID, "https://client.example/callback", shape.token, shape.credentials, "hash-"+shape.configID, shape.encryption, now, now).Error)
 	}

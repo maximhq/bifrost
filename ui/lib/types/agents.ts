@@ -102,7 +102,11 @@ export interface InspectAgentCardResponse {
 	warnings?: string[];
 }
 
+/** An agent as the API returns it: saved, so it always carries its ID. */
 export interface AgentRegistrationView {
+	/** The stable ID management routes and grants use; the server assigns it at create. */
+	id: string;
+	/** Unique and renamable; callers reach the agent at /agents/a2a/{name}. */
 	name: string;
 	agent_card_url: string;
 	enabled: boolean;
@@ -117,7 +121,9 @@ export interface AgentRegistrationView {
 	updated_at: string;
 }
 
+/** One stored push configuration, naming its agent by ID and by the agent's current name. */
 export interface AgentPushConfigView {
+	agent_id: string;
 	agent_name: string;
 	tenant?: string;
 	task_id: string;
@@ -128,7 +134,7 @@ export interface AgentPushConfigView {
 }
 
 export interface AgentPushConfigFilters {
-	agent_names?: string[];
+	agent_ids?: string[];
 	task_id?: string;
 	config_id?: string;
 	url?: string;
@@ -136,9 +142,15 @@ export interface AgentPushConfigFilters {
 	offset: number;
 }
 
+/** An agent the push configuration filter offers: its ID, which the filter sends, and its current name. */
+export interface AgentPushConfigAgent {
+	id: string;
+	name: string;
+}
+
 export interface GetAgentPushConfigsResponse {
 	push_configs: AgentPushConfigView[];
-	agent_names: string[];
+	agents: AgentPushConfigAgent[];
 	count: number;
 	total_count: number;
 	limit: number;
@@ -164,8 +176,16 @@ export interface CreateAgentRequest {
 }
 
 // PUT is a full replacement. Every field, including empty collections, must be
-// sent or the stored value is removed.
-export type UpdateAgentRequest = Omit<CreateAgentRequest, "name" | "enabled"> & {
+// sent or the stored value is removed. A name that differs from the stored one
+// renames the agent; its ID stays.
+/** An update replaces the whole registration; an omitted `name` keeps the stored one. */
+export type UpdateAgentRequest = Omit<CreateAgentRequest, "enabled" | "name"> & {
+	name?: string;
 	agent_card_url: string;
 	enabled: boolean;
 };
+
+/** One holder's grant to call a registered agent, naming the agent by ID. */
+export interface AgentGrant {
+	agent_id: string;
+}

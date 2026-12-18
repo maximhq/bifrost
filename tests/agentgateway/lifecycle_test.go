@@ -72,13 +72,14 @@ func TestLifecycle(t *testing.T) {
 	t.Cleanup(func() { _ = sink.Close() })
 
 	agent := fmt.Sprintf("lifecycle-fixture-%d", time.Now().UnixNano())
-	if err := gw.RegisterAgent(ctx, agent, fx.CardURL, true); err != nil {
+	agentID, err := gw.RegisterAgent(ctx, agent, fx.CardURL, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := gw.DeleteAgent(c, agent); err != nil {
+		if err := gw.DeleteAgent(c, agentID); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})
@@ -181,13 +182,14 @@ func TestPushCallbackSecretsAreDeliveredLiterally(t *testing.T) {
 	callbackURL := "http://" + net.JoinHostPort(host, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)) + "/callback"
 
 	agentName := fmt.Sprintf("push-secret-fixture-%d", time.Now().UnixNano())
-	if err := gw.RegisterAgent(ctx, agentName, fx.CardURL, true); err != nil {
+	agentID, err := gw.RegisterAgent(ctx, agentName, fx.CardURL, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := gw.DeleteAgent(c, agentName); err != nil {
+		if err := gw.DeleteAgent(c, agentID); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})

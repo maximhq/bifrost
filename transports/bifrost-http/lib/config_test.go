@@ -1349,7 +1349,8 @@ func (m *MockConfigStore) GetVirtualKey(ctx context.Context, id string) (*tables
 	return nil, nil
 }
 
-func (m *MockConfigStore) ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error {
+// ReplaceVirtualKeyAgentGrants accepts every replacement.
+func (m *MockConfigStore) ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyAgentGrant, tx ...*gorm.DB) error {
 	return nil
 }
 
@@ -1365,12 +1366,13 @@ func (m *MockConfigStore) ListAgentRegistrations(ctx context.Context) ([]schemas
 	return nil, nil
 }
 
-func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error) {
+// GetAgentRegistration finds no registration.
+func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, id string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 
 // DeleteAgentRegistration accepts every delete.
-func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
+func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, id string) error {
 	return nil
 }
 
@@ -1383,24 +1385,28 @@ func (m *MockConfigStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig
 	return func(context.Context) error { return nil }, nil
 }
 
-func (m *MockConfigStore) BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
+// BindAgentPushConfigTask accepts every bind.
+func (m *MockConfigStore) BindAgentPushConfigTask(ctx context.Context, agentID, ingressTokenHash, pendingTaskID, taskID string) error {
 	return nil
 }
 
-func (m *MockConfigStore) GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+// GetAgentPushConfig finds no configuration.
+func (m *MockConfigStore) GetAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
 // GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
-func (m *MockConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+func (m *MockConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
-func (m *MockConfigStore) GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
+// GetAgentPushConfigByIngressTokenHash finds no configuration.
+func (m *MockConfigStore) GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentID, hash string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
-func (m *MockConfigStore) ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error) {
+// ListAgentPushConfigs lists no configuration.
+func (m *MockConfigStore) ListAgentPushConfigs(ctx context.Context, agentID, taskID string) ([]schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
@@ -1408,15 +1414,18 @@ func (m *MockConfigStore) ListAgentPushConfigsPaginated(ctx context.Context, que
 	return nil, 0, nil
 }
 
-func (m *MockConfigStore) ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error) {
+// ListAgentPushConfigAgentIDs lists no agent.
+func (m *MockConfigStore) ListAgentPushConfigAgentIDs(ctx context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (m *MockConfigStore) DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
+// DeleteAgentPushConfig finds no configuration to delete.
+func (m *MockConfigStore) DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error) {
 	return false, nil
 }
 
-func (m *MockConfigStore) DeletePendingAgentPushConfig(ctx context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error) {
+// DeletePendingAgentPushConfig finds no configuration to delete.
+func (m *MockConfigStore) DeletePendingAgentPushConfig(ctx context.Context, agentID, ingressTokenHash, pendingTaskID string) (bool, error) {
 	return false, nil
 }
 
@@ -24136,6 +24145,17 @@ func agentNamesInStore(t *testing.T, store configstore.ConfigStore) map[string]s
 	return names
 }
 
+// storedAgentNamed reads the stored registration named name, failing the test when there is none.
+func storedAgentNamed(t *testing.T, store configstore.ConfigStore, name string) *schemas.AgentRegistration {
+	t.Helper()
+	ids, err := store.GetAgentIDsByName(context.Background(), []string{name})
+	require.NoError(t, err)
+	require.Contains(t, ids, name, "agent %q is stored", name)
+	registration, err := store.GetAgentRegistration(context.Background(), ids[name])
+	require.NoError(t, err)
+	return registration
+}
+
 // apiCreatedAgent simulates an API-created registration: written through the
 // same store CRUD the manager uses, with no ConfigHash.
 func apiCreatedAgent(t *testing.T, store configstore.ConfigStore, name string) {
@@ -24165,16 +24185,14 @@ func TestLoadAgentsConfigMerge(t *testing.T) {
 	assert.Contains(t, names, "from-file")
 
 	// Enabled defaults to true when omitted, and the file hash is checkpointed.
-	created, err := store.GetAgentRegistration(context.Background(), "from-file")
-	require.NoError(t, err)
+	created := storedAgentNamed(t, store, "from-file")
 	assert.True(t, created.Enabled)
 	assert.NotEmpty(t, created.ConfigHash)
 
 	// An unchanged file is a no-op (hash match): the row is not rewritten.
 	firstUpdatedAt := created.UpdatedAt
 	loadAgentsConfig(context.Background(), config, configData)
-	unchanged, err := store.GetAgentRegistration(context.Background(), "from-file")
-	require.NoError(t, err)
+	unchanged := storedAgentNamed(t, store, "from-file")
 	assert.Equal(t, firstUpdatedAt, unchanged.UpdatedAt, "a hash match must not rewrite the row")
 
 	// A registration created outside the file survives a merge reload.
@@ -24192,6 +24210,7 @@ func TestLoadAgentsConfigMerge(t *testing.T) {
 	require.Len(t, names, 2)
 	assert.Equal(t, "https://example.com/card2", names["from-file"])
 	assert.Contains(t, names, "from-api")
+	assert.Equal(t, created.ID, storedAgentNamed(t, store, "from-file").ID, "the update keeps the agent's ID")
 }
 
 func TestLoadAgentsConfigDuplicateNamesAreSkipped(t *testing.T) {
@@ -24216,8 +24235,7 @@ func TestLoadAgentsConfigDuplicateNamesAreSkipped(t *testing.T) {
 			}`, source))
 			loadAgentsConfig(context.Background(), config, configData)
 
-			registration, err := store.GetAgentRegistration(context.Background(), "duplicate")
-			require.NoError(t, err)
+			registration := storedAgentNamed(t, store, "duplicate")
 			assert.Equal(t, "https://example.com/duplicate", registration.AgentCardURL)
 			assert.False(t, registration.AllowByDefault)
 		})
@@ -24322,8 +24340,7 @@ func TestLoadAgentsConfigSecretRefsAndGrants(t *testing.T) {
 	require.Len(t, names, 1)
 	assert.Contains(t, names, "granted")
 
-	granted, err := store.GetAgentRegistration(context.Background(), "granted")
-	require.NoError(t, err)
+	granted := storedAgentNamed(t, store, "granted")
 	assert.Equal(t, []string{"vk-1"}, granted.VirtualKeyIDs, "grant rows follow the API create path")
 
 	header := granted.DiscoveryAuth.Headers["Authorization"]
@@ -28948,6 +28965,33 @@ func TestAgentGrantsFromConfigFile_NewKeyUnknownAgent(t *testing.T) {
 		require.NoError(t, err, "virtual key %s is stored", id)
 		assert.Empty(t, vk.AgentGrants)
 	}
+}
+
+// TestAgentGrantsFromConfigFile_ResolveTheAgentNameToItsID checks that a new key's agent_grants in
+// config.json, which name each agent by agent_name, are stored naming the agent by its ID, and that
+// a name no stored agent has is skipped while the key and its other grants are kept.
+func TestAgentGrantsFromConfigFile_ResolveTheAgentNameToItsID(t *testing.T) {
+	initTestLogger()
+	dir := t.TempDir()
+	agents := `"agents": [{"name": "travel-planner", "agent_card_url": "https://planner.example/.well-known/agent-card.json"}],`
+	loadRelayGrantsConfig(t, dir, "", agents, `[]`)
+	loadRelayGrantsConfig(t, dir, "", agents,
+		`[{"id": "vk-agents", "name": "vk-agents", "value": "sk-bf-agents", "agent_grants": [{"agent_name": "travel-planner"}, {"agent_name": "no-such-agent"}]}]`)
+	ctx := context.Background()
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	ids, err := config.ConfigStore.GetAgentIDsByName(ctx, []string{"travel-planner"})
+	require.NoError(t, err)
+	require.Contains(t, ids, "travel-planner", "fixture check: the agent is stored")
+	require.NotEqual(t, "travel-planner", ids["travel-planner"], "fixture check: the agent's ID is not its name")
+	vk, err := config.ConfigStore.GetVirtualKey(ctx, "vk-agents")
+	require.NoError(t, err)
+	require.Len(t, vk.AgentGrants, 1, "the grant naming no stored agent is skipped")
+	assert.Equal(t, ids["travel-planner"], vk.AgentGrants[0].AgentID, "the grant names the agent by its ID")
+	reg, err := config.ConfigStore.GetAgentRegistration(ctx, ids["travel-planner"])
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vk-agents"}, reg.VirtualKeyIDs)
 }
 
 func TestNormalizeUsageEstimationTokenizers(t *testing.T) {

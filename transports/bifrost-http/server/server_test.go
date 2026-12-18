@@ -4531,8 +4531,9 @@ func agentFailedBuildCase(t *testing.T) failedBuildCase {
 	second, _ := agentUpstream(t, "second-upstream")
 	status, body := agentRoute(server, fasthttp.MethodPost, "/api/agents", `{"name":"alpha","agent_card_url":`+strconv.Quote(first)+`}`)
 	require.Equal(t, fasthttp.StatusCreated, status, body)
+	alpha := storedAgentID(t, config, "alpha")
 	store := func(auth *schemas.UpstreamAuth) {
-		reg, err := config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+		reg, err := config.ConfigStore.GetAgentRegistration(ctx, alpha)
 		require.NoError(t, err)
 		reg.AgentCardURL, reg.DiscoveryAuth = second, auth
 		require.NoError(t, config.ConfigStore.UpdateAgentRegistration(ctx, reg))
@@ -4540,14 +4541,14 @@ func agentFailedBuildCase(t *testing.T) failedBuildCase {
 	return failedBuildCase{
 		change: func() error {
 			store(&schemas.UpstreamAuth{Type: "unsupported"})
-			return server.ReloadAgentRegistration(ctx, "alpha")
+			return server.ReloadAgentRegistration(ctx, alpha)
 		},
 		repair: func() error {
 			store(nil)
-			return server.ReloadAgentRegistration(ctx, "alpha")
+			return server.ReloadAgentRegistration(ctx, alpha)
 		},
 		serving: func() string {
-			card, ok := servedCardName(t, server, "alpha")
+			card, ok := servedCardName(t, server, alpha)
 			require.True(t, ok, "a runtime serves the agent")
 			switch {
 			case strings.Contains(card, "first-upstream"):
@@ -4558,7 +4559,7 @@ func agentFailedBuildCase(t *testing.T) failedBuildCase {
 			return card
 		},
 		recorded: func() string {
-			record, ok := config.LiveStore.Collections.Agents.Get("alpha")
+			record, ok := config.LiveStore.Collections.Agents.Get(alpha)
 			require.True(t, ok, "memory holds the agent")
 			return firstOrSecond(record.AgentCardURL, first, second)
 		},

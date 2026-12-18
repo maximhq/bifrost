@@ -40,7 +40,7 @@ func TestAgentDisabledWhileItsRecordIsStaleKeepsServing(t *testing.T) {
 	// The plugin gate admits the key, as governance does while the agent's record reads enabled.
 	pipeline := &grantPlugin{granted: map[string]bool{"sk-bf-one": true}}
 	manager := newAgentTestClient(t, config, schemas.AgentsConfig{PrivateAllowlist: func() []string { return []string{"127.0.0.1"} }, ExternalURL: func() string { return "http://gateway" }}, pipeline)
-	_, err := registerTestAgent(config, manager, "alpha", cardURL, agentRegistrationFields{CredentialOrigins: []string{"http://unused"}})
+	alpha, err := registerTestAgent(config, manager, "alpha", cardURL, agentRegistrationFields{CredentialOrigins: []string{"http://unused"}})
 	require.NoError(t, err)
 
 	stale := &liveAgentManager{config: config, runtime: manager, err: &lib.SavedNotAppliedError{Err: errors.New("re-read failed")}}
@@ -71,19 +71,19 @@ func TestAgentDisabledWhileItsRecordIsStaleKeepsServing(t *testing.T) {
 	}
 	require.Equal(t, fasthttp.StatusOK, call(), "the enabled agent answers a granted key")
 
-	update := agentRequest("alpha", `{"agent_card_url":`+strconv.Quote(cardURL)+`,"enabled":false,"credential_origins":["http://unused"]}`)
+	update := agentRequest(alpha.ID, `{"agent_card_url":`+strconv.Quote(cardURL)+`,"enabled":false,"credential_origins":["http://unused"]}`)
 	h.update(update)
 	require.Equal(t, fasthttp.StatusInternalServerError, update.Response.StatusCode(), string(update.Response.Body()))
 	require.Contains(t, string(update.Response.Body()), "Agent updated in database but failed to reload in-memory state")
-	stored, err := config.ConfigStore.GetAgentRegistration(ctx, "alpha")
+	stored, err := config.ConfigStore.GetAgentRegistration(ctx, alpha.ID)
 	require.NoError(t, err)
 	require.False(t, stored.Enabled, "the disable is saved")
-	record, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	record, ok := config.LiveStore.Collections.Agents.Get(alpha.ID)
 	require.True(t, ok)
 	require.True(t, record.Enabled, "the record governance reads still says enabled")
 	require.Equal(t, fasthttp.StatusOK, call(), "the runtime serves as its record says until a reload succeeds")
 
 	stale.err = nil
-	require.NoError(t, stale.ReloadAgentRegistration(ctx, "alpha"))
+	require.NoError(t, stale.ReloadAgentRegistration(ctx, alpha.ID))
 	require.Equal(t, fasthttp.StatusNotFound, call(), "a successful reload retires the disabled agent")
 }

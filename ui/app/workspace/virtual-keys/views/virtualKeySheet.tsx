@@ -59,6 +59,7 @@ import {
 } from "@/lib/store";
 import { AgentGrantsEditor } from "@/components/agents/agentGrantsEditor";
 import { RelayGrantsEditor } from "@/components/relays/relayGrantsEditor";
+import { agentGrantIds, agentGrantsPayload } from "@/lib/utils/agentGrants";
 import { relayGrantsFormValue, relayGrantsPayload } from "@/lib/utils/relayGrants";
 import { VirtualMcpAssignmentsEditor } from "@/components/mcp/virtualMcpAssignmentsEditor";
 import {
@@ -189,6 +190,7 @@ const formSchema = z
 		// When true, all providers are allowed; providerConfigs remain optional per-provider overrides.
 		allowAllProviders: z.boolean(),
 		mcpConfigs: z.array(mcpConfigSchema).optional(),
+		// Agent access: the agents granted, by ID.
 		agentGrants: z.array(z.string()).optional(),
 		// Relay access: the relays granted, by ID, each with every route or chosen route IDs.
 		relayGrants: z.array(z.object({ relay_id: z.string(), routes: z.array(z.string()).optional() })).optional(),
@@ -610,7 +612,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					})),
 				})) || [],
 			allowAllProviders: virtualKey?.allow_all_providers ?? false,
-			agentGrants: virtualKey?.agent_grants?.map((grant) => grant.agent_name) || [],
+			agentGrants: agentGrantIds(virtualKey?.agent_grants),
 			relayGrants: relayGrantsFormValue(virtualKey?.relay_configs),
 			mcpConfigs:
 				virtualKey?.mcp_configs?.map((config) => ({
@@ -1234,9 +1236,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					storedOverride: virtualKey.delete_after_expire,
 				});
 				const deleteAfterExpirePayload = deleteAfterExpire !== undefined ? { delete_after_expire: deleteAfterExpire } : {};
-				const agentGrantsPayload = form.formState.dirtyFields.agentGrants
-					? { agent_grants: (data.agentGrants ?? []).map((agent_name) => ({ agent_name })) }
-					: {};
+				const agentGrantsUpdate = form.formState.dirtyFields.agentGrants ? { agent_grants: agentGrantsPayload(data.agentGrants) } : {};
 				const relayGrantsUpdate = form.formState.dirtyFields.relayGrants ? { relay_configs: relayGrantsPayload(data.relayGrants) } : {};
 
 				const updateData: UpdateVirtualKeyRequest = {
@@ -1254,7 +1254,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					// null clears the key back to inheriting the client setting; the server keeps omitted and
 					// null apart, so this is always sent.
 					disable_content_logging: contentLoggingValue(data.contentLogging),
-					...agentGrantsPayload,
+					...agentGrantsUpdate,
 					...relayGrantsUpdate,
 					// Sent only when edited, since it replaces the stored metadata as a whole ({} clears it);
 					// an untouched form copy may be older than what is stored now.
@@ -1343,7 +1343,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					description: data.description || undefined,
 					provider_configs: normalizedProviderConfigs,
 					mcp_configs: data.mcpConfigs,
-					agent_grants: (data.agentGrants ?? []).map((agent_name) => ({ agent_name })),
+					agent_grants: agentGrantsPayload(data.agentGrants),
 					relay_configs: relayGrantsPayload(data.relayGrants),
 					team_id: ownerIdFor("team", data.teamId),
 					customer_id: ownerIdFor("customer", data.customerId),

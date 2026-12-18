@@ -295,14 +295,14 @@ type runtimeAgent struct {
 	refreshing   bool
 }
 
-// runtimeRegistry is the lookup table from agent name to serving state. It exists
+// runtimeRegistry is the lookup table from agent ID to serving state. It exists
 // so protocol traffic never queries the database and so a single registration can
 // be replaced without disturbing others.
 // It supports O(1) targeted replacement without cloning all registrations.
 // Entries are immutable after publication, so readers can safely retain a loaded pointer.
 type runtimeRegistry struct{ entries sync.Map }
 
-// load returns the published runtime for an agent name, if it is enabled and present.
+// load returns the published runtime for an agent ID, if it is enabled and present.
 func (r *runtimeRegistry) load(id string) (*runtimeAgent, bool) {
 	value, ok := r.entries.Load(id)
 	if !ok {
@@ -543,21 +543,21 @@ func NewManager(account schemas.Account, logger schemas.Logger, externalURL stri
 // being served.
 func (m *Manager) Reload() error {
 	m.mutations.Lock()
-	names, err := m.account.GetConfiguredAgents()
+	ids, err := m.account.GetConfiguredAgents()
 	if err != nil {
 		m.mutations.Unlock()
 		return err
 	}
-	ready := make(map[string]*runtimeAgent, len(names))
-	for _, name := range names {
-		if reg := m.registration(name); reg != nil && reg.Enabled {
+	ready := make(map[string]*runtimeAgent, len(ids))
+	for _, id := range ids {
+		if reg := m.registration(id); reg != nil && reg.Enabled {
 			if err := ValidateRegistration(reg); err != nil {
 				if m.logger != nil {
-					m.logger.Error("agent %s is not served: %v", name, err)
+					m.logger.Error("agent %s is not served: %v", reg.Name, err)
 				}
 				continue
 			}
-			ready[name] = m.buildRuntime(reg)
+			ready[id] = m.buildRuntime(reg)
 		}
 	}
 	old := make([]*runtimeAgent, 0)
@@ -577,33 +577,34 @@ func (m *Manager) Reload() error {
 }
 
 // ReloadRegistration rebuilds one runtime from the registration the account
-// serves for name, once the caller has brought a changed registration into the
-// account. A disabled registration, or a name the account serves none for, is
+// serves for the agent with ID id, once the caller has brought a changed
+// registration into the account; a renamed agent is rebuilt under its new name.
+// A disabled registration, or an ID the account serves none for, is
 // unpublished. An enabled registration is checked with ValidateRegistration
 // first, as a write checks it before storing it: one that fails keeps the
 // previous runtime serving, unchanged, and its error is returned. In-flight
 // requests drain on the old runtime before it closes.
-func (m *Manager) ReloadRegistration(name string) error {
+func (m *Manager) ReloadRegistration(id string) error {
 	m.mutations.Lock()
-	old, _ := m.runtimes.load(name)
-	if reg := m.registration(name); reg != nil && reg.Enabled {
+	old, _ := m.runtimes.load(id)
+	if reg := m.registration(id); reg != nil && reg.Enabled {
 		if err := ValidateRegistration(reg); err != nil {
 			m.mutations.Unlock()
 			return err
 		}
-		m.runtimes.store(name, m.buildRuntime(reg))
+		m.runtimes.store(id, m.buildRuntime(reg))
 	} else {
-		m.runtimes.delete(name)
+		m.runtimes.delete(id)
 	}
 	m.mutations.Unlock()
 	m.closeInBackground(old)
 	return nil
 }
 
-// registration returns the registration the account serves for name, as the
-// account holds it, or nil when it serves none.
-func (m *Manager) registration(name string) *schemas.AgentRegistration {
-	reg, err := m.account.GetConfigForAgent(name)
+// registration returns the registration the account serves for the agent with
+// ID id, as the account holds it, or nil when it serves none.
+func (m *Manager) registration(id string) *schemas.AgentRegistration {
+	reg, err := m.account.GetConfigForAgent(id)
 	if err != nil {
 		return nil
 	}
@@ -824,9 +825,10 @@ func populateOAuthInspection(target *InspectedSecurityScheme, flows a2a.OAuthFlo
 // requestOrigin lets the advertised gateway URL match the host the client reached;
 // an empty value falls back to the configured external URL. The returned handler
 // is bound to the runtime's lifetime: a closed runtime yields 404, and an
-// unreachable upstream card yields 502 instead of a stale card.
-func (m *Manager) CardHandler(name, requestOrigin string) (http.Handler, bool) {
-	r, ok := m.runtimes.load(name)
+// unreachable upstream card yields 502 instead of a stale card. The agent is named
+// by its ID; the card advertises the URLs of the name its registration carries.
+func (m *Manager) CardHandler(id, requestOrigin string) (http.Handler, bool) {
+	r, ok := m.runtimes.load(id)
 	if !ok {
 		return nil, false
 	}
@@ -852,7 +854,8 @@ func (m *Manager) CardHandler(name, requestOrigin string) (http.Handler, bool) {
 
 		envelope := &schemas.BifrostA2ARequest{
 			RequestType: schemas.A2ARequestTypeGetAgentCard,
-			AgentName:   name,
+			AgentID:     r.reg.ID,
+			AgentName:   r.reg.Name,
 		}
 		start := time.Now()
 		gateCtx := gateContext(ctx)
@@ -863,7 +866,7 @@ func (m *Manager) CardHandler(name, requestOrigin string) (http.Handler, bool) {
 				opErr = err
 				return nil, err
 			}
-			card, err = gatewayCardWithExtensions(card, externalURL, name, m.authPolicy, m.pushEnabled(), m.grpcInterfaceURL(name))
+			card, err = gatewayCardWithExtensions(card, externalURL, r.reg.Name, m.authPolicy, m.pushEnabled(), m.grpcInterfaceURL(r.reg.Name))
 			if err != nil {
 				opErr = err
 				return nil, err
@@ -919,9 +922,9 @@ func (m *Manager) CardHandler(name, requestOrigin string) (http.Handler, bool) {
 // binding it is built once per registration and shares the exact same
 // RequestHandler, so both bindings observe identical forwarding, plugin-gate and
 // leasing semantics. Its routes are relative to the agent's REST mount point, so
-// the caller must strip that prefix before serving.
-func (m *Manager) RESTHandler(name string) (http.Handler, bool) {
-	r, ok := m.runtimes.load(name)
+// the caller must strip that prefix before serving. The agent is named by its ID.
+func (m *Manager) RESTHandler(id string) (http.Handler, bool) {
+	r, ok := m.runtimes.load(id)
 	if !ok {
 		return nil, false
 	}
@@ -930,9 +933,10 @@ func (m *Manager) RESTHandler(name string) (http.Handler, bool) {
 
 // A2ARequestHandler returns the shared a2asrv.RequestHandler for an agent, so a
 // transport-owned binding (gRPC) observes the exact same forwarding, plugin-gate
-// and leasing semantics as the JSON-RPC and HTTP+JSON bindings built here.
-func (m *Manager) A2ARequestHandler(name string) (a2asrv.RequestHandler, bool) {
-	r, ok := m.runtimes.load(name)
+// and leasing semantics as the JSON-RPC and HTTP+JSON bindings built here. The
+// agent is named by its ID.
+func (m *Manager) A2ARequestHandler(id string) (a2asrv.RequestHandler, bool) {
+	r, ok := m.runtimes.load(id)
 	if !ok {
 		return nil, false
 	}
@@ -941,9 +945,10 @@ func (m *Manager) A2ARequestHandler(name string) (a2asrv.RequestHandler, bool) {
 
 // ProtocolHandler returns the SDK JSON-RPC handler for an agent. One handler is
 // built per registration and shared by all callers, so no per-virtual-key
-// protocol server is created; authorization happens before dispatch.
-func (m *Manager) ProtocolHandler(name string) (http.Handler, bool) {
-	r, ok := m.runtimes.load(name)
+// protocol server is created; authorization happens before dispatch. The agent is
+// named by its ID.
+func (m *Manager) ProtocolHandler(id string) (http.Handler, bool) {
+	r, ok := m.runtimes.load(id)
 	if !ok {
 		return nil, false
 	}
@@ -2863,10 +2868,10 @@ func describeA2AEvent(envelope *schemas.BifrostA2ARequest, sequence int64, event
 }
 
 // envelope builds the plugin-facing request for one protocol operation. The
-// agent name is always stamped because it is the resource key authorization is
-// decided against.
+// agent's ID is always stamped because it is the resource key authorization is
+// decided against, and its name because logs record it.
 func (h *proxyRequestHandler) envelope(requestType schemas.A2ARequestType) *schemas.BifrostA2ARequest {
-	return &schemas.BifrostA2ARequest{RequestType: requestType, AgentName: h.reg.Name}
+	return &schemas.BifrostA2ARequest{RequestType: requestType, AgentID: h.reg.ID, AgentName: h.reg.Name}
 }
 
 func marshalA2APayload(value any) *string {

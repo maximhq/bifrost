@@ -28,7 +28,8 @@ type GrantSet struct {
 	MCP []MCPGrant
 	// VirtualMCPIDs are the virtual MCPs assigned to the owner, ascending.
 	VirtualMCPIDs []uint
-	Agents        []string
+	// Agents are the IDs of the agent registrations the owner is granted.
+	Agents []string
 	// Relays are the owner's relay grants, each with the routes it allows.
 	Relays []schemas.RelayPermit
 }
@@ -111,7 +112,7 @@ func GrantedMCPClients(g *GrantSet) []string {
 	return out
 }
 
-// GrantedAgents lists the agents g grants, by name.
+// GrantedAgents lists the agents g grants, by ID.
 func GrantedAgents(g *GrantSet) []string {
 	if g == nil {
 		return nil

@@ -321,8 +321,9 @@ func TestAgentGatewayInspectRouteUsesAdminMiddlewareAndNormalizesSecurity(t *tes
 }
 
 // TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials checks that
-// only the route naming a saved agent swaps masked placeholders for the stored
-// credentials, so the nameless route used before an agent exists never does, and
+// only the route naming a saved agent by ID swaps masked placeholders for the
+// stored credentials, so the route without an ID used before an agent exists
+// never does, and
 // that the card URL is checked before the saved agent is read, so a bad URL answers
 // 400 whether the agent is missing or its read fails.
 func TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials(t *testing.T) {
@@ -339,11 +340,12 @@ func TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials(t *testing.
 	cardURL := upstream.URL + a2asrv.WellKnownAgentCardPath
 	config := agentTestConfig(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}))
 	store := config.ConfigStore
-	require.NoError(t, store.CreateAgentRegistration(context.Background(), &schemas.AgentRegistration{
+	saved := &schemas.AgentRegistration{
 		Name:          "saved",
 		AgentCardURL:  cardURL,
 		DiscoveryAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("stored-key")}},
-	}))
+	}
+	require.NoError(t, store.CreateAgentRegistration(context.Background(), saved))
 	manager := newAgentTestRuntime(t, config)
 	h, err := NewAgentGatewayHandler(&liveAgentManager{config: config, runtime: manager}, config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
@@ -367,25 +369,25 @@ func TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials(t *testing.
 		return resp
 	}
 
-	resp := inspect("/api/agents/saved/inspect")
+	resp := inspect("/api/agents/" + saved.ID + "/inspect")
 	require.Equal(t, fasthttp.StatusOK, resp.StatusCode(), string(resp.Body()))
 	var response agent.InspectResponse
 	require.NoError(t, json.Unmarshal(resp.Body(), &response))
 	require.Equal(t, "saved-fixture", response.Name)
 
 	resp = inspect("/api/agents/inspect")
-	require.Equal(t, fasthttp.StatusBadRequest, resp.StatusCode(), "the nameless route sends the placeholder as submitted: %s", resp.Body())
+	require.Equal(t, fasthttp.StatusBadRequest, resp.StatusCode(), "the route without an ID sends the placeholder as submitted: %s", resp.Body())
 
 	resp = inspect("/api/agents/missing/inspect")
 	require.Equal(t, fasthttp.StatusNotFound, resp.StatusCode(), string(resp.Body()))
 
 	config.ConfigStore = agentStoreFaults{ConfigStore: store, getErr: errors.New("database unavailable")}
-	resp = inspect("/api/agents/saved/inspect")
+	resp = inspect("/api/agents/" + saved.ID + "/inspect")
 	require.Equal(t, fasthttp.StatusInternalServerError, resp.StatusCode(), string(resp.Body()))
 	require.NotContains(t, string(resp.Body()), "database unavailable", "store errors are not sent to the client")
 
 	body = `{"agent_card_url":"not-a-url"}`
-	resp = inspect("/api/agents/saved/inspect")
+	resp = inspect("/api/agents/" + saved.ID + "/inspect")
 	require.Equal(t, fasthttp.StatusBadRequest, resp.StatusCode(), "a bad URL is refused before the failing read: %s", resp.Body())
 	config.ConfigStore = store
 	resp = inspect("/api/agents/missing/inspect")
@@ -1077,7 +1079,7 @@ func TestAgentGatewayAnonymousProtocolFollowsLiveEnforcement(t *testing.T) {
 	config.Mu.Lock()
 	libtest.SaveClientSettings(t, config, func(s *configstore.ClientConfig) { s.EnforceAuthOnInference = false })
 	config.Mu.Unlock()
-	remove := agentRequest(view.Name, "")
+	remove := agentRequest(view.ID, "")
 	h.delete(remove)
 	require.Equal(t, fasthttp.StatusNoContent, remove.Response.StatusCode(), string(remove.Response.Body()))
 	_, err = client.SendMessage(context.Background(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("deleted"))})
