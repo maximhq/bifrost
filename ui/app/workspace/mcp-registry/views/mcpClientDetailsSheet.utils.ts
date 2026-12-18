@@ -48,7 +48,7 @@ export function mcpGlobalSettings(
 		// Zero tells the server to use its built-in interval.
 		toolSyncIntervalMinutes: clientConfig?.mcp_tool_sync_interval || 10,
 		maxProtocolVersion: clientConfig?.mcp_max_protocol_version || "auto",
-		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 30,
+		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 180,
 		maxInstructionsLength: clientConfig?.mcp_max_instructions_per_client || 4096,
 	};
 }
