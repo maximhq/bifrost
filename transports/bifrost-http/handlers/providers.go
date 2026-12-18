@@ -53,11 +53,11 @@ func validateProviderBaseURLShape(raw string) error {
 type ProviderManager interface {
 	// ReloadProvider makes memory and the runtime follow a provider write the handler committed: the
 	// provider is re-read with its keys, its instance is built from the record, and the catalog
-	// follows. isNew is set when the add endpoint created it, and unset when the update endpoint
-	// edited it. A failed re-read is a *lib.SavedNotAppliedError; an instance that cannot be built
-	// is a *lib.NotAppliedError, with the write in memory and the instance built before, if any,
-	// still serving. Both are saved but not applied (lib.IsSavedNotApplied).
-	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error
+	// follows, whether the write added the provider or edited it. A failed re-read is a
+	// *lib.SavedNotAppliedError; an instance that cannot be built is a *lib.NotAppliedError, with the
+	// write in memory and the instance built before, if any, still serving. Both are saved but not
+	// applied (lib.IsSavedNotApplied).
+	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error
 	// RemoveProvider makes memory and the runtime follow a provider delete the handler committed:
 	// the provider is dropped without reading the database, with the records it owns, the records
 	// that named it are re-read, and the runtime stops serving the provider. A failure means memory
@@ -68,19 +68,17 @@ type ProviderManager interface {
 	// ReloadPricing re-reads the pricing rows into the model catalog after the handler wrote them.
 	// A failure means memory did not follow the saved write.
 	ReloadPricing(ctx context.Context) error
-	// OnKeyAdded makes memory and the runtime follow a key the handler added: the key is re-read and
-	// the provider's instance rebuilt, then the catalog follows. A failed re-read is a
-	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError, both saved but not
+	// ReloadProviderKey makes memory and the runtime follow a key the handler added or updated: the
+	// key is re-read and the provider's instance rebuilt, then the catalog follows. A failed re-read
+	// is a *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError, both saved but not
 	// applied (lib.IsSavedNotApplied); any other error is the catalog's.
-	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
-	// OnKeyUpdated makes memory and the runtime follow a key the handler updated, as OnKeyAdded does.
-	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
-	// OnKeyDeleted makes memory and the runtime follow a key delete the handler committed: the key is
+	ReloadProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
+	// RemoveProviderKey makes memory and the runtime follow a key delete the handler committed: the key is
 	// dropped without reading the database, the live store re-reading the virtual keys that granted
 	// it, the provider's instance is rebuilt and the catalog follows. A failed re-read is a
 	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError; the removal stands
 	// either way.
-	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
 	// refreshed.
@@ -896,7 +894,7 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	if payload.CustomProviderConfig != nil && payload.CustomProviderConfig.IsKeyLess {
 		ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if reloadErr := h.manager.ReloadProvider(ctxWithTimeout, provider, false); reloadErr != nil {
+		if reloadErr := h.manager.ReloadProvider(ctxWithTimeout, provider); reloadErr != nil {
 			logger.Warn("ReloadProvider failed for keyless provider %s: %v", provider, reloadErr)
 			if lib.IsSavedNotApplied(reloadErr) {
 				SendReloadFailure(ctx, saved)
@@ -1856,11 +1854,10 @@ func (h *ProviderHandler) reloadProviderAfterCreate(ctx *fasthttp.RequestCtx, pr
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	return h.manager.ReloadProvider(ctxWithTimeout, provider, true)
+	return h.manager.ReloadProvider(ctxWithTimeout, provider)
 }
 
-// attemptModelDiscovery performs model discovery with timeout. It runs after an update, which edits
-// a provider the add endpoint created, so the reload is told the provider is not new.
+// attemptModelDiscovery performs model discovery with timeout after an update.
 func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider, customProviderConfig *schemas.CustomProviderConfig) error {
 	// Determine if we should attempt model discovery
 	shouldDiscoverModels := customProviderConfig == nil ||
@@ -1874,7 +1871,7 @@ func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provid
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	return h.manager.ReloadProvider(ctxWithTimeout, provider, false)
+	return h.manager.ReloadProvider(ctxWithTimeout, provider)
 }
 
 // createProviderRow writes a new provider's settings row to the config store. It writes no keys: a

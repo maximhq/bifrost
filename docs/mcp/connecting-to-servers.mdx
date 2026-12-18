@@ -1092,7 +1092,7 @@ rotated.Headers = map[string]schemas.SecretVar{
     "Authorization": *schemas.NewSecretVar("Bearer <new token>"),
 }
 account.setMCPClient(&rotated)
-err = client.UpdateMCPClientCredentials("web_search")
+err = client.ReloadMCPClientCredentials("web_search")
 
 // Remove a client, then stop serving it from the Account
 err = client.RemoveMCPClient("old_client")
