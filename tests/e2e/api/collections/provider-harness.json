@@ -354119,7 +354119,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"perplexity/sonar-bifrost-invalid-model\",\n  \"fallbacks\": [\n    \"perplexity/sonar\"\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of Nova Scotia?\"\n    }\n  ],\n  \"media_response\": {\n    \"overrides\": {\n      \"return_videos\": false\n    }\n  }\n}"
+              "raw": "{\n  \"model\": \"perplexity/sonar-bifrost-invalid-model\",\n  \"fallbacks\": [\n    \"perplexity/sonar\"\n  ],\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of Nova Scotia?\"\n    }\n  ],\n  \"media_response\": {\n    \"overrides\": {\n      \"return_videos\": false\n    }\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -354164,11 +354164,15 @@
               {
                 "key": "x-bf-send-back-raw-request",
                 "value": "true"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
               }
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"perplexity/sonar-bifrost-invalid-model\",\n  \"fallbacks\": [\n    \"perplexity/sonar\"\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of Nova Scotia?\"\n    }\n  ],\n  \"media_response\": {\n    \"overrides\": {\n      \"return_videos\": false\n    }\n  }\n}"
+              "raw": "{\n  \"model\": \"perplexity/sonar-bifrost-invalid-model\",\n  \"fallbacks\": [\n    \"perplexity/sonar\"\n  ],\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of Nova Scotia?\"\n    }\n  ],\n  \"extra_params\": {\n    \"media_response\": {\n      \"overrides\": {\n        \"return_videos\": false\n      }\n    }\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/chat/completions",
