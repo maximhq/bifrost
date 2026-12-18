@@ -196,14 +196,21 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	notInURL := map[string]string{
 		"roots_only":     "a display mode of the page (grouped), not a filter a tool sets",
 		"group_sessions": "a display mode of the page (sessions collapsed), not a filter a tool sets",
+		"model_group_by": "controls aggregation in model rankings and histograms",
 		"ranking_limit":  "a row cap on ranking queries, not a filter",
+		// No tool sets it: they filter by model_router_ids, which the link carries.
+		"routing_rule_ids": "a deprecated Logs parameter no tool sets",
 		// Deliberately absent from the Logs page, so a query narrowed by one
 		// gets no link at all (TestWarpResultsFilteredByErrorFieldsCarryNoLogsLink)
 		// rather than a link that is silently wider.
-		"error_types":        "the Logs page has no error-type filter",
-		"error_codes":        "the Logs page has no error-code filter",
-		"status_codes":       "the Logs page has no status-code filter",
-		"guardrail_outcomes": "the Logs page has no guardrail-outcome filter",
+		"error_types":           "the Logs page has no error-type filter",
+		"error_codes":           "the Logs page has no error-code filter",
+		"status_codes":          "the Logs page has no status-code filter",
+		"guardrail_outcomes":    "the Logs page has no guardrail-outcome filter",
+		"guardrail_actions":     "the Logs page has no guardrail match filter",
+		"guardrail_rule_ids":    "the Logs page has no guardrail match filter",
+		"guardrail_profile_ids": "the Logs page has no guardrail match filter",
+		"guardrail_phases":      "the Logs page has no guardrail match filter",
 	}
 	filters := &logstore.SearchFilters{}
 	value := reflect.ValueOf(filters).Elem()
@@ -251,6 +258,7 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	require.Equal(t, "a,b", values.Get("stop_reasons"))
 	require.Equal(t, `{"app":"web","env":["prod","staging"]}`, values.Get("metadata_filters"))
 	require.Equal(t, "true", values.Get("missing_cost_only"))
+	require.Equal(t, "true", values.Get("safeguard_classifier_only"))
 	require.Equal(t, "7", values.Get("min_tokens"))
 
 	// And a link the builder wrote survives the repair byte for byte.
@@ -564,7 +572,6 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"min_cost":              {arg: float64(0), want: "0"},
 		"max_cost":              {arg: 0.002, want: "0.002"},
 		"cache_hit_types":       {arg: []any{"direct", "semantic"}, want: "direct,semantic"},
-		"routing_rule_ids":      {arg: []any{"rule-premium"}, want: "rule-premium"},
 		"routing_engine_used":   {arg: []any{"routing-rule", "governance"}, want: "routing-rule,governance"},
 		"selected_key_ids":      {arg: []any{"key-1"}, want: "key-1"},
 		"aliases":               {arg: []any{"fast"}, want: "fast"},
@@ -584,6 +591,13 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"error_codes":           {arg: []any{"context_length_exceeded"}, noLink: true},
 		"status_codes":          {arg: []any{float64(429)}, noLink: true},
 		"guardrail_outcomes":    {arg: []any{"blocked", "detected"}, noLink: true},
+		"guardrail_actions":     {arg: []any{"blocked", "redacted"}, noLink: true},
+		"guardrail_rule_ids":    {arg: []any{"3"}, noLink: true},
+		"guardrail_profile_ids": {arg: []any{"7"}, noLink: true},
+		"guardrail_phases":      {arg: []any{"input"}, noLink: true},
+		"model_router_ids":      {arg: []any{"support"}, want: "support"},
+
+		"safeguard_classifier_only": {arg: true, want: "true"},
 		// Widens the question; the page has no parameter for it.
 		"scope": {arg: "all"},
 	}
@@ -795,7 +809,7 @@ func TestWarpRankingLinksPerDimension(t *testing.T) {
 		logstore.RankingDimensionProject:             "project_ids",
 		logstore.RankingDimensionApp:                 "apps",
 		logstore.RankingDimensionUserAgent:           "user_agents",
-		logstore.RankingDimensionRoutingRule:         "routing_rule_ids",
+		logstore.RankingDimensionModelRouter:         "model_router_ids",
 		logstore.RankingDimensionRoutingEngine:       "routing_engine_used",
 		logstore.RankingDimensionSelectedKey:         "selected_key_ids",
 		logstore.RankingDimensionAlias:               "aliases",

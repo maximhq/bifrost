@@ -42,6 +42,11 @@ SELECT
     selected_key_id,
     COALESCE(virtual_key_id, '') AS virtual_key_id,
     COALESCE(routing_rule_id, '') AS routing_rule_id,
+    COALESCE(model_router_id, '') AS model_router_id,
+    -- The tier a classifier router gave the request, so a router's split by
+    -- tier reads the view rather than logs. It splits only the hours of rows a
+    -- classifier routed, into at most three.
+    COALESCE(complexity_tier, '') AS complexity_tier,
     COALESCE(user_id, '') AS user_id,
     COALESCE(team_id, '') AS team_id,
     COALESCE(customer_id, '') AS customer_id,
@@ -94,7 +99,7 @@ SELECT
     COUNT(*) FILTER (WHERE ` + cacheDebugJSONGuard + `) AS cache_debug_count
 FROM logs
 WHERE status IN ('success', 'error', 'cancelled')
-GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
 `
 
 // cacheDebugJSONGuard matches rows whose cache_debug column holds a loose
@@ -112,7 +117,7 @@ const cacheDebugHitTypeExpr = `substring(cache_debug from '"hit_type"[[:space:]]
 // during startup ensure / repair paths.
 const mvLogsHourlyUniqueIdx = `
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS mv_logs_hourly_uniq
-ON mv_logs_hourly (hour, provider, model, status, object_type, selected_key_id, virtual_key_id, routing_rule_id, user_id, team_id, customer_id, business_unit_id, project_id, alias, canonical_model_name, user_agent, app)
+ON mv_logs_hourly (hour, provider, model, status, object_type, selected_key_id, virtual_key_id, routing_rule_id, model_router_id, complexity_tier, user_id, team_id, customer_id, business_unit_id, project_id, alias, canonical_model_name, user_agent, app)
 `
 
 // mvLogsHourlyRequiredColumns is the canonical column set used by
@@ -127,6 +132,8 @@ var mvLogsHourlyRequiredColumns = []string{
 	"selected_key_id",
 	"virtual_key_id",
 	"routing_rule_id",
+	"model_router_id",
+	"complexity_tier",
 	"user_id",
 	"team_id",
 	"customer_id",
@@ -322,9 +329,11 @@ var filterMatViews = []filterMatViewDef{
 		requiredColumns: append([]string{"id", "name"}, scopeRequiredColumns...),
 	},
 	{
-		name:            "mv_filter_routing_rules",
-		selectExpr:      "routing_rule_id AS id, routing_rule_name AS name, " + scopeProjection,
-		whereExpr:       "routing_rule_id IS NOT NULL AND routing_rule_id != '' AND routing_rule_name IS NOT NULL AND routing_rule_name != ''",
+		// Each log's router, else its routing rule (ModelRouterOrRuleID), so a row from before
+		// routers replaced rules is listed with the rows its router took since.
+		name:            "mv_filter_model_routers",
+		selectExpr:      ModelRouterOrRuleID + " AS id, " + ModelRouterOrRuleName + " AS name, " + scopeProjection,
+		whereExpr:       modelRouterOrRuleNamed,
 		uniqueIdx:       "id, name, " + scopeIdxColumns,
 		requiredColumns: append([]string{"id", "name"}, scopeRequiredColumns...),
 	},
@@ -392,14 +401,14 @@ var filterMatViews = []filterMatViewDef{
 // filterMatViewKeyPairColumns maps the (idCol, nameCol) pair callers pass into
 // GetDistinctKeyPairs to the per-dimension matview that pre-aggregates it.
 var filterMatViewKeyPairColumns = map[[2]string]string{
-	{"selected_key_id", "selected_key_name"}:   "mv_filter_selected_keys",
-	{"virtual_key_id", "virtual_key_name"}:     "mv_filter_virtual_keys",
-	{"routing_rule_id", "routing_rule_name"}:   "mv_filter_routing_rules",
-	{"team_id", "team_name"}:                   "mv_filter_teams",
-	{"customer_id", "customer_name"}:           "mv_filter_customers",
-	{"user_id", "user_name"}:                   "mv_filter_users",
-	{"business_unit_id", "business_unit_name"}: "mv_filter_business_units",
-	{"project_id", "project_name"}:             "mv_filter_projects",
+	{"selected_key_id", "selected_key_name"}:     "mv_filter_selected_keys",
+	{"virtual_key_id", "virtual_key_name"}:       "mv_filter_virtual_keys",
+	{ModelRouterOrRuleID, ModelRouterOrRuleName}: "mv_filter_model_routers",
+	{"team_id", "team_name"}:                     "mv_filter_teams",
+	{"customer_id", "customer_name"}:             "mv_filter_customers",
+	{"user_id", "user_name"}:                     "mv_filter_users",
+	{"business_unit_id", "business_unit_name"}:   "mv_filter_business_units",
+	{"project_id", "project_name"}:               "mv_filter_projects",
 }
 
 // filterMatViewDDL returns the CREATE MATERIALIZED VIEW statement for one filter view.
@@ -1279,9 +1288,11 @@ func canUseMatViewFilters(f SearchFilters) bool {
 		f.MinTokens == nil && f.MaxTokens == nil &&
 		f.MinCost == nil && f.MaxCost == nil &&
 		!f.MissingCostOnly &&
+		!f.SafeguardClassifierOnly &&
 		len(f.CacheHitTypes) == 0 &&
 		len(f.ErrorTypes) == 0 && len(f.ErrorCodes) == 0 && len(f.StatusCodes) == 0 &&
 		len(f.GuardrailOutcomes) == 0 &&
+		len(f.GuardrailActions) == 0 && len(f.GuardrailRuleIDs) == 0 && len(f.GuardrailProfileIDs) == 0 && len(f.GuardrailPhases) == 0 &&
 		len(f.UserAgents) == 0 &&
 		// A topic is a membership test against the assignments table, which
 		// the hourly view does not carry.
@@ -1402,11 +1413,9 @@ func applyMatViewFiltersOnly(q *gorm.DB, f SearchFilters) *gorm.DB {
 		q = q.Where("selected_key_id IN ?", f.SelectedKeyIDs)
 	}
 	if len(f.VirtualKeyIDs) > 0 {
-		q = q.Where("virtual_key_id IN ?", f.VirtualKeyIDs)
+		q = q.Where("virtual_key_id IN ?", matViewDimensionIDs(f.VirtualKeyIDs))
 	}
-	if len(f.RoutingRuleIDs) > 0 {
-		q = q.Where("routing_rule_id IN ?", f.RoutingRuleIDs)
-	}
+	q = applyModelRouterFilter(q, f)
 	if len(f.TeamIDs) > 0 {
 		q = q.Where("team_id IN ?", f.TeamIDs)
 	}
@@ -1414,18 +1423,28 @@ func applyMatViewFiltersOnly(q *gorm.DB, f SearchFilters) *gorm.DB {
 		q = q.Where("customer_id IN ?", f.CustomerIDs)
 	}
 	if len(f.UserIDs) > 0 {
-		q = q.Where("user_id IN ?", f.UserIDs)
+		q = q.Where("user_id IN ?", matViewDimensionIDs(f.UserIDs))
 	}
 	if len(f.BusinessUnitIDs) > 0 {
 		q = q.Where("business_unit_id IN ?", f.BusinessUnitIDs)
 	}
 	if len(f.ProjectIDs) > 0 {
-		q = q.Where("project_id IN ?", f.ProjectIDs)
+		q = q.Where("project_id IN ?", matViewDimensionIDs(f.ProjectIDs))
 	}
 	if len(f.Apps) > 0 {
 		q = q.Where("app IN ?", f.Apps)
 	}
 	return q
+}
+
+// matViewDimensionIDs maps UnassignedDimensionID to the empty string, which is
+// how mv_logs_hourly stores a NULL user, virtual key or project id.
+func matViewDimensionIDs(ids []string) []string {
+	rest, unassigned := splitUnassignedID(ids)
+	if !unassigned {
+		return ids
+	}
+	return append(rest, "")
 }
 
 // ---------------------------------------------------------------------------
@@ -1984,6 +2003,7 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	var results []struct {
 		BucketTimestamp int64  `gorm:"column:bucket_timestamp"`
 		Model           string `gorm:"column:model"`
+		ModelKey        string `gorm:"column:model_key"`
 		Total           int64  `gorm:"column:total"`
 		Success         int64  `gorm:"column:success"`
 		ErrorCount      int64  `gorm:"column:error_count"`
@@ -1992,15 +2012,16 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 	q = s.applyMatViewFilters(q, filters)
 	q = q.Where("model IS NOT NULL AND model != ''")
+	groupSelect, groupCols := modelGroupColumns("postgres", filters.ModelGroupBy, false)
 	if err := q.Select(fmt.Sprintf(`
 		CAST(FLOOR(EXTRACT(EPOCH FROM hour) / %d) * %d AS BIGINT) AS bucket_timestamp,
-		model,
+		%s,
 		SUM(count) AS total,
 		SUM(success_count) AS success,
 		SUM(error_count) AS error_count,
 		SUM(cancelled_count) AS cancelled_count
-	`, bucketSizeSeconds, bucketSizeSeconds)).
-		Group("bucket_timestamp, model").
+	`, bucketSizeSeconds, bucketSizeSeconds, groupSelect)).
+		Group("bucket_timestamp, " + groupCols).
 		Order("bucket_timestamp ASC").
 		Find(&results).Error; err != nil {
 		return nil, err
@@ -2012,6 +2033,9 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	grouped := make(map[int64]*bucketAgg)
 	modelsSet := make(map[string]struct{})
 	for _, r := range results {
+		if filters.ModelGroupBy == ModelGroupByModel {
+			r.Model = r.ModelKey
+		}
 		a, ok := grouped[r.BucketTimestamp]
 		if !ok {
 			a = &bucketAgg{byModel: make(map[string]ModelUsageStats)}
@@ -2620,6 +2644,8 @@ func (s *RDBLogStore) getDimensionLatencyHistogramFromMatView(ctx context.Contex
 func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters SearchFilters) (*ModelRankingResult, error) {
 	var results []struct {
 		Model              string         `gorm:"column:model"`
+		ModelKey           string         `gorm:"column:model_key"`
+		ProviderList       string         `gorm:"column:provider_list"`
 		CanonicalName      sql.NullString `gorm:"column:canonical_name"`
 		Provider           string         `gorm:"column:provider"`
 		Total              int64          `gorm:"column:total"`
@@ -2636,8 +2662,13 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 	q = s.applyMatViewFilters(q, filters)
 	q = q.Where("model IS NOT NULL AND model != ''")
-	q = q.Select(`
-		model, provider,
+	byModel := filters.ModelGroupBy == ModelGroupByModel
+	groupSelect, groupCols := modelGroupColumns("postgres", filters.ModelGroupBy, true)
+	orderCols := "total DESC, model ASC, provider ASC"
+	if byModel {
+		orderCols = "total DESC, model_key ASC"
+	}
+	q = q.Select(groupSelect + `,
 		MAX(NULLIF(canonical_model_name, '')) AS canonical_name,
 		SUM(count) AS total,
 		SUM(success_count) AS success_count,
@@ -2649,15 +2680,21 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 		SUM(total_additional_cost) AS total_additional_cost,
 		COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_completion_tokens ELSE 0 END), 0) AS tp_completion_tokens,
 		COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_latency_ms ELSE 0 END), 0) AS tp_latency_ms
-	`).Group("model, provider").
-		Order("total DESC, model ASC, provider ASC")
+	`).Group(groupCols).
+		Order(orderCols)
 	if err := applyRankingLimit(q, filters).Find(&results).Error; err != nil {
 		return nil, err
+	}
+	if byModel {
+		for i := range results {
+			results[i].Model = results[i].ModelKey
+		}
 	}
 
 	// Previous period for trend (same duration, ending just before current start)
 	type prevRow struct {
 		Model              string  `gorm:"column:model"`
+		ModelKey           string  `gorm:"column:model_key"`
 		Provider           string  `gorm:"column:provider"`
 		Total              int64   `gorm:"column:total"`
 		AvgLatency         float64 `gorm:"column:avg_lat"`
@@ -2688,16 +2725,24 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 		pq := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 		pq = s.applyMatViewFilters(pq, prevFilters)
 		pq = pq.Where("model IS NOT NULL AND model != ''")
-		if err := pq.Select(`
-			model, provider,
+		prevSelect, _ := modelGroupColumns("postgres", filters.ModelGroupBy, false)
+		if !byModel {
+			prevSelect = "model, provider"
+		}
+		if err := pq.Select(prevSelect + `,
 			SUM(count) AS total,
 			CASE WHEN SUM(count) > 0 THEN SUM(avg_latency * count) / SUM(count) ELSE 0 END AS avg_lat,
 			SUM(total_tokens) AS total_tkns,
 			SUM(total_cost) AS total_cost,
 			COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_completion_tokens ELSE 0 END), 0) AS tp_completion_tokens,
 			COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_latency_ms ELSE 0 END), 0) AS tp_latency_ms
-		`).Group("model, provider").Find(&prevResults).Error; err != nil {
+		`).Group(groupCols).Find(&prevResults).Error; err != nil {
 			return nil, fmt.Errorf("failed to get previous period rankings: %w", err)
+		}
+		if byModel {
+			for i := range prevResults {
+				prevResults[i].Model = prevResults[i].ModelKey
+			}
 		}
 	}
 	// Key by model+provider to match current period granularity
@@ -2716,6 +2761,7 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 		entry := ModelRankingEntry{
 			Model:          r.Model,
 			Provider:       r.Provider,
+			Providers:      splitProviderList(r.ProviderList),
 			TotalRequests:  r.Total,
 			SuccessCount:   r.SuccessCount,
 			SuccessRate:    successRate,
@@ -2920,6 +2966,7 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 		prevMap[r.ID] = i
 	}
 
+	groups := routerGroupsFor(ctx, dimension)
 	rankings := make([]DimensionRankingWithTrend, 0, len(results))
 	for _, r := range results {
 		entry := DimensionRankingEntry{
@@ -2930,7 +2977,7 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 			TotalCost:     r.TotalCost,
 		}
 		drt := DimensionRankingWithTrend{DimensionRankingEntry: entry}
-		if idx, exists := prevMap[r.ID]; exists {
+		if idx, exists := prevMap[r.ID]; exists && groups[r.ID].ids == nil {
 			prev := prevResults[idx]
 			drt.Trend = DimensionRankingTrend{
 				HasPreviousPeriod: true,
@@ -2940,6 +2987,16 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 			}
 		}
 		rankings = append(rankings, drt)
+	}
+	if len(groups) > 0 {
+		rankings = groups.merge(rankings, func(id string) DimensionRankingEntry {
+			idx, ok := prevMap[id]
+			if !ok {
+				return DimensionRankingEntry{}
+			}
+			prev := prevResults[idx]
+			return DimensionRankingEntry{TotalRequests: prev.Total, TotalTokens: prev.TotalTkns, TotalCost: prev.TotalCost}
+		})
 	}
 	return &DimensionRankingResult{Rankings: rankings, Dimension: dimension}, nil
 }
@@ -2957,6 +3014,11 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 //     view for the dimension) fall back to the latest name in logs across all
 //     history, as dev resolved it: one newest-first walk per id of the
 //     (id, timestamp) composite, stopping at the first named row.
+//   - The model router ranking has no such walk. Its id is an expression
+//     (ModelRouterOrRuleID) that no index serves, so the walk would read logs
+//     newest-first until each id's newest row. The handler names every router
+//     that still exists from its config, so the view's names are only for
+//     routers since deleted.
 //
 // Lookup errors leave names empty, as before; the rankings themselves stand.
 // The HTTP handler then replaces the name of every entity that still exists
@@ -3002,7 +3064,7 @@ func (s *RDBLogStore) resolveRankingNames(ctx context.Context, idCol, nameCol st
 			}
 		}
 	}
-	if len(remaining) == 0 {
+	if len(remaining) == 0 || idCol == ModelRouterOrRuleID {
 		return nameMap
 	}
 

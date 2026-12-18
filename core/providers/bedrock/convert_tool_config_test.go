@@ -1125,7 +1125,9 @@ func convertBedrockToolSchema(t *testing.T, path string, ctx *schemas.BifrostCon
 // Bedrock forwards toolSpec.inputSchema to Claude, which rejects oneOf/anyOf/allOf
 // at the root ("input_schema does not support oneOf, allOf, or anyOf at the top
 // level"), so the Chat and Responses builders flatten it the way the Anthropic
-// provider does. Non-Claude Converse models accept root compositions and keep them.
+// provider does. Other Converse models keep a root composition only when they accept one
+// (supports_root_schema_composition, falling back to gpt-5 and later); Nova answers 424 to
+// one and Kimi K2.5 invents arguments, so the rest get it flattened.
 func TestConverseToolSchemaRootCompositionClaude(t *testing.T) {
 	for _, path := range []string{"chat", "responses"} {
 		t.Run(path+"/claude_root_oneOf_flattened", func(t *testing.T) {
@@ -1185,18 +1187,74 @@ func TestConverseToolSchemaRootCompositionClaude(t *testing.T) {
 			}
 		})
 
-		for _, model := range []string{"us.amazon.nova-pro-v1:0", "us.meta.llama4-maverick-17b-instruct-v1:0", "qwen.qwen3-32b-v1:0"} {
-			t.Run(path+"/non_claude_keeps_root_oneOf/"+model, func(t *testing.T) {
+		for _, model := range []string{"us.openai.gpt-5.6-luna", "us.openai.gpt-6-luna"} {
+			t.Run(path+"/accepting_model_keeps_root_oneOf/"+model, func(t *testing.T) {
 				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 				schema, err := convertBedrockToolSchema(t, path, ctx, model, mustToolSchema(t, codexRootOneOfSchema))
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				if branches, _ := schema["oneOf"].([]any); len(branches) != 2 {
-					t.Fatalf("non-Claude model must receive the root oneOf unchanged, got %v", schema)
+					t.Fatalf("a model that accepts a root union must receive it unchanged, got %v", schema)
+				}
+				if _, ok := schema["properties"]; ok {
+					t.Fatalf("no empty properties may sit beside the root union, got %v", schema)
 				}
 			})
 		}
+
+		for _, model := range []string{"us.amazon.nova-pro-v1:0", "us.amazon.nova-lite-v1:0", "moonshotai.kimi-k2.5", "us.meta.llama4-maverick-17b-instruct-v1:0", "qwen.qwen3-32b-v1:0"} {
+			t.Run(path+"/non_claude_root_oneOf_flattened/"+model, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				params := mustToolSchema(t, codexRootOneOfSchema)
+				schema, err := convertBedrockToolSchema(t, path, ctx, model, params)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if _, ok := schema["oneOf"]; ok {
+					t.Fatalf("root oneOf must be flattened for %s, got %v", model, schema)
+				}
+				properties, _ := schema["properties"].(map[string]any)
+				for _, name := range []string{"mode", "name", "id"} {
+					if _, ok := properties[name]; !ok {
+						t.Fatalf("expected merged property %q, got %v", name, properties)
+					}
+				}
+				if len(params.OneOf) != 2 {
+					t.Fatalf("caller-owned schema was mutated: oneOf has %d branches", len(params.OneOf))
+				}
+			})
+		}
+
+		t.Run(path+"/union_beside_root_properties_is_sent_as_declared", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			schema, err := convertBedrockToolSchema(t, path, ctx, "us.amazon.nova-pro-v1:0",
+				mustToolSchema(t, `{"type":"object","properties":{"query":{"type":"string"}},"anyOf":[{"type":"object","minProperties":1}],"required":["query"]}`))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if branches, _ := schema["anyOf"].([]any); len(branches) != 1 {
+				t.Fatalf("a union beside root properties must be kept, got %v", schema)
+			}
+		})
+
+		t.Run(path+"/datasheet_row_keeps_root_oneOf", func(t *testing.T) {
+			schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+				if model == "us.amazon.nova-pro-v1:0" {
+					return &schemas.ModelCapabilities{SupportsRootSchemaComposition: new(true)}
+				}
+				return nil
+			})
+			t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			schema, err := convertBedrockToolSchema(t, path, ctx, "us.amazon.nova-pro-v1:0", mustToolSchema(t, codexRootOneOfSchema))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if branches, _ := schema["oneOf"].([]any); len(branches) != 2 {
+				t.Fatalf("a true datasheet row must keep the root union, got %v", schema)
+			}
+		})
 
 		t.Run(path+"/claude_too_complex_is_bad_request", func(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -1326,7 +1384,9 @@ func TestToBedrockResponsesRequest_ParallelToolCalls(t *testing.T) {
 	}{
 		{"false with no tool choice adds typed auto", "global.anthropic.claude-sonnet-4-6", nil, schemas.Ptr(false), "auto", map[string]any{"disable_parallel_tool_use": true}},
 		{"false with required keeps typed any", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeRequired), schemas.Ptr(false), "any", map[string]any{"disable_parallel_tool_use": true}},
-		{"false with none sends nothing", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(false), "", nil},
+		{"false with none sends native none", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(false), "", map[string]any{"type": "none"}},
+		{"true with none sends native none", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(true), "", map[string]any{"type": "none"}},
+		{"non-Anthropic none sends nothing", "amazon.nova-pro-v1:0", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(false), "", nil},
 		{"true sends nothing", "global.anthropic.claude-sonnet-4-6", nil, schemas.Ptr(true), "", nil},
 		{"non-Anthropic model sends nothing", "amazon.nova-pro-v1:0", nil, schemas.Ptr(false), "", nil},
 	}
@@ -1355,6 +1415,219 @@ func TestToBedrockResponsesRequest_ParallelToolCalls(t *testing.T) {
 			}
 			assertConverseParallelToolUse(t, out, tt.wantTyped, tt.wantField)
 		})
+	}
+}
+
+// TestToBedrockResponsesRequest_ToolChoiceNoneKeepsTools: tool_choice "none" must reach
+// Claude as a native instruction while the tool definitions stay in the Converse request,
+// so replaying earlier toolUse/toolResult blocks still validates. Converse has no typed
+// "none", and dropping toolConfig would drop the tools the replay needs. Non-Claude models
+// keep the previous behavior and receive no instruction.
+func TestToBedrockResponsesRequest_ToolChoiceNoneKeepsTools(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		model     string
+		choice    *schemas.ResponsesToolChoice
+		wantField map[string]any
+	}{
+		{"Claude carries native none from the string form", "global.anthropic.claude-haiku-5-5",
+			&schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			map[string]any{"type": "none"}},
+		{"Claude carries native none from the struct form", "global.anthropic.claude-haiku-5-5",
+			&schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeNone}},
+			map[string]any{"type": "none"}},
+		{"Nova sends nothing", "amazon.nova-pro-v1:0",
+			&schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    tt.model,
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Answer from the earlier lookup result.")},
+				}},
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+					}},
+					ToolChoice: tt.choice,
+				},
+			}
+			out, err := ToBedrockResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+			}
+			if out.ToolConfig == nil || len(out.ToolConfig.Tools) != 1 {
+				t.Fatalf("tool definitions must survive tool_choice none, got %+v", out.ToolConfig)
+			}
+			if out.ToolConfig.ToolChoice != nil {
+				t.Errorf("typed toolConfig.toolChoice must stay unset for none, got %+v", out.ToolConfig.ToolChoice)
+			}
+			gotField := converseToolChoiceField(t, out)
+			if (gotField == nil) != (tt.wantField == nil) || fmt.Sprint(gotField) != fmt.Sprint(tt.wantField) {
+				t.Errorf("additionalModelRequestFields.tool_choice = %v, want %v", gotField, tt.wantField)
+			}
+		})
+	}
+}
+
+// tool_choice "none" must survive the history rebuild as well. When the request carries no
+// top-level tools, ensureResponsesToolConfigForConversation rebuilds toolConfig from the
+// function_call/function_call_output blocks in the input, and the native instruction is only
+// applied after that. Both the rebuilt definition and the instruction therefore have to be on
+// the same Converse body, otherwise an ordering regression would pass every supplied-tools case.
+func TestToBedrockResponsesRequest_ToolChoiceNoneAfterHistoryRebuild(t *testing.T) {
+	const model = "global.anthropic.claude-sonnet-4-6"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	text := func(s string) *schemas.ResponsesMessageContent {
+		return &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr(s)}
+	}
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    model,
+		Input: []schemas.ResponsesMessage{
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: text("Weather in Tokyo?")},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("get_weather"), Arguments: schemas.Ptr(`{"city":"Tokyo"}`),
+			}},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("sunny")},
+			}},
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: text("Summarize that in one line.")},
+		},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig == nil || len(out.ToolConfig.Tools) == 0 {
+		t.Fatal("expected the tool definition to be rebuilt from the input history")
+	}
+	rebuilt := false
+	for _, tool := range out.ToolConfig.Tools {
+		if tool.ToolSpec != nil && tool.ToolSpec.Name == "get_weather" {
+			rebuilt = true
+		}
+	}
+	if !rebuilt {
+		t.Fatalf("rebuilt toolConfig does not carry get_weather: %+v", out.ToolConfig.Tools)
+	}
+	if out.ToolConfig.ToolChoice != nil {
+		t.Errorf("typed toolConfig.toolChoice must stay unset for none, got %+v", out.ToolConfig.ToolChoice)
+	}
+	if got := converseToolChoiceField(t, out); fmt.Sprint(got) != fmt.Sprint(map[string]any{"type": "none"}) {
+		t.Errorf("additionalModelRequestFields.tool_choice = %v, want map[type:none]", got)
+	}
+	var toolUses, toolResults int
+	for _, msg := range out.Messages {
+		for _, block := range msg.Content {
+			if block.ToolUse != nil {
+				toolUses++
+			}
+			if block.ToolResult != nil {
+				toolResults++
+			}
+		}
+	}
+	if toolUses != 1 || toolResults != 1 {
+		t.Errorf("history replay kept %d toolUse and %d toolResult blocks, want 1 and 1", toolUses, toolResults)
+	}
+}
+
+// With no tool definitions anywhere, Anthropic rejects tool_choice outright, so an
+// explicit "none" from a client that always sends it must not become a native field.
+func TestToBedrockResponsesRequest_ToolChoiceNoneWithoutTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig != nil && len(out.ToolConfig.Tools) > 0 {
+		t.Fatalf("expected no tool config, got %d tools", len(out.ToolConfig.Tools))
+	}
+	if got := converseToolChoiceField(t, out); got != nil {
+		t.Errorf("tool_choice = %v on a request with no tools, want the field absent", got)
+	}
+}
+
+// An empty tunneled tools list carries no definition, so the field must stay absent: the
+// tunneled key existing is not enough for Converse to accept tool_choice next to it.
+func TestToBedrockResponsesRequest_ToolChoiceNoneSkipsEmptyTunneledTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			ExtraParams: map[string]any{
+				"additionalModelRequestFieldPaths": map[string]any{"tools": []any{}},
+			},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig != nil && len(out.ToolConfig.Tools) > 0 {
+		t.Fatalf("expected no tool config, got %d tools", len(out.ToolConfig.Tools))
+	}
+	if got := converseToolChoiceField(t, out); got != nil {
+		t.Errorf("tool_choice = %v on a request whose only tools list is empty, want the field absent", got)
+	}
+}
+
+// A tool_choice the caller forwarded through additionalModelRequestFieldPaths wins over
+// the synthesized one, the same way applyBedrockParallelToolUse leaves it alone.
+func TestToBedrockResponsesRequest_ToolChoiceNoneLeavesCallerField(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("lookup"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+			}},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			ExtraParams: map[string]any{
+				"additionalModelRequestFieldPaths": map[string]any{"tool_choice": map[string]any{"type": "any"}},
+			},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if got := converseToolChoiceField(t, out); fmt.Sprint(got) != "map[type:any]" {
+		t.Errorf("additionalModelRequestFields.tool_choice = %v, want the caller value", got)
 	}
 }
 
@@ -1489,7 +1762,8 @@ func assertConverseParallelToolUse(t *testing.T, out *BedrockConverseRequest, wa
 }
 
 // BenchmarkConverseParallelToolCalls measures Claude Converse conversion with
-// parallel_tool_calls unset (the common case) and false, on Chat and Responses.
+// parallel_tool_calls unset (the common case), false, and an explicit
+// tool_choice "none" on Responses, where Converse has no typed equivalent.
 func BenchmarkConverseParallelToolCalls(b *testing.B) {
 	for _, bc := range []struct {
 		name     string
@@ -1526,6 +1800,38 @@ func BenchmarkConverseParallelToolCalls(b *testing.B) {
 					}},
 					Params: &schemas.ResponsesParameters{
 						Tools:             []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("get_weather"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}},
+						ParallelToolCalls: bc.parallel,
+					},
+				}
+				if _, err := ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	// The tool_choice "none" branch is a request-path change in this PR, so it
+	// gets its own numbers next to the no-choice control above.
+	for _, bc := range []struct {
+		name     string
+		parallel *bool
+	}{
+		{"unset", nil},
+		{"false", schemas.Ptr(false)},
+	} {
+		b.Run("responses_tool_choice_none_"+bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req := &schemas.BifrostResponsesRequest{
+					Provider: schemas.Bedrock,
+					Model:    "global.anthropic.claude-sonnet-4-6",
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Weather in Tokyo?")},
+					}},
+					Params: &schemas.ResponsesParameters{
+						Tools:             []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("get_weather"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}},
+						ToolChoice:        &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
 						ParallelToolCalls: bc.parallel,
 					},
 				}
@@ -1746,4 +2052,64 @@ func BenchmarkConverseToolStrict(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestBedrockToolSpecPreservesExplicitEmptyRequired checks that an explicit required: []
+// reaches toolSpec.inputSchema.json on both Converse routes, which serialize the tool
+// schema verbatim.
+func TestBedrockToolSpecPreservesExplicitEmptyRequired(t *testing.T) {
+	newParams := func(t *testing.T) *schemas.ToolFunctionParameters {
+		var params schemas.ToolFunctionParameters
+		if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params); err != nil {
+			t.Fatal(err)
+		}
+		return &params
+	}
+	assertRequired := func(t *testing.T, req *BedrockConverseRequest) {
+		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].ToolSpec == nil {
+			t.Fatalf("expected one toolSpec, got %+v", req.ToolConfig)
+		}
+		if got := string(req.ToolConfig.Tools[0].ToolSpec.InputSchema.JSON); !strings.Contains(got, `"required":[]`) {
+			t.Fatalf("inputSchema.json lost required: []: %s", got)
+		}
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")}}},
+			Params: &schemas.ChatParameters{
+				Tools: []schemas.ChatTool{{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "take_screenshot", Parameters: newParams(t)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRequired(t, req)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Input:    []schemas.ResponsesMessage{glmUserMessage("Take a screenshot.")},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  schemas.Ptr("take_screenshot"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: newParams(t)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRequired(t, req)
+	})
 }

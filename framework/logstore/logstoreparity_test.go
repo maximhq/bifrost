@@ -121,12 +121,16 @@ type parityLogSpec struct {
 	sessionID                  *string
 	metadata                   *string
 	cacheMetadata              string
+	safeguards                 *string
 	content                    string
 	parentID                   *string
 	nodeID                     *string
 	budgetIDs                  *string
 	rateLimitIDs               *string
 	toolCallNames              *string
+	// A row from before model routers carries a routing rule; one written since, a model router.
+	ruleID, ruleName     *string
+	routerID, routerName *string
 }
 
 // splitCSVPtr mirrors the BeforeSave hook, which rebuilds tool_call_names from
@@ -177,39 +181,44 @@ func (s parityLogSpec) toLog(base time.Time) *Log {
 		SessionID:             s.sessionID,
 		Metadata:              s.metadata,
 		CacheDebug:            s.cacheMetadata,
+		Safeguards:            s.safeguards,
 		ContentSummary:        s.content,
 		ParentRequestID:       s.parentID,
 		ClusterNodeID:         s.nodeID,
 		BudgetIDs:             s.budgetIDs,
 		RateLimitIDs:          s.rateLimitIDs,
+		RoutingRuleID:         s.ruleID,
+		RoutingRuleName:       s.ruleName,
+		ModelRouterID:         s.routerID,
+		ModelRouterName:       s.routerName,
 		CreatedAt:             ts,
 	}
 }
 
 func paritySpecs() []parityLogSpec {
 	return []parityLogSpec{
-		{id: "p1", offsetSec: 100, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
+		{id: "p1", offsetSec: 100, ruleID: strPtrP("eu-azure"), ruleName: strPtrP("EU to Azure"), object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
 			alias: strPtrP("a1"), canonical: strPtrP("gpt-4o-2024-11-20"), selectedKey: "sk1", vkID: strPtrP("vk1"), vkName: strPtrP("VK One"),
 			teamID: strPtrP("t1"), customerID: strPtrP("c1"), buID: strPtrP("b1"), userID: strPtrP("u1"),
 			cost: f64PtrP(0.5), latency: f64PtrP(100), tokens: [3]int{100, 50, 150}, stopReason: strPtrP("stop"),
 			routing: strPtrP("governance,loadbalancing"), metadata: strPtrP(`{"env":"prod"}`), toolCallNames: strPtrP("search"),
 			tier: strPtrP("COMPLEX"), mechanism: strPtrP("lexical"), tierScore: f64PtrP(0.55), sessionID: strPtrP("session-1"),
 			cacheMetadata: `{"hit_type":"direct"}`, content: "alpha bravo hello", parentID: strPtrP("sess1")},
-		{id: "p2", offsetSec: 90, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
+		{id: "p2", offsetSec: 90, ruleID: strPtrP("eu-azure"), ruleName: strPtrP("EU to Azure"), routerID: strPtrP("support"), routerName: strPtrP("Support desk"), object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
 			vkID: strPtrP("vk1"), vkName: strPtrP("VK One"), teamID: strPtrP("t1"), userID: strPtrP("u2"),
 			cost: f64PtrP(1.25), latency: f64PtrP(250), tokens: [3]int{200, 100, 300}, stopReason: strPtrP("length"),
 			routing: strPtrP("governance"), metadata: strPtrP(`{"env":"dev"}`),
 			tier: strPtrP("SIMPLE"), mechanism: strPtrP("lexical"), tierScore: f64PtrP(0.08), sessionID: strPtrP("session-1"),
 			cacheMetadata: `{"hit_type":"semantic"}`, content: "charlie delta", parentID: strPtrP("sess1")},
-		{id: "p3", offsetSec: 80, object: "chat.completion", provider: "openai", model: "gpt-4o-mini", status: "error",
+		{id: "p3", offsetSec: 80, routerID: strPtrP("tier-simple"), routerName: strPtrP("Simple tier"), object: "chat.completion", provider: "openai", model: "gpt-4o-mini", status: "error",
 			vkID: strPtrP("vk2"), vkName: strPtrP("VK Two"), teamID: strPtrP("t2"), userID: strPtrP("u2"),
 			latency: f64PtrP(50), content: "echo error", parentID: strPtrP("sess1"),
 			mechanism: strPtrP("skipped")},
-		{id: "p4", offsetSec: 70, object: "chat.completion", provider: "anthropic", model: "claude-3", status: "success",
+		{id: "p4", offsetSec: 70, ruleID: strPtrP("tier-medium"), ruleName: strPtrP("Medium tier"), object: "chat.completion", provider: "anthropic", model: "claude-3", status: "success",
 			vkID: strPtrP("vk2"), vkName: strPtrP("VK Two"), teamID: strPtrP("t2"), userID: strPtrP("u3"),
 			cost: f64PtrP(2.5), latency: f64PtrP(400), tokens: [3]int{400, 100, 500}, stopReason: strPtrP("tool_calls"),
 			metadata: strPtrP(`{"env":"prod","region":"us"}`), content: "echo foxtrot", toolCallNames: strPtrP("get_weather,search")},
-		{id: "p5", offsetSec: 60, object: "chat.completion", provider: "anthropic", model: "claude-3", status: "processing",
+		{id: "p5", offsetSec: 60, routerID: strPtrP("eu-azure"), routerName: strPtrP("EU to Azure"), object: "chat.completion", provider: "anthropic", model: "claude-3", status: "processing",
 			vkID: strPtrP("vk1"), vkName: strPtrP("VK One"), teamID: strPtrP("t1"), userID: strPtrP("u1")},
 		{id: "p6", offsetSec: 50, object: "embedding", provider: "openai", model: "gpt-4o", status: "success",
 			cost: f64PtrP(0), latency: f64PtrP(75), tokens: [3]int{10, 5, 15}},
@@ -247,6 +256,14 @@ func paritySpecs() []parityLogSpec {
 		{id: "p13", offsetSec: 13, object: "chat.completion", provider: "openai", model: "gpt-4o-mini", status: "success",
 			teamID: strPtrP("t4"), customerID: strPtrP("c3"), buID: strPtrP("b3"), userID: strPtrP("u6"),
 			cost: f64PtrP(0.1), latency: f64PtrP(35), tokens: [3]int{5, 5, 10}},
+		// A safeguard classifier call: no session id, hangs off p1, so session-1's rollup must include it on every backend.
+		{id: "p1-review", offsetSec: 99, object: "chat.completion", provider: "anthropic", model: "claude-haiku-5-5", status: "success",
+			cost: f64PtrP(0.125), latency: f64PtrP(40), tokens: [3]int{30, 9, 39}, stopReason: strPtrP("stop"),
+			content: "classifier", parentID: strPtrP("p1"), safeguards: strPtrP(`{"stage":1}`)},
+		// A reviewed turn whose tool-use ID is "stage": the classifier filter must skip it on every backend.
+		{id: "p1-reviewed", offsetSec: 98, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
+			cost: f64PtrP(0.01), latency: f64PtrP(30), tokens: [3]int{10, 5, 15}, stopReason: strPtrP("tool_use"),
+			content: "reviewed", safeguards: strPtrP(`{"requested":true,"outcome":"flagged","tool_uses":{"stage":"flagged"}}`)},
 	}
 }
 
@@ -463,6 +480,10 @@ func logProjection(l *Log) map[string]any {
 		"complexity_tier": l.ComplexityTier, "complexity_mechanism": l.ComplexityMechanism,
 		"complexity_score": l.ComplexityScore, "session_id": l.SessionID,
 		"content_summary": l.ContentSummary,
+		"child_count":     l.ChildCount, "children_cost": l.ChildrenCost,
+		"session_child_count": l.SessionChildCount, "session_total_cost": l.SessionTotalCost, "session_total_tokens": l.SessionTotalTokens,
+		"model_router_id": l.ModelRouterID, "model_router_name": l.ModelRouterName,
+		"routing_rule_id": l.RoutingRuleID, "routing_rule_name": l.RoutingRuleName,
 	}
 }
 
@@ -593,6 +614,7 @@ func TestLogStoreParity(t *testing.T) {
 		"session":               {SessionID: "session-1"},
 		"roots_only":            {RootsOnly: true},
 		"group_sessions":        {RootsOnly: true, GroupSessions: true},
+		"safeguard_classifier":  {SafeguardClassifierOnly: true},
 		"objects":               {Objects: []string{"embedding"}},
 		"aliases":               {Aliases: []string{"a1"}},
 		"selected_keys":         {SelectedKeyIDs: []string{"sk1"}},
@@ -619,6 +641,11 @@ func TestLogStoreParity(t *testing.T) {
 		// so p4 must come back even though the range excludes its timestamp.
 		"request_id_outside_window": {RequestID: "p4", StartTime: timePtrP(base.Add(-10 * time.Second)), EndTime: timePtrP(base)},
 		"request_id_unknown":        {RequestID: "no-such-id"},
+		// A router named with the rules its rows came from, before routers: its own rows, and
+		// rows with no router whose rule is one of those; a row with both stays with its router.
+		"model_router_and_rules": {ModelRouterIDs: []string{"eu-azure"}, RoutingRuleIDs: []string{"eu-azure", "tier-medium"}},
+		"model_router":           {ModelRouterIDs: []string{"support"}},
+		"routing_rule":           {RoutingRuleIDs: []string{"eu-azure"}},
 	}
 	for name, filters := range searchCases {
 		t.Run("SearchLogs/"+name, func(t *testing.T) {
@@ -631,6 +658,19 @@ func TestLogStoreParity(t *testing.T) {
 			})
 		})
 	}
+
+	// Parity alone holds when every store returns nothing, so the router filter's rows are named.
+	t.Run("SearchLogs/model_router_and_rules_rows", func(t *testing.T) {
+		for name, s := range stores {
+			r, err := s.SearchLogs(ctx, searchCases["model_router_and_rules"], page)
+			require.NoError(t, err, name)
+			ids := make([]string, 0, len(r.Logs))
+			for _, l := range r.Logs {
+				ids = append(ids, l.ID)
+			}
+			assert.ElementsMatch(t, []string{"p1", "p4", "p5"}, ids, "%s: the router's row and its rules' rows with no router, not p2, which has a router", name)
+		}
+	})
 
 	t.Run("SearchLogs/sort_and_pagination", func(t *testing.T) {
 		// MinCost 0 keeps only non-NULL costs: NULL ordering defaults differ
@@ -647,7 +687,8 @@ func TestLogStoreParity(t *testing.T) {
 	})
 
 	t.Run("GetStats", func(t *testing.T) {
-		for name, filters := range map[string]SearchFilters{"window": window, "team_t1": {TeamIDs: []string{"t1"}}} {
+		for name, filters := range map[string]SearchFilters{"window": window, "team_t1": {TeamIDs: []string{"t1"}},
+			"model_router_and_rules": {ModelRouterIDs: []string{"eu-azure"}, RoutingRuleIDs: []string{"eu-azure", "tier-medium"}}} {
 			t.Run(name, func(t *testing.T) {
 				assertParity(t, stores, 1e-6, func(ctx context.Context, s LogStore) (any, error) {
 					return s.GetStats(ctx, filters)
@@ -742,6 +783,8 @@ func TestLogStoreParity(t *testing.T) {
 		"dimension_team":          RankingDimensionTeam,
 		"dimension_customer":      RankingDimensionCustomer,
 		"dimension_business_unit": RankingDimensionBusinessUnit,
+		// Router, else rule, on every dialect.
+		"dimension_model_router": RankingDimensionModelRouter,
 	} {
 		t.Run("Rankings/"+name, func(t *testing.T) {
 			assertParity(t, stores, 1e-6, func(ctx context.Context, s LogStore) (any, error) {
@@ -769,6 +812,14 @@ func TestLogStoreParity(t *testing.T) {
 			},
 			"tool_call_names": func(ctx context.Context, s LogStore) (any, error) {
 				return sorted(s.GetDistinctToolCallNames(ctx, 50, ""))
+			},
+			"model_routers": func(ctx context.Context, s LogStore) (any, error) {
+				pairs, err := s.GetDistinctKeyPairs(ctx, ModelRouterOrRuleID, ModelRouterOrRuleName, 50, "")
+				if err != nil {
+					return nil, err
+				}
+				sort.Slice(pairs, func(i, j int) bool { return pairs[i].ID+pairs[i].Name < pairs[j].ID+pairs[j].Name })
+				return pairs, nil
 			},
 			"key_pairs": func(ctx context.Context, s LogStore) (any, error) {
 				pairs, err := s.GetDistinctKeyPairs(ctx, "virtual_key_id", "virtual_key_name", 50, "")
@@ -1035,7 +1086,7 @@ func TestLogStoreParity(t *testing.T) {
 		}
 		start := NodeUsageCursor{Timestamp: base.Add(-time.Hour)}
 		assertParity(t, stores, 1e-6, func(ctx context.Context, s LogStore) (any, error) {
-			a, err := s.GetNodeUsageAfter(ctx, "pnode", start)
+			a, err := s.GetNodeUsageAfter(ctx, "pnode", start, NodeUsageWindows{})
 			if err != nil {
 				return nil, err
 			}
@@ -1044,9 +1095,9 @@ func TestLogStoreParity(t *testing.T) {
 		// Cursor advance parity: a second scan from each store's own returned
 		// cursor must aggregate nothing on every backend.
 		for name, s := range stores {
-			first, err := s.GetNodeUsageAfter(ctx, "pnode", start)
+			first, err := s.GetNodeUsageAfter(ctx, "pnode", start, NodeUsageWindows{})
 			require.NoError(t, err, name)
-			second, err := s.GetNodeUsageAfter(ctx, "pnode", first.NextCursor)
+			second, err := s.GetNodeUsageAfter(ctx, "pnode", first.NextCursor, NodeUsageWindows{})
 			require.NoError(t, err, name)
 			assert.Zero(t, second.RowCount, "%s: cursor must not re-aggregate", name)
 		}

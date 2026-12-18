@@ -7,47 +7,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// resolveRequestContext resolves the context handleRequest/handleStreamRequest
-// runs on when the caller passed nil, and reports which context (if any) this
-// call owns and must therefore release once the request completes. A
-// caller-supplied context distinct from root is never owned, so it is never
-// released here; it is cancelled only if the deadline the caller declared on it
-// fires, as with context.WithTimeout. It is not swapped for a derived child,
-// because core writes per-request values (response headers, routing info)
-// with SetValue, which a child keeps to itself, and the caller reads them back
-// from its own context.
-//
-// ctx == root is treated the same as ctx == nil: every public entry point
-// (ChatCompletionRequest and its siblings) already substitutes bifrost.ctx for
-// a nil ctx before handleRequest/handleStreamRequest ever runs, so by the time
-// this function sees ctx it already equals root for every nil-ctx caller --
-// nil itself no longer reaches here in practice. Treating only literal nil as
-// shared would make the derivation below dead code: root would be returned
-// unchanged, and arming the timer directly on root would let one slow
-// request's deadline cancel every other nil-ctx request sharing it.
-//
-// A child is derived only when root actually declares a request timeout. The
-// derivation exists solely so armRequestTimeout's ctx.Cancel() on expiry cannot
-// reach root -- the single long-lived context every nil-ctx caller shares --
-// and there is nothing to isolate when no timer will ever fire.
-//
-// Deriving unconditionally instead would leak a goroutine per nil-ctx request:
-// NewBifrostContext starts watchCancellation whenever the parent is
-// cancellable, and for a child with no deadline of its own that goroutine
-// blocks on parent.Done() (root, cancelled only at Shutdown), its own nil
-// timer channel, and its own done channel -- so nothing releases it until the
-// child is cancelled.
-func resolveRequestContext(ctx *schemas.BifrostContext, root *schemas.BifrostContext) (resolved *schemas.BifrostContext, owned *schemas.BifrostContext) {
-	if ctx != nil && ctx != root {
-		return ctx, nil
-	}
-	if d, _ := root.Value(schemas.BifrostContextKeyRequestTimeout).(time.Duration); d > 0 {
-		owned = schemas.NewBifrostContext(root, schemas.NoDeadline)
-		return owned, owned
-	}
-	return root, nil
-}
-
 // requestTimeoutFired reports whether ctx's declared x-bf-request-timeout
 // deadline has fired. nil-safe for callers that may pass no ctx.
 func requestTimeoutFired(ctx *schemas.BifrostContext) bool {

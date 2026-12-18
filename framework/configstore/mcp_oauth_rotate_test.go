@@ -389,13 +389,14 @@ func TestRotateMCPOAuthConfig_IssuerOnlyChangeRotates(t *testing.T) {
 }
 
 // KeepBinding carries the stored binding into an edit that does not set it: the issuer stays while the
-// endpoints stay, and the dynamic-registration flag stays with its client_id.
+// endpoints stay, and the dynamic-registration and metadata-document flags stay with their client_id.
 func TestMCPOAuthConfigFields_KeepBinding(t *testing.T) {
 	stored := &tables.TableOauthConfig{
 		ClientID:     schemas.NewSecretVar("client"),
 		AuthorizeURL: "https://auth.example.com/authorize",
 		TokenURL:     "https://auth.example.com/token",
 		Issuer:       "https://auth.example.com", IssParameterSupported: true, DynamicallyRegistered: true,
+		ClientMetadataDocument: true,
 	}
 	t.Run("scope-only edit keeps everything", func(t *testing.T) {
 		fields := baseRotateFields("client", "secret")
@@ -404,11 +405,13 @@ func TestMCPOAuthConfigFields_KeepBinding(t *testing.T) {
 		assert.Equal(t, "https://auth.example.com", fields.Issuer)
 		assert.True(t, fields.IssParameterSupported)
 		assert.True(t, fields.DynamicallyRegistered)
+		assert.True(t, fields.ClientMetadataDocument)
 	})
 	t.Run("a new client_id drops the binding", func(t *testing.T) {
 		fields := baseRotateFields("entered-by-admin", "secret")
 		fields.KeepBinding(stored)
 		assert.False(t, fields.DynamicallyRegistered)
+		assert.False(t, fields.ClientMetadataDocument, "a hand-entered client_id is not Bifrost's document")
 		assert.Empty(t, fields.Issuer, "replacement credentials re-bind at the next sign-in")
 		assert.False(t, fields.IssParameterSupported)
 	})
@@ -419,6 +422,30 @@ func TestMCPOAuthConfigFields_KeepBinding(t *testing.T) {
 		assert.Empty(t, fields.Issuer)
 		assert.False(t, fields.IssParameterSupported)
 	})
+}
+
+// RotateMCPOAuthConfig writes the metadata-document flag with the client_id, and it reads back.
+func TestRotateMCPOAuthConfig_PersistsClientMetadataDocument(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	cfg := seedRotateOauthConfig(t, s, "cfg-cimd-flag", "old-client", "")
+	fields := baseRotateFields("https://public.example.com/bifrost/client.json", "")
+	fields.ClientSecret = nil
+	fields.ClientMetadataDocument = true
+	rotated, err := s.RotateMCPOAuthConfig(ctx, cfg, fields)
+	require.NoError(t, err)
+	require.True(t, rotated)
+	stored, err := s.GetOauthConfigByID(ctx, cfg.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.ClientMetadataDocument)
+
+	fields = baseRotateFields("entered-by-admin", "secret")
+	rotated, err = s.RotateMCPOAuthConfig(ctx, stored, fields)
+	require.NoError(t, err)
+	require.True(t, rotated)
+	stored, err = s.GetOauthConfigByID(ctx, cfg.ID)
+	require.NoError(t, err)
+	assert.False(t, stored.ClientMetadataDocument, "a new client_id that is not Bifrost's document clears the flag")
 }
 
 // A rebind applies only while the stored issuer is still the one it moved from: of two replicas
@@ -536,4 +563,70 @@ func TestOAuthIssuerClaims_MatchMigratedNullIssuer(t *testing.T) {
 	fields.Issuer, fields.ExpectedIssuer = "https://moved.example.com", &unbound
 	_, err = s.RotateMCPOAuthConfig(ctx, stored, fields)
 	require.NoError(t, err, "a rebind from an unbound config applies to a NULL issuer")
+}
+
+// RecordOAuthFlowBrowserBinding writes only the binding hash, and only while the flow is still
+// pending with the state the caller read. Starting the flow again replaces the hash.
+func TestRecordOAuthFlowBrowserBinding(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
+	require.NoError(t, s.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}))
+
+	recorded, err := s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-1")
+	require.NoError(t, err)
+	assert.True(t, recorded)
+	recorded, err = s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-2")
+	require.NoError(t, err)
+	assert.True(t, recorded)
+	stored, err := s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "hash-2", stored.BrowserBindingHash)
+	assert.Equal(t, "verifier-1", stored.CodeVerifier, "nothing else on the row changes")
+
+	// A renewal gave the row a new state after the caller read it.
+	recorded, err = s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-0", "hash-3")
+	require.NoError(t, err)
+	assert.False(t, recorded)
+
+	stored.Status = "authorized"
+	require.NoError(t, s.UpdateOauthUserSession(ctx, stored))
+	recorded, err = s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-4")
+	require.NoError(t, err)
+	assert.False(t, recorded, "a finished flow is left alone")
+	stored, err = s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "hash-2", stored.BrowserBindingHash)
+}
+
+// A per-user callback checks the browser's cookie against the flow's binding hash, then claims the
+// flow. A start from another browser between the two rewrites the hash and keeps the state, so the
+// claim carries the hash the callback accepted and succeeds only while the flow still holds it.
+func TestClaimOauthUserSessionByStateHoldsTheCheckedBrowserBinding(t *testing.T) {
+	s := setupRDBTestStore(t)
+	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
+	require.NoError(t, s.CreateOauthUserSession(context.Background(), &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute), BrowserBindingHash: "hash-a",
+	}))
+	checked := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPOAuthFlowBrowserBinding, "hash-a")
+
+	// Browser B starts the flow again after browser A's cookie passed the check.
+	recorded, err := s.RecordOAuthFlowBrowserBinding(context.Background(), "flow-1", "state-1", "hash-b")
+	require.NoError(t, err)
+	require.True(t, recorded)
+	claimed, err := s.ClaimOauthUserSessionByState(checked, "state-1")
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "the hash browser A was checked against is no longer the flow's")
+	stored, err := s.GetOauthUserSessionByState(context.Background(), "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "pending", stored.Status, "the flow stays pending for browser B")
+
+	claimed, err = s.ClaimOauthUserSessionByState(context.WithValue(context.Background(), schemas.BifrostContextKeyMCPOAuthFlowBrowserBinding, "hash-b"), "state-1")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "the browser that holds the binding claims the flow")
+	assert.Equal(t, "claiming", claimed.Status)
 }

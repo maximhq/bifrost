@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
 
@@ -149,7 +150,7 @@ func TestSplitTraceLatency_OverlappingRowsKeepOwnWindows(t *testing.T) {
 // own numbers instead of the request-wide totals in its ExtraFields, and the first
 // attempt's row keeps what it already had.
 func TestStoreOrEnqueueEntry_LaterAttemptWithoutTraceUsesOwnWindow(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.ResetUpstreamLatency()
 
@@ -180,7 +181,7 @@ func TestStoreOrEnqueueEntry_LaterAttemptWithoutTraceUsesOwnWindow(t *testing.T)
 // A traced stream row parks with the stream counters its attempt started from; a unary
 // row never reads them.
 func TestStoreOrEnqueueEntry_StreamRowCarriesStreamSnapshot(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-stream-snapshot")
 	ctx.ResetUpstreamLatency()

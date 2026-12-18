@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 // its cost with the relay, HTTP and governance labels, that a failure carries its error type, and
 // that spans of other kinds or without a relay name are ignored.
 func TestRelayMetricsFromTrace(t *testing.T) {
-	p := newTestPlugin(t)
+	p := newKeyLabelPlugin(t)
 	start := time.Now()
 	trace := &schemas.Trace{Spans: []*schemas.Span{
 		{Kind: schemas.SpanKindRelay, Status: schemas.SpanStatusOk, StartTime: start, EndTime: start.Add(250 * time.Millisecond), Attributes: map[string]any{
@@ -104,6 +105,25 @@ func (refusingRelayPipeline) RunRelayPostHooks(_ *schemas.BifrostContext, resp *
 	return resp, bifrostErr
 }
 
+// oneRelayAccount serves one relay, as an account serves the relays configured in it.
+type oneRelayAccount struct {
+	schemas.Account
+	relay *schemas.RelayConfig
+}
+
+// GetConfiguredRelays returns the name of the one relay.
+func (a oneRelayAccount) GetConfiguredRelays() ([]string, error) {
+	return []string{a.relay.Name}, nil
+}
+
+// GetConfigForRelay returns the one relay, or an error for any other name.
+func (a oneRelayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	if name != a.relay.Name {
+		return nil, fmt.Errorf("relay %q not found", name)
+	}
+	return a.relay, nil
+}
+
 // refusedRelayTrace relays one call through a real manager whose pre-hook refuses it, and returns
 // the trace that reaches the observability plugins, so the test covers the manager's refusal path
 // rather than a hand-built span.
@@ -112,11 +132,11 @@ func refusedRelayTrace(t *testing.T) *schemas.Trace {
 	log := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, log), nil, log)
 	t.Cleanup(tracer.Stop)
-	manager := relay.NewManager(nil, log)
-	if err := manager.Upsert(&schemas.RelayConfig{
+	manager := relay.NewManager(oneRelayAccount{relay: &schemas.RelayConfig{
 		Name: "tavily", BaseURL: "https://search.example.com", SkipRouteCheck: true,
 		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}, Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
-	}); err != nil {
+	}}, log)
+	if err := manager.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	manager.SetPluginPipeline(func() relay.PluginPipeline { return refusingRelayPipeline{} }, func(relay.PluginPipeline) {})
@@ -230,5 +250,43 @@ func TestRelayMetricsCarryCustomLabelsAndUpstream(t *testing.T) {
 	}
 	if got := seen["bifrost_relay_overhead_latency_microseconds"]; got < 2999 || got > 3001 {
 		t.Fatalf("overhead = %v, want the root span's 3ms in microseconds", got)
+	}
+}
+
+// A settled async job's span adds its charge to bifrost_relay_cost_total but is never counted as a
+// relay call.
+func TestRelaySettlementCountsCostOnly(t *testing.T) {
+	p := newTestPlugin(t)
+	now := time.Now()
+	trace := &schemas.Trace{TraceID: "settlement", Spans: []*schemas.Span{{
+		SpanID: "s", Name: "relay.textract", Kind: schemas.SpanKindRelay, StartTime: now, EndTime: now.Add(time.Second),
+		Attributes: map[string]any{
+			schemas.AttrBifrostRelayName: "textract", schemas.AttrBifrostRelayJobSettlement: true, schemas.AttrBifrostRelayCost: 0.3,
+			// Timings a call would record, so the test fails if a settlement stops skipping them.
+			schemas.AttrBifrostRelayUpstreamDurationMs: 500.0,
+		},
+	}}, RootSpan: &schemas.Span{SpanID: "root", Attributes: map[string]any{schemas.AttrBifrostOverheadDurationMs: 3.0}}}
+	if err := p.Inject(context.Background(), trace); err != nil {
+		t.Fatal(err)
+	}
+	families, err := p.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cost float64
+	for _, family := range families {
+		switch family.GetName() {
+		case "bifrost_relay_operation_duration_seconds", "bifrost_relay_upstream_socket_duration_seconds", "bifrost_relay_overhead_latency_microseconds":
+			if len(family.GetMetric()) > 0 {
+				t.Fatalf("a settlement is no call, but it recorded %s", family.GetName())
+			}
+		case "bifrost_relay_cost_total":
+			for _, m := range family.GetMetric() {
+				cost += m.GetCounter().GetValue()
+			}
+		}
+	}
+	if cost != 0.3 {
+		t.Fatalf("relay cost = %v, want the job's 0.3", cost)
 	}
 }

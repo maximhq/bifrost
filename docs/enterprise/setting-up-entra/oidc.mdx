@@ -382,13 +382,27 @@ Review your configuration on the final screen, then click **Enable**.
 
 If you granted the API permissions in Step 5, Bifrost uses them to sync users in the background every **Directory sync interval** (default 24 hours). During that sync, Bifrost reconciles imported users, role mappings, team mappings, and business-unit mappings from Entra. Background sync is turned off while SCIM Provisioning is on, because your IdP pushes changes instead.
 
-Bifrost also refreshes each OIDC session when it expires (sessions last at least 30 minutes). If a session cannot be refreshed, Bifrost checks with Entra whether the user is still active; if Entra reports the user as inactive, Bifrost decommissions that user locally.
+Bifrost also refreshes each OIDC session when it expires (sessions last at least the configured [minimum session lifetime](/enterprise/user-provisioning#background-lifecycle-reconciliation), 30 minutes by default). If a session cannot be refreshed, Bifrost checks with Entra whether the user is still active; if Entra reports the user as inactive, Bifrost decommissions that user locally.
 
 ---
 
 ## Optional next steps
 
 **Sync users and groups in real time** - OIDC alone provisions users on first login. To keep Bifrost in sync with Entra as users are created, deactivated, or moved between groups, set up [SCIM with Entra](./scim).
+
+---
+
+## Set up workload identity (optional)
+
+With Entra SSO in place, AKS services, Azure VMs and Functions, and pipelines with federated credentials can call Bifrost with their own Entra token instead of a stored virtual key, and run as a Bifrost service account. This is **Azure workload identity federation**, and it reuses the app registration you just set up: you expose it with an Application ID URI, assign workloads an app role, and map each workload to a service account.
+
+<Frame caption="After Entra SSO is set up, the provider's Workload identity section shows Azure workload identity federation as available.">
+  <img src="/media/workload-identity/provider-workload-identity.png" alt="Workload identity section of the Entra provider configuration, showing Azure workload identity federation and additional trusted issuers" />
+</Frame>
+
+<Card title="Workload Identity" icon="fingerprint" href="/enterprise/workload-identity/overview#set-up-a-token-source" horizontal>
+  Set up Azure workload identity federation, or trust AWS roles, GitHub Actions, Okta machine clients and other issuers alongside Entra.
+</Card>
 
 ---
 

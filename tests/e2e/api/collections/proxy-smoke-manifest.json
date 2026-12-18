@@ -1,5 +1,5 @@
 {
-  "$schema_note": "Proxy egress selection for the proxy e2e flow (tests/e2e/api/runners/proxy/run-proxy-matrix.sh), in smoke-manifest.json's format: rows are matched by (folder, name) against the augmented collection and run with `make run-provider-harness-test SMOKE=<this file> PARALLEL=0`. One pillar per provider, each the cheapest existing row that reaches that provider's live upstream. `hosts` is not read by the harness: run-proxy-matrix.sh requires every pattern (an extended regex) to appear in the proxy's access log after a cell, which is what proves the provider's traffic went through the proxy. `token_hosts` are token exchanges, which may happen only at gateway startup and be cached for the inference requests, so they also count from the cell proxy's startup traffic.",
+  "$schema_note": "Proxy egress selection for the proxy e2e flow (tests/e2e/api/runners/proxy/run-proxy-matrix.sh), in smoke-manifest.json's format: rows are matched by (folder, name) against the augmented collection and run with `make run-provider-harness-test SMOKE=<this file> PARALLEL=0`; a pillar with \"harness\": \"relay\" names rows of the relay harness instead, which run-proxy-matrix.sh runs by name. One pillar per provider, each the cheapest existing row that reaches that provider's live upstream. `hosts` is not read by the harness: run-proxy-matrix.sh requires every pattern (an extended regex) to appear in the proxy's access log after a cell, which is what proves the provider's traffic went through the proxy. `endpoints` names the concrete host:port firewall entries a regional or suffix `hosts` pattern stands for on CI, which check-egress-allowlist.sh requires in the proxy job's allowlist (a pattern of one fixed host needs no entry). `token_hosts` are token exchanges, which may happen only at gateway startup and be cached for the inference requests, so they also count from the cell proxy's startup traffic.",
   "budget": 24,
   "total_selected": 24,
   "pillars": [
@@ -21,6 +21,10 @@
       "intent": "azure upstream reached through the proxy under test.",
       "hosts": [
         "\\.openai\\.azure\\.com"
+      ],
+      "endpoints": [
+        "bifrost-gateway-resource.openai.azure.com:443",
+        "maxim-o1.openai.azure.com:443"
       ],
       "requests": [
         {
@@ -61,6 +65,9 @@
       "hosts": [
         "aiplatform\\.googleapis\\.com"
       ],
+      "endpoints": [
+        "us-central1-aiplatform.googleapis.com:443"
+      ],
       "token_hosts": [
         "oauth2\\.googleapis\\.com"
       ],
@@ -77,6 +84,9 @@
       "hosts": [
         "bedrock-runtime\\.[a-z0-9-]+\\.amazonaws\\.com"
       ],
+      "endpoints": [
+        "bedrock-runtime.us-east-1.amazonaws.com:443"
+      ],
       "requests": [
         {
           "folder": "Bedrock (10 latest)",
@@ -89,6 +99,9 @@
       "intent": "bedrock_mantle upstream reached through the proxy under test.",
       "hosts": [
         "bedrock-mantle\\.[a-z0-9-]+\\.api\\.aws"
+      ],
+      "endpoints": [
+        "bedrock-mantle.us-east-1.api.aws:443"
       ],
       "requests": [
         {
@@ -220,6 +233,9 @@
       "hosts": [
         "api\\.cohere\\.(ai|com)"
       ],
+      "endpoints": [
+        "api.cohere.ai:443"
+      ],
       "requests": [
         {
           "folder": "Cross-Cut Round 18: Cohere Drop-in Smoke",
@@ -307,7 +323,8 @@
     },
     {
       "key": "relay",
-      "intent": "A relay call reaches its local upstream fixture through the proxy under test. RELAY_UPSTREAM stands for the address run-proxy-matrix.sh gives the relays (this host's IPv4), so no proxy exempts the call as loopback.",
+      "harness": "relay",
+      "intent": "A relay call reaches its local upstream fixture through the proxy under test. RELAY_UPSTREAM stands for the address run-proxy-matrix.sh gives the relays (this host's IPv4), so no proxy exempts the call as loopback. Its request is in the relay harness (build-relay-harness.mjs), which run-proxy-matrix.sh runs against the cell's gateway after the provider rows.",
       "hosts": [
         "RELAY_UPSTREAM"
       ],

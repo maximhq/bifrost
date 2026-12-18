@@ -2,7 +2,6 @@ package bifrost
 
 import (
 	"context"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -709,225 +708,21 @@ func TestDrainAfterCancel_BackgroundDrainStopsAfterItsBound(t *testing.T) {
 	}
 }
 
-// TestResolveRequestContext_RootPassedExplicitlyIsTreatedAsShared verifies
-// the fix for the case where a caller never actually passes nil: every
-// public entry point (e.g. ChatCompletionRequest) substitutes bifrost.ctx for
-// a nil ctx itself before handleRequest/handleStreamRequest runs, so
-// resolveRequestContext must treat ctx == root the same as ctx == nil --
-// otherwise arming the timer directly on root would let one such request's
-// deadline cancel every other request sharing that root.
-func TestResolveRequestContext_RootPassedExplicitlyIsTreatedAsShared(t *testing.T) {
-	root, cancelRoot := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelRoot()
-	root.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Minute)
-
-	resolved, owned := resolveRequestContext(root, root)
-	if owned == nil {
-		t.Fatal("passing root explicitly must still derive an owned context, exactly like passing nil")
-	}
-	if resolved == root {
-		t.Fatal("the resolved context must not be root itself")
-	}
-}
-
-// TestResolveRequestContext_CallerSuppliedContextIsNotOwned verifies a
-// caller-supplied context is returned untouched and never reported as owned --
-// cancelling it would cancel a context whose lifetime the caller controls.
-func TestResolveRequestContext_CallerSuppliedContextIsNotOwned(t *testing.T) {
-	root, cancelRoot := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelRoot()
-	root.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Minute)
-
-	caller, cancelCaller := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelCaller()
-
-	resolved, owned := resolveRequestContext(caller, root)
-	if resolved != caller {
-		t.Fatal("a caller-supplied context must be returned unchanged")
-	}
-	if owned != nil {
-		t.Fatal("a caller-supplied context must never be reported as owned")
-	}
-}
-
-// TestResolveRequestContext_NoDeadlineDoesNotDerive verifies the nil-ctx path
-// aliases root directly when no deadline is declared. Deriving here would start
-// a watchCancellation goroutine that nothing releases until Shutdown, leaking
-// one goroutine per nil-ctx request.
-func TestResolveRequestContext_NoDeadlineDoesNotDerive(t *testing.T) {
-	root, cancelRoot := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelRoot()
-
-	resolved, owned := resolveRequestContext(nil, root)
-	if resolved != root {
-		t.Fatal("with no deadline declared, the nil-ctx path must alias root rather than derive")
-	}
-	if owned != nil {
-		t.Fatal("nothing is owned when no context was derived")
-	}
-}
-
-// TestResolveRequestContext_DeadlineDerivesOwnedChild verifies that when a
-// deadline IS declared the nil-ctx path derives an isolated child, reports it
-// as owned, still inherits the declared deadline, and that cancelling it
-// leaves root and its other children alone.
-func TestResolveRequestContext_DeadlineDerivesOwnedChild(t *testing.T) {
-	root, cancelRoot := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelRoot()
-	root.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Minute)
-
-	resolved, owned := resolveRequestContext(nil, root)
-	if owned == nil {
-		t.Fatal("a declared deadline must derive an owned context to isolate Cancel() from root")
-	}
-	if resolved != owned {
-		t.Fatal("the resolved context must be the derived one")
-	}
-	if resolved == root {
-		t.Fatal("the derived context must not be root itself")
-	}
-	if d, _ := resolved.Value(schemas.BifrostContextKeyRequestTimeout).(time.Duration); d != time.Minute {
-		t.Fatalf("the derived context must inherit the declared deadline, got %v", d)
-	}
-
-	sibling := schemas.NewBifrostContext(root, schemas.NoDeadline)
-	defer sibling.Cancel()
-
-	owned.Cancel()
-	if root.Err() != nil {
-		t.Fatalf("releasing an owned context must not cancel root, got %v", root.Err())
-	}
-	select {
-	case <-sibling.Done():
-		t.Fatal("releasing an owned context must not cancel a sibling request")
-	case <-time.After(50 * time.Millisecond):
-	}
-}
-
-// TestResolveRequestContext_ReleasedContextLeaksNoGoroutine is the regression
-// guard for the nil-ctx goroutine leak: resolving and then releasing many
-// nil-ctx requests must leave no watchCancellation goroutines behind. Before
-// the fix, every nil-ctx request derived a child whose watchCancellation
-// goroutine blocked on root until Shutdown, whether or not a deadline was
-// declared.
-func TestResolveRequestContext_ReleasedContextLeaksNoGoroutine(t *testing.T) {
-	root, cancelRoot := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelRoot()
-
-	const requests = 200
-
-	// Exercise both shapes: no deadline declared (must not derive at all), and
-	// a deadline declared (derives, and the owned context must be released).
-	for _, declareDeadline := range []bool{false, true} {
-		if declareDeadline {
-			root.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Hour)
-		}
-
-		settle(t)
-		before := runtime.NumGoroutine()
-
-		for i := 0; i < requests; i++ {
-			_, owned := resolveRequestContext(nil, root)
-			if owned != nil {
-				owned.Cancel()
-			}
-		}
-
-		settle(t)
-		after := runtime.NumGoroutine()
-
-		// A small allowance absorbs unrelated runtime/test scheduler noise;
-		// the leak this guards against grows with `requests`, so it lands far
-		// outside it.
-		if grew := after - before; grew > requests/10 {
-			t.Fatalf("declareDeadline=%v: %d goroutines still running after %d released nil-ctx requests (before=%d after=%d)",
-				declareDeadline, grew, requests, before, after)
-		}
-	}
-}
-
-// TestResolveRequestContext_StreamPathReleasesOwnedContextAfterDrain checks the
-// pieces handleStreamRequest's success path relies on: an owned context folded
-// into the stop function stays live while chunks are forwarded and is released
-// only once the wrapped stream closes.
-func TestResolveRequestContext_StreamPathReleasesOwnedContextAfterDrain(t *testing.T) {
-	root, cancelRoot := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancelRoot()
-	root.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Hour)
-
-	ctx, ownedCtx := resolveRequestContext(nil, root)
-	if ownedCtx == nil {
-		t.Fatal("expected an owned context for a nil-ctx request with a declared deadline")
-	}
-
-	stopRequestTimeout, armed := armRequestTimeout(ctx)
-	if !armed {
-		t.Fatal("armed must be true whenever a context was derived, or the wrapped-stream path never runs stop")
-	}
-	stopTimer := stopRequestTimeout
-	stopRequestTimeout = func() {
-		stopTimer()
-		ownedCtx.Cancel()
-	}
-
-	in := make(chan *schemas.BifrostStreamChunk, 1)
-	out := wrapStreamForRequestTimeout(ctx, in, stopRequestTimeout, armed)
-
-	in <- &schemas.BifrostStreamChunk{}
-	<-out
-	if ctx.Err() != nil {
-		t.Fatalf("the owned context must stay live while the stream is being drained, got %v", ctx.Err())
-	}
-
-	close(in)
-	for range out {
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for ctx.Err() == nil {
-		if time.Now().After(deadline) {
-			t.Fatal("the owned context was never released after the stream was fully drained")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if root.Err() != nil {
-		t.Fatalf("releasing the owned context must not cancel root, got %v", root.Err())
-	}
-}
-
-// settle gives finished goroutines a chance to actually exit before
-// NumGoroutine is sampled; watchCancellation returns asynchronously after its
-// context is cancelled.
-func settle(t *testing.T) {
-	t.Helper()
-	for i := 0; i < 50; i++ {
-		runtime.Gosched()
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 // BenchmarkRequestTimeoutUnset measures what x-bf-request-timeout adds to a
-// request that does not declare one, the default: the work ChatCompletionRequest
-// and handleRequest/handleStreamRequest do (resolve, arm, stop, stream wrap).
-// Expected to allocate nothing.
+// request that does not declare one, the default: the arm, stop and stream wrap
+// ChatCompletionRequest and handleRequest/handleStreamRequest do. Expected to
+// allocate nothing.
 func BenchmarkRequestTimeoutUnset(b *testing.B) {
-	root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	caller := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ch := make(chan *schemas.BifrostStreamChunk)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for _, in := range []*schemas.BifrostContext{caller, root} {
-			ctx, owned := resolveRequestContext(in, root)
-			if owned != nil {
-				b.Fatal("derived a context with no timeout declared")
-			}
-			stop, armed := armRequestTimeout(ctx)
-			if wrapStreamForRequestTimeout(ctx, ch, stop, armed) != ch {
-				b.Fatal("wrapped a stream with no timeout declared")
-			}
-			stop()
+		stop, armed := armRequestTimeout(ctx)
+		if wrapStreamForRequestTimeout(ctx, ch, stop, armed) != ch {
+			b.Fatal("wrapped a stream with no timeout declared")
 		}
+		stop()
 	}
 }
 
@@ -1230,63 +1025,5 @@ func TestWrapStreamForRequestTimeout_AbandonedConsumerIsStillBounded(t *testing.
 func TestDefaultDrainBounds_SendWaitsForASlowWriter(t *testing.T) {
 	if defaultDrainBounds.send != time.Minute {
 		t.Fatalf("default terminal-send bound is %v, want 1m", defaultDrainBounds.send)
-	}
-}
-
-// ctxErrAffinity records the request context's error at the moment Observe runs.
-type ctxErrAffinity struct {
-	mu   sync.Mutex
-	errs []error
-}
-
-func (*ctxErrAffinity) ResolveRoute(_ *schemas.BifrostContext, _ schemas.Route, chain []schemas.Route) []schemas.Route {
-	return chain
-}
-
-func (*ctxErrAffinity) ResolveKey(*schemas.BifrostContext, schemas.ModelProvider, string, []schemas.Key) (schemas.Key, bool) {
-	return schemas.Key{}, false
-}
-
-func (a *ctxErrAffinity) Observe(ctx *schemas.BifrostContext, _ schemas.Route, _ schemas.RouteOutcome) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.errs = append(a.errs, ctx.Err())
-}
-
-// A failed stream request on a context derived from root is observed before
-// that context is released, so an observer can still use it.
-func TestHandleStreamRequest_ObservesFailureBeforeReleasingOwnedContext(t *testing.T) {
-	affinity := &ctxErrAffinity{}
-	client, err := Init(context.Background(), schemas.BifrostConfig{
-		Account:         NewMockAccount(),
-		Logger:          NewDefaultLogger(schemas.LogLevelError),
-		SessionAffinity: affinity,
-	})
-	if err != nil {
-		t.Fatalf("Init: %v", err)
-	}
-	t.Cleanup(client.Shutdown)
-	client.ctx.SetValue(schemas.BifrostContextKeyRequestTimeout, time.Hour)
-	client.ctx.SetValue(schemas.BifrostContextKeySessionID, "s")
-
-	_, bifrostErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
-		Provider: schemas.OpenAI,
-		Model:    "gpt-4o-mini",
-		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
-	})
-	if bifrostErr == nil {
-		t.Fatal("expected the request to fail: the account configures no provider")
-	}
-
-	affinity.mu.Lock()
-	defer affinity.mu.Unlock()
-	if len(affinity.errs) != 1 {
-		t.Fatalf("expected one observed outcome, got %d", len(affinity.errs))
-	}
-	if affinity.errs[0] != nil {
-		t.Fatalf("the owned context was released before the outcome was observed: %v", affinity.errs[0])
-	}
-	if client.ctx.Err() != nil {
-		t.Fatalf("releasing the owned context must not cancel root, got %v", client.ctx.Err())
 	}
 }

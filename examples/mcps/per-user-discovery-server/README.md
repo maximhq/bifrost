@@ -30,7 +30,7 @@ GOWORK=off go test ./...               # the fixture's own tests
 | `-refresh-ttl` | `24h` | OAuth refresh-token lifetime, kept across rotations |
 | `-slow-delay` | `12s` | How long the `slow` profile takes to list its tools |
 
-State is in memory. A restart forgets OAuth registrations and tokens, but a `client_id` the fixture does not know is still accepted at `/authorize`, so a Bifrost that registered before the restart signs in again without re-creating the client.
+State is in memory. A restart forgets OAuth registrations and tokens. A `client_id` the fixture does not know is still accepted at `/authorize` when its `redirect_uri` is on this machine (`localhost`, `127.0.0.0/8` or `::1`), so a Bifrost on the same host that registered before the restart signs in again without re-creating the client. Any other unknown client, such as a Bifrost whose callback URL uses a service name or a LAN address, is refused with 400 and registers again when the MCP client is re-created in Bifrost.
 
 ## Bifrost clients
 

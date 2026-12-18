@@ -1,6 +1,6 @@
 ---
 title: "Fireworks"
-description: "Fireworks API conversion guide covering native chat, responses, completions, embeddings, streaming, and Fireworks-specific parameter handling"
+description: "Fireworks API conversion guide covering native chat, responses, completions, embeddings, decisions, streaming, and Fireworks-specific parameter handling"
 icon: "sparkles"
 ---
 
@@ -11,6 +11,7 @@ Fireworks is an **OpenAI-compatible provider** in Bifrost with native support fo
 - **Responses API** via `/v1/responses`
 - **Text Completions** via `/v1/completions`
 - **Embeddings** via `/v1/embeddings`
+- **Decisions** via `/v1/systemone`, for the Rune decision model
 - **Streaming** for chat, responses, and completions
 - **Tool calling** for chat and responses
 - **Optional Anthropic-compatible mode** via `/v1/messages`, enabled per key or per alias with `use_anthropic_endpoints`
@@ -25,6 +26,7 @@ Unless noted below, Fireworks follows the standard OpenAI-compatible request and
 | Responses API | ✅ | ✅ | `/v1/responses` | `/v1/messages` |
 | Text Completions | ✅ | ✅ | `/v1/completions` | `/v1/completions` (unaffected) |
 | Embeddings | ✅ | ❌ | `/v1/embeddings` | `/v1/embeddings` (unaffected) |
+| Decisions | ✅ | ❌ | `/v1/systemone` | `/v1/systemone` (unaffected) |
 | List Models | ✅ | - | `/v1/models` | `/v1/models` (unaffected) |
 | Images | ❌ | ❌ | - | - |
 | Speech / Transcription | ❌ | ❌ | - | - |
@@ -319,7 +321,49 @@ Fireworks documents additional embedding-specific fields such as `prompt_templat
 
 ---
 
-# 5. Unsupported Features
+# 5. Decisions (Rune)
+
+Rune is Fireworks' decision model, served by `POST /v1/systemone`. It returns calibrated probabilities for typed questions instead of text, so it is reached through Bifrost's decision routes, not chat:
+
+| Bifrost route | Request shape |
+|---|---|
+| `/v1/decisions` | Bifrost's normalized shape |
+| `/openai/v1/decisions` | OpenAI's Decisions API |
+| `/typesafe/v1/systemone` | TypeSafe's System One API |
+
+Use `fireworks/accounts/fireworks/models/rune` as the model.
+
+| Bifrost question type | Fireworks question type | Answer |
+|---|---|---|
+| `predicate` | `noul` | `probability` in [0,1] |
+| `choice` | `choice` | the option with the highest probability, with `probabilities` and `confidence` |
+| `score` | `score` | probability-weighted level index, with `probabilities`, `confidence`, and `legend` |
+
+The input becomes the System One `state`: text as a string, a structured input as an object, and a conversation as its list of messages, so assistant turns, tool calls, and tool outputs are read as evidence. A predicate's `criteria` are sent as they are.
+
+```bash
+curl -X POST http://localhost:8080/v1/decisions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fireworks/accounts/fireworks/models/rune",
+    "input": "Customer: I was double charged and nobody replied.",
+    "questions": [
+      {"type": "predicate", "name": "is_frustrated", "instructions": "Is the customer frustrated?"}
+    ]
+  }'
+```
+
+Rune reads text only. Fireworks does not reject an image inside the state or an image sent by reference: it answers without reading it. Bifrost therefore refuses both with a `400` instead of returning an answer that never saw the image. Everything else Fireworks does not serve comes back as Fireworks' own error, such as a box question (`422`), a `choice` with more than 208 options (`400`), or a model that does not serve decisions (`400`).
+
+**Cached input.** Fireworks reports the input tokens it served from its prompt cache. Bifrost carries them as cached-read tokens on `usage`, and prices them at the model's cached-input rate.
+
+<Note>
+Rune is not a chat model: a chat or Responses request for it fails upstream with `This model only serves /v1/systemone`. With the compat plugin's `convert_decision_to_responses` on, Bifrost still sends Rune to `/v1/systemone`, and emulates decisions only for Fireworks' chat models.
+</Note>
+
+---
+
+# 6. Unsupported Features
 
 The following operations are still unsupported by the Fireworks provider in Bifrost:
 
@@ -335,7 +379,7 @@ The following operations are still unsupported by the Fireworks provider in Bifr
 
 ---
 
-# 6. Caveats
+# 7. Caveats
 
 <Accordion title="Prompt Caching Semantics">
 For Fireworks chat completions, Bifrost maps `prompt_cache_key` to Fireworks `prompt_cache_isolation_key`, which is the Fireworks body field for cache isolation. Fireworks also accepts the header form `x-prompt-cache-isolation-key`. For text completions, Bifrost extracts `prompt_cache_key` from `extra_params` and maps it to the same Fireworks body field. If you need Fireworks session-affinity behavior, pass `user`, configure `x-session-affinity` in provider extra headers, or send it through the HTTP gateway via `x-bf-eh-x-session-affinity`. Live cache-hit behavior remains model and deployment dependent.
