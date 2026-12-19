@@ -7,6 +7,7 @@ package codemode
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -62,6 +63,54 @@ type JSONText string
 type JSONTextEngine interface {
 	TakesJSONText() bool
 }
+
+// UpstreamError is a nested call the host could not complete (upstream failure, timeout, lost session).
+// Error is the full diagnostic; Public is what a model may be shown, with no server-supplied text.
+type UpstreamError struct {
+	Server, Tool string
+	Public       string // the public reason: Bifrost's own words, never the upstream's
+	Cause        error
+	connect      bool // the connection could not be set up: Error is the cause's own text
+}
+
+// Error returns the full diagnostic, the upstream's own text included.
+func (e *UpstreamError) Error() string {
+	if e.connect {
+		return e.Cause.Error()
+	}
+	return fmt.Sprintf("tool call failed for %s.%s: %v", e.Server, e.Tool, e.Cause)
+}
+
+// PublicMessage returns the message a model may see.
+func (e *UpstreamError) PublicMessage() string {
+	return fmt.Sprintf("tool call failed for %s.%s: %s", e.Server, e.Tool, e.Public)
+}
+
+// Unwrap returns the cause.
+func (e *UpstreamError) Unwrap() error { return e.Cause }
+
+// PublicError is a nested call refused for a reason the model may see as it is: an authorization or
+// unattended-run refusal, an unbound server, or a plugin's own words for a call its hook refused, or whose
+// successful result it turned into an error.
+type PublicError struct {
+	Message string
+	Cause   error
+}
+
+// Error returns the public reason.
+func (e *PublicError) Error() string { return e.Message }
+
+// Unwrap returns the cause.
+func (e *PublicError) Unwrap() error { return e.Cause }
+
+// ToolReportedError is a result whose text reports a failure ("Error: ...") without the protocol's
+// error flag: the tool ran and said it failed, in the words its message holds.
+type ToolReportedError struct {
+	Message string
+}
+
+// Error returns the tool's message.
+func (e *ToolReportedError) Error() string { return e.Message }
 
 // ToolCaller runs one nested tool call for a script. It returns the value the script
 // receives: a JSON-compatible Go value or a ToolError, or an error that the engine raises

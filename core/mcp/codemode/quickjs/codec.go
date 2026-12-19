@@ -225,3 +225,7 @@ func decodeBounded(text string, limits schemas.MCPCodeModeLimits) (interface{}, 
 	}
 	return value, nil
 }
+
+// TakesJSONText reports that the engine decodes a JSON tool result itself, from bounded text
+// (see jsonTextToValue), so the host builds no Go value graph for it.
+func (engine) TakesJSONText() bool { return true }

@@ -69,12 +69,227 @@ func (s *Host) serverBound(ctx context.Context, toolsPerClient map[string][]sche
 	return client != nil && client.ExecutionConfig != nil && client.ExecutionConfig.CodeModeFor(ctx)
 }
 
-// extractResultFromChatMessage extracts the result from a chat message and parses it as JSON if possible.
-func extractResultFromChatMessage(msg *schemas.ChatMessage) interface{} {
+// extractResultFromChatMessage parses a chat message's result as JSON if possible (as text when textDepth > 0).
+func extractResultFromChatMessage(msg *schemas.ChatMessage, textDepth int) interface{} {
 	if msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
 		return nil
 	}
-	return decodeToolResult(*msg.Content.ContentStr)
+	return decodeResult(*msg.Content.ContentStr, textDepth)
+}
+
+// decodeResult is decodeToolResult, or decodeToolResultText with a textDepth above zero.
+func decodeResult(raw string, textDepth int) interface{} {
+	if textDepth > 0 {
+		return decodeToolResultText(raw, textDepth)
+	}
+	return decodeToolResult(raw)
+}
+
+// decodeToolResultText is decodeToolResult for an engine that decodes JSON itself: it builds no
+// Go value graph and hands JSON over as JSONText (a JSON string holding an object or array
+// unwrapped once); plain text and a JSON string are strings. validJSON reads no deeper than
+// maxDepth: a result nested deeper is handed over unread, for the engine to refuse.
+func decodeToolResultText(raw string, maxDepth int) interface{} {
+	trimmed := strings.TrimSpace(raw)
+	valid, deep := validJSON(trimmed, maxDepth)
+	if deep {
+		return JSONText(trimmed)
+	}
+	if !valid {
+		return raw
+	}
+	if !strings.HasPrefix(trimmed, `"`) {
+		return JSONText(trimmed)
+	}
+	wrapped := gjson.Parse(trimmed).String()
+	inner := strings.TrimSpace(wrapped)
+	if strings.HasPrefix(inner, "{") || strings.HasPrefix(inner, "[") {
+		if valid, deep := validJSON(inner, maxDepth); valid || deep {
+			return JSONText(inner)
+		}
+	}
+	return wrapped
+}
+
+// validJSON reports whether text is one JSON value, by gjson.Valid's rules, without recursing
+// (open arrays and objects are a stack of bytes), in O(len(text)) time. With maxDepth above zero
+// it stops at the first array or object nested deeper than maxDepth and reports deep.
+func validJSON(text string, maxDepth int) (valid, deep bool) {
+	const (
+		wantValue      = iota // a value
+		wantValueOrEnd        // a value or ']', just after '['
+		wantKeyOrEnd          // a key or '}', just after '{'
+		wantKey               // a key, after ','
+		wantColon             // ':' after a key
+		wantMore              // ',' or the end of the open array or object; spaces only at the top
+	)
+	var open []byte
+	state := wantValue
+	for i := 0; i < len(text); {
+		c := text[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			i++
+			continue
+		}
+		switch state {
+		case wantValue, wantValueOrEnd:
+			if c == ']' && state == wantValueOrEnd {
+				open = open[:len(open)-1]
+				state = wantMore
+				i++
+				continue
+			}
+			switch {
+			case c == '[' || c == '{':
+				if maxDepth > 0 && len(open) >= maxDepth {
+					return false, true
+				}
+				open = append(open, c)
+				state = wantKeyOrEnd
+				if c == '[' {
+					state = wantValueOrEnd
+				}
+				i++
+				continue
+			case c == '"':
+				end, ok := scanJSONString(text, i+1)
+				if !ok {
+					return false, false
+				}
+				i = end
+			case c == '-' || (c >= '0' && c <= '9'):
+				end, ok := scanJSONNumber(text, i)
+				if !ok {
+					return false, false
+				}
+				i = end
+			case strings.HasPrefix(text[i:], "true"):
+				i += 4
+			case strings.HasPrefix(text[i:], "false"):
+				i += 5
+			case strings.HasPrefix(text[i:], "null"):
+				i += 4
+			default:
+				return false, false
+			}
+			state = wantMore
+		case wantKeyOrEnd, wantKey:
+			if c == '}' && state == wantKeyOrEnd {
+				open = open[:len(open)-1]
+				state = wantMore
+				i++
+				continue
+			}
+			if c != '"' {
+				return false, false
+			}
+			end, ok := scanJSONString(text, i+1)
+			if !ok {
+				return false, false
+			}
+			i = end
+			state = wantColon
+		case wantColon:
+			if c != ':' {
+				return false, false
+			}
+			i++
+			state = wantValue
+		case wantMore:
+			if len(open) == 0 {
+				return false, false
+			}
+			top := open[len(open)-1]
+			switch {
+			case c == ',':
+				state = wantKey
+				if top == '[' {
+					state = wantValue
+				}
+			case (c == ']' && top == '[') || (c == '}' && top == '{'):
+				open = open[:len(open)-1]
+			default:
+				return false, false
+			}
+			i++
+		}
+	}
+	return state == wantMore && len(open) == 0, false
+}
+
+// scanJSONString returns the index after the JSON string whose contents start at i, and false
+// when it is not one: a control character, an unknown escape or no closing quote.
+func scanJSONString(text string, i int) (int, bool) {
+	for ; i < len(text); i++ {
+		switch c := text[i]; {
+		case c < ' ':
+			return i, false
+		case c == '"':
+			return i + 1, true
+		case c == '\\':
+			i++
+			if i == len(text) {
+				return i, false
+			}
+			switch text[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				for j := 0; j < 4; j++ {
+					i++
+					if i >= len(text) || !isHexDigit(text[i]) {
+						return i, false
+					}
+				}
+			default:
+				return i, false
+			}
+		}
+	}
+	return i, false
+}
+
+// scanJSONNumber returns the index after the JSON number starting at i, false when it is none.
+func scanJSONNumber(text string, i int) (int, bool) {
+	digits := func(i int) int {
+		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+			i++
+		}
+		return i
+	}
+	if text[i] == '-' {
+		i++
+	}
+	if i == len(text) || text[i] < '0' || text[i] > '9' {
+		return i, false
+	}
+	if text[i] == '0' {
+		i++
+	} else {
+		i = digits(i)
+	}
+	if i < len(text) && text[i] == '.' {
+		i++
+		if i == len(text) || text[i] < '0' || text[i] > '9' {
+			return i, false
+		}
+		i = digits(i)
+	}
+	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		if i < len(text) && (text[i] == '+' || text[i] == '-') {
+			i++
+		}
+		if i == len(text) || text[i] < '0' || text[i] > '9' {
+			return i, false
+		}
+		i = digits(i)
+	}
+	return i, true
+}
+
+// isHexDigit reports whether c is a hexadecimal digit.
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // decodeToolResult turns a tool's text result into the value a script receives: the decoded
@@ -105,7 +320,7 @@ func joinTextBlocks(texts []string) string {
 	if len(texts) > 1 {
 		allJSON := true
 		for _, text := range texts {
-			if !gjson.Valid(text) {
+			if valid, _ := validJSON(text, 0); !valid {
 				allJSON = false
 				break
 			}
@@ -118,7 +333,7 @@ func joinTextBlocks(texts []string) string {
 }
 
 // extractResultFromResponsesMessage extracts the result or error from a ResponsesMessage.
-func extractResultFromResponsesMessage(msg *schemas.ResponsesMessage) (interface{}, error) {
+func extractResultFromResponsesMessage(msg *schemas.ResponsesMessage, textDepth int) (interface{}, error) {
 	if msg == nil {
 		return nil, nil
 	}
@@ -134,7 +349,7 @@ func extractResultFromResponsesMessage(msg *schemas.ResponsesMessage) (interface
 
 		if msg.ResponsesToolMessage.Output != nil {
 			if msg.ResponsesToolMessage.Output.ResponsesToolCallOutputStr != nil {
-				return decodeToolResult(*msg.ResponsesToolMessage.Output.ResponsesToolCallOutputStr), nil
+				return decodeResult(*msg.ResponsesToolMessage.Output.ResponsesToolCallOutputStr, textDepth), nil
 			}
 
 			if len(msg.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks) > 0 {
@@ -145,7 +360,7 @@ func extractResultFromResponsesMessage(msg *schemas.ResponsesMessage) (interface
 					}
 				}
 				if len(textParts) > 0 {
-					return decodeToolResult(joinTextBlocks(textParts)), nil
+					return decodeResult(joinTextBlocks(textParts), textDepth), nil
 				}
 			}
 		}

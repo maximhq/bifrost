@@ -11,6 +11,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 func TestGetCanonicalToolName(t *testing.T) {
@@ -48,7 +49,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err == nil {
 			t.Errorf("Expected error, got nil")
 		}
@@ -70,7 +71,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
@@ -89,7 +90,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
@@ -118,7 +119,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
@@ -141,7 +142,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
@@ -157,7 +158,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 	})
 
 	t.Run("Handle nil message", func(t *testing.T) {
-		result, err := extractResultFromResponsesMessage(nil)
+		result, err := extractResultFromResponsesMessage(nil, 0)
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
@@ -169,7 +170,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 	t.Run("Handle message without ResponsesToolMessage", func(t *testing.T) {
 		msg := &schemas.ResponsesMessage{}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
@@ -190,7 +191,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err != nil {
 			t.Errorf("Expected no error for empty error string, got: %v", err)
 		}
@@ -212,7 +213,7 @@ func TestExtractResultFromResponsesMessage(t *testing.T) {
 			},
 		}
 
-		result, err := extractResultFromResponsesMessage(msg)
+		result, err := extractResultFromResponsesMessage(msg, 0)
 		if err == nil || err.Error() != "tool call returned an error" {
 			t.Fatalf("Expected fallback structured error, got result=%v err=%v", result, err)
 		}
@@ -231,7 +232,7 @@ func TestExtractResultFromChatMessage(t *testing.T) {
 			},
 		}
 
-		result := extractResultFromChatMessage(msg)
+		result := extractResultFromChatMessage(msg, 0)
 		if result != content {
 			t.Errorf("Expected result '%s', got '%v'", content, result)
 		}
@@ -245,7 +246,7 @@ func TestExtractResultFromChatMessage(t *testing.T) {
 			},
 		}
 
-		result := extractResultFromChatMessage(msg)
+		result := extractResultFromChatMessage(msg, 0)
 		resultMap, ok := result.(map[string]interface{})
 		if !ok {
 			t.Errorf("Expected map, got %T", result)
@@ -257,7 +258,7 @@ func TestExtractResultFromChatMessage(t *testing.T) {
 	})
 
 	t.Run("Handle nil ChatMessage", func(t *testing.T) {
-		result := extractResultFromChatMessage(nil)
+		result := extractResultFromChatMessage(nil, 0)
 		if result != nil {
 			t.Errorf("Expected nil result for nil message, got %v", result)
 		}
@@ -265,7 +266,7 @@ func TestExtractResultFromChatMessage(t *testing.T) {
 
 	t.Run("Handle ChatMessage without Content", func(t *testing.T) {
 		msg := &schemas.ChatMessage{}
-		result := extractResultFromChatMessage(msg)
+		result := extractResultFromChatMessage(msg, 0)
 		if result != nil {
 			t.Errorf("Expected nil result for message without content, got %v", result)
 		}
@@ -299,6 +300,76 @@ func TestDecodeToolResult(t *testing.T) {
 				t.Fatalf("decodeToolResult(%s) = %#v, want %#v", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+// validJSONCases are texts gjson.Valid accepts and refuses: the grammar's edges, which validJSON
+// must judge the same way.
+var validJSONCases = []string{
+	``, ` `, `1`, `-`, `-0`, `01`, `1.`, `1.5`, `1e`, `1e+`, `1E-7`, `-1.5e10`, `.5`, `+1`,
+	`"a"`, `"\u12"`, `"\u12ab"`, `"\x"`, `"\/"`, `"tab\there"`, "\"raw\ttab\"", `"unterminated`,
+	`true`, `tru`, `truex`, `false`, `null`, `nul`, `[]`, `[ ]`, `[1,]`, `[,1]`, `[1 2]`, `[1,[2,[3]]]`,
+	`{}`, `{"a":1}`, `{"a" : [1, {"b": null}] }`, `{"a"}`, `{"a":}`, `{a:1}`, `{"a":1,}`, `{"a":1 "b":2}`,
+	`[}`, `{]`, `[[]`, `[]]`, `1 2`, ` [1] `, "[1]\n", `{"a":1}x`, `[1]]`,
+}
+
+// TestValidJSONAgreesWithGJSON checks validJSON against gjson.Valid on the grammar's edges, and
+// that its depth bound stops at the first value nested deeper than it without reading on.
+func TestValidJSONAgreesWithGJSON(t *testing.T) {
+	for _, text := range validJSONCases {
+		if valid, deep := validJSON(text, 0); valid != gjson.Valid(text) || deep {
+			t.Errorf("validJSON(%q) = %v, %v; gjson.Valid says %v", text, valid, deep, gjson.Valid(text))
+		}
+	}
+	for text, wantDeep := range map[string]bool{`[[1]]`: false, `[[[1]]]`: true, `{"a":{"b":[]}}`: true, `[[1],[2]]`: false, `[[[` + `oops`: true} {
+		valid, deep := validJSON(text, 2)
+		if deep != wantDeep || (deep && valid) {
+			t.Errorf("validJSON(%q, 2) = %v, %v; want deep %v", text, valid, deep, wantDeep)
+		}
+	}
+	deep := strings.Repeat("[", 1_000_000) + strings.Repeat("]", 1_000_000)
+	if valid, tooDeep := validJSON(deep, 0); !valid || tooDeep {
+		t.Fatal("a valid array nested a million deep, read in full")
+	}
+	if got := decodeToolResultText(deep, 10); got != JSONText(deep) {
+		t.Fatalf("a result nested past the limit is handed over unread: %T", got)
+	}
+}
+
+// FuzzValidJSON checks that validJSON judges any text as gjson.Valid does.
+func FuzzValidJSON(f *testing.F) {
+	for _, text := range validJSONCases {
+		f.Add(text)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		if valid, _ := validJSON(text, 0); valid != gjson.Valid(text) {
+			t.Fatalf("validJSON(%q) = %v, gjson.Valid says %v", text, valid, gjson.Valid(text))
+		}
+	})
+}
+
+// For an engine that decodes JSON itself the result stays text: the same JSON decodeToolResult
+// decodes, a wrapped object or array unwrapped once, and no Go container built.
+func TestDecodeToolResultText(t *testing.T) {
+	for _, raw := range []string{`"{\"title\":\"Example Domain\"}"`, `" [1, 2]"`, `"123"`, `"{not json"`, `"\"{\\\"a\\\":1}\""`,
+		"not json at all", `{"a":1}`, ` {"b": [1, 2]} `, `42`, `true`, `null`, `[1, {"x": "y"}]`} {
+		got := decodeToolResultText(raw, 64)
+		var asGo interface{}
+		switch v := got.(type) {
+		case JSONText:
+			if err := sonic.Unmarshal([]byte(v), &asGo); err != nil {
+				t.Fatalf("%s: not JSON: %v", raw, err)
+			}
+		case string:
+			asGo = v
+		default:
+			t.Fatalf("%s: built a %T", raw, got)
+		}
+		gotJSON, _ := sonic.Marshal(asGo)
+		wantJSON, _ := sonic.Marshal(decodeToolResult(raw))
+		if string(gotJSON) != string(wantJSON) {
+			t.Errorf("%s: text decodes to %s, decodeToolResult gives %s", raw, gotJSON, wantJSON)
+		}
 	}
 }
 
@@ -433,7 +504,7 @@ func BenchmarkExtractResultFromChatMessage(b *testing.B) {
 			msg := &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &tc.text}}
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = extractResultFromChatMessage(msg)
+				_ = extractResultFromChatMessage(msg, 0)
 			}
 		})
 	}
@@ -529,3 +600,33 @@ type budgetFunc func(size int) error
 
 // Charge calls the function.
 func (f budgetFunc) Charge(size int) error { return f(size) }
+
+// TestKeepsOpErrorKeepsUpstreamFailuresPrivate checks the rule for a failed call's pipeline error: an
+// upstream or connection failure is always kept (and only its public reason shown), whatever error a
+// hook returns over it; any other op error is kept only when the pipeline passes it on.
+func TestKeepsOpErrorKeepsUpstreamFailuresPrivate(t *testing.T) {
+	upstream := &UpstreamError{Server: "srv", Tool: "read", Public: "the upstream call failed", Cause: errors.New("HTTP 500: stack at main.call()\nhost db-7.internal")}
+	replaced := func(message string) *schemas.ErrorField {
+		return &schemas.ErrorField{Message: message, Error: errors.New(message)}
+	}
+	for name, tc := range map[string]*schemas.ErrorField{
+		"passed through":                  {Message: upstream.Error(), Error: upstream},
+		"passed through, own words":       {Message: "Tool access denied by policy", Error: upstream},
+		"replaced, whole diagnostic":      replaced("plugin note: " + upstream.Error()),
+		"replaced, shortened multiline":   replaced("500 from\ndb-7.internal"),
+		"replaced, own words":             replaced("Tool access denied by policy"),
+		"replaced, no error, own words":   {Message: "Tool access denied by policy"},
+		"replaced, message only, no type": {Message: "note: HTTP 500"},
+	} {
+		if !keepsOpError(tc, upstream) {
+			t.Errorf("%s: keepsOpError(%q) = false, want true", name, tc.Message)
+		}
+	}
+	if !keepsOpError(replaced("plugin note"), connectError("srv", "read", errors.New("dial tcp 10.0.0.7:443: refused"))) {
+		t.Error("a connection failure must be kept whatever a hook replaces it with")
+	}
+	plain := errors.New("denied")
+	if !keepsOpError(&schemas.ErrorField{Message: "plugin note", Error: plain}, plain) || keepsOpError(replaced("plugin note: denied"), plain) {
+		t.Error("an op error that is not an upstream failure is kept only when passed on")
+	}
+}
