@@ -432,6 +432,11 @@ type ConfigStore interface {
 	DeleteRelay(ctx context.Context, name string) error
 	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
 	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
+	// RelayUsesOauthConfig reports whether a stored relay signs in with the OAuth client oauthConfigID.
+	RelayUsesOauthConfig(ctx context.Context, oauthConfigID string) (bool, error)
+	// MarkPerUserHeaderCredentialsNeedsUpdateByTarget flips every active header credential held for
+	// target to 'needs_update', for a change of the header names the target declares.
+	MarkPerUserHeaderCredentialsNeedsUpdateByTarget(ctx context.Context, target schemas.CredentialTarget) error
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
 	// RDB implementation) so wrappers that embed ConfigStore — like the

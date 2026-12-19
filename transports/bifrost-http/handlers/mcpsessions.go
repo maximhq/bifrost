@@ -88,6 +88,19 @@ type mcpClientSummary struct {
 	awaitingVerification bool   // the client serves no caller until an admin verifies it; not on the wire
 }
 
+// relaySummary names the relay a credential or flow row is held for.
+type relaySummary struct {
+	Name string `json:"name"`
+}
+
+// relaySummaryOf is the relay target names, or nil when it names a target of another kind.
+func relaySummaryOf(target schemas.CredentialTarget) *relaySummary {
+	if target.Kind != schemas.CredentialTargetRelay || target.ID == "" {
+		return nil
+	}
+	return &relaySummary{Name: target.ID}
+}
+
 // mcpSessionDiscovery is what Bifrost discovered with a credential row's
 // binding on a client with per_user_discovery on.
 type mcpSessionDiscovery struct {
@@ -125,6 +138,7 @@ type mcpSessionRow struct {
 	User            *userSummary       `json:"user,omitempty"` // Preloaded by enterprise on user-keyed rows; nil in OSS so UI falls back to user_id
 	VirtualKey      *virtualKeySummary `json:"virtual_key,omitempty"`
 	MCPClient       *mcpClientSummary  `json:"mcp_client,omitempty"`
+	Relay           *relaySummary      `json:"relay,omitempty"`             // Set on rows held for a relay instead of an MCP client
 	SessionID       *string            `json:"session_id,omitempty"`        // Session-mode identity: caller-issued x-bf-mcp-session-id value
 	Status          string             `json:"status"`                      // OAuth: 'active' | 'orphaned' | 'pending' | 'needs_reauth'. Headers: 'active' | 'orphaned' | 'needs_update'.
 	ExpiresAt       *string            `json:"expires_at,omitempty"`        // OAuth-only; nil for non-expiring tokens and always nil for headers
@@ -982,6 +996,7 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 // mcpSessionConnectRequest is the body of POST /api/mcp/sessions/connect.
 type mcpSessionConnectRequest struct {
 	MCPClientID string `json:"mcp_client_id"`
+	RelayName   string `json:"relay_name,omitempty"` // connect to a per-user relay instead of an MCP client
 	Origin      string `json:"origin,omitempty"`     // Deprecated: send the dashboard page as a return_url path instead
 	ReturnURL   string `json:"return_url,omitempty"` // page the OAuth callback returns to: a /workspace/ path, or a URL whose origin is on mcp_oauth_return_url_allowlist
 }
@@ -1002,8 +1017,12 @@ type mcpSessionConnectRequest struct {
 // names to submit, for PUT /api/mcp/per-user-headers/flows/{id}.
 func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 	var req mcpSessionConnectRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil || req.MCPClientID == "" {
+	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil || (req.MCPClientID == "" && req.RelayName == "") {
 		SendError(ctx, fasthttp.StatusBadRequest, "mcp_client_id is required")
+		return
+	}
+	if req.RelayName != "" {
+		h.connectRelay(ctx, req)
 		return
 	}
 	if req.Origin != "" && req.Origin != tables.MCPOauthFlowOriginHome {
@@ -1036,30 +1055,74 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 	defer cancel()
 	switch config.AuthType {
 	case schemas.MCPAuthTypePerUserOauth:
-		h.connectOAuth(ctx, bfCtx, userID, config, req.Origin, returnURL)
+		h.connectOAuth(ctx, bfCtx, userID, config.CredentialTarget(), req.Origin, returnURL)
 	case schemas.MCPAuthTypePerUserHeaders:
-		h.connectHeaders(ctx, bfCtx, userID, config)
+		h.connectHeaders(ctx, bfCtx, userID, config.CredentialTarget())
 	default:
 		SendError(ctx, fasthttp.StatusConflict, "This MCP server does not take your own credentials.")
 	}
 }
 
+// connectRelay is connect for a relay named by relay_name: the signed-in user's own sign-in to a
+// per_user_oauth relay, or their submission flow for a per_user_headers relay, under the same rules
+// as an MCP client. A relay the user may not call answers 404 as if it did not exist
+// (MCPManager.IsRelayAllowedForUser).
+func (h *MCPSessionsHandler) connectRelay(ctx *fasthttp.RequestCtx, req mcpSessionConnectRequest) {
+	if req.Origin != "" && req.Origin != tables.MCPOauthFlowOriginHome {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Unknown origin %q", req.Origin))
+		return
+	}
+	returnURL, ok := checkOAuthReturnURL(ctx, h.store, req.ReturnURL)
+	if !ok {
+		return
+	}
+	userID := callerUserIDFromCtx(ctx)
+	if userID == "" {
+		SendError(ctx, fasthttp.StatusForbidden, "Connecting to a relay needs a signed-in user.")
+		return
+	}
+	if h.store.ConfigStore == nil || h.mcpManager == nil || !h.mcpManager.IsRelayAllowedForUser(ctx, req.RelayName, userID) {
+		SendError(ctx, fasthttp.StatusNotFound, "Relay not found")
+		return
+	}
+	cfg, err := h.store.ConfigStore.GetRelay(ctx, req.RelayName)
+	if err != nil || cfg == nil {
+		SendError(ctx, fasthttp.StatusNotFound, "Relay not found")
+		return
+	}
+	bfCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
+	defer cancel()
+	target := cfg.CredentialTarget()
+	switch cfg.AuthType() {
+	case schemas.RelayAuthPerUserOAuth:
+		if target.OauthConfigID == "" {
+			SendError(ctx, fasthttp.StatusConflict, "This relay has no registered OAuth client yet.")
+			return
+		}
+		h.connectOAuth(ctx, bfCtx, userID, target, req.Origin, returnURL)
+	case schemas.RelayAuthPerUserHeaders:
+		h.connectHeaders(ctx, bfCtx, userID, target)
+	default:
+		SendError(ctx, fasthttp.StatusConflict, "This relay does not take your own credentials.")
+	}
+}
+
 // connectOAuth is connect's per_user_oauth branch.
-func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig, origin, returnURL string) {
+func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, target schemas.CredentialTarget, origin, returnURL string) {
 	provider := h.store.OAuthProvider
 	if provider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
-	if config.OauthConfigID == nil || *config.OauthConfigID == "" {
+	if target.OauthConfigID == "" {
 		SendError(ctx, fasthttp.StatusInternalServerError, "This MCP server has no OAuth configuration")
 		return
 	}
 	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.CredentialTarget(), redirectURI, schemas.MCPAuthModeUser, origin, returnURL)
+	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, target.OauthConfigID, target, redirectURI, schemas.MCPAuthModeUser, origin, returnURL)
 	if err != nil {
-		logger.Error("[mcp/sessions] connect flow init failed: mcp_client=%s err=%v", config.ID, err)
+		logger.Error("[mcp/sessions] connect flow init failed: %s=%s err=%v", target.Kind, target.ID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start signing in")
 		return
 	}
@@ -1076,7 +1139,7 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to build upstream authorize URL")
 		return
 	}
-	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", flowID, config.Name, nil, auditMCPSession("oauth_flow", config.ID, string(schemas.MCPAuthModeUser), &userID, nil))
+	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", flowID, target.Name, nil, auditSessionOf("oauth_flow", target, string(schemas.MCPAuthModeUser), &userID, nil))
 	SendJSON(ctx, map[string]any{
 		"kind":          "oauth",
 		"flow_id":       flowID,
@@ -1085,7 +1148,7 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 }
 
 // connectHeaders is connect's per_user_headers branch.
-func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig) {
+func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, target schemas.CredentialTarget) {
 	provider := h.store.MCPHeadersProvider
 	if provider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "Per-user headers provider not configured")
@@ -1096,14 +1159,14 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
 		return
 	}
-	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, schemas.MCPAuthModeUser, userID, config.CredentialTarget(), baseURL)
+	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, schemas.MCPAuthModeUser, userID, target, baseURL)
 	if err != nil {
-		logger.Error("[mcp/sessions] connect header flow init failed: mcp_client=%s err=%v", config.ID, err)
+		logger.Error("[mcp/sessions] connect header flow init failed: %s=%s err=%v", target.Kind, target.ID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start submitting your headers")
 		return
 	}
-	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", initiation.FlowID, config.Name, nil, auditMCPSession("header_flow", config.ID, string(schemas.MCPAuthModeUser), &userID, nil))
-	keys := config.PerUserHeaderKeys
+	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", initiation.FlowID, target.Name, nil, auditSessionOf("header_flow", target, string(schemas.MCPAuthModeUser), &userID, nil))
+	keys := target.PerUserHeaderKeys
 	if keys == nil {
 		keys = []string{}
 	}
@@ -1111,7 +1174,7 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 		"kind":                 "headers",
 		"flow_id":              initiation.FlowID,
 		"required_header_keys": keys,
-		"missing_header_keys":  h.missingCallerHeaderKeys(bfCtx, provider, userID, config.ID, keys),
+		"missing_header_keys":  h.missingCallerHeaderKeys(bfCtx, provider, userID, target, keys),
 	})
 }
 
@@ -1120,12 +1183,12 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 // can point them out. A user with no stored credential is missing none: everything is new to
 // them. Only key names are compared; no value leaves the store. A failed read is logged and
 // reports none, since it only drives a hint.
-func (h *MCPSessionsHandler) missingCallerHeaderKeys(ctx context.Context, provider schemas.MCPHeadersProvider, userID, mcpClientID string, required []string) []string {
+func (h *MCPSessionsHandler) missingCallerHeaderKeys(ctx context.Context, provider schemas.MCPHeadersProvider, userID string, target schemas.CredentialTarget, required []string) []string {
 	missing := []string{}
-	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeUser, userID, schemas.MCPClientCredentialTarget(mcpClientID))
+	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeUser, userID, target)
 	if err != nil {
 		if !errors.Is(err, schemas.ErrHeadersCredentialNotFound) {
-			logger.Warn("[mcp/sessions] connect could not read the stored header keys: mcp_client=%s err=%v", mcpClientID, err)
+			logger.Warn("[mcp/sessions] connect could not read the stored header keys: %s=%s err=%v", target.Kind, target.ID, err)
 		}
 		return missing
 	}
@@ -1301,6 +1364,7 @@ type mcpFlowDetailResponse struct {
 	FlowMode      string             `json:"flow_mode"`
 	Status        string             `json:"status"`
 	MCPClient     *mcpClientSummary  `json:"mcp_client,omitempty"`
+	Relay         *relaySummary      `json:"relay,omitempty"` // Set on a flow for a relay instead of an MCP client
 	OauthConfigID string             `json:"oauth_config_id"`
 	UserID        *string            `json:"user_id,omitempty"`
 	User          *userSummary       `json:"user,omitempty"`
@@ -1351,6 +1415,7 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 	} else if mcpClientID := mcpClientIDOf(flow.Target()); mcpClientID != "" {
 		resp.MCPClient = &mcpClientSummary{ClientID: mcpClientID}
 	}
+	resp.Relay = relaySummaryOf(flow.Target())
 	if flow.VirtualKey != nil {
 		resp.VirtualKey = &virtualKeySummary{ID: flow.VirtualKey.ID, Name: flow.VirtualKey.Name}
 	} else if flow.VirtualKeyID != nil {
@@ -1516,6 +1581,7 @@ func tokenRow(t tables.TableMCPOauthToken) mcpSessionRow {
 		OauthConfigID: t.OauthConfigID,
 	}
 	row.MCPClient = clientSummaryOf(t.MCPClient, t.Target())
+	row.Relay = relaySummaryOf(t.Target())
 	if t.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: t.VirtualKey.ID, Name: t.VirtualKey.Name}
 	} else if t.VirtualKeyID != nil {
@@ -1584,6 +1650,7 @@ func flowRow(f tables.TableMCPOauthFlow) mcpSessionRow {
 		OauthConfigID: f.OauthConfigID,
 	}
 	row.MCPClient = clientSummaryOf(f.MCPClient, f.Target())
+	row.Relay = relaySummaryOf(f.Target())
 	if f.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: f.VirtualKey.ID, Name: f.VirtualKey.Name}
 	} else if f.VirtualKeyID != nil {
@@ -1616,6 +1683,7 @@ func headerCredentialRow(c tables.TableMCPPerUserHeaderCredential) mcpSessionRow
 		UpdatedAt: &updated,
 	}
 	row.MCPClient = clientSummaryOf(c.MCPClient, c.Target())
+	row.Relay = relaySummaryOf(c.Target())
 	if c.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: c.VirtualKey.ID, Name: c.VirtualKey.Name}
 	} else if c.VirtualKeyID != nil {
@@ -1647,6 +1715,7 @@ func headerFlowRow(f tables.TableMCPPerUserHeaderFlow) mcpSessionRow {
 		CreatedAt: f.CreatedAt.UTC().Format(rfc3339Nano),
 	}
 	row.MCPClient = clientSummaryOf(f.MCPClient, f.Target())
+	row.Relay = relaySummaryOf(f.Target())
 	if f.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: f.VirtualKey.ID, Name: f.VirtualKey.Name}
 	} else if f.VirtualKeyID != nil {
@@ -1713,6 +1782,17 @@ func auditMCPSession(kind, mcpClientID, authMode string, userID, virtualKeyID *s
 	}
 	if virtualKeyID != nil {
 		snap["virtual_key_id"] = *virtualKeyID
+	}
+	return snap
+}
+
+// auditSessionOf snapshots a session's binding as auditMCPSession does, naming a relay target by
+// relay_name in place of mcp_client_id.
+func auditSessionOf(kind string, target schemas.CredentialTarget, authMode string, userID, virtualKeyID *string) map[string]any {
+	snap := auditMCPSession(kind, target.ID, authMode, userID, virtualKeyID)
+	if target.Kind == schemas.CredentialTargetRelay {
+		delete(snap, "mcp_client_id")
+		snap["relay_name"] = target.ID
 	}
 	return snap
 }

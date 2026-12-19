@@ -51,6 +51,28 @@ func (r *HeadersResolver) ConnectionHeaders(ctx *schemas.BifrostContext, target 
 	}
 }
 
+// StoredHeaders is ConnectionHeaders for background work with nobody waiting to submit values:
+// it returns the identity's stored values when every declared key has one and
+// ErrNotConnected otherwise, and never starts a flow.
+func (r *HeadersResolver) StoredHeaders(ctx *schemas.BifrostContext, target schemas.CredentialTarget) (http.Header, error) {
+	if r == nil || r.provider == nil {
+		return nil, fmt.Errorf("per-user headers requires an MCPHeadersProvider but none is configured")
+	}
+	mode, identity := target.CallerIdentity(ctx)
+	if identity == "" {
+		return nil, missingIdentityError("per-user headers", target)
+	}
+	cred, err := r.provider.GetCredentialByMode(ctx, mode, identity, target)
+	switch {
+	case err == nil && len(MissingHeaderKeys(target.PerUserHeaderKeys, cred.Headers)) == 0:
+		return HeaderValues(target.PerUserHeaderKeys, cred.Headers), nil
+	case err == nil, errors.Is(err, schemas.ErrHeadersCredentialNotFound), errors.Is(err, schemas.ErrHeadersCredentialNeedsUpdate):
+		return nil, fmt.Errorf("%w for %s", ErrNotConnected, subject(target))
+	default:
+		return nil, fmt.Errorf("failed to load per-user header credential for %s: %w", target.Name, err)
+	}
+}
+
 // authRequired starts the caller's submission flow for target and returns the error that points
 // them at it. Starting a flow grants nothing: the submission step checks the flow's recorded
 // identity, and a user's flow carries no shareable token.

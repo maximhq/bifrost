@@ -37,7 +37,15 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 			logger.Warn("skipping duplicate relay %q from config file", cfg.Name)
 			continue
 		}
+		if cfg.Auth.OauthConfigID != "" {
+			logger.Warn("ignoring auth.oauth_config_id on relay %q from config file: this field is managed by Bifrost and cannot be set via config.json", cfg.Name)
+			cfg.Auth.OauthConfigID = ""
+		}
 		if err := cfg.ValidateEndpoint(); err != nil {
+			logger.Warn("skipping relay %q from config file: %v", cfg.Name, err)
+			continue
+		}
+		if err := cfg.CheckOAuthClient(); err != nil {
 			logger.Warn("skipping relay %q from config file: %v", cfg.Name, err)
 			continue
 		}
@@ -73,7 +81,9 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 				continue
 			}
 			// A copy, since the store writes assigned route IDs back and the file's form is what is hashed.
-			if err := config.ConfigStore.UpdateRelay(ctx, cfg.Clone(), fileHash); err != nil {
+			update := cfg.Clone()
+			keepRelayOAuthClient(ctx, config, update)
+			if err := config.ConfigStore.UpdateRelay(ctx, update, fileHash); err != nil {
 				logger.Warn("failed to update relay %q: %v", cfg.Name, err)
 			}
 			continue
@@ -82,6 +92,7 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 			logger.Warn("failed to create relay %q: %v", cfg.Name, err)
 			continue
 		}
+		warnRelayOAuthClientPending(cfg)
 		keep[cfg.Name] = true
 	}
 	if !configData.isConfigJSONSourceOfTruth() || !configData.sectionPresent("relays") {
@@ -96,5 +107,26 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if err := config.ConfigStore.DeleteRelay(ctx, name); err != nil {
 			logger.Warn("failed to delete relay %q: %v", name, err)
 		}
+	}
+}
+
+// keepRelayOAuthClient keeps the OAuth client a stored per_user_oauth relay signs in with when the
+// file updates it, since the file never names one. A relay with none yet waits for one.
+func keepRelayOAuthClient(ctx context.Context, config *Config, cfg *schemas.RelayConfig) {
+	if cfg.AuthType() != schemas.RelayAuthPerUserOAuth {
+		return
+	}
+	if stored, err := config.ConfigStore.GetRelay(ctx, cfg.Name); err == nil && stored.AuthType() == schemas.RelayAuthPerUserOAuth {
+		cfg.Auth.OauthConfigID = stored.Auth.OauthConfigID
+	}
+	warnRelayOAuthClientPending(cfg)
+}
+
+// warnRelayOAuthClientPending says a per_user_oauth relay from the file has no OAuth client yet.
+// Registering one needs this gateway's callback URL, which a request carries, so the relay refuses
+// its calls until an administrator saves its auth.oauth_config through the API.
+func warnRelayOAuthClientPending(cfg *schemas.RelayConfig) {
+	if cfg.AuthType() == schemas.RelayAuthPerUserOAuth && cfg.Auth.OauthConfigID == "" {
+		logger.Warn("relay %q from config file has no registered OAuth client yet; save its auth.oauth_config through the API (PUT /api/relays/%s) to register one", cfg.Name, cfg.Name)
 	}
 }

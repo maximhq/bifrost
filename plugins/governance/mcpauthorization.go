@@ -50,3 +50,9 @@ func mcpToolCallAllowed(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequ
 func (p *GovernancePlugin) IsMCPAllowedForUser(_ context.Context, _, _ string) bool {
 	return false
 }
+
+// IsRelayAllowedForUser reports whether userID may call the relay named relayName. This governance
+// grants relays by virtual key only and knows no users, so it allows none.
+func (p *GovernancePlugin) IsRelayAllowedForUser(_ context.Context, _, _ string) bool {
+	return false
+}

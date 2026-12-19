@@ -71,6 +71,9 @@ type MCPManager interface {
 	// mcpClientName, which decides whether they may connect their own credential
 	// to it from the dashboard.
 	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
+	// IsRelayAllowedForUser reports whether the user may call the relay named relayName, which
+	// decides whether they may connect their own credential to it from the dashboard.
+	IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool
 	// IsMCPCredentialActionAllowedOnOthers reports whether the caller of ctx may take
 	// action on a per-user MCP credential that is not their own. A caller may
 	// always act on their own.
