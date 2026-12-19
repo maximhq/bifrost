@@ -3381,7 +3381,7 @@ func TestShouldStreamDecompress(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &lib.Config{}
 			if tt.customThreshold > 0 {
-				cfg.StreamingDecompressThreshold = tt.customThreshold
+				cfg.StreamingDecompressThreshold = func() int64 { return tt.customThreshold }
 			}
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.Set("Content-Encoding", "gzip")
@@ -3395,6 +3395,27 @@ func TestShouldStreamDecompress(t *testing.T) {
 				t.Errorf("shouldStreamDecompress() = %v, want %v (CL=%d, threshold=%d)", got, tt.want, tt.contentLength, tt.customThreshold)
 			}
 		})
+	}
+}
+
+// TestShouldStreamDecompressFollowsAThresholdThatChanges checks that the streaming threshold is
+// asked for on every request, so a size changed while the server runs applies to the next request.
+func TestShouldStreamDecompressFollowsAThresholdThatChanges(t *testing.T) {
+	var threshold atomic.Int64
+	threshold.Store(4096)
+	cfg := &lib.Config{StreamingDecompressThreshold: threshold.Load}
+	request := func() *fasthttp.RequestCtx {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.Set("Content-Encoding", "gzip")
+		ctx.Request.Header.SetContentLength(2048)
+		return ctx
+	}
+	if shouldStreamDecompress(cfg, request()) {
+		t.Fatal("a 2048-byte body streamed under a 4096-byte threshold")
+	}
+	threshold.Store(1024)
+	if !shouldStreamDecompress(cfg, request()) {
+		t.Fatal("a 2048-byte body did not stream once the threshold dropped to 1024 bytes")
 	}
 }
 
@@ -3654,7 +3675,7 @@ func TestRequestDecompressionMiddleware_StreamingPath_RealRequestStream(t *testi
 func TestRequestDecompressionMiddleware_StreamingPath_CompressedOverLimit(t *testing.T) {
 	const limitMB = 1
 	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: limitMB}})
-	config.StreamingDecompressThreshold = 1024
+	config.StreamingDecompressThreshold = func() int64 { return 1024 }
 	raw := make([]byte, 2<<20)
 	if _, err := cryptoRand.Read(raw); err != nil {
 		t.Fatal(err)
@@ -3686,7 +3707,7 @@ func TestRequestDecompressionMiddleware_StreamingPath_CompressedOverLimit(t *tes
 // would be parsed as the next request.
 func TestRequestDecompressionMiddleware_StreamingPath_OverLimitClosesConnection(t *testing.T) {
 	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
-	config.StreamingDecompressThreshold = 1024
+	config.StreamingDecompressThreshold = func() int64 { return 1024 }
 	raw := make([]byte, 2<<20)
 	if _, err := cryptoRand.Read(raw); err != nil {
 		t.Fatal(err)

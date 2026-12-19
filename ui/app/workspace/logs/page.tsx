@@ -1,4 +1,5 @@
 import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
@@ -24,6 +25,7 @@ import { useLazyGetLogByIdQuery, useLazyGetLogsQuery } from "@/lib/store/apis/lo
 import type { DisplayLogEntry, LogEntry, LogFilters, Pagination } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
@@ -45,6 +47,7 @@ export default function LogsPage() {
 
 	const hasDeleteAccess = useRbac(RbacResource.Logs, RbacOperation.Delete);
 	const hasRevealAccess = useRbac(RbacResource.Logs, RbacOperation.Reveal);
+	const canSearchContent = useRbac(RbacResource.Logs, RbacOperation.ViewContent);
 
 	const [deleteLogs] = useDeleteLogsMutation();
 	// Lazy query kept only for handleLogNavigate (fetches adjacent pages on demand)
@@ -90,6 +93,8 @@ export default function LogsPage() {
 			objects: parseAsSafeArrayOf.withDefault([]),
 			selected_key_ids: parseAsSafeArrayOf.withDefault([]),
 			virtual_key_ids: parseAsSafeArrayOf.withDefault([]),
+			// Older links filter by routing rule ID. The API reads a rule's ID as its router's, so the
+			// filters carry them as router IDs, and the next filter change drops this parameter.
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
 			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
@@ -146,9 +151,11 @@ export default function LogsPage() {
 	// session filter is active — that view is already scoped to one chain/session.
 	const grouped = urlState.grouped && !urlState.parent_request_id && !urlState.session_id;
 
+	const [timezone] = useTimezonePreference();
 	// Convert URL state to filters and pagination for API calls
 	const filters: LogFilters = useMemo(
 		() => ({
+			timezone,
 			parent_request_id: urlState.parent_request_id,
 			providers: urlState.providers,
 			models: urlState.models,
@@ -159,8 +166,7 @@ export default function LogsPage() {
 			objects: urlState.objects,
 			selected_key_ids: urlState.selected_key_ids,
 			virtual_key_ids: urlState.virtual_key_ids,
-			routing_rule_ids: urlState.routing_rule_ids,
-			model_router_ids: urlState.model_router_ids,
+			model_router_ids: [...new Set([...urlState.model_router_ids, ...urlState.routing_rule_ids])],
 			routing_engine_used: urlState.routing_engine_used,
 			apps: urlState.apps,
 			user_agents: urlState.user_agents,
@@ -175,7 +181,7 @@ export default function LogsPage() {
 			business_unit_ids: urlState.business_unit_ids,
 			project_ids: urlState.project_ids,
 			topic_ids: urlState.topic_ids,
-			content_search: urlState.content_search,
+			content_search: permittedContentSearch(urlState.content_search, canSearchContent),
 			request_id: urlState.request_id,
 			min_latency: urlState.min_latency ?? undefined,
 			max_latency: urlState.max_latency ?? undefined,
@@ -197,6 +203,7 @@ export default function LogsPage() {
 		}),
 		// Only re-derive filters when filter-related URL params change (not pagination)
 		[
+			timezone,
 			urlState.providers,
 			urlState.models,
 			urlState.aliases,
@@ -223,6 +230,7 @@ export default function LogsPage() {
 			urlState.project_ids,
 			urlState.topic_ids,
 			urlState.content_search,
+			canSearchContent,
 			urlState.request_id,
 			urlState.parent_request_id,
 			urlState.min_latency,
@@ -282,7 +290,7 @@ export default function LogsPage() {
 				objects: newFilters.objects || [],
 				selected_key_ids: newFilters.selected_key_ids || [],
 				virtual_key_ids: newFilters.virtual_key_ids || [],
-				routing_rule_ids: newFilters.routing_rule_ids || [],
+				routing_rule_ids: [],
 				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				apps: newFilters.apps || [],
@@ -729,7 +737,7 @@ export default function LogsPage() {
 			session: t("labels.session"),
 			service_tier: t("labels.serviceTier"),
 			virtual_key: t("labels.virtualKey"),
-			routing_rule: t("labels.routingRule"),
+			model_router: t("labels.modelRouter"),
 			team: t("labels.team"),
 			customer: t("labels.customer"),
 			user: t("labels.user"),
@@ -744,7 +752,7 @@ export default function LogsPage() {
 			"session",
 			"service_tier",
 			"virtual_key",
-			"routing_rule",
+			"model_router",
 			"team",
 			"customer",
 			"user",

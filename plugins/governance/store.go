@@ -3,6 +3,7 @@ package governance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -839,6 +841,42 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsageBy(ctx context.Context, rateLi
 		return s, true
 	})
 	return nil
+}
+
+// ChargeBudgetInWindow adds cost to the budget only while its window still starts at windowStart, and
+// reports whether it did. It is for usage that belongs to one known window, such as a log row found after
+// its counter was set: the window check and the increment are one compare-and-swap, so a reset that moves
+// the window first makes the charge a no-op instead of billing the new window. It never resets the budget
+// itself: a window that is due but not reset yet still holds the charge, and its reset clears it with the
+// rest of that window's usage. No-op when the budget is absent.
+func (gs *LocalGovernanceStore) ChargeBudgetInWindow(budgetID string, cost float64, windowStart time.Time) bool {
+	_, _, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
+		if !s.lastResetAt(BudgetSlot).Equal(windowStart) {
+			return s, false
+		}
+		s.Usage[BudgetSlot] = DollarCount(s.Usage[BudgetSlot].Dollars() + cost)
+		return s, true
+	})
+	return ok
+}
+
+// ChargeRateLimitInWindow is ChargeBudgetInWindow for rate limits. A non-zero tokens is checked against the
+// token window and a non-zero requests against the request window, and the charge lands only if every
+// window it touches still starts at windowStart. Requests are added in one step, so a row that counts
+// several requests is never split across two windows.
+func (gs *LocalGovernanceStore) ChargeRateLimitInWindow(rateLimitID string, tokens, requests int64, windowStart time.Time) bool {
+	_, _, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
+		if tokens != 0 && !s.lastResetAt(TokenSlot).Equal(windowStart) {
+			return s, false
+		}
+		if requests != 0 && !s.lastResetAt(RequestSlot).Equal(windowStart) {
+			return s, false
+		}
+		s.Usage[TokenSlot] = WholeCount(s.Usage[TokenSlot].Whole() + tokens)
+		s.Usage[RequestSlot] = WholeCount(s.Usage[RequestSlot].Whole() + requests)
+		return s, true
+	})
+	return ok
 }
 
 // baselineClearsUsage reports whether a baseline from a later window replaces local
@@ -2097,23 +2135,15 @@ func (gs *LocalGovernanceStore) checkRateLimit(entity string, rateLimit *configs
 	// Token limits - check if total usage (local + remote baseline) exceeds limit
 	// Skip this check if token limit has expired
 	if !tokenLimitExpired && rateLimit.TokenMaxLimit != nil && rateLimit.TokenCurrentUsage+tokensBaseline >= *rateLimit.TokenMaxLimit {
-		duration := "unknown"
-		if rateLimit.TokenResetDuration != nil {
-			duration = *rateLimit.TokenResetDuration
-		}
-		violations = append(violations, fmt.Sprintf("token limit exceeded (%d/%d, resets every %s)",
-			rateLimit.TokenCurrentUsage+tokensBaseline, *rateLimit.TokenMaxLimit, duration))
+		violations = append(violations, fmt.Sprintf("token limit exceeded (%d/%d, %s)",
+			rateLimit.TokenCurrentUsage+tokensBaseline, *rateLimit.TokenMaxLimit, rateLimitResetCadence(rateLimit.TokenResetDuration)))
 	}
 
 	// Request limits - check if total usage (local + remote baseline) exceeds limit
 	// Skip this check if request limit has expired
 	if !sessionContinuation && !requestLimitExpired && rateLimit.RequestMaxLimit != nil && rateLimit.RequestCurrentUsage+requestsBaseline >= *rateLimit.RequestMaxLimit {
-		duration := "unknown"
-		if rateLimit.RequestResetDuration != nil {
-			duration = *rateLimit.RequestResetDuration
-		}
-		violations = append(violations, fmt.Sprintf("request limit exceeded (%d/%d, resets every %s)",
-			rateLimit.RequestCurrentUsage+requestsBaseline, *rateLimit.RequestMaxLimit, duration))
+		violations = append(violations, fmt.Sprintf("request limit exceeded (%d/%d, %s)",
+			rateLimit.RequestCurrentUsage+requestsBaseline, *rateLimit.RequestMaxLimit, rateLimitResetCadence(rateLimit.RequestResetDuration)))
 	}
 
 	if len(violations) > 0 {
@@ -2440,8 +2470,8 @@ func keyByID(keys []schemas.Key, id string) ([]schemas.Key, bool) {
 	return nil, false
 }
 
-// pinnedKeys narrows keys to the one a pinned request is served from, in core's order: a routing-rule
-// pin, then the caller's key id, then the caller's key name. Unpinned, keys is returned as is. A pin
+// pinnedKeys narrows keys to the one a pinned request is served from, in core's order: a model
+// router's pin, then the caller's key id, then the caller's key name. Unpinned, keys is returned as is. A pin
 // that names no key returns false: core refuses that request, so no alias of it applies. The result
 // is a subslice, so nothing is allocated.
 func pinnedKeys(ctx context.Context, keys []schemas.Key) ([]schemas.Key, bool) {
@@ -2588,8 +2618,9 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 // rather than replaying one reset per elapsed window, and applying the returned
 // target makes an immediate re-evaluation return nil, so a target can never be
 // perpetually due (issue #4851 class).
+// The usage sync reads a budget's window start from LastReset, so keep it equal to the window start.
 func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
-	if budget == nil || budget.ResetDuration == "" {
+	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
 		return nil
 	}
 	// Sub-day durations have no calendar boundary; see rateLimitResetTarget.
@@ -2669,6 +2700,44 @@ func (gs *LocalGovernanceStore) ResetBudgetUsageInMemory(ctx context.Context, bu
 	reset := budgetView(settings, st)
 	gs.logger.Debug(fmt.Sprintf("Reset budget %s usage on operator request (boundary unchanged at %s)", budgetID, reset.LastReset))
 	return &reset, true
+}
+
+// SetBudgetUsageInMemory installs usage as both the budget's current usage and
+// its database baseline, so this node contributes a delta of zero to the
+// cluster total. It is the "set" counterpart of ResetBudgetUsageInMemory and
+// leaves the reset boundary alone. The reset generation moves too, so a dump
+// that snapshotted the old value cannot write it back.
+//
+// Returns false when the budget is unknown.
+func (gs *LocalGovernanceStore) SetBudgetUsageInMemory(ctx context.Context, budgetID string, usage float64) bool {
+	_, _, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
+		s.Usage[BudgetSlot] = DollarCount(usage)
+		s.LastDBUsage[BudgetSlot] = DollarCount(usage)
+		s.ResetGen++
+		return s, true
+	})
+	return ok
+}
+
+// SetRateLimitUsageInMemory installs token and request usage as both the rate
+// limit's current counters and their database baselines, leaving the window
+// boundaries alone. A negative argument leaves that counter untouched, which
+// lets a caller rebuild one dimension of a limit that only configures one.
+//
+// Returns false when the rate limit is unknown.
+func (gs *LocalGovernanceStore) SetRateLimitUsageInMemory(ctx context.Context, rateLimitID string, tokens, requests int64) bool {
+	_, _, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
+		if tokens >= 0 {
+			s.Usage[TokenSlot] = WholeCount(tokens)
+			s.LastDBUsage[TokenSlot] = WholeCount(tokens)
+		}
+		if requests >= 0 {
+			s.Usage[RequestSlot] = WholeCount(requests)
+			s.LastDBUsage[RequestSlot] = WholeCount(requests)
+		}
+		return s, true
+	})
+	return ok
 }
 
 // AdoptCalendarAlignmentInMemory re-anchors a budget onto the calendar grid when
@@ -2774,6 +2843,7 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context,
 // same instant from the same persisted row. See budgetResetTarget for why that
 // matters; the two must stay in step because a rate limit and a budget on the
 // same owner are expected to roll over together.
+// The usage sync reads each window start from TokenLastReset and RequestLastReset, so keep them exact.
 func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time) *time.Time {
 	target, due := gs.rateLimitResetDue(resetDuration, calendarAligned, anchor, lastReset, now, true)
 	if !due {
@@ -2788,7 +2858,7 @@ func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, cale
 // non-positive duration; checkRateLimit passes false so a misconfigured limit
 // is not logged on every request it checks.
 func (gs *LocalGovernanceStore) rateLimitResetDue(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time, logInvalid bool) (time.Time, bool) {
-	if resetDuration == nil {
+	if resetDuration == nil || configstoreTables.IsNeverResetDuration(*resetDuration) {
 		return time.Time{}, false
 	}
 	if calendarAligned && configstoreTables.IsCalendarAlignableDuration(*resetDuration) {
@@ -2821,6 +2891,17 @@ func (gs *LocalGovernanceStore) rateLimitResetDue(resetDuration *string, calenda
 		return target, true
 	}
 	return time.Time{}, false
+}
+
+// rateLimitResetCadence describes when a rate-limit counter resets, for violation messages.
+func rateLimitResetCadence(duration *string) string {
+	if duration == nil {
+		return "resets every unknown"
+	}
+	if configstoreTables.IsNeverResetDuration(*duration) {
+		return "never resets"
+	}
+	return "resets every " + *duration
 }
 
 // rateLimitResetTargets returns reset targets for the token and request counters.
@@ -3019,15 +3100,22 @@ type budgetDumpRow struct {
 	OverrideAnchorReset     *time.Time
 }
 
-// isDumpDeadlock reports whether a dump error is a database deadlock. In a
+// isDumpDeadlock reports whether a dump error is a Postgres deadlock (40P01). In a
 // multi-node setup that simply means another node wrote the same rows first;
 // this node's usage is still held in memory and in the gossip baselines, so the
-// next cycle persists it.
+// next cycle persists it. Serialization failures (40001) are not matched, since the
+// final dump at shutdown has no next cycle and must report them.
 func isDumpDeadlock(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "deadlock") ||
-		strings.Contains(errStr, "40P01") ||
-		strings.Contains(errStr, "1213")
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "40P01"
+	}
+	// Some wrappers flatten the driver error to text.
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 40P01") || strings.Contains(msg, "deadlock detected")
 }
 
 // supportsBatchedDump reports whether the dialect supports the
@@ -3035,6 +3123,69 @@ func isDumpDeadlock(err error) bool {
 // does here; every other dialect takes the per-row fallback.
 func supportsBatchedDump(tx *gorm.DB) bool {
 	return tx.Dialector.Name() == "postgres"
+}
+
+// dumpValues renders rows as the body of a VALUES list, one tuple per row, with its args.
+func dumpValues[T any](rows []T, tuple string, args func(T) []any) (string, []any) {
+	var sb strings.Builder
+	out := make([]any, 0, len(rows)*strings.Count(tuple, "?"))
+	for i, row := range rows {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(tuple)
+		out = append(out, args(row)...)
+	}
+	return sb.String(), out
+}
+
+// lockChangedDumpRows locks, in byte order of id and FOR NO KEY UPDATE, the rows of a batch that
+// currently match changed, the batch UPDATE's condition over t (the row) and v (the batch values, with
+// the given columns). The startup config sync locks in the same order, so the common case cannot deadlock
+// with it, idle rows stay unlocked and FK checks on them are not blocked. Callers still run their UPDATE
+// over the whole batch with its own filter, so a row that changed after the lock is written as before
+// (the final dump at shutdown must not leave stale usage); only that row is locked out of id order, and a
+// deadlock there is retryable: the dump retries next tick and the sync retries.
+func lockChangedDumpRows[T any](ctx context.Context, tx *gorm.DB, table string, batch []T, id func(T) string, tuple, columns string, args func(T) []any, changed string) error {
+	if tx.DryRun {
+		// A dry run executes nothing, so there is nothing to lock.
+		return nil
+	}
+	byID := make(map[string]T, len(batch))
+	ids := make([]string, 0, len(batch))
+	for _, row := range batch {
+		byID[id(row)] = row
+		ids = append(ids, id(row))
+	}
+	_, err := configstore.LockRowsInIDOrder(ctx, tx, table, ids, configstore.LockForNoKeyUpdate, func(chunk []string) (string, []any) {
+		rows := make([]T, 0, len(chunk))
+		for _, rowID := range chunk {
+			rows = append(rows, byID[rowID])
+		}
+		values, valueArgs := dumpValues(rows, tuple, args)
+		return "EXISTS (SELECT 1 FROM (VALUES " + values + ") AS v(" + columns + ") WHERE v.id = t.id AND (" + changed + "))", valueArgs
+	})
+	return err
+}
+
+// rateLimitDumpChanged matches a rate limit when some counter the dump may write would change: an UPDATE
+// that matches writes a new row version even when nothing changes, and every dump sends every row. The
+// last_reset and epoch bounds keep a counter captured in an older window, or before newer reset
+// evidence, here or on another node, from rolling a persisted reset back.
+const rateLimitDumpChanged = "(t.token_last_reset <= v.tlr AND t.token_usage_reset_epoch <= v.tue" +
+	" AND (t.token_current_usage, t.token_last_reset, t.token_usage_reset_epoch) IS DISTINCT FROM (v.tcu, v.tlr, v.tue))" +
+	" OR (t.request_last_reset <= v.rlr AND t.request_usage_reset_epoch <= v.rue" +
+	" AND (t.request_current_usage, t.request_last_reset, t.request_usage_reset_epoch) IS DISTINCT FROM (v.rcu, v.rlr, v.rue))"
+
+const (
+	rateLimitDumpTuple   = "(?::varchar,?::bigint,?::timestamptz,?::bigint,?::timestamptz,?::bigint,?::bigint)"
+	rateLimitDumpColumns = "id, tcu, tlr, rcu, rlr, tue, rue"
+)
+
+// rateLimitDumpArgs is the VALUES row of one rate limit, in rateLimitDumpColumns order.
+func rateLimitDumpArgs(row rateLimitDumpRow) []any {
+	return []any{row.ID, row.TokenCurrentUsage, row.TokenLastReset, row.RequestCurrentUsage, row.RequestLastReset,
+		row.TokenUsageResetEpoch, row.RequestUsageResetEpoch}
 }
 
 // dumpRateLimitBatch persists one batch of rate-limit counters, as a single
@@ -3068,9 +3219,14 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 		}
 		return nil
 	}
+	table := configstoreTables.TableRateLimit{}.TableName()
+	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row rateLimitDumpRow) string { return row.ID },
+		rateLimitDumpTuple, rateLimitDumpColumns, rateLimitDumpArgs, rateLimitDumpChanged); err != nil {
+		return err
+	}
+	values, args := dumpValues(batch, rateLimitDumpTuple, rateLimitDumpArgs)
 	var statement strings.Builder
-	args := make([]any, 0, len(batch)*7)
-	statement.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET ")
+	statement.WriteString("UPDATE " + table + " AS t SET ")
 	for index, dimension := range []struct{ prefix, usage, boundary, epoch string }{
 		{"token", "tcu", "tlr", "tue"}, {"request", "rcu", "rlr", "rue"},
 	} {
@@ -3088,17 +3244,7 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 			statement.WriteString(name + " = CASE WHEN " + guard + " THEN v." + column.value + " ELSE t." + name + " END")
 		}
 	}
-	statement.WriteString(" FROM (VALUES ")
-	for index, row := range batch {
-		if index > 0 {
-			statement.WriteString(",")
-		}
-		statement.WriteString("(?::varchar,?::bigint,?::timestamptz,?::bigint,?::timestamptz,?::bigint,?::bigint)")
-		args = append(args, row.ID, row.TokenCurrentUsage, row.TokenLastReset, row.RequestCurrentUsage, row.RequestLastReset, row.TokenUsageResetEpoch, row.RequestUsageResetEpoch)
-	}
-	statement.WriteString(") AS v(id, tcu, tlr, rcu, rlr, tue, rue) WHERE t.id = v.id" +
-		" AND ((t.token_last_reset <= v.tlr AND t.token_usage_reset_epoch <= v.tue AND (t.token_current_usage, t.token_last_reset, t.token_usage_reset_epoch) IS DISTINCT FROM (v.tcu, v.tlr, v.tue))" +
-		" OR (t.request_last_reset <= v.rlr AND t.request_usage_reset_epoch <= v.rue AND (t.request_current_usage, t.request_last_reset, t.request_usage_reset_epoch) IS DISTINCT FROM (v.rcu, v.rlr, v.rue)))")
+	statement.WriteString(" FROM (VALUES " + values + ") AS v(" + rateLimitDumpColumns + ") WHERE t.id = v.id AND (" + rateLimitDumpChanged + ")")
 	if err := tx.WithContext(ctx).Exec(statement.String(), args...).Error; err != nil {
 		return fmt.Errorf("failed to dump %d rate limits: %w", len(batch), err)
 	}
@@ -3151,41 +3297,32 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 	}
 
 	table := configstoreTables.TableBudget{}.TableName()
-
-	var overrideSQL strings.Builder
-	overrideArgs := make([]any, 0, len(batch)*8)
-	overrideSQL.WriteString("UPDATE " + table + " AS t SET " +
-		"override_amount = v.oa, override_mode = v.om, override_cycles_remaining = v.ocr, " +
-		"override_cycles_total = v.oct, override_anchor_reset = v.oar FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			overrideSQL.WriteString(",")
-		}
-		overrideSQL.WriteString("(?::varchar,?::double precision,?::varchar,?::integer,?::integer,?::timestamptz,?::timestamptz,?::bigint)")
-		overrideArgs = append(overrideArgs, row.ID, row.OverrideAmount, string(row.OverrideMode),
-			row.OverrideCyclesRemaining, row.OverrideCyclesTotal, row.OverrideAnchorReset, row.LastReset, row.UsageResetEpoch)
+	// The override write needs a strictly older last_reset; IS DISTINCT FROM keeps an unchanged row from
+	// getting a new row version. Both writes also need reset evidence no newer than the row's.
+	overrideChanged := "t.last_reset < v.lr AND t.usage_reset_epoch <= v.ure AND (t.override_amount, t.override_mode," +
+		" t.override_cycles_remaining, t.override_cycles_total, t.override_anchor_reset) IS DISTINCT FROM (v.oa, v.om, v.ocr, v.oct, v.oar)"
+	usageChanged := "t.last_reset " + usageGuard + " v.lr AND t.usage_reset_epoch <= v.ure" +
+		" AND (t.current_usage, t.last_reset, t.usage_reset_epoch) IS DISTINCT FROM (v.cu, v.lr, v.ure)"
+	const tuple = "(?::varchar,?::double precision,?::timestamptz,?::bigint,?::double precision,?::varchar,?::integer,?::integer,?::timestamptz)"
+	const columns = "id, cu, lr, ure, oa, om, ocr, oct, oar"
+	args := func(row budgetDumpRow) []any {
+		return []any{row.ID, row.CurrentUsage, row.LastReset, row.UsageResetEpoch, row.OverrideAmount, string(row.OverrideMode),
+			row.OverrideCyclesRemaining, row.OverrideCyclesTotal, row.OverrideAnchorReset}
 	}
-	// IS DISTINCT FROM keeps an unchanged row from getting a new row version.
-	overrideSQL.WriteString(") AS v(id, oa, om, ocr, oct, oar, lr, ure) WHERE t.id = v.id AND t.last_reset < v.lr AND t.usage_reset_epoch <= v.ure" +
-		" AND (t.override_amount, t.override_mode, t.override_cycles_remaining, t.override_cycles_total, t.override_anchor_reset)" +
-		" IS DISTINCT FROM (v.oa, v.om, v.ocr, v.oct, v.oar)")
-	if err := tx.WithContext(ctx).Exec(overrideSQL.String(), overrideArgs...).Error; err != nil {
+	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row budgetDumpRow) string { return row.ID },
+		tuple, columns, args, "("+overrideChanged+") OR ("+usageChanged+")"); err != nil {
+		return err
+	}
+	values, valueArgs := dumpValues(batch, tuple, args)
+
+	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET "+
+		"override_amount = v.oa, override_mode = v.om, override_cycles_remaining = v.ocr, "+
+		"override_cycles_total = v.oct, override_anchor_reset = v.oar "+
+		"FROM (VALUES "+values+") AS v("+columns+") WHERE t.id = v.id AND "+overrideChanged, valueArgs...).Error; err != nil {
 		return fmt.Errorf("failed to update budget override lifecycle for %d budgets: %w", len(batch), err)
 	}
-
-	var usageSQL strings.Builder
-	usageArgs := make([]any, 0, len(batch)*4)
-	usageSQL.WriteString("UPDATE " + table + " AS t SET current_usage = v.cu, last_reset = v.lr, usage_reset_epoch = v.ure FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			usageSQL.WriteString(",")
-		}
-		usageSQL.WriteString("(?::varchar,?::double precision,?::timestamptz,?::bigint)")
-		usageArgs = append(usageArgs, row.ID, row.CurrentUsage, row.LastReset, row.UsageResetEpoch)
-	}
-	usageSQL.WriteString(") AS v(id, cu, lr, ure) WHERE t.id = v.id AND t.last_reset " + usageGuard + " v.lr AND t.usage_reset_epoch <= v.ure" +
-		" AND (t.current_usage, t.last_reset, t.usage_reset_epoch) IS DISTINCT FROM (v.cu, v.lr, v.ure)")
-	if err := tx.WithContext(ctx).Exec(usageSQL.String(), usageArgs...).Error; err != nil {
+	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET current_usage = v.cu, last_reset = v.lr, usage_reset_epoch = v.ure "+
+		"FROM (VALUES "+values+") AS v("+columns+") WHERE t.id = v.id AND "+usageChanged, valueArgs...).Error; err != nil {
 		return fmt.Errorf("failed to update %d budgets: %w", len(batch), err)
 	}
 	return nil
@@ -3228,19 +3365,17 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 		return nil
 	}
 
-	var sb strings.Builder
-	args := make([]any, 0, len(batch)*3)
-	sb.WriteString("UPDATE " + configstoreTables.TableRateLimit{}.TableName() + " AS t SET " +
-		usageColumn + " = 0, " + boundaryColumn + " = v.b, " + epochColumn + " = v.e FROM (VALUES ")
-	for i, row := range batch {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString("(?::varchar,?::timestamptz,?::bigint)")
-		args = append(args, row.ID, row.Boundary, row.UsageResetEpoch)
+	table := configstoreTables.TableRateLimit{}.TableName()
+	const tuple = "(?::varchar,?::timestamptz,?::bigint)"
+	changed := "t." + boundaryColumn + " < v.b AND t." + epochColumn + " <= v.e"
+	args := func(row rateLimitBoundaryRow) []any { return []any{row.ID, row.Boundary, row.UsageResetEpoch} }
+	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row rateLimitBoundaryRow) string { return row.ID },
+		tuple, "id, b, e", args, changed); err != nil {
+		return err
 	}
-	sb.WriteString(") AS v(id, b, e) WHERE t.id = v.id AND t." + boundaryColumn + " < v.b AND t." + epochColumn + " <= v.e")
-	if err := tx.WithContext(ctx).Exec(sb.String(), args...).Error; err != nil {
+	values, valueArgs := dumpValues(batch, tuple, args)
+	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET "+usageColumn+" = 0, "+boundaryColumn+" = v.b, "+epochColumn+" = v.e "+
+		"FROM (VALUES "+values+") AS v(id, b, e) WHERE t.id = v.id AND "+changed, valueArgs...).Error; err != nil {
 		return fmt.Errorf("failed to reset %s for %d rate limits: %w", boundaryColumn, len(batch), err)
 	}
 	return nil

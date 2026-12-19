@@ -126,6 +126,7 @@ export default function ClientSettingsView() {
 			localConfig.drop_excess_requests !== config.drop_excess_requests ||
 			localConfig.disable_db_pings_in_health !== config.disable_db_pings_in_health ||
 			localConfig.dump_errors_in_console_logs !== config.dump_errors_in_console_logs ||
+			!!localConfig.disable_bifrost_user_agent !== !!config.disable_bifrost_user_agent ||
 			localConfig.async_job_result_ttl !== config.async_job_result_ttl ||
 			JSON.stringify(localConfig.safeguards_classifier ?? null) !== JSON.stringify(config.safeguards_classifier ?? null) ||
 			(localConfig.extra_fields_placement ?? "body") !== (config.extra_fields_placement ?? "body") ||
@@ -203,6 +204,8 @@ export default function ClientSettingsView() {
 
 		let coreConfigSaved = false;
 		let largePayloadSaved = false;
+		// Turning large payload optimization on or off applies at the next restart; its sizes apply at once.
+		const largePayloadToggled = localLargePayloadConfig.enabled !== (serverLargePayloadConfig ?? DefaultLargePayloadConfig).enabled;
 
 		// Save core config if changed
 		if (hasCoreConfigChanges) {
@@ -250,7 +253,7 @@ export default function ClientSettingsView() {
 		}
 
 		if (coreConfigSaved || largePayloadSaved) {
-			if (largePayloadSaved) {
+			if (largePayloadSaved && largePayloadToggled) {
 				toast.success(t("clientSettings.toastSavedWithRestart"));
 			} else {
 				toast.success(t("clientSettings.toastSaved"));
@@ -265,6 +268,7 @@ export default function ClientSettingsView() {
 		localConfig,
 		localLargePayloadConfig,
 		openAPIURL,
+		serverLargePayloadConfig,
 		t,
 		updateCoreConfig,
 		updateLargePayloadConfig,
@@ -418,6 +422,26 @@ export default function ClientSettingsView() {
 					disabled={!hasSettingsUpdateAccess}
 					onChange={(value) => setLocalConfig((prev) => ({ ...prev, safeguards_classifier: value }))}
 				/>
+
+				{/* Bifrost User-Agent */}
+				<div className="flex items-center justify-between space-x-2">
+					<div className="space-y-0.5">
+						<label htmlFor="bifrost-user-agent" className="text-sm font-medium">
+							{t("clientSettings.bifrostUserAgent")}
+						</label>
+						<p className="text-muted-foreground text-sm">
+							<Trans t={t} i18nKey="clientSettings.bifrostUserAgentHelp" shouldUnescape components={{ code: <code /> }} />
+						</p>
+					</div>
+					<Switch
+						id="bifrost-user-agent"
+						data-testid="client-settings-bifrost-user-agent-switch"
+						size="md"
+						checked={!localConfig.disable_bifrost_user_agent}
+						onCheckedChange={(checked) => handleConfigChange("disable_bifrost_user_agent", !checked)}
+						disabled={!hasSettingsUpdateAccess}
+					/>
+				</div>
 				{/* Extra Fields Placement */}
 				<div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
 					<div className="space-y-0.5">
@@ -775,7 +799,14 @@ export default function ClientSettingsView() {
 				) : (
 					<Button
 						onClick={handleSave}
-						disabled={!completeClassifier(localConfig.safeguards_classifier) || !hasChanges || hasURLError || isLoading || isQueriesLoading || !hasSettingsUpdateAccess}
+						disabled={
+							!completeClassifier(localConfig.safeguards_classifier) ||
+							!hasChanges ||
+							hasURLError ||
+							isLoading ||
+							isQueriesLoading ||
+							!hasSettingsUpdateAccess
+						}
 						data-testid="client-settings-save-btn"
 					>
 						{isLoading ? t("saving") : t("saveChanges")}

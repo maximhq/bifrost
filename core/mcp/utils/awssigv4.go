@@ -361,6 +361,9 @@ func (t *awsSigV4Transport) RoundTrip(req *http.Request) (*http.Response, error)
 		closeBody(resp.Body)
 		return nil, ErrAWSSigV4Redirect
 	}
+	if err == nil && t.originScheme != "" && req.Method == http.MethodGet && isEventStream(resp) {
+		resp.Body = &sseEndpointGuard{body: resp.Body, base: req.URL, t: t}
+	}
 	if err != nil || !t.refuseAuthStatus || (resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden) {
 		return resp, err
 	}
@@ -468,6 +471,112 @@ func isRedirect(resp *http.Response) bool {
 	}
 	return false
 }
+
+// isEventStream reports whether resp is a successful Server-Sent Events stream.
+func isEventStream(resp *http.Response) bool {
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return false
+	}
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+}
+
+// sseEndpointGuardLimit bounds what sseEndpointGuard buffers of one line or one event's
+// data before the stream's endpoint event; past it the guard stops reading the stream,
+// and mcp-go's own origin check still refuses an endpoint on another origin.
+const sseEndpointGuardLimit = 64 << 10
+
+// sseEndpointGuard reads an aws_sigv4 MCP client's SSE stream until its endpoint event.
+// An endpoint on another origin than the pinned one ends the stream with
+// ErrAWSSigV4OriginMismatch before mcp-go sees the event, so the stream's connection-lost
+// handler gets the signer's refusal at once; mcp-go alone would drop the event and wait
+// for an endpoint until its start times out. Once the endpoint is accepted, or the
+// limit is passed, reads pass through with one bool check.
+type sseEndpointGuard struct {
+	body    io.ReadCloser
+	base    *url.URL
+	t       *awsSigV4Transport
+	done    bool
+	line    []byte
+	event   string
+	data    []byte
+	hasData bool
+}
+
+// Read reads from the stream, ending it with ErrAWSSigV4OriginMismatch at an endpoint
+// event on another origin.
+func (g *sseEndpointGuard) Read(p []byte) (int, error) {
+	n, err := g.body.Read(p)
+	if g.done {
+		return n, err
+	}
+	for _, b := range p[:n] {
+		if b != '\n' {
+			g.line = append(g.line, b)
+			if len(g.line) > sseEndpointGuardLimit {
+				g.stop()
+				return n, err
+			}
+			continue
+		}
+		if g.endLine() {
+			closeBody(g.body)
+			return 0, ErrAWSSigV4OriginMismatch
+		}
+		if g.done {
+			return n, err
+		}
+	}
+	return n, err
+}
+
+// endLine handles one complete line, reporting whether it dispatched an endpoint event
+// on another origin.
+func (g *sseEndpointGuard) endLine() bool {
+	line := bytes.TrimSuffix(g.line, []byte{'\r'})
+	g.line = g.line[:0]
+	if len(line) == 0 {
+		event, data, hasData := g.event, g.data, g.hasData
+		g.event, g.data, g.hasData = "", g.data[:0], false
+		if event != "endpoint" || !hasData || len(data) == 0 {
+			return false
+		}
+		endpoint, err := g.base.Parse(string(data))
+		if err != nil {
+			// mcp-go refuses an endpoint it cannot parse, and nothing is posted to it.
+			return false
+		}
+		if !g.t.sameOrigin(endpoint) {
+			return true
+		}
+		g.stop()
+		return false
+	}
+	field, value, _ := bytes.Cut(line, []byte{':'})
+	value = bytes.TrimPrefix(value, []byte{' '})
+	switch string(field) {
+	case "event":
+		g.event = string(value)
+	case "data":
+		if g.hasData {
+			g.data = append(g.data, '\n')
+		}
+		g.data = append(g.data, value...)
+		g.hasData = true
+		if len(g.data) > sseEndpointGuardLimit {
+			g.stop()
+		}
+	}
+	return false
+}
+
+// stop ends the guard's reading and releases its buffers.
+func (g *sseEndpointGuard) stop() {
+	g.done, g.line, g.data, g.event = true, nil, nil, ""
+}
+
+// Close closes the stream.
+func (g *sseEndpointGuard) Close() error { return g.body.Close() }
 
 // StripSignerRequestURL returns err without the URL net/http puts around an error the
 // aws_sigv4 signer raised (a refused origin or redirect, a credential failure, a

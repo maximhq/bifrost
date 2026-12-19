@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -439,8 +440,7 @@ func TestEnableClient_GuardLostLeavesDisabledUntouched(t *testing.T) {
 	defer finish(nil)
 
 	err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false })
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "already in progress")
+	require.ErrorIs(t, err, ErrMCPClientBusy)
 
 	m.mu.RLock()
 	state := *m.clientMap[config.ID]
@@ -789,6 +789,38 @@ func TestConnectGateFailure_KeepsOnlyTheSignerRefusal(t *testing.T) {
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	require.Error(t, err)
 	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the create's error carries the signer's refusal")
+}
+
+// TestVerifyClient_KeepsTheSignerRefusal: the check a client gets before it is saved keeps an
+// aws_sigv4 signer refusal behind its error, as a connect does, so a caller can tell a configuration
+// the signer refuses on every attempt from a server that refused the connection. An SSE server that
+// advertises its message endpoint on another scheme is the origin refusal.
+func TestVerifyClient_KeepsTheSignerRefusal(t *testing.T) {
+	var sse *httptest.Server
+	sse = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: https://"+strings.TrimPrefix(sse.URL, "http://")+"/sse/message?session=1\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(sse.Close)
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-verify", Name: "sigv4_verify", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(sse.URL + "/sse"), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-10")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &recordingLogger{}, nil)
+	began := time.Now()
+	_, err := m.VerifyClient(context.Background(), config)
+	require.Error(t, err)
+	assert.Less(t, time.Since(began), 10*time.Second, "the refusal fails the check at once, not at the endpoint timeout")
+	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the check's error carries the signer's refusal")
+	assert.True(t, strings.HasPrefix(err.Error(), "failed to verify MCP connection: "), "the text is the check's own: %v", err)
 }
 
 // TestAWSSigV4ListenStreamRedirect_LogsNoURL: when the standalone GET stream of a
@@ -2489,7 +2521,7 @@ func TestUpdateClient_OpenAPI_SpecChangeRebuildsServer(t *testing.T) {
 	start := time.Now()
 	accountOf(m).set(newOpenAPITestConfig("petstore", "fail"))
 	err := m.UpdateClient(config.ID)
-	require.ErrorIs(t, err, ErrMCPSharedConnectFailedAfterUpdate)
+	require.ErrorIs(t, err, errMCPSharedConnectFailedAfterUpdate)
 	// The connect plugin gate flattens the dial error into a BifrostError, so the
 	// sentinel is not in the chain here; the message and the timing are the pins.
 	require.ErrorContains(t, err, "cannot produce a server")
@@ -2525,6 +2557,27 @@ func TestUpdateClient_OpenAPI_RejectsInvalidReplacementConfig(t *testing.T) {
 	m.mu.RLock()
 	assert.Equal(t, schemas.MCPConnectionStateHealthy, m.clientMap[config.ID].State)
 	assert.Equal(t, "listPets", m.clientMap[config.ID].dialed.OpenAPIConfig.Spec, "the stored config is kept")
+	m.mu.RUnlock()
+}
+
+// TestUpdateClient_RejectsUnknownInheritableSetting: a record with an unknown server_type_on_slug or
+// last_user_credential is refused and the running client keeps the record it was built from.
+func TestUpdateClient_RejectsUnknownInheritableSetting(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
+	config := newOpenAPITestConfig("petstore", "listPets")
+	require.NoError(t, addClient(context.Background(), m, config))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	require.ErrorContains(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ServerTypeOnSlug = "on" }), `invalid server_type_on_slug "on"`)
+	require.ErrorContains(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.ServerTypeOnSlug = schemas.MCPServerTypeOnSlugInherit
+		c.LastUserCredential = "on"
+	}), `invalid last_user_credential "on"`)
+
+	m.mu.RLock()
+	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, m.clientMap[config.ID].dialed.ServerTypeOnSlug)
+	assert.Equal(t, schemas.MCPLastUserCredentialInherit, m.clientMap[config.ID].dialed.LastUserCredential)
 	m.mu.RUnlock()
 }
 
@@ -3626,6 +3679,34 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	}
 }
 
+// TestUpdateClient_LastUserCredential: an edit replaces the running client's
+// setting, inherit included, and enabling it is refused off per_user_oauth.
+func TestUpdateClient_LastUserCredential(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { m.checkerManager.StopAll() })
+
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserOauth)
+	config.LastUserCredential = schemas.MCPLastUserCredentialEnabled
+	putClient(m, &schemas.MCPClientState{ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
+	lastUserCredential := func(id string) schemas.MCPLastUserCredential {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.clientMap[id].dialed.LastUserCredential
+	}
+
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = mode }))
+		assert.Equal(t, mode, lastUserCredential(config.ID))
+	}
+
+	headers := newVerifiedClientConfig("headersclient", schemas.MCPAuthTypeHeaders)
+	putClient(m, &schemas.MCPClientState{ExecutionConfig: headers, State: schemas.MCPConnectionStateHealthy})
+	err := editClient(m, headers.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = schemas.MCPLastUserCredentialEnabled })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "last_user_credential can only be enabled for the per_user_oauth auth type")
+	require.NoError(t, editClient(m, headers.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = schemas.MCPLastUserCredentialDisabled }), "disabling it is accepted on any auth type")
+}
+
 // TestGetClients_ListsAClientTheAccountDroppedWithItsRecord: a caller may drop a client from its
 // Account before removing it from the manager. Until it does, the list still carries the client
 // with the record it was built from, never without a configuration, so the caller finds it by ID
@@ -3678,6 +3759,171 @@ func TestAddClientRefusesTheInternalClientName(t *testing.T) {
 	_, added := m.clientMap["user-client"]
 	m.mu.RUnlock()
 	assert.False(t, added, "the refused client is not added")
+}
+
+// TestAddClient_FailedDialIsKeptAndRecovered checks that a client whose first dial fails is kept,
+// unstable with the failure recorded and no tools, and gets a connection checker that connects it
+// once the upstream answers: a client saved while its upstream is down needs no second write.
+func TestAddClient_FailedDialIsKeptAndRecovered(t *testing.T) {
+	s := server.NewMCPServer("down", "1.0.0", server.WithToolCapabilities(false))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echo tool")),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultText("ok"), nil
+		})
+	streamable := server.NewStreamableHTTPServer(s)
+	var up atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(bootClient("down", ts.URL)), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	require.Error(t, m.AddClient(context.Background(), "down"))
+	state, ok := snapshotAddClientState(m, "down")
+	require.True(t, ok, "the client is kept")
+	assert.Equal(t, schemas.MCPConnectionStateUnstable, state.State)
+	require.NotNil(t, state.LastFailure, "the failure is recorded")
+	assert.Equal(t, schemas.MCPConnectionFailureStageConnect, state.LastFailure.Stage)
+	assert.Empty(t, state.ToolMap, "a client that never connected serves no tools")
+	m.checkerManager.mu.RLock()
+	checker := m.checkerManager.checkers["down"]
+	m.checkerManager.mu.RUnlock()
+	require.NotNil(t, checker, "a checker recovers it")
+
+	before := clientOp(m, "down")
+	up.Store(true)
+	checker.performCheck()
+	require.NoError(t, waitForClientOp(t, m, "down", before), "the checker's reconnect lands once the upstream is back")
+	state = requireRecovered(t, m, "down")
+	assert.Contains(t, state.ToolMap, "down-echo", "the recovered client serves its tools")
+}
+
+// TestVerifyClient_DialsWithTheClientsCredentialAndKeepsNothing checks that VerifyClient dials a
+// shared client with the credential a build would connect with, returns what the server offered,
+// and leaves no client, connection or checker behind, and that an upstream refusing the credential
+// fails the check.
+func TestVerifyClient_DialsWithTheClientsCredentialAndKeepsNothing(t *testing.T) {
+	s := server.NewMCPServer("verify", "1.0.0", server.WithToolCapabilities(false))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echo tool")),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultText("ok"), nil
+		})
+	streamable := server.NewStreamableHTTPServer(s)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer good" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	withToken := func(token string) *schemas.MCPClientConfig {
+		config := bootClient("verified", ts.URL)
+		config.AuthType = schemas.MCPAuthTypeHeaders
+		config.Headers = map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("Bearer " + token)}
+		return config
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	discovery, err := m.VerifyClient(context.Background(), withToken("good"))
+	require.NoError(t, err)
+	require.NotNil(t, discovery)
+	assert.Contains(t, discovery.Tools, "verified-echo")
+
+	_, err = m.VerifyClient(context.Background(), withToken("bad"))
+	require.Error(t, err, "a credential the upstream refuses fails the check")
+
+	m.mu.RLock()
+	_, held := m.clientMap["verified"]
+	m.mu.RUnlock()
+	assert.False(t, held, "a check adds no client")
+	m.checkerManager.mu.RLock()
+	_, checked := m.checkerManager.checkers["verified"]
+	m.checkerManager.mu.RUnlock()
+	assert.False(t, checked, "and starts no checker")
+}
+
+// TestVerifyClient_LeavesUncheckableClientsToTheirBuild checks that VerifyClient dials nothing for a
+// client it cannot check without building it or that a build would not dial, and answers nil for it.
+func TestVerifyClient_LeavesUncheckableClientsToTheirBuild(t *testing.T) {
+	var dialed atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dialed.Store(true)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	cases := map[string]func(c *schemas.MCPClientConfig){
+		"disabled":             func(c *schemas.MCPClientConfig) { c.Disabled = true },
+		"pending verification": func(c *schemas.MCPClientConfig) { c.PendingVerification = true },
+		"per-user headers": func(c *schemas.MCPClientConfig) {
+			c.AuthType = schemas.MCPAuthTypePerUserHeaders
+			c.PerUserHeaderKeys = []string{"X-User-Token"}
+		},
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			config := bootClient("unchecked", ts.URL)
+			edit(config)
+			discovery, err := m.VerifyClient(context.Background(), config)
+			require.NoError(t, err)
+			assert.Nil(t, discovery)
+		})
+	}
+	assert.False(t, dialed.Load(), "nothing is dialed")
+}
+
+// TestVerifyClient_ChecksAStdioCommandWithoutStartingIt checks that VerifyClient refuses a stdio
+// client whose command is not on PATH with schemas.ErrMCPStdioCommandUnavailable, accepts one whose
+// command resolves, leaves the environment variables it lists to the process start, and starts no
+// process either way.
+func TestVerifyClient_ChecksAStdioCommandWithoutStartingIt(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "started")
+	script := filepath.Join(dir, "server.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755))
+	stdio := func(command string, envs ...string) *schemas.MCPClientConfig {
+		config := bootClient("stdio_checked", "")
+		config.ConnectionType = schemas.MCPConnectionTypeSTDIO
+		config.ConnectionString = nil
+		config.StdioConfig = &schemas.MCPStdioConfig{Command: command, Envs: envs}
+		return config
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	for _, tc := range []struct {
+		name    string
+		config  *schemas.MCPClientConfig
+		refused string
+	}{
+		{name: "the command is not on PATH", config: stdio("no-such-mcp-command"), refused: "executable file not found"},
+		{name: "the command resolves", config: stdio(script, "INLINE=x")},
+		{name: "a variable listed by name is left to the start", config: stdio(script, "MCP_VERIFY_UNSET")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			discovery, err := m.VerifyClient(context.Background(), tc.config)
+			assert.Nil(t, discovery)
+			if tc.refused == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, schemas.ErrMCPStdioCommandUnavailable)
+			assert.Contains(t, err.Error(), tc.refused)
+		})
+	}
+	assert.NoFileExists(t, marker, "no process is started")
+	m.mu.RLock()
+	assert.Empty(t, m.clientMap, "a check adds no client")
+	m.mu.RUnlock()
 }
 
 // BenchmarkMCPCheckRedirect measures the redirect policy. It runs once per redirect an

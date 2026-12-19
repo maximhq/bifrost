@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -10,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,7 +23,6 @@ import (
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/routing"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
@@ -80,12 +77,6 @@ func (s rereadFailingStore) UpdateProxyConfig(ctx context.Context, config *confi
 // UpdateAuthConfig writes the auth settings, then fails reads when the test names them.
 func (s rereadFailingStore) UpdateAuthConfig(ctx context.Context, config *configstore.AuthConfig) error {
 	return s.failAfterWrite("auth", s.ConfigStore.UpdateAuthConfig(ctx, config))
-}
-
-// UpdateComplexityAnalyzerConfig writes the complexity settings, then fails reads when the test
-// names them.
-func (s rereadFailingStore) UpdateComplexityAnalyzerConfig(ctx context.Context, config *configstore.ComplexityAnalyzerConfig, tx ...*gorm.DB) error {
-	return s.failAfterWrite("complexity", s.ConfigStore.UpdateComplexityAnalyzerConfig(ctx, config, tx...))
 }
 
 // settingsSaveServer returns a server over a config whose live store is loaded from a new
@@ -366,39 +357,10 @@ func TestSettingsSaveRecordsTheRestartItNeedsWhenItsRereadFails(t *testing.T) {
 	}
 }
 
-// TestComplexitySettingsSaveFollowsTheRereadRecord checks PUT
-// /api/routing/complexity-analyzer-config: a save whose re-read succeeds updates the complexity
-// settings record the routing plugin is configured from; a save whose re-read keeps failing
-// answers the shared saved-but-not-loaded 500 and leaves the record on the previous save.
-func TestComplexitySettingsSaveFollowsTheRereadRecord(t *testing.T) {
-	silenceSettingsSaveLoggers(t)
-	s, r, store := settingsSaveServer(t, "complexity", "governance_config")
-	save := func(boundary float64) *fasthttp.RequestCtx {
-		config := complexity.DefaultAnalyzerConfig()
-		config.TierBoundaries.MediumComplex = boundary
-		body, err := json.Marshal(config)
-		require.NoError(t, err)
-		return serveSettings(r, "PUT", "/api/routing/complexity-analyzer-config", string(body))
-	}
-
-	requireOK(t, save(0.61))
-	require.Equal(t, 0.61, s.Config.ComplexitySettings().TierBoundaries.MediumComplex, "the record follows a save")
-
-	store.armed.Store(true)
-	ctx := save(0.72)
-	requireSavedNotLoaded(t, ctx, "Complexity analyzer config updated")
-	require.Equal(t, 0.61, s.Config.ComplexitySettings().TierBoundaries.MediumComplex, "a failed re-read keeps the previous record")
-	require.False(t, strings.Contains(string(ctx.Response.Body()), "connection reset"), "the read error stays out of the answer")
-}
-
 // TestSettingsSaveIsAppliedWhenARetriedRereadSucceeds checks every settings kind: a save whose first
 // re-read fails and whose retry succeeds answers 200 and its record follows the save.
 func TestSettingsSaveIsAppliedWhenARetriedRereadSucceeds(t *testing.T) {
 	silenceSettingsSaveLoggers(t)
-	complexityConfig := complexity.DefaultAnalyzerConfig()
-	complexityConfig.TierBoundaries.MediumComplex = 0.61
-	complexityBody, err := json.Marshal(complexityConfig)
-	require.NoError(t, err)
 	for _, tc := range []struct {
 		kind, table, path, body string
 		setup                   func(t *testing.T, s *BifrostHTTPServer, store configstore.ConfigStore)
@@ -423,10 +385,6 @@ func TestSettingsSaveIsAppliedWhenARetriedRereadSucceeds(t *testing.T) {
 				require.NoError(t, s.ReloadAuthConfig(context.Background()))
 			},
 			applied: func(s *BifrostHTTPServer) bool { return s.Config.AuthSettings().IsEnabled }},
-		{kind: "complexity", table: "governance_config", path: "/api/routing/complexity-analyzer-config", body: string(complexityBody),
-			applied: func(s *BifrostHTTPServer) bool {
-				return s.Config.ComplexitySettings() != nil && s.Config.ComplexitySettings().TierBoundaries.MediumComplex == 0.61
-			}},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			s, r, store := settingsSaveServer(t, tc.kind, tc.table)

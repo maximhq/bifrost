@@ -144,7 +144,7 @@ users:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-email-virtual-keys:
   get:
@@ -361,7 +361,7 @@ users-by-id:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-me-permissions:
   get:
@@ -462,7 +462,7 @@ users-content-logging:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-role:
   put:
@@ -520,7 +520,7 @@ users-role:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-teams:
   get:
@@ -632,7 +632,7 @@ users-teams:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 
 # ---- Teams ----
@@ -746,7 +746,7 @@ team-members:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 team-member-by-id:
   delete:
@@ -801,7 +801,7 @@ team-member-by-id:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-limits-by-id:
   get:

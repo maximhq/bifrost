@@ -372,9 +372,9 @@ func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, i
 }
 
 // ReloadVirtualKey records the reloaded key.
-func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloaded = append(m.reloaded, id)
-	return nil, nil
+	return nil
 }
 
 // newMCPRefreshFixture builds the assignments of n keys to MCP client 7.

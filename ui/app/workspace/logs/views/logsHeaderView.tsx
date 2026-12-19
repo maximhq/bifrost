@@ -26,6 +26,8 @@ import { toast } from "sonner";
 import { LogsExportDialog } from "./logsExportDialog";
 import { RecalculateCostDialog, type RecalculateCostMode } from "./recalculateCostDialog";
 import { useTranslation } from "react-i18next";
+import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { cn } from "@/lib/utils";
 import i18n from "@/lib/i18n";
 
 // One id for the whole recalculation lifecycle, so the start / progress / cancelling
@@ -111,7 +113,10 @@ export function LogsHeaderView({
 	// Which search the box runs. "auto" keeps the sniffing behaviour (a pasted UUID
 	// becomes an exact id lookup); the other two pin it, for ids that aren't
 	// UUID-shaped and for content that happens to look like one.
-	const [searchMode, setSearchMode] = useState<LogSearchMode>("auto");
+	const [pickedSearchMode, setSearchMode] = useState<LogSearchMode>("auto");
+	// Content search is refused for roles without Logs:ViewContent, so they only look up request IDs.
+	const canSearchContent = useRbac(RbacResource.Logs, RbacOperation.ViewContent);
+	const searchMode: LogSearchMode = canSearchContent ? pickedSearchMode : "request_id";
 	const searchModeRef = useRef<LogSearchMode>(searchMode);
 	useEffect(() => {
 		searchModeRef.current = searchMode;
@@ -414,7 +419,7 @@ export function LogsHeaderView({
 						<Button
 							variant="ghost"
 							size="sm"
-							className="text-muted-foreground h-7 shrink-0 rounded-none text-xs"
+							className={cn("text-muted-foreground h-7 shrink-0 rounded-none text-xs", !canSearchContent && "hidden")}
 							title={t("logs.searchModeHint")}
 							data-testid="logs-search-mode-trigger"
 						>

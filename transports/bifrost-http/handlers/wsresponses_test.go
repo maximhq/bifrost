@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/plugins/maxim"
+	"github.com/maximhq/bifrost/plugins/routing"
+	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
@@ -32,8 +36,11 @@ import (
 )
 
 type testWSHandlerStore struct {
-	matcher         *lib.HeaderMatcher
-	allowDirectKeys bool
+	matcher              *lib.HeaderMatcher
+	allowDirectKeys      bool
+	allowStorageOverride bool
+	allowRawOverride     bool
+	captureClientIP      bool
 }
 
 func (s testWSHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher {
@@ -60,11 +67,13 @@ func (s testWSHandlerStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	return nil
 }
 
-func (s testWSHandlerStore) ShouldAllowPerRequestStorageOverride() bool      { return false }
-func (s testWSHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return false }
+func (s testWSHandlerStore) ShouldAllowPerRequestStorageOverride() bool {
+	return s.allowStorageOverride
+}
+func (s testWSHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return s.allowRawOverride }
 func (s testWSHandlerStore) ShouldAllowDirectKeys() bool                     { return s.allowDirectKeys }
 func (s testWSHandlerStore) ShouldSendExtraFieldsInHeaders() bool            { return false }
-func (s testWSHandlerStore) ShouldCaptureClientIP() bool                     { return false }
+func (s testWSHandlerStore) ShouldCaptureClientIP() bool                     { return s.captureClientIP }
 func (s testWSHandlerStore) IsProviderConfigured(schemas.ModelProvider) bool { return false }
 func (s testWSHandlerStore) GetMCPExternalServerURL() string                 { return "" }
 func (s testWSHandlerStore) GetMCPExternalClientURL() string                 { return "" }
@@ -179,6 +188,102 @@ func TestCreateBifrostContextFromHeaders_XiAPIKey(t *testing.T) {
 	}
 }
 
+// The per-request content storage headers are honoured at upgrade the same way as on HTTP: the
+// connection context carries the server's allow_per_request_content_storage_override decision and
+// the caller's values, and every realtime turn inherits both from the session context.
+func TestCreateBifrostContextFromHeaders_PerRequestStorageOverride(t *testing.T) {
+	headers := map[string][]string{
+		"x-bf-disable-content-logging":    {"true"},
+		"x-bf-store-raw-request-response": {"false"},
+	}
+	cases := map[string]struct {
+		store     testWSHandlerStore
+		wantAllow bool
+	}{
+		"override allowed":     {store: testWSHandlerStore{allowStorageOverride: true}, wantAllow: true},
+		"override not allowed": {store: testWSHandlerStore{}, wantAllow: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := createBifrostContextFromHeaders(tc.store, &sessionHeaders{headers: headers})
+			defer cancel()
+			turnCtx := newRealtimeTurnContext(ctx, "", "session-1", "", realtimeTurnSourceEI, "", nil)
+
+			for label, c := range map[string]*schemas.BifrostContext{"session": ctx, "turn": turnCtx} {
+				allow, ok := c.Value(schemas.BifrostContextKeyAllowPerRequestStorageOverride).(bool)
+				require.True(t, ok, "%s context must carry the allow-override decision", label)
+				assert.Equal(t, tc.wantAllow, allow, label)
+				assert.Equal(t, true, c.Value(schemas.BifrostContextKeyDisableContentLogging), label)
+				assert.Equal(t, false, c.Value(schemas.BifrostContextKeyStoreRawRequestResponse), label)
+			}
+		})
+	}
+}
+
+// A WebSocket session must read the upgrade request's headers the way an HTTP request reads
+// its own: the same headers sent to ConvertToBifrostContext and to the WebSocket path must leave
+// the same values on the context, since every realtime turn inherits the session's values.
+func TestCreateBifrostContextFromHeaders_MatchesHTTPContext(t *testing.T) {
+	store := testWSHandlerStore{allowStorageOverride: true, allowRawOverride: true, captureClientIP: true}
+	requestCtx := &fasthttp.RequestCtx{}
+	requestCtx.Request.SetRequestURI("/v1/realtime?model=openai/gpt-realtime&Tenant=acme")
+	for name, value := range map[string]string{
+		"Authorization":                   "bearer SK-BF-mixed-case",
+		"User-Agent":                      "realtime-client/1.0",
+		"X-Forwarded-For":                 "203.0.113.7, 10.0.0.1",
+		"baggage":                         "session-id=rt-parent",
+		"x-bf-disable-content-logging":    "true",
+		"x-bf-store-raw-request-response": "true",
+		"x-bf-send-back-raw-request":      "true",
+		"x-bf-send-back-raw-response":     "false",
+		"x-bf-api-key":                    " primary ",
+		"x-bf-api-key-id":                 " key-123 ",
+		"x-bf-session-id":                 "sticky-1",
+		"x-bf-session-ttl":                "90",
+		"x-bf-session-affinity":           "off",
+		"x-bf-dim-env":                    "prod",
+		"x-bf-dim-path":                   "ignored",
+		"x-bf-maxim-trace-id":             "trace-1",
+		"x-bf-maxim-feature":              "voice",
+	} {
+		requestCtx.Request.Header.Set(name, value)
+	}
+
+	httpCtx, httpCancel := lib.ConvertToBifrostContext(requestCtx, store)
+	defer httpCancel()
+	wsCtx, wsCancel := createBifrostContextFromHeaders(store, captureSessionHeaders(requestCtx))
+	defer wsCancel()
+	turnCtx := newRealtimeTurnContext(wsCtx, "", "session-1", "", realtimeTurnSourceEI, "", nil)
+
+	for _, key := range []any{
+		schemas.BifrostContextKeyVirtualKey,
+		schemas.BifrostContextKeyParentRequestID,
+		schemas.BifrostContextKeyAllowPerRequestStorageOverride,
+		schemas.BifrostContextKeyAllowPerRequestRawOverride,
+		schemas.BifrostContextKeyDisableContentLogging,
+		schemas.BifrostContextKeyStoreRawRequestResponse,
+		schemas.BifrostContextKeySendBackRawRequest,
+		schemas.BifrostContextKeySendBackRawResponse,
+		schemas.BifrostContextKeyAPIKeyName,
+		schemas.BifrostContextKeyAPIKeyID,
+		schemas.BifrostContextKeySessionID,
+		schemas.BifrostContextKeySessionTTL,
+		schemas.BifrostContextKeySessionAffinity,
+		schemas.BifrostContextKeyDimensions,
+		schemas.BifrostContextKey(maxim.TraceIDKey),
+		schemas.BifrostContextKey(maxim.TagsKey),
+		schemas.BifrostContextKeyClientIP,
+	} {
+		want := httpCtx.Value(key)
+		require.NotNil(t, want, "HTTP context should set %v for this request", key)
+		assert.Equal(t, want, wsCtx.Value(key), "session context differs from HTTP for %v", key)
+		assert.Equal(t, want, turnCtx.Value(key), "turn context differs from HTTP for %v", key)
+	}
+	assert.Equal(t, "realtime-client/1.0", turnCtx.Value(schemas.BifrostContextKeyUserAgent))
+	// The upgrade query is set by the session handler before its pre-request hooks run, not here.
+	assert.Equal(t, map[string]string{"model": "openai/gpt-realtime", "tenant": "acme"}, captureSessionHeaders(requestCtx).queryParams)
+}
+
 // A caller's own provider key is honoured at upgrade under the same gate as on HTTP: the server
 // setting and the per-request header, with a virtual key never mistaken for one.
 func TestCreateBifrostContextFromHeaders_DirectKey(t *testing.T) {
@@ -252,12 +357,49 @@ func BenchmarkCreateBifrostContextFromHeaders(b *testing.B) {
 			"connection":         {"Upgrade"},
 			"upgrade":            {"websocket"},
 		}},
+		"session": {headers: map[string][]string{
+			"authorization":   {"Bearer sk-bf-test"},
+			"x-bf-session-id": {"ws-session-1"},
+		}},
+		"session tuned": {headers: map[string][]string{
+			"authorization":         {"Bearer sk-bf-test"},
+			"x-bf-session-id":       {"ws-session-1"},
+			"x-bf-session-affinity": {"off"},
+			"x-bf-session-ttl":      {"30m"},
+		}},
 	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				_, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, setupHeaders)
 				cancel()
+			}
+		})
+	}
+}
+
+// BenchmarkCaptureSessionHeaders measures the copy of the upgrade request a WebSocket session
+// keeps for its turns, once per connection, with a growing number of query parameters.
+func BenchmarkCaptureSessionHeaders(b *testing.B) {
+	for _, params := range []int{0, 3, 20} {
+		b.Run(fmt.Sprintf("query=%d", params), func(b *testing.B) {
+			uri := "/v1/responses"
+			for i := range params {
+				sep := "&"
+				if i == 0 {
+					sep = "?"
+				}
+				uri += fmt.Sprintf("%sParam%d=value%d", sep, i, i)
+			}
+			requestCtx := &fasthttp.RequestCtx{}
+			requestCtx.Request.SetRequestURI(uri)
+			requestCtx.Request.Header.Set("Authorization", "Bearer sk-bf-test")
+			requestCtx.Request.Header.Set("X-Bf-Lh-Tenant", "acme")
+			requestCtx.Request.Header.Set("Connection", "Upgrade")
+			requestCtx.Request.Header.Set("Upgrade", "websocket")
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = captureSessionHeaders(requestCtx)
 			}
 		})
 	}
@@ -271,6 +413,51 @@ func TestCreateBifrostContextFromHeaders_EmptyBaggageSessionIDIgnored(t *testing
 
 	if got := ctx.Value(schemas.BifrostContextKeyParentRequestID); got != nil {
 		t.Fatalf("parent request id should be unset, got %#v", got)
+	}
+}
+
+// A WebSocket session resolves its session id from the setup headers as an HTTP request does:
+// x-bf-session-id first, so session stickiness keeps the session on one key.
+func TestCreateBifrostContextFromHeaders_ResolvesSessionID(t *testing.T) {
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{
+		headers: map[string][]string{"x-bf-session-id": {"ws-session-1"}},
+	})
+	defer cancel()
+
+	if got, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string); got != "ws-session-1" {
+		t.Fatalf("session id = %q, want %q", got, "ws-session-1")
+	}
+}
+
+// The setup headers tune the session as they do on HTTP: a harness header alone gives the session
+// id, x-bf-session-affinity: off keeps the id for logs without pinning, and x-bf-session-ttl sets
+// the binding TTL. Without any of them the keys stay unset.
+func TestCreateBifrostContextFromHeaders_SessionHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		headers      map[string][]string
+		wantID       any
+		wantAffinity any
+		wantTTL      any
+	}{
+		{"no session headers", map[string][]string{"x-custom-identity": {"alice"}}, nil, nil, nil},
+		{"harness header only", map[string][]string{"session-id": {"codex-1"}}, "codex-1", nil, nil},
+		{"affinity off", map[string][]string{"x-bf-session-id": {"ws-session-1"}, "x-bf-session-affinity": {"off"}}, "ws-session-1", false, nil},
+		{"ttl", map[string][]string{"x-bf-session-id": {"ws-session-1"}, "x-bf-session-ttl": {"30m"}}, "ws-session-1", nil, 30 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{headers: tc.headers})
+			defer cancel()
+			if got := ctx.Value(schemas.BifrostContextKeySessionID); got != tc.wantID {
+				t.Fatalf("session id = %#v, want %#v", got, tc.wantID)
+			}
+			if got := ctx.Value(schemas.BifrostContextKeySessionAffinity); got != tc.wantAffinity {
+				t.Fatalf("session affinity = %#v, want %#v", got, tc.wantAffinity)
+			}
+			if got := ctx.Value(schemas.BifrostContextKeySessionTTL); got != tc.wantTTL {
+				t.Fatalf("session TTL = %#v, want %#v", got, tc.wantTTL)
+			}
+		})
 	}
 }
 
@@ -511,6 +698,26 @@ func (a wsTwoKeyAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClient
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a wsTwoKeyAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a wsTwoKeyAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a wsTwoKeyAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a wsTwoKeyAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // fakeOpenAIResponses serves both Responses surfaces from one base URL: the WS mode socket and
 // the HTTP stream the bridge uses. With refuseEncrypted set, either surface refuses a turn that
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
@@ -519,6 +726,7 @@ type fakeOpenAIResponses struct {
 
 	mu         sync.Mutex
 	wsAuth     []string
+	wsEvents   []string
 	httpBodies []string
 }
 
@@ -540,6 +748,7 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			f.mu.Lock()
 			f.wsAuth = append(f.wsAuth, auth)
+			f.wsEvents = append(f.wsEvents, string(data))
 			f.mu.Unlock()
 			if f.refuseEncrypted && strings.Contains(string(data), "encrypted_content") {
 				_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
@@ -569,10 +778,18 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 // opens a client session whose relayed messages arrive on the returned channel.
 func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
-	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
-
 	upstreamSrv := httptest.NewServer(fake)
 	t.Cleanup(upstreamSrv.Close)
+	return newWSResponsesHarness(t, wsTwoKeyAccount{baseURL: upstreamSrv.URL}, nil,
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}})
+}
+
+// newWSResponsesHarness wires a WSResponsesHandler to a client over account and plugins, with
+// providers as the handler's provider configs, and opens a client session whose relayed messages
+// arrive on the returned channel.
+func newWSResponsesHarness(t *testing.T, account schemas.Account, plugins []schemas.LLMPlugin, providers map[schemas.ModelProvider]configstore.ProviderConfig) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+	t.Helper()
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
 	relayed := make(chan string, 256)
 	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -593,8 +810,9 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	t.Cleanup(clientSrv.Close)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsTwoKeyAccount{baseURL: upstreamSrv.URL},
-		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+		Account:    account,
+		LLMPlugins: plugins,
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
@@ -604,7 +822,7 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 
 	h := &WSResponsesHandler{
 		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
+		config:       libtest.Config(t, providers, nil),
 		handlerStore: testWSHandlerStore{},
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(10),
@@ -658,6 +876,49 @@ func TestResponsesWSKeepsEveryTurnOnTheSessionKey(t *testing.T) {
 	assert.Len(t, seen, 1, "a WS session's turns must stay on one key, saw %v", fake.wsAuth)
 }
 
+// TestResponsesWSDropsAPinnedConnectionToAnotherEndpoint pins that a session's pinned upstream
+// serves a turn only while it still points at the endpoint the provider is configured for. A
+// connection dialed before a base URL change keeps the old endpoint, so reusing it would send the
+// turn to a host the provider no longer names, and price it for the new host's region.
+func TestResponsesWSDropsAPinnedConnectionToAnotherEndpoint(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	pinned := session.Upstream()
+	require.NotNil(t, pinned, "the first turn pins an upstream")
+
+	var staleTurns atomic.Int32
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+			staleTurns.Add(1)
+			_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_stale","object":"response","status":"completed","output":[]}}`))
+		}
+	}))
+	defer staleSrv.Close()
+	stale, err := h.pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: pinned.KeyID(), Endpoint: "ws" + strings.TrimPrefix(staleSrv.URL, "http")}, nil, nil)
+	require.NoError(t, err)
+	h.pool.Discard(pinned)
+	session.SetUpstream(stale)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello again"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	assert.Zero(t, staleTurns.Load(), "the turn went to the connection dialed for another endpoint")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Len(t, fake.wsAuth, 2, "both turns should reach the configured endpoint")
+}
+
 // TestResponsesWSHealsUnverifiableEncryptedReasoning covers a turn that replays reasoning another
 // organization minted, e.g. the first turn of a reconnected Codex session landing on a different
 // key. The HTTP path strips encrypted_content and retries once; the native WS path must reach the
@@ -683,6 +944,325 @@ func TestResponsesWSHealsUnverifiableEncryptedReasoning(t *testing.T) {
 	last := fake.httpBodies[len(fake.httpBodies)-1]
 	assert.NotContains(t, last, "encrypted_content", "the retry must not replay the unverifiable ciphertext")
 	assert.Contains(t, last, "earlier thought", "the retry keeps the reasoning summary")
+}
+
+// wsRoutingAccount serves each provider in baseURLs from its own base URL with one key, so the
+// provider a turn reaches is visible to the fake behind it. A provider listed in custom is a
+// custom provider on that base provider type.
+type wsRoutingAccount struct {
+	baseURLs map[schemas.ModelProvider]string
+	custom   map[schemas.ModelProvider]schemas.ModelProvider
+}
+
+func (a wsRoutingAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	providers := make([]schemas.ModelProvider, 0, len(a.baseURLs))
+	for p := range a.baseURLs {
+		providers = append(providers, p)
+	}
+	return providers, nil
+}
+
+func (a wsRoutingAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	if _, ok := a.baseURLs[p]; !ok {
+		return nil, nil
+	}
+	id := string(p) + "-key"
+	return []schemas.Key{{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
+}
+
+func (a wsRoutingAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	baseURL, ok := a.baseURLs[p]
+	if !ok {
+		return nil, fmt.Errorf("unsupported provider %s", p)
+	}
+	networkConfig := schemas.DefaultNetworkConfig
+	networkConfig.BaseURL = baseURL
+	config := &schemas.ProviderConfig{
+		NetworkConfig:            networkConfig,
+		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+	}
+	if base, ok := a.custom[p]; ok {
+		config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: base}
+	}
+	return config, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a wsRoutingAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a wsRoutingAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a wsRoutingAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a wsRoutingAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a wsRoutingAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a wsRoutingAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a wsRoutingAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
+// routingChainPlugin rewrites the provider like two routing rules, A -> B and B -> C, with
+// A = OpenAI, B = OpenRouter and C = xAI, and counts how often its PreRequestHook runs.
+type routingChainPlugin struct{ preRequestCalls atomic.Int32 }
+
+func (p *routingChainPlugin) GetName() string { return "routing-chain" }
+func (p *routingChainPlugin) Cleanup() error  { return nil }
+
+func (p *routingChainPlugin) PreRequestHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	p.preRequestCalls.Add(1)
+	provider, _, _ := req.GetRequestFields()
+	switch provider {
+	case schemas.OpenAI:
+		req.SetProvider(schemas.OpenRouter)
+	case schemas.OpenRouter:
+		req.SetProvider(schemas.XAI)
+	}
+	return nil
+}
+
+func (p *routingChainPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+
+func (p *routingChainPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// countingServer counts every request it receives and answers each one with 500.
+func countingServer(t *testing.T, hits *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestResponsesWSRoutesOnceThroughTheHTTPBridge covers a response.create whose routing rules send
+// it from a native WebSocket provider (A) to one without native WebSocket (B), with a further rule
+// B -> C. The handler runs the pre-request hooks to pick the upstream, then hands the turn to the
+// HTTP bridge, whose inference path must not run them again: the turn reaches B, not C, and the
+// hooks run once.
+func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
+	var openAIHits, xAIHits atomic.Int32
+	openAISrv := countingServer(t, &openAIHits)
+	xAISrv := countingServer(t, &xAIHits)
+	openRouter := &fakeOpenAIResponses{}
+	openRouterSrv := httptest.NewServer(openRouter)
+	t.Cleanup(openRouterSrv.Close)
+
+	plugin := &routingChainPlugin{}
+	h, session, relayed := newWSResponsesHarness(t,
+		wsRoutingAccount{baseURLs: map[schemas.ModelProvider]string{
+			schemas.OpenAI:     openAISrv.URL,
+			schemas.OpenRouter: openRouterSrv.URL,
+			schemas.XAI:        xAISrv.URL,
+		}},
+		[]schemas.LLMPlugin{plugin},
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}, schemas.OpenRouter: {}, schemas.XAI: {}},
+	)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"response.completed"`, "the turn should complete on B: %s", msg)
+
+	assert.Equal(t, int32(1), plugin.preRequestCalls.Load(), "the pre-request hooks must run once per response.create")
+	openRouter.mu.Lock()
+	assert.Len(t, openRouter.httpBodies, 1, "the turn should reach B through the HTTP bridge")
+	assert.Empty(t, openRouter.wsAuth, "B has no native WebSocket")
+	openRouter.mu.Unlock()
+	assert.Zero(t, openAIHits.Load(), "A was routed away and must not be called")
+	assert.Zero(t, xAIHits.Load(), "a second pass of the rules would have moved the turn on to C")
+}
+
+// requestReplacingPlugin routes the way a hook may: it replaces the Responses request with an
+// edited copy instead of editing it in place.
+type requestReplacingPlugin struct{}
+
+func (requestReplacingPlugin) GetName() string { return "request-replacing" }
+func (requestReplacingPlugin) Cleanup() error  { return nil }
+
+func (requestReplacingPlugin) PreRequestHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	replacement := *req.ResponsesRequest
+	replacement.Provider = schemas.OpenRouter
+	replacement.Params = &schemas.ResponsesParameters{Instructions: schemas.Ptr("instructions set by the hook")}
+	req.ResponsesRequest = &replacement
+	return nil
+}
+
+func (requestReplacingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+
+func (requestReplacingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// TestResponsesWSBridgeDispatchesARequestAHookReplaced covers a pre-request hook that replaces the
+// Responses request rather than editing it. The HTTP bridge skips the hooks, so it must dispatch
+// the replacement: the turn reaches the replacement's provider with the replacement's params.
+func TestResponsesWSBridgeDispatchesARequestAHookReplaced(t *testing.T) {
+	var openAIHits atomic.Int32
+	openAISrv := countingServer(t, &openAIHits)
+	openRouter := &fakeOpenAIResponses{}
+	openRouterSrv := httptest.NewServer(openRouter)
+	t.Cleanup(openRouterSrv.Close)
+
+	h, session, relayed := newWSResponsesHarness(t,
+		wsRoutingAccount{baseURLs: map[schemas.ModelProvider]string{
+			schemas.OpenAI:     openAISrv.URL,
+			schemas.OpenRouter: openRouterSrv.URL,
+		}},
+		[]schemas.LLMPlugin{requestReplacingPlugin{}},
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}, schemas.OpenRouter: {}},
+	)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"response.completed"`, "the turn should complete on the replacement's provider: %s", msg)
+
+	openRouter.mu.Lock()
+	defer openRouter.mu.Unlock()
+	require.Len(t, openRouter.httpBodies, 1, "the turn should reach the replacement's provider through the HTTP bridge")
+	assert.Contains(t, openRouter.httpBodies[0], "instructions set by the hook", "the bridge must send the replacement's params")
+	assert.Zero(t, openAIHits.Load(), "the original provider must not be called")
+}
+
+// TestResponsesWSRoutesTheNativePath checks that a conditional router applies to a bare model name
+// on the native WebSocket path: the name parses to OpenAI, and the router moves the turn to a
+// custom provider on the OpenAI base type, which also speaks native WebSocket. Its condition
+// matches on a query parameter of the upgrade request and on the websocket_responses request type,
+// and the target provider disables store. The upstream response.create must reach the target over its native socket with
+// the routed model and store=false. Without the query parameter the turn stays on OpenAI.
+func TestResponsesWSRoutesTheNativePath(t *testing.T) {
+	const gateway = schemas.ModelProvider("ws-team-gateway")
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(gateway) })
+
+	newRoutedHarness := func(t *testing.T, upgradeURI string) (*WSResponsesHandler, *bfws.Session, <-chan string, *sessionHeaders, *fakeOpenAIResponses, *fakeOpenAIResponses) {
+		t.Helper()
+		openAI, team := &fakeOpenAIResponses{}, &fakeOpenAIResponses{}
+		openAISrv, teamSrv := httptest.NewServer(openAI), httptest.NewServer(team)
+		t.Cleanup(openAISrv.Close)
+		t.Cleanup(teamSrv.Close)
+
+		ctx := context.Background()
+		stores, err := rules.NewTestStores(ctx, t.TempDir(), rules.NewMockLogger())
+		require.NoError(t, err)
+		t.Cleanup(stores.Close)
+		router, err := routing.Init(ctx, nil, rules.NewMockLogger(), nil, stores.Live(), routing.NewMockGovernance())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, router.Cleanup()) })
+		require.NoError(t, stores.SaveModelRouter(ctx, &configstore.ModelRouter{
+			ID:   "ws-team",
+			Name: "Team gateway",
+			Mode: configstoreTables.ModelRouterModeConditional,
+			Targets: []configstoreTables.TableModelRouterTarget{
+				{Provider: schemas.Ptr(string(gateway)), Model: schemas.Ptr("gpt-5.5-team"), Weight: 1.0},
+			},
+			Routing: &configstore.ModelRouterRouting{
+				Enabled:       true,
+				Scope:         "global",
+				CelExpression: `params["team"] == "gateway" && request_type == "websocket_responses"`,
+			},
+		}))
+		record, ok := stores.Live().Collections.ModelRouters.Get("ws-team")
+		require.True(t, ok)
+		require.NoError(t, router.ReloadModelRouter(&record.Router))
+
+		h, session, relayed := newWSResponsesHarness(t,
+			wsRoutingAccount{
+				baseURLs: map[schemas.ModelProvider]string{schemas.OpenAI: openAISrv.URL, gateway: teamSrv.URL},
+				custom:   map[schemas.ModelProvider]schemas.ModelProvider{gateway: schemas.OpenAI},
+			},
+			[]schemas.LLMPlugin{router},
+			map[schemas.ModelProvider]configstore.ProviderConfig{
+				schemas.OpenAI: {},
+				gateway:        {OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}},
+			},
+		)
+
+		var upgrade fasthttp.Request
+		upgrade.SetRequestURI(upgradeURI)
+		upgradeCtx := &fasthttp.RequestCtx{}
+		upgradeCtx.Init(&upgrade, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+		return h, session, relayed, captureSessionHeaders(upgradeCtx), openAI, team
+	}
+
+	const event = `{"type":"response.create","model":"gpt-5.5","input":"hello"}`
+
+	t.Run("condition matches the upgrade query", func(t *testing.T) {
+		h, session, relayed, setup, openAI, team := newRoutedHarness(t, "http://bifrost.test/v1/responses?Team=gateway")
+		h.handleResponseCreate(session, setup, []byte(event))
+		msg := awaitTerminalWSMessage(t, relayed)
+		require.Contains(t, msg, `"response.completed"`, "the routed turn should complete: %s", msg)
+
+		team.mu.Lock()
+		defer team.mu.Unlock()
+		require.Len(t, team.wsEvents, 1, "the turn should reach the routed provider over its native socket")
+		assert.Empty(t, team.httpBodies, "the routed provider speaks native WebSocket, the bridge must not run")
+		assert.Equal(t, "Bearer sk-"+string(gateway)+"-key", team.wsAuth[0])
+		var upstream struct {
+			Type  string `json:"type"`
+			Model string `json:"model"`
+			Store *bool  `json:"store"`
+		}
+		require.NoError(t, sonic.UnmarshalString(team.wsEvents[0], &upstream))
+		assert.Equal(t, "response.create", upstream.Type)
+		assert.Equal(t, "gpt-5.5-team", upstream.Model, "the upstream event must carry the routed model")
+		require.NotNil(t, upstream.Store)
+		assert.False(t, *upstream.Store, "the routed provider disables store")
+
+		openAI.mu.Lock()
+		defer openAI.mu.Unlock()
+		assert.Empty(t, openAI.wsEvents, "OpenAI was routed away")
+		assert.Empty(t, openAI.httpBodies, "OpenAI was routed away")
+	})
+
+	t.Run("condition does not match without the query", func(t *testing.T) {
+		h, session, relayed, setup, openAI, team := newRoutedHarness(t, "http://bifrost.test/v1/responses")
+		h.handleResponseCreate(session, setup, []byte(event))
+		msg := awaitTerminalWSMessage(t, relayed)
+		require.Contains(t, msg, `"response.completed"`, "the turn should complete on OpenAI: %s", msg)
+
+		openAI.mu.Lock()
+		defer openAI.mu.Unlock()
+		require.Len(t, openAI.wsEvents, 1, "the turn should stay on OpenAI's native socket")
+		var upstream struct {
+			Model string `json:"model"`
+			Store *bool  `json:"store"`
+		}
+		require.NoError(t, sonic.UnmarshalString(openAI.wsEvents[0], &upstream))
+		assert.Equal(t, "gpt-5.5", upstream.Model)
+		require.NotNil(t, upstream.Store)
+		assert.True(t, *upstream.Store, "OpenAI keeps the store default")
+
+		team.mu.Lock()
+		defer team.mu.Unlock()
+		assert.Empty(t, team.wsEvents)
+		assert.Empty(t, team.httpBodies)
+	})
 }
 
 func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {

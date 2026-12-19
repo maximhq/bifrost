@@ -23,7 +23,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Field, QueryBuilder, RuleGroupType } from "react-querybuilder";
 import "react-querybuilder/dist/query-builder.css";
-import { normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
+import { normalizeRuleGroupQuery } from "@/lib/utils/ruleGroupQuery";
 import { ActionButton } from "./actionButton";
 import { CombinatorSelector } from "./combinatorSelector";
 import { FieldSelector } from "./fieldSelector";
@@ -114,7 +114,7 @@ export function CELRuleBuilder({
 }: CELRuleBuilderProps) {
 	const { t, i18n } = useTranslation("observability");
 	const { t: tc } = useTranslation("common");
-	const normalizedInitial = normalizeRoutingRuleGroupQuery(initialQuery ?? defaultQuery);
+	const normalizedInitial = normalizeRuleGroupQuery(initialQuery ?? defaultQuery);
 	const [query, setQuery] = useState<RuleGroupType>(normalizedInitial);
 	const [celExpression, setCelExpression] = useState("");
 	const [mode, setMode] = useState<CELBuilderMode>(allowCelMode ? initialMode : "builder");
@@ -125,8 +125,9 @@ export function CELRuleBuilder({
 	const onChangeRef = useRef(onChange);
 	const convertToCELRef = useRef(convertToCEL);
 	const onModeChangeRef = useRef(onModeChange);
-	/** Skip notifying parent on the first run so opening the editor does not clear an existing CEL from the form when query is empty or invalid. */
-	const skipOnChangeOnMount = useRef(true);
+	// A remount can replay the effect with the initial empty query while the
+	// form holds hand-written CEL. Only a changed query should replace it.
+	const previousQuery = useRef(query);
 	const { copy, copied } = useCopyToClipboard();
 
 	useEffect(() => {
@@ -152,10 +153,8 @@ export function CELRuleBuilder({
 	useEffect(() => {
 		const expression = convertToCELRef.current(query);
 		setCelExpression(expression);
-		if (skipOnChangeOnMount.current) {
-			skipOnChangeOnMount.current = false;
-			return;
-		}
+		if (previousQuery.current === query) return;
+		previousQuery.current = query;
 		onChangeRef.current?.(expression, query);
 	}, [query]);
 

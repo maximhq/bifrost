@@ -13,45 +13,25 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// Default legacy complexity tier boundaries keep omitted pre-semantic config
-// compatible with the dormant lexical analyzer.
+// Default complexity tier boundaries. No classifier reads them: v3.0.0 removed
+// tier_boundaries from a router's settings, and these are the values a router's
+// row keeps for a rolled-back release, which still reads its boundary columns.
 const (
 	DefaultComplexitySimpleMediumBoundary  = 0.20
 	DefaultComplexityMediumComplexBoundary = 0.40
-	// DefaultComplexityComplexReasoningBoundary is the third boundary the
-	// pre-semantic analyzer required. Nothing here reads it: it exists so the
-	// persisted row keeps a value a rolled-back Bifrost will accept, and it
-	// matches what that Bifrost ships as its own default.
-	DefaultComplexityComplexReasoningBoundary = 0.60
 )
 
-// legacyComplexReasoningBoundary returns a third boundary that satisfies the
-// pre-semantic validation rule 0 < simple_medium < medium_complex <
-// complex_reasoning < 1.
-//
-// The released default is used whenever it fits, so a rolled-back Bifrost
-// behaves as it would on a fresh install. It does not fit when an operator has
-// raised medium_complex above it, and a persisted value that fails the old
-// validator is exactly the breakage this exists to prevent, so the midpoint of
-// the remaining range is used instead.
-func legacyComplexReasoningBoundary(mediumComplex float64) float64 {
-	if DefaultComplexityComplexReasoningBoundary > mediumComplex &&
-		DefaultComplexityComplexReasoningBoundary < 1 {
-		return DefaultComplexityComplexReasoningBoundary
-	}
-	return mediumComplex + (1-mediumComplex)/2
-}
-
-// ComplexityTierBoundaries contains deprecated lexical score thresholds.
-// Semantic classification ignores these values, but they remain accepted for
-// compatibility with existing persisted and file-backed configurations.
+// ComplexityTierBoundaries contains score thresholds no classifier reads. They
+// are not part of a router's settings: the type remains for the Complexity
+// Router's saved row, which the upgrade from routing rules reads, and for the
+// boundary columns of a router's row, which a rolled-back release reads.
 type ComplexityTierBoundaries struct {
 	SimpleMedium  float64 `json:"simple_medium"`
 	MediumComplex float64 `json:"medium_complex"`
 }
 
-// DefaultComplexityTierBoundaries returns the legacy lexical thresholds used
-// when an older config omits the now-optional boundary block.
+// DefaultComplexityTierBoundaries returns the thresholds a classifier router's
+// row keeps in its boundary columns.
 func DefaultComplexityTierBoundaries() ComplexityTierBoundaries {
 	return ComplexityTierBoundaries{
 		SimpleMedium:  DefaultComplexitySimpleMediumBoundary,
@@ -78,11 +58,6 @@ func (b *ComplexityTierBoundaries) Validate() error {
 // ComplexityEditableKeywordConfig contains the user-editable per-tier lists.
 // Entries are reference phrases for the semantic classifier, which embeds them
 // as exemplars.
-//
-// These are stored in the semantic row and belong to the semantic classifier
-// alone. The dormant lexical matcher keeps its own keyword lists in the analyzer
-// row and never sees these; the two were the same field once and are not any
-// longer.
 type ComplexityEditableKeywordConfig struct {
 	SimpleKeywords  []string `json:"simple_keywords"`
 	MediumKeywords  []string `json:"medium_keywords"`
@@ -174,8 +149,7 @@ const (
 )
 
 // Semantic message-history bounds. The ceiling keeps one classification
-// embedding cheap and bounded. The dormant lexical analyzer happens to scan a
-// conversation window of the same depth; the two are not wired together.
+// embedding cheap and bounded.
 const (
 	DefaultComplexitySemanticMessageHistoryCount = 1
 	MaxComplexitySemanticMessageHistoryCount     = 10
@@ -1155,7 +1129,6 @@ func (c *ComplexitySuggestionsConfig) EffectiveSchedule() ComplexitySuggestionsS
 // analyzer section. It is persisted with the config row, but not exposed through
 // API responses or config.json.
 type ComplexityAnalyzerConfigHashes struct {
-	TierBoundaries  string `json:"tier_boundaries,omitempty"`
 	SimpleKeywords  string `json:"simple_keywords,omitempty"`
 	MediumKeywords  string `json:"medium_keywords,omitempty"`
 	ComplexKeywords string `json:"complex_keywords,omitempty"`
@@ -1174,7 +1147,6 @@ type ComplexityAnalyzerConfigHashes struct {
 }
 
 type legacyComplexityAnalyzerConfigHashes struct {
-	TierBoundaries     string `json:"tier_boundaries,omitempty"`
 	CodeKeywords       string `json:"code_keywords,omitempty"`
 	ReasoningKeywords  string `json:"reasoning_keywords,omitempty"`
 	TechnicalKeywords  string `json:"technical_keywords,omitempty"`
@@ -1209,7 +1181,6 @@ func (h *ComplexityAnalyzerConfigHashes) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*h = ComplexityAnalyzerConfigHashes{
-			TierBoundaries:     legacy.TierBoundaries,
 			SimpleKeywords:     legacy.SimpleKeywords,
 			MediumKeywords:     mediumHash,
 			ComplexKeywords:    legacy.ReasoningKeywords,
@@ -1243,8 +1214,7 @@ func (h ComplexityAnalyzerConfigHashes) Equal(other ComplexityAnalyzerConfigHash
 
 // ComplexityAnalyzerConfig is the persisted runtime configuration for the complexity analyzer.
 type ComplexityAnalyzerConfig struct {
-	TierBoundaries ComplexityTierBoundaries        `json:"tier_boundaries"`
-	Keywords       ComplexityEditableKeywordConfig `json:"keywords"`
+	Keywords ComplexityEditableKeywordConfig `json:"keywords"`
 	// Classifier selects the primary complexity classifier. An omitted value
 	// defaults to semantic for compatibility with existing configurations.
 	Classifier string                    `json:"classifier,omitempty"`
@@ -1269,41 +1239,16 @@ type ComplexityAnalyzerConfig struct {
 }
 
 // complexityAnalyzerConfigRecord is the shape read back from the
-// ConfigComplexityAnalyzerConfigKey row.
+// ConfigComplexityAnalyzerConfigKey row, which the upgrade from routing rules
+// reads.
 //
-// Only the tier boundaries are read back. The keyword lists in that row are the
+// Only the tier boundaries are read back, and only to check them. The keyword lists in that row are the
 // frozen pre-semantic defaults kept for a rolled-back binary, not the exemplars
 // this version routes with -- those live in the semantic row. The two are no
 // longer the same field in two shapes; they are two different settings for two
 // different classifiers.
 type complexityAnalyzerConfigRecord struct {
-	TierBoundaries ComplexityTierBoundaries    `json:"tier_boundaries"`
-	ConfigHashes   complexityAnalyzerRowHashes `json:"_config_hashes,omitempty"`
-}
-
-// complexityAnalyzerConfigPersistedRecord is the shape written to the
-// ConfigComplexityAnalyzerConfigKey row: exactly what a Bifrost predating the
-// semantic router expects, and nothing else. Everything in it is either a value
-// that version reads or a value it requires in order to validate.
-type complexityAnalyzerConfigPersistedRecord struct {
-	TierBoundaries persistedComplexityTierBoundaries     `json:"tier_boundaries"`
-	Keywords       legacyComplexityEditableKeywordConfig `json:"keywords"`
-	ConfigHashes   complexityAnalyzerRowHashes           `json:"_config_hashes,omitempty"`
-}
-
-// complexityAnalyzerRowHashes is the config.json section-hash bookkeeping that
-// belongs with the analyzer row. The keyword and semantic section hashes travel
-// with the semantic row instead, next to the values they hash.
-type complexityAnalyzerRowHashes struct {
-	TierBoundaries string `json:"tier_boundaries,omitempty"`
-}
-
-// persistedComplexityTierBoundaries adds the third boundary the pre-semantic
-// validator requires. Nothing in this version reads ComplexReasoning.
-type persistedComplexityTierBoundaries struct {
-	SimpleMedium     float64 `json:"simple_medium"`
-	MediumComplex    float64 `json:"medium_complex"`
-	ComplexReasoning float64 `json:"complex_reasoning"`
+	TierBoundaries ComplexityTierBoundaries `json:"tier_boundaries"`
 }
 
 // complexitySemanticConfigRecord is the shape of the
@@ -1370,10 +1315,6 @@ func (c *ComplexityAnalyzerConfig) Validate() error {
 	if c == nil {
 		return nil
 	}
-	if err := c.TierBoundaries.Validate(); err != nil {
-		return err
-	}
-
 	var missing []string
 	if len(c.Keywords.SimpleKeywords) == 0 {
 		missing = append(missing, "simple_keywords")
@@ -1436,10 +1377,6 @@ func (c *ComplexityAnalyzerConfig) Normalized() ComplexityAnalyzerConfig {
 	if c == nil {
 		return ComplexityAnalyzerConfig{}
 	}
-	tierBoundaries := c.TierBoundaries
-	if tierBoundaries == (ComplexityTierBoundaries{}) {
-		tierBoundaries = DefaultComplexityTierBoundaries()
-	}
 	classifier := strings.ToLower(strings.TrimSpace(c.Classifier))
 	if classifier == "" {
 		classifier = ComplexityClassifierSemantic
@@ -1449,7 +1386,6 @@ func (c *ComplexityAnalyzerConfig) Normalized() ComplexityAnalyzerConfig {
 		decision = (&ComplexityDecisionConfig{}).normalized()
 	}
 	return ComplexityAnalyzerConfig{
-		TierBoundaries: tierBoundaries,
 		Keywords: ComplexityEditableKeywordConfig{
 			SimpleKeywords:  normalizeComplexityKeywordList(c.Keywords.SimpleKeywords),
 			MediumKeywords:  normalizeComplexityKeywordList(c.Keywords.MediumKeywords),
@@ -1550,8 +1486,7 @@ func MergeComplexityAnalyzerConfig(base, file *ComplexityAnalyzerConfig) (*Compl
 		mergedClassifier = normalizedFile.Classifier
 	}
 	merged := ComplexityAnalyzerConfig{
-		TierBoundaries: normalizedFile.TierBoundaries,
-		Classifier:     mergedClassifier,
+		Classifier: mergedClassifier,
 		Keywords: ComplexityEditableKeywordConfig{
 			SimpleKeywords:  mergeComplexityKeywordLists(normalizedBase.Keywords.SimpleKeywords, normalizedFile.Keywords.SimpleKeywords),
 			MediumKeywords:  mergeComplexityKeywordLists(normalizedBase.Keywords.MediumKeywords, normalizedFile.Keywords.MediumKeywords),
@@ -1636,10 +1571,6 @@ func MergeComplexityAnalyzerConfigByHashes(base, file *ComplexityAnalyzerConfig)
 		}
 	}
 
-	if merged.ConfigHashes.TierBoundaries != normalizedFile.ConfigHashes.TierBoundaries {
-		merged.TierBoundaries = normalizedFile.TierBoundaries
-		merged.ConfigHashes.TierBoundaries = normalizedFile.ConfigHashes.TierBoundaries
-	}
 	if merged.ConfigHashes.SimpleKeywords != normalizedFile.ConfigHashes.SimpleKeywords {
 		merged.Keywords.SimpleKeywords = mergeComplexityKeywordLists(merged.Keywords.SimpleKeywords, normalizedFile.Keywords.SimpleKeywords)
 		merged.ConfigHashes.SimpleKeywords = normalizedFile.ConfigHashes.SimpleKeywords
@@ -1702,9 +1633,11 @@ func MergeComplexityAnalyzerConfigByHashes(base, file *ComplexityAnalyzerConfig)
 
 // DecodeComplexityAnalyzerConfig decodes the analyzer row.
 //
-// The result carries tier boundaries only. Exemplars, semantic settings and the
-// embedding fingerprint come from the semantic row and are attached by the
-// caller, which then validates the combined config.
+// The row carries only tier boundaries, which no classifier reads: they are
+// checked, so a row that cannot be read is refused as before, and left out of
+// the result. Exemplars, semantic settings and the embedding fingerprint come
+// from the semantic row and are attached by the caller, which then validates the
+// combined config.
 func DecodeComplexityAnalyzerConfig(data []byte) (*ComplexityAnalyzerConfig, error) {
 	if len(data) == 0 {
 		return nil, nil
@@ -1715,46 +1648,17 @@ func DecodeComplexityAnalyzerConfig(data []byte) (*ComplexityAnalyzerConfig, err
 		return nil, fmt.Errorf("%w: failed to unmarshal complexity analyzer config: %w", ErrConfigUnreadable, err)
 	}
 
-	cfg := ComplexityAnalyzerConfig{
-		TierBoundaries: record.TierBoundaries,
-		ConfigHashes:   ComplexityAnalyzerConfigHashes{TierBoundaries: record.ConfigHashes.TierBoundaries},
+	boundaries := record.TierBoundaries
+	if boundaries == (ComplexityTierBoundaries{}) {
+		boundaries = DefaultComplexityTierBoundaries()
 	}
-	normalized := cfg.Normalized()
 	// Only the boundaries: this row no longer carries the keyword lists, so the
 	// full Validate would fail on them being empty.
-	if err := normalized.TierBoundaries.Validate(); err != nil {
+	if err := boundaries.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: invalid complexity analyzer config: %w", ErrConfigUnreadable, err)
 	}
+	normalized := (&ComplexityAnalyzerConfig{}).Normalized()
 	return &normalized, nil
-}
-
-// encodeComplexityAnalyzerConfig writes the analyzer row in the pre-semantic
-// shape. The keyword lists are always the frozen released defaults: an older
-// Bifrost scores lexically against whatever is in them, and this version has no
-// lexical keywords of its own to offer -- what an operator edits here is
-// exemplars, which belong to the semantic row.
-func encodeComplexityAnalyzerConfig(config ComplexityAnalyzerConfig) ([]byte, error) {
-	record := complexityAnalyzerConfigPersistedRecord{
-		TierBoundaries: persistedComplexityTierBoundaries{
-			SimpleMedium:     config.TierBoundaries.SimpleMedium,
-			MediumComplex:    config.TierBoundaries.MediumComplex,
-			ComplexReasoning: legacyComplexReasoningBoundary(config.TierBoundaries.MediumComplex),
-		},
-		Keywords: legacyComplexityEditableKeywordConfig{
-			CodeKeywords:      legacyCodeKeywords,
-			ReasoningKeywords: legacyReasoningKeywords,
-			TechnicalKeywords: legacyTechnicalKeywords,
-			SimpleKeywords:    legacySimpleKeywords,
-		},
-		ConfigHashes: complexityAnalyzerRowHashes{
-			TierBoundaries: config.ConfigHashes.TierBoundaries,
-		},
-	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal complexity analyzer config: %w", err)
-	}
-	return data, nil
 }
 
 // decodeComplexitySemanticConfigRow decodes the semantic row. A missing or empty
@@ -1768,43 +1672,6 @@ func decodeComplexitySemanticConfigRow(data []byte) (*complexitySemanticConfigRe
 		return nil, fmt.Errorf("%w: failed to unmarshal complexity semantic config: %w", ErrConfigUnreadable, err)
 	}
 	return &record, nil
-}
-
-// encodeComplexitySemanticConfigRow writes the semantic row.
-func encodeComplexitySemanticConfigRow(config ComplexityAnalyzerConfig) ([]byte, error) {
-	decision, minConfidence := config.Decision, 0.0
-	if decision != nil {
-		stripped := *decision
-		minConfidence, stripped.MinConfidence = stripped.MinConfidence, 0
-		decision = &stripped
-	}
-	record := complexitySemanticConfigRecord{
-		Keywords:              config.Keywords,
-		Classifier:            config.Classifier,
-		Semantic:              config.Semantic,
-		Decision:              decision,
-		DecisionMinConfidence: minConfidence,
-		LLM:                   config.LLM,
-		Session:               config.Session,
-		Suggestions:           config.Suggestions,
-		ConfigHashes: complexitySemanticRowHashes{
-			SimpleKeywords:      config.ConfigHashes.SimpleKeywords,
-			MediumKeywords:      config.ConfigHashes.MediumKeywords,
-			ComplexKeywords:     config.ConfigHashes.ComplexKeywords,
-			SemanticSettings:    config.ConfigHashes.SemanticSettings,
-			ClassifierSettings:  config.ConfigHashes.ClassifierSettings,
-			DecisionSettings:    config.ConfigHashes.DecisionSettings,
-			LLMSettings:         config.ConfigHashes.LLMSettings,
-			SessionSettings:     config.ConfigHashes.SessionSettings,
-			SuggestionsSettings: config.ConfigHashes.SuggestionsSettings,
-		},
-		EmbeddingFingerprint: config.EmbeddingFingerprint,
-	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal complexity semantic config: %w", err)
-	}
-	return data, nil
 }
 
 // applyComplexitySemanticConfigRow layers the semantic row onto a config decoded

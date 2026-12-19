@@ -1,17 +1,9 @@
-import { createFileRoute, Outlet, useChildMatches } from "@tanstack/react-router";
-import { NoPermissionView } from "@/components/noPermissionView";
-import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import RoutingRulesPage from "./page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
-function RouteComponent() {
-	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
-	const childMatches = useChildMatches();
-	if (!hasRoutingRulesAccess) {
-		return <NoPermissionView entity="routing rules" />;
-	}
-	return childMatches.length === 0 ? <RoutingRulesPage /> : <Outlet />;
-}
-
+// Sends old links to the Routers page, and old tree links to the routing tree.
 export const Route = createFileRoute("/workspace/routing-rules")({
-	component: RouteComponent,
+	beforeLoad: ({ location }) => {
+		const tree = location.pathname.replace(/\/+$/, "").endsWith("/tree");
+		throw redirect({ to: tree ? "/workspace/model-routers/tree" : "/workspace/model-routers", replace: true });
+	},
 });

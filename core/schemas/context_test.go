@@ -991,3 +991,26 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 		}
 	})
 }
+
+func TestPreRequestHooksDoneIsConsumedOnceAndNotInherited(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	if root.TakePreRequestHooksDone() {
+		t.Fatal("a new context must not carry the mark")
+	}
+
+	name := "plugin"
+	scoped := root.WithPluginScope(&name)
+	scoped.MarkPreRequestHooksDone()
+	scoped.ReleasePluginScope()
+
+	derived := NewBifrostContext(root, NoDeadline)
+	if derived.TakePreRequestHooksDone() {
+		t.Fatal("a derived context carries its own request and must not inherit the mark")
+	}
+	if !root.TakePreRequestHooksDone() {
+		t.Fatal("a mark set through a scoped context belongs to its root")
+	}
+	if root.TakePreRequestHooksDone() {
+		t.Fatal("the mark is consumed by the first take")
+	}
+}

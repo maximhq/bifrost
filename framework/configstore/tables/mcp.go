@@ -58,6 +58,8 @@ type TableMCPClient struct {
 	// schema field: NULL reads as off, and an update that leaves it nil keeps
 	// the stored value.
 	PerUserDiscovery *bool `json:"per_user_discovery"`
+	// LastUserCredential: a caller's sign-in stands in for a dead admin discovery credential; empty inherits mcp_last_user_credential.
+	LastUserCredential schemas.MCPLastUserCredential `gorm:"column:last_user_credential;type:varchar(16);default:''" json:"last_user_credential,omitempty"`
 	// PendingVerification: the client was created before its one-time admin
 	// step (an OAuth sign-in, or verification of per-user headers or a token
 	// exchange) and is parked in pending_verification until that step passes.

@@ -132,16 +132,9 @@ func checkPushSecretsDeliverable(config *schemas.AgentPushConfig) error {
 	return fmt.Errorf("%w: %s", errPushSecretsSuspended, reason)
 }
 
-// PushConfigPreparer seals a registration's callback secrets and returns the
-// save to run later; an error means they cannot be stored here. Explicit
-// registration calls it before any upstream change.
-type PushConfigPreparer interface {
-	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
-}
-
 // preparePushConfigSave returns the save for one push configuration, sealing
-// its secrets now (PushStore embeds PushConfigPreparer). A store
-// refusal is reported as an invalid request naming the remedy.
+// its secrets now. A store refusal is reported as an invalid request naming the
+// remedy.
 func (m *Manager) preparePushConfigSave(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
 	save, err := m.pushStore.PrepareAgentPushConfig(config)
 	if err != nil {
@@ -159,39 +152,6 @@ func pushSaveError(err error) error {
 		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
 	}
 	return fmt.Errorf("persist push configuration: %w", err)
-}
-
-// PushStore is the durable persistence contract for the push relay, declared
-// here (like Store) so core does not depend on the framework config store. The
-// config-store getters report a missing row as (nil, nil) so this package needs
-// no store error sentinel. It is satisfied by the framework config store; a
-// Store that does not implement it simply leaves push notifications
-// unsupported and unadvertised.
-type PushStore interface {
-	PushConfigPreparer
-	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
-	// BindAgentPushConfigTask attaches a task id to a pending embedded push
-	// config identified by its ingress token hash and exact internal pending
-	// task id. It must not touch rows that have already been bound.
-	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
-	// GetAgentPushConfig is the delivery read: it returns the callback secrets.
-	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
-	// GetAgentPushConfigMetadata is the protocol read: the same row without
-	// its callback secrets, which protocol responses never return.
-	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
-	// The ingress lookup and both lists need only metadata; a store may leave
-	// the callback secrets out of their results.
-	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
-	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
-	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
-	ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error)
-	DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error)
-	DeletePendingAgentPushConfig(ctx context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error)
-	CreateAgentPushDeliveryIfNotExists(ctx context.Context, delivery *schemas.AgentPushDelivery) (bool, error)
-	ListDueAgentPushDeliveries(ctx context.Context, now time.Time, limit int) ([]schemas.AgentPushDelivery, error)
-	ClaimAgentPushDelivery(ctx context.Context, id, runnerID string, leaseUntil time.Time) (*schemas.AgentPushDelivery, error)
-	UpdateAgentPushDeliveryOutcome(ctx context.Context, delivery *schemas.AgentPushDelivery, runnerID string, leaseUntil time.Time) error
-	PruneAgentPushDeliveries(ctx context.Context, before time.Time) error
 }
 
 // pushEnabled reports whether the full two-hop push path is operational: a
@@ -353,7 +313,7 @@ func (h *proxyRequestHandler) CreateTaskPushConfig(ctx context.Context, config *
 	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeCreateTaskPushConfig, config.TaskID, config.ID, redactedPushConfigRequest(config))
 	return forwardUpstream(ctx, h, envelope, func(ctx context.Context, client sdkClient) (*a2a.PushConfig, error) {
-		return m.createPushConfig(ctx, client, h.config.name, config)
+		return m.createPushConfig(ctx, client, h.reg.Name, config)
 	}, func(result *a2a.PushConfig) *schemas.BifrostA2AResponse {
 		configID := ""
 		if result != nil {
@@ -478,7 +438,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 	if err != nil {
 		return nil, err
 	}
-	agentName := h.config.name
+	agentName := h.reg.Name
 	configID := original.ID
 	if configID == "" {
 		raw := make([]byte, 16)
@@ -565,7 +525,7 @@ func (h *proxyRequestHandler) GetTaskPushConfig(ctx context.Context, req *a2a.Ge
 	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeGetTaskPushConfig, req.TaskID, req.ID, req)
 	return runPushLocal(ctx, h, envelope, func(ctx context.Context) (*a2a.PushConfig, error) {
-		stored, err := m.pushStore.GetAgentPushConfigMetadata(ctx, h.config.name, string(req.TaskID), req.ID)
+		stored, err := m.pushStore.GetAgentPushConfigMetadata(ctx, h.reg.Name, string(req.TaskID), req.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -592,7 +552,7 @@ func (h *proxyRequestHandler) ListTaskPushConfigs(ctx context.Context, req *a2a.
 	envelope.BifrostA2ATaskRequest = &schemas.BifrostA2ATaskRequest{TaskID: string(req.TaskID)}
 	setA2ARequestBody(envelope, req)
 	return runPushLocal(ctx, h, envelope, func(ctx context.Context) (*a2a.ListTaskPushConfigResponse, error) {
-		stored, err := m.pushStore.ListAgentPushConfigs(ctx, h.config.name, string(req.TaskID))
+		stored, err := m.pushStore.ListAgentPushConfigs(ctx, h.reg.Name, string(req.TaskID))
 		if err != nil {
 			return nil, err
 		}
@@ -626,7 +586,7 @@ func (h *proxyRequestHandler) DeleteTaskPushConfig(ctx context.Context, req *a2a
 			return struct{}{}, err
 		}
 		phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.delete")
-		_, err := m.pushStore.DeleteAgentPushConfig(ctx, h.config.name, string(req.TaskID), req.ID)
+		_, err := m.pushStore.DeleteAgentPushConfig(ctx, h.reg.Name, string(req.TaskID), req.ID)
 		endPhaseSpan(phase)
 		if err != nil {
 			return struct{}{}, err

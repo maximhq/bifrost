@@ -58,15 +58,25 @@ function isOptionalString(value: unknown): boolean {
 	return value === undefined || value === null || typeof value === "string";
 }
 
-function isBrandingState(value: unknown): value is BrandingState {
+/** The dark-variant flags were added later, so a cache entry written by an
+ * older build lacks them; that entry is still valid. */
+function isOptionalBoolean(value: unknown): boolean {
+	return value === undefined || typeof value === "boolean";
+}
+
+export function isBrandingState(value: unknown): value is BrandingState {
 	if (!value || typeof value !== "object") return false;
 	const state = value as Record<string, unknown>;
 	return (
 		typeof state.enabled === "boolean" &&
 		typeof state.has_logo === "boolean" &&
 		typeof state.has_icon === "boolean" &&
+		isOptionalBoolean(state.has_logo_dark) &&
+		isOptionalBoolean(state.has_icon_dark) &&
 		isOptionalString(state.logo_url) &&
+		isOptionalString(state.logo_dark_url) &&
 		isOptionalString(state.icon_url) &&
+		isOptionalString(state.icon_dark_url) &&
 		isOptionalString(state.updated_at)
 	);
 }
@@ -119,12 +129,23 @@ export interface BrandingAssets {
 }
 
 /**
+ * Picks the custom asset for the current theme: that theme's upload, then the
+ * other theme's upload. Undefined means neither was uploaded, so the caller
+ * renders the bundled default. Using the other theme's upload before the
+ * default means a single upload still serves both themes, and a deployment
+ * that uploaded only a dark variant never shows the Bifrost mark in light mode.
+ */
+function pickThemed(light: string | undefined, dark: string | undefined, isDark: boolean): string | undefined {
+	return isDark ? dark || light : light || dark;
+}
+
+/**
  * Resolves which logo and icon to render.
  *
- * Each slot falls back independently: a deployment that uploaded only a logo
- * keeps the default Bifrost icon. Custom assets are theme-agnostic — a single
- * upload serves both light and dark — so `isDark` only selects between the two
- * bundled defaults.
+ * The logo and the icon each have a light and a dark variant, resolved by
+ * pickThemed and falling back to the bundled default for the current theme. The
+ * two slots are independent: a deployment that uploaded only a logo keeps the
+ * default Bifrost icon.
  *
  * While the query is in flight the last known state from localStorage is used,
  * falling back to the defaults when there is none — so the logo never renders
@@ -132,13 +153,21 @@ export interface BrandingAssets {
  * the response is outstanding. The pre-hydration shell is separately rewritten
  * server-side to cover the initial document load, before any of this runs.
  */
-function toBrandingAssets(branding: BrandingState | undefined, isDark: boolean): BrandingAssets {
-	const hasLogo = Boolean(branding?.has_logo && branding.logo_url);
-	const hasIcon = Boolean(branding?.has_icon && branding.icon_url);
+export function toBrandingAssets(branding: BrandingState | undefined, isDark: boolean): BrandingAssets {
+	const customLogo = pickThemed(
+		branding?.has_logo ? branding.logo_url : undefined,
+		branding?.has_logo_dark ? branding.logo_dark_url : undefined,
+		isDark,
+	);
+	const customIcon = pickThemed(
+		branding?.has_icon ? branding.icon_url : undefined,
+		branding?.has_icon_dark ? branding.icon_dark_url : undefined,
+		isDark,
+	);
 
 	return {
-		logoSrc: hasLogo ? resolveBrandingAssetUrl(branding!.logo_url) : isDark ? DEFAULT_LOGO_DARK : DEFAULT_LOGO_LIGHT,
-		iconSrc: hasIcon ? resolveBrandingAssetUrl(branding!.icon_url) : isDark ? DEFAULT_ICON_DARK : DEFAULT_ICON_LIGHT,
+		logoSrc: customLogo ? resolveBrandingAssetUrl(customLogo) : isDark ? DEFAULT_LOGO_DARK : DEFAULT_LOGO_LIGHT,
+		iconSrc: customIcon ? resolveBrandingAssetUrl(customIcon) : isDark ? DEFAULT_ICON_DARK : DEFAULT_ICON_LIGHT,
 		isCustom: Boolean(branding?.enabled),
 		logoAlt: branding?.enabled ? "" : "Bifrost",
 	};
