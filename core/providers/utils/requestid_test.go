@@ -62,6 +62,7 @@ func TestHandleProviderAPIError_ProviderRequestIDs(t *testing.T) {
 		"empty": ``,
 		"html":  `<html><body>Bad Request</body></html>`,
 		"text":  `bad request`,
+		"gzip":  "invalid gzip header",
 	}
 	want := map[string]string{"request-id": "req_011abc", "apim-request-id": "4f1c-apim"}
 	for name, body := range bodies {
@@ -74,10 +75,18 @@ func TestHandleProviderAPIError_ProviderRequestIDs(t *testing.T) {
 			if name == "html" {
 				resp.Header.Set("Content-Type", "text/html")
 			}
-			resp.SetBody([]byte(body))
+			if name == "gzip" {
+				resp.Header.Set("Content-Encoding", "gzip")
+				resp.SetBodyStream(strings.NewReader(body), -1)
+			} else {
+				resp.SetBody([]byte(body))
+			}
 			var target map[string]any
 			bifrostErr := HandleProviderAPIError(resp, &target)
-			if bifrostErr == nil || !maps.Equal(bifrostErr.ExtraFields.ProviderRequestIDs, want) {
+			if bifrostErr == nil {
+				t.Fatal("missing provider error")
+			}
+			if !maps.Equal(bifrostErr.ExtraFields.ProviderRequestIDs, want) {
 				t.Fatalf("ProviderRequestIDs = %v, want %v", bifrostErr.ExtraFields.ProviderRequestIDs, want)
 			}
 			b, err := sonic.Marshal(bifrostErr)

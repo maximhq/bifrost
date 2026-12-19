@@ -142,16 +142,23 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
   const collection = JSON.parse(readFileSync(new URL("../../collections/provider-harness.json", import.meta.url), "utf8"));
   const folder = collection.item.find((item) => item.name.includes("Stream body lifecycle (stream-body-lifecycle)"));
   assert.equal(folder.item.length, 10);
-  await t.test("skips before setting up a provider unless the fixture is enabled", () => {
+  const largeUnary = folder.item.find((item) => item.name.includes("body-lifecycle-large-unary"));
+  assert.ok(largeUnary);
+  await t.test("skips before creating a provider when the fixture or large response handoff is disabled", () => {
     const event = folder.event.find((event) => event.listen === "prerequest");
     const setup = new Function("pm", event.script.exec.join("\n"));
-    for (const variables of [
-      new Map(),
-      new Map([["providerErrorFixture", "0"]]),
-      new Map([["providerErrorFixtureUrl", "http://fixture.test"]]),
+    for (const [item, settings] of [
+      [folder.item[0], {}],
+      [folder.item[0], { providerErrorFixture: "0" }],
+      [folder.item[0], { providerErrorFixtureUrl: "http://fixture.test" }],
+      [largeUnary, { largePayloadOptimization: "1" }],
+      [largeUnary, { providerErrorFixture: "1" }],
+      [largeUnary, { providerErrorFixture: "1", largePayloadOptimization: "0" }],
     ]) {
+      const variables = new Map(Object.entries(settings));
       let skipped = false;
       setup({
+        info: { requestName: item.name },
         variables,
         execution: { skipRequest: () => { skipped = true; } },
         sendRequest: () => assert.fail("disabled fixture must not create a provider"),
@@ -162,7 +169,7 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
   });
   for (const item of folder.item) {
     const status = Number(item.name.match(/\[EXPECT-(\d+)\]/)[1]);
-    const body = item.name.includes("body-lifecycle-large-unary")
+    const body = item === largeUnary
       ? JSON.stringify({ choices: [{ message: { content: "x".repeat(2 * 1024 * 1024 - 4) + "TAIL" } }], usage: { fixture_raw_body: true } })
       : item.name.includes("body-lifecycle-gzip-limit")
       ? JSON.stringify({ error: { message: "provider error response body exceeds 512 KiB" }, extra_fields: { retry_after_ms: 7000 } })
@@ -175,13 +182,16 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
         extra_fields: { retry_after_ms: status === 429 ? 7000 : status === 503 ? 2500 : 0 },
       })
       : item.name.includes("body-lifecycle-gzip ") ? "stream idle timeout"
-      : status === 504 ? "request timed out" : "hello fixture cleanup error";
+      : status === 504 ? JSON.stringify({ error: { message: "request timed out", error: "stream idle timeout" } }) : "hello fixture cleanup error";
     const script = (phase) => [...(folder.event || []), ...(item.event || [])]
       .filter((event) => event.listen === phase).map((event) => event.script.exec.join("\n")).join("\n");
     for (const scenario of [
       { name: "expected response", body, status, deleteStatus: 200, passes: true },
-      ...(item.name.includes("body-lifecycle-large-unary")
+      ...(item === largeUnary
         ? [{ name: "complete buffered response", body: JSON.stringify({ ...JSON.parse(body), usage: {} }), status, deleteStatus: 200 }]
+        : []),
+      ...(item.name.includes("body-lifecycle-error ")
+        ? [{ name: "request deadline instead of idle timeout", body: JSON.stringify({ error: { message: "request timed out", error: "context deadline exceeded" } }), status, deleteStatus: 200 }]
         : []),
       { name: "custom fixture URL", body, status, deleteStatus: 200, passes: true, fixtureUrl: "http://fixture.test:9876" },
       { name: "plain-text gateway failure", body: "Bad Gateway", status: 502, deleteStatus: 200 },
@@ -196,8 +206,10 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
         const requests = [];
         const assertions = [];
         const variables = new Map([["baseUrl", "http://gateway.test"], ["providerErrorFixture", "1"]]);
+        if (item === largeUnary) variables.set("largePayloadOptimization", "1");
         if (scenario.fixtureUrl) variables.set("providerErrorFixtureUrl", scenario.fixtureUrl);
         const pm = {
+          info: { requestName: item.name },
           response: {
             code: scenario.status,
             responseTime: 100,

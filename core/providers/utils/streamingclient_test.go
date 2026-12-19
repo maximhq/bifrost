@@ -2012,7 +2012,7 @@ func TestMaterializeStreamErrorBody_TruncatedChunkedRejection(t *testing.T) {
 			defer unblock()
 			srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
 				if readRequest(br) {
-					writeAll(t, conn, "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\nRetry-After: 7\r\n\r\n4\r\nfail\r\n"+tc.ending)
+					writeAll(t, conn, "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\nRetry-After: 7\r\nX-Request-ID: req_429\r\n\r\n4\r\nfail\r\n"+tc.ending)
 					if tc.stall {
 						<-release
 					}
@@ -2058,6 +2058,9 @@ func TestMaterializeStreamErrorBody_TruncatedChunkedRejection(t *testing.T) {
 			}
 			if err.EffectiveHTTPStatus() != wantStatus || err.ExtraFields.RetryAfter != wantRetry {
 				t.Fatalf("wrong rejection status or retry hint: %+v", err)
+			}
+			if got := err.ExtraFields.ProviderRequestIDs["x-request-id"]; got != "req_429" {
+				t.Errorf("upstream request ID = %q, want req_429", got)
 			}
 		})
 	}

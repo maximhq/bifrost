@@ -186,6 +186,7 @@ func readLimitedErrorBody(r io.Reader) ([]byte, error) {
 // its error body cannot be decoded. Interruptions keep their existing classification.
 func streamErrorBodyReadError(resp *fasthttp.Response, readErr error) *schemas.BifrostError {
 	bifrostErr := largeResponseReadError(readErr)
+	ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) ||
 		errors.Is(readErr, ErrStreamIdleTimeout) || errors.Is(readErr, ErrStreamFirstTokenTimeout) {
 		return bifrostErr

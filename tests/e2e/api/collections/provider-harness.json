@@ -200635,6 +200635,7 @@
                   "pm.test('the upstream error body times out', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(504);",
                   "  pm.expect(pm.response.text()).to.include('request timed out');",
+                  "  pm.expect(pm.response.responseTime, pm.response.text()).to.be.below(4000);",
                   "});"
                 ]
               }
@@ -200675,6 +200676,7 @@
                   "pm.test('the upstream error body times out', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(504);",
                   "  pm.expect(pm.response.text()).to.include('request timed out');",
+                  "  pm.expect(pm.response.responseTime, pm.response.text()).to.be.below(4000);",
                   "});"
                 ]
               }
@@ -370041,7 +370043,7 @@
       ]
     },
     {
-      "name": "399. Vertex error-body credential eviction (vertex body lifecycle) [SERIAL]",
+      "name": "399. Vertex error-body credential eviction (vertex body lifecycle) (#8283 / PR #8284) [SERIAL]",
       "description": "Local OAuth/TLS fixture regression for #8283 / PR #8284. Start vertex-endpoint-fixture.mjs with --body-lifecycle --app-dir <dir>, start the gateway using that directory, and pass its harness-environment.json. The flag disables retries. Cases 399.1 and 399.3 exercise streamed unary error bodies only with the enterprise large-payload hook enabled. The open-source gateway buffers those bodies. The cases run serially because they share a token counter. After each 401 or 403 with invalid gzip, the next request must use the replacement bearer and trigger exactly one new OAuth exchange. Covers chat and Responses on custom endpoints and compaction on the OpenAI publisher. No paid provider traffic; no persistent resources are created.",
       "event": [
         {
@@ -371268,7 +371270,7 @@
     },
     {
       "name": "444. Stream body lifecycle (stream-body-lifecycle) (#8283 / PR #8284)",
-      "description": "Response headers do not end socket ownership. The local provider-error-fixture holds an error body, a gzip header, or the HTTP body after an in-band SSE error open for five seconds. With a one-second stream idle timeout, the gateway returns HTTP 504 for a stalled error body or gzip header. The gzip case checks for 'stream idle timeout'. Cleanup after an in-band SSE error preserves the HTTP 200 response and the original error. All three must finish before the fixture releases the body. Each case creates and deletes its own unique keyless custom OpenAI provider; no paid provider is called. Start node tests/e2e/api/runners/provider-error-fixture.mjs and set providerErrorFixture=1 in the Newman environment to run FEATURE=stream-body-lifecycle. Set providerErrorFixtureUrl if the fixture is served somewhere other than http://127.0.0.1:8791. The large-unary case needs a gateway that enables large-response handoff below 2 MiB. The fixture config sets a 1 MiB threshold for gateways with the enterprise large-payload hook. The test checks an upstream-only usage field that the buffered response drops. Mid-read cancellation, explicit deadlines, first-token aborts and connection reuse are covered by the local Go regression tests. Four rejection cases additionally pin 401 and 403 auth statuses, 429 with Retry-After seconds, and a truncated gzip 503 with retry-after-ms after failed error-body reads; the 403 case enters through the OpenAI SDK route. The ordinary read failure remains a provider rejection with its original cause.",
+      "description": "Response headers do not end socket ownership. The local provider-error-fixture holds an error body, a gzip header, or the HTTP body after an in-band SSE error open for five seconds. With a one-second stream idle timeout, the gateway returns HTTP 504 for a stalled error body or gzip header. Both cases check for 'stream idle timeout'. Cleanup after an in-band SSE error preserves the HTTP 200 response and the original error. All three must finish before the fixture releases the body. Each case creates and deletes its own unique keyless custom OpenAI provider; no paid provider is called. Start node tests/e2e/api/runners/provider-error-fixture.mjs and set providerErrorFixture=1 in the Newman environment to run FEATURE=stream-body-lifecycle. Set providerErrorFixtureUrl if the fixture is served somewhere other than http://127.0.0.1:8791. Set largePayloadOptimization=1 to also run the large-unary case on a gateway with large-response handoff enabled below 2 MiB. The fixture config sets a 1 MiB threshold for gateways with the enterprise large-payload hook. The test checks an upstream-only usage field that the buffered response drops. Mid-read cancellation, explicit deadlines, first-token aborts and connection reuse are covered by the local Go regression tests. Four rejection cases additionally pin 401 and 403 auth statuses, 429 with Retry-After seconds, and a truncated gzip 503 with retry-after-ms after failed error-body reads; the 403 case enters through the OpenAI SDK route. The ordinary read failure remains a provider rejection with its original cause.",
       "event": [
         {
           "listen": "prerequest",
@@ -371276,6 +371278,7 @@
             "type": "text/javascript",
             "exec": [
               "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); return; }",
+              "if (pm.info.requestName.includes('body-lifecycle-large-unary') && pm.variables.get('largePayloadOptimization') !== '1') { pm.execution.skipRequest(); return; }",
               "// A unique, keyless custom OpenAI provider routes only this case to the local fixture.",
               "var provider = 'harness-body-lifecycle-' + Date.now() + '-' + Math.floor(Math.random() * 1000000);",
               "pm.variables.set('bodyLifecycleProvider', provider);",
@@ -371311,7 +371314,8 @@
                   "var body = pm.response.text();",
                   "pm.test('exact gateway status', function () { pm.expect(pm.response.code, body).to.eql(504); });",
                   "pm.test('response completes under the body idle budget', function () { pm.expect(pm.response.responseTime, body).to.be.below(4000); });",
-                  "pm.test('expected body outcome', function () { pm.expect(body, body).to.include('request timed out'); });"
+                  "pm.test('expected body outcome', function () { pm.expect(body, body).to.include('request timed out'); });",
+                  "pm.test('the body idle timeout fired', function () { pm.expect(pm.response.json().error.error, body).to.include('stream idle timeout'); });"
                 ]
               }
             }
