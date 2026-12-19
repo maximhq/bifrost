@@ -74,10 +74,10 @@ func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, s
 func (pricingOverrideTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride, ...livestore.RefreshOption) error {
+func (pricingOverrideTestGovernanceManager) ReloadPricingOverride(context.Context, string, ...livestore.RefreshOption) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) DeletePricingOverride(context.Context, string) error {
+func (pricingOverrideTestGovernanceManager) RemovePricingOverride(context.Context, string) error {
 	return nil
 }
 

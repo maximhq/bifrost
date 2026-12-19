@@ -33,4 +33,13 @@ func TestParseReplicateError(t *testing.T) {
 		assert.Equal(t, "upstream unavailable", bErr.Error.Message)
 		assert.Equal(t, int64(0), bErr.ExtraFields.RetryAfter)
 	})
+
+	t.Run("the provider's request id", func(t *testing.T) {
+		var resp fasthttp.Response
+		resp.SetStatusCode(fasthttp.StatusUnprocessableEntity)
+		resp.Header.Set("x-request-id", "req_replicate")
+		resp.SetBodyString(`{"detail":"Invalid input"}`)
+
+		assert.Equal(t, map[string]string{"x-request-id": "req_replicate"}, parseReplicateError(&resp).ExtraFields.ProviderRequestIDs)
+	})
 }

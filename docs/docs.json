@@ -157,6 +157,7 @@
                   "providers/supported-providers/cerebras",
                   "providers/supported-providers/cloudflare",
                   "providers/supported-providers/cohere",
+                  "providers/supported-providers/coreweave-forge",
                   "providers/supported-providers/databricks",
                   "providers/supported-providers/deepseek",
                   "providers/supported-providers/elevenlabs",
@@ -424,6 +425,7 @@
                       "integrations/guardrails/dash-security",
                       "integrations/guardrails/nvidia-content-safety",
                       "integrations/guardrails/mistral-shieldstral",
+                      "integrations/guardrails/wingback",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -720,6 +722,7 @@
               "integrations/guardrails/dash-security",
               "integrations/guardrails/nvidia-content-safety",
               "integrations/guardrails/mistral-shieldstral",
+              "integrations/guardrails/wingback",
               "integrations/guardrails/a10"
             ]
           },
@@ -2122,6 +2125,7 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.2",
               "changelogs/v2.9.1",
               "changelogs/v2.9.0",
               "changelogs/v2.8.0",
@@ -2374,6 +2378,7 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
+              "changelogs/ent-v2.9.2",
               "changelogs/ent-v2.9.1",
               "changelogs/ent-v2.9.0",
               "changelogs/ent-v2.8.0",
@@ -2501,6 +2506,7 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
+              "changelogs/edge-v1.1.1",
               "changelogs/edge-v1.1.0",
               {
                 "group": "November 2026",
@@ -2578,6 +2584,7 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.54",
               "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",
               "changelogs/helm-v2.1.51",

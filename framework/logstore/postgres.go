@@ -77,7 +77,11 @@ const minMatViewRefreshInterval = 5 * time.Second
 // retries from scratch.
 const (
 	minMatViewRefreshTimeout = 30 * time.Second
-	maxMatViewRefreshTimeout = 30 * time.Minute
+	// maxMatViewRefreshTimeout leaves room for a full refresh over a large logs
+	// table, which rescans the whole table and can legitimately take longer than
+	// half an hour. A pass that cannot finish inside its budget never refreshes
+	// the views at all, so a cap below the real refresh time freezes dashboards.
+	maxMatViewRefreshTimeout = 4 * time.Hour
 	// matViewRefreshTimeoutFloor is the lower bound used when deriving a default
 	// from the refresh interval.
 	matViewRefreshTimeoutFloor = 5 * time.Minute
@@ -270,6 +274,10 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 	storehooks.PoolOpened(storehooks.RoleLogs, db)
 	refreshInterval := resolveMatViewRefreshInterval(config.MatViewRefreshInterval, logger)
 	d := &RDBLogStore{db: db, logger: logger, matViewMaintenanceDisabled: refreshInterval <= 0}
+	// Set before the store is shared: refreshMatViewsOnce reads it from other goroutines without a lock.
+	if refreshInterval > 0 {
+		d.matViewRefreshTimeout = resolveMatViewRefreshTimeout(config.MatViewRefreshTimeout, refreshInterval, logger)
+	}
 	d.maintenanceCtx, d.maintenanceCancel = context.WithCancel(context.Background())
 	d.matViewLimits = matViewSessionLimits{
 		tempFileLimit:     resolveMatViewTempFileLimit(config.MatViewRefreshTempFileLimit, logger),
@@ -296,8 +304,7 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 			logger.Warn(fmt.Sprintf("logstore: matview creation failed: %s (dashboard queries will use raw tables)", err))
 			return
 		}
-		refreshTimeout := resolveMatViewRefreshTimeout(config.MatViewRefreshTimeout, refreshInterval, logger)
-		d.matViewRefreshTimeout = refreshTimeout
+		refreshTimeout := d.matViewRefreshTimeout
 
 		// The initial refresh gets the same budget as a periodic tick; on a large
 		// logs table it can be slow, and it must not hold the advisory lock forever.
