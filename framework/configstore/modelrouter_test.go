@@ -106,6 +106,8 @@ func TestModelRouterTableRoundTripCoversEveryField(t *testing.T) {
 	require.NoError(t, err)
 	back, err := modelRouterFromTable(row)
 	require.NoError(t, err)
+	assert.Nil(t, back.Migration, "only config.json carries CLI hints")
+	router.Migration = nil
 	assert.Equal(t, router, *back)
 }
 

@@ -36,7 +36,7 @@ type warpLogReader struct {
 // routed returns a copy of filters with its router filter resolved (WithRouterRules), leaving
 // the filters Warp holds, and links from, as they were.
 func (r warpLogReader) routed(filters *logstore.SearchFilters) *logstore.SearchFilters {
-	if filters == nil || r.live == nil {
+	if filters == nil {
 		return filters
 	}
 	resolved := *filters
@@ -121,13 +121,10 @@ func (r warpLogReader) GetModelRankings(ctx context.Context, filters *logstore.S
 // GetDimensionRankings resolves the router filter, and ranks model routers as the logs API does
 // (rankModelRouters).
 func (r warpLogReader) GetDimensionRankings(ctx context.Context, filters *logstore.SearchFilters, dimension logstore.RankingDimension) (*logstore.DimensionRankingResult, error) {
-	rank := func(f *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
-		return r.LogManager.GetDimensionRankings(ctx, f, dimension)
-	}
 	if dimension == logstore.RankingDimensionModelRouter {
-		return rankModelRouters(r.live, r.routed(filters), rank)
+		return rankModelRouters(ctx, r.LogManager, r.live, r.routed(filters))
 	}
-	return rank(r.routed(filters))
+	return r.LogManager.GetDimensionRankings(ctx, r.routed(filters), dimension)
 }
 
 // GetLogsByIDs preserves the vector result order while routing every read

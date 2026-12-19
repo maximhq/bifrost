@@ -291,14 +291,14 @@ func mapBedrockServiceTierToBifrost(tier BedrockServiceTierType) schemas.Bifrost
 // normalizeBedrockFilename normalizes a filename to meet Bedrock's requirements:
 // - Only alphanumeric characters, whitespace, hyphens, parentheses, and square brackets
 // - No more than one consecutive whitespace character
-// - Trims leading and trailing whitespace
+// - Trims leading and trailing whitespace and limits names to 200 characters
 func normalizeBedrockFilename(filename string) string {
 	if filename == "" {
 		return "document"
 	}
 
-	// Replace invalid characters with underscores
-	normalized := invalidCharRegex.ReplaceAllString(filename, "_")
+	// Replace invalid characters with an allowed hyphen.
+	normalized := invalidCharRegex.ReplaceAllString(filename, "-")
 
 	// Replace multiple consecutive whitespace with a single space
 	normalized = multiSpaceRegex.ReplaceAllString(normalized, " ")
@@ -311,6 +311,9 @@ func normalizeBedrockFilename(filename string) string {
 		return "document"
 	}
 
+	if len(normalized) > bedrockMaxDocumentNameLen {
+		normalized = strings.TrimSpace(normalized[:bedrockMaxDocumentNameLen])
+	}
 	return normalized
 }
 
@@ -3617,7 +3620,7 @@ func convertTextFormatToTool(ctx *schemas.BifrostContext, model string, textConf
 	if schemaObj == nil {
 		return nil, nil, nil // No schema info — neither composite Schema nor decomposed fields set
 	}
-	if format.JSONSchema.Description != nil {
+	if format.JSONSchema.Description != nil && *format.JSONSchema.Description != "" {
 		description = *format.JSONSchema.Description
 	}
 
@@ -3666,6 +3669,10 @@ var (
 	bedrockConverseGLMEffortLevels = &schemas.EffortControl{
 		Levels: []string{"low", "medium", "high", "xhigh", "max"},
 	}
+	// Amazon Ergo cannot turn reasoning off and rejects "minimal".
+	bedrockConverseErgoEffortLevels = &schemas.EffortControl{
+		Levels: []string{"low", "medium", "high", "xhigh", "max"},
+	}
 )
 
 // resolveConverseReasoningEffort resolves the field shape and effort policy for
@@ -3675,6 +3682,7 @@ var (
 // Verified against bedrock-runtime: gpt-5.6 accepts the nested reasoning.effort
 // field and rejects Nova's reasoningConfig outright. Grok accepts both shapes
 // but honors only the nested field, so Nova's shape cannot disable reasoning.
+// Amazon Ergo takes the nested field too.
 // GLM ignores the nested field but honors flat reasoning_effort, as do Kimi
 // K3.1 and K2.5.
 // DeepSeek R1 fails on any additionalModelRequestFields, and DeepSeek V3.2,
@@ -3699,6 +3707,8 @@ func resolveConverseReasoningEffort(ctx *schemas.BifrostContext, caps schemas.Mo
 	// Match canonical families first: an OpenAI-looking alias key must not override its target.
 	case schemas.IsOpenAIModelFamily(ctx, caps.Model()):
 		return converseEffortConfig{field: "reasoning", levels: bedrockConverseOpenAIEffortLevels, canDisable: true}
+	case schemas.IsAmazonErgoModel(caps.Model()):
+		return converseEffortConfig{field: "reasoning", levels: bedrockConverseErgoEffortLevels}
 	default:
 		return converseEffortConfig{}
 	}
@@ -4003,6 +4013,33 @@ func buildBedrockServerToolChoice(params *schemas.ChatParameters, filtered []sch
 	return json.RawMessage(bytes), true
 }
 
+// hasServerToolDefinitions reports whether additionalModelRequestFields.tools carries at least
+// one tool definition. A present but empty list is not a definition, and Anthropic rejects
+// tool_choice when the request has no tools.
+func hasServerToolDefinitions(bedrockReq *BedrockConverseRequest) bool {
+	if bedrockReq.AdditionalModelRequestFields == nil {
+		return false
+	}
+	raw, ok := bedrockReq.AdditionalModelRequestFields.Get("tools")
+	if !ok || raw == nil {
+		return false
+	}
+	switch tools := raw.(type) {
+	case []json.RawMessage:
+		for _, tool := range tools {
+			if len(bytes.TrimSpace(tool)) > 0 {
+				return true
+			}
+		}
+		return false
+	case []interface{}:
+		return len(tools) > 0
+	case []string:
+		return len(tools) > 0
+	}
+	return true
+}
+
 // applyBedrockParallelToolUse carries parallel_tool_calls=false to Claude, which Converse can
 // only express as additionalModelRequestFields.tool_choice.disable_parallel_tool_use.
 func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {
@@ -4010,7 +4047,7 @@ func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {
 	if _, ok := bedrockReq.AdditionalModelRequestFields.Get("tool_choice"); ok {
 		return
 	}
-	_, hasServerTools := bedrockReq.AdditionalModelRequestFields.Get("tools")
+	hasServerTools := hasServerToolDefinitions(bedrockReq)
 	hasTools := bedrockReq.ToolConfig != nil && len(bedrockReq.ToolConfig.Tools) > 0
 	if !hasTools && !hasServerTools {
 		return
@@ -4028,6 +4065,41 @@ func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {
 	if bedrockReq.AdditionalModelRequestFields == nil {
 		bedrockReq.AdditionalModelRequestFields = schemas.NewOrderedMap()
 	}
+	bedrockReq.AdditionalModelRequestFields.Set("tool_choice", choice)
+}
+
+// toolChoiceIsNone reports whether a Responses request asked for tool_choice "none",
+// in either the string or the struct form.
+func toolChoiceIsNone(tc *schemas.ResponsesToolChoice) bool {
+	if tc == nil {
+		return false
+	}
+	if tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone) {
+		return true
+	}
+	return tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone
+}
+
+// applyBedrockToolChoiceNone carries an explicit tool_choice "none" to Claude on Bedrock
+// Converse. toolConfig.toolChoice has no "none" member, and dropping toolConfig would drop
+// the tool definitions that a replay of earlier toolUse/toolResult blocks needs, so the
+// instruction goes through additionalModelRequestFields, which Converse forwards to Claude.
+func applyBedrockToolChoiceNone(bedrockReq *BedrockConverseRequest) {
+	// A caller-supplied tool_choice wins, and Anthropic rejects tool_choice when the
+	// request carries no tool definitions, so neither case gets a synthesized one.
+	if _, ok := bedrockReq.AdditionalModelRequestFields.Get("tool_choice"); ok {
+		return
+	}
+	hasServerTools := hasServerToolDefinitions(bedrockReq)
+	hasTools := bedrockReq.ToolConfig != nil && len(bedrockReq.ToolConfig.Tools) > 0
+	if !hasTools && !hasServerTools {
+		return
+	}
+	if bedrockReq.AdditionalModelRequestFields == nil {
+		bedrockReq.AdditionalModelRequestFields = schemas.NewOrderedMap()
+	}
+	choice := schemas.NewOrderedMap()
+	choice.Set("type", "none")
 	bedrockReq.AdditionalModelRequestFields.Set("tool_choice", choice)
 }
 
@@ -4179,9 +4251,10 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 				schemaObjectBytes = []byte(`{"type":"object","properties":{}}`)
 			}
 
-			// Use the tool description if available, otherwise use a generic description
+			// Use the tool description if available, otherwise use a generic description.
+			// Converse rejects an empty one, so "" counts as missing.
 			description := "Function tool"
-			if tool.Function.Description != nil {
+			if tool.Function.Description != nil && *tool.Function.Description != "" {
 				description = *tool.Function.Description
 			}
 

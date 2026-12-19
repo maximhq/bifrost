@@ -561,10 +561,10 @@ func TestReloadMCPClientServesTheDiscoveryItsRowHolds(t *testing.T) {
 	requireServesTheRowsTools(t, client, stored.ID)
 }
 
-// TestUpdateMCPClientCredentialsServesTheDiscoveryItsRowHolds checks a per-call client that waited
+// TestReloadMCPClientCredentialsServesTheDiscoveryItsRowHolds checks a per-call client that waited
 // for its admin step and completes it through a credential update once its row holds the
 // discovery: it serves the row's tools at once, without discovering them again.
-func TestUpdateMCPClientCredentialsServesTheDiscoveryItsRowHolds(t *testing.T) {
+func TestReloadMCPClientCredentialsServesTheDiscoveryItsRowHolds(t *testing.T) {
 	ctx := context.Background()
 	c, client := newDiscoveryRestoreConfig(t)
 	stored := tokenExchangeClient()
@@ -578,7 +578,7 @@ func TestUpdateMCPClientCredentialsServesTheDiscoveryItsRowHolds(t *testing.T) {
 
 	require.NoError(t, c.ConfigStore.UpdateMCPClientDiscovery(ctx, stored.ID, &schemas.MCPDiscovery{Tools: tokenExchangeTools()}))
 	require.NoError(t, c.ConfigStore.ClearMCPClientPendingVerification(ctx, stored.ID))
-	require.NoError(t, c.UpdateMCPClientCredentials(ctx, stored.ID))
+	require.NoError(t, c.ReloadMCPClientCredentials(ctx, stored.ID))
 	requireServesTheRowsTools(t, client, stored.ID)
 }
 
