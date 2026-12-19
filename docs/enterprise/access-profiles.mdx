@@ -370,6 +370,33 @@ When you edit a profile, **Save** changes only the profile itself. **Save and Pr
 
 Propagation **preserves usage** by default: where reset durations match, accumulated spend and request counts carry over.
 
+#### Propagate through the API
+
+[Propagate template changes to user copies](/api-reference/access-profiles/propagate-template-changes-to-user-copies) waits for the propagation to finish before it answers. For a profile held by many users, send `async: true` to run it as a background job, as the dashboard does:
+
+```bash
+curl -X POST http://localhost:8080/api/governance/access-profiles/42/propagate \
+  -H "Authorization: Bearer $BIFROST_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"fields": ["budgets", "rate_limit"], "async": true}'
+```
+
+```json
+{ "job_id": "8f0c1c2e-5b7a-4d3e-9f61-2a4b7c9d0e11", "fields": ["budgets", "rate_limit"], "applied": false, "affected_users": 0, "user_ids": null }
+```
+
+Track the job with [List background jobs](/api-reference/background-jobs/list-background-jobs): find the entry whose `id` is the `job_id` and wait for its `status` to reach `completed`, `failed` or `cancelled`. A failed job carries the reason in `last_error`. [Cancel a background job](/api-reference/background-jobs/cancel-a-background-job) stops it; users it already updated keep the change. Both routes are for administrators.
+
+```bash
+curl -s http://localhost:8080/api/sidekiq/jobs \
+  -H "Authorization: Bearer $BIFROST_ADMIN_TOKEN" \
+  | jq '.jobs[] | select(.id == "8f0c1c2e-5b7a-4d3e-9f61-2a4b7c9d0e11")'
+```
+
+When the job finishes it records an `access_profile.propagated` [audit event](/enterprise/audit-logs) whose after state holds the final counts (`total`, `succeeded`, `failed`) and up to 20 errors. A job counts as `completed` even when some users failed, so check those counts.
+
+Propagations run one at a time across the cluster. If another profile's propagation is ahead, the response names it in `queued_behind`. A second propagation of the same profile while one is queued or running answers `409`; wait for the first to finish. Send dry runs (`dry_run: true`) without `async`: an async request always applies the change.
+
 ### Extend a budget for one user or one group
 
 Profile budgets apply uniformly. To make an exception, add a **budget override**. It adds to the limit and leaves the base limit, current usage, and reset schedule untouched:
