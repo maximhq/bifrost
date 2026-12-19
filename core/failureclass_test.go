@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net/http"
@@ -9,7 +10,21 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
+
+// smallReadBufferError returns the *fasthttp.ErrSmallBuffer fasthttp produces
+// when a response header block does not fit the reader's buffer.
+func smallReadBufferError(t *testing.T) error {
+	t.Helper()
+	var h fasthttp.ResponseHeader
+	err := h.Read(bufio.NewReaderSize(strings.NewReader("HTTP/1.1 200 OK\r\nSet-Cookie: "+strings.Repeat("c", 64)+"\r\n\r\n"), 16))
+	var small *fasthttp.ErrSmallBuffer
+	if !errors.As(err, &small) {
+		t.Fatalf("ResponseHeader.Read error = %v, want *fasthttp.ErrSmallBuffer", err)
+	}
+	return err
+}
 
 // The fixtures below are the shapes the provider parsers hand the retry loop, taken from
 // provider documentation and captured responses. Where a provider's error format is
@@ -25,6 +40,7 @@ func TestClassifyFailure(t *testing.T) {
 		// transient
 		{"network error", &schemas.BifrostError{Error: &schemas.ErrorField{Message: schemas.ErrProviderNetworkError}}, schemas.FailureClassTransient},
 		{"do request error", &schemas.BifrostError{Error: &schemas.ErrorField{Message: schemas.ErrProviderDoRequest}}, schemas.FailureClassTransient},
+		{"do request error from oversized response headers", &schemas.BifrostError{Error: &schemas.ErrorField{Message: schemas.ErrProviderDoRequest, Error: smallReadBufferError(t)}}, schemas.FailureClassUnknown},
 		{"503 overloaded", providerError(503, "overloaded_error", "", "Overloaded"), schemas.FailureClassTransient},
 		{"529 anthropic overloaded", providerError(529, "overloaded_error", "", "The API is temporarily overloaded"), schemas.FailureClassTransient},
 		{"500 empty body", providerError(500, "", "", "provider server error (500)"), schemas.FailureClassTransient},
