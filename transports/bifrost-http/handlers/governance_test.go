@@ -246,7 +246,10 @@ func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Conte
 func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
+	return nil
+}
+func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
 func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
@@ -259,7 +262,10 @@ func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id u
 func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
+func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
+	return nil
+}
+func (m *mockRotateGovernanceManager) RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
 func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
@@ -272,7 +278,10 @@ func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Conte
 func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
+	return nil
+}
+func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
 func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
@@ -285,7 +294,10 @@ func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context
 func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
+	return nil
+}
+func (m *providerGovernanceAdoptionManager) RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
 func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {

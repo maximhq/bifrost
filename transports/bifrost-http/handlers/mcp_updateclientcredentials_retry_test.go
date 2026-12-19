@@ -15,7 +15,7 @@ import (
 )
 
 // fakeUpdateCredsMCPManager is a minimal MCPManager test double: ReloadMCPClient
-// counts its calls and both it and UpdateMCPClientCredentials return err; every
+// counts its calls and both it and ReloadMCPClientCredentials return err; every
 // other method is a no-op. The cache evictions come from the embedded nil
 // MCPManager and panic if called.
 type fakeUpdateCredsMCPManager struct {
@@ -24,8 +24,8 @@ type fakeUpdateCredsMCPManager struct {
 	reloadCalls int
 }
 
-// UpdateMCPClientCredentials returns err.
-func (m *fakeUpdateCredsMCPManager) UpdateMCPClientCredentials(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
+// ReloadMCPClientCredentials returns err.
+func (m *fakeUpdateCredsMCPManager) ReloadMCPClientCredentials(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
 	return m.err
 }
 
