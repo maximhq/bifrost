@@ -150,6 +150,99 @@ func TestRunnerFailedCallsAreCatchable(t *testing.T) {
 	}
 }
 
+// TestRunnerCaughtToolErrorsShowOnlyScriptFrames checks that the stack of a tool error a script
+// catches names the script's own frames, never the bootstrap that binds the tools.
+func TestRunnerCaughtToolErrorsShowOnlyScriptFrames(t *testing.T) {
+	tools := map[string][]string{"srv": {"srv-failed", "srv-reported", "srv-echo"}}
+	for source, message := range map[string]string{
+		`try { srv.failed({}) } catch (e) { return [e.message, String(e.stack)] }`:                                         "contact 7 not found",
+		`try { srv.reported({}) } catch (e) { return [e.message, String(e.stack)] }`:                                       "quota exceeded",
+		`try { await srv.failed({}) } catch (e) { return [e.message, String(e.stack)] }`:                                   "contact 7 not found",
+		`async function f() { return srv.failed({}) } try { await f() } catch (e) { return [e.message, String(e.stack)] }`: "contact 7 not found",
+		`async function f() { await srv.failed({}) } return f().catch((e) => [e.message, String(e.stack)])`:                "contact 7 not found",
+		`try { srv.echo(1) } catch (e) { return [e.message, String(e.stack)] }`:                                            "takes one plain object argument",
+	} {
+		result, _ := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, tools, source)
+		if result.Errors != nil {
+			t.Fatalf("%s: %s", source, result.Errors.Message)
+		}
+		got := resultJSON(t, result)
+		// The message proves which error was caught: the tool's, not a script TypeError.
+		if !strings.Contains(got, message) || strings.Contains(got, "bifrost-internal") || !strings.Contains(got, "code.js") {
+			t.Errorf("%s: %s, want %q with only code.js frames", source, got, message)
+		}
+	}
+}
+
+// TestRunnerStackTrimKeepsAScriptFrameNamedAfterTheBootstrap checks that trimming the bootstrap's
+// frames from a caught tool error reads where each frame is, not its function name: a script
+// method named after the bootstrap file keeps its frame.
+func TestRunnerStackTrimKeepsAScriptFrameNamedAfterTheBootstrap(t *testing.T) {
+	result, _ := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools, `const o = {"bifrost-internal.js"() { srv.echo(1, 2); }}
+try { o["bifrost-internal.js"](); } catch (e) { return String(e.stack) }`)
+	if result.Errors != nil {
+		t.Fatal(result.Errors.Message)
+	}
+	got := resultJSON(t, result)
+	if !strings.Contains(got, `.bifrost-internal.js (code.js:1:`) || strings.Contains(got, "(bifrost-internal.js:") {
+		t.Fatalf("stack %s: want the script's frame named bifrost-internal.js and no bootstrap frame", got)
+	}
+}
+
+// TestRunnerBodyReactionRunsAsBodyCode checks that a reaction the body registered runs as body
+// code during the drain, also when a conversion settles its promise: its tool call is made under
+// the run's budgets and counted like any other.
+func TestRunnerBodyReactionRunsAsBodyCode(t *testing.T) {
+	result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools, `let release;
+const p = new Promise((resolve) => { release = resolve });
+const reacted = p.then(() => srv.echo({queued: true}));
+srv.echo({toJSON() { release(); return {} }});
+await reacted;
+return 1`)
+	if result.Errors != nil || resultJSON(t, result) != "1" || l.count() != 2 {
+		t.Fatalf("a body reaction settled by a conversion: %+v, ledger %q", result.Errors, l.calls)
+	}
+	result, l = runJS(t, context.Background(), schemas.MCPCodeModeLimits{MaxToolCalls: 1}, srvTools, `let release;
+const p = new Promise((resolve) => { release = resolve });
+const reacted = p.then(() => srv.echo({queued: true}));
+srv.echo({toJSON() { release(); return {} }});
+await reacted;
+return 1`)
+	if result.Errors == nil || !strings.Contains(result.Errors.Message, "tool call limit") || l.count() != 1 {
+		t.Fatalf("the reaction's call must count against max_tool_calls: %+v, ledger %q", result.Errors, l.calls)
+	}
+}
+
+// TestRunnerScriptExceptionsPassTheBridgeUnchanged checks that a value the script throws through
+// a tool call (from a getter its argument runs) reaches its catch as it was thrown: a Proxy has
+// none of its traps run by the bridge, and a frozen error stays the same object. Only errors the
+// bridge made are trimmed, and of every bootstrap line.
+func TestRunnerScriptExceptionsPassTheBridgeUnchanged(t *testing.T) {
+	result, l := mustJS(t, `let touched = 0
+const trap = () => { touched++; return undefined }
+const p = new Proxy({}, {get: trap, getOwnPropertyDescriptor: trap, defineProperty: () => { touched++; return false }, getPrototypeOf: () => { touched++; return null }, has: () => { touched++; return false }})
+try { srv.echo({ get x() { throw p } }) } catch (e) { return [e === p, touched] }`)
+	if got := resultJSON(t, result); got != `[true,0]` || l.count() != 0 {
+		t.Errorf("a thrown Proxy: %s, ledger %q", got, l.calls)
+	}
+	result, _ = mustJS(t, `const f = Object.freeze(new Error("frozen"))
+try { srv.echo({ get x() { throw f } }) } catch (e) { return [e === f, Object.isFrozen(e), e.message] }`)
+	if got := resultJSON(t, result); got != `[true,true,"frozen"]` {
+		t.Errorf("a thrown frozen error: %s", got)
+	}
+	result, _ = mustJS(t, `try { srv.echo(1, 2) } catch (e) { return String(e.stack) }`)
+	if got := resultJSON(t, result); strings.Contains(got, "bifrost-internal") || !strings.Contains(got, "code.js") {
+		t.Errorf("a bridge error's stack: %s", got)
+	}
+	// A bridge error the script caught and froze crosses the bridge again as the same object.
+	result, _ = mustJS(t, `let first
+try { srv.echo(1, 2) } catch (e) { first = Object.freeze(e) }
+try { srv.echo({ get x() { throw first } }) } catch (e) { return [e === first, Object.isFrozen(e), e.message] }`)
+	if got := resultJSON(t, result); !strings.HasPrefix(got, `[true,true,`) {
+		t.Errorf("a caught, frozen bridge error thrown back across the bridge: %s", got)
+	}
+}
+
 // A tool takes one plain object argument or none; anything else is refused before dispatch.
 func TestRunnerToolArgumentsAreOnePlainObject(t *testing.T) {
 	for _, call := range []string{`srv.echo({}, {})`, `srv.echo([1])`, `srv.echo("x")`, `srv.echo(null)`, `srv.echo(undefined)`, `srv.echo(new Date())`, `srv.echo(new (class C {})())`} {
@@ -918,6 +1011,123 @@ func TestStepBudgetSaturates(t *testing.T) {
 		if result.Errors != nil {
 			t.Fatalf("max_steps %d: %s", steps, result.Errors.Message)
 		}
+	}
+}
+
+// The body is an async function: await is allowed and optional on a tool call, calls stay one at
+// a time, and the jobs the script queues run under the run's context and budgets, in the body
+// phase, before the run ends. Nothing runs after that.
+func TestRunnerAwait(t *testing.T) {
+	ok := map[string]string{
+		`return await srv.echo({a: 1})`: `{"echo":{"a":1}}`,
+		`const get = async (n) => (await srv.echo({n})).echo.n; return [await get(1), await get(2)]`: `[1,2]`,
+		`return (await Promise.all([srv.echo({n: 1}), srv.echo({n: 2})])).map((r) => r.echo.n)`:      `[1,2]`,
+		`return Promise.resolve(srv.echo({n: 3})).then((r) => r.echo.n)`:                             `3`,
+		`return { then(resolve) { resolve(srv.echo({n: 4}).echo.n) } }`:                              `4`,
+		`try { await srv.failed({}) } catch (e) { return e.message }`:                                `"contact 7 not found"`,
+	}
+	for source, want := range ok {
+		result, _ := mustJS(t, source)
+		if got := resultJSON(t, result); got != want {
+			t.Errorf("%s: got %s, want %s", source, got, want)
+		}
+	}
+	// A then callback queued by the body runs, and its call is honored, before the run ends.
+	result, l := mustJS(t, `Promise.resolve().then(() => srv.echo({late: true})); return 1`)
+	if resultJSON(t, result) != "1" || l.count() != 1 {
+		t.Fatalf("a call from a queued job: %s, ledger %q", resultJSON(t, result), l.calls)
+	}
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 50_000}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for source, want := range map[string]string{
+		`await Promise.reject(new Error("no luck"))`: "Error: no luck",
+		`await new Promise(() => {})`:                "never settles",
+		`try { await (async () => { for (;;) {} })() } catch (e) { return "caught" } finally { return "finally" }`: "step limit exceeded",
+		`const f = () => Promise.resolve().then(f); f(); return 1`:                                                 "step limit exceeded",
+		`return { then() { for (;;) {} } }`:                                                                        "step limit exceeded",
+		`return { toJSON() { return srv.echo({}) } }`:                                                              "outside the script body (during done)",
+		`Promise.resolve().then(() => srv.echo({queued: true})); srv.big({})`:                                      "result",
+		"Promise.resolve({queued: true}).then(srv.echo); (async () => { for (;;) {} })(); return 1":                "step limit exceeded",
+		"(async () => { for (;;) {} })(); Promise.resolve({queued: true}).then(srv.echo); return 1":                "step limit exceeded",
+	} {
+		result, l := runJS(t, ctx, limits, srvTools, source)
+		if result.Errors == nil || !strings.Contains(result.Errors.Message, want) || result.HasResult {
+			t.Errorf("%s: want an error with %q, got %+v", source, want, result.Errors)
+		}
+		for _, call := range l.calls {
+			if strings.Contains(call, "queued") || strings.Contains(call, "srv-echo") {
+				t.Errorf("%s: a job ran after the run ended: %q", source, l.calls)
+			}
+		}
+	}
+	// A job queued while the returned value is read, after the drain, never runs.
+	result, l = mustJS(t, `return { toJSON() { Promise.resolve().then(() => srv.echo({})); return 1 } }`)
+	if resultJSON(t, result) != "1" || l.count() != 0 {
+		t.Fatalf("a job queued after the drain ran: %s, ledger %q", resultJSON(t, result), l.calls)
+	}
+	// The memory limit in the async body is reported as itself and ends the run before any queued
+	// job runs; a promise reaction cannot catch it.
+	for _, source := range []string{
+		`const a = []; for (;;) a.push("x".repeat(1000) + a.length)`,
+		`Promise.resolve().then(() => srv.echo({after: "oom"})); const a = []; for (;;) a.push("x".repeat(1000) + a.length)`,
+		`(async () => { const a = []; for (;;) a.push("x".repeat(1000) + a.length) })().catch(() => srv.echo({after: "oom"})); return 1`,
+	} {
+		result, l := runJS(t, ctx, schemas.MCPCodeModeLimits{MaxMemoryBytes: 8 << 20}, srvTools, source)
+		if result.Errors == nil || !strings.Contains(result.Errors.Message, "memory limit exceeded") || result.HasResult || l.count() != 0 {
+			t.Errorf("%s: %+v, ledger %q", source, result.Errors, l.calls)
+		}
+	}
+	// A chain that grows memory ends at the memory limit, not after the run.
+	result, _ = runJS(t, ctx, schemas.MCPCodeModeLimits{MaxSteps: 50_000_000, MaxMemoryBytes: 8 << 20}, srvTools,
+		`const a = []; const f = () => { a.push("x".repeat(100000) + a.length); return Promise.resolve().then(f) }; f(); return 1`)
+	if result.Errors == nil || !strings.Contains(result.Errors.Message, "memory limit") {
+		t.Fatalf("a growing chain: %+v", result.Errors)
+	}
+}
+
+// A job queued outside the script body (while an argument or a log line is converted, or by the
+// wrapper program before the servers were bound) keeps that phase when the drain runs it: its
+// tool and log calls are refused and end the run, and nothing it calls reaches the gateway.
+func TestRunnerJobsKeepTheirPhase(t *testing.T) {
+	for _, source := range []string{
+		`srv.echo({toJSON() { Promise.resolve().then(() => srv.echo({queued: 1})); return {} }}); return 1`,
+		`srv.echo({get a() { Promise.resolve().then(() => srv.echo({queued: 1})); return 1 }}); return 1`,
+		`srv.echo({toJSON() { Promise.resolve({then(r) { srv.echo({queued: 1}); r(1) }}); return {} }}); return 1`,
+		`console.log({toJSON() { Promise.resolve().then(() => srv.echo({queued: 1})); return 1 }}); return 1`,
+		`console.log({toJSON() { Promise.resolve().then(() => console.log("queued")); return 1 }}); return 1`,
+		"}); globalThis.p = new Promise((r) => { globalThis.go = r }); p.then(() => srv.echo({queued: 1})); (async function(){\ngo(); await p; return 1",
+	} {
+		result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{}, srvTools, source)
+		for _, call := range l.calls {
+			if strings.Contains(call, "queued") {
+				t.Errorf("%s: a job queued outside the body reached the gateway: %q", source, l.calls)
+			}
+		}
+		for _, line := range result.Logs {
+			if line == "queued" {
+				t.Errorf("%s: a job queued outside the body logged", source)
+			}
+		}
+		if result.Errors == nil || !strings.Contains(result.Errors.Message, "job queued outside the script body") {
+			t.Errorf("%s: want the run to end at the refused job, got %+v", source, result.Errors)
+		}
+	}
+}
+
+// The memory limit hit inside an awaited async function ends the run, and the script cannot catch
+// it. The engine drops the stop there and leaves the function's promise pending, with no signal
+// to the host, so the run reports that the script awaited something that never settles.
+func TestRunnerMemoryLimitInAnAwaitedFunction(t *testing.T) {
+	result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{MaxMemoryBytes: 8 << 20}, srvTools,
+		"async function f() { const a = []; for (;;) a.push(new Array(1e6).fill(1)) }\ntry { await f() } catch (e) { srv.echo({caught: true}); return 'caught' } finally { srv.echo({finally: true}) }")
+	if result.Errors == nil || result.HasResult || l.count() != 0 {
+		t.Fatalf("the memory limit in an awaited function: %+v, ledger %q", result.Errors, l.calls)
+	}
+	// The engine reports no memory stop for this shape, so the run reads as a promise that never
+	// settles; this pins that wording until the engine names the cause.
+	if !strings.HasPrefix(result.Errors.Message, "the script awaited something that never settles") {
+		t.Fatalf("the cause: %q", result.Errors.Message)
 	}
 }
 

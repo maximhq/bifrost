@@ -55,6 +55,8 @@ type intrinsics struct {
 	objProto   qjs.Value // Object.prototype
 	install    qjs.Value // binds the servers (see bifrost-internal.js)
 	installLog qjs.Value // binds console.log and print
+	restricted qjs.Value // the async context of work outside the script body
+	fail       qjs.Value // throws a branded Error, the one kind the tool bridge trims
 	allowed    string    // the allowlist the bootstrap enforced, comma separated
 }
 
@@ -112,6 +114,12 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	if captures.unitAt, err = captured.Get("unitAt"); err != nil {
 		return captures, err
 	}
+	if captures.fail, err = captured.Get("fail"); err != nil {
+		return captures, err
+	}
+	if captures.restricted, err = captured.Get("restricted"); err != nil {
+		return captures, err
+	}
 	if captures.parse, err = captured.Get("parse"); err != nil {
 		return captures, err
 	}
@@ -143,7 +151,7 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	}
 	// The captures must be the real JSON functions: a round trip proves both work.
 	if !captures.stringify.IsFunction() || !captures.parse.IsFunction() || !captures.protoOf.IsFunction() || !captures.objProto.IsObject() ||
-		!captures.bigLimit.IsObject() || !captures.logText.IsFunction() || !captures.cycle.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() || !captures.install.IsFunction() || !captures.installLog.IsFunction() {
+		!captures.bigLimit.IsObject() || !captures.logText.IsFunction() || !captures.cycle.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() || !captures.install.IsFunction() || !captures.installLog.IsFunction() || !captures.restricted.IsObject() || !captures.fail.IsFunction() {
 		return captures, errors.New("bootstrap captured no JSON functions")
 	}
 	parsed, err := captures.parse.CallContext(ctx, `{"a":[1,"x",null]}`)

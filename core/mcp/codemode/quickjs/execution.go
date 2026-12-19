@@ -62,19 +62,20 @@ func (p phase) String() string {
 
 // execution is one script run. Every field but cancel is used only on the runner goroutine.
 type execution struct {
-	limits     schemas.MCPCodeModeLimits
-	source     string
-	lines      int // the script's line count, for clamping positions
-	logger     schemas.Logger
-	ctx        context.Context // the run's context: cancelled by the first fatal cause
-	cancel     context.CancelCauseFunc
-	clock      *stepClock           // the step budget; nil when max_steps is unset
-	clockRead  func() time.Duration // options.clock
-	rt         *qjs.Runtime
-	closed     bool
-	intrinsics intrinsics
-	phase      phase
-	fatal      error // the first fatal cause; it overrides anything the script produced
+	limits      schemas.MCPCodeModeLimits
+	source      string
+	lines       int // the script's line count, for clamping positions
+	logger      schemas.Logger
+	ctx         context.Context // the run's context: cancelled by the first fatal cause
+	cancel      context.CancelCauseFunc
+	clock       *stepClock           // the step budget; nil when max_steps is unset
+	clockRead   func() time.Duration // options.clock
+	rt          *qjs.Runtime
+	closed      bool
+	intrinsics  intrinsics
+	phase       phase
+	bodyContext qjs.Value // the async context of the script body
+	fatal       error     // the first fatal cause; it overrides anything the script produced
 }
 
 // fatalError is a cause that ends the run: no script code runs after it.
@@ -96,6 +97,9 @@ func (e *scriptError) Error() string { return e.message }
 
 // errStepLimit ends a run whose script used its step budget (see startClock).
 var errStepLimit = &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "code mode step limit exceeded: the script ran longer than its computation budget (max_steps)"}
+
+// errNeverSettles ends a run whose body awaited a promise nothing can settle.
+var errNeverSettles = &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "the script awaited something that never settles: there are no timers or outside events, only tool calls and promises the script settles itself. A promise left pending when an async function hit the memory limit ends the same way, so check for a loop that allocates without bound"}
 
 // errInternal is what the model sees of an engine failure; the details go to the debug log.
 var errInternal = &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "code mode internal error"}
@@ -160,6 +164,9 @@ func run(ctx context.Context, opts options) (err error) {
 		return errInternal
 	}
 
+	// Until the body runs, everything is outside it: the wrapper program, and any job it queues.
+	e.bodyContext = e.rt.AsyncContext()
+	e.rt.SetAsyncContext(e.intrinsics.restricted)
 	if e.ctx.Err() != nil {
 		return contextError(endCause(e.ctx))
 	}
@@ -167,7 +174,7 @@ func run(ctx context.Context, opts options) (err error) {
 	if err := e.startClock(); err != nil {
 		return contextError(err)
 	}
-	program, err := e.rt.Compile(sourceName, "(function(){\n"+opts.source+"\n})", qjs.WithStrict(), qjs.WithOffset(-1, 0))
+	program, err := e.rt.Compile(sourceName, "(async function(){\n"+opts.source+"\n})", qjs.WithStrict(), qjs.WithOffset(-1, 0))
 	if err != nil {
 		return e.settled(err)
 	}
@@ -187,9 +194,12 @@ func run(ctx context.Context, opts options) (err error) {
 		}
 	}
 
-	e.phase = phaseBody
+	e.setPhase(phaseBody)
 	value, err := fn.CallContext(e.ctx)
-	e.phase = phaseDone
+	if err == nil && e.fatal == nil {
+		value, err = e.settle(value)
+	}
+	e.setPhase(phaseDone)
 	if err != nil {
 		return e.settled(err)
 	}
@@ -236,6 +246,66 @@ func (e *execution) spent() error {
 		return contextError(cause)
 	}
 	return errStepLimit
+}
+
+// settle reads the body's promise. The body is an async function: its promise settles as the
+// jobs the script queued run, under the run's context and step budget and still in the body
+// phase, so a tool call from a then callback or an async helper is honored like one from the
+// body. The promise is read first without running any job (nothing is ever busy, so Await only
+// reads it): a rejection, the memory limit included, ends the run with no further job. Only a
+// fulfilled or pending promise has the queue drained, and is read again. Nothing runs after
+// this: the engine has no timers or outside events.
+func (e *execution) settle(promise qjs.Value) (qjs.Value, error) {
+	value, err := promise.Await(e.ctx)
+	if err != nil && !errors.Is(err, qjs.ErrNeverSettles) {
+		return value, err
+	}
+	if err := e.rt.RunJobsContext(e.ctx); err != nil {
+		return qjs.Value{}, err
+	}
+	if e.fatal != nil {
+		return qjs.Value{}, e.fatal
+	}
+	value, err = promise.Await(e.ctx)
+	if errors.Is(err, qjs.ErrNeverSettles) && e.ctx.Err() == nil {
+		return value, errNeverSettles
+	}
+	return value, err
+}
+
+// isMemoryLimit reports whether err is the engine's memory limit, also when it reached the host
+// as the rejection of the body's promise, which carries only its text. It converts no value the
+// script made: only a thrown string, whose text reading runs no script code, is compared. A script
+// that throws that text itself is reported as having hit the memory limit; this only mislabels
+// the script's own failure, which ends the run either way.
+func isMemoryLimit(err error) bool {
+	if errors.Is(err, qjs.ErrMemoryLimit) {
+		return true
+	}
+	var thrown *qjs.Error
+	return errors.As(err, &thrown) && thrown.Value().IsString() && thrown.Value().String() == qjs.ErrMemoryLimit.Error()
+}
+
+// setPhase moves the run to p. Every phase but the body sets the runtime's async context to the
+// restricted marker, which a job keeps from where it was made: a reaction registered while a value
+// was converted, a line formatted or the wrapper program ran keeps that mark when it runs later,
+// during the drain, and restrictedJob refuses its tool and log calls. A reaction the body
+// registered keeps the body's context wherever its promise is settled, and runs as body code.
+func (e *execution) setPhase(p phase) {
+	e.phase = p
+	if e.rt == nil || e.closed {
+		return
+	}
+	if p == phaseBody {
+		e.rt.SetAsyncContext(e.bodyContext)
+		return
+	}
+	e.rt.SetAsyncContext(e.intrinsics.restricted)
+}
+
+// restrictedJob reports whether the code running now was queued outside the script body.
+func (e *execution) restrictedJob() bool {
+	return e.rt.AsyncContext().StrictEqual(e.intrinsics.restricted)
 }
 
 // fail records cause as the run's fatal cause unless one is recorded already, cancels the run
@@ -478,13 +548,15 @@ func (e *execution) describe(err error) error {
 	if errors.As(err, &fatal) {
 		return &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: e.cap(fatal.message)}
 	}
-	if ctxErr := e.ctx.Err(); ctxErr != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, qjs.ErrClosed)) {
+	if e.ctx.Err() != nil {
+		// The deadline, the step budget or a cancellation ended the run; inside an async body
+		// the interrupt arrives as the promise's rejection, so its cause is read from the run.
 		return contextError(endCause(e.ctx))
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return contextError(err)
 	}
-	if errors.Is(err, qjs.ErrMemoryLimit) {
+	if isMemoryLimit(err) {
 		return &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "code mode resource limit: memory limit exceeded"}
 	}
 	var syntax *qjs.SyntaxError
@@ -515,7 +587,7 @@ func (e *execution) render(thrown *qjs.Error) (message, stack string, ok bool) {
 	if e.closed || e.fatal != nil || e.ctx.Err() != nil {
 		return "", "", false
 	}
-	e.phase = phaseDone
+	e.setPhase(phaseDone)
 	read, err := e.rt.Encode(func() {
 		message, stack = e.excerptThrown(thrown)
 	})
