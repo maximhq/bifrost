@@ -56517,8 +56517,8 @@
     },
     "/api/mcp/sessions/connect": {
       "post": {
-        "summary": "Connect your own credential to an MCP server",
-        "description": "Starts the signed-in user's own sign-in to an MCP server they can reach:\nthe first one, or a fresh one in place of a pending, expired or rejected\ncredential. The credential is keyed to the user, so it serves their calls\nthrough their own keys and sign-in.\n\n- **`per_user_oauth`**: starts the user's OAuth flow for the server, or\n  reuses their pending one, and returns the provider's authorize URL for\n  the browser to open directly. With `return_url`, the OAuth callback\n  returns the browser to that page, adding `status=success|failed` and,\n  on failure, `error`. `origin` is the deprecated way to name the Home\n  page.\n- **`per_user_headers`**: starts a submission flow and returns its ID with\n  the header names to send to\n  PUT /api/mcp/per-user-headers/flows/{id}.\n\nNeeds a signed-in user (403 otherwise). A server the user cannot reach\nanswers 404, as if it did not exist. Only an enabled server that is not\nawaiting admin verification and takes a caller's own credential\n(`per_user_oauth` or `per_user_headers`) can be connected (409 otherwise).\n",
+        "summary": "Connect your own credential to an MCP server or relay",
+        "description": "Starts the signed-in user's own sign-in to an MCP server or a per-user\nrelay they can reach: the first one, or a fresh one in place of a pending,\nexpired or rejected credential. The credential is keyed to the user, so it\nserves their calls through their own keys and sign-in. Send\n`mcp_client_id` for an MCP server or `relay_name` for a relay.\n\n- **`per_user_oauth`**: starts the user's OAuth flow for the server, or\n  reuses their pending one, and returns the provider's authorize URL for\n  the browser to open directly. With `return_url`, the OAuth callback\n  returns the browser to that page, adding `status=success|failed` and,\n  on failure, `error`. `origin` is the deprecated way to name the Home\n  page.\n- **`per_user_headers`**: starts a submission flow and returns its ID with\n  the header names to send to\n  PUT /api/mcp/per-user-headers/flows/{id}.\n\nNeeds a signed-in user (403 otherwise). A server the user cannot reach\nanswers 404, as if it did not exist. Only an enabled server that is not\nawaiting admin verification and takes a caller's own credential\n(`per_user_oauth` or `per_user_headers`) can be connected (409 otherwise).\nA relay answers 404 when the user may call none of its routes, and 409\nwhen it is not `per_user_oauth` or `per_user_headers` or has no\nregistered OAuth client.\n",
         "operationId": "connectMcpSession",
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
@@ -56540,14 +56540,15 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Body of POST /api/mcp/sessions/connect.",
-                "required": [
-                  "mcp_client_id"
-                ],
+                "description": "Body of POST /api/mcp/sessions/connect. Send exactly one of mcp_client_id and relay_name.",
                 "properties": {
                   "mcp_client_id": {
                     "type": "string",
                     "description": "The MCP server to connect to"
+                  },
+                  "relay_name": {
+                    "type": "string",
+                    "description": "The per-user relay to connect to"
                   },
                   "origin": {
                     "type": "string",
@@ -56616,7 +56617,7 @@
             }
           },
           "400": {
-            "description": "Missing mcp_client_id, malformed body, or an unknown origin",
+            "description": "Neither mcp_client_id nor relay_name, malformed body, or an unknown origin",
             "content": {
               "application/json": {
                 "schema": {
@@ -56646,7 +56647,7 @@
             }
           },
           "404": {
-            "description": "The server does not exist or the user cannot reach it",
+            "description": "The server or relay does not exist or the user cannot reach it",
             "content": {
               "application/json": {
                 "schema": {
@@ -137591,6 +137592,44 @@
               }
             }
           },
+          "relay_auth_required": {
+            "type": "object",
+            "description": "Set on a 401 from a per-user relay when the user or virtual key making the call has no usable credential for it yet. The error type is `relay_auth_required`, and the message carries the URL too.\n",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "oauth",
+                  "headers"
+                ]
+              },
+              "relay_name": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "authorize_url": {
+                "type": "string",
+                "description": "`oauth` only: the page to sign in on"
+              },
+              "session_id": {
+                "type": "string",
+                "description": "The pending flow"
+              },
+              "submit_url": {
+                "type": "string",
+                "description": "`headers` only: the page to submit header values on"
+              },
+              "required_header_keys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "`headers` only: the header names to submit"
+              }
+            }
+          },
           "billed_usage": {
             "$ref": "#/components/schemas/BifrostLLMUsage",
             "description": "Usage the provider reported and billed even though the request failed"
@@ -161724,6 +161763,20 @@
             "$ref": "#/components/schemas/MCPClientSummary",
             "nullable": true
           },
+          "relay": {
+            "allOf": [
+              {
+                "type": "object",
+                "description": "The relay a session row or flow is held for, in place of mcp_client.",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              }
+            ],
+            "description": "Set on a row held for a per-user relay, which has no mcp_client."
+          },
           "session_id": {
             "type": "string",
             "nullable": true,
@@ -161888,6 +161941,20 @@
           "mcp_client": {
             "$ref": "#/components/schemas/MCPClientSummary",
             "nullable": true
+          },
+          "relay": {
+            "allOf": [
+              {
+                "type": "object",
+                "description": "The relay a session row or flow is held for, in place of mcp_client.",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              }
+            ],
+            "description": "Set on a row held for a per-user relay, which has no mcp_client."
           },
           "user_id": {
             "type": "string",
@@ -173701,10 +173768,12 @@
               "query",
               "basic",
               "aws_sigv4",
-              "none"
+              "none",
+              "per_user_oauth",
+              "per_user_headers"
             ],
             "default": "bearer",
-            "description": "`bearer` sends `Authorization: Bearer <value>`; `header` sends `<header_name>: <value_prefix><value>`; `query` appends `?<query_param>=<value>`; `basic` sends `Authorization: Basic base64(<value>)` where the value is `user:password`; `aws_sigv4` signs the request with `credential.aws`; `none` injects nothing.\n"
+            "description": "`bearer` sends `Authorization: Bearer <value>`; `header` sends `<header_name>: <value_prefix><value>`; `query` appends `?<query_param>=<value>`; `basic` sends `Authorization: Basic base64(<value>)` where the value is `user:password`; `aws_sigv4` signs the request with `credential.aws`; `none` injects nothing. `per_user_oauth` sends the OAuth token of the user or virtual key making the call as `Authorization: Bearer <token>`; `per_user_headers` sends the values the user or virtual key submitted for the headers in `per_user_header_keys`. The two per-user types take no `credential`.\n"
           },
           "header_name": {
             "type": "string",
@@ -173720,6 +173789,26 @@
           },
           "aws": {
             "$ref": "#/components/schemas/RelayAWSAuthConfig"
+          },
+          "oauth_config": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OAuthConfigRequest"
+              }
+            ],
+            "description": "For `per_user_oauth`. The OAuth client the relay signs users and virtual keys in with. Bifrost registers it when the relay is saved, using discovery and dynamic client registration for any field left out (`server_url` defaults to `base_url`). Write-only: never returned. Required on create; on update, leave it out to keep the registered client, or send it to register a new one, which marks every stored token for sign-in again.\n"
+          },
+          "oauth_config_id": {
+            "type": "string",
+            "readOnly": true,
+            "description": "For `per_user_oauth`. The registered OAuth client. Set by Bifrost; a value sent is ignored."
+          },
+          "per_user_header_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Required for `per_user_headers`. The header names each user or virtual key submits values for. A name may not repeat or also be an `extra_headers` key. Adding a name marks every stored value set as needing an update.\n"
           }
         },
         "required": [
@@ -173742,7 +173831,7 @@
       },
       "RelayCredential": {
         "type": "object",
-        "description": "The one secret the relay signs in with. `value` is used by every auth type except `aws_sigv4`, which reads `aws`. Omit for `auth.type: none`. In responses every secret is redacted; an update that sends a redacted placeholder back keeps the stored value.\n",
+        "description": "The one secret the relay signs in with. `value` is used by every auth type except `aws_sigv4`, which reads `aws`. Omit for `auth.type` `none`, `per_user_oauth` and `per_user_headers`. In responses every secret is redacted; an update that sends a redacted placeholder back keeps the stored value.\n",
         "properties": {
           "value": {
             "description": "A secret-capable value. Serialized as an object with the resolved `value` plus\nreference metadata; on input, a bare string is also accepted — plain text,\n`env.VAR_NAME`, or `vault.path/to/secret` (references resolve at runtime and\nonly the reference is persisted).\n",
