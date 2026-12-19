@@ -580,6 +580,9 @@ type PassthroughConfig struct {
 	PathModel     func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
 	BodyModelKey  func(method, path string) string // optional: a body key that names what the request runs in place of "model" (an agent id)
 	NoPathModel   func(method, path string) bool   // optional: paths that never name a model, so the model comes from the body alone
+	NoBody        func(method, path string) bool   // optional: operations that take no body; it is never read nor forwarded
+	ResourceModel func(method, path string) string // optional: the model a path identifier addresses, replacing the resolved model
+	LiteralModels bool                             // ResourceModel and ModelList ids are forwarded as written, checked without key aliases
 
 	BodyModelKeyOnly bool // the BodyModelKey is the only body field that names the model, for an upstream that ignores "model"
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
@@ -602,7 +605,7 @@ func (c *PassthroughConfig) streams(method, path string, bodyStream bool) bool {
 // StripPrefix gets no route match (404) instead of being forwarded upstream.
 type PassthroughRoute struct {
 	Method string
-	Path   string // full path including the StripPrefix, matched exactly — no wildcard
+	Path   string // full path including the StripPrefix, registered as a router pattern: a {param} segment matches one path segment, a {param:*} the rest of the path
 }
 
 // LargePayloadHook is called before body parsing to detect and set up large payload streaming.
@@ -4007,18 +4010,33 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// The method is converted once: every hook below takes it, and each conversion would allocate.
+	method := string(ctx.Method())
+
 	// A multipart upload is passed on as its parsed form and a stream of it, never as bytes:
 	// fasthttp parsed it while reading the request and keeps large files in temp files, and
 	// Body() would rebuild the whole form in memory. Anything else is read as bytes.
-	form, formTypes, bodySource, err := passthroughMultipartBody(ctx)
-	if err != nil {
-		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
-		return
+	//
+	// An operation that takes no body (a Bedrock control-plane GET) is not read at all: a body sent
+	// anyway names no model, sets no stream flag and is never forwarded.
+	noBody := cfg.NoBody != nil && cfg.NoBody(method, path)
+	var form *multipart.Form
+	var formTypes map[string][]string
+	var bodySource schemas.BodySource
+	var err error
+	if !noBody {
+		form, formTypes, bodySource, err = passthroughMultipartBody(ctx)
+		if err != nil {
+			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			return
+		}
 	}
 	var body []byte
 	var bodyModel string
 	var bodyStream bool
-	if form != nil {
+	if noBody {
+		// Nothing to parse.
+	} else if form != nil {
 		bodyModel, bodyStream, err = multipartFormModelAndStream(form)
 		if err != nil {
 			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
@@ -4034,7 +4052,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if cfg.BodyModelKey != nil {
-		if key := cfg.BodyModelKey(string(ctx.Method()), path); key != "" {
+		if key := cfg.BodyModelKey(method, path); key != "" {
 			keyModel, err := passthroughBodyKeyModel(body, key)
 			if err != nil {
 				g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
@@ -4046,7 +4064,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	var resolvedModel string
-	if cfg.NoPathModel != nil && cfg.NoPathModel(string(ctx.Method()), path) {
+	if cfg.NoPathModel != nil && cfg.NoPathModel(method, path) {
 		// A segment such as a Vertex project id may read as "models/{x}" here, so the path is not parsed.
 		resolvedModel = normalizeResourceModel(bodyModel)
 	} else {
@@ -4054,6 +4072,13 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 	if cfg.PathModel != nil {
 		resolvedModel = cfg.PathModel(path)
+	}
+	literalModel := false
+	if cfg.ResourceModel != nil {
+		if model := cfg.ResourceModel(method, path); model != "" {
+			resolvedModel = model
+			literalModel = cfg.LiteralModels
+		}
 	}
 	provider := cfg.Provider
 	if cfg.ProviderDetector != nil {
@@ -4074,20 +4099,24 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
-	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
+	if cfg.ModelFreePath != nil && cfg.ModelFreePath(method, path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
 	}
 	if cfg.ModelList != nil {
-		if filter := cfg.ModelList(string(ctx.Method()), path); filter != nil {
+		if filter := cfg.ModelList(method, path); filter != nil {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, filter)
+			literalModel = literalModel || cfg.LiteralModels
 			// A 304 would leave the client on a list filtered under an older access.
 			delete(safeHeaders, "if-none-match")
 		}
 	}
-	isStreaming := cfg.streams(string(ctx.Method()), path, bodyStream || passthroughQueryStreams(string(ctx.Method()), string(ctx.URI().QueryString())))
+	if literalModel {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+	}
+	isStreaming := cfg.streams(method, path, bodyStream || passthroughQueryStreams(method, string(ctx.URI().QueryString())))
 
 	passthroughReq := &schemas.BifrostPassthroughRequest{
-		Method:       string(ctx.Method()),
+		Method:       method,
 		Path:         path,
 		APIVersion:   apiVersion,
 		RawQuery:     passthroughSafeQuery(baseProvider, string(ctx.URI().QueryString())),

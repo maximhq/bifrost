@@ -12780,6 +12780,23 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	}
 }
 
+// A model the transport marks literal (a Bedrock control-plane id) is forwarded as written, so an attempt
+// never resolves it through a key alias that shares its name; any other request still does.
+func TestAttemptAliasSkipsLiteralModels(t *testing.T) {
+	key := schemas.Key{ID: "k1", Aliases: schemas.KeyAliases{"us.fixture.alias-profile": {ModelID: "us.anthropic.claude-sonnet-4-6"}}}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	alias := attemptAlias(ctx, key, "us.fixture.alias-profile")
+	if alias == nil || alias.ModelID != "us.anthropic.claude-sonnet-4-6" {
+		t.Fatalf("an ordinary request resolves the alias, got %+v", alias)
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+	if alias := attemptAlias(ctx, key, "us.fixture.alias-profile"); alias != nil {
+		t.Fatalf("a literal model must not resolve through an alias, got %+v", alias)
+	}
+}
+
 // regionalProvider reports a fixed processing region, as an OpenAI provider pointed
 // at a data residency endpoint does, while serving through the wrapped provider.
 type regionalProvider struct {

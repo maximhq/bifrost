@@ -618,12 +618,13 @@ newman run tests/e2e/api/collections/provider-harness.json \
 ```
 
 `/bedrock_passthrough` forwards exactly InvokeAgent, knowledge-base Retrieve (both
-bedrock-agent-runtime, fixture port 8796) and ApplyGuardrail (bedrock-runtime, fixture port 8798). The
-cases assert the request is SigV4 signed by the gateway for the key region, that caller credentials are
+bedrock-agent-runtime, fixture port 8796), ApplyGuardrail (bedrock-runtime, fixture port 8798) and the
+read-only control-plane GETs described below. The cases assert the request is SigV4 signed by the gateway for the key region, that caller credentials are
 not forwarded, that the upstream body, status, `Content-Type` and `X-Amzn-*` headers return verbatim,
-and that every other path, a traversal and a non-POST method are refused before any request is built. A traversal path is normalized by the HTTP server to a path outside the allow-list, so 162.6 asserts the allow-list refusal; the identifier validators for encoded dots are pinned by the Go tests.
+and that every other path, a traversal and a GET on a POST-only path (162.7) are refused before any request is built; a wrong method on the GET-only control-plane paths (POST, DELETE) is pinned by the Go tests. A traversal path is normalized by the HTTP server to a path outside the allow-list, so 162.6 asserts the allow-list refusal; the identifier validators for encoded dots are pinned by the Go tests.
 InvokeAgent is streamed: the fixture's `AGENTSLOW001` agent sends five event-stream pieces one second apart, and the fixture gateway sets `default_request_timeout_in_seconds` to 3 seconds. For a streaming request that setting bounds the connection, the request write and the wait for response headers; once headers arrive, `stream_idle_timeout_in_seconds` governs the body. So 162.12 shows that a run longer than 3 seconds is not cut off by a total-duration cap and that every piece arrives. It does not by itself show incremental delivery; the Go tests in `core/providers/bedrock/passthrough_test.go` pin that.
 162.13 pins the other half of that rule: the fixture's `STREAMSLOWKB` knowledge base takes 4 seconds to answer a Retrieve, and because Retrieve is a plain request/response call (even with the word `stream` in its id) the 3 second request timeout cuts it off with a 500 whose error says the deadline was exceeded, instead of streaming the answer through.
+162.16 to 162.21 cover the read-only control-plane listings served under `/bedrock` (#9531): ListInferenceProfiles, GetInferenceProfile, ListFoundationModels and GetFoundationModel go to the control-plane endpoint (fixture port 8798), SigV4 signed for the key region (or with a bearer token for an API-key-only key), with the query forwarded, and the fixture's JSON, or its 404 with AWS error headers, comes back as sent rather than the dashboard's `index.html`. 162.22 sends the same listing through `/bedrock_passthrough` without a virtual key, and checks only that it is forwarded and comes back unchanged; that prefix governs these operations the same way as `/bedrock` (a list skips model allowlists and is trimmed to the models a virtual key may use, and a get is checked against the allowlist with its id as the model). 162.23 checks the virtual-key list filtering under `/bedrock`. 162.23 to 162.26 send the fixture's virtual key (`sk-bf-bedrock-control-plane-fixture`, allowed `us.anthropic.claude-sonnet-4-6` and one application inference profile by its ARN): the APPLICATION listing is trimmed to that profile with `nextToken` kept, a profile the key does not name and a key alias of an allowed profile are refused with a 403 before anything reaches AWS, and an allowed profile is described under `/bedrock_passthrough`. The key restriction on these routes, with a key that aliases the id, is pinned in the routing wiring (`bedrock-control-plane-key-restriction`).
 The cases are skipped unless `bedrockEndpointFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
@@ -1199,7 +1200,11 @@ node runners/build-routing-wiring.mjs                                           
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
-and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
+and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. The Bedrock
+control-plane scenarios also need `AWS_REGION` set to a US region that serves the US
+cross-region inference profiles (`us-east-1`, for one), and the AWS credentials allowed
+`bedrock:GetInferenceProfile`, `bedrock:ListInferenceProfiles` and `bedrock:ListFoundationModels`
+besides invoking the models. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 
