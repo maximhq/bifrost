@@ -890,12 +890,13 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 	azureCfg.ClientSecret = schemas.NewSecretVar("azure-client-secret")
 
 	vertexCfg := &schemas.VertexKeyConfig{
-		ProjectID:         *schemas.NewSecretVar("my-project"),
-		ProjectNumber:     *schemas.NewSecretVar("123456789"),
-		Region:            *schemas.NewSecretVar("us-central1"),
-		AuthCredentials:   *schemas.NewSecretVar("vertex-creds"),
-		ForceSingleRegion: true,
-		UseSessionRouting: true,
+		ProjectID:                 *schemas.NewSecretVar("my-project"),
+		ProjectNumber:             *schemas.NewSecretVar("123456789"),
+		Region:                    *schemas.NewSecretVar("us-central1"),
+		AuthCredentials:           *schemas.NewSecretVar("vertex-creds"),
+		ForceSingleRegion:         true,
+		UseSessionRouting:         true,
+		UseNativeStructuredOutput: true,
 	}
 
 	bedrockCfg := &schemas.BedrockKeyConfig{
@@ -979,6 +980,8 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 		"ForceSingleRegion must survive the save/reload round-trip")
 	assert.True(t, found.VertexKeyConfig.UseSessionRouting,
 		"UseSessionRouting must survive the save/reload round-trip")
+	assert.True(t, found.VertexKeyConfig.UseNativeStructuredOutput,
+		"UseNativeStructuredOutput must survive the save/reload round-trip")
 	require.NotNil(t, found.BedrockKeyConfig)
 	assert.Equal(t, "AKIAEXAMPLE", found.BedrockKeyConfig.AccessKey.GetValue())
 	assert.Equal(t, "secret-key", found.BedrockKeyConfig.SecretKey.GetValue())

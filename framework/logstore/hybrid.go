@@ -1239,6 +1239,11 @@ func (h *HybridLogStore) enqueueUpload(logID string, timestamp time.Time, payloa
 	}
 	if isPayloadEmpty(payload) {
 		if h.mirror != nil && dbEntry != nil {
+			// A dropped entry still carries the full error and the debug
+			// columns; the content-free DB row is what a route may copy.
+			if contentDropped(entry) {
+				entry = dbEntry
+			}
 			h.mirrorDBRow(entry)
 		}
 		return
@@ -1436,10 +1441,17 @@ func prepareDBEntry(dbEntry *Log, excluded map[string]struct{}) {
 
 	// Hidden entries keep no request/response content in the DB row: no summary,
 	// last-user-message preview, or exclusion-list carve-outs. Pricing metadata is
-	// not content and remains in the log store.
+	// not content and remains in the log store. The error stays too, cut down
+	// to its message, type, code, status and provider/model (see
+	// sanitizeHiddenErrorDetails), so a failed request still says why it
+	// failed; reads never hydrate hidden rows, so this copy is the only one the
+	// UI sees. Guardrail debug, plugin logs and routing logs stay cleared: they
+	// can carry matched prompt text.
 	if dbEntry.ContentHidden {
+		errorDetails := sanitizeHiddenErrorDetails(dbEntry.ErrorDetails)
 		ClearPayload(dbEntry)
 		restorePricingMetadata()
+		dbEntry.ErrorDetails = errorDetails
 		dbEntry.ContentSummary = ""
 		return
 	}
@@ -1534,11 +1546,22 @@ func restoreParsedInputs(l *Log) {
 // extractUploadPayload returns the payload map to offload for entry. Hidden
 // entries always upload the complete payload: the exclusion list exists to
 // keep fields DB-resident, and hidden rows must not retain content in the DB.
+// A hidden entry whose content is dropped (retention off) uploads nothing:
+// the empty payload leaves the row without an object.
 func (h *HybridLogStore) extractUploadPayload(entry *Log) map[string]string {
+	if contentDropped(entry) {
+		return map[string]string{}
+	}
 	if entry.ContentHidden {
 		return ExtractPayload(entry)
 	}
 	return ExtractPayloadFiltered(entry, h.excludedPayloadFields)
+}
+
+// contentDropped reports whether entry is hidden with its content dropped
+// rather than retained in object storage.
+func contentDropped(entry *Log) bool {
+	return entry != nil && entry.ContentHidden && entry.ContentDropped
 }
 
 // errorRawBodyPaths are the error_details paths holding provider raw bodies,
@@ -1926,6 +1949,73 @@ func (h *HybridLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 func (h *HybridLogStore) DeleteLogsBatch(ctx context.Context, cutoff time.Time, batchSize int) (int64, error) {
 	// Delegate to inner — S3 objects will be cleaned up by lifecycle policies.
 	return h.inner.DeleteLogsBatch(ctx, cutoff, batchSize)
+}
+
+// PauseMatViews forwards to the inner store, which owns the materialized views, and pauses nothing when it has none.
+func (h *HybridLogStore) PauseMatViews(ctx context.Context) func() {
+	if inner, ok := h.inner.(interface{ PauseMatViews(context.Context) func() }); ok {
+		return inner.PauseMatViews(ctx)
+	}
+	return func() {}
+}
+
+// The usage sync's split read goes to the inner store, which holds every attributed row. A store that cannot
+// split it answers ErrUsageCutUnsupported, and the caller reads everything at once.
+
+// CheckUsageIndexes forwards to the inner store.
+func (h *HybridLogStore) CheckUsageIndexes(ctx context.Context) error {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.CheckUsageIndexes(ctx)
+	}
+	return ErrUsageCutUnsupported
+}
+
+// GetUsageCut forwards to the inner store.
+func (h *HybridLogStore) GetUsageCut(ctx context.Context) (*UsageCut, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.GetUsageCut(ctx)
+	}
+	return nil, ErrUsageCutUnsupported
+}
+
+// WaitUsageCut forwards to the inner store.
+func (h *HybridLogStore) WaitUsageCut(ctx context.Context, cut *UsageCut) error {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.WaitUsageCut(ctx, cut)
+	}
+	return ErrUsageCutUnsupported
+}
+
+// ReadUsageRows forwards to the inner store.
+func (h *HybridLogStore) ReadUsageRows(ctx context.Context, table string, after, upTo int64, since time.Time) ([]UsageRow, int64, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.ReadUsageRows(ctx, table, after, upTo, since)
+	}
+	return nil, 0, ErrUsageCutUnsupported
+}
+
+// ReadUnnumberedUsageRows forwards to the inner store.
+func (h *HybridLogStore) ReadUnnumberedUsageRows(ctx context.Context, table string, since time.Time, after UsageRowKey) ([]UsageRow, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.ReadUnnumberedUsageRows(ctx, table, since, after)
+	}
+	return nil, ErrUsageCutUnsupported
+}
+
+// ReadUsageRowsByID forwards to the inner store.
+func (h *HybridLogStore) ReadUsageRowsByID(ctx context.Context, table string, ids []string) ([]UsageRow, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.ReadUsageRowsByID(ctx, table, ids)
+	}
+	return nil, ErrUsageCutUnsupported
+}
+
+// CountUsageRows forwards to the inner store.
+func (h *HybridLogStore) CountUsageRows(ctx context.Context, table string, since time.Time) (int64, error) {
+	if inner, ok := h.inner.(UsageCutReader); ok {
+		return inner.CountUsageRows(ctx, table, since)
+	}
+	return 0, ErrUsageCutUnsupported
 }
 
 // RetentionInterval forwards to the inner store.
@@ -2552,7 +2642,13 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		// Tags describe the row as the batch leaves it: the selected key, virtual
 		// key, routing rule and stream flag only arrive with the completion.
 		summary := upload.tagRow.ContentSummary
-		overlayNonZeroFields(upload.tagRow, entry)
+		// A dropped entry's content goes nowhere, so the route copy built from
+		// this row must not pick it up either: overlay the DB form instead.
+		tagSource := entry
+		if contentDropped(entry) {
+			tagSource = &dbEntry
+		}
+		overlayNonZeroFields(upload.tagRow, tagSource)
 		ClearParsedPayload(upload.tagRow)
 		// Two columns do not follow "non-zero wins" in the database update.
 		// content_summary is left out of it, so the summary SerializeFields
@@ -4217,10 +4313,15 @@ func (h *HybridLogStore) FindRelayLogsForDeletion(ctx context.Context, ids []str
 func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates map[string]any) error {
 	retainedPath, retainedErr, updates := takeRelayRetainedUpdates(updates)
 	retained := retainedPath != nil || retainedErr != nil
-	// A hidden row's error is content too: it goes to the object, as on insert.
-	hiddenError, _ := updates["error_details"].(string)
-	if hiddenUpdate, _ := updates["content_hidden"].(bool); hiddenUpdate && hiddenError != "" {
-		retained = true
+	// A hidden row keeps its error in the database cut down, as on insert (PrepareRelayLogDBEntry);
+	// the full one goes to the object only when retained (retainedErr).
+	if hiddenUpdate, _ := updates["content_hidden"].(bool); hiddenUpdate {
+		if errorDetails, _ := updates["error_details"].(string); errorDetails != "" {
+			sanitized := make(map[string]any, len(updates))
+			maps.Copy(sanitized, updates)
+			sanitized["error_details"] = sanitizeHiddenErrorDetails(errorDetails)
+			updates = sanitized
+		}
 	}
 	requestBody, hasRequest := relayBodyUpdate(updates, "request_body")
 	responseBody, hasResponse := relayBodyUpdate(updates, "response_body")
@@ -4241,22 +4342,8 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 	merge := relayMergePayloadV1{SchemaVersion: relayObjectSchemaVersion, RequestBody: requestBody, SetRequestBody: hasRequest, ResponseBody: responseBody, SetResponseBody: hasResponse}
 	if hidden {
 		// Hidden content is kept in the object alone, as an insert keeps it (MarshalRelayLogPayload):
-		// the full error retained with its raw payloads, else the sanitized one, and the database
-		// row keeps no error.
-		if retainedErr == nil && hiddenError != "" {
-			var sanitized schemas.BifrostError
-			if err := sonic.UnmarshalString(hiddenError, &sanitized); err == nil {
-				retainedErr = &sanitized
-			}
-		}
+		// the query and the full error with its raw payloads, when retained.
 		merge.Path, merge.ErrorDetails = retainedPath, retainedErr
-		retained = retainedPath != nil || retainedErr != nil
-		if _, has := updates["error_details"]; has {
-			cleared := make(map[string]any, len(updates))
-			maps.Copy(cleared, updates)
-			cleared["error_details"] = ""
-			updates = cleared
-		}
 	} else {
 		retained = false
 	}
