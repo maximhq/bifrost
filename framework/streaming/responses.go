@@ -391,6 +391,11 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 		if original.ResponsesToolMessage.Action != nil {
 			copy.ResponsesToolMessage.Action = &schemas.ResponsesToolMessageActionStruct{}
 
+			if original.ResponsesToolMessage.Action.ResponsesToolCallActionStr != nil {
+				copyAction := *original.ResponsesToolMessage.Action.ResponsesToolCallActionStr
+				copy.ResponsesToolMessage.Action.ResponsesToolCallActionStr = &copyAction
+			}
+
 			if original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction != nil {
 				copyAction := *original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction
 				// Deep copy Path slice
