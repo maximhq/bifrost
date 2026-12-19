@@ -844,7 +844,9 @@ func (bc *BifrostContext) GetUserValues() map[any]any {
 // GetParentCtxWithUserValues never expose. Only a caller that already holds key can
 // read it back with TrustedValue, so a key of an unexported type is a capability: code
 // that cannot name the type can neither read nor write that slot, nor copy it out.
-// Scoped contexts write through to their root, as SetValue does.
+// Scoped contexts write through to their root, as SetValue does. TrustedValue looks
+// only through *BifrostContext ancestors: a value stored above a context that is not
+// one (a context.WithValue or WithTimeout wrapper) is not found through it.
 func (bc *BifrostContext) SetTrustedValue(key, value any) {
 	if bc.valueDelegate != nil {
 		bc.valueDelegate.SetTrustedValue(key, value)
@@ -874,6 +876,31 @@ func (bc *BifrostContext) TrustedValue(key any) any {
 		return parent.TrustedValue(key)
 	}
 	return nil
+}
+
+// TrustedValueOrSet returns the value stored under key on this context or a BifrostContext
+// ancestor (see TrustedValue), and when there is none stores value under key, as
+// SetTrustedValue does, and returns it. The look-up and the store are one step under this
+// context's lock, so concurrent callers on one context agree on a single value.
+func (bc *BifrostContext) TrustedValueOrSet(key, value any) any {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.TrustedValueOrSet(key, value)
+	}
+	bc.valuesMu.Lock()
+	defer bc.valuesMu.Unlock()
+	if val, ok := bc.trustedValues[key]; ok {
+		return val
+	}
+	if parent, isBifrost := bc.parent.(*BifrostContext); isBifrost {
+		if val := parent.TrustedValue(key); val != nil {
+			return val
+		}
+	}
+	if bc.trustedValues == nil {
+		bc.trustedValues = make(map[any]any)
+	}
+	bc.trustedValues[key] = value
+	return value
 }
 
 // GetParentCtxWithUserValues returns a copy of the parent context with all user-set values merged in.

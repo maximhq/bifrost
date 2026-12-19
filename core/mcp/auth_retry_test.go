@@ -544,6 +544,31 @@ func newAuthRetryToolsManager(cm ClientManager, cs schemas.MCPCredentialStore) *
 
 func boolPtr(b bool) *bool { return &b }
 
+// TestRecoverCodeModeToolCallUsesTheCallersTimeout pins that a nested code mode call's recovery
+// retry runs under the timeout the call passes (its pinned record's), not the tool manager's live
+// global: a global lowered mid-run would otherwise cut a retry the pinned budget still allows.
+func TestRecoverCodeModeToolCallUsesTheCallersTimeout(t *testing.T) {
+	state, stateDiscovery, toolName := newAuthRetryClientState("testclient", "dotool", nil, boolPtr(true))
+	conn := client.NewClient(&fakeCallToolTransport{}, client.WithSession())
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn}
+	tm := newAuthRetryToolsManager(cm, &authRetryCredStore{requiresPerCall: true})
+	tm.toolExecutionTimeout.Store(20 * time.Millisecond) // the live global, lowered after the run pinned its record
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	recovered, exhausted := tm.RecoverCodeModeToolCall(ctx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), time.Minute,
+		func(retryCtx context.Context, _ *client.Client, _ *schemas.ChatTool) error {
+			select {
+			case <-time.After(100 * time.Millisecond):
+				return nil
+			case <-retryCtx.Done():
+				return retryCtx.Err()
+			}
+		})
+	if !recovered || exhausted {
+		t.Fatalf("the retry must run under the pinned minute, got recovered=%v exhausted=%v", recovered, exhausted)
+	}
+}
+
 // TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt covers the
 // per-user path: a 401 on the first CallTool forces a refresh, re-acquires a
 // connection, and retries the SAME call once — which succeeds here.
@@ -615,7 +640,7 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 			callCtx = schemas.NewBifrostContext(context.Background(), time.Now().Add(tc.deadline))
 		}
 		var replayed *schemas.ChatTool
-		recovered, exhausted := tm.RecoverCodeModeToolCall(callCtx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(retryCtx context.Context, _ *client.Client, tool *schemas.ChatTool) error {
+		recovered, exhausted := tm.RecoverCodeModeToolCall(callCtx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), tm.executionTimeout(state.ExecutionConfig), func(retryCtx context.Context, _ *client.Client, tool *schemas.ChatTool) error {
 			replayed = tool
 			if tc.exhausted {
 				<-retryCtx.Done()
@@ -1211,7 +1236,7 @@ func TestExecuteTool_AuthFailureRetry_Shared_DeadlineWhileJoiningReconnect_Repor
 
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(100*time.Millisecond))
 	retried := false
-	recovered, exhausted := tm.RecoverCodeModeToolCall(ctx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(context.Context, *client.Client, *schemas.ChatTool) error {
+	recovered, exhausted := tm.RecoverCodeModeToolCall(ctx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), tm.executionTimeout(state.ExecutionConfig), func(context.Context, *client.Client, *schemas.ChatTool) error {
 		retried = true
 		return nil
 	})

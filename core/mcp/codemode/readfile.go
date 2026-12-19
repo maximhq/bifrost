@@ -61,7 +61,8 @@ func (s *Host) handleReadToolFile(ctx context.Context, toolCall schemas.ChatAssi
 		return nil, fmt.Errorf("fileName parameter is required and must be a string")
 	}
 
-	profile := s.engine.Profile()
+	config := s.configFor(ctx)
+	profile := s.engineFor(config).Profile()
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
@@ -130,7 +131,7 @@ func (s *Host) handleReadToolFile(ctx context.Context, toolCall schemas.ChatAssi
 			// List server names only: listing every tool file of every server on a
 			// mistyped path floods the caller's context.
 			errorMsg := fmt.Sprintf("No server found matching '%s'. Available servers: %s\n", serverName, strings.Join(codeModeServers, ", "))
-			if s.GetBindingLevel() == schemas.CodeModeBindingLevelServer {
+			if config.BindingLevel == schemas.CodeModeBindingLevelServer {
 				errorMsg += "Use servers/<server>" + profile.StubExtension + " as listed by listToolFiles.\n"
 			} else {
 				errorMsg += "Use servers/<server>/<tool>" + profile.StubExtension + " as listed by listToolFiles.\n"

@@ -11,6 +11,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/internal/codemodepin"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -18,19 +19,17 @@ import (
 // not language-specific (the four code mode tools, the virtual stub files, the bindings and the
 // nested tool calls) and runs scripts through an Engine.
 type Host struct {
-	// Configuration (atomic for thread-safe updates)
-	bindingLevel         atomic.Value // schemas.CodeModeBindingLevel
-	toolExecutionTimeout atomic.Value // time.Duration
-	limits               atomic.Pointer[schemas.MCPCodeModeLimits]
+	config   atomic.Pointer[mcp.CodeModeConfig] // one immutable record, every field set, replaced whole under configMu
+	configMu sync.Mutex
 
 	// Dependencies
 	clientManager         mcp.ClientManager
 	fetchNewRequestIDFunc func(ctx *schemas.BifrostContext) string
 	credStore             schemas.MCPCredentialStore
-	recoverToolCall       func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
+	recoverToolCall       func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, timeout time.Duration, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
 
-	// engine runs the scripts
-	engine Engine
+	engines  map[schemas.CodeModeLanguage]Engine // run the scripts, one per language
+	fallback Engine                              // the first engine registered
 
 	// Logger for this instance
 	logger schemas.Logger
@@ -39,47 +38,54 @@ type Host struct {
 	logMu sync.Mutex
 }
 
-// New creates a code mode that runs scripts with engine.
+// New creates a code mode that runs scripts with the engine of the configured language.
 //
 // Parameters:
-//   - config: Configuration for the code mode (binding level, timeouts). Can be nil for defaults.
+//   - config: Configuration for the code mode (binding level, timeouts, limits, language). Can be nil for defaults.
 //   - logger: Logger instance for this code mode. Can be nil.
-//   - engine: The engine that runs the scripts and presents the tools.
+//   - engines: The engines the code mode may use, one per language; at least one. A configured
+//     language with no engine falls back to the first engine, with a warning.
 //
 // Returns:
 //   - *Host: A new code mode instance
 //
 // Note: Dependencies must be set via SetDependencies before the CodeMode can execute tools.
 // This allows the CodeMode to be created before the MCPManager, avoiding circular dependencies.
-func New(config *mcp.CodeModeConfig, logger schemas.Logger, engine Engine) *Host {
-	if config == nil {
-		config = mcp.DefaultCodeModeConfig()
-	}
-
-	if config.BindingLevel == "" {
-		config.BindingLevel = schemas.CodeModeBindingLevelServer
-	}
-
-	if config.ToolExecutionTimeout <= 0 {
-		config.ToolExecutionTimeout = schemas.DefaultToolExecutionTimeout
-	}
-
+func New(config *mcp.CodeModeConfig, logger schemas.Logger, engines ...Engine) *Host {
 	if logger == nil {
 		logger = defaultLogger
 	}
 
 	s := &Host{
-		engine: engine,
-		logger: logger,
+		engines: make(map[schemas.CodeModeLanguage]Engine, len(engines)),
+		logger:  logger,
+	}
+	for _, engine := range engines {
+		if engine == nil {
+			continue
+		}
+		if s.fallback == nil {
+			s.fallback = engine
+		}
+		s.engines[engine.Language()] = engine
 	}
 
-	// Initialize atomic values
-	s.bindingLevel.Store(config.BindingLevel)
-	s.toolExecutionTimeout.Store(config.ToolExecutionTimeout)
-	s.storeLimits(config.Limits)
+	record := mcp.MergeCodeModeConfig(mcp.DefaultCodeModeConfig(), config)
+	if config != nil && config.Limits != nil {
+		if err := config.Limits.Validate(); err != nil {
+			s.logger.Warn("%s ignoring invalid code mode limits: %v", mcp.CodeModeLogPrefix, err)
+			record.Limits = mcp.DefaultCodeModeConfig().Limits
+			record = mcp.MergeCodeModeConfig(record, nil)
+		}
+	}
+	if _, ok := s.engines[record.Language]; !ok && s.fallback != nil {
+		s.logger.Warn("%s %s code mode is not available in this build, using %s", mcp.CodeModeLogPrefix, record.Language, s.fallback.Language())
+		record.Language = s.fallback.Language()
+	}
+	s.config.Store(record)
 
 	s.logger.Info("%s %s code mode initialized with binding level: %s, timeout: %v",
-		mcp.CodeModeLogPrefix, engine.Language(), config.BindingLevel, config.ToolExecutionTimeout)
+		mcp.CodeModeLogPrefix, record.Language, record.BindingLevel, record.ToolExecutionTimeout)
 
 	return s
 }
@@ -96,10 +102,18 @@ func (s *Host) SetDependencies(deps *mcp.CodeModeDependencies) {
 	}
 }
 
-// GetTools returns the code mode meta-tools in the engine's language.
+// GetTools returns the code mode meta-tools as the current record describes them.
 // These tools allow LLMs to discover, read, and execute code against MCP servers.
 func (s *Host) GetTools() []schemas.ChatTool {
-	texts := s.engine.Profile().Texts(s.GetBindingLevel())
+	return s.GetToolsFor(s.current())
+}
+
+// GetToolsFor returns the code mode meta-tools in config's language and at its binding level.
+func (s *Host) GetToolsFor(config *mcp.CodeModeConfig) []schemas.ChatTool {
+	if config == nil {
+		config = s.current()
+	}
+	texts := s.engineFor(config).Profile().Texts(config.BindingLevel)
 	return []schemas.ChatTool{
 		s.createListToolFilesTool(texts),
 		s.createReadToolFileTool(texts),
@@ -139,9 +153,10 @@ func (s *Host) ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAss
 	}
 }
 
-// CallExample writes a call to a server's tool in the engine's language (see mcp.CodeModeCallExampler).
-func (s *Host) CallExample(_ context.Context, server, tool string) string {
-	return s.engine.Profile().CallExample(server, tool)
+// CallExample writes a call to a server's tool in the language of the record ctx pinned (see
+// mcp.CodeModeCallExampler).
+func (s *Host) CallExample(ctx context.Context, server, tool string) string {
+	return s.engineFor(s.configFor(ctx)).Profile().CallExample(server, tool)
 }
 
 // IsCodeModeTool returns true if the given tool name is a code mode tool.
@@ -151,66 +166,90 @@ func (s *Host) IsCodeModeTool(toolName string) bool {
 
 // GetBindingLevel returns the current code mode binding level.
 func (s *Host) GetBindingLevel() schemas.CodeModeBindingLevel {
-	val := s.bindingLevel.Load()
-	if val == nil {
-		return schemas.CodeModeBindingLevelServer
-	}
-	return val.(schemas.CodeModeBindingLevel)
+	return s.current().BindingLevel
 }
 
-// UpdateConfig updates the code mode configuration atomically.
+// CodeModeConfig returns a copy of the current record, which shares nothing with the record the
+// host runs: changing it changes no request.
+func (s *Host) CodeModeConfig() *mcp.CodeModeConfig {
+	return mcp.MergeCodeModeConfig(s.current(), nil)
+}
+
+// current returns the current record itself. It is never modified, a change publishing a new
+// one, and is shared by every request that reads it: only this package reads it, and never
+// changes it.
+func (s *Host) current() *mcp.CodeModeConfig {
+	return s.config.Load()
+}
+
+// configFor returns the record the request on ctx pinned, or the current record when it pinned
+// none: either is shared and read only.
+func (s *Host) configFor(ctx context.Context) *mcp.CodeModeConfig {
+	if pinned, _ := codemodepin.Pinned(ctx).(*mcp.CodeModeConfig); pinned != nil {
+		return pinned
+	}
+	return s.current()
+}
+
+// engineFor returns the engine of config's language. A record only names a language with an
+// engine (see SetCodeModeConfig and New), so the fallback serves only a hand-built record.
+func (s *Host) engineFor(config *mcp.CodeModeConfig) Engine {
+	if engine, ok := s.engines[config.Language]; ok {
+		return engine
+	}
+	return s.fallback
+}
+
+// SetCodeModeConfig replaces the whole record: a zero field takes its default. It refuses a
+// language with no engine and invalid limits, and keeps the current record.
+func (s *Host) SetCodeModeConfig(config *mcp.CodeModeConfig) error {
+	if config == nil {
+		return nil
+	}
+	if config.Limits != nil {
+		if err := config.Limits.Validate(); err != nil {
+			return err
+		}
+	}
+	record := mcp.MergeCodeModeConfig(nil, config)
+	if _, ok := s.engines[record.Language]; !ok {
+		return fmt.Errorf("%s code mode is not available in this build", record.Language)
+	}
+	s.configMu.Lock()
+	s.config.Store(record)
+	s.configMu.Unlock()
+	s.logger.Info("%s code mode configuration replaced: language=%s, binding level=%s, timeout=%v",
+		mcp.CodeModeLogPrefix, record.Language, record.BindingLevel, record.ToolExecutionTimeout)
+	return nil
+}
+
+// UpdateConfig merges the fields config sets onto the current record and publishes the result
+// as one new record. Invalid limits and a language with no engine are ignored, with a warning,
+// and the rest of config still applies.
 func (s *Host) UpdateConfig(config *mcp.CodeModeConfig) {
 	if config == nil {
 		return
 	}
 
-	if config.BindingLevel != "" {
-		s.bindingLevel.Store(config.BindingLevel)
+	update := *config
+	if update.Limits != nil {
+		if err := update.Limits.Validate(); err != nil {
+			s.logger.Warn("%s ignoring invalid code mode limits: %v", mcp.CodeModeLogPrefix, err)
+			update.Limits = nil
+		}
+	}
+	if update.Language != "" {
+		if _, ok := s.engines[update.Language]; !ok {
+			s.logger.Warn("%s ignoring code mode language %s: it is not available in this build", mcp.CodeModeLogPrefix, update.Language)
+			update.Language = ""
+		}
 	}
 
-	if config.ToolExecutionTimeout > 0 {
-		s.toolExecutionTimeout.Store(config.ToolExecutionTimeout)
-	}
-
-	if config.Limits != nil {
-		s.storeLimits(config.Limits)
-	}
+	s.configMu.Lock()
+	record := mcp.MergeCodeModeConfig(s.config.Load(), &update)
+	s.config.Store(record)
+	s.configMu.Unlock()
 
 	s.logger.Info("%s code mode configuration updated: binding level=%s, timeout=%v",
 		mcp.CodeModeLogPrefix, config.BindingLevel, config.ToolExecutionTimeout)
-}
-
-// storeLimits publishes limits with defaults applied; nil means all defaults.
-// Invalid limits are rejected and the current limits (or the defaults) stay.
-func (s *Host) storeLimits(limits *schemas.MCPCodeModeLimits) {
-	resolved := schemas.MCPCodeModeLimits{}
-	if limits != nil {
-		if err := limits.Validate(); err != nil {
-			s.logger.Warn("%s ignoring invalid code mode limits: %v", mcp.CodeModeLogPrefix, err)
-			if s.limits.Load() != nil {
-				return
-			}
-		} else {
-			resolved = *limits
-		}
-	}
-	resolved = resolved.WithDefaults()
-	s.limits.Store(&resolved)
-}
-
-// getLimits returns the per-execution limits with defaults applied.
-func (s *Host) getLimits() schemas.MCPCodeModeLimits {
-	if limits := s.limits.Load(); limits != nil {
-		return *limits
-	}
-	return schemas.MCPCodeModeLimits{}.WithDefaults()
-}
-
-// getToolExecutionTimeout returns the current tool execution timeout.
-func (s *Host) getToolExecutionTimeout() time.Duration {
-	val := s.toolExecutionTimeout.Load()
-	if val == nil {
-		return schemas.DefaultToolExecutionTimeout
-	}
-	return val.(time.Duration)
 }

@@ -361,7 +361,13 @@ func (m *ToolsManager) availableTools(ctx *schemas.BifrostContext, callerDiscove
 
 	// Add code mode tools if any client is configured for code mode and we have a CodeMode implementation
 	if includeCodeModeTools && m.codeMode != nil {
-		codeModeTools := m.codeMode.GetTools()
+		var codeModeTools []schemas.ChatTool
+		if holder, ok := m.codeMode.(CodeModeConfigHolder); ok {
+			// The request keeps the record its tools were offered under for the rest of its turn.
+			codeModeTools = holder.GetToolsFor(pinCodeModeConfig(ctx, holder.CodeModeConfig))
+		} else {
+			codeModeTools = m.codeMode.GetTools()
+		}
 		var catalogue string
 		if listsCodeModeCatalogue(ctx) {
 			catalogue = codeModeCatalogue(codeModeServers)
@@ -941,6 +947,10 @@ func (m *ToolsManager) executeToolInternal(
 
 	// Check if this is a code mode tool and delegate to CodeMode implementation
 	if m.codeMode != nil && m.codeMode.IsCodeModeTool(toolName) {
+		// A call made outside an agent turn (a manual execution) pins the record at its entry.
+		if holder, ok := m.codeMode.(CodeModeConfigHolder); ok {
+			pinCodeModeConfig(ctx, holder.CodeModeConfig)
+		}
 		msg, err := m.codeMode.ExecuteTool(ctx, *toolCall)
 		return msg, "", toolName, err
 	}
@@ -1250,6 +1260,7 @@ func (m *ToolsManager) RecoverCodeModeToolCall(
 	conn *client.Client,
 	toolName string,
 	callErr error,
+	timeout time.Duration,
 	retry func(context.Context, *client.Client, *schemas.ChatTool) error,
 ) (bool, bool) {
 	if state == nil || state.ExecutionConfig == nil {
@@ -1273,7 +1284,7 @@ func (m *ToolsManager) RecoverCodeModeToolCall(
 	if found {
 		retryTool = &tool
 	}
-	return m.recoverCall(ctx, toolName, state, executionConfig, m.executionTimeout(executionConfig), retryOptedOut,
+	return m.recoverCall(ctx, toolName, state, executionConfig, timeout, retryOptedOut,
 		func(state *schemas.MCPClientState) bool {
 			// The reconnect replaced discovery: the replay is judged and bound by the
 			// tool as the reconnected client now describes it. The connection is healed
@@ -1624,6 +1635,19 @@ func (m *ToolsManager) ExecuteAgentForResponsesRequest(
 		executeTool,
 		m.clientManager,
 	)
+}
+
+// UpdateCodeModeConfig replaces the whole code mode record. A CodeMode that keeps one record
+// validates it and refuses it with an error; any other CodeMode merges it (see UpdateConfig).
+func (m *ToolsManager) UpdateCodeModeConfig(config *CodeModeConfig) error {
+	if m.codeMode == nil || config == nil {
+		return nil
+	}
+	if holder, ok := m.codeMode.(CodeModeConfigHolder); ok {
+		return holder.SetCodeModeConfig(config)
+	}
+	m.codeMode.UpdateConfig(config)
+	return nil
 }
 
 // UpdateCodeModeLimits replaces the per-execution code mode limits; nil keeps them.

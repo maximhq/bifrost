@@ -34,7 +34,8 @@ func (s *Host) createListToolFilesTool(texts ToolTexts) schemas.ChatTool {
 // handleListToolFiles handles the listToolFiles tool call.
 // It builds a tree structure listing all virtual stub files available for code mode clients.
 func (s *Host) handleListToolFiles(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
-	profile := s.engine.Profile()
+	config := s.configFor(ctx)
+	profile := s.engineFor(config).Profile()
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
 	if len(availableToolsPerClient) == 0 {
@@ -44,7 +45,7 @@ func (s *Host) handleListToolFiles(ctx context.Context, toolCall schemas.ChatAss
 	}
 
 	// Get the code mode binding level
-	bindingLevel := s.GetBindingLevel()
+	bindingLevel := config.BindingLevel
 
 	// Build file list based on binding level
 	var files []string

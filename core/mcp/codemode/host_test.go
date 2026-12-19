@@ -139,6 +139,27 @@ func (m *testClientManager) RunWithPluginPipeline(ctx *schemas.BifrostContext, r
 	return resp, nil
 }
 
+// TestHostCodeModeConfigIsACopy checks that the record Host.CodeModeConfig returns shares
+// nothing with the record the host runs: changing it, its limits included, changes neither what
+// the host reports next nor the binding level and limits it runs with.
+func TestHostCodeModeConfigIsACopy(t *testing.T) {
+	mode := codemode.New(&codemcp.CodeModeConfig{ToolExecutionTimeout: 7 * time.Second}, nil, starlarkcm.Engine())
+	got := mode.CodeModeConfig()
+	got.ToolExecutionTimeout = time.Hour
+	got.BindingLevel = schemas.CodeModeBindingLevelTool
+	got.Limits.MaxToolCalls = 1
+	again := mode.CodeModeConfig()
+	if again.ToolExecutionTimeout != 7*time.Second || again.BindingLevel != schemas.CodeModeBindingLevelServer || again.Limits.MaxToolCalls == 1 {
+		t.Fatalf("a returned record changed the host's: %+v, limits %+v", again, again.Limits)
+	}
+	if mode.GetBindingLevel() != schemas.CodeModeBindingLevelServer {
+		t.Fatalf("a returned record changed the binding level the host runs with: %s", mode.GetBindingLevel())
+	}
+	if again.Limits == got.Limits {
+		t.Fatal("two returned records share their limits")
+	}
+}
+
 func TestHandleListToolFilesUsesCanonicalToolIdentifiers(t *testing.T) {
 	mode := starlarkcm.NewStarlarkCodeMode(&codemcp.CodeModeConfig{
 		BindingLevel:         schemas.CodeModeBindingLevelTool,
@@ -254,6 +275,79 @@ func TestCodeModeAllocationRejectedBeforeExecution(t *testing.T) {
 	if result.Errors == nil || (!strings.Contains(result.Errors.Message, "allocation") && !strings.Contains(result.Errors.Message, "steps")) {
 		t.Fatalf("expected a computation or allocation budget error before allocating the list, got %+v", result.Errors)
 	}
+}
+
+// TestHostPublishesTheRecordWhole runs reload-style whole-record updates against readers: every
+// record a reader loads is one of the records written, never one field from each, and the tools
+// it describes follow that one record.
+func TestHostPublishesTheRecordWhole(t *testing.T) {
+	mode := starlarkcm.NewStarlarkCodeMode(nil, nil)
+	a := &codemcp.CodeModeConfig{BindingLevel: schemas.CodeModeBindingLevelServer, ToolExecutionTimeout: time.Second, Limits: &schemas.MCPCodeModeLimits{MaxSourceBytes: 1000}}
+	b := &codemcp.CodeModeConfig{BindingLevel: schemas.CodeModeBindingLevelTool, ToolExecutionTimeout: 2 * time.Second, Limits: &schemas.MCPCodeModeLimits{MaxSourceBytes: 2000}}
+	require := func(ok bool, format string, args ...interface{}) {
+		if !ok {
+			t.Errorf(format, args...)
+		}
+	}
+	matches := func(got, want *codemcp.CodeModeConfig) bool {
+		return got.BindingLevel == want.BindingLevel && got.ToolExecutionTimeout == want.ToolExecutionTimeout &&
+			got.Limits.MaxSourceBytes == want.Limits.MaxSourceBytes && got.Language == schemas.CodeModeLanguageStarlark
+	}
+	if err := mode.SetCodeModeConfig(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := mode.SetCodeModeConfig(&codemcp.CodeModeConfig{Language: schemas.CodeModeLanguageJavaScript}); err == nil {
+		t.Fatal("a language with no engine must be refused")
+	}
+	if !matches(mode.CodeModeConfig(), a) {
+		t.Fatalf("a refused record must keep the current one: %+v", mode.CodeModeConfig())
+	}
+	done := make(chan struct{})
+	// Every reader checks a record before the writer starts and keeps checking until it ends, so
+	// the readers run concurrently with the writes whatever the scheduler does.
+	var ready sync.WaitGroup
+	ready.Add(4)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ready.Wait()
+		for i := 0; i < 2000; i++ {
+			record := a
+			if i%2 == 1 {
+				record = b
+			}
+			if err := mode.SetCodeModeConfig(record); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		close(done)
+	}()
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for checked := 0; ; checked++ {
+				if checked == 1 {
+					ready.Done()
+				}
+				if checked > 1 {
+					select {
+					case <-done:
+						return
+					default:
+					}
+				}
+				record := mode.CodeModeConfig()
+				require(matches(record, a) || matches(record, b), "mixed record: %+v %+v", record, *record.Limits)
+				tools := mode.GetToolsFor(record)
+				tool := strings.Contains(*tools[0].Function.Description, "one file per tool")
+				require(tool == (record.BindingLevel == schemas.CodeModeBindingLevelTool), "tools describe another record than %s", record.BindingLevel)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestStarlarkCodeModeLimitsHotReload(t *testing.T) {
