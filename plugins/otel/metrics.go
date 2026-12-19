@@ -3,18 +3,27 @@ package otel
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/schemas"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -28,12 +37,20 @@ type MetricsConfig struct {
 	TLSCACert    string
 	Insecure     bool // Skip TLS when true; ignored if TLSCACert is set
 	PushInterval int  // in seconds
+	// ExportTimeout bounds an HTTP metrics export including retries; zero uses the default.
+	ExportTimeout time.Duration
+
+	VirtualKeyLabels bool // keep virtual_key_id and virtual_key_name on the metrics
+	UserLabels       bool // keep user_id and user_name on the metrics
 }
 
 // MetricsExporter handles OTEL metrics export
 type MetricsExporter struct {
 	provider *sdkmetric.MeterProvider
 	meter    metric.Meter
+
+	virtualKeyLabels bool // keep virtual_key_id and virtual_key_name
+	userLabels       bool // add user_id and user_name to the LLM metrics
 
 	// Bifrost metrics - counters
 	upstreamRequestsTotal *syncInt64Counter
@@ -56,6 +73,7 @@ type MetricsExporter struct {
 	// Bifrost metrics - histograms
 	upstreamLatencySeconds         *syncFloat64Histogram
 	overheadLatencyMicros          *syncFloat64Histogram
+	overheadComponentMicros        *syncFloat64Histogram
 	streamFirstTokenLatencySeconds *syncFloat64Histogram
 	streamInterTokenLatencySeconds *syncFloat64Histogram
 	requestRetries                 *syncFloat64Histogram
@@ -63,6 +81,13 @@ type MetricsExporter struct {
 	// OTel MCP semconv duration histogram. _count gives call volume and error.type gives
 	// the error rate, so no separate MCP counters are needed.
 	mcpClientOperationDuration *syncFloat64Histogram
+
+	// A2A (Agent Gateway) metrics
+	a2aClientOperationDuration *syncFloat64Histogram
+	relayOperationDuration     *syncFloat64Histogram
+	relayUpstreamDuration      *syncFloat64Histogram
+	relayOverheadLatency       *syncFloat64Histogram
+	relayCostTotal             *syncFloat64Counter
 
 	// HTTP metrics
 	httpRequestsTotal     *syncInt64Counter
@@ -208,26 +233,36 @@ func (h *syncFloat64Histogram) Record(ctx context.Context, value float64, opts .
 	}
 }
 
-// NewMetricsExporter creates a new OTEL metrics exporter
-func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExporter, error) {
-	// Resource attrs; serviceInstanceID is also emitted as a datapoint label.
-	res, err := resource.Merge(
+// newMetricsResource builds the metrics resource. service.instance.id stays here because
+// OTLP-native backends read instance identity off the resource with no conversion; the
+// per-replica datapoint label is named bifrost_instance_id so that a collector with
+// resource_to_telemetry_conversion, which turns this attribute into a service_instance_id
+// label, cannot collide with it and drop the metric.
+func newMetricsResource(serviceName string) (*resource.Resource, error) {
+	return resource.Merge(
 		resource.Default(),
 		resource.NewSchemaless(
-			semconv.ServiceName(config.ServiceName),
+			semconv.ServiceName(serviceName),
 			semconv.ServiceInstanceID(serviceInstanceID),
 		),
 	)
+}
+
+// NewMetricsExporter creates a new OTEL metrics exporter
+func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExporter, error) {
+	res, err := newMetricsResource(config.ServiceName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
 
 	// Create exporter based on protocol
 	var exporter sdkmetric.Exporter
+	readerOpts := []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(time.Duration(config.PushInterval) * time.Second)}
 	if config.Protocol == ProtocolGRPC {
 		exporter, err = createGRPCExporter(ctx, config)
 	} else {
 		exporter, err = createHTTPExporter(ctx, config)
+		readerOpts = append(readerOpts, sdkmetric.WithTimeout(httpMetricsExportTimeout(config)))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create exporter: %w", err)
@@ -236,12 +271,7 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	// Create meter provider with periodic reader
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(
-			sdkmetric.NewPeriodicReader(
-				exporter,
-				sdkmetric.WithInterval(time.Duration(config.PushInterval)*time.Second),
-			),
-		),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(&overflowWarner{Exporter: exporter, serviceName: config.ServiceName}, readerOpts...)),
 	)
 
 	// Set as global provider
@@ -254,8 +284,10 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 
 	// Create metrics exporter
 	m := &MetricsExporter{
-		provider: provider,
-		meter:    meter,
+		provider:         provider,
+		meter:            meter,
+		virtualKeyLabels: config.VirtualKeyLabels,
+		userLabels:       config.UserLabels,
 	}
 
 	// Initialize metrics with lazy loading wrappers
@@ -264,33 +296,111 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	return m, nil
 }
 
+// defaultMetricsExportTimeout bounds an HTTP metrics export when export_timeout is unset.
+// It matches the OTLP SDK default, which stops applying once WithHTTPClient supplies the client.
+const defaultMetricsExportTimeout = 10 * time.Second
+
+func httpMetricsExportTimeout(config *MetricsConfig) time.Duration {
+	if config.ExportTimeout > 0 {
+		return config.ExportTimeout
+	}
+	return defaultMetricsExportTimeout
+}
+
+// boundedHTTPMetricsExporter caps direct exports and shutdown flushes even when
+// the reader is not supplying the export deadline. Client.Timeout only caps an attempt.
+type boundedHTTPMetricsExporter struct {
+	sdkmetric.Exporter
+	timeout time.Duration
+}
+
+func (e boundedHTTPMetricsExporter) Export(ctx context.Context, data *metricdata.ResourceMetrics) error {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= e.timeout {
+		return e.Exporter.Export(ctx, data)
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	return e.Exporter.Export(ctx, data)
+}
+
+// registerTraceExportMetrics observes the existing per-target totals without adding
+// work to Inject. Each target retains two instruments, one callback and a fixed label
+// set for its MeterProvider's lifetime; Cleanup shuts down its collection reader.
+func (m *MetricsExporter) registerTraceExportMetrics(target *otelTarget, profileIndex int) error {
+	failed, err := m.meter.Int64ObservableCounter("bifrost_otel_trace_exports_failed_total",
+		metric.WithDescription("Trace export attempts that returned an error"),
+		metric.WithUnit("{trace}"),
+	)
+	if err != nil {
+		return err
+	}
+	suppressed, err := m.meter.Int64ObservableCounter("bifrost_otel_trace_exports_suppressed_total",
+		metric.WithDescription("Traces skipped while the export circuit breaker was open"),
+		metric.WithUnit("{trace}"),
+	)
+	if err != nil {
+		return err
+	}
+	// Profiles can share both service.name and a metrics endpoint. Use the config
+	// index to distinguish them without exposing collector URLs or credentials.
+	opts := []metric.ObserveOption{metric.WithAttributeSet(attribute.NewSet(
+		attribute.Int("otel_profile_index", profileIndex),
+		attribute.String("bifrost_instance_id", serviceInstanceID),
+	))}
+	_, err = m.meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
+		observer.ObserveInt64(failed, target.failedExports.Load(), opts...)
+		observer.ObserveInt64(suppressed, target.suppressedExports.Load(), opts...)
+		return nil
+	}, failed, suppressed)
+	return err
+}
+
 func createHTTPExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
-	opts := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpointURL(config.Endpoint),
+	client, err := newMetricsHTTPClient(config)
+	if err != nil {
+		return nil, err
 	}
 
+	opts := []otlpmetrichttp.Option{
+		otlpmetrichttp.WithEndpointURL(config.Endpoint),
+		otlpmetrichttp.WithHTTPClient(client),
+	}
 	if len(config.Headers) > 0 {
 		opts = append(opts, otlpmetrichttp.WithHeaders(config.Headers))
 	}
 
-	// HTTP metrics insecure mode disables TLS entirely (unlike the trace HTTP client
-	// which uses InsecureSkipVerify). buildTLSConfig is bypassed for that case.
-	if config.TLSCACert == "" && config.Insecure {
-		opts = append(opts, otlpmetrichttp.WithInsecure())
-	} else {
-		tlsConfig, err := buildTLSConfig(config.TLSCACert, false)
+	exporter, err := otlpmetrichttp.New(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return boundedHTTPMetricsExporter{Exporter: exporter, timeout: client.Timeout}, nil
+}
+
+func newMetricsHTTPClient(config *MetricsConfig) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The global proxy when it is enabled for API traffic, else the environment.
+	transport.Proxy = network.DefaultProxyFunc(network.ClientPurposeAPI)
+
+	// The endpoint scheme decides the transport, so Insecure only relaxes certificate
+	// verification.
+	if u, err := url.Parse(config.Endpoint); err == nil && u.Scheme == "https" {
+		tlsConfig, err := buildTLSConfig(config.TLSCACert, config.Insecure)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, otlpmetrichttp.WithTLSClientConfig(tlsConfig))
+		transport.TLSClientConfig = tlsConfig
 	}
 
-	return otlpmetrichttp.New(ctx, opts...)
+	return newExportClient(transport, httpMetricsExportTimeout(config)), nil
 }
 
 func createGRPCExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
 	opts := []otlpmetricgrpc.Option{
-		otlpmetricgrpc.WithEndpoint(config.Endpoint),
+		// passthrough hands the host name to the proxy dialer unresolved (see
+		// network.GRPCPassthroughTarget); the dialer uses the global proxy when it is
+		// enabled for API traffic, else the environment's HTTPS proxy as gRPC reads it.
+		otlpmetricgrpc.WithEndpoint(network.GRPCPassthroughTarget(config.Endpoint)),
+		otlpmetricgrpc.WithDialOption(grpc.WithContextDialer(network.DefaultGRPCDialer(network.ClientPurposeAPI))),
 	}
 
 	if len(config.Headers) > 0 {
@@ -406,6 +516,14 @@ func (m *MetricsExporter) initMetrics() {
 		boundaries: overheadLatencyBuckets,
 	}
 
+	m.overheadComponentMicros = &syncFloat64Histogram{
+		name:       "bifrost_overhead_component_microseconds",
+		desc:       "Bifrost overhead latency broken down by internal component (overhead_component attribute), in microseconds. Off by default; enable with overhead_breakdown_enabled. Requires tracing to be active",
+		unit:       "us",
+		meter:      m.meter,
+		boundaries: overheadLatencyBuckets,
+	}
+
 	m.streamFirstTokenLatencySeconds = &syncFloat64Histogram{
 		name:       "bifrost_stream_first_token_latency_seconds",
 		desc:       "Latency of the first token of a stream response",
@@ -437,6 +555,49 @@ func (m *MetricsExporter) initMetrics() {
 		unit:       "s",
 		meter:      m.meter,
 		boundaries: mcpOperationDurationBuckets,
+	}
+
+	// Mirrors mcp.client.operation.duration; there is no A2A semconv metric yet.
+	m.a2aClientOperationDuration = &syncFloat64Histogram{
+		name:       "a2a.client.operation.duration",
+		desc:       "Duration of an A2A operation as observed by the gateway (Bifrost) from send until the response is received",
+		unit:       "s",
+		meter:      m.meter,
+		boundaries: mcpOperationDurationBuckets,
+	}
+
+	// Relay calls use the LLM latency buckets, as a passthrough call's metrics do, so a long stream
+	// is not folded into a 300s top bucket.
+	m.relayOperationDuration = &syncFloat64Histogram{
+		name:       "bifrost.relay.operation.duration",
+		desc:       "Duration of a relay call to a non-LLM upstream API as observed by Bifrost, from the gateway to the end of the reply",
+		unit:       "s",
+		meter:      m.meter,
+		boundaries: upstreamLatencyBuckets,
+	}
+	// The part of a relay call spent blocked on the upstream socket (the upstream half of the
+	// overhead split), so a slow API is told apart from Bifrost's own time.
+	m.relayUpstreamDuration = &syncFloat64Histogram{
+		name:       "bifrost.relay.upstream_socket.duration",
+		desc:       "Time a relay call spent blocked on its upstream API's socket",
+		unit:       "s",
+		meter:      m.meter,
+		boundaries: upstreamLatencyBuckets,
+	}
+	// Bifrost's own time on a relay call, as bifrost_overhead_latency_microseconds measures it for
+	// LLM calls.
+	m.relayOverheadLatency = &syncFloat64Histogram{
+		name:       "bifrost.relay.overhead_latency",
+		desc:       "Latency Bifrost added to a relay call, in microseconds: total call time minus time blocked on the upstream",
+		unit:       "us",
+		meter:      m.meter,
+		boundaries: overheadLatencyBuckets,
+	}
+	m.relayCostTotal = &syncFloat64Counter{
+		name:  "bifrost.relay.cost",
+		desc:  "USD charged for relay calls",
+		unit:  "{USD}",
+		meter: m.meter,
 	}
 
 	// HTTP metrics
@@ -547,6 +708,12 @@ func (m *MetricsExporter) RecordOverheadLatency(ctx context.Context, overheadMic
 	m.overheadLatencyMicros.Record(ctx, overheadMicros, metric.WithAttributes(attrs...))
 }
 
+// RecordOverheadComponent records one component's share of overhead (µs). Caller passes
+// overhead_component plus the same base attrs as RecordOverheadLatency.
+func (m *MetricsExporter) RecordOverheadComponent(ctx context.Context, overheadMicros float64, attrs ...attribute.KeyValue) {
+	m.overheadComponentMicros.Record(ctx, overheadMicros, metric.WithAttributes(attrs...))
+}
+
 // RecordStreamFirstTokenLatency records first token latency metric
 func (m *MetricsExporter) RecordStreamFirstTokenLatency(ctx context.Context, latencySeconds float64, attrs ...attribute.KeyValue) {
 	m.streamFirstTokenLatencySeconds.Record(ctx, latencySeconds, metric.WithAttributes(attrs...))
@@ -566,6 +733,31 @@ func (m *MetricsExporter) RecordRequestRetries(ctx context.Context, retries floa
 // RecordMCPOperationDuration records the mcp.client.operation.duration metric for one op.
 func (m *MetricsExporter) RecordMCPOperationDuration(ctx context.Context, durationSeconds float64, attrs ...attribute.KeyValue) {
 	m.mcpClientOperationDuration.Record(ctx, durationSeconds, metric.WithAttributes(attrs...))
+}
+
+// RecordA2AOperationDuration records the duration of one A2A (Agent Gateway) operation
+func (m *MetricsExporter) RecordA2AOperationDuration(ctx context.Context, durationSeconds float64, attrs ...attribute.KeyValue) {
+	m.a2aClientOperationDuration.Record(ctx, durationSeconds, metric.WithAttributes(attrs...))
+}
+
+// RecordRelayOperationDuration records the duration of one relay call.
+func (m *MetricsExporter) RecordRelayOperationDuration(ctx context.Context, durationSeconds float64, attrs ...attribute.KeyValue) {
+	m.relayOperationDuration.Record(ctx, durationSeconds, metric.WithAttributes(attrs...))
+}
+
+// RecordRelayUpstreamDuration records the upstream time of one relay call.
+func (m *MetricsExporter) RecordRelayUpstreamDuration(ctx context.Context, durationSeconds float64, attrs ...attribute.KeyValue) {
+	m.relayUpstreamDuration.Record(ctx, durationSeconds, metric.WithAttributes(attrs...))
+}
+
+// RecordRelayOverheadLatency records Bifrost's own time on one relay call, in microseconds.
+func (m *MetricsExporter) RecordRelayOverheadLatency(ctx context.Context, micros float64, attrs ...attribute.KeyValue) {
+	m.relayOverheadLatency.Record(ctx, micros, metric.WithAttributes(attrs...))
+}
+
+// RecordRelayCost adds the USD charged for one relay call.
+func (m *MetricsExporter) RecordRelayCost(ctx context.Context, cost float64, attrs ...attribute.KeyValue) {
+	m.relayCostTotal.Add(ctx, cost, metric.WithAttributes(attrs...))
 }
 
 // RecordHTTPRequest records an HTTP request metric
@@ -592,9 +784,13 @@ func (m *MetricsExporter) RecordHTTPResponseSize(ctx context.Context, sizeBytes 
 // Retry depth is intentionally NOT included here; it is reported via the dedicated
 // bifrost_request_retries histogram (recorded once per request) rather than as a label
 // on every per-attempt counter.
-// serviceInstanceID is this replica's id (hostname, timestamped fallback). Emitted
-// as both a resource attribute and a datapoint label so per-replica breakdown works
-// even when the collector drops resource attributes.
+// serviceInstanceID is this replica's id (hostname, timestamped fallback). Emitted as the
+// service.instance.id resource attribute and, under the distinct name
+// bifrost_instance_id, as a datapoint label, so per-replica breakdown works whether or
+// not the collector forwards resource attributes. The names differ deliberately: a
+// collector with resource_to_telemetry_conversion renders the resource attribute as
+// service_instance_id, and a datapoint label of that name would duplicate it and make
+// the Prometheus exporter drop the metric.
 var serviceInstanceID = resolveServiceInstanceID()
 
 func resolveServiceInstanceID() string {
@@ -604,29 +800,149 @@ func resolveServiceInstanceID() string {
 	return fmt.Sprintf("bifrost-%d", time.Now().UnixNano())
 }
 
-// team/customer/businessUnit args are canonical comma-joined sets; label names stay
-// singular (team_id, ...) for dashboard compatibility. A request is scoped to at most
-// one project, so projectID/projectName are plain scalars.
-func BuildBifrostAttributes(provider, model, method, virtualKeyID, virtualKeyName, selectedKeyID, selectedKeyName string, fallbackIndex int, teamIDs, teamNames, customerIDs, customerNames, businessUnitIDs, businessUnitNames, projectID, projectName string) []attribute.KeyValue {
+// BifrostMetricLabels holds the metric-safe dimensions of schemas.EnrichmentDims.
+// Team/customer/business-unit values are canonical comma-joined sets under the
+// singular label names, for dashboard compatibility.
+type BifrostMetricLabels struct {
+	Provider            string
+	Model               string
+	Method              string
+	Alias               string
+	App                 string
+	RoutingEngineUsed   string
+	VirtualKeyID        string
+	VirtualKeyName      string
+	SelectedKeyID       string
+	SelectedKeyName     string
+	ModelRouterID       string
+	ModelRouterName     string
+	ComplexityTier      string
+	ComplexityMechanism string
+	TeamIDs             string
+	TeamNames           string
+	CustomerIDs         string
+	CustomerNames       string
+	BusinessUnitIDs     string
+	BusinessUnitNames   string
+	ProjectID           string
+	ProjectName         string
+	FallbackIndex       int
+}
+
+// BuildBifrostAttributes returns the labels in registry order, plus the replica id.
+func BuildBifrostAttributes(l BifrostMetricLabels) []attribute.KeyValue {
 	return []attribute.KeyValue{
-		attribute.String("provider", provider),
-		attribute.String("model", model),
-		attribute.String("method", method),
-		attribute.String("virtual_key_id", virtualKeyID),
-		attribute.String("virtual_key_name", virtualKeyName),
-		attribute.String("selected_key_id", selectedKeyID),
-		attribute.String("selected_key_name", selectedKeyName),
-		attribute.Int("fallback_index", fallbackIndex),
-		attribute.String("team_id", teamIDs),
-		attribute.String("team_name", teamNames),
-		attribute.String("customer_id", customerIDs),
-		attribute.String("customer_name", customerNames),
-		attribute.String("business_unit_id", businessUnitIDs),
-		attribute.String("business_unit_name", businessUnitNames),
-		attribute.String("project_id", projectID),
-		attribute.String("project_name", projectName),
-		attribute.String("service_instance_id", serviceInstanceID),
+		attribute.String("provider", l.Provider),
+		attribute.String("model", l.Model),
+		attribute.String("method", l.Method),
+		attribute.String("alias", l.Alias),
+		attribute.String("app", l.App),
+		attribute.String("routing_engine_used", l.RoutingEngineUsed),
+		attribute.String("virtual_key_id", l.VirtualKeyID),
+		attribute.String("virtual_key_name", l.VirtualKeyName),
+		attribute.String("selected_key_id", l.SelectedKeyID),
+		attribute.String("selected_key_name", l.SelectedKeyName),
+		attribute.String("model_router_id", l.ModelRouterID),
+		attribute.String("model_router_name", l.ModelRouterName),
+		attribute.String("complexity_tier", l.ComplexityTier),
+		attribute.String("complexity_mechanism", l.ComplexityMechanism),
+		attribute.String("team_id", l.TeamIDs),
+		attribute.String("team_name", l.TeamNames),
+		attribute.String("customer_id", l.CustomerIDs),
+		attribute.String("customer_name", l.CustomerNames),
+		attribute.String("business_unit_id", l.BusinessUnitIDs),
+		attribute.String("business_unit_name", l.BusinessUnitNames),
+		attribute.String("project_id", l.ProjectID),
+		attribute.String("project_name", l.ProjectName),
+		attribute.Int("fallback_index", l.FallbackIndex),
+		attribute.String("bifrost_instance_id", serviceInstanceID),
 	}
+}
+
+// reservedMetricLabels holds every label name Bifrost emits on some metric; a custom
+// label of the same name would shadow it.
+var reservedMetricLabels = func() []string {
+	reserved := []string{
+		"status_code", "error_type", "cache_type", "overhead_component",
+		// Resource attributes as a collector's resource_to_telemetry_conversion renders them.
+		"service_name", "service_instance_id",
+		schemas.AttrErrorTypeSpec, schemas.AttrNetworkTransport, schemas.AttrToolName,
+		schemas.AttrMCPMethodName,
+		schemas.AttrBifrostA2AOperationName, schemas.AttrA2AMethodName, schemas.AttrBifrostA2AUpstreamTransport,
+		schemas.AttrBifrostRelayName, schemas.AttrBifrostRelayRoutePath,
+		schemas.AttrHTTPRequestMethod, schemas.AttrHTTPResponseStatusCode,
+	}
+	for _, kv := range BuildBifrostAttributes(BifrostMetricLabels{}) {
+		reserved = append(reserved, string(kv.Key))
+	}
+	for _, kv := range BuildHTTPAttributes("", "", "") {
+		reserved = append(reserved, string(kv.Key))
+	}
+	return reserved
+}()
+
+// overflowWarnEvery is how many overflowing exports pass between repeated warnings.
+const overflowWarnEvery = 240
+
+// overflowWarner wraps a metrics exporter and logs when the SDK has reached its limit on label
+// sets for a metric, after which it merges every new label set into one series with no labels.
+type overflowWarner struct {
+	sdkmetric.Exporter
+	serviceName string
+	overflowing atomic.Int64 // exports that carried an overflow series
+}
+
+func (w *overflowWarner) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	if names := overflowedMetrics(rm); len(names) > 0 && w.overflowing.Add(1)%overflowWarnEvery == 1 {
+		logger.Warn("otel metrics for service %s: %d metrics reached the SDK limit on label sets (%s); further label sets are merged into one series with no labels. Turning off virtual_key_labels_enabled or user_labels_enabled on the profile reduces the label sets",
+			w.serviceName, len(names), strings.Join(names, ", "))
+	}
+	return w.Exporter.Export(ctx, rm)
+}
+
+// overflowedMetrics names the metrics in rm that carry the SDK's overflow series.
+func overflowedMetrics(rm *metricdata.ResourceMetrics) []string {
+	const overflowKey = "otel.metric.overflow"
+	var names []string
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			overflowed := false
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.DataPoint[int64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			case metricdata.Sum[float64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.DataPoint[float64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			case metricdata.Histogram[float64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.HistogramDataPoint[float64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			}
+			if overflowed {
+				names = append(names, m.Name)
+			}
+		}
+	}
+	return names
+}
+
+// labels returns attrs as this exporter records them: without the virtual key labels unless the
+// profile enabled them. It reuses attrs, so the caller must own it.
+func (m *MetricsExporter) labels(attrs []attribute.KeyValue) []attribute.KeyValue {
+	if m.virtualKeyLabels {
+		return attrs
+	}
+	return slices.DeleteFunc(attrs, func(kv attribute.KeyValue) bool {
+		return kv.Key == "virtual_key_id" || kv.Key == "virtual_key_name"
+	})
+}
+
+// userLabelNames are the labels user_labels_enabled adds to the LLM metrics.
+var userLabelNames = []string{"user_id", "user_name"}
+
+// userAttrs appends the user labels to attrs when the profile enabled them.
+func (m *MetricsExporter) userAttrs(attrs []attribute.KeyValue, userID, userName string) []attribute.KeyValue {
+	if !m.userLabels {
+		return attrs
+	}
+	return append(attrs, attribute.String("user_id", userID), attribute.String("user_name", userName))
 }
 
 // BuildHTTPAttributes builds common HTTP metric attributes

@@ -6,8 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // These tests use schemas.Marshal/Unmarshal (sonic) to verify round-trip
@@ -865,8 +867,7 @@ func TestChatTool_MarshalJSON_EnforcesUnion(t *testing.T) {
 	t.Run("custom_type_clears_function_and_server_tool_fields", func(t *testing.T) {
 		tool := ChatTool{
 			Type:   ChatToolTypeCustom,
-			Custom: &ChatToolCustom{Format: &ChatToolCustomFormat{Type: "text"}},
-			Name:   "my_custom",
+			Custom: &ChatToolCustom{Name: "my_custom", Format: &ChatToolCustomFormat{Type: "text"}},
 			// Leaks
 			Function: &ChatToolFunction{Name: "should_be_stripped"},
 			MaxUses:  Ptr(5),
@@ -876,7 +877,7 @@ func TestChatTool_MarshalJSON_EnforcesUnion(t *testing.T) {
 		raw := string(data)
 
 		assert.Contains(t, raw, `"type":"custom"`)
-		assert.Contains(t, raw, `"my_custom"`) // custom tool retains top-level Name
+		assert.Contains(t, raw, `"my_custom"`) // custom tool keeps custom.name
 		assert.Contains(t, raw, `"format"`)    // custom's format field
 		assert.NotContains(t, raw, `"function"`)
 		assert.NotContains(t, raw, `"should_be_stripped"`)
@@ -1021,6 +1022,46 @@ func TestToolFunctionParameters_ExplicitObjectSchemaPreserved(t *testing.T) {
 	normalized, err := Marshal(params.Normalized())
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"type":"object","properties":{}}`, string(normalized))
+}
+
+// An empty properties beside a root oneOf/anyOf/allOf constrains nothing, and Gemini 3
+// reads it as "no parameters" and calls the tool with {}, so it is left out. A union
+// that also declares root properties keeps them.
+func TestToolFunctionParameters_RootCompositionOmitsEmptyProperties(t *testing.T) {
+	const branches = `[{"type":"object","properties":{"kind":{"const":"sales"}}},{"type":"object","properties":{"kind":{"const":"inventory"}}}]`
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		for name, input := range map[string]string{
+			"absent": `{"type":"object","` + keyword + `":` + branches + `}`,
+			"empty":  `{"type":"object","properties":{},"` + keyword + `":` + branches + `}`,
+		} {
+			t.Run(keyword+"/"+name, func(t *testing.T) {
+				var params ToolFunctionParameters
+				require.NoError(t, Unmarshal([]byte(input), &params))
+				for _, p := range []*ToolFunctionParameters{&params, params.Normalized()} {
+					out, err := Marshal(p)
+					require.NoError(t, err)
+					assert.JSONEq(t, `{"type":"object","`+keyword+`":`+branches+`}`, string(out))
+				}
+			})
+		}
+	}
+
+	t.Run("MCP discovery shape with an empty map", func(t *testing.T) {
+		var branch OrderedMap
+		require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{"kind":{"const":"sales"}}}`), &branch))
+		out, err := Marshal(ToolFunctionParameters{Type: "object", Properties: NewOrderedMap(), OneOf: []OrderedMap{branch}})
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), `"properties":{}`)
+	})
+
+	t.Run("root properties beside a union are kept", func(t *testing.T) {
+		input := `{"type":"object","properties":{"kind":{"type":"string"}},"oneOf":` + branches + `}`
+		var params ToolFunctionParameters
+		require.NoError(t, Unmarshal([]byte(input), &params))
+		out, err := Marshal(params)
+		require.NoError(t, err)
+		assert.JSONEq(t, input, string(out))
+	})
 }
 
 // TestResponsesToolFileSearchFilter_MarshalJSON_Deterministic verifies deterministic
@@ -1211,6 +1252,8 @@ func TestNormalizeResponsesToolType(t *testing.T) {
 		{"web_fetch_20260209", ResponsesToolTypeWebFetch},
 		{"web_fetch_20260309", ResponsesToolTypeWebFetch},
 
+		// bare "computer" is OpenAI's own tool (GPT-6 Astra / GPT-5.6) and must not fold into the preview type
+		{ResponsesToolTypeComputer, ResponsesToolTypeComputer},
 		// computer versioned aliases
 		{"computer_20250124", ResponsesToolTypeComputerUsePreview},
 		{"computer_20251124", ResponsesToolTypeComputerUsePreview},
@@ -1380,6 +1423,49 @@ func TestChatTool_ServerToolNameRoundTrip(t *testing.T) {
 // {type:"bash_20250124", name:"bash"} tool reached Bedrock with no name. This
 // asserts all server-tool fields survive the copy and that the copy is independent
 // of the original (mutating the copy must not affect the source).
+// The copy keeps an MCP tool's title, icons and output schema, and shares none of their memory.
+func TestDeepCopyChatTool_PreservesMCPMetadata(t *testing.T) {
+	original := ChatTool{
+		Type:     ChatToolTypeFunction,
+		Function: &ChatToolFunction{Name: "chart"},
+		MCP:      &MCPToolMetadata{Title: "Chart", Icons: []mcp.Icon{{Src: "https://example.com/c.png"}}, OutputSchema: json.RawMessage(`{"type":"object"}`), HasParamHeaders: Ptr(true)},
+	}
+	copied := DeepCopyChatTool(original)
+	if copied.MCP == nil || copied.MCP.Title != "Chart" || len(copied.MCP.Icons) != 1 || string(copied.MCP.OutputSchema) != `{"type":"object"}` || copied.MCP.HasParamHeaders == nil || !*copied.MCP.HasParamHeaders {
+		t.Fatalf("metadata lost in copy: %+v", copied.MCP)
+	}
+	copied.MCP.Icons[0].Src = "changed"
+	copied.MCP.OutputSchema[0] = '['
+	*copied.MCP.HasParamHeaders = false
+	if original.MCP.Icons[0].Src != "https://example.com/c.png" || original.MCP.OutputSchema[0] != '{' || !*original.MCP.HasParamHeaders {
+		t.Fatal("copy shares memory with the original")
+	}
+}
+
+func TestApplyToolDetails_BackfillsHasParamHeadersOnLegacyRecord(t *testing.T) {
+	var details map[string]MCPToolDetails
+	if err := json.Unmarshal([]byte(`{"srv-t":{"metadata":{"title":"Saved"}}}`), &details); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	tools := map[string]ChatTool{
+		"srv-t": {
+			Type: ChatToolTypeFunction,
+			Function: &ChatToolFunction{
+				Name: "t",
+				Parameters: &ToolFunctionParameters{
+					Type:       "object",
+					Properties: OrderedMapFromMap(map[string]any{"action": map[string]any{"type": "string", "x-mcp-header": "Action"}}),
+				},
+			},
+		},
+	}
+	ApplyToolDetails(tools, details)
+	meta := tools["srv-t"].MCP
+	if meta == nil || meta.HasParamHeaders == nil || !*meta.HasParamHeaders {
+		t.Fatalf("expected HasParamHeaders=true after legacy restore, got %+v", meta)
+	}
+}
+
 func TestDeepCopyChatTool_PreservesServerToolFields(t *testing.T) {
 	original := ChatTool{
 		Type:                "computer_20251124",
@@ -1606,6 +1692,70 @@ func TestSonic_ToolFunctionParameters_DeepCopy_KeyOrderIndependent(t *testing.T)
 	assert.Equal(t, "$defs", copied.keyOrder.keys[0])
 }
 
+func TestSonic_ToolFunctionParameters_DeepCopy_PreservesExplicitEmptyRequired(t *testing.T) {
+	copied := DeepCopyToolFunctionParameters(&ToolFunctionParameters{Type: "object", Required: []string{}})
+
+	require.NotNil(t, copied)
+	assert.NotNil(t, copied.Required, "an explicit empty required must stay distinct from an absent one")
+	assert.Empty(t, copied.Required)
+}
+
+// --- ToolFunctionParameters required: nil vs [] ---
+// Strict zero-argument tools need required: [] on the wire, so an explicit empty
+// slice is emitted while a nil one stays omitted.
+
+func TestSonic_ToolFunctionParameters_ProgrammaticEmptyRequiredKeepsSchemaOrder(t *testing.T) {
+	params := ToolFunctionParameters{
+		Type:                 "object",
+		Required:             []string{},
+		AdditionalProperties: &AdditionalPropertiesStruct{AdditionalPropertiesBool: Ptr(false)},
+	}
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"additionalProperties":false}`, string(out))
+}
+
+func TestSonic_ToolFunctionParameters_NilRequiredStaysOmitted(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{}}`), &params))
+	require.Nil(t, params.Required)
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{}}`, string(out))
+}
+
+func TestSonic_ToolFunctionParameters_NormalizedPreservesEmptyRequired(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"additionalProperties":false,"required":[],"properties":{},"type":"object"}`), &params))
+
+	out, err := MarshalSorted(params.Normalized())
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"additionalProperties":false}`, string(out))
+}
+
+// An explicit raw {} must not swallow a required list set after decoding, which
+// is what the Anthropic, Bedrock and Gemini converters do.
+func TestSonic_ToolFunctionParameters_ExplicitEmptyObjectKeepsLaterRequired(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &params))
+	params.Required = []string{"x"}
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"required":["x"]`)
+}
+
+func TestSonic_ToolFunctionParameters_ExplicitEmptyObjectStaysEmpty(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &params))
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{}`, string(out))
+}
+
 // --- ChatPromptTokensDetails / ResponsesResponseInputTokens cached_tokens ---
 // Per the OpenAI spec, cached_tokens counts prompt tokens read from the cache. Cache
 // writes must not be folded in, or spec consumers price cache writes as cache reads.
@@ -1713,6 +1863,29 @@ func TestSonic_ChatPromptTokensDetails_OpenAICacheWriteTokensAlias(t *testing.T)
 
 // --- prompt_cache_options / prompt_cache_breakpoint (OpenAI gpt-5.6+) ---
 
+// prewarm, comparison_response_id and background_options survive a decode/encode on
+// every type a request or response passes through.
+func TestSonic_PrewarmAndBackgroundOptions_RoundTrip(t *testing.T) {
+	const opts = `{"prewarm":true,"comparison_response_id":"resp_1","ttl":"12h"}`
+	for name, v := range map[string]any{
+		"responses params": &ResponsesParameters{},
+		"chat params":      &ChatParameters{},
+		"response echo":    &BifrostResponsesResponse{},
+	} {
+		require.NoError(t, Unmarshal([]byte(`{"prompt_cache_options":`+opts+`}`), v), name)
+		out, err := Marshal(v)
+		require.NoError(t, err, name)
+		assert.JSONEq(t, opts, gjson.GetBytes(out, "prompt_cache_options").Raw, name)
+	}
+
+	const bg = `{"completion_window":"8h","continuation_id":"run-1"}`
+	var params ResponsesParameters
+	require.NoError(t, Unmarshal([]byte(`{"background_options":`+bg+`}`), &params))
+	out, err := Marshal(params)
+	require.NoError(t, err)
+	assert.JSONEq(t, bg, gjson.GetBytes(out, "background_options").Raw)
+}
+
 func TestSonic_PromptCacheOptions_RoundTrip(t *testing.T) {
 	mode := "explicit"
 	ttl := "30m"
@@ -1769,6 +1942,75 @@ func TestSonic_PromptCacheBreakpoint_RoundTrip(t *testing.T) {
 	require.NoError(t, Unmarshal(out, &cb))
 	require.NotNil(t, cb.PromptCacheBreakpoint)
 	assert.Equal(t, "explicit", *cb.PromptCacheBreakpoint.Mode)
+}
+
+// prompt_cache_breakpoint.ttl ("30m" or "12h", OpenAI gpt-5.6+) must survive both
+// content block types; dropping it silently downgrades a 12h breakpoint to 30m.
+func TestSonic_PromptCacheBreakpoint_TTLRoundTrip(t *testing.T) {
+	var rb ResponsesMessageContentBlock
+	require.NoError(t, Unmarshal([]byte(`{"type":"input_text","text":"x","prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}}`), &rb))
+	require.NotNil(t, rb.PromptCacheBreakpoint)
+	require.NotNil(t, rb.PromptCacheBreakpoint.TTL)
+	assert.Equal(t, "12h", *rb.PromptCacheBreakpoint.TTL)
+	out, err := Marshal(rb)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"ttl":"12h"`)
+
+	var cb ChatContentBlock
+	require.NoError(t, Unmarshal([]byte(`{"type":"text","text":"x","prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}}`), &cb))
+	require.NotNil(t, cb.PromptCacheBreakpoint)
+	require.NotNil(t, cb.PromptCacheBreakpoint.TTL)
+	assert.Equal(t, "12h", *cb.PromptCacheBreakpoint.TTL)
+	out, err = Marshal(cb)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"ttl":"12h"`)
+}
+
+// OpenAI gpt-5.6+ Responses usage splits cache writes by lifetime under
+// cache_write_tokens_details; the split must be parsed (12h writes bill at 2.5x
+// input, 30m at 1.25x) and re-emitted in OpenAI's shape for SDK clients.
+func TestSonic_InputTokens_CacheWriteTokensDetailsTTL(t *testing.T) {
+	const wire = `{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}`
+
+	var rd ResponsesResponseInputTokens
+	require.NoError(t, Unmarshal([]byte(wire), &rd))
+	assert.Equal(t, 4000, rd.CachedReadTokens)
+	assert.Equal(t, 7000, rd.CachedWriteTokens)
+	require.NotNil(t, rd.CachedWriteTokenDetails)
+	assert.Equal(t, 3000, rd.CachedWriteTokenDetails.CachedWriteTokens30m)
+	assert.Equal(t, 4000, rd.CachedWriteTokenDetails.CachedWriteTokens12h)
+	out, err := Marshal(rd)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}`)
+
+	// Anthropic-sourced 5m/1h writes must not be relabelled as OpenAI lifetimes.
+	out, err = Marshal(ResponsesResponseInputTokens{CachedWriteTokens: 10, CachedWriteTokenDetails: &ChatCachedWriteTokenDetails{CachedWriteTokens5m: 4, CachedWriteTokens1h: 6}})
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "cache_write_tokens_details")
+
+	// Chat Completions never reports the split, so the chat shape carries only the
+	// native buckets (what pricing reads after Responses usage is converted).
+	cd := ChatPromptTokensDetails{CachedWriteTokens: 7000, CachedWriteTokenDetails: rd.CachedWriteTokenDetails}
+	out, err = Marshal(cd)
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "cache_write_tokens_details")
+	var back ChatPromptTokensDetails
+	require.NoError(t, Unmarshal(out, &back))
+	require.NotNil(t, back.CachedWriteTokenDetails)
+	assert.Equal(t, 4000, back.CachedWriteTokenDetails.CachedWriteTokens12h)
+
+	// Usage merge (multi-turn agent loops, fallbacks) sums the new buckets.
+	sum := MergeBifrostLLMUsage(&BifrostLLMUsage{PromptTokensDetails: &cd}, &BifrostLLMUsage{PromptTokensDetails: &cd})
+	require.NotNil(t, sum.PromptTokensDetails.CachedWriteTokenDetails)
+	assert.Equal(t, 8000, sum.PromptTokensDetails.CachedWriteTokenDetails.CachedWriteTokens12h)
+	assert.Equal(t, 6000, sum.PromptTokensDetails.CachedWriteTokenDetails.CachedWriteTokens30m)
+}
+
+// All four lifetime buckets render, so they visibly sum to cached_write_tokens.
+func TestSonic_ChatCachedWriteTokenDetails_AllBucketsRendered(t *testing.T) {
+	out, err := Marshal(ChatCachedWriteTokenDetails{CachedWriteTokens12h: 5})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"cached_write_tokens_5m":0,"cached_write_tokens_1h":0,"cached_write_tokens_30m":0,"cached_write_tokens_12h":5}`, string(out))
 }
 
 // A native Responses stream's response.completed event carries the full response
@@ -1854,5 +2096,340 @@ func TestEmbeddingData_EncodingFormatSurvivesRoundTrip(t *testing.T) {
 			assert.Equal(t, "embedding", got.Object)
 			test.assert(t, got)
 		})
+	}
+}
+
+func TestDeepCopyChatMessagePreservesGuardContent(t *testing.T) {
+	text := "What is the capital of France?"
+	original := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type:         ChatContentBlockTypeText,
+			Text:         &text,
+			GuardContent: &GuardContent{Qualifiers: []string{"query"}},
+		}}},
+	}
+	copied := DeepCopyChatMessage(original)
+	got := copied.Content.ContentBlocks[0].GuardContent
+	if got == nil {
+		t.Fatal("deep copy dropped the guard marker")
+	}
+	if got == original.Content.ContentBlocks[0].GuardContent {
+		t.Error("copy aliases the original guard marker struct")
+	}
+	got.Qualifiers[0] = "grounding_source"
+	if original.Content.ContentBlocks[0].GuardContent.Qualifiers[0] != "query" {
+		t.Error("copy shares the qualifiers backing array with the original")
+	}
+}
+
+// TestDeepCopyChatMessagePreservesCacheAndCitationFields verifies that DeepCopyChatMessage
+// faithfully copies CacheControl, Citations, PromptCacheBreakpoint, and CachePoint without pointer aliasing.
+func TestDeepCopyChatMessagePreservesCacheAndCitationFields(t *testing.T) {
+	text := "hello world"
+	ttl := "1h"
+	scope := "user"
+	enabled := true
+	mode := "explicit"
+	cachePointType := "default"
+	cachePointTTL := "1h"
+
+	original := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type:                  ChatContentBlockTypeText,
+			Text:                  &text,
+			CacheControl:          &CacheControl{Type: CacheControlTypeEphemeral, TTL: &ttl, Scope: &scope},
+			Citations:             &Citations{Enabled: &enabled},
+			PromptCacheBreakpoint: &PromptCacheBreakpoint{Mode: &mode},
+			CachePoint:            &CachePoint{Type: cachePointType, TTL: &cachePointTTL},
+		}}},
+	}
+
+	copied := DeepCopyChatMessage(original)
+	origBlock := original.Content.ContentBlocks[0]
+	copiedBlock := copied.Content.ContentBlocks[0]
+
+	// 1. Verify CacheControl preserved and isolated
+	if copiedBlock.CacheControl == nil {
+		t.Fatal("deep copy dropped CacheControl")
+	}
+	if copiedBlock.CacheControl == origBlock.CacheControl {
+		t.Error("copy aliases original CacheControl struct")
+	}
+	if copiedBlock.CacheControl.Type != origBlock.CacheControl.Type {
+		t.Errorf("CacheControl.Type = %v, want %v", copiedBlock.CacheControl.Type, origBlock.CacheControl.Type)
+	}
+	if copiedBlock.CacheControl.TTL == nil || *copiedBlock.CacheControl.TTL != "1h" {
+		t.Errorf("CacheControl.TTL = %v, want '1h'", copiedBlock.CacheControl.TTL)
+	}
+	if copiedBlock.CacheControl.TTL == origBlock.CacheControl.TTL {
+		t.Error("copy aliases original CacheControl.TTL pointer")
+	}
+	if copiedBlock.CacheControl.Scope == nil || *copiedBlock.CacheControl.Scope != "user" {
+		t.Errorf("CacheControl.Scope = %v, want 'user'", copiedBlock.CacheControl.Scope)
+	}
+	if copiedBlock.CacheControl.Scope == origBlock.CacheControl.Scope {
+		t.Error("copy aliases original CacheControl.Scope pointer")
+	}
+
+	// 2. Verify Citations preserved and isolated
+	if copiedBlock.Citations == nil {
+		t.Fatal("deep copy dropped Citations")
+	}
+	if copiedBlock.Citations == origBlock.Citations {
+		t.Error("copy aliases original Citations struct")
+	}
+	if copiedBlock.Citations.Enabled == nil || *copiedBlock.Citations.Enabled != true {
+		t.Errorf("Citations.Enabled = %v, want true", copiedBlock.Citations.Enabled)
+	}
+	if copiedBlock.Citations.Enabled == origBlock.Citations.Enabled {
+		t.Error("copy aliases original Citations.Enabled pointer")
+	}
+
+	// 3. Verify PromptCacheBreakpoint preserved and isolated
+	if copiedBlock.PromptCacheBreakpoint == nil {
+		t.Fatal("deep copy dropped PromptCacheBreakpoint")
+	}
+	if copiedBlock.PromptCacheBreakpoint == origBlock.PromptCacheBreakpoint {
+		t.Error("copy aliases original PromptCacheBreakpoint struct")
+	}
+	if copiedBlock.PromptCacheBreakpoint.Mode == nil || *copiedBlock.PromptCacheBreakpoint.Mode != "explicit" {
+		t.Errorf("PromptCacheBreakpoint.Mode = %v, want 'explicit'", copiedBlock.PromptCacheBreakpoint.Mode)
+	}
+	if copiedBlock.PromptCacheBreakpoint.Mode == origBlock.PromptCacheBreakpoint.Mode {
+		t.Error("copy aliases original PromptCacheBreakpoint.Mode pointer")
+	}
+
+	// 4. Verify CachePoint preserved and isolated
+	if copiedBlock.CachePoint == nil {
+		t.Fatal("deep copy dropped CachePoint")
+	}
+	if copiedBlock.CachePoint == origBlock.CachePoint {
+		t.Error("copy aliases original CachePoint struct")
+	}
+	if copiedBlock.CachePoint.Type != "default" {
+		t.Errorf("CachePoint.Type = %v, want 'default'", copiedBlock.CachePoint.Type)
+	}
+	if copiedBlock.CachePoint.TTL == nil || *copiedBlock.CachePoint.TTL != "1h" {
+		t.Errorf("CachePoint.TTL = %v, want '1h'", copiedBlock.CachePoint.TTL)
+	}
+	if copiedBlock.CachePoint.TTL == origBlock.CachePoint.TTL {
+		t.Error("copy aliases original CachePoint.TTL pointer")
+	}
+
+	// 5. Test mutation isolation
+	*copiedBlock.CacheControl.TTL = "5m"
+	*copiedBlock.CacheControl.Scope = "global"
+	*copiedBlock.Citations.Enabled = false
+	*copiedBlock.PromptCacheBreakpoint.Mode = "auto"
+	copiedBlock.CachePoint.Type = "custom"
+	*copiedBlock.CachePoint.TTL = "5m"
+
+	if *origBlock.CacheControl.TTL != "1h" || *origBlock.CacheControl.Scope != "user" {
+		t.Error("mutating copied CacheControl affected original")
+	}
+	if *origBlock.Citations.Enabled != true {
+		t.Error("mutating copied Citations affected original")
+	}
+	if *origBlock.PromptCacheBreakpoint.Mode != "explicit" {
+		t.Error("mutating copied PromptCacheBreakpoint affected original")
+	}
+	if origBlock.CachePoint.Type != "default" || *origBlock.CachePoint.TTL != "1h" {
+		t.Error("mutating copied CachePoint affected original")
+	}
+}
+
+// TestDeepCopyChatMessageHandlesNilAndEmptyCacheFields tests deep copying with nil, empty, and isolated metadata fields.
+func TestDeepCopyChatMessageHandlesNilAndEmptyCacheFields(t *testing.T) {
+	// 1. All fields nil
+	text := "plain text"
+	msgNil := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type: ChatContentBlockTypeText,
+			Text: &text,
+		}}},
+	}
+	copiedNil := DeepCopyChatMessage(msgNil)
+	bNil := copiedNil.Content.ContentBlocks[0]
+	if bNil.CacheControl != nil || bNil.Citations != nil || bNil.PromptCacheBreakpoint != nil || bNil.CachePoint != nil {
+		t.Errorf("nil fields became non-nil on copy: cc=%v cit=%v pcb=%v cp=%v",
+			bNil.CacheControl, bNil.Citations, bNil.PromptCacheBreakpoint, bNil.CachePoint)
+	}
+
+	// 2. Empty non-nil structs
+	msgEmpty := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type:                  ChatContentBlockTypeText,
+			Text:                  &text,
+			CacheControl:          &CacheControl{},
+			Citations:             &Citations{},
+			PromptCacheBreakpoint: &PromptCacheBreakpoint{},
+			CachePoint:            &CachePoint{},
+		}}},
+	}
+	copiedEmpty := DeepCopyChatMessage(msgEmpty)
+	bEmpty := copiedEmpty.Content.ContentBlocks[0]
+	if bEmpty.CacheControl == nil || bEmpty.Citations == nil || bEmpty.PromptCacheBreakpoint == nil || bEmpty.CachePoint == nil {
+		t.Errorf("empty struct fields became nil on copy: cc=%v cit=%v pcb=%v cp=%v",
+			bEmpty.CacheControl, bEmpty.Citations, bEmpty.PromptCacheBreakpoint, bEmpty.CachePoint)
+	}
+
+	// 3. Individual isolated fields (table-driven)
+	enabledTrue := true
+	enabledFalse := false
+	ttl := "1h"
+	scope := "global"
+	mode := "explicit"
+
+	tests := []struct {
+		name     string
+		input    ChatContentBlock
+		validate func(t *testing.T, orig, copy ChatContentBlock)
+	}{
+		{
+			name: "CacheControl only",
+			input: ChatContentBlock{
+				Type:         ChatContentBlockTypeText,
+				Text:         &text,
+				CacheControl: &CacheControl{Type: CacheControlTypeEphemeral, TTL: &ttl, Scope: &scope},
+			},
+			validate: func(t *testing.T, orig, copy ChatContentBlock) {
+				if copy.CacheControl == nil {
+					t.Fatal("CacheControl is nil")
+				}
+				if copy.CacheControl == orig.CacheControl {
+					t.Error("CacheControl struct aliased")
+				}
+				if copy.CacheControl.Type != orig.CacheControl.Type || *copy.CacheControl.TTL != *orig.CacheControl.TTL || *copy.CacheControl.Scope != *orig.CacheControl.Scope {
+					t.Errorf("CacheControl value mismatch: got %+v, want %+v", copy.CacheControl, orig.CacheControl)
+				}
+				if copy.Citations != nil || copy.PromptCacheBreakpoint != nil || copy.CachePoint != nil {
+					t.Errorf("other fields non-nil: cit=%v pcb=%v cp=%v", copy.Citations, copy.PromptCacheBreakpoint, copy.CachePoint)
+				}
+			},
+		},
+		{
+			name: "Citations enabled true only",
+			input: ChatContentBlock{
+				Type:      ChatContentBlockTypeText,
+				Text:      &text,
+				Citations: &Citations{Enabled: &enabledTrue},
+			},
+			validate: func(t *testing.T, orig, copy ChatContentBlock) {
+				if copy.Citations == nil {
+					t.Fatal("Citations is nil")
+				}
+				if copy.Citations == orig.Citations {
+					t.Error("Citations struct aliased")
+				}
+				if copy.Citations.Enabled == nil || *copy.Citations.Enabled != true {
+					t.Errorf("Citations.Enabled = %v, want true", copy.Citations.Enabled)
+				}
+				if copy.CacheControl != nil || copy.PromptCacheBreakpoint != nil || copy.CachePoint != nil {
+					t.Errorf("other fields non-nil: cc=%v pcb=%v cp=%v", copy.CacheControl, copy.PromptCacheBreakpoint, copy.CachePoint)
+				}
+			},
+		},
+		{
+			name: "Citations enabled false only",
+			input: ChatContentBlock{
+				Type:      ChatContentBlockTypeText,
+				Text:      &text,
+				Citations: &Citations{Enabled: &enabledFalse},
+			},
+			validate: func(t *testing.T, orig, copy ChatContentBlock) {
+				if copy.Citations == nil {
+					t.Fatal("Citations is nil")
+				}
+				if copy.Citations == orig.Citations {
+					t.Error("Citations struct aliased")
+				}
+				if copy.Citations.Enabled == nil || *copy.Citations.Enabled != false {
+					t.Errorf("Citations.Enabled = %v, want false", copy.Citations.Enabled)
+				}
+				if copy.CacheControl != nil || copy.PromptCacheBreakpoint != nil || copy.CachePoint != nil {
+					t.Errorf("other fields non-nil: cc=%v pcb=%v cp=%v", copy.CacheControl, copy.PromptCacheBreakpoint, copy.CachePoint)
+				}
+			},
+		},
+		{
+			name: "PromptCacheBreakpoint only",
+			input: ChatContentBlock{
+				Type:                  ChatContentBlockTypeText,
+				Text:                  &text,
+				PromptCacheBreakpoint: &PromptCacheBreakpoint{Mode: &mode},
+			},
+			validate: func(t *testing.T, orig, copy ChatContentBlock) {
+				if copy.PromptCacheBreakpoint == nil {
+					t.Fatal("PromptCacheBreakpoint is nil")
+				}
+				if copy.PromptCacheBreakpoint == orig.PromptCacheBreakpoint {
+					t.Error("PromptCacheBreakpoint struct aliased")
+				}
+				if copy.PromptCacheBreakpoint.Mode == nil || *copy.PromptCacheBreakpoint.Mode != "explicit" {
+					t.Errorf("PromptCacheBreakpoint.Mode = %v, want 'explicit'", copy.PromptCacheBreakpoint.Mode)
+				}
+				if copy.CacheControl != nil || copy.Citations != nil || copy.CachePoint != nil {
+					t.Errorf("other fields non-nil: cc=%v cit=%v cp=%v", copy.CacheControl, copy.Citations, copy.CachePoint)
+				}
+			},
+		},
+		{
+			name: "CachePoint only",
+			input: ChatContentBlock{
+				Type:       ChatContentBlockTypeText,
+				Text:       &text,
+				CachePoint: &CachePoint{Type: "default", TTL: &ttl},
+			},
+			validate: func(t *testing.T, orig, copy ChatContentBlock) {
+				if copy.CachePoint == nil {
+					t.Fatal("CachePoint is nil")
+				}
+				if copy.CachePoint == orig.CachePoint {
+					t.Error("CachePoint struct aliased")
+				}
+				if copy.CachePoint.Type != "default" || copy.CachePoint.TTL == nil || *copy.CachePoint.TTL != "1h" {
+					t.Errorf("CachePoint = %+v, want Type='default', TTL='1h'", copy.CachePoint)
+				}
+				if copy.CacheControl != nil || copy.Citations != nil || copy.PromptCacheBreakpoint != nil {
+					t.Errorf("other fields non-nil: cc=%v cit=%v pcb=%v", copy.CacheControl, copy.Citations, copy.PromptCacheBreakpoint)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := ChatMessage{
+				Role:    ChatMessageRoleUser,
+				Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{tc.input}},
+			}
+			copied := DeepCopyChatMessage(msg)
+			if len(copied.Content.ContentBlocks) != 1 {
+				t.Fatalf("expected 1 content block, got %d", len(copied.Content.ContentBlocks))
+			}
+			tc.validate(t, tc.input, copied.Content.ContentBlocks[0])
+		})
+	}
+}
+
+// TestDeepCopyChatMessagePreservesAzureContext pins that a deep-copied assistant message keeps
+// Azure On Your Data's citation context, and that the copy does not share the original's bytes.
+func TestDeepCopyChatMessagePreservesAzureContext(t *testing.T) {
+	original := ChatMessage{
+		Role:                 ChatMessageRoleAssistant,
+		Content:              &ChatMessageContent{ContentStr: Ptr("Bifrost routes requests [doc1].")},
+		ChatAssistantMessage: &ChatAssistantMessage{Context: json.RawMessage(`{"citations":[{"title":"overview.md"}]}`)},
+	}
+	copied := DeepCopyChatMessage(original)
+	if copied.ChatAssistantMessage == nil || string(copied.ChatAssistantMessage.Context) != string(original.ChatAssistantMessage.Context) {
+		t.Fatalf("context = %v, want %s", copied.ChatAssistantMessage, original.ChatAssistantMessage.Context)
+	}
+	copied.ChatAssistantMessage.Context[0] = '['
+	if original.ChatAssistantMessage.Context[0] != '{' {
+		t.Errorf("the copy shares the original's context bytes")
 	}
 }

@@ -2,6 +2,8 @@ package semanticcache
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -606,6 +608,103 @@ func TestStreamingDirectCacheHitPreservesCachedProviderMetadataAcrossProviders(t
 	}
 }
 
+// A prewarm request returns no output, so it must not share a cache entry with the
+// real request that follows it on the same input.
+func TestPrewarmChangesParamsHash(t *testing.T) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	hashOf := func(reqType schemas.RequestType, options string) string {
+		req := &schemas.BifrostRequest{RequestType: reqType}
+		body := []byte(`{"prompt_cache_options":` + options + `}`)
+		switch reqType {
+		case schemas.ResponsesRequest:
+			params := &schemas.ResponsesParameters{}
+			if err := schemas.Unmarshal(body, params); err != nil {
+				t.Fatal(err)
+			}
+			req.ResponsesRequest = &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Params: params}
+		default:
+			params := &schemas.ChatParameters{}
+			if err := schemas.Unmarshal(body, params); err != nil {
+				t.Fatal(err)
+			}
+			req.ChatRequest = &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-6.2-sol", Params: params}
+		}
+		metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := hashMap(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+	for _, reqType := range []schemas.RequestType{schemas.ResponsesRequest, schemas.ChatCompletionRequest} {
+		if hashOf(reqType, `{"ttl":"30m","prewarm":true}`) == hashOf(reqType, `{"ttl":"30m"}`) {
+			t.Errorf("%s: prewarm and real request share a params hash", reqType)
+		}
+		if hashOf(reqType, `{"ttl":"30m","prewarm":false}`) != hashOf(reqType, `{"ttl":"30m"}`) {
+			t.Errorf("%s: prewarm=false must hash like an omitted prewarm", reqType)
+		}
+		if hashOf(reqType, `{"comparison_response_id":"resp_a"}`) == hashOf(reqType, `{"comparison_response_id":"resp_b"}`) {
+			t.Errorf("%s: different comparison_response_id values share a params hash", reqType)
+		}
+		if hashOf(reqType, `{"comparison_response_id":"resp_a"}`) == hashOf(reqType, `{}`) {
+			t.Errorf("%s: comparison_response_id must change the params hash", reqType)
+		}
+	}
+}
+
+// A prewarm exists to warm the provider's cache, so it must never be answered
+// from (or written to) the semantic cache.
+func TestPreLLMHookSkipsCacheForPrewarm(t *testing.T) {
+	plugin := &Plugin{
+		config: getDefaultTestConfig(),
+		logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+		store:  newDirectFastPathStore(),
+	}
+	responsesReq := CreateBasicResponsesRequest("Explain cache invalidation", 0.2, 200)
+	responsesReq.Params.PromptCacheOptions = &schemas.PromptCacheOptions{Prewarm: schemas.Ptr(true)}
+	chatReq := CreateBasicChatRequest("Explain cache invalidation", 0.2, 200)
+	chatReq.Params.PromptCacheOptions = &schemas.PromptCacheOptions{Prewarm: schemas.Ptr(true)}
+	for _, req := range []*schemas.BifrostRequest{
+		{RequestType: schemas.ResponsesRequest, ResponsesRequest: responsesReq},
+		{RequestType: schemas.ChatCompletionRequest, ChatRequest: chatReq},
+	} {
+		ctx := CreateContextWithCacheKeyAndType(t, "prewarm-"+string(req.RequestType), CacheTypeDirect)
+		if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit != nil {
+			t.Fatalf("%s: PreLLMHook shortCircuit=%v err=%v", req.RequestType, shortCircuit, err)
+		}
+		requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		if state := plugin.getCacheState(requestID); state != nil {
+			t.Errorf("%s: prewarm must skip caching, got state with ParamsHash=%q", req.RequestType, state.ParamsHash)
+		}
+	}
+}
+
+// A safeguard classifier call judges one tool call, and its prompts differ only
+// in a short transcript, so a cached verdict would be replayed for a different call.
+func TestPreLLMHookSkipsCacheForSafeguardClassifier(t *testing.T) {
+	plugin := &Plugin{
+		config: getDefaultTestConfig(),
+		logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+		store:  newDirectFastPathStore(),
+	}
+	for _, stage := range []int{1, 2} {
+		chatReq := CreateBasicChatRequest("Review this tool call", 0, 64)
+		chatReq.SafeguardStage = stage
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: chatReq}
+		ctx := CreateContextWithCacheKeyAndType(t, fmt.Sprintf("safeguard-stage-%d", stage), CacheTypeDirect)
+		if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit != nil {
+			t.Fatalf("stage %d: PreLLMHook shortCircuit=%v err=%v", stage, shortCircuit, err)
+		}
+		requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		if state := plugin.getCacheState(requestID); state != nil {
+			t.Errorf("stage %d: classifier call must skip caching, got state with ParamsHash=%q", stage, state.ParamsHash)
+		}
+	}
+}
+
 // runDirectSearchForTest is a small helper for the unit tests that directly
 // exercise performDirectSearch. It builds the metadata + paramsHash + state
 // the way PreLLMHook would and then calls the search.
@@ -895,6 +994,445 @@ func TestPostLLMHookUsesDeterministicStorageIDOutsideDirectMode(t *testing.T) {
 	}
 	if store.addIDs[0] != directID {
 		t.Fatalf("expected PostLLMHook to use deterministic storage id outside direct mode, got %q", store.addIDs[0])
+	}
+}
+
+// TestCacheSeparatesRequestFamilies covers issue #7560: Chat Completions and
+// Responses requests with the same cache key, input, and params must not share
+// a params_hash (the semantic search filter) or a direct cache ID.
+func TestCacheSeparatesRequestFamilies(t *testing.T) {
+	plugin := &Plugin{
+		store:  newDirectFastPathStore(),
+		config: getDefaultTestConfig(),
+		logger: bifrost.NewDefaultLogger(schemas.LogLevelDebug),
+	}
+
+	// Same prompt, model, and temperature, so only the endpoint differs.
+	chat := func(requestType schemas.RequestType) *schemas.BifrostRequest {
+		req := CreateBasicChatRequest("What is Bifrost?", 0.5, 0)
+		req.Params.MaxCompletionTokens = nil
+		return &schemas.BifrostRequest{RequestType: requestType, ChatRequest: req}
+	}
+	responses := func(requestType schemas.RequestType) *schemas.BifrostRequest {
+		req := CreateBasicResponsesRequest("What is Bifrost?", 0.5, 0)
+		req.Model = "gpt-4o-mini"
+		req.Params.MaxOutputTokens = nil
+		return &schemas.BifrostRequest{RequestType: requestType, ResponsesRequest: req}
+	}
+
+	tests := []struct {
+		name       string
+		a, b       *schemas.BifrostRequest
+		wantShared bool
+	}{
+		{"chat vs responses", chat(schemas.ChatCompletionRequest), responses(schemas.ResponsesRequest), false},
+		{"chat stream vs responses stream", chat(schemas.ChatCompletionStreamRequest), responses(schemas.ResponsesStreamRequest), false},
+		{"websocket vs http responses stream", responses(schemas.WebSocketResponsesRequest), responses(schemas.ResponsesStreamRequest), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stateA, _, err := runDirectSearchForTest(t, plugin, newBaseTestContext(), tt.a, "family")
+			if err != nil {
+				t.Fatalf("performDirectSearch failed: %v", err)
+			}
+			stateB, _, err := runDirectSearchForTest(t, plugin, newBaseTestContext(), tt.b, "family")
+			if err != nil {
+				t.Fatalf("performDirectSearch failed: %v", err)
+			}
+			if shared := stateA.ParamsHash == stateB.ParamsHash; shared != tt.wantShared {
+				t.Errorf("params_hash shared = %v, want %v", shared, tt.wantShared)
+			}
+			if shared := stateA.DirectCacheID == stateB.DirectCacheID; shared != tt.wantShared {
+				t.Errorf("direct cache ID shared = %v, want %v", shared, tt.wantShared)
+			}
+		})
+	}
+
+	t.Run("cached chat response is not replayed to responses", func(t *testing.T) {
+		ctx := CreateContextWithCacheKeyAndType(t, "", CacheTypeDirect)
+		if _, _, err := plugin.PreLLMHook(ctx, chat(schemas.ChatCompletionRequest)); err != nil {
+			t.Fatalf("PreLLMHook failed: %v", err)
+		}
+		response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+		response.ChatResponse.ExtraFields.RequestType = schemas.ChatCompletionRequest
+		if _, _, err := plugin.PostLLMHook(ctx, response, nil); err != nil {
+			t.Fatalf("PostLLMHook failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+
+		_, shortCircuit, err := plugin.PreLLMHook(CreateContextWithCacheKeyAndType(t, "", CacheTypeDirect), responses(schemas.ResponsesRequest))
+		if err != nil {
+			t.Fatalf("PreLLMHook failed: %v", err)
+		}
+		if shortCircuit != nil {
+			t.Fatal("expected a cache miss for the responses request, got the cached chat response")
+		}
+
+		_, shortCircuit, err = plugin.PreLLMHook(CreateContextWithCacheKeyAndType(t, "", CacheTypeDirect), chat(schemas.ChatCompletionRequest))
+		if err != nil {
+			t.Fatalf("PreLLMHook failed: %v", err)
+		}
+		if shortCircuit == nil || shortCircuit.Response == nil || shortCircuit.Response.ChatResponse == nil {
+			t.Fatal("expected the chat request to hit its own cached entry")
+		}
+	})
+}
+
+type cacheIdentity struct {
+	params  string
+	request string
+}
+
+func cacheIdentityForTest(tb testing.TB, plugin *Plugin, req *schemas.BifrostRequest) cacheIdentity {
+	tb.Helper()
+	metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), req)
+	if err != nil {
+		tb.Fatalf("buildRequestMetadataForCaching failed: %v", err)
+	}
+	paramsHash, err := hashMap(metadata)
+	if err != nil {
+		tb.Fatalf("hashMap failed: %v", err)
+	}
+	requestHash, err := plugin.generateRequestHash(req, metadata)
+	if err != nil {
+		tb.Fatalf("generateRequestHash failed: %v", err)
+	}
+	return cacheIdentity{params: paramsHash, request: requestHash}
+}
+
+func chatIdentityRequest(params *schemas.ChatParameters) *schemas.BifrostRequest {
+	prompt := "Write a one-line tagline for a coffee shop"
+	return &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: &prompt},
+			}},
+			Params: params,
+		},
+	}
+}
+
+func responsesIdentityRequest(params *schemas.ResponsesParameters) *schemas.BifrostRequest {
+	prompt := "Extract the fields from this invoice: ACME Corp, #4411, $120.00, due 2026-12-01"
+	return &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+			}},
+			Params: params,
+		},
+	}
+}
+
+// assertCacheIdentityDiffers checks that identical params share a cache identity and that
+// the changed params get their own params hash and request hash.
+func assertCacheIdentityDiffers(t *testing.T, plugin *Plugin, name string, a, b *schemas.BifrostRequest) {
+	t.Helper()
+	first := cacheIdentityForTest(t, plugin, a)
+	if first != cacheIdentityForTest(t, plugin, a) {
+		t.Fatalf("%s: identical params must hash the same", name)
+	}
+	second := cacheIdentityForTest(t, plugin, b)
+	if first.params == second.params {
+		t.Errorf("%s change must change the params hash used by the semantic lookup", name)
+	}
+	if first.request == second.request {
+		t.Errorf("%s change must change the request hash used by the exact lookup", name)
+	}
+}
+
+func TestChatParamsHashIncludesOutputShapingParams(t *testing.T) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	audio := func(voice, format string) *schemas.ChatParameters {
+		return &schemas.ChatParameters{
+			Modalities: []string{"text", "audio"},
+			Audio:      &schemas.ChatAudioParameters{Voice: voice, Format: format},
+		}
+	}
+	reasoning := func(r schemas.ChatReasoning) *schemas.ChatParameters {
+		return &schemas.ChatParameters{Reasoning: &r}
+	}
+	mcpServer := func(name, url string, token *string) schemas.ChatMCPServer {
+		return schemas.ChatMCPServer{Type: "url", Name: name, URL: url, AuthorizationToken: token}
+	}
+	mcpServers := func(servers ...schemas.ChatMCPServer) *schemas.ChatParameters {
+		return &schemas.ChatParameters{MCPServers: servers}
+	}
+	container := func(c schemas.ChatContainer) *schemas.ChatParameters {
+		return &schemas.ChatParameters{Container: &c}
+	}
+	skills := func(ids ...string) schemas.ChatContainer {
+		object := &schemas.ChatContainerObject{}
+		for _, id := range ids {
+			object.Skills = append(object.Skills, schemas.ChatContainerSkill{SkillID: id, Type: "anthropic"})
+		}
+		return schemas.ChatContainer{ContainerObject: object}
+	}
+	webSearch := func(size string) *schemas.ChatParameters {
+		return &schemas.ChatParameters{WebSearchOptions: &schemas.ChatWebSearchOptions{SearchContextSize: schemas.Ptr(size)}}
+	}
+	docs := mcpServer("docs", "https://docs.example.com/mcp", nil)
+	tickets := mcpServer("tickets", "https://tickets.example.com/mcp", nil)
+	tests := []struct {
+		name string
+		a, b *schemas.ChatParameters
+	}{
+		{"n", &schemas.ChatParameters{N: schemas.Ptr(1)}, &schemas.ChatParameters{N: schemas.Ptr(3)}},
+		{"audio.voice", audio("alloy", "wav"), audio("verse", "wav")},
+		{"audio.format", audio("alloy", "wav"), audio("alloy", "mp3")},
+		{"top_k", &schemas.ChatParameters{TopK: schemas.Ptr(1)}, &schemas.ChatParameters{TopK: schemas.Ptr(200)}},
+		{"reasoning.max_tokens", reasoning(schemas.ChatReasoning{MaxTokens: schemas.Ptr(1024)}), reasoning(schemas.ChatReasoning{MaxTokens: schemas.Ptr(16000)})},
+		{"reasoning.summary", reasoning(schemas.ChatReasoning{Summary: schemas.Ptr("concise")}), reasoning(schemas.ChatReasoning{Summary: schemas.Ptr("detailed")})},
+		{"reasoning.display", reasoning(schemas.ChatReasoning{Display: schemas.Ptr("summarized")}), reasoning(schemas.ChatReasoning{Display: schemas.Ptr("omitted")})},
+		{"reasoning.mode", reasoning(schemas.ChatReasoning{Mode: schemas.Ptr("standard")}), reasoning(schemas.ChatReasoning{Mode: schemas.Ptr("pro")})},
+		{"reasoning.type", reasoning(schemas.ChatReasoning{Effort: schemas.Ptr("high")}), reasoning(schemas.ChatReasoning{Effort: schemas.Ptr("high"), Type: schemas.Ptr("between_tools")})},
+		{"web_search_options", webSearch("low"), webSearch("high")},
+		{"mcp_servers url", mcpServers(docs), mcpServers(mcpServer("docs", "https://docs-staging.example.com/mcp", nil))},
+		{"mcp_servers authorization_token", mcpServers(mcpServer("docs", docs.URL, schemas.Ptr("tenant-a"))), mcpServers(mcpServer("docs", docs.URL, schemas.Ptr("tenant-b")))},
+		{"mcp_servers added server", mcpServers(docs), mcpServers(docs, tickets)},
+		{"container id", container(schemas.ChatContainer{ContainerStr: schemas.Ptr("container_a")}), container(schemas.ChatContainer{ContainerStr: schemas.Ptr("container_b")})},
+		{"container skills", container(skills("pptx")), container(skills("xlsx"))},
+	}
+	for _, tt := range tests {
+		assertCacheIdentityDiffers(t, plugin, tt.name, chatIdentityRequest(tt.a), chatIdentityRequest(tt.b))
+	}
+
+	// MCP servers are a set, so the order a client lists them in must not split the cache.
+	inOrder := cacheIdentityForTest(t, plugin, chatIdentityRequest(mcpServers(docs, tickets)))
+	if reordered := cacheIdentityForTest(t, plugin, chatIdentityRequest(mcpServers(tickets, docs))); inOrder != reordered {
+		t.Error("reordering mcp_servers must keep the same cache identity")
+	}
+}
+
+func TestResponsesParamsHashIncludesOutputShapingParams(t *testing.T) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	jsonSchema := func(name string, strict bool, required ...string) *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+			Type:       "json_schema",
+			Name:       schemas.Ptr(name),
+			Strict:     schemas.Ptr(strict),
+			JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Required: required},
+		}}}
+	}
+	schemaWith := func(jsonSchema *schemas.ResponsesTextConfigFormatJSONSchema) *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+			Type:       "json_schema",
+			Name:       schemas.Ptr("invoice"),
+			JSONSchema: jsonSchema,
+		}}}
+	}
+	// Integers above 2^53 must keep their exact value, so they cannot pass through float64.
+	enumSchema := func(value int64) *schemas.ResponsesParameters {
+		properties := schemas.NewOrderedMap()
+		properties.Set("invoice_id", map[string]any{"type": "integer", "enum": []any{value}})
+		return schemaWith(&schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Properties: properties})
+	}
+	minItemsSchema := func(value int64) *schemas.ResponsesParameters {
+		return schemaWith(&schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("array"), MinItems: schemas.Ptr(value)})
+	}
+	reasoning := func(r schemas.ResponsesParametersReasoning) *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{Reasoning: &r}
+	}
+	tests := []struct {
+		name string
+		a, b *schemas.ResponsesParameters
+	}{
+		{"text.format schema", jsonSchema("invoice", true, "vendor", "total"), jsonSchema("invoice", true, "invoice_number", "due_date")},
+		{"text.format name", jsonSchema("invoice", true, "vendor", "total"), jsonSchema("due_date", true, "vendor", "total")},
+		{"text.format strict", jsonSchema("invoice", true, "vendor", "total"), jsonSchema("invoice", false, "vendor", "total")},
+		{"text.format integer enum above 2^53", enumSchema(9007199254740992), enumSchema(9007199254740993)},
+		{"text.format integer field above 2^53", minItemsSchema(9007199254740992), minItemsSchema(9007199254740993)},
+		{"reasoning.mode", reasoning(schemas.ResponsesParametersReasoning{Mode: schemas.Ptr("standard")}), reasoning(schemas.ResponsesParametersReasoning{Mode: schemas.Ptr("pro")})},
+		{"reasoning.context", reasoning(schemas.ResponsesParametersReasoning{Context: schemas.Ptr("current_turn")}), reasoning(schemas.ResponsesParametersReasoning{Context: schemas.Ptr("all_turns")})},
+		{"reasoning.type", reasoning(schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high")}), reasoning(schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Type: schemas.Ptr("between_tools")})},
+	}
+	for _, tt := range tests {
+		assertCacheIdentityDiffers(t, plugin, tt.name, responsesIdentityRequest(tt.a), responsesIdentityRequest(tt.b))
+	}
+
+	// Schema property order is not part of the cache identity.
+	ordered := func(keys ...string) *schemas.ResponsesParameters {
+		properties := schemas.NewOrderedMap()
+		for _, key := range keys {
+			properties.Set(key, map[string]any{"type": "string"})
+		}
+		return schemaWith(&schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Properties: properties})
+	}
+	inOrder := cacheIdentityForTest(t, plugin, responsesIdentityRequest(ordered("vendor", "total")))
+	if reordered := cacheIdentityForTest(t, plugin, responsesIdentityRequest(ordered("total", "vendor"))); inOrder != reordered {
+		t.Error("reordering text.format schema properties must keep the same cache identity")
+	}
+}
+
+func TestCacheIdentityKeepsExtraParamsApartFromDerivedKeys(t *testing.T) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	derivedValue := func(req *schemas.BifrostRequest, key string) any {
+		t.Helper()
+		metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), req)
+		if err != nil {
+			t.Fatalf("buildRequestMetadataForCaching failed: %v", err)
+		}
+		value, ok := metadata[key]
+		if !ok {
+			t.Fatalf("%s missing from metadata", key)
+		}
+		return value
+	}
+	schemaFormat := &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+		Type:       "json_schema",
+		Name:       schemas.Ptr("invoice"),
+		JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Required: []string{"vendor", "total"}},
+	}}}
+	withTools := &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "lookup_invoice"}}}}
+	withMCP := &schemas.ChatParameters{MCPServers: []schemas.ChatMCPServer{{Type: "url", Name: "docs", URL: "https://docs.example.com/mcp"}}}
+	streamed := chatIdentityRequest(&schemas.ChatParameters{})
+	streamed.RequestType = schemas.ChatCompletionStreamRequest
+	speech := func(params *schemas.SpeechParameters) *schemas.BifrostRequest {
+		params.VoiceConfig = &schemas.SpeechVoiceInput{Voice: schemas.Ptr("rachel")}
+		return &schemas.BifrostRequest{
+			RequestType:   schemas.SpeechRequest,
+			SpeechRequest: &schemas.BifrostSpeechRequest{Provider: schemas.Elevenlabs, Model: "eleven_multilingual_v2", Input: &schemas.SpeechInput{Input: "Your order has shipped."}, Params: params},
+		}
+	}
+	withDictionary := &schemas.SpeechParameters{PronunciationDictionaryLocators: []schemas.SpeechPronunciationDictionaryLocator{{PronunciationDictionaryID: "brand_names"}}}
+
+	tests := []struct {
+		name    string
+		key     string
+		genuine *schemas.BifrostRequest
+		spoof   func(value any) *schemas.BifrostRequest
+	}{
+		{"text_format_hash", "text_format_hash", responsesIdentityRequest(schemaFormat), func(value any) *schemas.BifrostRequest {
+			return responsesIdentityRequest(&schemas.ResponsesParameters{ExtraParams: map[string]any{"text_format_hash": value}})
+		}},
+		{"tools_hash", "tools_hash", chatIdentityRequest(withTools), func(value any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{ExtraParams: map[string]any{"tools_hash": value}})
+		}},
+		{"mcp_servers_hash", "mcp_servers_hash", chatIdentityRequest(withMCP), func(value any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{ExtraParams: map[string]any{"mcp_servers_hash": value}})
+		}},
+		{"stream", "stream", streamed, func(value any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{ExtraParams: map[string]any{"stream": value}})
+		}},
+		{"pronunciation_dictionary_locators_hash", "pronunciation_dictionary_locators_hash", speech(withDictionary), func(value any) *schemas.BifrostRequest {
+			return speech(&schemas.SpeechParameters{ExtraParams: map[string]any{"pronunciation_dictionary_locators_hash": value}})
+		}},
+	}
+	for _, tt := range tests {
+		genuine := cacheIdentityForTest(t, plugin, tt.genuine)
+		spoofed := cacheIdentityForTest(t, plugin, tt.spoof(derivedValue(tt.genuine, tt.key)))
+		if genuine.params == spoofed.params || genuine.request == spoofed.request {
+			t.Errorf("a request field named %s must not stand in for the value the plugin derives", tt.key)
+		}
+	}
+
+	// Other extra params still reach the cache identity.
+	plain := cacheIdentityForTest(t, plugin, chatIdentityRequest(&schemas.ChatParameters{}))
+	withExtra := cacheIdentityForTest(t, plugin, chatIdentityRequest(&schemas.ChatParameters{ExtraParams: map[string]any{"min_p": 0.1}}))
+	if plain.params == withExtra.params {
+		t.Error("an ordinary extra param must still change the params hash")
+	}
+}
+
+func TestCacheIdentitySeparatesExtraParamEqualToDerivedValue(t *testing.T) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	derivedValue := func(req *schemas.BifrostRequest, key string) any {
+		t.Helper()
+		metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), req)
+		if err != nil {
+			t.Fatalf("buildRequestMetadataForCaching failed: %v", err)
+		}
+		return metadata[key]
+	}
+	tools := []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "lookup_invoice"}}}
+	servers := []schemas.ChatMCPServer{{Type: "url", Name: "docs", URL: "https://docs.example.com/mcp"}}
+	format := &schemas.ResponsesTextConfigFormat{
+		Type:       "json_schema",
+		Name:       schemas.Ptr("invoice"),
+		JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Required: []string{"vendor", "total"}},
+	}
+
+	tests := []struct {
+		name  string
+		key   string
+		build func(extra map[string]any) *schemas.BifrostRequest
+	}{
+		{"tools_hash", "tools_hash", func(extra map[string]any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{Tools: tools, ExtraParams: extra})
+		}},
+		{"mcp_servers_hash", "mcp_servers_hash", func(extra map[string]any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{MCPServers: servers, ExtraParams: extra})
+		}},
+		{"text_format_hash", "text_format_hash", func(extra map[string]any) *schemas.BifrostRequest {
+			return responsesIdentityRequest(&schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: format}, ExtraParams: extra})
+		}},
+	}
+	for _, tt := range tests {
+		derived := derivedValue(tt.build(nil), tt.key)
+		if derived == nil {
+			t.Fatalf("%s is not derived for the baseline request", tt.name)
+		}
+		baseline := cacheIdentityForTest(t, plugin, tt.build(nil))
+		withEqualExtra := cacheIdentityForTest(t, plugin, tt.build(map[string]any{tt.key: derived}))
+		if baseline.params == withEqualExtra.params || baseline.request == withEqualExtra.request {
+			t.Errorf("an extra param named %s equal to the derived value must still change the cache identity", tt.key)
+		}
+	}
+}
+
+// BenchmarkCacheIdentity measures the params hash and request hash a cached request pays for,
+// including Responses requests that carry a large text.format JSON schema.
+func BenchmarkCacheIdentity(b *testing.B) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	jsonSchema := func(approxBytes int) *schemas.ResponsesParameters {
+		properties := schemas.NewOrderedMap()
+		for i := range approxBytes / 80 {
+			properties.Set("field_"+strconv.Itoa(i), map[string]any{"type": "string", "description": "A field of the extracted invoice record."})
+		}
+		return &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+			Type:       "json_schema",
+			Name:       schemas.Ptr("invoice"),
+			Strict:     schemas.Ptr(true),
+			JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Properties: properties},
+		}}}
+	}
+	allChatParams := &schemas.ChatParameters{
+		N:                schemas.Ptr(2),
+		TopK:             schemas.Ptr(40),
+		Modalities:       []string{"text", "audio"},
+		Audio:            &schemas.ChatAudioParameters{Voice: "alloy", Format: "wav"},
+		Reasoning:        &schemas.ChatReasoning{MaxTokens: schemas.Ptr(2048), Summary: schemas.Ptr("auto"), Display: schemas.Ptr("summarized"), Mode: schemas.Ptr("pro"), Type: schemas.Ptr("between_tools")},
+		WebSearchOptions: &schemas.ChatWebSearchOptions{SearchContextSize: schemas.Ptr("high")},
+		MCPServers:       []schemas.ChatMCPServer{{Type: "url", Name: "docs", URL: "https://docs.example.com/mcp"}},
+		Container:        &schemas.ChatContainer{ContainerStr: schemas.Ptr("container_a")},
+	}
+	cases := []struct {
+		name string
+		req  *schemas.BifrostRequest
+	}{
+		{"responses/text_format_unset", responsesIdentityRequest(&schemas.ResponsesParameters{})},
+		{"responses/text_format_text", responsesIdentityRequest(&schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{Type: "text"}}})},
+		{"responses/json_schema_1KB", responsesIdentityRequest(jsonSchema(1 << 10))},
+		{"responses/json_schema_64KB", responsesIdentityRequest(jsonSchema(64 << 10))},
+		{"responses/json_schema_1MB", responsesIdentityRequest(jsonSchema(1 << 20))},
+		{"chat/new_params_unset", chatIdentityRequest(&schemas.ChatParameters{Temperature: schemas.Ptr(0.5)})},
+		{"chat/new_params_set", chatIdentityRequest(allChatParams)},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				cacheIdentityForTest(b, plugin, c.req)
+			}
+		})
 	}
 }
 

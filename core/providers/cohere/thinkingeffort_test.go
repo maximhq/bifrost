@@ -3,6 +3,7 @@ package cohere
 import (
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,4 +79,26 @@ func TestToBifrostChatRequest_ThinkingDisabledStaysNone(t *testing.T) {
 // No thinking at all means no reasoning request.
 func TestToBifrostChatRequest_NoThinkingLeavesReasoningUnset(t *testing.T) {
 	assert.Nil(t, bifrostFromCohereThinking(t, nil))
+}
+
+// Cohere has no per-message effort: the thinking budget follows the per-message level in
+// effect, and the effort-only system item is not sent as an empty system message.
+func TestToCohereResponsesRequest_PerMessageEffortSetsThinkingBudget(t *testing.T) {
+	const maxTokens = 32000
+	out, err := ToCohereResponsesRequest(&schemas.BifrostResponsesRequest{
+		Model: "command-a-reasoning",
+		Input: []schemas.ResponsesMessage{
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Review this diff.")}},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}, OutputConfig: &schemas.ResponsesMessageOutputConfig{Effort: schemas.Ptr("high")}},
+		},
+		Params: &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(maxTokens), Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}},
+	})
+	require.NoError(t, err)
+	want, err := providerUtils.GetBudgetTokensFromReasoningEffort("high", MinimumReasoningMaxTokens, maxTokens)
+	require.NoError(t, err)
+	require.NotNil(t, out.Thinking)
+	require.NotNil(t, out.Thinking.TokenBudget)
+	assert.Equal(t, want, *out.Thinking.TokenBudget)
+	require.Len(t, out.Messages, 1)
+	assert.Equal(t, "user", out.Messages[0].Role)
 }

@@ -2,18 +2,57 @@ package semanticcache
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"maps"
+	"math"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// Cache the same completion usage fields sent to clients, so explicit zeros
+// survive without a separate metadata format. Encoding stays sonic.Marshal as
+// before the fix; only Chat/Text responses with an explicit zero are wrapped.
+func marshalCachedResponse(res *schemas.BifrostResponse) ([]byte, error) {
+	if res.ChatResponse != nil {
+		if view := res.ChatResponse.WithPreservedUsage(); view != res.ChatResponse {
+			return sonic.Marshal(&struct {
+				*schemas.BifrostResponse
+				ChatResponse any
+			}{res, view})
+		}
+	}
+	if res.TextCompletionResponse != nil {
+		if view := res.TextCompletionResponse.WithPreservedUsage(); view != res.TextCompletionResponse {
+			return sonic.Marshal(&struct {
+				*schemas.BifrostResponse
+				TextCompletionResponse any
+			}{res, view})
+		}
+	}
+	return sonic.Marshal(res)
+}
+
+func unmarshalCachedResponse(data []byte, res *schemas.BifrostResponse) error {
+	if err := json.Unmarshal(data, res); err != nil {
+		return err
+	}
+	if res.ChatResponse != nil {
+		res.ChatResponse.Usage.PreserveTokenCountZeros(data, "ChatResponse.usage.prompt_tokens", "ChatResponse.usage.completion_tokens")
+	}
+	if res.TextCompletionResponse != nil {
+		res.TextCompletionResponse.Usage.PreserveTokenCountZeros(data, "TextCompletionResponse.usage.prompt_tokens", "TextCompletionResponse.usage.completion_tokens")
+	}
+	return nil
+}
 
 // directCacheNamespace is a fixed namespace UUID for generating deterministic
 // UUID v5 cache IDs via uuid.NewSHA1, used by generateDirectCacheID. The
@@ -76,6 +115,29 @@ func hashSortedSet[T any](items []T, key func(T) string) (string, error) {
 	return fmt.Sprintf("%x", xxhash.Sum64(itemsJSON)), nil
 }
 
+// exactNumberJSON sorts map keys and decodes numbers as json.Number, so a
+// round-trip keeps every number exactly as it was written.
+var exactNumberJSON = sonic.Config{SortMapKeys: true, UseNumber: true}.Froze()
+
+// hashExactSorted returns a deterministic xxhash hex digest of v with every
+// map key sorted. Unlike MarshalDeeplySorted it keeps numbers exact, so two
+// integers above 2^53 that float64 would round to one value hash apart.
+func hashExactSorted(v any) (string, error) {
+	data, err := sonic.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	var normalized any
+	if err := exactNumberJSON.Unmarshal(data, &normalized); err != nil {
+		return "", err
+	}
+	sorted, err := exactNumberJSON.Marshal(normalized)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", xxhash.Sum64(sorted)), nil
+}
+
 // hashMap returns a deterministic xxhash hex digest of the map. Uses
 // MarshalDeeplySorted because plain json.Marshal doesn't guarantee key
 // ordering on Go maps.
@@ -105,6 +167,38 @@ func sortedStringSet(values []string) []string {
 func putIfSet[T any](m map[string]any, key string, v *T) {
 	if v != nil {
 		m[key] = *v
+	}
+}
+
+// putPromptCacheOptions keys the prompt_cache_options fields that change the response.
+func putPromptCacheOptions(m map[string]any, opts *schemas.PromptCacheOptions) {
+	if opts == nil {
+		return
+	}
+	if opts.Prewarm != nil && *opts.Prewarm {
+		m["prompt_cache_options.prewarm"] = true
+	}
+	putIfSet(m, "prompt_cache_options.comparison_response_id", opts.ComparisonResponseID)
+}
+
+// isPrewarmRequest reports a prewarm, which must reach the provider to warm its cache.
+func isPrewarmRequest(req *schemas.BifrostRequest) bool {
+	var opts *schemas.PromptCacheOptions
+	switch {
+	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
+		opts = req.ResponsesRequest.Params.PromptCacheOptions
+	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
+		opts = req.ChatRequest.Params.PromptCacheOptions
+	}
+	return opts != nil && opts.Prewarm != nil && *opts.Prewarm
+}
+
+// copyExtraParams adds provider-specific params under their own key, so a
+// request field can never collide with a key the plugin derives itself
+// (stream, attachments or any *_hash) and stand in for it.
+func copyExtraParams(metadata map[string]any, extraParams map[string]any) {
+	if len(extraParams) > 0 {
+		metadata["extra_params"] = extraParams
 	}
 }
 
@@ -167,6 +261,39 @@ func int32ToFloat32Embedding(values []int32) []float32 {
 	return embedding
 }
 
+// decodeBase64Embedding decodes a base64-encoded embedding of raw IEEE 754 float32 bytes (little-endian).
+func decodeBase64Embedding(s string) ([]float32, error) {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		b, err = base64.URLEncoding.DecodeString(s)
+		if err != nil {
+			return nil, fmt.Errorf("base64 decode failed: %w", err)
+		}
+	}
+	if len(b)%4 != 0 {
+		return nil, fmt.Errorf("base64 embedding byte length %d is not a multiple of 4", len(b))
+	}
+	vals := make([]float32, len(b)/4)
+	for i := range vals {
+		bits := binary.LittleEndian.Uint32(b[i*4 : i*4+4])
+		vals[i] = math.Float32frombits(bits)
+	}
+	return vals, nil
+}
+
+// uint8ToFloat32Embedding promotes a uint8/ubinary embedding to float32 for
+// cosine-similarity search in the semantic cache.
+func uint8ToFloat32Embedding(values []uint8) []float32 {
+	if len(values) == 0 {
+		return nil
+	}
+	embedding := make([]float32, len(values))
+	for i, value := range values {
+		embedding[i] = float32(value)
+	}
+	return embedding
+}
+
 // flattenToFloat32Embedding concatenates a 2D embedding (one inner slice per
 // input chunk) into a single flat []float32. Used when the provider returns
 // per-chunk embeddings that we want to store as a single vector.
@@ -200,6 +327,10 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		metadata["attachments"] = attachments
 	}
 
+	// request_family separates endpoints whose input and params hash the same,
+	// such as chat and responses (issue #7560). It is set after the params so
+	// extra params cannot override it. Stream variants share a family because
+	// "stream" is already in the hash.
 	switch req.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest:
 		if req.TextCompletionRequest == nil {
@@ -208,6 +339,7 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.TextCompletionRequest != nil && req.TextCompletionRequest.Params != nil {
 			plugin.extractTextCompletionParametersToMetadata(req.TextCompletionRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.TextCompletionRequest
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
 		if req.ChatRequest == nil {
 			return nil, fmt.Errorf("chat payload is nil")
@@ -215,6 +347,7 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.ChatRequest != nil && req.ChatRequest.Params != nil {
 			plugin.extractChatParametersToMetadata(req.ChatRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.ChatCompletionRequest
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
 		if req.ResponsesRequest == nil {
 			return nil, fmt.Errorf("responses payload is nil")
@@ -222,6 +355,7 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil {
 			plugin.extractResponsesParametersToMetadata(req.ResponsesRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.ResponsesRequest
 	case schemas.SpeechRequest, schemas.SpeechStreamRequest:
 		if req.SpeechRequest == nil {
 			return nil, fmt.Errorf("speech payload is nil")
@@ -229,6 +363,7 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.SpeechRequest != nil && req.SpeechRequest.Params != nil {
 			plugin.extractSpeechParametersToMetadata(req.SpeechRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.SpeechRequest
 	case schemas.EmbeddingRequest:
 		if req.EmbeddingRequest == nil {
 			return nil, fmt.Errorf("embedding payload is nil")
@@ -236,6 +371,7 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.EmbeddingRequest != nil && req.EmbeddingRequest.Params != nil {
 			plugin.extractEmbeddingParametersToMetadata(req.EmbeddingRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.EmbeddingRequest
 	case schemas.TranscriptionRequest, schemas.TranscriptionStreamRequest:
 		if req.TranscriptionRequest == nil {
 			return nil, fmt.Errorf("transcription payload is nil")
@@ -243,6 +379,7 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.TranscriptionRequest != nil && req.TranscriptionRequest.Params != nil {
 			plugin.extractTranscriptionParametersToMetadata(req.TranscriptionRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.TranscriptionRequest
 	case schemas.ImageGenerationRequest, schemas.ImageGenerationStreamRequest:
 		if req.ImageGenerationRequest == nil {
 			return nil, fmt.Errorf("image generation payload is nil")
@@ -250,11 +387,181 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		if req.ImageGenerationRequest != nil && req.ImageGenerationRequest.Params != nil {
 			plugin.extractImageGenerationParametersToMetadata(req.ImageGenerationRequest.Params, metadata)
 		}
+		metadata["request_family"] = schemas.ImageGenerationRequest
 	default:
 		return nil, fmt.Errorf("unsupported request type for semantic caching")
 	}
 
+	// identity_scope keeps entries with the identity that wrote them (see
+	// resolveIdentityScope). Like request_family it is set after the params, so a
+	// request body field of the same name can never claim another identity's
+	// scope; with scoping disabled such a field is dropped rather than hashed, so
+	// the key stays the plugin's own in both modes.
+	if state != nil && state.IdentityScope != nil {
+		metadata["identity_scope"] = state.IdentityScope
+	} else {
+		delete(metadata, "identity_scope")
+	}
+
+	// conversation_history pins a follow-up turn to its exact earlier messages. Semantic search
+	// filters on this hash, so a follow-up can only match an entry written after the same history,
+	// never an earlier turn of the conversation, and only the newest message is compared by meaning
+	// (see extractTextForEmbedding). One-message requests carry no key, so their entries are unchanged.
+	// Like identity_scope it is set after the params, so a request field cannot supply it.
+	delete(metadata, "conversation_history")
+	history, err := plugin.conversationHistoryHash(req)
+	if err != nil {
+		return nil, err
+	}
+	if history != "" {
+		metadata["conversation_history"] = history
+	}
+
 	return metadata, nil
+}
+
+// conversationHistoryHash returns a hash of every normalized input message before the newest one, or
+// "" when the request has at most one message or is not a conversation (chat or responses) request.
+func (plugin *Plugin) conversationHistoryHash(req *schemas.BifrostRequest) (string, error) {
+	// Only a chat or Responses request with two or more messages has a history. Check before
+	// normalizing, so every other request (one message, embeddings, speech, images) pays nothing.
+	switch {
+	case req.ChatRequest != nil && len(req.ChatRequest.Input) >= 2:
+	case req.ResponsesRequest != nil && len(req.ResponsesRequest.Input) >= 2:
+	default:
+		return "", nil
+	}
+	var history any
+	switch input := plugin.getNormalizedInputForCaching(req).(type) {
+	case []schemas.ChatMessage:
+		if len(input) < 2 {
+			return "", nil
+		}
+		history = input[:len(input)-1]
+	case []schemas.ResponsesMessage:
+		if len(input) < 2 {
+			return "", nil
+		}
+		history = input[:len(input)-1]
+	default:
+		return "", nil
+	}
+	data, err := schemas.MarshalDeeplySorted(history)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal conversation history for hashing: %w", err)
+	}
+	return fmt.Sprintf("%x", xxhash.Sum64(data)), nil
+}
+
+// newestMessage returns only the last message of a conversation. Earlier messages are matched exactly
+// through the conversation_history filter, so embedding them would let a long shared history hide a
+// different newest question.
+func newestMessage[T any](messages []T) []T {
+	if len(messages) > 1 {
+		return messages[len(messages)-1:]
+	}
+	return messages
+}
+
+// responseHasToolCalls reports whether a response (or stream chunk) carries a
+// tool call the client would execute: chat tool_calls on a message or delta,
+// or a Responses API output item of a tool-call type. Server-side tool items
+// (web search, file search, code interpreter, image generation) are not
+// client-executed and do not count.
+func responseHasToolCalls(res *schemas.BifrostResponse) bool {
+	if res == nil {
+		return false
+	}
+	switch {
+	case res.ChatResponse != nil:
+		for _, choice := range res.ChatResponse.Choices {
+			if choice.ChatNonStreamResponseChoice != nil && choice.Message != nil &&
+				choice.Message.ChatAssistantMessage != nil && len(choice.Message.ToolCalls) > 0 {
+				return true
+			}
+			if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && len(choice.Delta.ToolCalls) > 0 {
+				return true
+			}
+		}
+	case res.ResponsesResponse != nil:
+		return responsesOutputHasToolCalls(res.ResponsesResponse.Output)
+	case res.ResponsesStreamResponse != nil:
+		if item := res.ResponsesStreamResponse.Item; item != nil && item.Type != nil && isResponsesToolCallItem(*item.Type) {
+			return true
+		}
+		if full := res.ResponsesStreamResponse.Response; full != nil {
+			return responsesOutputHasToolCalls(full.Output)
+		}
+	}
+	return false
+}
+
+func responsesOutputHasToolCalls(output []schemas.ResponsesMessage) bool {
+	for _, item := range output {
+		if item.Type != nil && isResponsesToolCallItem(*item.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAgentTurn reports whether a chat or Responses request offers tools or carries tool calls or tool
+// results in its input. A chat request also offers tools through the parameters a provider runs as
+// tools: web search options and MCP servers.
+func isAgentTurn(req *schemas.BifrostRequest) bool {
+	switch {
+	case req.ChatRequest != nil:
+		if params := req.ChatRequest.Params; params != nil &&
+			(len(params.Tools) > 0 || params.WebSearchOptions != nil || len(params.MCPServers) > 0) {
+			return true
+		}
+		for _, msg := range req.ChatRequest.Input {
+			if msg.Role == schemas.ChatMessageRoleTool ||
+				(msg.ChatAssistantMessage != nil && len(msg.ChatAssistantMessage.ToolCalls) > 0) {
+				return true
+			}
+		}
+	case req.ResponsesRequest != nil:
+		if req.ResponsesRequest.Params != nil && len(req.ResponsesRequest.Params.Tools) > 0 {
+			return true
+		}
+		for _, item := range req.ResponsesRequest.Input {
+			if item.ResponsesToolMessage != nil || (item.Type != nil && !isResponsesConversationItem(*item.Type)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isResponsesConversationItem reports whether t is an input item that carries conversation text or
+// state and no tool declaration, tool call or tool result. Every other type marks an agent turn.
+func isResponsesConversationItem(t schemas.ResponsesMessageType) bool {
+	switch t {
+	case schemas.ResponsesMessageTypeMessage,
+		schemas.ResponsesMessageTypeReasoning,
+		schemas.ResponsesMessageTypeRefusal,
+		schemas.ResponsesMessageTypeCompaction,
+		schemas.ResponsesMessageTypeItemReference,
+		schemas.ResponsesMessageTypeConfigurationUpdate:
+		return true
+	}
+	return false
+}
+
+func isResponsesToolCallItem(t schemas.ResponsesMessageType) bool {
+	switch t {
+	case schemas.ResponsesMessageTypeFunctionCall,
+		schemas.ResponsesMessageTypeCustomToolCall,
+		schemas.ResponsesMessageTypeComputerCall,
+		schemas.ResponsesMessageTypeLocalShellCall,
+		schemas.ResponsesMessageTypeShellCall,
+		schemas.ResponsesMessageTypeApplyPatchCall,
+		schemas.ResponsesMessageTypeMCPCall,
+		schemas.ResponsesMessageTypeMCPApprovalRequest:
+		return true
+	}
+	return false
 }
 
 // extractAttachmentsForCaching collects image/file URLs referenced by the
@@ -331,7 +638,7 @@ func extractChatMessageContent(msg schemas.ChatMessage) string {
 // single string, mirroring extractChatMessageContent but for the Responses API.
 func extractResponsesMessageContent(msg schemas.ResponsesMessage) string {
 	if msg.Content == nil {
-		return ""
+		return extractResponsesToolOutputText(msg)
 	}
 	if msg.Content.ContentStr != nil {
 		return *msg.Content.ContentStr
@@ -346,6 +653,34 @@ func extractResponsesMessageContent(msg schemas.ResponsesMessage) string {
 		return strings.Join(parts, " ")
 	}
 	return ""
+}
+
+// extractResponsesToolOutputText returns the text of a tool output item (function, custom, shell),
+// which carries its result in Output, not Content. Outputs with no text, such as a computer
+// screenshot, return "".
+func extractResponsesToolOutputText(msg schemas.ResponsesMessage) string {
+	if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.Output == nil {
+		return ""
+	}
+	output := msg.ResponsesToolMessage.Output
+	if output.ResponsesToolCallOutputStr != nil {
+		return *output.ResponsesToolCallOutputStr
+	}
+	var parts []string
+	for _, block := range output.ResponsesFunctionToolCallOutputBlocks {
+		if block.Text != nil {
+			parts = append(parts, *block.Text)
+		}
+	}
+	for _, shell := range output.ResponsesShellCallOutput {
+		if shell.Stdout != "" {
+			parts = append(parts, shell.Stdout)
+		}
+		if shell.Stderr != "" {
+			parts = append(parts, shell.Stderr)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // extractTextForEmbedding flattens the request input into a single string
@@ -374,7 +709,7 @@ func (plugin *Plugin) extractTextForEmbedding(state *cacheState, req *schemas.Bi
 			return "", fmt.Errorf("failed to cast request input to chat messages")
 		}
 		var textParts []string
-		for _, msg := range reqInput {
+		for _, msg := range newestMessage(reqInput) {
 			content := extractChatMessageContent(msg)
 			if content == "" {
 				continue
@@ -392,7 +727,7 @@ func (plugin *Plugin) extractTextForEmbedding(state *cacheState, req *schemas.Bi
 			return "", fmt.Errorf("failed to cast request input to responses messages")
 		}
 		var textParts []string
-		for _, msg := range reqInput {
+		for _, msg := range newestMessage(reqInput) {
 			content := extractResponsesMessageContent(msg)
 			if content == "" {
 				continue
@@ -452,16 +787,16 @@ func (plugin *Plugin) buildUnifiedMetadata(provider schemas.ModelProvider, model
 	return unifiedMetadata
 }
 
-// addNonStreamingResponse marshals the response and writes it as a single
-// cache entry. The metadata map is mutated (response + stream_chunks added)
-// — safe because the calling goroutine owns it. The ttl parameter is
-// retained for symmetry with addStreamingResponse; the actual expiry is
-// already encoded in metadata["expires_at"] by buildUnifiedMetadata.
-func (plugin *Plugin) addNonStreamingResponse(ctx context.Context, responseID string, res *schemas.BifrostResponse, embedding []float32, metadata map[string]interface{}, ttl time.Duration) error {
-	responseData, err := json.Marshal(res)
-	if err != nil {
-		return fmt.Errorf("failed to marshal response: %w", err)
-	}
+// addNonStreamingResponse writes an already-serialized response as a single
+// cache entry. The caller (PostLLMHook) marshals the response synchronously
+// before the hook returns — this function must only ever receive owned bytes,
+// never the caller's *BifrostResponse, because core mutates that object right
+// after the post-hook chain returns (issue #7233). The metadata map is
+// mutated (response + stream_chunks added) — safe because the calling
+// goroutine owns it. The ttl parameter is retained for symmetry with
+// addStreamingResponse; the actual expiry is already encoded in
+// metadata["expires_at"] by buildUnifiedMetadata.
+func (plugin *Plugin) addNonStreamingResponse(ctx context.Context, responseID string, responseData []byte, embedding []float32, metadata map[string]interface{}, ttl time.Duration) error {
 	metadata["response"] = string(responseData)
 	metadata["stream_chunks"] = []string{}
 
@@ -473,24 +808,45 @@ func (plugin *Plugin) addNonStreamingResponse(ctx context.Context, responseID st
 	return nil
 }
 
-// addStreamingResponse appends one chunk to the per-request accumulator and,
-// when the final chunk arrives, flushes the accumulated stream to the cache.
+// addStreamingResponse appends one pre-serialized chunk to the per-request
+// accumulator and reports whether the caller should flush the accumulated
+// stream (final chunk observed, and this call won the completion gate). It
+// runs synchronously inside PostLLMHook — only the flush's store write is
+// async — so the accumulator never retains the caller's response pointer
+// (issue #7233).
+//
 // Errors never reach this function: PostLLMHook returns early on bifrostErr
 // (errors are always delivered as the final chunk), so an errored stream
-// simply leaves its accumulator behind for the periodic reaper.
-func (plugin *Plugin) addStreamingResponse(ctx context.Context, requestID string, storageID string, res *schemas.BifrostResponse, embedding []float32, metadata map[string]interface{}, ttl time.Duration, isFinalChunk bool) error {
+// simply leaves its accumulator behind for the periodic reaper. A stream
+// with a chunk that failed to serialize (see failStreamAccumulator) is
+// different: it is never flushed, and its accumulator is dropped as soon as
+// the final chunk arrives.
+func (plugin *Plugin) addStreamingResponse(requestID string, storageID string, chunk *StreamChunk, embedding []float32, metadata map[string]interface{}, ttl time.Duration, isFinalChunk bool) (shouldFlush bool, err error) {
 	accumulator := plugin.getOrCreateStreamAccumulator(requestID, storageID, embedding, metadata, ttl)
 
-	chunk := &StreamChunk{
-		Timestamp: time.Now(),
-		Response:  res,
+	accumulator.mu.Lock()
+	failed := accumulator.Failed
+	if failed {
+		// Discarded chunks still count as arrivals: keep LastSeenAt moving so
+		// the reaper doesn't evict the Failed marker mid-stream, which would
+		// let the next chunk start a clean accumulator and flush a partial
+		// entry on the final chunk.
+		accumulator.LastSeenAt = chunk.Timestamp
 	}
+	accumulator.mu.Unlock()
+	if failed {
+		if isFinalChunk {
+			plugin.cleanupStreamAccumulator(requestID)
+		}
+		return false, nil
+	}
+
 	if err := plugin.addStreamChunk(requestID, chunk); err != nil {
-		return fmt.Errorf("failed to add stream chunk: %w", err)
+		return false, fmt.Errorf("failed to add stream chunk: %w", err)
 	}
 
 	if !isFinalChunk {
-		return nil
+		return false, nil
 	}
 
 	// Gate final processing so it runs exactly once even if multiple chunks
@@ -502,13 +858,7 @@ func (plugin *Plugin) addStreamingResponse(ctx context.Context, requestID string
 	}
 	accumulator.mu.Unlock()
 
-	if alreadyComplete {
-		return nil
-	}
-	if err := plugin.processAccumulatedStream(ctx, requestID); err != nil {
-		plugin.logger.Warn("Failed to process accumulated stream for request %s: %v", requestID, err)
-	}
-	return nil
+	return !alreadyComplete, nil
 }
 
 // parseStreamChunks parses stream_chunks data from the various shapes
@@ -672,25 +1022,24 @@ func (plugin *Plugin) getNormalizedInputForCaching(req *schemas.BifrostRequest) 
 	case schemas.SpeechRequest, schemas.SpeechStreamRequest:
 		return normalizeText(req.SpeechRequest.Input.Input)
 	case schemas.EmbeddingRequest:
-		input := req.EmbeddingRequest.Input
-		out := schemas.EmbeddingInput{}
-		if input.Text != nil {
-			ns := normalizeText(*input.Text)
-			out.Text = &ns
-		} else if len(input.Texts) > 0 {
-			arr := make([]string, len(input.Texts))
-			for i, t := range input.Texts {
-				arr[i] = normalizeText(t)
+		// Deep copy contents and normalize text parts; non-text parts are
+		// copied as-is so multimodal inputs participate in cache hashing.
+		src := req.EmbeddingRequest.Input
+		copiedItems := make([]schemas.EmbeddingInputItem, len(src))
+		for i, item := range src {
+			copiedContent := make(schemas.EmbeddingContent, len(item.Content))
+			for j, part := range item.Content {
+				copied := part
+				if part.Type == schemas.EmbeddingContentPartTypeText && part.Text != nil {
+					normalized := normalizeText(*part.Text)
+					copied.Text = &normalized
+				}
+				copiedContent[j] = copied
 			}
-			out.Texts = arr
-		} else if input.Embedding != nil {
-			// Numeric embeddings aren't text-normalizable but must still appear
-			// in the hash payload, so copy the slice to avoid aliasing.
-			out.Embedding = append([]int(nil), input.Embedding...)
-		} else if input.Embeddings != nil {
-			out.Embeddings = append([][]int(nil), input.Embeddings...)
+			// Per-item params change the vector, so they belong in the hash.
+			copiedItems[i] = schemas.EmbeddingInputItem{Content: copiedContent, Params: item.Params}
 		}
-		return out
+		return copiedItems
 	case schemas.TranscriptionRequest, schemas.TranscriptionStreamRequest:
 		return req.TranscriptionRequest.Input
 	case schemas.ImageGenerationRequest, schemas.ImageGenerationStreamRequest:
@@ -778,10 +1127,33 @@ func (plugin *Plugin) extractChatParametersToMetadata(params *schemas.ChatParame
 	putIfSet(metadata, "logit_bias", params.LogitBias)
 	putIfSet(metadata, "logprobs", params.LogProbs)
 	putSortedSetIfNonEmpty(metadata, "modalities", params.Modalities)
+	putIfSet(metadata, "audio", params.Audio)
+	putIfSet(metadata, "n", params.N)
+	putIfSet(metadata, "top_k", params.TopK)
 	putIfSet(metadata, "prompt_cache_key", params.PromptCacheKey)
+	putPromptCacheOptions(metadata, params.PromptCacheOptions)
 	if params.Reasoning != nil {
 		putIfSet(metadata, "reasoning_enabled", params.Reasoning.Enabled)
 		putIfSet(metadata, "reasoning_effort", params.Reasoning.Effort)
+		putIfSet(metadata, "reasoning_max_tokens", params.Reasoning.MaxTokens)
+		putIfSet(metadata, "reasoning_summary", params.Reasoning.Summary)
+		putIfSet(metadata, "reasoning_display", params.Reasoning.Display)
+		putIfSet(metadata, "reasoning_mode", params.Reasoning.Mode)
+		putIfSet(metadata, "reasoning_type", params.Reasoning.Type)
+	}
+	putIfSet(metadata, "web_search_options", params.WebSearchOptions)
+	putIfSet(metadata, "container", params.Container)
+	if len(params.MCPServers) > 0 {
+		// MCP servers are an order-insensitive set, hashed once like tools. On a
+		// marshal error the raw servers go in instead, so hashMap fails the same
+		// way and the request skips the cache rather than sharing an entry.
+		if mcpServersHash, err := hashSortedSet(params.MCPServers, func(s schemas.ChatMCPServer) string {
+			return s.Name
+		}); err != nil {
+			metadata["mcp_servers"] = params.MCPServers
+		} else if mcpServersHash != "" {
+			metadata["mcp_servers_hash"] = mcpServersHash
+		}
 	}
 	if params.ResponseFormat != nil {
 		// ResponseFormat is a struct pointer that callers expect to round-trip
@@ -794,9 +1166,7 @@ func (plugin *Plugin) extractChatParametersToMetadata(params *schemas.ChatParame
 	putIfSet(metadata, "store", params.Store)
 	putIfSet(metadata, "top_logprobs", params.TopLogProbs)
 	putIfSet(metadata, "verbosity", params.Verbosity)
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	copyExtraParams(metadata, params.ExtraParams)
 	if len(params.Tools) > 0 {
 		// Tools are an order-insensitive set; producer-side ordering (notably
 		// MCP's randomized map iteration) must not perturb the request hash.
@@ -827,16 +1197,26 @@ func (plugin *Plugin) extractResponsesParametersToMetadata(params *schemas.Respo
 	putIfSet(metadata, "max_tokens", params.MaxOutputTokens)
 	putIfSet(metadata, "parallel_tool_calls", params.ParallelToolCalls)
 	putIfSet(metadata, "background", params.Background)
-	putIfSet(metadata, "conversation", params.Conversation)
+	if params.Conversation != nil {
+		if params.Conversation.ResponsesResponseConversationStr != nil {
+			metadata["conversation"] = *params.Conversation.ResponsesResponseConversationStr
+		} else if params.Conversation.ResponsesResponseConversationStruct != nil {
+			metadata["conversation"] = params.Conversation.ResponsesResponseConversationStruct.ID
+		}
+	}
 	putSortedSetIfNonEmpty(metadata, "include", params.Include)
 	putIfSet(metadata, "instructions", params.Instructions)
 	putIfSet(metadata, "max_tool_calls", params.MaxToolCalls)
 	putIfSet(metadata, "previous_response_id", params.PreviousResponseID)
 	putIfSet(metadata, "prompt_cache_key", params.PromptCacheKey)
+	putPromptCacheOptions(metadata, params.PromptCacheOptions)
 	if params.Reasoning != nil {
 		putIfSet(metadata, "reasoning_effort", params.Reasoning.Effort)
 		putIfSet(metadata, "reasoning_max_tokens", params.Reasoning.MaxTokens)
 		putIfSet(metadata, "reasoning_summary", params.Reasoning.Summary)
+		putIfSet(metadata, "reasoning_mode", params.Reasoning.Mode)
+		putIfSet(metadata, "reasoning_context", params.Reasoning.Context)
+		putIfSet(metadata, "reasoning_type", params.Reasoning.Type)
 	}
 	putIfSet(metadata, "safety_identifier", params.SafetyIdentifier)
 	putIfSet(metadata, "service_tier", params.ServiceTier)
@@ -844,14 +1224,20 @@ func (plugin *Plugin) extractResponsesParametersToMetadata(params *schemas.Respo
 	if params.Text != nil {
 		putIfSet(metadata, "text_verbosity", params.Text.Verbosity)
 		if params.Text.Format != nil {
-			metadata["text_format_type"] = params.Text.Format.Type
+			// A JSON schema can be large, so it is marshaled once into a hash here
+			// instead of being walked again by both the params and request hashes.
+			// On a marshal error the raw format goes in instead, so hashMap fails the
+			// same way and the request skips the cache rather than sharing an entry.
+			if formatHash, err := hashExactSorted(params.Text.Format); err != nil {
+				metadata["text_format"] = params.Text.Format
+			} else {
+				metadata["text_format_hash"] = formatHash
+			}
 		}
 	}
 	putIfSet(metadata, "top_logprobs", params.TopLogProbs)
 	putIfSet(metadata, "truncation", params.Truncation)
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	copyExtraParams(metadata, params.ExtraParams)
 	if len(params.Tools) > 0 {
 		// Tools are an order-insensitive set; producer-side ordering (notably
 		// MCP's randomized map iteration) must not perturb the request hash.
@@ -884,9 +1270,7 @@ func (plugin *Plugin) extractTextCompletionParametersToMetadata(params *schemas.
 	putIfSet(metadata, "n", params.N)
 	putIfSet(metadata, "seed", params.Seed)
 	putIfSet(metadata, "suffix", params.Suffix)
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	copyExtraParams(metadata, params.ExtraParams)
 }
 
 // extractSpeechParametersToMetadata extracts Speech parameters into metadata map.
@@ -918,18 +1302,17 @@ func (plugin *Plugin) extractSpeechParametersToMetadata(params *schemas.SpeechPa
 			metadata["pronunciation_dictionary_locators_hash"] = hash
 		}
 	}
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	copyExtraParams(metadata, params.ExtraParams)
 }
 
 // extractEmbeddingParametersToMetadata extracts Embedding parameters into metadata map.
 func (plugin *Plugin) extractEmbeddingParametersToMetadata(params *schemas.EmbeddingParameters, metadata map[string]interface{}) {
 	putIfSet(metadata, "encoding_format", params.EncodingFormat)
 	putIfSet(metadata, "dimensions", params.Dimensions)
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	putIfSet(metadata, "task_type", params.TaskType)
+	putIfSet(metadata, "title", params.Title)
+	putIfSet(metadata, "auto_truncate", params.AutoTruncate)
+	copyExtraParams(metadata, params.ExtraParams)
 }
 
 // extractTranscriptionParametersToMetadata extracts Transcription parameters into metadata map.
@@ -949,9 +1332,7 @@ func (plugin *Plugin) extractTranscriptionParametersToMetadata(params *schemas.T
 			metadata["additional_formats_hash"] = hash
 		}
 	}
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	copyExtraParams(metadata, params.ExtraParams)
 }
 
 // extractImageGenerationParametersToMetadata extracts Image Generation parameters into metadata map.
@@ -976,9 +1357,7 @@ func (plugin *Plugin) extractImageGenerationParametersToMetadata(params *schemas
 	if len(params.InputImages) > 0 {
 		metadata["input_images"] = params.InputImages
 	}
-	if len(params.ExtraParams) > 0 {
-		maps.Copy(metadata, params.ExtraParams)
-	}
+	copyExtraParams(metadata, params.ExtraParams)
 }
 
 // isConversationHistoryThresholdExceeded returns true when the request's

@@ -160,14 +160,13 @@ async function createDbClient(url) {
   }
 
   // SQLite
-  let Database;
-  try { Database = require('better-sqlite3'); }
-  catch (_) {
-    console.warn('[dbverify] better-sqlite3 not found. Run: npm install in tests/e2e/api/');
+  const filePath = resolveSqlitePath(url);
+  let db;
+  try { db = openSqliteReadonly(filePath); }
+  catch (err) {
+    console.warn(`[dbverify] cannot open ${filePath} read-only (${err.message}); on Node without node:sqlite, run npm install in tests/e2e/api/`);
     return null;
   }
-  const filePath = resolveSqlitePath(url);
-  const db = new Database(filePath, { readonly: true });
   return {
     type: 'sqlite',
     query: async (sql, params) => {
@@ -176,6 +175,16 @@ async function createDbClient(url) {
     },
     close: () => { try { db.close(); } catch (_) {} },
   };
+}
+
+/** A model router response with its routing laid flat, as the model_routers row stores it. */
+function modelRouterFields(b) {
+  const routing = b.routing || {};
+  const fields = { id: b.id, name: b.name, mode: b.mode };
+  ['enabled', 'scope', 'priority', 'cel_expression'].forEach((k) => {
+    if (k in routing) fields[k] = routing[k];
+  });
+  return fields;
 }
 
 // ─── URL → Table mapping ──────────────────────────────────────────────────────
@@ -207,12 +216,15 @@ const URL_TABLE_MAP = [
     bodyId:     (b) => b && (b.id || (b.virtual_key && b.virtual_key.id)),
     bodyFields: (b) => b && (b.virtual_key || b),
   },
+  // A router's routing is stored on its own row, so its fields are compared next to the router's.
+  // The id pattern also covers /{id}/routing, /{id}/targets and /{id}/reset, which answer with the
+  // saved router.
   {
-    pattern: /\/api\/governance\/routing-rules\/([^/?#]+)/,
-    table: 'routing_rules', idParam: 1, idColumn: 'id',
-    verifyFields: ['id', 'name', 'enabled', 'provider', 'scope'],
-    bodyId:     (b) => b && (b.id || (b.rule && b.rule.id)),
-    bodyFields: (b) => b && (b.rule || b),
+    pattern: /\/api\/routing\/model-routers\/([^/?#]+)(?:\/(?:routing|targets|reset))?$/,
+    table: 'model_routers', idParam: 1, idColumn: 'id',
+    verifyFields: ['id', 'name', 'mode', 'enabled', 'scope', 'priority', 'cel_expression'],
+    bodyId:     (b) => b && b.id,
+    bodyFields: (b) => b && modelRouterFields(b),
   },
   {
     pattern: /\/api\/governance\/model-configs\/([^/?#]+)/,
@@ -289,11 +301,25 @@ const URL_TABLE_MAP = [
     bodyFields: (b) => b && (b.virtual_key || b),
   },
   {
-    pattern: /\/api\/governance\/routing-rules$/,
-    table: 'routing_rules', idParam: null, idColumn: 'id',
-    verifyFields: ['id', 'name', 'enabled', 'provider', 'scope'],
-    bodyId:     (b) => b && (b.id || (b.rule && b.rule.id)),
-    bodyFields: (b) => b && (b.rule || b),
+    pattern: /\/api\/routing\/model-routers$/,
+    table: 'model_routers', idParam: null, idColumn: 'id',
+    verifyFields: ['id', 'name', 'mode', 'enabled', 'scope', 'priority', 'cel_expression'],
+    bodyId:     (b) => b && b.id,
+    bodyFields: (b) => b && modelRouterFields(b),
+  },
+  // Serves a new router's defaults; no row backs it.
+  {
+    pattern: /\/api\/routing\/model-routers\/defaults$/,
+    skipReason: 'model router defaults are built in, not stored in DB',
+  },
+  // A router's classifier status, its warmup retry and a classify call answer without the router.
+  {
+    pattern: /\/api\/routing\/model-routers\/[^/?#]+\/status/,
+    skipReason: 'a model router status answer is not a stored router',
+  },
+  {
+    pattern: /\/api\/routing\/model-routers\/[^/?#]+\/classify$/,
+    skipReason: 'a model router classify answer is not a stored router',
   },
   {
     pattern: /\/api\/governance\/model-configs$/,
@@ -635,34 +661,15 @@ function loadDatasheet() {
 
 // Datasheet entry resolver + provider alias normalization live in the shared
 // lib so this reporter and runners/run-stream-cancellation.mjs can't drift.
-const { resolvePricingEntry } = require('../lib/pricing');
+const { resolvePricingEntry, expectedCostFromRow } = require('../lib/pricing');
+const { openSqliteReadonly } = require('../lib/sqlite-readonly');
 
-// Recompute expected base-tier cost, mirroring datasheet/cost.go computeTextCost:
-// nonCachedPrompt×input + cachedRead×cacheRead + cachedWrite×cacheCreation + completion×output.
+// Recompute the expected cost from the datasheet at the rates of the tier the
+// provider actually served (the logs row's service_tier column), mirroring
+// datasheet/cost.go computeTextCost. Shared with runners/run-stream-cancellation.mjs
+// via lib/pricing so the two recomputes cannot drift.
 function expectedCostFromDatasheet(entry, row) {
-  const input = entry.input_cost_per_token || 0;
-  const output = entry.output_cost_per_token || 0;
-  const cacheReadRate = entry.cache_read_input_token_cost || 0;
-  const cacheWriteRate = entry.cache_creation_input_token_cost || 0;
-
-  const prompt = Number(row.prompt_tokens || 0);
-  const completion = Number(row.completion_tokens || 0);
-  let cachedRead = Number(row.cached_read_tokens || 0);
-  let cachedWrite = 0;
-  if (row.token_usage) {
-    try {
-      const d = JSON.parse(row.token_usage)?.prompt_tokens_details;
-      if (d) {
-        if (cachedRead === 0 && d.cached_read_tokens) cachedRead = Number(d.cached_read_tokens);
-        if (d.cached_write_tokens) cachedWrite = Number(d.cached_write_tokens);
-      }
-    } catch (_) { /* ignore malformed usage blob */ }
-  }
-  // Clamp exactly like cost.go.
-  cachedRead = Math.min(cachedRead, prompt);
-  cachedWrite = Math.min(cachedWrite, Math.max(0, prompt - cachedRead));
-  const nonCachedPrompt = Math.max(0, prompt - cachedRead - cachedWrite);
-  return nonCachedPrompt * input + cachedRead * cacheReadRate + cachedWrite * cacheWriteRate + completion * output;
+  return expectedCostFromRow(entry, row);
 }
 
 /**
@@ -674,7 +681,7 @@ function expectedCostFromDatasheet(entry, row) {
  */
 async function verifyCostingRequest(db, reqId, name, results, silent) {
   const delays = [200, 500, 1000, 2000]; // ~3.7s total, covers async write + deferred usage
-  const sql = 'SELECT cost, prompt_tokens, completion_tokens, total_tokens, cached_read_tokens, token_usage, model, provider, status FROM logs WHERE id = $1';
+  const sql = 'SELECT cost, prompt_tokens, completion_tokens, total_tokens, cached_read_tokens, token_usage, model, provider, status, service_tier FROM logs WHERE id = $1';
   let row = null;
   for (let i = 0; i < delays.length; i++) {
     await sleep(delays[i]);
@@ -728,13 +735,14 @@ async function verifyCostingRequest(db, reqId, name, results, silent) {
       note = `INACCURATE (|logged-expected|>${tol})`;
     }
   }
-  const detail = `[Costing] status=${row.status} model=${row.provider}/${row.model} prompt=${row.prompt_tokens} completion=${row.completion_tokens} total=${tokens} logged=$${cost} expected=${expectedStr} — ${note}`;
+  const detail = `[Costing] status=${row.status} model=${row.provider}/${row.model} tier=${row.service_tier || 'default'} prompt=${row.prompt_tokens} completion=${row.completion_tokens} total=${tokens} logged=$${cost} expected=${expectedStr} — ${note}`;
   results.push({ name, result, detail });
   // Surface the actual log entry's cost next to the datasheet-computed expected
   // cost, so the comparison is visible in the run logs.
   if (!silent) {
     console.log(`[dbverify] ── cost check (${result}) ─ ${reqId}`);
     console.log(`[dbverify]     model      : ${row.provider}/${row.model}`);
+    console.log(`[dbverify]     tier       : ${row.service_tier || 'default'}    (logs DB service_tier column)`);
     console.log(`[dbverify]     tokens     : prompt=${row.prompt_tokens} completion=${row.completion_tokens} total=${tokens} cachedRead=${row.cached_read_tokens || 0}`);
     console.log(`[dbverify]     logged $   : ${cost}    (logs DB row)`);
     console.log(`[dbverify]     expected $ : ${expectedStr}    (recomputed from getbifrost.ai/datasheet)`);

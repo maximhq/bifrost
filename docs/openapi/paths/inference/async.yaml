@@ -30,12 +30,13 @@ async-chat-completions:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-text-completions:
@@ -66,12 +67,13 @@ async-text-completions:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-responses:
@@ -102,12 +104,13 @@ async-responses:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-embeddings:
@@ -137,12 +140,13 @@ async-embeddings:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-speech:
@@ -173,12 +177,13 @@ async-speech:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-transcriptions:
@@ -209,12 +214,13 @@ async-transcriptions:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-image-generation:
@@ -245,12 +251,13 @@ async-image-generation:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-image-edit:
@@ -284,12 +291,13 @@ async-image-edit:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-image-variation:
@@ -319,6 +327,8 @@ async-image-variation:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -326,7 +336,6 @@ async-image-variation:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-chat-completions-job:
@@ -362,7 +371,6 @@ async-chat-completions-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-text-completions-job:
@@ -398,7 +406,6 @@ async-text-completions-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-responses-job:
@@ -434,7 +441,6 @@ async-responses-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-embeddings-job:
@@ -470,7 +476,6 @@ async-embeddings-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-speech-job:
@@ -506,7 +511,6 @@ async-speech-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-transcriptions-job:
@@ -542,7 +546,6 @@ async-transcriptions-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-image-generation-job:
@@ -578,7 +581,6 @@ async-image-generation-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-image-edit-job:
@@ -614,7 +616,6 @@ async-image-edit-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-image-variation-job:
@@ -650,7 +651,6 @@ async-image-variation-job:
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-rerank:
@@ -680,11 +680,12 @@ async-rerank:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 async-rerank-job:
@@ -719,7 +720,6 @@ async-rerank-job:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 
@@ -741,6 +741,9 @@ components:
       description: |
         Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).
         After expiry, the job result is automatically cleaned up.
+        The value is capped at 2592000 (30 days). If the configured default
+        `client.async_job_result_ttl` is longer than 30 days, that default is the cap instead.
+        A larger value is clamped to the cap; the request is not rejected.
       schema:
         type: integer
         default: 3600

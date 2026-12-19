@@ -89,9 +89,9 @@ type BedrockBatchJobSummary struct {
 
 // BedrockBatchResultRecord represents a single result record in Bedrock batch output JSONL.
 type BedrockBatchResultRecord struct {
-	RecordID    string                 `json:"recordId"`
-	ModelOutput json.RawMessage        `json:"modelOutput,omitempty"`
-	Error       *BedrockBatchError     `json:"error,omitempty"`
+	RecordID    string             `json:"recordId"`
+	ModelOutput json.RawMessage    `json:"modelOutput,omitempty"`
+	Error       *BedrockBatchError `json:"error,omitempty"`
 }
 
 // BedrockBatchError represents an error in batch processing.
@@ -131,9 +131,11 @@ func ToBifrostBatchStatus(status string) schemas.BatchStatus {
 		return schemas.BatchStatusValidating
 	case "InProgress":
 		return schemas.BatchStatusInProgress
-	case "Completed":
+	case "Completed", "PartiallyCompleted":
+		// A PartiallyCompleted job has output for the records it ran; the
+		// records it did not reach are counted as failed (toBifrostBatchRequestCounts).
 		return schemas.BatchStatusCompleted
-	case "Failed", "PartiallyCompleted":
+	case "Failed":
 		return schemas.BatchStatusFailed
 	case "Stopping":
 		return schemas.BatchStatusCancelling
@@ -406,6 +408,23 @@ func splitJSONL(data []byte) [][]byte {
 		lines = append(lines, data[start:])
 	}
 	return lines
+}
+
+// toBifrostBatchRequestCounts converts the record counts in a job's manifest
+// to Bifrost request counts. A PartiallyCompleted job ended without reaching
+// every record, so the records it never ran count as failed and completed plus
+// failed equals the total. For any other status only errored records are failed.
+func toBifrostBatchRequestCounts(status string, manifest *BedrockBatchManifest) schemas.BatchRequestCounts {
+	completed := manifest.ProcessedRecordCount - manifest.ErrorRecordCount
+	failed := manifest.ErrorRecordCount
+	if status == "PartiallyCompleted" {
+		failed = manifest.TotalRecordCount - completed
+	}
+	return schemas.BatchRequestCounts{
+		Total:     manifest.TotalRecordCount,
+		Completed: completed,
+		Failed:    failed,
+	}
 }
 
 // BedrockVpcConfig represents VPC configuration for a batch job.

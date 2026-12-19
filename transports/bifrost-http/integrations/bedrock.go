@@ -11,7 +11,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -54,7 +54,7 @@ func createBedrockConverseRouteConfig(pathPrefix string, handlerStore lib.Handle
 			return nil, errors.New("invalid request type")
 		},
 		ResponsesResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) (interface{}, error) {
-			return bedrock.ToBedrockConverseResponse(resp)
+			return bedrock.ToBedrockConverseResponseWithContext(ctx, resp)
 		},
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return bedrock.ToBedrockError(err)
@@ -142,6 +142,9 @@ func createBedrockInvokeWithResponseStreamRouteConfig(pathPrefix string, handler
 					if err != nil {
 						return nil, fmt.Errorf("failed to convert invoke messages stream request: %w", err)
 					}
+					// Lets the Bedrock provider serve thinking requests with InvokeModel
+					// upstream, the only Bedrock API that reports thinking tokens (#7649).
+					ctx.SetValue(bedrock.BedrockContextKeyAnthropicInvokeIngress, true)
 					return &schemas.BifrostRequest{ResponsesRequest: responsesReq}, nil
 				}
 				// Prompt-based → Text Completion path (streaming)
@@ -216,9 +219,11 @@ func createBedrockInvokeRouteConfig(pathPrefix string, handlerStore lib.HandlerS
 			requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
 			switch requestType {
 			case schemas.EmbeddingRequest:
-				return &schemas.BifrostRequest{
-					EmbeddingRequest: invokeReq.ToBifrostEmbeddingRequest(ctx),
-				}, nil
+				embReq, err := invokeReq.ToBifrostEmbeddingRequest(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return &schemas.BifrostRequest{EmbeddingRequest: embReq}, nil
 
 			case schemas.ImageGenerationRequest:
 				return &schemas.BifrostRequest{
@@ -246,6 +251,9 @@ func createBedrockInvokeRouteConfig(pathPrefix string, handlerStore lib.HandlerS
 				if err != nil {
 					return nil, fmt.Errorf("failed to convert invoke messages request: %w", err)
 				}
+				// Lets the Bedrock provider serve thinking requests with InvokeModel
+				// upstream, the only Bedrock API that reports thinking tokens (#7649).
+				ctx.SetValue(bedrock.BedrockContextKeyAnthropicInvokeIngress, true)
 				return &schemas.BifrostRequest{ResponsesRequest: responsesReq}, nil
 
 			default:
@@ -325,12 +333,13 @@ func createBedrockCountTokensRouteConfig(pathPrefix string, handlerStore lib.Han
 		},
 		RequestConverter: func(ctx *schemas.BifrostContext, req interface{}) (*schemas.BifrostRequest, error) {
 			if countTokensReq, ok := req.(*bedrock.BedrockCountTokensRequest); ok {
-				if countTokensReq.Input.Converse == nil {
-					return nil, errors.New("input.converse is required for count-tokens")
-				}
-				bifrostReq, err := countTokensReq.Input.Converse.ToBifrostResponsesRequest(ctx)
+				bifrostReq, err := countTokensReq.ToBifrostResponsesRequest(ctx)
 				if err != nil {
 					return nil, fmt.Errorf("failed to convert bedrock count tokens request: %w", err)
+				}
+				if countTokensReq.Input.InvokeModel != nil {
+					// Counted with the upstream API the InvokeModel route would send it through.
+					ctx.SetValue(bedrock.BedrockContextKeyAnthropicInvokeIngress, true)
 				}
 				return &schemas.BifrostRequest{
 					CountTokensRequest: bifrostReq,
@@ -1205,11 +1214,19 @@ func bedrockPreCallback(_ lib.HandlerStore) func(ctx *fasthttp.RequestCtx, bifro
 		case *bedrock.BedrockTextCompletionRequest:
 			r.ModelID = fullModelID
 		case *bedrock.BedrockCountTokensRequest:
+			r.ModelID = fullModelID
 			if r.Input.Converse != nil {
 				r.Input.Converse.ModelID = fullModelID
 			}
 		case *bedrock.BedrockInvokeRequest:
 			r.ModelID = fullModelID
+			// InvokeModel names its guardrail through request headers; Converse has no
+			// header form, so only this request type reads them.
+			r.ApplyGuardrailHeaders(
+				string(ctx.Request.Header.Peek(bedrock.GuardrailIdentifierHeader)),
+				string(ctx.Request.Header.Peek(bedrock.GuardrailVersionHeader)),
+				string(ctx.Request.Header.Peek(bedrock.GuardrailTraceHeader)),
+			)
 		default:
 			return errors.New("invalid request type for bedrock model extraction")
 		}

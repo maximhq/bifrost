@@ -1,4 +1,5 @@
-import type { ResponsesMessage } from "@/lib/types/logs";
+import i18n from "@/lib/i18n";
+import type { ResponsesMessage, ResponsesMessageContentBlock } from "@/lib/types/logs";
 import { applyRedactionMapping } from "@/lib/utils/redaction";
 
 // Item fields the log timeline renders on its own: the role label, meta line, message text,
@@ -42,7 +43,9 @@ function summarizeQueries(value: unknown, mapping?: Record<string, string>): str
 	const queries = value.filter((query): query is string => typeof query === "string" && query.trim().length > 0);
 	if (queries.length === 0) return undefined;
 	const first = truncateSummary(queries[0], mapping);
-	return queries.length > 1 ? `${first} +${queries.length - 1} more` : first;
+	return queries.length > 1
+		? i18n.t("responsesItems.queriesMore", { ns: "common", first, count: queries.length - 1, defaultValue: "{{first}} +{{count}} more" })
+		: first;
 }
 
 // firstDetail returns the first usable string among candidate fields, truncated for display.
@@ -75,11 +78,40 @@ export function summarizeResponsesToolCall(msg: ResponsesMessage, mapping?: Reco
 		const detail =
 			summarizeQueries(action.queries, mapping) ??
 			firstDetail(
-				[action.query, action.url, action.pattern, Array.isArray(action.command) ? action.command.join(" ") : undefined, action.name],
+				[
+					action.query,
+					action.url,
+					action.pattern,
+					Array.isArray(action.command) ? action.command.join(" ") : undefined,
+					Array.isArray(action.commands) ? action.commands.join(" && ") : undefined,
+					action.name,
+				],
 				mapping,
 			);
 		const actionType = typeof action.type === "string" ? action.type : undefined;
 		return [actionType, detail].filter(Boolean).join(" · ") || undefined;
 	}
-	return summarizeQueries(item.queries, mapping) ?? firstDetail([item.server_label, item.container_id], mapping);
+	// apply_patch_call carries an `operation` instead of an `action`.
+	const operation = item.operation as Record<string, unknown> | undefined;
+	if (operation && typeof operation === "object" && !Array.isArray(operation)) {
+		const operationType = typeof operation.type === "string" ? operation.type : undefined;
+		return [operationType, firstDetail([operation.path], mapping)].filter(Boolean).join(" · ") || undefined;
+	}
+	return summarizeQueries(item.queries, mapping) ?? firstDetail([item.server_label, item.container_id, item.video_id], mapping);
+}
+
+// responsesAudioSrc returns a playable data URL for an input_audio block in either shape: the
+// flat audio_url, or the nested input_audio object. Raw PCM has no container a browser can
+// play, so it returns undefined, as does a block that only references an uploaded file.
+export function responsesAudioSrc(block: ResponsesMessageContentBlock): string | undefined {
+	if (block.type !== "input_audio") return undefined;
+	if (typeof block.audio_url === "string") {
+		const url = block.audio_url;
+		return url.startsWith("data:audio/") && !url.startsWith("data:audio/pcm") ? url : undefined;
+	}
+	const nested = block.input_audio;
+	if (!nested?.data) return undefined;
+	const format = (nested.format || "wav").toLowerCase().replace(/^audio\//, "");
+	if (format === "pcm" || format.startsWith("pcm")) return undefined;
+	return `data:audio/${format === "mp3" ? "mpeg" : format};base64,${nested.data}`;
 }

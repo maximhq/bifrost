@@ -48,20 +48,24 @@ Bifrost config can come from two sources simultaneously. Terraform variables ove
 1. **File-based**: Set `config_json_file` to a path or `config_json` to a raw JSON string.
 2. **Variable-based**: Set individual variables (`config_store`, `logs_store`, `providers_config`, `auth_config`, etc.) corresponding to top-level keys in [config.schema.json](../transports/config.schema.json).
 
-All 17 top-level config properties from the schema are supported as variables:
-`encryption_key`, `auth_config`, `client`, `framework`, `providers_config`, `governance`, `mcp`, `vector_store`, `config_store`, `logs_store`, `cluster_config`, `scim_config`, `load_balancer_config`, `guardrails_config`, `plugins`, `audit_logs`, `websocket`.
+The following 18 top-level sections of the schema are exposed as Terraform variables (the schema defines more; pass any other section through `config_json_file` or `config_json`):
+`encryption_key`, `auth_config`, `client`, `framework`, `providers_config`, `governance`, `mcp`, `vector_store`, `config_store`, `logs_store`, `cluster_config`, `scim_config`, `load_balancer_config`, `guardrails_config`, `plugins`, `audit_logs`, `websocket`, `server`.
+
+To serve Bifrost under a URL prefix, set `server = { base_path = "/bifrost" }`. Variables replace the matching top-level key of the base file, not individual fields, so if your `config.json` already has a `server` section (for example `read_buffer_size`), repeat those fields in the override alongside `base_path` or set `base_path` in the file instead. On the Kubernetes targets (EKS, GKE, AKS, generic Kubernetes) also set `ingress_path = "/bifrost"` so the ingress routes the prefix; ECS, Cloud Run and ACI ignore `ingress_path`, so route the prefix on your own load balancer or proxy there. Probes keep using `/health`.
 
 For `scim_config` with `provider = "okta"`, include `config.issuerUrl`, `config.clientId`, `config.clientSecret`, and `config.apiToken`.
 
 ## Provider Configuration
 
-You only need to configure the Terraform providers for the cloud you are deploying to. For example, deploying to AWS ECS only requires the `aws` provider -- you do not need to configure `google`, `azurerm`, or `kubernetes`.
+The root module references every cloud's resources (the unused clouds have `count = 0`), and Terraform configures every provider it references during `plan`. A plan through the root module therefore needs working credentials for AWS, Google, and Azure at the same time, even when only one cloud receives resources.
+
+To deploy to one cloud with only that cloud's credentials, call its platform module directly: `modules/bifrost/aws`, `modules/bifrost/gcp`, `modules/bifrost/azure`, or `modules/bifrost/kubernetes`. They take the resolved `config_json` string instead of the per-section variables. [`examples/aws-ecs-postgres`](examples/aws-ecs-postgres/), [`examples/gcp-cloud-run-postgres`](examples/gcp-cloud-run-postgres/) and [`examples/azure-aci-postgres`](examples/azure-aci-postgres/) show the pattern, including the config merge.
 
 See the [module README](modules/bifrost/README.md#provider-configuration) for provider configuration examples per cloud.
 
 ## Testing
 
-The module includes native Terraform tests (requires Terraform >= 1.7) that run with mocked providers -- no cloud credentials needed:
+The module includes native Terraform tests (requires Terraform >= 1.11) that run with mocked providers -- no cloud credentials needed:
 
 ```bash
 cd modules/bifrost
@@ -69,7 +73,7 @@ terraform init
 terraform test
 ```
 
-Tests cover all 7 deployment targets across 10 test files. See the [module README](modules/bifrost/README.md#testing) for details.
+Tests cover all 7 deployment targets across 13 test files. See the [module README](modules/bifrost/README.md#testing) for details.
 
 ## Directory Structure
 
@@ -88,8 +92,14 @@ terraform/
     kubernetes/                 # Generic K8s (any cluster, no cloud APIs)
   examples/
     aws-ecs/                    # Deploy on ECS Fargate
+    aws-ecs-postgres/           # ECS Fargate + RDS + ALB (the one-click AWS stack)
+    aws-eks-postgres/           # EKS + RDS + LoadBalancer Service (the one-click EKS stack)
     gcp-gke/                    # Deploy on GKE
+    gcp-cloud-run-postgres/     # Cloud Run + Cloud SQL (the one-click GCP stack)
+    gcp-gke-postgres/           # GKE + Cloud SQL private IP + LoadBalancer Service (the one-click GKE stack)
     azure-aks/                  # Deploy on AKS
+    azure-aci-postgres/         # Container Instances + Flexible Server (the one-click Azure stack)
+    azure-aks-postgres/         # AKS + Flexible Server + LoadBalancer Service (the one-click AKS stack)
     kubernetes/                 # Deploy on any K8s cluster
 ```
 
@@ -123,6 +133,11 @@ terraform apply
 | `storage_class_name` | `"standard"` | K8s StorageClass for PVC (generic K8s only) |
 | `ingress_class_name` | `"nginx"` | Ingress controller class (generic K8s only) |
 | `ingress_annotations` | `{}` | Ingress annotations (generic K8s only) |
+| `ingress_path` | `"/"` | Ingress path prefix routed to Bifrost (EKS, GKE, AKS, generic K8s); match `server.base_path` to serve under a prefix |
+| `create_database` | `false` | Provision RDS (AWS), Cloud SQL (GCP) or Flexible Server (Azure) PostgreSQL 16 and point both stores at it; every aws, gcp and azure target |
+| `generate_secrets` | `false` | Generate and inject `BIFROST_ENCRYPTION_KEY` and `BIFROST_SETUP_TOKEN`; every aws, gcp and azure target |
+| `service_type` | `"ClusterIP"` | Kubernetes Service type on EKS, GKE, AKS; `LoadBalancer` exposes a public URL in `external_url` |
+| `image_repository` | `"maximhq/bifrost"` | Image repository; set to your private registry path for Bifrost Enterprise |
 
 ## Outputs
 
@@ -130,3 +145,6 @@ terraform apply
 |--------|-------------|
 | `service_url` | URL to access Bifrost |
 | `health_check_url` | Health endpoint URL |
+| `setup_token` | Generated first-admin token (sensitive, with `generate_secrets`) |
+| `database_endpoint` | RDS `host:port`, Cloud SQL connection name or Flexible Server FQDN (with `create_database`) |
+| `external_url` | Public URL of the `LoadBalancer` Service on EKS, GKE, AKS (with `service_type = "LoadBalancer"`) |

@@ -5,7 +5,11 @@ package telemetry
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -18,10 +22,11 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/client_golang/prometheus/push"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"github.com/valyala/fasthttp"
 )
 
@@ -37,10 +42,31 @@ const (
 	mcpToolNameKey       schemas.BifrostContextKey = "bf-prom-mcp-tool-name"
 
 	// Overhead is measured across the transport hooks rather than the LLM hooks,
-	// so the window matches the OTEL root span. See recordOverhead.
-	transportStartTimeKey schemas.BifrostContextKey = "bf-prom-transport-start-time"
-	overheadLabelsKey     schemas.BifrostContextKey = "bf-prom-overhead-labels"
+	// so the window matches the OTEL root span. Holds an *overheadSlot.
+	overheadSlotKey schemas.BifrostContextKey = "bf-prom-overhead-slot"
 )
+
+// overheadSlot hands the LLM hooks' labels and held ActiveRequests slot to HTTPTransportPostHook.
+// The transport and handler run on separate BifrostContexts, so it travels as a shared pointer.
+type overheadSlot struct {
+	start   time.Time
+	capture atomic.Pointer[overheadCapture]
+	active  atomic.Pointer[schemas.RequestType]    // request type holding an ActiveRequests slot
+	owner   atomic.Pointer[schemas.BifrostContext] // root context that claimed active
+}
+
+// ownedBy reports whether root holds the slot's active field, claiming it first when claim is set.
+func (s *overheadSlot) ownedBy(root *schemas.BifrostContext, claim bool) bool {
+	if claim && s.owner.CompareAndSwap(nil, root) {
+		return true
+	}
+	return s.owner.Load() == root
+}
+
+type overheadCapture struct {
+	labels []string
+	root   *schemas.BifrostContext // request root; outlives the hook's pooled scoped context
+}
 
 // PushGatewayConfig holds the configuration for pushing metrics to a Prometheus Push Gateway.
 // This enables accurate metrics aggregation in multi-node cluster deployments where
@@ -83,13 +109,19 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		BasicAuth      *basicAuthStorage `json:"basic_auth,omitempty"`
 	}
 	type configStorage struct {
-		CustomLabels   []string            `json:"custom_labels,omitempty"`
-		MetricsEnabled *bool               `json:"metrics_enabled,omitempty"`
-		PushGateway    *pushGatewayStorage `json:"push_gateway,omitempty"`
+		CustomLabels             []string            `json:"custom_labels,omitempty"`
+		MetricsEnabled           *bool               `json:"metrics_enabled,omitempty"`
+		OverheadBreakdownEnabled *bool               `json:"overhead_breakdown_enabled,omitempty"`
+		UserLabelsEnabled        *bool               `json:"user_labels_enabled,omitempty"`
+		VirtualKeyLabelsEnabled  *bool               `json:"virtual_key_labels_enabled,omitempty"`
+		PushGateway              *pushGatewayStorage `json:"push_gateway,omitempty"`
 	}
 	storage := configStorage{
-		CustomLabels:   c.CustomLabels,
-		MetricsEnabled: c.MetricsEnabled,
+		CustomLabels:             c.CustomLabels,
+		MetricsEnabled:           c.MetricsEnabled,
+		OverheadBreakdownEnabled: c.OverheadBreakdownEnabled,
+		UserLabelsEnabled:        c.UserLabelsEnabled,
+		VirtualKeyLabelsEnabled:  c.VirtualKeyLabelsEnabled,
 	}
 	if c.PushGateway != nil {
 		pgw := &pushGatewayStorage{
@@ -164,39 +196,51 @@ type PrometheusPlugin struct {
 	HTTPRequestDuration            *prometheus.HistogramVec
 	HTTPRequestSizeBytes           *prometheus.HistogramVec
 	HTTPResponseSizeBytes          *prometheus.HistogramVec
-	UpstreamRequestsTotal          *prometheus.CounterVec
-	UpstreamLatencySeconds         *prometheus.HistogramVec
-	OverheadLatencyMicros          *prometheus.HistogramVec
-	SuccessRequestsTotal           *prometheus.CounterVec
-	ErrorRequestsTotal             *prometheus.CounterVec
-	InputTokensTotal               *prometheus.CounterVec
-	OutputTokensTotal              *prometheus.CounterVec
-	CacheHitsTotal                 *prometheus.CounterVec
-	CacheReadInputTokensTotal      *prometheus.CounterVec
-	CacheWriteInputTokensTotal     *prometheus.CounterVec
-	CacheWriteInputTokens5mTotal   *prometheus.CounterVec
-	CacheWriteInputTokens1hTotal   *prometheus.CounterVec
-	CostTotal                      *prometheus.CounterVec
+	UpstreamRequestsTotal          *groupCounter
+	UpstreamLatencySeconds         *groupHistogram
+	QueueWaitSeconds               *groupHistogram
+	OverheadLatencyMicros          *groupHistogram
+	OverheadComponentMicros        *groupHistogram
+	SuccessRequestsTotal           *groupCounter
+	ErrorRequestsTotal             *groupCounter
+	InputTokensTotal               *groupCounter
+	OutputTokensTotal              *groupCounter
+	CacheHitsTotal                 *groupCounter
+	CacheReadInputTokensTotal      *groupCounter
+	CacheWriteInputTokensTotal     *groupCounter
+	CacheWriteInputTokens5mTotal   *groupCounter
+	CacheWriteInputTokens1hTotal   *groupCounter
+	CostTotal                      *groupCounter
 	RoutingEmbeddingRequestsTotal  *prometheus.CounterVec
 	RoutingEmbeddingCostTotal      *prometheus.CounterVec
 	RoutingLLMRequestsTotal        *prometheus.CounterVec
 	RoutingLLMCostTotal            *prometheus.CounterVec
-	StreamInterTokenLatencySeconds *prometheus.HistogramVec
-	StreamFirstTokenLatencySeconds *prometheus.HistogramVec
-	RequestRetries                 *prometheus.HistogramVec
+	StreamInterTokenLatencySeconds *groupHistogram
+	StreamFirstTokenLatencySeconds *groupHistogram
+	RequestRetries                 *groupHistogram
 	KeyRotationEventsTotal         *prometheus.CounterVec
 	ActiveRequests                 *prometheus.GaugeVec
 	ProviderKeyUp                  *prometheus.GaugeVec
-	MCPToolDuration                *prometheus.HistogramVec
+	MCPToolDuration                *groupHistogram
+	A2AOperationDuration           *groupHistogram
+	RelayOperationDuration         *groupHistogram
+	RelayUpstreamDuration          *groupHistogram
+	RelayOverheadLatency           *groupHistogram
+	RelayCostTotal                 *groupCounter
+	a2aLabels                      []string // labels on the A2A metric
+	relayLabels                    []string // labels on the relay metrics, before the custom ones
+	relayCustomLabels              []string // custom labels on the relay metrics, after the relay labels
 	customLabels                   []string
 
 	defaultHTTPLabels    []string
 	defaultBifrostLabels []string
 	defaultMCPLabels     []string
+	bifrostLabelNames    []string // default then custom labels, read by every request
+	mcpLabelNames        []string // MCP then custom labels, read by every tool call
 
 	// Push gateway fields
 	pushConfig *PushGatewayConfig
-	pusher     *push.Pusher
+	pushTarget *pushTarget
 	pushCtx    context.Context
 	pushCancel context.CancelFunc
 	pushWg     sync.WaitGroup
@@ -205,6 +249,24 @@ type PrometheusPlugin struct {
 
 	// MetricsEnabled gates the /metrics scrape endpoint.
 	metricsEnabled atomic.Bool
+
+	// gates bifrost_overhead_component_microseconds. Off by default.
+	overheadBreakdownEnabled atomic.Bool
+	userLabelsEnabled        atomic.Bool
+	// PostLLMHook-resolved labels handed to Inject, keyed by trace ID (values are
+	// *pendingOverheadEntry). Inject drains them; sweepPendingOverheadLabels bounds it.
+	pendingOverheadLabels sync.Map
+	overheadSweepTicker   *time.Ticker
+	overheadSweepStop     chan struct{}
+	overheadSweepWG       sync.WaitGroup
+	overheadSweepOnce     sync.Once // Cleanup runs once; the plugin is registered under multiple types
+
+	scrapeFamilies []scrapeFamily // the plugin's metrics by name; nil when Config.Registry was supplied
+}
+
+type pendingOverheadEntry struct {
+	labels    []string
+	createdAt time.Time // for the sweeper's staleness check
 }
 
 type Config struct {
@@ -213,6 +275,15 @@ type Config struct {
 	PushGateway  *PushGatewayConfig `json:"push_gateway"`
 	// MetricsEnabled controls whether the /metrics scrape endpoint is served.
 	MetricsEnabled *bool `json:"metrics_enabled,omitempty"`
+	// Exports bifrost_overhead_component_microseconds. Off by default. Needs tracing on
+	// (the breakdown comes from completed trace spans).
+	OverheadBreakdownEnabled *bool `json:"overhead_breakdown_enabled,omitempty"`
+	// Adds user_id and user_name labels. Off by default: unbounded values
+	// multiply series, and Prometheus cannot drop a label afterwards.
+	UserLabelsEnabled *bool `json:"user_labels_enabled,omitempty"`
+	// Adds virtual_key_id and virtual_key_name labels. Off by default: series
+	// then grow with the number of virtual keys.
+	VirtualKeyLabelsEnabled *bool `json:"virtual_key_labels_enabled,omitempty"`
 }
 
 // Keep in sync with plugins/otel/metrics.go's identical arrays so the Prometheus
@@ -224,6 +295,15 @@ var (
 	upstreamLatencyBuckets = []float64{
 		.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5,
 		10, 15, 30, 45, 60, 90, 120, 180, 300, 600, 900,
+	}
+
+	// queueWaitBuckets: time a request waits for a provider worker. Healthy is
+	// microseconds to a few milliseconds, saturation is seconds, and the top end is
+	// the default 300s request timeout, so the fine low buckets that upstreamLatencyBuckets
+	// lacks are what separate "idle" from "starting to queue".
+	queueWaitBuckets = []float64{
+		.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1,
+		.25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300,
 	}
 
 	// overheadLatencyBuckets: Bifrost's own processing cost, i.e. total minus time
@@ -261,38 +341,43 @@ var (
 )
 
 // Init creates a new PrometheusPlugin with initialized metrics.
-// defaultBifrostLabelNames is the canonical set of Prometheus labels attached to
-// bifrost.* metrics. It is a package var (not an Init local) so the connector-
-// parity conformance test can assert it against the shared enrichment registry
-// (core/schemas). Metric-tier dimensions only — no high-cardinality (user, arrays).
-var defaultBifrostLabelNames = []string{
-	"provider",
-	"model",
-	"alias",
-	"method",
-	"virtual_key_id",
-	"virtual_key_name",
-	"routing_engine_used",
-	"routing_rule_id",
-	"routing_rule_name",
-	"complexity_tier",
-	"complexity_mechanism",
-	"selected_key_id",
-	"selected_key_name",
-	"fallback_index",
-	"team_id",
-	"team_name",
-	"customer_id",
-	"customer_name",
-	"business_unit_id",
-	"business_unit_name",
-	"project_id",
-	"project_name",
-}
+// userLabelNames are the unbounded dimensions, added when user_labels_enabled is
+// set. Derived, so promoting a dimension to that tier needs no edit here.
+var userLabelNames = func() []string {
+	safe := map[string]bool{}
+	for _, n := range schemas.MetricSafeEnrichmentDimNames() {
+		safe[n] = true
+	}
+	var out []string
+	for _, n := range schemas.HighCardinalityMetricEnrichmentDimNames() {
+		if !safe[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
+// defaultBifrostLabelNames is derived from schemas.EnrichmentDims, not hand-listed
+// — the registry used to be advisory and each connector kept its own copy, which
+// is how Splunk fell 2 dimensions behind. Bounded dimensions only; the unbounded
+// ones are opt-in via user_labels_enabled.
+var defaultBifrostLabelNames = schemas.MetricSafeEnrichmentDimNames()
+
+// perKeyLabelNames are the labels whose values are close to unique per label set, which a
+// metric group stores apart from the values many label sets share.
+var perKeyLabelNames = append(append([]string(nil), virtualKeyLabelNames...), userLabelNames...)
+
+// virtualKeyLabelNames are the labels added when virtual_key_labels_enabled is set.
+var virtualKeyLabelNames = []string{"virtual_key_id", "virtual_key_name"}
 
 // defaultMCPLabelNames is the label set for bifrost_mcp_* metrics: the MCP semconv
 // dimensions available in the hook plus the governance identity. No network_transport
 // (core stamps it on the span, not context) and no provider/model.
+// perMetricLabelNames are the labels that individual bifrost_* metrics add on top of
+// the default set. A custom label repeating one of these makes Prometheus reject the
+// descriptor, so Init drops them like any other reserved name.
+var perMetricLabelNames = []string{"is_success", "status_code", "error_type", "cache_type"}
+
 var defaultMCPLabelNames = []string{
 	"mcp_client",
 	"mcp_tool_name",
@@ -323,7 +408,13 @@ const (
 	routingEmbeddingPhaseWarmup  = "warmup"
 )
 
-func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger schemas.Logger) (*PrometheusPlugin, error) {
+func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger schemas.Logger) (promPlugin *PrometheusPlugin, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			promPlugin, err = nil, fmt.Errorf("metric registration failed: %v", r)
+		}
+	}()
+
 	if config == nil {
 		return nil, fmt.Errorf("config is required")
 	}
@@ -354,19 +445,39 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 
 	defaultHTTPLabels := []string{"path", "method", "status"}
 	defaultBifrostLabels := append([]string(nil), defaultBifrostLabelNames...)
-
-	var filteredCustomLabels []string
-	if len(config.CustomLabels) > 0 {
-		for _, label := range config.CustomLabels {
-			if !containsLabel(defaultBifrostLabels, label) && !containsLabel(defaultHTTPLabels, label) && !containsLabel(defaultMCPLabelNames, label) {
-				filteredCustomLabels = append(filteredCustomLabels, label)
-			} else {
-				logger.Info("custom label %s is already a default label, it will be ignored", label)
-			}
-		}
+	mcpLabelNames, a2aLabels, relayLabelNames := defaultMCPLabelNames, a2aMetricLabelNames, relayMetricLabelNames
+	if config.VirtualKeyLabelsEnabled != nil && *config.VirtualKeyLabelsEnabled {
+		logger.Warn("telemetry plugin: virtual_key_labels_enabled multiplies metric series by virtual key count; monitor Prometheus memory")
+	} else {
+		defaultBifrostLabels = withoutLabels(defaultBifrostLabels, virtualKeyLabelNames)
+		mcpLabelNames = withoutLabels(mcpLabelNames, virtualKeyLabelNames)
+		a2aLabels = withoutLabels(a2aLabels, virtualKeyLabelNames)
+		relayLabelNames = withoutLabels(relayLabelNames, virtualKeyLabelNames)
+	}
+	userLabelsEnabled := config.UserLabelsEnabled != nil && *config.UserLabelsEnabled
+	if userLabelsEnabled {
+		defaultBifrostLabels = append(defaultBifrostLabels, userLabelNames...)
+		logger.Warn("telemetry plugin: user_labels_enabled multiplies metric series by end-user count; monitor Prometheus memory")
 	}
 
-	factory := promauto.With(registry)
+	filteredCustomLabels, ignoredCustomLabels := schemas.FilterCustomLabels(config.CustomLabels, defaultBifrostLabels, virtualKeyLabelNames, defaultHTTPLabels, defaultMCPLabelNames, perMetricLabelNames)
+	for _, label := range ignoredCustomLabels {
+		logger.Info("custom label %s is already a default label, it will be ignored", label)
+	}
+
+	// bifrostLabels returns a freshly allocated base+extra+custom label set. Fresh
+	// every call: appending to a shared base writes into its spare capacity, so two
+	// metrics built from it would overwrite each other's names.
+	bifrostLabels := func(extra ...string) []string {
+		out := make([]string, 0, len(defaultBifrostLabels)+len(extra)+len(filteredCustomLabels))
+		out = append(out, defaultBifrostLabels...)
+		out = append(out, extra...)
+		return append(out, filteredCustomLabels...)
+	}
+
+	factory := newMetricFactory(registry)
+	// The bifrost_* metrics share one label list, so they share one record per label set.
+	bifrostGroup := newMetricGroup(bifrostLabels(), len(defaultBifrostLabels), perKeyLabelNames...)
 
 	httpRequestsTotal := factory.NewCounterVec(
 		prometheus.CounterOpts{
@@ -407,116 +518,50 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	)
 
 	// Bifrost Upstream Metrics
-	bifrostUpstreamRequestsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_upstream_requests_total",
-			Help: "Total number of requests forwarded to upstream providers by Bifrost.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostUpstreamRequestsTotal := factory.GroupCounter(bifrostGroup, "bifrost_upstream_requests_total", "Total number of requests forwarded to upstream providers by Bifrost.")
 
-	bifrostUpstreamLatencySeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_upstream_latency_seconds",
-			Help:    "Latency of requests forwarded to upstream providers by Bifrost.",
-			Buckets: upstreamLatencyBuckets, // Extended range for AI model inference times
-		},
-		append(append(defaultBifrostLabels, "is_success"), filteredCustomLabels...),
-	)
+	bifrostUpstreamLatencySeconds := factory.GroupHistogram(bifrostGroup, "bifrost_upstream_latency_seconds", "Time one attempt spent in outbound HTTP calls and in reading the provider's stream, in seconds, retries included. Media URL fetches made for the request count too. Excludes provider queue wait (see bifrost_provider_queue_wait_seconds), retry backoff, key selection, plugin hooks and cost calculation. Not observed for an attempt that made no such call. WebSocket and realtime turns, which skip the provider queue, are timed from the pre-hook to the post-hook.", upstreamLatencyBuckets, "is_success")
+
+	// Labelled without is_success: the wait ends before the provider answers, so it
+	// cannot depend on the outcome.
+	bifrostQueueWaitSeconds := factory.GroupHistogram(bifrostGroup, "bifrost_provider_queue_wait_seconds", "Time one attempt waited for a provider worker, in seconds: from the start of its enqueue (which blocks while the provider queue is full) until a worker took it. Not observed for an attempt that never reached a worker.", queueWaitBuckets)
 
 	// Labelled without is_success: unlike upstream latency, overhead is dominated by
 	// payload marshalling and is not expected to differ between success and failure,
 	// and a failed request often has no response to marshal at all.
-	bifrostOverheadLatencyMicros := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_overhead_latency_microseconds",
-			Help:    "Latency added by Bifrost itself, in microseconds: total request time minus time blocked on upstream providers.",
-			Buckets: overheadLatencyBuckets,
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostOverheadLatencyMicros := factory.GroupHistogram(bifrostGroup, "bifrost_overhead_latency_microseconds", "Latency added by Bifrost itself, in microseconds: total request time minus time blocked on upstream providers.", overheadLatencyBuckets)
 
-	bifrostSuccessRequestsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_success_requests_total",
-			Help: "Total number of successful requests forwarded to upstream providers by Bifrost.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	// Same overhead as above, split by overhead_component (the UI's categories; see
+	// framework/overhead). Same base labels + buckets, so the components sum to
+	// bifrost_overhead_latency_microseconds per label set. Observed only when enabled
+	// and the request is traced.
+	bifrostOverheadComponentMicros := factory.GroupHistogram(bifrostGroup, "bifrost_overhead_component_microseconds", "Bifrost overhead latency broken down by internal component (overhead_component label), in microseconds. Off by default; enable with overhead_breakdown_enabled. Requires tracing to be active.", overheadLatencyBuckets, "overhead_component")
 
-	bifrostErrorRequestsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_error_requests_total",
-			Help: "Total number of error requests forwarded to upstream providers by Bifrost.",
-		},
-		append(append(defaultBifrostLabels, "status_code"), filteredCustomLabels...),
-	)
+	bifrostSuccessRequestsTotal := factory.GroupCounter(bifrostGroup, "bifrost_success_requests_total", "Total number of successful requests forwarded to upstream providers by Bifrost.")
 
-	bifrostInputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_input_tokens_total",
-			Help: "Total number of input tokens forwarded to upstream providers by Bifrost.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	// status_code is the status the failure resolves to, not always the wire status:
+	// an error sent inside a committed stream reached the caller as a 200.
+	// Cardinality is bounded: error_type is near-determined by status_code for
+	// upstream failures, so it splits few series that were not already split.
+	bifrostErrorRequestsTotal := factory.GroupCounter(bifrostGroup, "bifrost_error_requests_total", "Total number of failed requests, by effective status_code and normalized error_type.", "status_code", "error_type")
 
-	bifrostOutputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_output_tokens_total",
-			Help: "Total number of output tokens forwarded to upstream providers by Bifrost.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostInputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_input_tokens_total", "Total number of input tokens forwarded to upstream providers by Bifrost.")
 
-	bifrostCacheHitsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_hits_total",
-			Help: "Total number of cache hits forwarded to upstream providers by Bifrost, separated by cache type (direct/semantic).",
-		},
-		append(append(defaultBifrostLabels, "cache_type"), filteredCustomLabels...),
-	)
+	bifrostOutputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_output_tokens_total", "Total number of output tokens forwarded to upstream providers by Bifrost.")
+
+	bifrostCacheHitsTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_hits_total", "Total number of cache hits forwarded to upstream providers by Bifrost, separated by cache type (direct/semantic).", "cache_type")
 
 	// Provider-side prompt cache tokens (Anthropic/OpenAI/Gemini prompt caching). Distinct
 	// from bifrost_cache_hits_total, which counts Bifrost's own semantic-cache hits.
-	bifrostCacheReadInputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_read_input_tokens_total",
-			Help: "Total provider-side prompt-cache read (cached) input tokens. Billed at a reduced rate by the provider.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostCacheReadInputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_read_input_tokens_total", "Total provider-side prompt-cache read (cached) input tokens. Billed at a reduced rate by the provider.")
 
-	bifrostCacheWriteInputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_write_input_tokens_total",
-			Help: "Total provider-side prompt-cache creation (write) input tokens.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostCacheWriteInputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_write_input_tokens_total", "Total provider-side prompt-cache creation (write) input tokens.")
 
-	bifrostCacheWriteInputTokens5mTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_write_input_tokens_5m_total",
-			Help: "Provider-side prompt-cache write input tokens with a 5-minute TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostCacheWriteInputTokens5mTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_write_input_tokens_5m_total", "Provider-side prompt-cache write input tokens with a 5-minute TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.")
 
-	bifrostCacheWriteInputTokens1hTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_write_input_tokens_1h_total",
-			Help: "Provider-side prompt-cache write input tokens with a 1-hour TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostCacheWriteInputTokens1hTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_write_input_tokens_1h_total", "Provider-side prompt-cache write input tokens with a 1-hour TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.")
 
-	bifrostCostTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cost_total",
-			Help: "Total cost in USD for requests to upstream providers.",
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostCostTotal := factory.GroupCounter(bifrostGroup, "bifrost_cost_total", "Total cost in USD for requests to upstream providers.")
 
 	// Routing-classification overhead (semantic complexity router embeddings).
 	// Standalone label set on purpose: these count Bifrost's own routing
@@ -562,32 +607,11 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		[]string{"provider", "model"},
 	)
 
-	bifrostStreamInterTokenLatencySeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_stream_inter_token_latency_seconds",
-			Help:    "Latency of the intermediate tokens of a stream response.",
-			Buckets: interTokenLatencyBuckets,
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostStreamInterTokenLatencySeconds := factory.GroupHistogram(bifrostGroup, "bifrost_stream_inter_token_latency_seconds", "Latency of the intermediate tokens of a stream response.", interTokenLatencyBuckets)
 
-	bifrostStreamFirstTokenLatencySeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_stream_first_token_latency_seconds",
-			Help:    "Latency of the first token of a stream response.",
-			Buckets: firstTokenLatencyBuckets,
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostStreamFirstTokenLatencySeconds := factory.GroupHistogram(bifrostGroup, "bifrost_stream_first_token_latency_seconds", "Latency of the first token of a stream response.", firstTokenLatencyBuckets)
 
-	bifrostRequestRetries := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_request_retries",
-			Help:    "Number of retries used per request (observed once per request).",
-			Buckets: []float64{0, 1, 2, 3, 5, 10},
-		},
-		append(defaultBifrostLabels, filteredCustomLabels...),
-	)
+	bifrostRequestRetries := factory.GroupHistogram(bifrostGroup, "bifrost_request_retries", "Number of retries used per request (observed once per request).", []float64{0, 1, 2, 3, 5, 10})
 
 	// bifrostKeyRotationEventsTotal counts key-swap events from the attempt trail.
 	// One observation is emitted only when a failed attempt triggered rotation to a different key
@@ -597,7 +621,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	bifrostKeyRotationEventsTotal := factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "bifrost_key_rotation_events_total",
-			Help: "Number of key rotations, broken down by provider, key, and failure reason. One increment per per-key failure (rate-limit/auth/billing/permission) that triggered a switch to a different key on the next retry.",
+			Help: "Number of key rotations, broken down by provider, key, and failure reason. One increment per per-key failure (rate limit, rejected credential, exhausted quota, model access, retired model, region block) that triggered a switch to a different key on the next retry.",
 		},
 		[]string{"provider", "requested_model", "key_id", "key_name", "fail_reason"},
 	)
@@ -620,15 +644,51 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 
 	// Mirrors the OTel semconv metric mcp.client.operation.duration. _count gives
 	// tool-call volume and error_type the error rate, so no separate MCP counters.
-	defaultMCPLabels := append([]string(nil), defaultMCPLabelNames...)
-	bifrostMCPToolDuration := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_mcp_client_operation_duration_seconds",
-			Help:    "Duration of an MCP tool call as observed by Bifrost (the MCP client).",
-			Buckets: mcpOperationDurationBuckets,
-		},
-		append(defaultMCPLabels, filteredCustomLabels...),
+	defaultMCPLabels := append([]string(nil), mcpLabelNames...)
+	mcpLabels := append(append([]string(nil), defaultMCPLabels...), filteredCustomLabels...)
+	mcpGroup := newMetricGroup(mcpLabels, len(mcpLabels), perKeyLabelNames...)
+	bifrostMCPToolDuration := factory.GroupHistogram(mcpGroup,
+		"bifrost_mcp_client_operation_duration_seconds",
+		"Duration of an MCP tool call as observed by Bifrost (the MCP client).",
+		mcpOperationDurationBuckets,
 	)
+
+	a2aGroup := newMetricGroup(a2aLabels, len(a2aLabels), perKeyLabelNames...)
+	a2aDuration := factory.GroupHistogram(a2aGroup,
+		"bifrost_a2a_client_operation_duration_seconds",
+		"Duration of an A2A operation as observed by Bifrost.",
+		mcpOperationDurationBuckets,
+	)
+
+	// Relay calls are plain HTTP round trips; _count gives volume and error_type the error rate.
+	// They carry the custom labels (x-bf-dim-* dimensions) as the LLM metrics do, except one that
+	// would repeat a relay label.
+	var relayCustomLabels []string
+	for _, label := range filteredCustomLabels {
+		if !schemas.MetricLabelIn(relayMetricLabelNames, label) {
+			relayCustomLabels = append(relayCustomLabels, label)
+		}
+	}
+	relayLabels := append(append(make([]string, 0, len(relayLabelNames)+len(relayCustomLabels)), relayLabelNames...), relayCustomLabels...)
+	// The relay latency metrics use the LLM latency buckets, as a passthrough call's metrics do, so a
+	// long stream (a speech or a report) is not folded into a 300s top bucket.
+	relayGroup := newMetricGroup(relayLabels, len(relayLabels), perKeyLabelNames...)
+	relayDuration := factory.GroupHistogram(relayGroup,
+		"bifrost_relay_operation_duration_seconds",
+		"Duration of a relay call to a non-LLM upstream API as observed by Bifrost, from the gateway to the end of the reply.",
+		upstreamLatencyBuckets,
+	)
+	relayUpstreamDuration := factory.GroupHistogram(relayGroup,
+		"bifrost_relay_upstream_socket_duration_seconds",
+		"Time a relay call spent blocked on its upstream API's socket (the upstream half of the overhead split).",
+		upstreamLatencyBuckets,
+	)
+	relayOverhead := factory.GroupHistogram(relayGroup,
+		"bifrost_relay_overhead_latency_microseconds",
+		"Latency Bifrost added to a relay call, in microseconds: total call time minus time blocked on the upstream, as bifrost_overhead_latency_microseconds measures it for LLM calls.",
+		overheadLatencyBuckets,
+	)
+	relayCost := factory.GroupCounter(relayGroup, "bifrost_relay_cost_total", "USD charged for relay calls.")
 
 	plugin := &PrometheusPlugin{
 		logger:                         logger,
@@ -643,7 +703,9 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		HTTPResponseSizeBytes:          httpResponseSizeBytes,
 		UpstreamRequestsTotal:          bifrostUpstreamRequestsTotal,
 		UpstreamLatencySeconds:         bifrostUpstreamLatencySeconds,
+		QueueWaitSeconds:               bifrostQueueWaitSeconds,
 		OverheadLatencyMicros:          bifrostOverheadLatencyMicros,
+		OverheadComponentMicros:        bifrostOverheadComponentMicros,
 		SuccessRequestsTotal:           bifrostSuccessRequestsTotal,
 		ErrorRequestsTotal:             bifrostErrorRequestsTotal,
 		InputTokensTotal:               bifrostInputTokensTotal,
@@ -665,10 +727,20 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		ActiveRequests:                 bifrostActiveRequests,
 		ProviderKeyUp:                  bifrostProviderKeyUp,
 		MCPToolDuration:                bifrostMCPToolDuration,
+		A2AOperationDuration:           a2aDuration,
+		RelayOperationDuration:         relayDuration,
+		RelayUpstreamDuration:          relayUpstreamDuration,
+		RelayOverheadLatency:           relayOverhead,
+		RelayCostTotal:                 relayCost,
+		a2aLabels:                      a2aLabels,
+		relayLabels:                    relayLabelNames,
+		relayCustomLabels:              relayCustomLabels,
 		customLabels:                   filteredCustomLabels,
 		defaultHTTPLabels:              defaultHTTPLabels,
 		defaultBifrostLabels:           defaultBifrostLabels,
 		defaultMCPLabels:               defaultMCPLabels,
+		bifrostLabelNames:              bifrostLabels(),
+		mcpLabelNames:                  mcpLabels,
 	}
 
 	// Default /metrics scraping to on when the config omits the field — preserves
@@ -678,6 +750,25 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		metricsEnabled = *config.MetricsEnabled
 	}
 	plugin.metricsEnabled.Store(metricsEnabled)
+
+	// A caller's registry may hold collectors the plugin does not know, so it is gathered whole.
+	if config.Registry == nil {
+		plugin.scrapeFamilies = factory.sorted()
+	}
+
+	// Opt-in: the per-component histogram multiplies overhead cardinality by component count.
+	if config.OverheadBreakdownEnabled != nil {
+		plugin.overheadBreakdownEnabled.Store(*config.OverheadBreakdownEnabled)
+	}
+	// Must match the label set built above, or Prometheus rejects every observation.
+	plugin.userLabelsEnabled.Store(userLabelsEnabled)
+	// Sweep the label handoff only when the breakdown is on (otherwise the map stays empty).
+	if plugin.overheadBreakdownEnabled.Load() {
+		plugin.overheadSweepStop = make(chan struct{})
+		plugin.overheadSweepTicker = time.NewTicker(time.Minute)
+		plugin.overheadSweepWG.Add(1)
+		go plugin.sweepPendingOverheadLabels()
+	}
 
 	// Start push gateway if configured
 	if config.PushGateway != nil && config.PushGateway.Enabled && config.PushGateway.PushGatewayURL.IsSet() {
@@ -693,6 +784,17 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 // metrics on this instance. Safe to call from request-handling goroutines.
 func (p *PrometheusPlugin) IsMetricsEnabled() bool {
 	return p.metricsEnabled.Load()
+}
+
+// IsOverheadBreakdownEnabled reports whether bifrost_overhead_component_microseconds is observed.
+func (p *PrometheusPlugin) IsOverheadBreakdownEnabled() bool {
+	return p.overheadBreakdownEnabled.Load()
+}
+
+// ConsumesOverheadSpans opts into the internal breakdown spans (schemas.OverheadSpanConsumer)
+// when enabled, so Inject can decompose overhead. When off, we take the stripped trace.
+func (p *PrometheusPlugin) ConsumesOverheadSpans() bool {
+	return p.overheadBreakdownEnabled.Load()
 }
 
 func (p *PrometheusPlugin) GetRegistry() *prometheus.Registry {
@@ -761,7 +863,7 @@ func (*PrometheusPlugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *
 // HTTPTransportPreHook stamps the start of the transport window used to measure
 // Bifrost's overhead. See HTTPTransportPostHook.
 func (p *PrometheusPlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
-	ctx.SetValue(transportStartTimeKey, time.Now())
+	ctx.SetValue(overheadSlotKey, &overheadSlot{start: time.Now()})
 	return nil, nil
 }
 
@@ -777,25 +879,98 @@ func (p *PrometheusPlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req
 // Running here also makes the observation once-per-request rather than
 // once-per-attempt, so a retried request no longer contributes several times.
 func (p *PrometheusPlugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest, resp *schemas.HTTPResponse) error {
-	start, ok := ctx.Value(transportStartTimeKey).(time.Time)
+	// Once-per-HTTP-request safety net for ActiveRequests, in case no LLM post hook
+	// ended the request. This runs after a stream drains.
+	slot, ok := ctx.Value(overheadSlotKey).(*overheadSlot)
 	if !ok {
+		p.releaseActiveRequest(ctx)
 		return nil
 	}
-	p.recordOverhead(ctx, time.Since(start))
+	if held := slot.active.Swap(nil); held != nil {
+		p.ActiveRequests.WithLabelValues(string(*held)).Dec()
+	}
+	// Nil when no LLM hook completed; !ok when upstream was never measured, since the full duration would be wrong.
+	c := slot.capture.Load()
+	if c == nil || len(c.labels) == 0 {
+		return nil
+	}
+	if overhead, ok := schemas.CalculateOverhead(c.root, time.Since(slot.start)); ok {
+		p.observeOverhead(c.labels, overhead)
+	}
 	return nil
 }
 
-// recordOverhead observes total-minus-upstream against the labels the LLM hook
-// resolved. Silent when either is missing: no accumulator means upstream was
-// never measured, and reporting the full duration as overhead would be wrong.
-func (p *PrometheusPlugin) recordOverhead(ctx *schemas.BifrostContext, total time.Duration) {
-	labels, ok := ctx.Value(overheadLabelsKey).([]string)
-	if !ok || len(labels) == 0 {
-		return
+// observeOverhead records one overhead sample, clamped at zero like schemas.CalculateOverhead.
+func (p *PrometheusPlugin) observeOverhead(labels []string, overhead time.Duration) {
+	if overhead < 0 {
+		overhead = 0
 	}
-	if overhead, ok := schemas.CalculateOverhead(ctx, total); ok {
-		p.OverheadLatencyMicros.WithLabelValues(labels...).Observe(float64(overhead) / float64(time.Microsecond))
+	p.OverheadLatencyMicros.WithLabelValues(labels...).Observe(float64(overhead) / float64(time.Microsecond))
+}
+
+// Inject (schemas.ObservabilityPlugin) records the per-component overhead histogram from
+// the completed trace, using labels PostLLMHook stashed in pendingOverheadLabels (so it
+// shares the scalar metric's labels plus overhead_component). The breakdown needs the
+// finalized span tree, which only exists here; the scalar overhead is recorded in HTTPTransportPostHook.
+func (p *PrometheusPlugin) Inject(_ context.Context, trace *schemas.Trace) error {
+	if trace == nil {
+		return nil
 	}
+	p.recordA2AMetrics(trace)
+	p.recordRelayMetrics(trace)
+	// Always drain the handoff entry so a toggle flip mid-request can't leak it.
+	joinKey := trace.InternalID
+	if joinKey == "" {
+		joinKey = trace.TraceID
+	}
+	labelsVal, ok := p.pendingOverheadLabels.LoadAndDelete(joinKey)
+	if !ok || !p.overheadBreakdownEnabled.Load() {
+		return nil
+	}
+	entry, ok := labelsVal.(*pendingOverheadEntry)
+	if !ok || len(entry.labels) == 0 {
+		return nil
+	}
+	baseLabels := entry.labels
+	components := overhead.ComputeForMetrics(trace)
+	if len(components) == 0 {
+		return nil
+	}
+	for component, micros := range components {
+		labels := spliceLabelValues(baseLabels, len(p.defaultBifrostLabels), component)
+		p.OverheadComponentMicros.WithLabelValues(labels...).Observe(micros)
+	}
+	return nil
+}
+
+// Compile-time check that PrometheusPlugin implements ObservabilityPlugin, so
+// CollectObservabilityPlugins picks it up and the tracer delivers completed traces.
+var _ schemas.ObservabilityPlugin = (*PrometheusPlugin)(nil)
+
+// sweepPendingOverheadLabels evicts entries Inject never drained (the tracer drops a trace
+// when this plugin's inject semaphore is saturated), which would otherwise grow the map unbounded.
+func (p *PrometheusPlugin) sweepPendingOverheadLabels() {
+	defer p.overheadSweepWG.Done()
+	const ttl = 5 * time.Minute
+	for {
+		select {
+		case <-p.overheadSweepTicker.C:
+			cutoff := time.Now().Add(-ttl)
+			p.pendingOverheadLabels.Range(func(k, v any) bool {
+				if e, ok := v.(*pendingOverheadEntry); ok && e.createdAt.Before(cutoff) {
+					p.pendingOverheadLabels.Delete(k)
+				}
+				return true
+			})
+		case <-p.overheadSweepStop:
+			return
+		}
+	}
+}
+
+// HTTPTransportResponseHeadersHook leaves response headers unchanged.
+func (p *PrometheusPlugin) HTTPTransportResponseHeadersHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponseMetadata) error {
+	return nil
 }
 
 // HTTPTransportStreamChunkHook passes through streaming chunks unchanged
@@ -830,12 +1005,64 @@ func (p *PrometheusPlugin) ObserveWarmupRoutingEmbedding(provider, model string,
 }
 
 // PreLLMHook records the start time of the request in the context.
-// This time is used later in PostLLMHook to calculate request duration.
+// PostLLMHook uses it as the LLM-hook window for the SDK-path overhead metric.
 func (p *PrometheusPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	ctx.SetValue(startTimeKey, time.Now())
-	ctx.SetValue(activeRequestTypeKey, req.RequestType)
-	p.ActiveRequests.WithLabelValues(string(req.RequestType)).Inc()
+	p.acquireActiveRequest(ctx, req.RequestType)
 	return req, nil, nil
+}
+
+// acquireActiveRequest increments ActiveRequests unless this request already holds a
+// slot. The held request type lives on the request's shared state (see swapActiveRequest),
+// so a hook that runs twice for the same in-flight attempt cannot count it twice. If the held type differs,
+// the slot moves to the new label so release decrements the label that was counted.
+func (p *PrometheusPlugin) acquireActiveRequest(ctx *schemas.BifrostContext, requestType schemas.RequestType) {
+	if heldType, held := swapActiveRequest(ctx, requestType, false); held {
+		if heldType != requestType {
+			p.ActiveRequests.WithLabelValues(string(heldType)).Dec()
+			p.ActiveRequests.WithLabelValues(string(requestType)).Inc()
+		}
+		return
+	}
+	p.ActiveRequests.WithLabelValues(string(requestType)).Inc()
+}
+
+// isDroppedRequest reports whether core dropped the request on a full provider queue.
+func isDroppedRequest(bifrostErr *schemas.BifrostError) bool {
+	return bifrostErr != nil && bifrostErr.Error != nil && bifrostErr.Error.Type != nil && *bifrostErr.Error.Type == schemas.RequestDropped
+}
+
+// releaseActiveRequest decrements ActiveRequests if this request holds a slot and clears
+// it, so every terminal path can call it and the gauge drops exactly once. A later
+// fallback attempt re-acquires through PreLLMHook, keeping per-attempt inc/dec balanced.
+func (p *PrometheusPlugin) releaseActiveRequest(ctx *schemas.BifrostContext) {
+	if method, held := swapActiveRequest(ctx, "", true); held {
+		p.ActiveRequests.WithLabelValues(string(method)).Dec()
+	}
+}
+
+// swapActiveRequest stores requestType (or clears it) as the held slot and returns the
+// previous one. The first root context to acquire on an HTTP request keeps it on the
+// overheadSlot, so HTTPTransportPostHook on the transport context can release it. Other
+// contexts derived from that request (e.g. ListAllModels fan-out) keep their own slot.
+func swapActiveRequest(ctx *schemas.BifrostContext, requestType schemas.RequestType, clear bool) (schemas.RequestType, bool) {
+	if slot, ok := ctx.Value(overheadSlotKey).(*overheadSlot); ok && slot.ownedBy(ctx.Root(), !clear) {
+		var next *schemas.RequestType
+		if !clear {
+			held := requestType // copied here so only the slot path allocates
+			next = &held
+		}
+		if prev := slot.active.Swap(next); prev != nil {
+			return *prev, true
+		}
+		return "", false
+	}
+	var value any
+	if !clear {
+		value = requestType
+	}
+	held, ok := ctx.GetAndSetValue(activeRequestTypeKey, value).(schemas.RequestType)
+	return held, ok
 }
 
 // applyCustomLabels resolves each configured custom label into labelValues.
@@ -843,18 +1070,10 @@ func (p *PrometheusPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 //  1. x-bf-dim-* headers (canonical; BifrostContextKeyDimensions)
 //  2. Direct BifrostContextKey lookup (Go SDK usage — documented API)
 func (p *PrometheusPlugin) applyCustomLabels(ctx *schemas.BifrostContext, labelValues map[string]string) {
-	dims, _ := ctx.Value(schemas.BifrostContextKeyDimensions).(map[string]string)
+	dims := schemas.ContextDimensions(ctx)
 	for _, key := range p.customLabels {
-		if dims != nil {
-			if v, ok := dims[key]; ok {
-				labelValues[key] = v
-				continue
-			}
-		}
-		if value := ctx.Value(schemas.BifrostContextKey(key)); value != nil {
-			if strValue, ok := value.(string); ok {
-				labelValues[key] = strValue
-			}
+		if value, ok := schemas.CustomLabelValue(ctx, dims, key); ok {
+			labelValues[key] = value
 		}
 	}
 }
@@ -862,12 +1081,12 @@ func (p *PrometheusPlugin) applyCustomLabels(ctx *schemas.BifrostContext, labelV
 // PreMCPHook stashes the tool-call start time so PostMCPHook has a wall-time
 // fallback on the error path (where the response — and its latency — is absent).
 func (p *PrometheusPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
-	if ctx != nil && req != nil && req.RequestType.IsExecuteTool() {
+	if ctx != nil && req != nil && (req.RequestType.IsExecuteTool() || req.RequestType.IsPromptOrResourceRead()) {
 		ctx.SetValue(mcpStartTimeKey, time.Now())
 		// Stash identity so the error path (resp == nil) still has tool/client
 		// for codemode filtering and metric labels.
 		ctx.SetValue(mcpClientNameKey, req.ClientName)
-		ctx.SetValue(mcpToolNameKey, req.GetToolName())
+		ctx.SetValue(mcpToolNameKey, mcpMetricName(req))
 	}
 	return req, nil, nil
 }
@@ -891,7 +1110,13 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 		clientName = bifrost.GetStringFromContext(ctx, mcpClientNameKey)
 		toolName = bifrost.GetStringFromContext(ctx, mcpToolNameKey)
 	}
-	if !mcpReqType.IsExecuteTool() || bifrost.IsCodemodeTool(toolName) {
+	if mcpReqType.IsPromptOrResourceRead() {
+		// Core may move a read to another server after the pre-hooks; the response names the one that answered.
+		if clientName == "" {
+			clientName = bifrost.GetStringFromContext(ctx, mcpClientNameKey)
+		}
+		toolName = bifrost.GetStringFromContext(ctx, mcpToolNameKey)
+	} else if !mcpReqType.IsExecuteTool() || bifrost.IsCodemodeTool(toolName) {
 		return resp, bifrostErr, nil
 	}
 
@@ -926,10 +1151,22 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	}
 	p.applyCustomLabels(ctx, labelValues)
 
-	promLabelValues := getPrometheusLabelValues(append(p.defaultMCPLabels, p.customLabels...), labelValues)
+	promLabelValues := getPrometheusLabelValues(p.mcpLabelNames, labelValues)
 	p.MCPToolDuration.WithLabelValues(promLabelValues...).Observe(durationSeconds)
 
 	return resp, bifrostErr, nil
+}
+
+// mcpMetricName is the mcp_tool_name label: the tool, or the prompt a prompts/get reads. A resource
+// read has none, since URIs are unbounded.
+func mcpMetricName(req *schemas.BifrostMCPRequest) string {
+	switch req.RequestType {
+	case schemas.MCPRequestTypeGetPrompt:
+		return req.ReadTarget()
+	case schemas.MCPRequestTypeReadResource:
+		return ""
+	}
+	return req.GetToolName()
 }
 
 // mcpErrorType classifies an MCP tool-call failure into a low-cardinality error_type.
@@ -1014,15 +1251,14 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// Skip pre-dispatch rejections (no provider and no model) to avoid empty-label
 	// series. Decrement ActiveRequests first, since PreLLMHook incremented it.
 	if provider == "" && model == "" {
-		if method, ok := ctx.Value(activeRequestTypeKey).(schemas.RequestType); ok {
-			p.ActiveRequests.WithLabelValues(string(method)).Dec()
-		}
+		p.releaseActiveRequest(ctx)
 		return result, bifrostErr, nil
 	}
 
 	startTime, ok := ctx.Value(startTimeKey).(time.Time)
 	if !ok {
 		p.logger.Warn("Warning: startTime not found in context for Prometheus PostLLMHook")
+		p.releaseActiveRequest(ctx)
 		return result, bifrostErr, nil
 	}
 	// Capture the LLM-hook window synchronously, before the goroutine below and its
@@ -1031,8 +1267,8 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 
 	virtualKeyID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID)
 	virtualKeyName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName)
-	routingRuleID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleID)
-	routingRuleName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleName)
+	modelRouterID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyModelRouterID)
+	modelRouterName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyModelRouterName)
 	complexityTier := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityTier)
 	complexityMechanism := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityMechanism)
 
@@ -1057,18 +1293,20 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// A request is scoped to at most one project, so there is no plural form to canonicalize.
 	projectID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectID)
 	projectName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectName)
+	app := schemas.DetectAppFromUserAgent(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserAgent))
 
 	// Extract ALL context values BEFORE spawning the goroutine.
 	labelValues := map[string]string{
 		"provider":             string(provider),
+		"app":                  app,
 		"model":                model,
 		"alias":                alias,
 		"method":               string(requestType),
 		"virtual_key_id":       virtualKeyID,
 		"virtual_key_name":     virtualKeyName,
 		"routing_engine_used":  routingEngineUsed,
-		"routing_rule_id":      routingRuleID,
-		"routing_rule_name":    routingRuleName,
+		"model_router_id":      modelRouterID,
+		"model_router_name":    modelRouterName,
 		"complexity_tier":      complexityTier,
 		"complexity_mechanism": complexityMechanism,
 		"selected_key_id":      selectedKeyID,
@@ -1080,35 +1318,59 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		"customer_name":        customerName,
 		"business_unit_id":     businessUnitID,
 		"business_unit_name":   businessUnitName,
-		"project_id":          projectID,
-		"project_name":        projectName,
+		"project_id":           projectID,
+		"project_name":         projectName,
+	}
+	if p.userLabelsEnabled.Load() {
+		labelValues["user_id"] = bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID)
+		labelValues["user_name"] = bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserName)
 	}
 
 	// Get all custom prometheus labels from context BEFORE the goroutine.
 	p.applyCustomLabels(ctx, labelValues)
 
 	// Get label values in the correct order (cache_type will be handled separately for cache hits)
-	promLabelValues := getPrometheusLabelValues(append(p.defaultBifrostLabels, p.customLabels...), labelValues)
+	promLabelValues := getPrometheusLabelValues(p.bifrostLabelNames, labelValues)
 
 	// Extract stream end indicator BEFORE the goroutine
 	streamEndIndicatorValue := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator)
 	isFinalChunk, hasFinalChunkIndicator := streamEndIndicatorValue.(bool)
 
-	// Decrement active requests on the final (or only) call for this request
+	// Decrement active requests on the final (or only) call for this request. An error
+	// ends a stream attempt even when the end indicator was not set (e.g. a plugin
+	// short-circuit rejecting a stream request before dispatch).
 	isStreamFinal := !bifrost.IsStreamRequestType(requestType) || (hasFinalChunkIndicator && isFinalChunk)
+	if isStreamFinal || bifrostErr != nil {
+		p.releaseActiveRequest(ctx)
+	}
+
+	// Read before the goroutine: an agent loop's next turn re-marks the window. Not read
+	// for intermediate stream chunks, which record nothing here.
+	var upstream, queueWait time.Duration
+	hasWindow := false
 	if isStreamFinal {
-		if method, ok := ctx.Value(activeRequestTypeKey).(schemas.RequestType); ok {
-			p.ActiveRequests.WithLabelValues(string(method)).Dec()
-		}
+		var window schemas.AttemptWindow
+		window, hasWindow = schemas.GetAttemptWindow(ctx)
+		upstream, queueWait = window.Upstream(), window.QueueWait
 	}
 
 	pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(provider))
 
-	// Labels for HTTPTransportPostHook, which observes overhead. Written before
+	// Labels for HTTPTransportPostHook, which observes overhead. Published before
 	// the goroutine launches so the transport hook can't race it; on a retry the
 	// final attempt's labels win.
+	slot, viaTransport := ctx.Value(overheadSlotKey).(*overheadSlot)
+	if viaTransport && (isStreamFinal || bifrostErr != nil) {
+		slot.capture.Store(&overheadCapture{labels: slices.Clone(promLabelValues), root: ctx.Root()})
+	}
 	if isStreamFinal {
-		ctx.SetValue(overheadLabelsKey, slices.Clone(promLabelValues))
+		// Hand these labels to Inject (keyed by trace ID) for the breakdown histogram.
+		// Only when enabled and traced, so nothing is stored (or leaks) otherwise.
+		if p.overheadBreakdownEnabled.Load() {
+			if traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string); ok && traceID != "" {
+				p.pendingOverheadLabels.Store(traceID, &pendingOverheadEntry{labels: slices.Clone(promLabelValues), createdAt: time.Now()})
+			}
+		}
 	}
 
 	// Calculate cost and record metrics in a separate goroutine to avoid blocking the main thread
@@ -1131,21 +1393,39 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			}
 		}
 
+		// A failed/cancelled request has no result but may carry usage the provider already billed.
+		var billedUsage *schemas.BifrostLLMUsage
+		if result == nil && bifrostErr != nil {
+			billedUsage = bifrostErr.ExtraFields.BilledUsage
+		}
+
 		cost := 0.0
-		if p.pricingManager != nil && result != nil {
-			cost = p.pricingManager.CalculateCost(result, pricingScopes)
+		if p.pricingManager != nil {
+			if result != nil {
+				cost = p.pricingManager.CalculateCost(result, pricingScopes)
+			} else if billedUsage != nil {
+				// Price the wire model like logging does; the requested one may be an alias or a fallback's primary.
+				pricingModel := resolvedModel
+				if pricingModel == "" {
+					pricingModel = originalModel
+				}
+				cost = p.pricingManager.CalculateCostForUsage(billedUsage, provider, pricingModel, requestType, pricingScopes)
+			}
 		}
 
 		// Emit one rotation counter increment per attempt that actually caused a key swap on the
-		// next try (per-key failure — rate-limit/auth/billing/permission — with retries remaining).
-		// Mark the key unhealthy on any failure, since key health is per-failure not per-rotation.
+		// next try (a per-key failure with a key left to move to). Mark the key unhealthy on any
+		// failure, since key health is per-failure not per-rotation, except when the failure says
+		// nothing about the key's health: a request for a model this key cannot reach, or a
+		// region block that may be the gateway's own location. The walk past those would
+		// otherwise mark every key in the pool down on one caller's typo or one blocked egress.
 		for _, record := range attemptTrail {
 			if record.TriggeredRotation && record.FailReason != nil {
 				p.KeyRotationEventsTotal.WithLabelValues(
 					string(provider), model, record.KeyID, record.KeyName, *record.FailReason,
 				).Inc()
 			}
-			if record.FailReason != nil {
+			if record.FailReason != nil && record.FailureClass != schemas.FailureClassModelAccess && record.FailureClass != schemas.FailureClassModelGone && record.FailureClass != schemas.FailureClassRegionBlocked {
 				p.ProviderKeyUp.WithLabelValues(string(provider), record.KeyID, record.KeyName).Set(0)
 			}
 		}
@@ -1154,25 +1434,37 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			p.ProviderKeyUp.WithLabelValues(string(provider), selectedKeyID, selectedKeyName).Set(1)
 		}
 
-		p.UpstreamRequestsTotal.WithLabelValues(promLabelValues...).Inc()
+		// A request dropped on a full queue never reached a provider, so it only counts as an error.
+		if !isDroppedRequest(bifrostErr) {
+			p.UpstreamRequestsTotal.WithLabelValues(promLabelValues...).Inc()
 
-		// Record retries used for this request. Observed once per request (per the goroutine
-		// guarding around isStreamFinal), so .Sum/.Count map cleanly to "total retry attempts"
-		// and "total requests"; bucket le="0" gives "requests that succeeded on the first try".
-		p.RequestRetries.WithLabelValues(promLabelValues...).Observe(float64(numberOfRetries))
+			// Default labels, then is_success, then custom labels.
+			latencyLabelValues := spliceLabelValues(promLabelValues, len(p.defaultBifrostLabels), strconv.FormatBool(bifrostErr == nil))
+			// WebSocket and realtime turns open no attempt window and skip the provider queue,
+			// so the hook window is the closest measure they have. With a window, zero means the
+			// attempt made no outbound call (cache hit, plugin short-circuit, rejected before
+			// dispatch), so there is no provider latency to report.
+			if !hasWindow && isStreamFinal {
+				upstream = llmHookWindow
+			}
+			if upstream > 0 {
+				p.UpstreamLatencySeconds.WithLabelValues(latencyLabelValues...).Observe(upstream.Seconds())
+			}
+			if queueWait > 0 {
+				p.QueueWaitSeconds.WithLabelValues(promLabelValues...).Observe(queueWait.Seconds())
+			}
 
-		// Record latency
-		duration := time.Since(startTime).Seconds()
-		latencyLabelValues := make([]string, 0, len(promLabelValues)+1)
-		latencyLabelValues = append(latencyLabelValues, promLabelValues[:len(p.defaultBifrostLabels)]...) // all default labels
-		latencyLabelValues = append(latencyLabelValues, strconv.FormatBool(bifrostErr == nil))            // is_success
-		latencyLabelValues = append(latencyLabelValues, promLabelValues[len(p.defaultBifrostLabels):]...) // then custom labels
-		p.UpstreamLatencySeconds.WithLabelValues(latencyLabelValues...).Observe(duration)
-
+			// Record retries used for this request. Observed once per request (per the goroutine
+			// guarding around isStreamFinal), so .Sum/.Count map cleanly to "total retry attempts"
+			// and "total requests"; bucket le="0" gives "requests that succeeded on the first try".
+			p.RequestRetries.WithLabelValues(promLabelValues...).Observe(float64(numberOfRetries))
+		}
 		// SDK caller: no transport hooks fire, so this LLM-hook window is all there
 		// is to measure overhead against.
-		if _, viaTransport := ctx.Value(transportStartTimeKey).(time.Time); !viaTransport {
-			p.recordOverhead(ctx, llmHookWindow)
+		if !viaTransport {
+			if overhead, ok := schemas.CalculateOverhead(ctx, llmHookWindow); ok {
+				p.observeOverhead(promLabelValues, overhead)
+			}
 		}
 
 		// Record cost using the dedicated cost counter
@@ -1182,15 +1474,14 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 
 		// Record error and success counts
 		if bifrostErr != nil {
-			// Add status_code to label values (create new slice to avoid modifying original)
-			statusCode := "unknown"
-			if bifrostErr.StatusCode != nil {
-				statusCode = strconv.Itoa(*bifrostErr.StatusCode)
-			}
-			errorPromLabelValues := make([]string, 0, len(promLabelValues)+1)
-			errorPromLabelValues = append(errorPromLabelValues, promLabelValues[:len(p.defaultBifrostLabels)]...) // all default labels
-			errorPromLabelValues = append(errorPromLabelValues, statusCode)                                       // status_code
-			errorPromLabelValues = append(errorPromLabelValues, promLabelValues[len(p.defaultBifrostLabels):]...) // then custom labels
+			// Effective, not raw: an internal error has no StatusCode but still returns 500.
+			statusCode := strconv.Itoa(bifrostErr.EffectiveHTTPStatus())
+			// Same requestType that fills the `method` label, so verdict and labels
+			// cannot disagree. Never empty: bifrostErr is non-nil in this branch.
+			errorType := schemas.ClassifyErrorType(bifrostErr, requestType)
+
+			// Default labels, then status_code and error_type, then custom labels.
+			errorPromLabelValues := spliceLabelValues(promLabelValues, len(p.defaultBifrostLabels), statusCode, string(errorType))
 
 			p.ErrorRequestsTotal.WithLabelValues(errorPromLabelValues...).Inc()
 		} else {
@@ -1307,13 +1598,29 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 					cacheType = *extraFields.CacheDebug.HitType
 				}
 
-				// Add cache_type to label values (create new slice to avoid modifying original)
-				cacheHitLabelValues := make([]string, 0, len(promLabelValues)+1)
-				cacheHitLabelValues = append(cacheHitLabelValues, promLabelValues[:len(p.defaultBifrostLabels)]...) // all default labels
-				cacheHitLabelValues = append(cacheHitLabelValues, cacheType)                                        // cache_type
-				cacheHitLabelValues = append(cacheHitLabelValues, promLabelValues[len(p.defaultBifrostLabels):]...) // then custom labels
+				// Default labels, then cache_type, then custom labels (clone so the original is untouched).
+				cacheHitLabelValues := spliceLabelValues(promLabelValues, len(p.defaultBifrostLabels), cacheType)
 
 				p.CacheHitsTotal.WithLabelValues(cacheHitLabelValues...).Inc()
+			}
+		} else if billedUsage != nil {
+			p.InputTokensTotal.WithLabelValues(promLabelValues...).Add(float64(billedUsage.PromptTokens))
+			p.OutputTokensTotal.WithLabelValues(promLabelValues...).Add(float64(billedUsage.CompletionTokens))
+			if d := billedUsage.PromptTokensDetails; d != nil {
+				if d.CachedReadTokens > 0 {
+					p.CacheReadInputTokensTotal.WithLabelValues(promLabelValues...).Add(float64(d.CachedReadTokens))
+				}
+				if d.CachedWriteTokens > 0 {
+					p.CacheWriteInputTokensTotal.WithLabelValues(promLabelValues...).Add(float64(d.CachedWriteTokens))
+				}
+				if w := d.CachedWriteTokenDetails; w != nil {
+					if w.CachedWriteTokens5m > 0 {
+						p.CacheWriteInputTokens5mTotal.WithLabelValues(promLabelValues...).Add(float64(w.CachedWriteTokens5m))
+					}
+					if w.CachedWriteTokens1h > 0 {
+						p.CacheWriteInputTokens1hTotal.WithLabelValues(promLabelValues...).Add(float64(w.CachedWriteTokens1h))
+					}
+				}
 			}
 		}
 	}()
@@ -1388,20 +1695,20 @@ func (p *PrometheusPlugin) EnablePushGateway(config *PushGatewayConfig) error {
 		}
 	}
 
-	// Create the pusher with the registry
-	pusher := push.New(config.PushGatewayURL.GetValue(), config.JobName).
-		Gatherer(p.registry).
-		Grouping("instance", config.InstanceID)
-
+	target := &pushTarget{
+		url:     pushGatewayURL(config.PushGatewayURL.GetValue(), config.JobName, config.InstanceID),
+		timeout: max(time.Duration(config.PushInterval)*time.Second, minPushTimeout),
+	}
 	if config.BasicAuth != nil && config.BasicAuth.Username.IsSet() && config.BasicAuth.Password.IsSet() {
-		pusher = pusher.BasicAuth(config.BasicAuth.Username.GetValue(), config.BasicAuth.Password.GetValue())
+		target.basicAuth = true
+		target.username, target.password = config.BasicAuth.Username.GetValue(), config.BasicAuth.Password.GetValue()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	p.pushMu.Lock()
 	p.pushConfig = config
-	p.pusher = pusher
+	p.pushTarget = target
 	p.pushCtx = ctx
 	p.pushCancel = cancel
 	p.pushActive = true
@@ -1457,37 +1764,131 @@ func (p *PrometheusPlugin) pushLoop() {
 	defer ticker.Stop()
 
 	// Initial push
-	p.doPush()
+	p.doPush(p.pushCtx)
 
 	for {
 		select {
 		case <-p.pushCtx.Done():
-			// Final push before shutdown
+			// Final push before shutdown. pushCtx is done, so it gets a context of its own.
 			p.logger.Info("push gateway shutting down, performing final push")
-			p.doPush()
+			p.doPush(context.Background())
 			return
 		case <-ticker.C:
-			p.doPush()
+			p.doPush(p.pushCtx)
 		}
 	}
 }
 
 // doPush performs a single push to the Push Gateway
-func (p *PrometheusPlugin) doPush() {
+func (p *PrometheusPlugin) doPush(ctx context.Context) {
 	p.pushMu.RLock()
-	pusher := p.pusher
+	target := p.pushTarget
 	p.pushMu.RUnlock()
 
-	if pusher == nil {
+	if target == nil {
 		return
 	}
 
-	if err := pusher.Push(); err != nil {
+	if err := p.push(ctx, target); err != nil {
 		p.logger.Error("failed to push metrics to push gateway: %v", err)
 	}
 }
 
+// minPushTimeout is the shortest deadline a push gets, whatever the push interval.
+const minPushTimeout = 30 * time.Second
+
+// pushTarget is where one push is sent and how long it may take.
+type pushTarget struct {
+	url                string
+	basicAuth          bool
+	username, password string
+	timeout            time.Duration
+}
+
+// pushGatewayURL is the Push Gateway URL that replaces the metrics of one job and instance. A
+// value with a slash, or an empty one, is base64-encoded, as client_golang's pusher encodes it.
+func pushGatewayURL(base, job, instance string) string {
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	pair := func(name, value string) string {
+		switch {
+		case value == "":
+			return name + "@base64/="
+		case strings.Contains(value, "/"):
+			return name + "@base64/" + base64.RawURLEncoding.EncodeToString([]byte(value))
+		}
+		return name + "/" + url.QueryEscape(value)
+	}
+	return strings.TrimSuffix(base, "/") + "/metrics/" + pair("job", job) + "/" + pair("instance", instance)
+}
+
+// push sends the plugin's metrics to the Push Gateway as gzip-compressed text, streamed, so the
+// payload is never held whole in memory. The Go and process collectors are not pushed. Text, not
+// protobuf: the gateway keeps only the last protobuf message of a family, and a streamed family
+// spans several. A 307 or 308 answer is followed with a new stream. ctx ends a push in flight.
+func (p *PrometheusPlugin) push(ctx context.Context, target *pushTarget) error {
+	ctx, cancel := context.WithTimeout(ctx, target.timeout)
+	defer cancel()
+	format := expfmt.NewFormat(expfmt.TypeTextPlain)
+	var bodies []*io.PipeReader
+	defer func() {
+		for _, pr := range bodies {
+			pr.Close() // ends the encoder if the request stopped reading
+		}
+	}()
+	// body starts one stream of the payload; the client asks for another when it is redirected.
+	body := func() (io.ReadCloser, error) {
+		var mfs []*dto.MetricFamily
+		if p.scrapeFamilies == nil { // a caller's registry is gathered whole, as a scrape of it is
+			var err error
+			if mfs, err = p.registry.Gather(); err != nil {
+				return nil, err
+			}
+		}
+		pr, pw := io.Pipe()
+		bodies = append(bodies, pr)
+		go func() {
+			_, err := encodeMetrics(pw, mfs, p.scrapeFamilies, format, true)
+			_ = pw.CloseWithError(err) // nil ends the body normally
+		}()
+		return pr, nil
+	}
+	first, err := body()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.url, first)
+	if err != nil {
+		return err
+	}
+	req.GetBody = body
+	req.Header.Set("Content-Type", string(format))
+	req.Header.Set("Content-Encoding", "gzip")
+	if target.basicAuth {
+		req.SetBasicAuth(target.username, target.password)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// Depending on its version and configuration, the gateway answers 200 or 202.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return fmt.Errorf("unexpected status code %d while pushing to %s: %s", resp.StatusCode, target.url, body)
+	}
+	return nil
+}
+
 func (p *PrometheusPlugin) Cleanup() error {
 	p.DisablePushGateway()
+	if p.overheadSweepTicker != nil {
+		p.overheadSweepOnce.Do(func() {
+			p.overheadSweepTicker.Stop()
+			close(p.overheadSweepStop)
+			p.overheadSweepWG.Wait()
+		})
+	}
 	return nil
 }

@@ -1,8 +1,18 @@
 skills:
   get:
     operationId: listSkills
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List skills
-    description: Returns a paginated list of skills from the Skills Repository.
+    description: |
+      Returns a paginated list of skills from the Skills Repository.
     tags:
       - Skills
     parameters:
@@ -47,6 +57,7 @@ skills:
           default: 0
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Successful response
@@ -56,11 +67,23 @@ skills:
               $ref: '../../schemas/management/skills.yaml#/ListSkillsResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createSkill
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create skill
-    description: Creates a new skill and immediately serves its first immutable version.
+    description: |
+      Creates a new skill and immediately serves its first immutable version.
     tags:
       - Skills
     requestBody:
@@ -71,6 +94,7 @@ skills:
             $ref: '../../schemas/management/skills.yaml#/CreateSkillRequest'
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Skill created successfully
@@ -82,12 +106,24 @@ skills:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 skills-by-id:
   get:
     operationId: getSkill
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get skill
-    description: Returns a skill by ID. Pass `version` to inspect a historical version snapshot.
+    description: |
+      Returns a skill by ID. Pass `version` to inspect a historical version snapshot.
     tags:
       - Skills
     parameters:
@@ -105,6 +141,7 @@ skills-by-id:
           example: 1.0.0
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Successful response
@@ -118,11 +155,23 @@ skills-by-id:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateSkill
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update skill
-    description: Creates a new immutable skill version. Set `serve` to false to save the version without switching the served version.
+    description: |
+      Creates a new immutable skill version. Set `serve` to false to save the version without switching the served version.
     tags:
       - Skills
     parameters:
@@ -140,6 +189,7 @@ skills-by-id:
             $ref: '../../schemas/management/skills.yaml#/UpdateSkillRequest'
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Skill updated successfully
@@ -153,11 +203,23 @@ skills-by-id:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteSkill
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete skill
-    description: Deletes a skill and all of its versions.
+    description: |
+      Deletes a skill and all of its versions.
     tags:
       - Skills
     parameters:
@@ -169,6 +231,7 @@ skills-by-id:
           type: string
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Skill deleted successfully
@@ -180,12 +243,24 @@ skills-by-id:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 skill-versions:
   get:
     operationId: listSkillVersions
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List skill versions
-    description: Returns immutable version snapshots for a skill.
+    description: |
+      Returns immutable version snapshots for a skill.
     tags:
       - Skills
     parameters:
@@ -225,7 +300,7 @@ skill-versions:
           type: integer
           minimum: 1
           maximum: 100
-          default: 20
+          default: 25
       - name: offset
         in: query
         description: Number of versions to skip.
@@ -235,6 +310,7 @@ skill-versions:
           default: 0
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Successful response
@@ -246,12 +322,24 @@ skill-versions:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 shift-skill-version:
   post:
     operationId: shiftSkillVersion
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Shift served skill version
-    description: Changes the served version for a skill without deleting newer versions.
+    description: |
+      Changes the served version for a skill without deleting newer versions.
     tags:
       - Skills
     parameters:
@@ -269,6 +357,7 @@ shift-skill-version:
             $ref: '../../schemas/management/skills.yaml#/ShiftSkillVersionRequest'
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Served version shifted successfully
@@ -282,12 +371,24 @@ shift-skill-version:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 skill-file-upload:
   post:
     operationId: uploadSkillFile
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Upload skill file
-    description: Uploads one file for later attachment to a skill version. The response contains either an object-storage key or a database blob ID.
+    description: |
+      Uploads one file for later attachment to a skill version. The response contains either an object-storage key or a database blob ID.
     tags:
       - Skills
     requestBody:
@@ -298,6 +399,7 @@ skill-file-upload:
             $ref: '../../schemas/management/skills.yaml#/UploadSkillFileRequest'
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: File uploaded successfully
@@ -309,10 +411,21 @@ skill-file-upload:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 skill-orphan-files:
   delete:
     operationId: cleanupOrphanSkillFiles
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Clean up orphan skill files
     description: |
       Deletes uploaded files that are not attached to any skill version. This is mostly a maintenance escape hatch: Bifrost also runs orphan cleanup on server startup. Non-forced cleanup preserves uploads newer than 24 hours so files are not deleted while a skill is still being edited.
@@ -327,6 +440,7 @@ skill-orphan-files:
           default: false
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Cleanup completed
@@ -336,16 +450,29 @@ skill-orphan-files:
               $ref: '../../schemas/management/skills.yaml#/SkillOrphanCleanupResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 all-skills-version:
   get:
     operationId: getAllSkillsVersion
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get all-skills version
-    description: Returns the current version of the synthetic `bifrost-all-skills` marketplace plugin.
+    description: |
+      Returns the current version of the synthetic `bifrost-all-skills` marketplace plugin.
     tags:
       - Skills
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Successful response
@@ -355,11 +482,23 @@ all-skills-version:
               $ref: '../../schemas/management/skills.yaml#/AllSkillsVersionResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: bumpAllSkillsVersion
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `SkillsRepository:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Bump all-skills version
-    description: Manually bumps the synthetic `bifrost-all-skills` plugin version as an escape hatch for marketplace refreshes.
+    description: |
+      Manually bumps the synthetic `bifrost-all-skills` plugin version as an escape hatch for marketplace refreshes.
     tags:
       - Skills
     requestBody:
@@ -370,6 +509,7 @@ all-skills-version:
             $ref: '../../schemas/management/skills.yaml#/BumpAllSkillsVersionRequest'
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
       '200':
         description: Version bumped successfully
@@ -381,12 +521,24 @@ all-skills-version:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 claude-code-skills-marketplace:
   get:
     operationId: getClaudeCodeSkillsMarketplace
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get Claude Code skills marketplace
-    description: Public marketplace JSON consumed by Claude Code. Available only when the Bifrost server can access the `git` binary.
+    description: |
+      Public marketplace JSON consumed by Claude Code. Available only when the Bifrost server can access the `git` binary.
     tags:
       - Skills
     # Public: marketplace URLs cannot securely carry dashboard credentials.
@@ -402,12 +554,28 @@ claude-code-skills-marketplace:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        description: Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
 
 codex-skills-marketplace:
   get:
     operationId: getCodexSkillsMarketplace
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get Codex skills marketplace JSON
-    description: Public Codex marketplace JSON for inspecting the skills and plugin sources exposed by Bifrost.
+    description: |
+      Public Codex marketplace JSON for inspecting the skills and plugin sources exposed by Bifrost.
     tags:
       - Skills
     # Public: marketplace URLs cannot securely carry dashboard credentials.
@@ -423,12 +591,28 @@ codex-skills-marketplace:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        description: Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
 
 all-skills-download:
   get:
     operationId: downloadAllSkills
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Download all skills as ZIP
-    description: Public ZIP download containing every currently served skill.
+    description: |
+      Public ZIP download containing every currently served skill.
     tags:
       - Skills
     # Public: skill downloads are intended for external harnesses and tooling.
@@ -443,12 +627,33 @@ all-skills-download:
               format: binary
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        description: Config store not available, or skills serving is busy (retry after the seconds in `Retry-After`).
+        headers:
+          Retry-After:
+            schema:
+              type: integer
+            description: Seconds to wait before retrying; sent when skills serving is busy.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
 
 skill-download:
   get:
     operationId: downloadSkill
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Download skill as ZIP
-    description: Public ZIP download containing a single currently served skill.
+    description: |
+      Public ZIP download containing a single currently served skill.
     tags:
       - Skills
     # Public: skill downloads are intended for external harnesses and tooling.
@@ -472,12 +677,24 @@ skill-download:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 skill-file-download:
   get:
     operationId: downloadSkillFile
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Download skill file
-    description: Public raw file download from the currently served version of a skill.
+    description: |
+      Public raw file download from the currently served version of a skill.
     tags:
       - Skills
     # Public: skill downloads are intended for external harnesses and tooling.
@@ -507,3 +724,5 @@ skill-file-download:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

@@ -1,25 +1,33 @@
+import { useTranslation } from "react-i18next";
+import { CappedBarStack } from "@/app/workspace/dashboard/components/charts/barShape";
+import { CHART_COLORS } from "@/app/workspace/dashboard/utils/chartUtils";
 import { Card } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
+import { getLocale } from "@/lib/i18n";
 import type { HistogramBucket, LogsHistogramResponse, MCPHistogramResponse } from "@/lib/types/logs";
+import { bucketSpan, formatBucketRange, formatBucketTick } from "@/lib/utils/bucketTime";
 import { getUnixRangeForPeriod } from "@/lib/utils/timeRange";
 import { ChevronDown, RotateCcw } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
-const requestFormatter = new Intl.NumberFormat("en-US", {
-	notation: "compact",
-	maximumFractionDigits: 1,
-});
+const requestFormatters = new Map<string, Intl.NumberFormat>();
 
 function formatRequest(requests: number): string {
-	return requestFormatter.format(requests);
+	const locale = getLocale();
+	let formatter = requestFormatters.get(locale);
+	if (!formatter) {
+		formatter = new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 });
+		requestFormatters.set(locale, formatter);
+	}
+	return formatter.format(requests);
 }
 
 // Empty chart placeholder when data fails to render
 function EmptyChart() {
 	return (
-		<ResponsiveContainer width="100%" height="100%">
+		<ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 1, height: 1 }}>
 			<BarChart
 				data={[
 					{ name: "", value: 0 },
@@ -78,44 +86,11 @@ interface LogsVolumeChartProps {
 	onOpenChange: (open: boolean) => void;
 }
 
-// Format timestamp based on bucket size
-function formatTimestamp(timestamp: string, bucketSizeSeconds: number): string {
-	const date = new Date(timestamp);
-
-	if (bucketSizeSeconds >= 86400) {
-		// Daily buckets: "Jan 20"
-		return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-	} else if (bucketSizeSeconds >= 3600) {
-		// Hourly buckets: "10:00"
-		return date.toLocaleTimeString("en-US", {
-			hour: "2-digit",
-			minute: "2-digit",
-			hour12: false,
-		});
-	} else {
-		// Sub-hourly: "10:15"
-		return date.toLocaleTimeString("en-US", {
-			hour: "2-digit",
-			minute: "2-digit",
-			hour12: false,
-		});
-	}
-}
-
-// Format full timestamp for tooltip
-function formatFullTimestamp(timestamp: string): string {
-	const date = new Date(timestamp);
-	return date.toLocaleString("en-US", {
-		month: "short",
-		day: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false,
-	});
-}
-
 type LogVolumeDataPoint = HistogramBucket & {
 	formattedTime: string;
+	rangeLabel: string;
+	// Unix seconds the bucket ends at: where the next one starts, so a 23- or 25-hour day keeps its length.
+	bucketEnd: number;
 	index?: number;
 };
 
@@ -128,6 +103,7 @@ type ChartMouseEvent = { activeTooltipIndex?: number | string | null };
 
 // Custom tooltip component
 function CustomTooltip({ active, payload }: CustomTooltipProps) {
+	const { t } = useTranslation("observability");
 	if (!active || !payload || !payload.length) return null;
 
 	const data = payload[0]?.payload;
@@ -135,35 +111,35 @@ function CustomTooltip({ active, payload }: CustomTooltipProps) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel}</div>
 			<div className="space-y-1 text-sm">
 				<div className="mt-2 flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
-						<span className="h-2 w-2 rounded-full bg-blue-500" />
-						<span className="text-zinc-600 dark:text-zinc-400">Total</span>
+						<span className="bg-chart-seq-1 h-2 w-2 rounded-full" />
+						<span className="text-zinc-600 dark:text-zinc-400">{t("logs.stats.tooltipTotal")}</span>
 					</span>
-					<span className="font-medium">{data.count.toLocaleString()}</span>
+					<span className="font-medium">{data.count.toLocaleString(getLocale())}</span>
 				</div>
 				<div className="flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
-						<span className="h-2 w-2 rounded-full bg-emerald-500" />
-						<span className="text-zinc-600 dark:text-zinc-400">Success</span>
+						<span className="bg-chart-success h-2 w-2 rounded-full" />
+						<span className="text-zinc-600 dark:text-zinc-400">{t("labels.success")}</span>
 					</span>
-					<span className="font-medium text-emerald-600 dark:text-emerald-400">{data.success.toLocaleString()}</span>
+					<span className="text-chart-success-ink font-medium">{data.success.toLocaleString(getLocale())}</span>
 				</div>
 				<div className="flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
-						<span className="h-2 w-2 rounded-full bg-red-500" />
-						<span className="text-zinc-600 dark:text-zinc-400">Error</span>
+						<span className="bg-chart-error h-2 w-2 rounded-full" />
+						<span className="text-zinc-600 dark:text-zinc-400">{t("labels.error")}</span>
 					</span>
-					<span className="font-medium text-red-600 dark:text-red-400">{data.error.toLocaleString()}</span>
+					<span className="text-chart-error-ink font-medium">{data.error.toLocaleString(getLocale())}</span>
 				</div>
 				<div className="flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
-						<span className="h-2 w-2 rounded-full bg-zinc-400" />
-						<span className="text-zinc-600 dark:text-zinc-400">Cancelled</span>
+						<span className="bg-chart-neutral h-2 w-2 rounded-full" />
+						<span className="text-zinc-600 dark:text-zinc-400">{t("labels.cancelled")}</span>
 					</span>
-					<span className="font-medium text-zinc-600 dark:text-zinc-400">{(data.cancelled ?? 0).toLocaleString()}</span>
+					<span className="font-medium text-zinc-600 dark:text-zinc-400">{(data.cancelled ?? 0).toLocaleString(getLocale())}</span>
 				</div>
 			</div>
 		</div>
@@ -182,6 +158,7 @@ export function LogsVolumeChart({
 	period,
 	onOpenChange,
 }: LogsVolumeChartProps) {
+	const { t } = useTranslation("observability");
 	// State for drag selection
 	const [refAreaLeft, setRefAreaLeft] = useState<number | null>(null);
 	const [refAreaRight, setRefAreaRight] = useState<number | null>(null);
@@ -199,100 +176,44 @@ export function LogsVolumeChart({
 		return { startTime, endTime };
 	}, [period, startTime, endTime]);
 
-	// Transform data for chart, filling in empty buckets for the full time range
-	const chartData = useMemo(() => {
-		// Need bucket_size_seconds and valid time range
-		if (
-			!data?.bucket_size_seconds ||
-			!effectingTimeRange.startTime ||
-			!effectingTimeRange.endTime ||
-			effectingTimeRange.startTime >= effectingTimeRange.endTime
-		) {
+	const locale = getLocale();
+	// The server returns every bucket of the window, empty ones included, laid out in the chart's
+	// timezone, so the points are its buckets as they are.
+	const chartData = useMemo((): LogVolumeDataPoint[] => {
+		const size = data?.bucket_size_seconds;
+		const buckets = data?.buckets ?? [];
+		if (!size || buckets.length === 0 || !effectingTimeRange.startTime || !effectingTimeRange.endTime) {
 			return [];
 		}
-
-		const bucketSizeMs = data.bucket_size_seconds * 1000;
-
-		// Align start time to bucket boundary
-		const minTime = Math.floor((effectingTimeRange.startTime * 1000) / bucketSizeMs) * bucketSizeMs;
-		const maxTime = effectingTimeRange.endTime * 1000;
-
-		// Safety: limit maximum number of buckets to prevent performance issues
-		const maxBuckets = 500;
-		const estimatedBuckets = Math.ceil((maxTime - minTime) / bucketSizeMs);
-
-		if (estimatedBuckets > maxBuckets) {
-			// If too many buckets, just return the original data without filling
-			const result = (data.buckets || []).map((bucket, index) => ({
-				...bucket,
-				cancelled: bucket.cancelled ?? 0,
-				index,
-				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-			}));
-			// Ensure at least 2 data points for Recharts
-			if (result.length === 1) {
-				const nextTimestamp = new Date(new Date(result[0].timestamp).getTime() + bucketSizeMs).toISOString();
-				result.push({
-					timestamp: nextTimestamp,
-					count: 0,
-					success: 0,
-					error: 0,
-					cancelled: 0,
-					index: 1,
-					formattedTime: formatTimestamp(nextTimestamp, data.bucket_size_seconds),
-				});
-			}
-			return result;
-		}
-
-		// First, create all empty buckets for the time range
-		const filledBuckets: Array<HistogramBucket & { formattedTime: string; index: number }> = [];
-		for (let time = minTime, idx = 0; time < maxTime; time += bucketSizeMs, idx++) {
-			const timestamp = new Date(time).toISOString();
-			filledBuckets.push({
+		const points: LogVolumeDataPoint[] = buckets.map((bucket, index) => ({
+			...bucket,
+			cancelled: bucket.cancelled ?? 0,
+			index,
+			formattedTime: formatBucketTick(bucket.timestamp, size),
+			rangeLabel: formatBucketRange(buckets, index, size, {
+				windowStart: effectingTimeRange.startTime,
+				windowEnd: effectingTimeRange.endTime,
+				locale,
+			}),
+			bucketEnd: bucketSpan(buckets, index, size).end / 1000,
+		}));
+		// Recharts needs two points to draw an axis.
+		if (points.length === 1) {
+			const timestamp = new Date(points[0].bucketEnd * 1000).toISOString();
+			points.push({
 				timestamp,
 				count: 0,
 				success: 0,
 				error: 0,
 				cancelled: 0,
-				index: idx,
-				formattedTime: formatTimestamp(timestamp, data.bucket_size_seconds),
-			});
-		}
-
-		// Then, place API buckets at their correct positions using index calculation
-		// This is more robust than exact timestamp matching
-		for (const bucket of data.buckets || []) {
-			const bucketTime = new Date(bucket.timestamp).getTime();
-			// Calculate the index for this bucket based on its offset from minTime
-			const bucketIndex = Math.round((bucketTime - minTime) / bucketSizeMs);
-
-			if (bucketIndex >= 0 && bucketIndex < filledBuckets.length) {
-				filledBuckets[bucketIndex] = {
-					...bucket,
-					cancelled: bucket.cancelled ?? 0,
-					index: bucketIndex,
-					formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-				};
-			}
-		}
-
-		// Ensure at least 2 data points for Recharts
-		if (filledBuckets.length === 1) {
-			const nextTimestamp = new Date(new Date(filledBuckets[0].timestamp).getTime() + bucketSizeMs).toISOString();
-			filledBuckets.push({
-				timestamp: nextTimestamp,
-				count: 0,
-				success: 0,
-				error: 0,
-				cancelled: 0,
 				index: 1,
-				formattedTime: formatTimestamp(nextTimestamp, data.bucket_size_seconds),
+				formattedTime: formatBucketTick(timestamp, size),
+				rangeLabel: formatBucketRange([{ timestamp }], 0, size, { locale }),
+				bucketEnd: points[0].bucketEnd + size,
 			});
 		}
-
-		return filledBuckets;
-	}, [data, effectingTimeRange.startTime, effectingTimeRange.endTime]);
+		return points;
+	}, [data, effectingTimeRange.startTime, effectingTimeRange.endTime, locale]);
 
 	// Handle mouse down on chart (start selection)
 	const handleMouseDown = useCallback((e: ChartMouseEvent) => {
@@ -329,9 +250,9 @@ export function LogsVolumeChart({
 			const leftTime = new Date(leftBucket.timestamp).getTime() / 1000;
 			const rightTime = new Date(rightBucket.timestamp).getTime() / 1000;
 
-			// Ensure left < right; the end edge is one bucket past the later timestamp
+			// Ensure left < right; the end edge is where the later bucket ends
 			const selectionStart = Math.min(leftTime, rightTime);
-			const selectionEnd = Math.max(leftTime, rightTime) + data.bucket_size_seconds;
+			const selectionEnd = Math.max(leftBucket.bucketEnd, rightBucket.bucketEnd);
 
 			// Only trigger a range change for real drags (more than one bucket).
 			// For single-bucket gestures, let the trailing Bar onClick own the zoom
@@ -357,7 +278,7 @@ export function LogsVolumeChart({
 			if (!data || !barData?.timestamp) return;
 
 			const startTime = new Date(barData.timestamp).getTime() / 1000;
-			const endTime = startTime + data.bucket_size_seconds;
+			const endTime = barData.bucketEnd;
 
 			onTimeRangeChange(startTime, endTime);
 		},
@@ -373,22 +294,22 @@ export function LogsVolumeChart({
 				<div className="flex items-center justify-between">
 					<CollapsibleTrigger data-testid="logs-volume-chart-trigger" className="flex items-center gap-2 hover:opacity-80">
 						<ChevronDown className={`text-muted-foreground h-4 w-4 transition-transform duration-200 ${isOpen ? "" : "-rotate-90"}`} />
-						<span className="text-muted-foreground text-sm font-medium">Request Volume</span>
+						<span className="text-muted-foreground text-sm font-medium">{t("dashboard.charts.requestVolume")}</span>
 					</CollapsibleTrigger>
 					<div className="mr-2 flex items-center gap-4">
 						{isOpen && (
 							<div className="flex items-center gap-3 text-xs">
 								<span className="flex items-center gap-1.5">
-									<span className="h-2 w-2 rounded-full bg-emerald-500" />
-									<span className="text-muted-foreground">Success</span>
+									<span className="bg-chart-success h-2 w-2 rounded-full" />
+									<span className="text-muted-foreground">{t("labels.success")}</span>
 								</span>
 								<span className="flex items-center gap-1.5">
-									<span className="h-2 w-2 rounded-full bg-red-500" />
-									<span className="text-muted-foreground">Error</span>
+									<span className="bg-chart-error h-2 w-2 rounded-full" />
+									<span className="text-muted-foreground">{t("labels.error")}</span>
 								</span>
 								<span className="flex items-center gap-1.5">
-									<span className="h-2 w-2 rounded-full bg-zinc-400" />
-									<span className="text-muted-foreground">Cancelled</span>
+									<span className="bg-chart-neutral h-2 w-2 rounded-full" />
+									<span className="text-muted-foreground">{t("labels.cancelled")}</span>
 								</span>
 							</div>
 						)}
@@ -399,7 +320,7 @@ export function LogsVolumeChart({
 								className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs transition-colors"
 							>
 								<RotateCcw className="h-3 w-3" />
-								Reset zoom
+								{t("logs.resetZoom")}
 							</button>
 						)}
 					</div>
@@ -410,7 +331,7 @@ export function LogsVolumeChart({
 							<Skeleton className="h-full w-full" />
 						) : hasValidData ? (
 							<ChartErrorBoundary resetKey={`${effectingTimeRange.startTime}-${effectingTimeRange.endTime}-${chartData.length}`}>
-								<ResponsiveContainer width="100%" height="100%">
+								<ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 1, height: 1 }}>
 									<BarChart
 										data={chartData}
 										margin={{ top: 6, right: 4, left: 12, bottom: 0 }}
@@ -441,36 +362,32 @@ export function LogsVolumeChart({
 											allowDataOverflow={false}
 										/>
 										<Tooltip content={<CustomTooltip />} cursor={{ fill: "#8c8c8f", fillOpacity: 0.15 }} />
-										<Bar
-											dataKey="success"
-											stackId="requests"
-											barSize={30}
-											fill="#10b981"
-											fillOpacity={0.7}
-											radius={[0, 0, 0, 0]}
-											cursor="pointer"
-											onClick={(data) => handleBarClick(data?.payload as LogVolumeDataPoint | undefined)}
-										/>
-										<Bar
-											dataKey="error"
-											stackId="requests"
-											fill="#ef4444"
-											barSize={30}
-											fillOpacity={0.7}
-											radius={[0, 0, 0, 0]}
-											cursor="pointer"
-											onClick={(data) => handleBarClick(data?.payload as LogVolumeDataPoint | undefined)}
-										/>
-										<Bar
-											dataKey="cancelled"
-											stackId="requests"
-											fill="#a1a1aa"
-											barSize={30}
-											fillOpacity={0.75}
-											radius={[2, 2, 0, 0]}
-											cursor="pointer"
-											onClick={(data) => handleBarClick(data?.payload as LogVolumeDataPoint | undefined)}
-										/>
+										<CappedBarStack buckets={chartData.length}>
+											<Bar
+												dataKey="success"
+												barSize={30}
+												fill={CHART_COLORS.success}
+												fillOpacity={0.7}
+												cursor="pointer"
+												onClick={(data) => handleBarClick(data?.payload as LogVolumeDataPoint | undefined)}
+											/>
+											<Bar
+												dataKey="error"
+												fill={CHART_COLORS.error}
+												barSize={30}
+												fillOpacity={0.7}
+												cursor="pointer"
+												onClick={(data) => handleBarClick(data?.payload as LogVolumeDataPoint | undefined)}
+											/>
+											<Bar
+												dataKey="cancelled"
+												fill={CHART_COLORS.cancelled}
+												barSize={30}
+												fillOpacity={0.75}
+												cursor="pointer"
+												onClick={(data) => handleBarClick(data?.payload as LogVolumeDataPoint | undefined)}
+											/>
+										</CappedBarStack>
 										{refAreaLeft !== null && refAreaRight !== null && chartData[refAreaLeft] && chartData[refAreaRight] && (
 											<ReferenceArea x1={refAreaLeft} x2={refAreaRight} strokeOpacity={0.3} fill="#6366f1" fillOpacity={0.2} />
 										)}

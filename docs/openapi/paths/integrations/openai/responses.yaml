@@ -36,6 +36,8 @@ responses:
         type: integer
         default: 3600
       description: Override the default result TTL in seconds. Results expire after this duration from completion time.
+        The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl`
+        when that is longer. A larger value is clamped to the cap; the request is not rejected.
     requestBody:
       required: true
       content:
@@ -54,12 +56,13 @@ responses:
               $ref: '../../../schemas/integrations/openai/responses.yaml#/OpenAIResponsesStreamResponse'
       '400':
         $ref: '../../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
 
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
   get:
@@ -97,7 +100,6 @@ responses:
         description: Maximum concurrent WebSocket connections reached.
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 azure-responses:
@@ -142,7 +144,6 @@ azure-responses:
 # Input tokens endpoint (count tokens for Responses API format)
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 responses-input-tokens:
@@ -172,7 +173,6 @@ responses-input-tokens:
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 
@@ -238,7 +238,6 @@ responses-by-id:
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
   delete:
@@ -277,7 +276,6 @@ responses-by-id:
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 
@@ -319,7 +317,6 @@ responses-cancel:
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []
 
@@ -384,6 +381,5 @@ responses-input-items:
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
     security:
     - BearerAuth: []
-    - BasicAuth: []
     - VirtualKeyAuth: []
     - ApiKeyAuth: []

@@ -2,11 +2,30 @@ package otel
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
 )
 
 // TestConfigUnmarshalLegacySingleObject verifies that a legacy single-object config
@@ -181,6 +200,9 @@ func TestMarshalForStorageRoundTrip(t *testing.T) {
 				"collector_url": "env.OTEL_URL",
 				"trace_type": "genai_extension",
 				"protocol": "grpc",
+				"overhead_breakdown_enabled": true,
+				"virtual_key_labels_enabled": true,
+				"user_labels_enabled": true,
 				"headers": {"Authorization": "env.OTEL_TOKEN", "X-Tenant": "acme"}
 			},
 			{
@@ -224,6 +246,20 @@ func TestMarshalForStorageRoundTrip(t *testing.T) {
 	}
 	if len(back.Profiles) != 2 {
 		t.Fatalf("round-trip profiles len = %d, want 2", len(back.Profiles))
+	}
+	// overhead_breakdown_enabled must survive the storage whitelist (profileForStorage).
+	if !back.Profiles[0].OverheadBreakdownEnabled {
+		t.Errorf("round-trip profile 0 overhead_breakdown_enabled = false, want true (dropped by storage whitelist)")
+	}
+	if back.Profiles[1].OverheadBreakdownEnabled {
+		t.Errorf("round-trip profile 1 overhead_breakdown_enabled = true, want false")
+	}
+	// The label settings survive the storage whitelist too, and are off when omitted.
+	if !back.Profiles[0].VirtualKeyLabelsEnabled || !back.Profiles[0].UserLabelsEnabled {
+		t.Errorf("round-trip profile 0 label settings = %v / %v, want both true", back.Profiles[0].VirtualKeyLabelsEnabled, back.Profiles[0].UserLabelsEnabled)
+	}
+	if back.Profiles[1].VirtualKeyLabelsEnabled || back.Profiles[1].UserLabelsEnabled {
+		t.Errorf("round-trip profile 1 label settings = %v / %v, want both false", back.Profiles[1].VirtualKeyLabelsEnabled, back.Profiles[1].UserLabelsEnabled)
 	}
 	if back.PluginSpanFilter == nil || back.PluginSpanFilter.Mode != PluginSpanFilterModeExclude {
 		t.Fatalf("round-trip plugin_span_filter = %+v, want exclude", back.PluginSpanFilter)
@@ -612,4 +648,284 @@ func (testLogger) SetLevel(schemas.LogLevel)              {}
 func (testLogger) SetOutputType(schemas.LoggerOutputType) {}
 func (testLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
+}
+
+// oneMetric is the smallest payload that produces a real OTLP upload.
+func oneMetric() *metricdata.ResourceMetrics {
+	return &metricdata.ResourceMetrics{
+		Resource: resource.Empty(),
+		ScopeMetrics: []metricdata.ScopeMetrics{{
+			Scope: instrumentation.Scope{Name: "test"},
+			Metrics: []metricdata.Metrics{{
+				Name: "probe",
+				Data: metricdata.Gauge[int64]{
+					DataPoints: []metricdata.DataPoint[int64]{{Value: 1}},
+				},
+			}},
+		}},
+	}
+}
+
+// insecure defaults to true, which forced plaintext and silently dropped every metric
+// sent to an https:// endpoint (#7446).
+func TestHTTPMetricsExporterHonoursEndpointScheme(t *testing.T) {
+	ctx := context.Background()
+
+	newReceiver := func(t *testing.T, tls bool) (string, *atomic.Int32) {
+		t.Helper()
+		var hits atomic.Int32
+		h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		var srv *httptest.Server
+		if tls {
+			srv = httptest.NewTLSServer(h)
+		} else {
+			srv = httptest.NewServer(h)
+		}
+		t.Cleanup(srv.Close)
+		return srv.URL + "/v1/metrics", &hits
+	}
+
+	t.Run("https endpoint with insecure default exports over TLS", func(t *testing.T) {
+		endpoint, hits := newReceiver(t, true)
+		// insecure is the default; for https:// it must mean skip-verify, not plaintext.
+		exp, err := createHTTPExporter(ctx, &MetricsConfig{Endpoint: endpoint, Insecure: true})
+		if err != nil {
+			t.Fatalf("createHTTPExporter: %v", err)
+		}
+		defer func() { _ = exp.Shutdown(ctx) }()
+
+		if err := exp.Export(ctx, oneMetric()); err != nil {
+			t.Fatalf("Export over TLS failed: %v", err)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Errorf("TLS receiver saw %d requests, want 1", got)
+		}
+	})
+
+	// Positive control: guards against a fix that just disables verification everywhere.
+	t.Run("insecure false still verifies the certificate", func(t *testing.T) {
+		endpoint, hits := newReceiver(t, true)
+		exp, err := createHTTPExporter(ctx, &MetricsConfig{Endpoint: endpoint, Insecure: false})
+		if err != nil {
+			t.Fatalf("createHTTPExporter: %v", err)
+		}
+		defer func() { _ = exp.Shutdown(ctx) }()
+
+		// The test server's cert is self-signed, so a verifying client must reject it.
+		if err := exp.Export(ctx, oneMetric()); err == nil {
+			t.Error("Export succeeded against a self-signed certificate, want a verification failure")
+		}
+		if got := hits.Load(); got != 0 {
+			t.Errorf("receiver saw %d requests, want 0 (handshake must fail)", got)
+		}
+	})
+
+	// A self-signed collector verifies when its certificate is pinned via tls_ca_cert,
+	// which is the secure alternative to leaving insecure at its default.
+	t.Run("self-signed collector verifies against a pinned CA", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		caPath := filepath.Join(t.TempDir(), "ca.pem")
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		if err := os.WriteFile(caPath, pemBytes, 0o600); err != nil {
+			t.Fatalf("write CA: %v", err)
+		}
+
+		exp, err := createHTTPExporter(ctx, &MetricsConfig{
+			Endpoint:  srv.URL + "/v1/metrics",
+			TLSCACert: caPath,
+			Insecure:  false,
+		})
+		if err != nil {
+			t.Fatalf("createHTTPExporter: %v", err)
+		}
+		defer func() { _ = exp.Shutdown(ctx) }()
+
+		if err := exp.Export(ctx, oneMetric()); err != nil {
+			t.Errorf("Export against a pinned self-signed CA failed: %v", err)
+		}
+	})
+
+	// tls_ca_cert outranks insecure: pinning a CA must enforce verification even though
+	// insecure defaults to true, otherwise pinning would silently degrade to skip-verify.
+	t.Run("pinned CA outranks the insecure default", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "unrelated-ca"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			IsCA:                  true,
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatalf("create cert: %v", err)
+		}
+		caPath := filepath.Join(t.TempDir(), "unrelated.pem")
+		if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatalf("write CA: %v", err)
+		}
+
+		exp, err := createHTTPExporter(ctx, &MetricsConfig{
+			Endpoint:  srv.URL + "/v1/metrics",
+			TLSCACert: caPath,
+			Insecure:  true,
+		})
+		if err != nil {
+			t.Fatalf("createHTTPExporter: %v", err)
+		}
+		defer func() { _ = exp.Shutdown(ctx) }()
+
+		if err := exp.Export(ctx, oneMetric()); err == nil {
+			t.Error("Export succeeded against a CA that did not sign the server certificate")
+		}
+	})
+
+	t.Run("plain http endpoint still exports over plaintext", func(t *testing.T) {
+		endpoint, hits := newReceiver(t, false)
+		exp, err := createHTTPExporter(ctx, &MetricsConfig{Endpoint: endpoint, Insecure: true})
+		if err != nil {
+			t.Fatalf("createHTTPExporter: %v", err)
+		}
+		defer func() { _ = exp.Shutdown(ctx) }()
+
+		if err := exp.Export(ctx, oneMetric()); err != nil {
+			t.Fatalf("Export over plaintext failed: %v", err)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Errorf("plaintext receiver saw %d requests, want 1", got)
+		}
+	})
+}
+
+func TestHTTPMetricsForceFlushBoundsRetryWait(t *testing.T) {
+	t.Setenv("OTEL_METRIC_EXPORT_TIMEOUT", "30000")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	plugin, err := Init(context.Background(), &Config{Profiles: []*Profile{{
+		Enabled: true, Protocol: ProtocolHTTP, MetricsEnabled: true,
+		MetricsEndpoint: schemas.NewSecretVar(srv.URL + "/v1/metrics"),
+		ExportTimeout:   1, MetricsPushInterval: 300,
+	}}}, testLogger{}, nil, "")
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	// A caller with a longer deadline still gets the profile's export budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = plugin.GetMetricsExporter().provider.ForceFlush(ctx)
+	if err == nil || !strings.Contains(err.Error(), "retry-able request failure") {
+		t.Errorf("ForceFlush returned %v, want the initial retryable error when the export deadline expires", err)
+	}
+	if elapsed := time.Since(start); elapsed < 750*time.Millisecond || elapsed >= 3*time.Second {
+		t.Errorf("ForceFlush took %v, want it to end near export_timeout (1s)", elapsed)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("collector received %d attempts, want only the initial attempt", got)
+	}
+}
+
+func TestMetricsExportRefusesRedirects(t *testing.T) {
+	for _, code := range redirectCodes {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			collectorURL, collectorHits, targetHits := redirectPair(t, code)
+
+			exp, err := createHTTPExporter(context.Background(), &MetricsConfig{Endpoint: collectorURL + "/v1/metrics", Insecure: true})
+			if err != nil {
+				t.Fatalf("createHTTPExporter: %v", err)
+			}
+			defer func() { _ = exp.Shutdown(context.Background()) }()
+
+			assertRedirectRefused(t, exp.Export(context.Background(), oneMetric()), code, collectorHits, targetHits)
+		})
+	}
+}
+
+func TestHTTPMetricsExportTimeout(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "3000")
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{name: "unset keeps the 10s default", want: 10 * time.Second},
+		{name: "set is used as is", timeout: 7 * time.Second, want: 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := newMetricsHTTPClient(&MetricsConfig{Endpoint: "http://127.0.0.1:4318/v1/metrics", ExportTimeout: tc.timeout})
+			if err != nil {
+				t.Fatalf("newMetricsHTTPClient: %v", err)
+			}
+			if client.Timeout != tc.want {
+				t.Errorf("metrics client timeout = %v, want %v", client.Timeout, tc.want)
+			}
+		})
+	}
+
+	t.Run("profile export_timeout cuts a hung metrics export", func(t *testing.T) {
+		var hung atomic.Bool
+		attempt := make(chan time.Duration, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hung.CompareAndSwap(false, true) {
+				return // later exports, including the one at shutdown, succeed at once
+			}
+			// The server only notices the client giving up once the body is read.
+			_, _ = io.Copy(io.Discard, r.Body)
+			start := time.Now()
+			<-r.Context().Done()
+			attempt <- time.Since(start)
+		}))
+		t.Cleanup(srv.Close)
+
+		raw := fmt.Sprintf(`{"profiles": [
+			{"traces_enabled": false, "protocol": "http", "metrics_enabled": true, "metrics_endpoint": %q, "export_timeout": 1}
+		]}`, srv.URL+"/v1/metrics")
+		var cfg Config
+		if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+
+		go func() { _ = plugin.GetMetricsExporter().provider.ForceFlush(context.Background()) }()
+		select {
+		case got := <-attempt:
+			if got > 3*time.Second {
+				t.Errorf("metrics export ran %v, want it cut near export_timeout (1s)", got)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatal("metrics export still running after 8s, want it cut at export_timeout (1s)")
+		}
+	})
 }

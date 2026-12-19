@@ -201,7 +201,7 @@ func TestNewBedrockStreamException_TypeFromHeader(t *testing.T) {
 // two exceptions whose native status (424 / 408) the retry gate does not
 // recognize and which must be mapped to a transient code.
 func TestNewBedrockStreamException_Retryable(t *testing.T) {
-	// status codes the retry gate honors (transientServerStatusCodes ∪ perKeyFailureStatusCodes).
+	// status codes the retry gate honors (the transient set and the per-key statuses in ClassifyFailure).
 	gateRetryable := map[int]bool{500: true, 502: true, 503: true, 504: true, 429: true}
 
 	cases := []struct {
@@ -265,4 +265,24 @@ func TestParseBedrockHTTPError_NoTypeFallsBack(t *testing.T) {
 	require.NotNil(t, bedrockErr)
 	assert.Equal(t, "InternalServerError", bedrockErr.Type)
 	assert.Equal(t, "something went wrong", bedrockErr.Message)
+}
+
+// TestExecuteBedrockRequest_CarriesAWSRequestID pins that a Bedrock error keeps AWS's own ID for
+// the request through the net/http path, so the retry logs can name it.
+func TestExecuteBedrockRequest_CarriesAWSRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-amzn-RequestId", "1b7e0c2a-aws")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"messages.2.content.0: Content that preceded this block when it was created is missing from this request"}`))
+	}))
+	defer server.Close()
+
+	req, err := http.NewRequest(http.MethodPost, server.URL, nil)
+	require.NoError(t, err)
+
+	provider := &BedrockProvider{client: server.Client()}
+	_, _, _, bifrostErr := provider.executeBedrockRequest(req)
+
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, map[string]string{"x-amzn-requestid": "1b7e0c2a-aws"}, bifrostErr.ExtraFields.ProviderRequestIDs)
 }

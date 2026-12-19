@@ -4,6 +4,8 @@ description: "Get Bifrost running as an HTTP API gateway in 30 seconds with zero
 icon: "play"
 ---
 
+import { RailwayMark, RenderMark, DigitalOceanMark, KoyebMark, HerokuMark, FlyMark, AwsMark, GoogleCloudMark, AzureMark } from "/snippets/deploy-marks.jsx";
+
 ![Bifrost Gateway Installation](../../media/getting-started.png)
 
 ## 30-Second Setup
@@ -29,7 +31,7 @@ Both options work perfectly - choose what fits your workflow:
 npx -y @maximhq/bifrost
 
 # Install a specific version
-npx -y @maximhq/bifrost --transport-version v1.3.9
+npx -y @maximhq/bifrost --transport-version v2.4.0
 ```
 
 #### Docker
@@ -40,9 +42,9 @@ docker pull maximhq/bifrost
 docker run -p 8080:8080 maximhq/bifrost
 
 # Pull a specific version
-docker pull maximhq/bifrost:v1.3.9
-docker pull maximhq/bifrost:v1.3.9-amd64
-docker pull maximhq/bifrost:v1.3.9-arm64
+docker pull maximhq/bifrost:v2.4.0
+docker pull maximhq/bifrost:v2.4.0-amd64
+docker pull maximhq/bifrost:v2.4.0-arm64
 ```
 
 **For Data Persistence**
@@ -53,8 +55,26 @@ docker run -p 8080:8080 -v $(pwd)/data:/app/data maximhq/bifrost
 ```
 
 <Warning>
-These unversioned commands are for local evaluation. For a hosted or production deployment, pin an image version, enable authentication and TLS, and choose durable storage using the [deployment support matrix](/deployment-guides/overview).
+These unversioned commands are for local evaluation. For a hosted or production deployment, pin an image version, enable authentication (the first admin account needs a [setup token](#protect-the-dashboard)) and TLS, and choose durable storage using the [deployment support matrix](/deployment-guides/overview).
 </Warning>
+
+<div className="deploy-cloud">
+  <strong>Deploy to the cloud in one click</strong>
+  <p>
+    Railway, Render, DigitalOcean, Koyeb, and Heroku host the gateway and PostgreSQL for you. AWS, GCP, and Azure open Cloud Shell and deploy a stack into your account with Terraform, serverless or on a new Kubernetes cluster; Cloud Run comes with HTTPS, while the AWS, Azure and Kubernetes endpoints serve plain HTTP until you add TLS, and each guide says what to do before using the dashboard; see the <a href="/deployment-guides/ecs#one-click-deploy">AWS steps</a>, the <a href="/deployment-guides/platforms/cloud-run#one-click-deploy">GCP steps</a>, or the <a href="/deployment-guides/platforms/aks#one-click-deploy">Azure steps</a>, and the <a href="/deployment-guides/platforms/eks#one-click-deploy">EKS</a>, <a href="/deployment-guides/platforms/gke#one-click-deploy">GKE</a>, and <a href="/deployment-guides/platforms/aks#create-an-aks-cluster-instead">AKS</a> cluster paths. Fly.io runs one line from your terminal; see the <a href="/deployment-guides/fly#one-click-deploy">Fly.io steps</a>. Every path provides a setup token for the first admin account and requires a virtual key on inference routes. Most paths generate the token; DigitalOcean and Koyeb ask you to paste your own secrets into their forms, so follow the <a href="/deployment-guides/platforms/digitalocean#one-click-deploy">DigitalOcean</a> or <a href="/deployment-guides/platforms/koyeb#one-click-deploy">Koyeb</a> guide and replace every placeholder before deploying. Use your deployment's URL wherever this guide says <code>http://localhost:8080</code>.
+  </p>
+  <div className="deploy-buttons">
+    <a className="deploy-btn" href="https://railway.com/new/template/blue-dark?utm_medium=integration&utm_source=button&utm_campaign=bifrost" target="_blank" rel="noopener noreferrer"><RailwayMark />Deploy on Railway</a>
+    <a className="deploy-btn" href="https://render.com/deploy?repo=https://github.com/maximhq/bifrost" target="_blank" rel="noopener noreferrer"><RenderMark />Deploy to Render</a>
+    <a className="deploy-btn" href="https://cloud.digitalocean.com/apps/new?repo=https://github.com/maximhq/bifrost/tree/main" target="_blank" rel="noopener noreferrer"><DigitalOceanMark />Deploy on DigitalOcean</a>
+    <a className="deploy-btn" href="https://app.koyeb.com/deploy?type=docker&image=docker.io%2Fmaximhq%2Fbifrost%3Alatest&name=bifrost&service_type=web&instance_type=small&region=fra&ports=8080%3Bhttp%3B%2F&env[APP_HOST]=0.0.0.0&env[BIFROST_CONFIG_B64]=ewogICIkc2NoZW1hIjogImh0dHBzOi8vd3d3LmdldGJpZnJvc3QuYWkvc2NoZW1hIiwKICAiZW5jcnlwdGlvbl9rZXkiOiAiZW52LkJJRlJPU1RfRU5DUllQVElPTl9LRVkiLAogICJzZXR1cF90b2tlbiI6ICJlbnYuQklGUk9TVF9TRVRVUF9UT0tFTiIsCiAgImNsaWVudCI6IHsKICAgICJlbmZvcmNlX2F1dGhfb25faW5mZXJlbmNlIjogdHJ1ZQogIH0sCiAgImNvbmZpZ19zdG9yZSI6IHsKICAgICJlbmFibGVkIjogdHJ1ZSwKICAgICJ0eXBlIjogInBvc3RncmVzIiwKICAgICJjb25maWciOiB7CiAgICAgICJob3N0IjogImVudi5QR19IT1NUIiwKICAgICAgInBvcnQiOiAiZW52LlBHX1BPUlQiLAogICAgICAidXNlciI6ICJlbnYuUEdfVVNFUiIsCiAgICAgICJwYXNzd29yZCI6ICJlbnYuUEdfUEFTU1dPUkQiLAogICAgICAiZGJfbmFtZSI6ICJlbnYuUEdfREFUQUJBU0UiLAogICAgICAic3NsX21vZGUiOiAiZW52LlBHX1NTTF9NT0RFIgogICAgfQogIH0sCiAgImxvZ3Nfc3RvcmUiOiB7CiAgICAiZW5hYmxlZCI6IHRydWUsCiAgICAidHlwZSI6ICJwb3N0Z3JlcyIsCiAgICAiY29uZmlnIjogewogICAgICAiaG9zdCI6ICJlbnYuUEdfSE9TVCIsCiAgICAgICJwb3J0IjogImVudi5QR19QT1JUIiwKICAgICAgInVzZXIiOiAiZW52LlBHX1VTRVIiLAogICAgICAicGFzc3dvcmQiOiAiZW52LlBHX1BBU1NXT1JEIiwKICAgICAgImRiX25hbWUiOiAiZW52LlBHX0RBVEFCQVNFIiwKICAgICAgInNzbF9tb2RlIjogImVudi5QR19TU0xfTU9ERSIKICAgIH0KICB9Cn0K&env[BIFROST_ENCRYPTION_KEY]=CHANGE_ME_LONG_RANDOM_STRING&env[BIFROST_SETUP_TOKEN]=CHANGE_ME_RANDOM_STRING&env[DATABASE_URL]=CHANGE_ME_postgres%3A%2F%2Fuser%3Apassword%40host%3A5432%2Fdb%3Fsslmode%3Drequire" target="_blank" rel="noopener noreferrer"><KoyebMark />Deploy to Koyeb</a>
+    <a className="deploy-btn" href="https://heroku.com/deploy?template=https://github.com/maximhq/bifrost" target="_blank" rel="noopener noreferrer"><HerokuMark />Deploy to Heroku</a>
+    <a className="deploy-btn" href="/deployment-guides/fly#one-click-deploy"><FlyMark />Deploy on Fly.io</a>
+    <a className="deploy-btn" href="https://console.aws.amazon.com/cloudshell/home" target="_blank" rel="noopener noreferrer"><AwsMark />Deploy on AWS</a>
+    <a className="deploy-btn" href="https://shell.cloud.google.com/?show=terminal" target="_blank" rel="noopener noreferrer"><GoogleCloudMark />Deploy on GCP</a>
+    <a className="deploy-btn" href="https://shell.azure.com" target="_blank" rel="noopener noreferrer"><AzureMark />Deploy on Azure</a>
+  </div>
+</div>
 
 ### 2. Configuration Flags
 
@@ -119,6 +139,15 @@ curl -X POST http://localhost:8080/v1/chat/completions \
   }'
 ```
 
+On a cloud deployment from the buttons above, inference routes require a virtual key, so add it as a bearer token and use your deployment's URL:
+
+```bash
+curl -X POST https://<your-deployment>/v1/chat/completions \
+  -H "Authorization: Bearer <virtual key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": "Hello, Bifrost!"}]}'
+```
+
 **🎉 That's it!** Bifrost is running and ready to route AI requests.
 
 ### What Just Happened?
@@ -129,6 +158,34 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 4. **Provider Resolution**: `openai/gpt-4o-mini` tells Bifrost to use OpenAI's GPT-4o Mini model. You can also use bare model names like `gpt-4o-mini`, Bifrost will automatically resolve the provider via the [Model Catalog](/providers/provider-routing#default-provider-resolution)
 5. **Automatic Routing**: Bifrost handles authentication, rate limiting, and request routing automatically
 
+### Protect the Dashboard
+
+A fresh Bifrost instance has no password. Anyone who can reach the port can open the dashboard and the admin API. Add a password before you expose Bifrost beyond your own machine.
+
+Running Bifrost without a password is allowed. But the moment you create the first admin account, a **setup token is required**. You pick the value and set it **before you start Bifrost**. If no setup token is set, Bifrost rejects the request to create the admin account.
+
+```bash
+# Generate a random token and keep it somewhere safe
+export BIFROST_SETUP_TOKEN=$(openssl rand -hex 32)
+
+# NPX
+npx -y @maximhq/bifrost
+
+# Docker
+docker run -p 8080:8080 -v $(pwd)/data:/app/data -e BIFROST_SETUP_TOKEN maximhq/bifrost
+```
+
+Then, in the dashboard:
+
+1. Go to **Workspace** → **Config** → **Security**
+2. Turn on **Password protect the dashboard**
+3. Enter an admin username and password
+4. Paste your token into the **Setup token** field and save
+
+<Note>
+  The token is only checked when the first admin account is created. Bifrost never stores it or writes it to logs, and it stops mattering once the account exists. If you forgot to set it, stop Bifrost and start it again with `BIFROST_SETUP_TOKEN` set. You can also set `setup_token` in `config.json`. See [Setting up auth](/quickstart/gateway/setting-up-auth) for the full steps.
+</Note>
+
 ---
 
 ## Configuration Modes
@@ -138,7 +195,7 @@ Bifrost has two user-facing configuration modes:
 | Mode | When to use it | Behavior |
 |-------|------|----------|
 | Web UI / database | You want to manage configuration from the dashboard or management API | Bifrost stores configuration in SQLite or PostgreSQL. If `config.json` is also present, it seeds or reconciles the database at startup. |
-| File-only `config.json` | You want declarative, restart-based configuration with no config database | Bifrost loads configuration from the file at startup. Config-backed UI/API edits are unavailable and file changes require restart. |
+| File-only `config.json` | You want declarative, restart-based configuration with no config database | Bifrost loads configuration from the file at startup. Configuration API routes answer 503, reads included, so the UI cannot show or edit configuration; file changes require restart. |
 
 <Note>
 Omitting `config_store` does **not** mean file-only mode. If `config.json` exists and `config_store` is omitted, Bifrost creates the default SQLite config store and treats the file as DB-backed startup configuration. Set `config_store.enabled: false` only when the file should be the only configuration source.
@@ -240,7 +297,7 @@ Set `config_store.enabled` to `false` when `config.json` should be the only conf
 }
 ```
 
-- **Config UI/API edits are unavailable** - no config store is initialized
+- **Configuration UI/API unavailable** - no config store is initialized, so configuration routes answer `503`, reads included
 - **Read-only file** - Bifrost never modifies `config.json`
 - **Memory-only config** - settings are loaded into memory at startup
 - **Restart required** - changes to `config.json` apply after restart

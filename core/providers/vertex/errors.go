@@ -5,12 +5,24 @@ import (
 	"strings"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
 
+// parseVertexError converts a Vertex error response into a BifrostError, with the retry
+// hint from a google.rpc.RetryInfo error detail or the response headers.
 func parseVertexError(resp *fasthttp.Response) *schemas.BifrostError {
+	bifrostErr := parseVertexErrorBody(resp)
+	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
+	return bifrostErr
+}
+
+// parseVertexErrorBody builds the error from the response body, with the retry hint when the
+// body carries a google.rpc.RetryInfo detail.
+func parseVertexErrorBody(resp *fasthttp.Response) *schemas.BifrostError {
 	var openAIErr schemas.BifrostError
 	var vertexErr []VertexError
 
@@ -82,10 +94,14 @@ func parseVertexError(resp *fasthttp.Response) *schemas.BifrostError {
 				}
 				return createError("Unknown error", "")
 			}
-			return createError(vertexErr.Error.Message, vertexErr.Error.Status)
+			bifrostErr := createError(vertexErr.Error.Message, vertexErr.Error.Status)
+			gemini.ApplyRetryInfo(bifrostErr, vertexErr.Error.Details)
+			return bifrostErr
 		}
 		if len(vertexErr) > 0 {
-			return createError(vertexErr[0].Error.Message, vertexErr[0].Error.Status)
+			bifrostErr := createError(vertexErr[0].Error.Message, vertexErr[0].Error.Status)
+			gemini.ApplyRetryInfo(bifrostErr, vertexErr[0].Error.Details)
+			return bifrostErr
 		}
 		return createError("Unknown error", "")
 	}
@@ -94,11 +110,39 @@ func parseVertexError(resp *fasthttp.Response) *schemas.BifrostError {
 	if openAIErr.Error.Type != nil {
 		openAIStatus = *openAIErr.Error.Type
 	}
+	var single VertexError
 	if openAIStatus == "" {
-		var single VertexError
 		if err := sonic.Unmarshal(decodedBody, &single); err == nil {
 			openAIStatus = single.Error.Status
 		}
 	}
-	return createError(openAIErr.Error.Message, openAIStatus)
+	bifrostErr := createError(openAIErr.Error.Message, openAIStatus)
+	// Only an OpenAI-shaped body (it has a type) carries a real code and param; a Google
+	// body's code is the HTTP status.
+	if openAIErr.Error.Type != nil {
+		bifrostErr.Error.Code = openAIErr.Error.Code
+		bifrostErr.Error.Param = openAIErr.Error.Param
+	}
+	gemini.ApplyRetryInfo(bifrostErr, single.Error.Details)
+	return bifrostErr
+}
+
+// claudeNativeSchemaRejections are the 400s Claude returns for an output_config.format schema it will
+// not compile; the same request succeeds with the schema as the synthetic tool.
+var claudeNativeSchemaRejections = []string{"output_config.format.schema:", "compiled grammar is too large", "grammar compilation timed out", "schema is too complex"}
+
+// markClaudeNativeSchemaRejection flags a Claude request sent with output_config.format whose schema
+// Vertex rejected, so core re-sends it once with the synthetic tool.
+func markClaudeNativeSchemaRejection(ctx *schemas.BifrostContext, jsonBody []byte, bifrostErr *schemas.BifrostError) {
+	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != fasthttp.StatusBadRequest || bifrostErr.Error == nil ||
+		!providerUtils.JSONFieldExists(jsonBody, "output_config.format") {
+		return
+	}
+	message := strings.ToLower(bifrostErr.Error.Message)
+	for _, rejection := range claudeNativeSchemaRejections {
+		if strings.Contains(message, rejection) {
+			ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+			return
+		}
+	}
 }

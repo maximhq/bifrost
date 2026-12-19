@@ -1,3 +1,4 @@
+import i18n from "@/lib/i18n";
 import { BifrostConfig, GlobalProxyConfig, LatestReleaseResponse } from "@/lib/types/config";
 import axios from "axios";
 import { baseApi } from "./baseApi";
@@ -41,6 +42,12 @@ export const configApi = baseApi.injectEndpoints({
 				body: data,
 			}),
 			invalidatesTags: ["UserAgentMappings"],
+		}),
+		getAppIcons: builder.query<{ icons: AppIcon[] }, void>({
+			query: () => ({
+				url: "/logs/app-icons",
+			}),
+			providesTags: ["UserAgentMappings"],
 		}),
 		deleteUserAgentMapping: builder.mutation<{ success: boolean }, string>({
 			query: (id) => ({
@@ -93,7 +100,7 @@ export const configApi = baseApi.injectEndpoints({
 								error: {
 									status: "TIMEOUT_ERROR",
 									error: "Request timeout",
-									data: { error: { message: "Request timeout" } },
+									data: { error: { message: i18n.t("apiErrors.requestTimeout") } },
 								},
 							};
 						}
@@ -105,7 +112,7 @@ export const configApi = baseApi.injectEndpoints({
 						error: {
 							status: "FETCH_ERROR",
 							error: String(error),
-							data: { error: { message: "Network error" } },
+							data: { error: { message: i18n.t("apiErrors.network") } },
 						},
 					};
 				}
@@ -186,6 +193,12 @@ export interface UserAgentMapping {
 	updated_at: string;
 }
 
+export interface AppIcon {
+	app: string;
+	logo: string;
+	logo_mime: string;
+}
+
 export interface UserAgentMappingPayload {
 	pattern: string;
 	match_type: UserAgentMappingMatchType;
@@ -206,6 +219,7 @@ export const {
 	useGetLatestReleaseQuery,
 	useLazyGetLatestReleaseQuery,
 	useGetUserAgentMappingsQuery,
+	useGetAppIconsQuery,
 	useCreateUserAgentMappingMutation,
 	useUpdateUserAgentMappingMutation,
 	useDeleteUserAgentMappingMutation,
