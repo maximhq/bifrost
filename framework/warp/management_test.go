@@ -18,6 +18,8 @@ import (
 type fakeManagement struct {
 	catalog   *ManagementCatalog
 	failWrite string // when set, createVirtualKey is refused by /api with this result
+	failRead  string // when set, every read is refused by /api with this result
+	callErr   error  // when set, every read fails before /api answers
 	mu        sync.Mutex
 	calls     []fakeManagementCall
 }
@@ -48,6 +50,12 @@ func (f *fakeManagement) Call(ctx context.Context, catalog *ManagementCatalog, n
 	}
 	if name == "createVirtualKey" {
 		return `{"virtual_key":{"id":"vk-1","name":"team-a"}}`, false, nil
+	}
+	if f.callErr != nil {
+		return "", false, f.callErr
+	}
+	if f.failRead != "" {
+		return f.failRead, true, nil
 	}
 	return `{"virtual_keys":[],"count":0}`, false, nil
 }
@@ -343,9 +351,9 @@ func TestWarpTurnRefusedWithoutBifrostMCP(t *testing.T) {
 		"spec not loaded": &fakeManagement{},
 	} {
 		t.Run(name, func(t *testing.T) {
-			model := &scriptedModel{turns: []*schemas.BifrostResponsesResponse{TextTurn("There are two routing rules.")}}
+			model := &scriptedModel{turns: []*schemas.BifrostResponsesResponse{TextTurn("There are two model routers.")}}
 			service := managementService(t, model, nil, management)
-			_, err := service.NewTurn(context.Background(), &ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "what routing rules exist?"}}}, 64)
+			_, err := service.NewTurn(context.Background(), &ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "what model routers exist?"}}}, 64)
 			require.ErrorIs(t, err, ErrNoBifrostMCP)
 			require.Zero(t, model.calls, "the model must not run")
 

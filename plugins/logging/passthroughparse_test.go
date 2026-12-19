@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/stretchr/testify/require"
 )
@@ -40,10 +42,10 @@ type passthroughCall struct {
 // runPassthroughCall drives one non-streaming passthrough call through PreLLMHook and PostLLMHook,
 // flushes the writer and returns the stored row. setup runs on the context before PreLLMHook,
 // afterPre between the hooks (where governance stamps a key's decision).
-func runPassthroughCall(t *testing.T, cfg *Config, requestID string, call passthroughCall, setup, afterPre func(*schemas.BifrostContext)) *logstore.Log {
+func runPassthroughCall(t *testing.T, settings configstore.ClientConfig, requestID string, call passthroughCall, setup, afterPre func(*schemas.BifrostContext)) *logstore.Log {
 	t.Helper()
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), cfg, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, settings), nil, nil)
 	require.NoError(t, err)
 
 	contentType := call.contentType
@@ -99,7 +101,7 @@ func passthroughParamsMap(t *testing.T, row *logstore.Log) map[string]interface{
 var openAIChatCall = passthroughCall{provider: schemas.OpenAI, model: "gpt-4o", path: "/v1/chat/completions", requestBody: ptChatRequest, status: 200, responseBody: ptChatResponse}
 
 func TestPassthroughLogParsesOpenAIChat(t *testing.T) {
-	row := runPassthroughCall(t, &Config{}, "req-pt-chat", openAIChatCall, nil, nil)
+	row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-chat", openAIChatCall, nil, nil)
 
 	// Stored under the inferred type, tagged as passthrough.
 	require.Equal(t, string(schemas.ChatCompletionRequest), row.Object)
@@ -132,7 +134,7 @@ func TestPassthroughLogParsesOpenAIChat(t *testing.T) {
 }
 
 func TestPassthroughLogParsesAnthropicMessages(t *testing.T) {
-	row := runPassthroughCall(t, &Config{}, "req-pt-anthropic", passthroughCall{
+	row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-anthropic", passthroughCall{
 		provider: schemas.Anthropic, model: "claude-sonnet-4-5", path: "/v1/messages",
 		requestBody: ptAnthropicRequest, status: 200, responseBody: ptAnthropicResponse,
 	}, nil, nil)
@@ -148,7 +150,7 @@ func TestPassthroughLogParsesAnthropicMessages(t *testing.T) {
 // wire format of the provider it wraps (the base type the core worker stamps), while the row keeps
 // the custom provider's name.
 func TestPassthroughLogParsesCustomProviderByBaseType(t *testing.T) {
-	row := runPassthroughCall(t, &Config{}, "req-pt-custom", passthroughCall{
+	row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-custom", passthroughCall{
 		provider: "my-claude", model: "claude-sonnet-4-5", path: "/v1/messages",
 		requestBody: ptAnthropicRequest, status: 200, responseBody: ptAnthropicResponse,
 	}, func(ctx *schemas.BifrostContext) {
@@ -170,22 +172,22 @@ func TestPassthroughLogParsesCustomProviderByBaseType(t *testing.T) {
 func TestPassthroughLogSkipsParsingWithoutContentLogging(t *testing.T) {
 	tests := []struct {
 		name     string
-		cfg      *Config
+		settings configstore.ClientConfig
 		setup    func(*schemas.BifrostContext)
 		afterPre func(*schemas.BifrostContext)
 	}{
-		{name: "static flag", cfg: &Config{DisableContentLogging: new(true)}},
-		{name: "virtual key stamped after PreLLMHook", cfg: &Config{}, afterPre: func(ctx *schemas.BifrostContext) {
+		{name: "static flag", settings: configstore.ClientConfig{DisableContentLogging: true}},
+		{name: "virtual key stamped after PreLLMHook", afterPre: func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceDisableContentLogging, true)
 		}},
-		{name: "per-request header", cfg: &Config{}, setup: func(ctx *schemas.BifrostContext) {
+		{name: "per-request header", setup: func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestStorageOverride, true)
 			ctx.SetValue(schemas.BifrostContextKeyDisableContentLogging, true)
 		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			row := runPassthroughCall(t, tt.cfg, "req-pt-off", openAIChatCall, tt.setup, tt.afterPre)
+			row := runPassthroughCall(t, tt.settings, "req-pt-off", openAIChatCall, tt.setup, tt.afterPre)
 			// The route still types the row: typing reads no content.
 			require.Equal(t, string(schemas.ChatCompletionRequest), row.Object)
 			require.True(t, row.IsPassthrough)
@@ -211,7 +213,7 @@ func TestPassthroughLogParsingIsBestEffort(t *testing.T) {
 	t.Run("garbage response keeps parsed input", func(t *testing.T) {
 		call := openAIChatCall
 		call.responseBody = `{"choices": [`
-		row := runPassthroughCall(t, &Config{}, "req-pt-garbage", call, nil, nil)
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-garbage", call, nil, nil)
 		require.Equal(t, logStatusSuccess, row.Status)
 		require.Len(t, row.InputHistoryParsed, 2)
 		require.Nil(t, row.OutputMessageParsed)
@@ -221,7 +223,7 @@ func TestPassthroughLogParsingIsBestEffort(t *testing.T) {
 		call := openAIChatCall
 		call.requestBody = `{"messages": 1}`
 		call.responseBody = `not json`
-		row := runPassthroughCall(t, &Config{}, "req-pt-raw", call, nil, nil)
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-raw", call, nil, nil)
 		require.Equal(t, logStatusSuccess, row.Status)
 		require.Empty(t, row.InputHistoryParsed)
 		require.Nil(t, row.OutputMessageParsed)
@@ -233,13 +235,13 @@ func TestPassthroughLogParsingIsBestEffort(t *testing.T) {
 		call := openAIChatCall
 		call.status = 400
 		call.responseBody = `{"error":{"message":"bad request"}}`
-		row := runPassthroughCall(t, &Config{}, "req-pt-400", call, nil, nil)
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-400", call, nil, nil)
 		require.Equal(t, logStatusError, row.Status)
 		require.Len(t, row.InputHistoryParsed, 2)
 		require.Nil(t, row.OutputMessageParsed)
 	})
 	t.Run("route with no typed equivalent stays raw", func(t *testing.T) {
-		row := runPassthroughCall(t, &Config{}, "req-pt-ft", passthroughCall{
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-ft", passthroughCall{
 			provider: schemas.OpenAI, path: "/v1/fine-tuning/jobs", requestBody: `{"training_file":"f"}`, status: 200, responseBody: `{"id":"ftjob-1"}`,
 		}, nil, nil)
 		require.Empty(t, row.InputHistoryParsed)
@@ -253,7 +255,7 @@ func TestPassthroughLogParsingIsBestEffort(t *testing.T) {
 // fields a typed request does, through the shared capture and output helpers.
 func TestPassthroughLogParsesMediaRoutes(t *testing.T) {
 	t.Run("openai embeddings", func(t *testing.T) {
-		row := runPassthroughCall(t, &Config{}, "req-pt-embed", passthroughCall{
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-embed", passthroughCall{
 			provider: schemas.OpenAI, model: "text-embedding-3-small", path: "/v1/embeddings", status: 200,
 			requestBody:  `{"model":"text-embedding-3-small","input":"hello"}`,
 			responseBody: `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":1,"total_tokens":1}}`,
@@ -263,7 +265,7 @@ func TestPassthroughLogParsesMediaRoutes(t *testing.T) {
 		require.Equal(t, string(schemas.EmbeddingRequest), passthroughParamsMap(t, row)["parsed_type"])
 	})
 	t.Run("openai speech input", func(t *testing.T) {
-		row := runPassthroughCall(t, &Config{}, "req-pt-speech", passthroughCall{
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-speech", passthroughCall{
 			provider: schemas.OpenAI, model: "gpt-4o-mini-tts", path: "/v1/audio/speech", status: 200,
 			requestBody:  `{"model":"gpt-4o-mini-tts","input":"Hi there","voice":"alloy"}`,
 			responseBody: "\x00\xffID3 binary",
@@ -273,7 +275,7 @@ func TestPassthroughLogParsesMediaRoutes(t *testing.T) {
 		require.Equal(t, string(schemas.SpeechRequest), passthroughParamsMap(t, row)["parsed_type"])
 	})
 	t.Run("openai image generation", func(t *testing.T) {
-		row := runPassthroughCall(t, &Config{}, "req-pt-image", passthroughCall{
+		row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-image", passthroughCall{
 			provider: schemas.OpenAI, model: "gpt-image-1", path: "/v1/images/generations", status: 200,
 			requestBody:  `{"model":"gpt-image-1","prompt":"a red fox"}`,
 			responseBody: `{"created":1,"data":[{"b64_json":"aGk="}]}`,
@@ -299,7 +301,7 @@ func TestPassthroughLogSummarizesMultipartUploads(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 
-	row := runPassthroughCall(t, &Config{}, "req-pt-multipart", passthroughCall{
+	row := runPassthroughCall(t, configstore.ClientConfig{}, "req-pt-multipart", passthroughCall{
 		contentType: w.FormDataContentType(), provider: schemas.OpenAI, model: "whisper-1", path: "/v1/audio/transcriptions",
 		requestBody: buf.String(), status: 200, responseBody: `{"text":"hello from the clip"}`,
 	}, nil, nil)
@@ -322,7 +324,7 @@ func TestPassthroughLogSummarizesMultipartUploads(t *testing.T) {
 // so every passthrough row carries the tag the logs API documents.
 func TestPassthroughErrorWithoutPendingEntryIsTagged(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)

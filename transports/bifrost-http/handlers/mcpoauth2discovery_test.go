@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -75,7 +77,7 @@ func TestDiscovery_AuthorizationServerMetadata(t *testing.T) {
 	assert.Equal(t, true, doc["client_id_metadata_document_supported"])
 
 	// Capping /mcp below 2025-11-25 stops advertising them; dynamic registration stays.
-	h.store.ClientConfig.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618 })
 	ctx = &fasthttp.RequestCtx{}
 	h.handleASMetadata(ctx)
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
@@ -89,7 +91,9 @@ func TestDiscovery_AuthorizationServerMetadata(t *testing.T) {
 // served without it, so no URL built from the issuer carries "//".
 func TestDiscovery_IssuerWithTrailingSlash(t *testing.T) {
 	cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = schemas.NewSecretVar(testIssuer + "/")
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.IssuerURL = schemas.NewSecretVar(testIssuer + "/")
+	})
 	h, err := NewOAuth2DiscoveryHandler(cfg)
 	require.NoError(t, err)
 
@@ -118,7 +122,7 @@ func TestDiscovery_IssuerWithTrailingSlash(t *testing.T) {
 // TestDiscovery_AdditionalIssuer pins that every discovery URL follows the issuer
 // of the hostname the request arrived on, and an unknown hostname gets the primary.
 func TestDiscovery_AdditionalIssuer(t *testing.T) {
-	cfg := withTunnelIssuer(newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false))
+	cfg := withTunnelIssuer(t, newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false))
 	h, err := NewOAuth2DiscoveryHandler(cfg)
 	require.NoError(t, err)
 	for host, issuer := range map[string]string{"bifrost-tunnel.test": testTunnelIssuer, "bifrost.test": testIssuer, "evil.test": testIssuer} {
@@ -141,7 +145,9 @@ func TestDiscovery_AdditionalIssuer(t *testing.T) {
 	}
 
 	// With a browser URL, a client on the tunnel is sent to it to sign in.
-	cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	})
 	ctx := hostCtx("bifrost-tunnel.test")
 	h.handleASMetadata(ctx)
 	var doc map[string]any
@@ -155,7 +161,9 @@ func TestDiscovery_AdditionalIssuer(t *testing.T) {
 // client's backend calls, and the issuer it checks, stays on issuer_url.
 func TestDiscovery_BrowserBaseURL(t *testing.T) {
 	cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
-	cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	})
 	h, err := NewOAuth2DiscoveryHandler(cfg)
 	require.NoError(t, err)
 
@@ -262,12 +270,12 @@ func TestDiscovery_ExtensionOnlyServer(t *testing.T) {
 	h.handlePRM(prm)
 	assert.Equal(t, fasthttp.StatusNotFound, prm.Response.StatusCode(), "/mcp does not take Bifrost tokens with MCP OAuth off")
 
-	issuer := cfg.ClientConfig.OAuth2ServerConfig.IssuerURL
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = nil
+	issuer := cfg.ClientSettings().OAuth2ServerConfig.IssuerURL
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = nil })
 	unpinned := &fasthttp.RequestCtx{}
 	h.handleASMetadata(unpinned)
 	assert.Equal(t, fasthttp.StatusNotFound, unpinned.Response.StatusCode(), "never served on a Host-derived issuer")
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = issuer
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = issuer })
 
 	h.SetExtensions(fakeGrantExtension{grantType: "urn:test:grant", off: true})
 	for name, serve := range map[string]func(*fasthttp.RequestCtx){"metadata": h.handleASMetadata, "jwks": h.handleJWKS} {
@@ -285,7 +293,7 @@ func TestDiscovery_ExtensionOnlyServer(t *testing.T) {
 func TestDiscovery_ResourceMetadataUnderIssuerPath(t *testing.T) {
 	const issuer = "https://bifrost.test/bifrost"
 	cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = schemas.NewSecretVar(issuer)
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = schemas.NewSecretVar(issuer) })
 	h, err := NewOAuth2DiscoveryHandler(cfg)
 	require.NoError(t, err)
 

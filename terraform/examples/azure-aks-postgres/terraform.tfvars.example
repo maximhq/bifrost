@@ -1,0 +1,12 @@
+region            = "eastus"
+name_prefix       = "bifrost"
+# image_tag         = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
+node_count        = 2
+node_machine_type = "Standard_D2s_v3"
+# image_repository = "us-west1-docker.pkg.dev/bifrost-enterprise/your-org/bifrost"
+
+# AKS network policy engine (azure or calico). Off by default. Turning it on for
+# a cluster that has none updates it in place. WARNING: changing or removing a
+# policy the cluster already has replaces the cluster, with its nodes and
+# workloads; check the plan before applying.
+# network_policy = "azure"

@@ -2149,6 +2149,126 @@ func TestWarpAgentInvalidArgumentsResultIsValidJSON(t *testing.T) {
 	require.Empty(t, management.called(), "a call with unparseable arguments never reaches /api")
 }
 
+// Every refusal and failure handed back to the model is valid JSON whose error
+// field is the message itself, whatever the message carries: a tool name in
+// quotes, quotes and control characters from an /api answer or a transport
+// error, or bytes that are not UTF-8.
+func TestWarpAgentErrorResultsAreValidJSON(t *testing.T) {
+	requireError := func(t *testing.T, result, want string) {
+		t.Helper()
+		require.True(t, json.Valid([]byte(result)), "result is not valid JSON: %s", result)
+		require.Equal(t, want, gjson.Get(result, "error").String(), result)
+	}
+
+	t.Run("an unknown tool", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		for _, name := range []string{"createVirtualKey", "no_such_tool", `odd"name`} {
+			result, failed := agent.executeTool(context.Background(), name, `{}`)
+			require.True(t, failed, name)
+			requireError(t, result, fmt.Sprintf("no tool named %q is available", name))
+		}
+	})
+
+	t.Run("a management write never reaches /api and is refused as unknown", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		management := newFakeManagement()
+		agent.management, agent.managementCatalog = management, management.catalog
+		result, failed := agent.executeTool(context.Background(), "createVirtualKey", `{"name":"team-a"}`)
+		require.True(t, failed)
+		require.Equal(t, `{"error":"no tool named \"createVirtualKey\" is available"}`, result)
+		require.Empty(t, management.called())
+	})
+
+	t.Run("an argument the tool does not take", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		result, failed := agent.executeTool(context.Background(), "query_logs", `{"filters":{"start_time":"-1d"},"bogus":1}`)
+		require.True(t, failed)
+		require.True(t, json.Valid([]byte(result)), result)
+		require.Contains(t, gjson.Get(result, "error").String(), "query_logs does not take bogus.")
+	})
+
+	t.Run("a tool that fails", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		result, failed := agent.executeTool(context.Background(), "query_logs", `{"filters":{"provider":"openai"}}`)
+		require.True(t, failed)
+		require.True(t, json.Valid([]byte(result)), result)
+		require.Contains(t, gjson.Get(result, "error").String(), "unknown filter fields: provider")
+	})
+
+	message := "upstream said \"no\"\n\x1b[31mred\x1b[0m\ttab"
+	t.Run("a management read that /api refuses", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		management := newFakeManagement()
+		management.failRead = message
+		agent.management, agent.managementCatalog = management, management.catalog
+		result, failed := agent.executeTool(context.Background(), "listVirtualKeys", `{}`)
+		require.True(t, failed)
+		requireError(t, result, message)
+	})
+
+	t.Run("a management read that cannot be made", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		management := newFakeManagement()
+		management.callErr = fmt.Errorf("%s", message)
+		agent.management, agent.managementCatalog = management, management.catalog
+		result, failed := agent.executeTool(context.Background(), "listVirtualKeys", `{}`)
+		require.True(t, failed)
+		requireError(t, result, "the call could not be made: "+message)
+	})
+
+	t.Run("a message that is not UTF-8 still makes valid JSON", func(t *testing.T) {
+		agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+		management := newFakeManagement()
+		management.failRead = "bad \xff byte"
+		agent.management, agent.managementCatalog = management, management.catalog
+		result, failed := agent.executeTool(context.Background(), "listVirtualKeys", `{}`)
+		require.True(t, failed)
+		require.True(t, json.Valid([]byte(result)), "result is not valid JSON: %q", result)
+		require.Equal(t, "bad \ufffd byte", gjson.Get(result, "error").String(), "%q", result)
+	})
+}
+
+// A tool error is bounded as serialized, not as the message it carries: a
+// control character or a byte that is not UTF-8 takes several bytes once
+// escaped, so a message under the budget can encode to a result over it. The
+// message is cut until the result fits, and the result says it was cut.
+func TestWarpAgentErrorResultsFitTheByteBudgetOnceEncoded(t *testing.T) {
+	for name, refusal := range map[string]string{
+		"control characters":       strings.Repeat("\x1b", MaxToolResultBytes),
+		"bytes that are not UTF-8": strings.Repeat("\xff", MaxToolResultBytes),
+		"quotes":                   strings.Repeat(`"`, MaxToolResultBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := newTestAgent(&scriptedModel{}, &fakeLogReader{}, 8)
+			management := newFakeManagement()
+			management.failRead = refusal
+			agent.management, agent.managementCatalog = management, management.catalog
+			result, failed := agent.executeTool(context.Background(), "listVirtualKeys", `{}`)
+			require.True(t, failed)
+			require.LessOrEqual(t, len(result), MaxToolResultBytes, "the encoded result is over the budget")
+			require.True(t, json.Valid([]byte(result)), "result is not valid JSON")
+			require.True(t, gjson.Get(result, "truncated").Bool(), "a cut result says so")
+			require.True(t, strings.HasSuffix(gjson.Get(result, "error").String(), truncationMarker), "and its message ends with the marker")
+			require.Greater(t, len(result), MaxToolResultBytes/2, "the cut keeps as much of the message as fits")
+		})
+	}
+
+	t.Run("a message that fits is left whole and unmarked", func(t *testing.T) {
+		message := strings.Repeat("a", MaxToolResultBytes/2)
+		result := toolErrorResult(message)
+		require.Equal(t, message, gjson.Get(result, "error").String())
+		require.False(t, gjson.Get(result, "truncated").Exists())
+	})
+
+	t.Run("a cut never splits a character", func(t *testing.T) {
+		result := toolErrorResult(strings.Repeat("\u00e9", MaxToolResultBytes))
+		require.LessOrEqual(t, len(result), MaxToolResultBytes)
+		require.True(t, json.Valid([]byte(result)))
+		require.NotContains(t, gjson.Get(result, "error").String(), "\ufffd")
+		require.True(t, gjson.Get(result, "truncated").Bool())
+	})
+}
+
 // The same live run read an all-empty alias ranking as a finding about
 // spread. A breakdown by a field the requests never set says nothing about
 // them; the prompt has to say so, whichever field it was.

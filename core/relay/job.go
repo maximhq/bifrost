@@ -27,6 +27,7 @@ import (
 // endpoint route started, captured at start so an endpoint config edited later does not change
 // how a job already running is settled. It rides on the job row's params column as JSON.
 type JobSnapshot struct {
+	RouteID            string                    `json:"route_id,omitempty"` // the start route, so a status check is authorised against the route that started the job
 	Job                schemas.RelayJobConfig    `json:"job"`
 	Usage              *schemas.RelayUsageConfig `json:"usage,omitempty"`                // the mapping the terminal poll response is priced with, fully merged
 	IgnoreUpstreamCost bool                      `json:"ignore_upstream_cost,omitempty"` // the endpoint's ignore_upstream_cost at start
@@ -232,6 +233,7 @@ func jobSnapshotFor(cfg *schemas.RelayConfig, route schemas.RelayRouteConfig, ig
 		return "", nil
 	}
 	snap := JobSnapshot{
+		RouteID:            route.ID,
 		Job:                *route.Job,
 		Usage:              mergeUsageConfig(mergeUsageConfig(cfg.Usage, route.Usage), route.Job.Usage),
 		IgnoreUpstreamCost: ignoreUpstreamCost,
@@ -254,16 +256,10 @@ func jobSnapshotFor(cfg *schemas.RelayConfig, route schemas.RelayRouteConfig, ig
 	return string(data), nil
 }
 
-// maxRelayJobIDLength keeps the job row key (relay-job:{relay}:g{n}:{id}) within its column.
-const maxRelayJobIDLength = 160
-
 // validRelayJobID accepts printable ASCII without spaces, backslashes, ? or #, and no . or ..
 // path segment: the id is substituted into the poll path as is (an ARN keeps its slashes), so an
 // id the upstream returns must not be able to leave the configured path.
 func validRelayJobID(id string) bool {
-	if len(id) > maxRelayJobIDLength {
-		return false
-	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
 		if c <= ' ' || c >= 0x7f || c == '\\' || c == '?' || c == '#' {
@@ -326,6 +322,31 @@ func (e *endpoint) statusCheckCandidates(ctx context.Context, req *schemas.Bifro
 		}
 	}
 	return out
+}
+
+// jobRouteIDs returns the IDs of the job routes using the status check routeKey names, in job
+// order. Routes sharing one poll template share a key, so each of them is named: it is the
+// fallback for a job whose row predates recording its start route.
+func (e *endpoint) jobRouteIDs(routeKey string) []string {
+	var out []string
+	for _, i := range e.jobOrder {
+		route := e.routes[i]
+		if route.id != "" && route.jobRouteKey == routeKey && !slices.Contains(out, route.id) {
+			out = append(out, route.id)
+		}
+	}
+	return out
+}
+
+// statusJob names the job a confirmed status check reads and the templates it matched, each with
+// the routes that start jobs with it. Core reads nothing here: access reads the job's row for its
+// start route, and only when it needs to.
+func (e *endpoint) statusJob(jobID string, matches []schemas.RelayJobMatch) *schemas.RelayStatusJob {
+	job := &schemas.RelayStatusJob{JobID: jobID, Templates: make([]schemas.RelayStatusTemplate, 0, len(matches))}
+	for _, match := range matches {
+		job.Templates = append(job.Templates, schemas.RelayStatusTemplate{RouteKey: match.RouteKey, FallbackRouteIDs: e.jobRouteIDs(match.RouteKey)})
+	}
+	return job
 }
 
 // pollFixedText is how much fixed text a poll template's path, headers and body carry, so a more
@@ -910,7 +931,7 @@ func (route *compiledRoute) jobHandle(contentType string, body []byte) (*schemas
 		return nil, fmt.Errorf("the job id at %s is empty", route.job.IDPath)
 	}
 	if !validRelayJobID(id) {
-		return nil, fmt.Errorf("the job id at %s is not safe to poll with (%d bytes; printable ASCII, no spaces, \\, ?, # or . segments, at most %d bytes)", route.job.IDPath, len(id), maxRelayJobIDLength)
+		return nil, fmt.Errorf("the job id at %s is not safe to poll with (printable ASCII, no spaces, \\, ?, # or . segments)", route.job.IDPath)
 	}
 	return &schemas.RelayJobHandle{ID: id, IntervalSeconds: route.jobInterval, Params: route.jobParams, ReusedIDIsNewJob: route.job.ReusedIDIsNewJob, RouteKey: route.jobRouteKey}, nil
 }

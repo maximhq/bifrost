@@ -38,6 +38,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.BytePlus,
 	schemas.Cerebras,
 	schemas.Cohere,
+	schemas.CoreWeaveForge,
 	schemas.Databricks,
 	schemas.DeepSeek,
 	schemas.Elevenlabs,
@@ -263,10 +264,10 @@ func keyValueMayBeEmpty(providerKey schemas.ModelProvider, key *schemas.Key) boo
 // routingErrorSummary produces a sanitized, audit-safe one-line summary of a
 // BifrostError for emission to the per-request routing engine log trail.
 // It deliberately omits the upstream provider message — which can echo back
-// API keys, tokens, or user input — and surfaces only the error type and HTTP
-// status code. Used by the core fallback orchestrator so the routing log
-// records *why* a fallback was triggered without leaking secrets into log
-// storage or the UI.
+// API keys, tokens, or user input — and surfaces only the error type, HTTP
+// status code and the provider's own request IDs. Used by the core fallback
+// orchestrator so the routing log records *why* a fallback was triggered
+// without leaking secrets into log storage or the UI.
 func routingErrorSummary(e *schemas.BifrostError) string {
 	if e == nil {
 		return "unknown error"
@@ -279,6 +280,9 @@ func routingErrorSummary(e *schemas.BifrostError) string {
 	}
 	if e.StatusCode != nil {
 		parts = append(parts, fmt.Sprintf("HTTP %d", *e.StatusCode))
+	}
+	if ids := providerUtils.FormatProviderRequestIDs(e.ExtraFields.ProviderRequestIDs); ids != "" {
+		parts = append(parts, ids)
 	}
 	if len(parts) == 0 {
 		return "request failed"
@@ -398,7 +402,7 @@ func newBifrostMessageChan(message *schemas.BifrostResponse) chan *schemas.Bifro
 }
 
 // stampRequestedRoute records the provider/model the caller sent, before any
-// PreRequestHook (routing rules, load balancing, session routing) rewrites them,
+// PreRequestHook (model routers, load balancing, session routing) rewrites them,
 // so plugins can read the original and RoutingInfo can report it. Always written,
 // even when empty, so a reused context never reports a previous request's route.
 // A large-payload request carries its model in LargePayloadMetadata rather than
@@ -472,8 +476,12 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	// previous provider's headers would otherwise survive on the context and
 	// be forwarded with the fallback's error response (#6973).
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
-	// Tools a provider dropped belong to the attempt that dropped them.
+	// Tools and parameters a provider dropped belong to the attempt that dropped them. The compat
+	// plugin clears its own entries in its pre-hook; a provider request builder appends to the same list.
 	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
+	ctx.ClearValue(schemas.BifrostContextKeyCompatDroppedParams)
+	// Whether safeguards went upstream belongs to the attempt that sent them.
+	ctx.ClearValue(schemas.BifrostContextKeySafeguardsSent)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the
@@ -662,6 +670,18 @@ func isBatchRequestType(reqType schemas.RequestType) bool {
 // isFileRequestType returns true if the given request type is a file API operation.
 func isFileRequestType(reqType schemas.RequestType) bool {
 	return reqType == schemas.FileUploadRequest || reqType == schemas.FileListRequest || reqType == schemas.FileRetrieveRequest || reqType == schemas.FileDeleteRequest || reqType == schemas.FileContentRequest
+}
+
+// passesKeyListToProvider reports whether the request type hands the whole key list to the provider,
+// which walks it itself: every batch, file, container and cached content operation except the ones
+// that create, which pick one key.
+func passesKeyListToProvider(reqType schemas.RequestType) bool {
+	switch reqType {
+	case schemas.BatchCreateRequest, schemas.FileUploadRequest, schemas.ContainerCreateRequest,
+		schemas.ContainerFileCreateRequest, schemas.CachedContentCreateRequest:
+		return false
+	}
+	return isBatchRequestType(reqType) || isFileRequestType(reqType) || isContainerRequestType(reqType) || isCachedContentRequestType(reqType)
 }
 
 // isKeyScopedLookupRequest reports whether the request addresses one stored object by id through a single-key provider call;

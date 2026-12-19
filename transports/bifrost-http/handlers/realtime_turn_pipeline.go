@@ -153,6 +153,15 @@ func applyRealtimeRawStorageContext(ctx *schemas.BifrostContext, storeRaw bool) 
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, storeRaw && !sendBackRawResponse)
 }
 
+// applyRealtimeRawModeContext marks a session on an errors_only provider, so raw
+// payloads stay off its successful turns. Turn contexts inherit the mark.
+func applyRealtimeRawModeContext(ctx *schemas.BifrostContext, errorsOnly bool) {
+	if ctx == nil {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, errorsOnly)
+}
+
 func shouldStoreRealtimeRawPayloads(ctx *schemas.BifrostContext) bool {
 	if ctx == nil {
 		return false

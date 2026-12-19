@@ -138,6 +138,91 @@ func TestProxyRefusesNamesOutsideItsDomain(t *testing.T) {
 	}
 }
 
+// TestProxyForwardsListedHostsOutsideItsDomain: a host listed in forward reaches the fleet like a
+// proxy-only name and keeps its Host; an unlisted one still answers 502; clearing forward refuses it again.
+func TestProxyForwardsListedHostsOutsideItsDomain(t *testing.T) {
+	fleet, _ := newFleetWithTools(t)
+	client, _ := startProxy(t, fleet, nil)
+	fleetURL, _ := url.Parse(fleet.URL())
+	base := "http://203.0.113.10:" + fleetURL.Port()
+	get := func(raw string) (int, string) {
+		t.Helper()
+		resp, err := client.Get(raw)
+		if err != nil {
+			t.Fatalf("GET %s through the proxy: %v", raw, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, string(body)
+	}
+
+	controlPost(t, fleet, `{"proxy":{"forward":["203.0.113.10"]}}`)
+	enableOAuth(t, fleet)
+	if code, body := get(base + "/.well-known/oauth-protected-resource/s/alpha/mcp"); code != 200 || !strings.Contains(body, base+"/s/alpha/mcp") {
+		t.Fatalf("expected 200 with metadata on the forwarded host, got %d %s", code, body)
+	}
+	if code, _ := get("http://198.51.100.7:" + fleetURL.Port() + "/x"); code != http.StatusBadGateway {
+		t.Fatalf("expected an unlisted host to answer 502, got %d", code)
+	}
+	controlPost(t, fleet, `{"proxy":{}}`)
+	if code, _ := get(base + "/.well-known/oauth-protected-resource/s/alpha/mcp"); code != http.StatusBadGateway {
+		t.Fatalf("expected 502 once forward is cleared, got %d", code)
+	}
+}
+
+// TestProxyServesTLSAndCanRefuseConnect: the proxy's port also speaks TLS, with a certificate for
+// localhost from the proxy's CA, and forwards absolute-form requests over it; refuse_connect answers
+// CONNECT with 403 (logged) while plain forwarding still works, and clearing it tunnels again.
+func TestProxyServesTLSAndCanRefuseConnect(t *testing.T) {
+	fleet, _ := newFleetWithTools(t)
+	_, base := startProxy(t, fleet, nil)
+	resp, err := http.Get(fleet.URL() + "/control")
+	if err != nil {
+		t.Fatalf("GET /control: %v", err)
+	}
+	var ctl struct {
+		Proxy struct {
+			URL   string `json:"url"`
+			CAPEM string `json:"ca_pem"`
+		} `json:"proxy"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&ctl)
+	resp.Body.Close()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(ctl.Proxy.CAPEM)) {
+		t.Fatalf("expected a CA in proxy.ca_pem")
+	}
+	plain, _ := url.Parse(ctl.Proxy.URL)
+	overTLS, _ := url.Parse("https://localhost:" + plain.Port())
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(overTLS), TLSClientConfig: &tls.Config{RootCAs: pool}}}
+
+	controlPost(t, fleet, `{"proxy":{"refuse_connect":true,"clear_log":true}}`)
+	enableOAuth(t, fleet)
+	resp, err = client.Get(base + "/.well-known/oauth-protected-resource/s/alpha/mcp")
+	if err != nil {
+		t.Fatalf("absolute-form request through the TLS proxy: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), base+"/s/alpha/mcp") {
+		t.Fatalf("expected 200 with metadata on the proxied name, got %d %s", resp.StatusCode, body)
+	}
+	httpsBase := "https://" + strings.TrimPrefix(base, "http://")
+	if _, err := client.Get(httpsBase + "/x"); err == nil || !strings.Contains(err.Error(), "Forbidden") {
+		t.Fatalf("expected CONNECT to be refused with 403, got %v", err)
+	}
+	log := proxyLog(t, fleet)
+	if len(log) != 2 || log[0].Method != "GET" || log[0].Status != 200 || log[1].Method != "CONNECT" || log[1].Status != http.StatusForbidden {
+		t.Fatalf("expected the forwarded GET then a refused CONNECT, got %+v", log)
+	}
+
+	controlPost(t, fleet, `{"proxy":{"clear_log":true}}`)
+	_, _ = client.Get(httpsBase + "/x") // the fleet speaks plain http, so the TLS inside the tunnel fails
+	if log := proxyLog(t, fleet); len(log) != 1 || log[0].Method != "CONNECT" || log[0].Status != 200 {
+		t.Fatalf("expected CONNECT to tunnel once refuse_connect is cleared, got %+v", log)
+	}
+}
+
 // TestProxyAuthAndDown: with auth set the proxy answers 407 to a client without credentials and
 // forwards one with them; down fails the connection; clear_log empties the log.
 func TestProxyAuthAndDown(t *testing.T) {

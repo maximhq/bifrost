@@ -172,9 +172,16 @@ RelayStreamingConfig:
 RelayRouteConfig:
   type: object
   description: >
-    One upstream operation. The most specific matching route wins, and listed order only breaks ties. Without `skip_route_check`,
-    a request matching no route is refused with 404.
+    One upstream operation. The most specific matching route wins, and routes of equal rank keep the order they were first
+    added in. Without `skip_route_check`, a request matching no route is refused with 404.
   properties:
+    id:
+      type: string
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: >
+        Stable route ID (a lowercase UUID) that relay_configs name. On update, send a route's ID back to keep it; a route sent
+        without one keeps the ID of the stored route with the same method, path and headers, or gets a new ID when none matches.
+        An ID that is not one of the relay's routes is rejected with 400.
     method:
       type: string
       enum: [GET, POST, PUT, PATCH, DELETE, HEAD]

@@ -54,6 +54,9 @@ var (
 	// each user manages their own auth and there is no shared upstream
 	// connection to "reconnect". Distinct from "not implemented".
 	ErrMCPReconnectNotApplicable = errors.New("reconnect is not applicable for this client type")
+	// ErrMCPStdioCommandUnavailable signals that a stdio client's configured command is not found,
+	// so its process cannot be started.
+	ErrMCPStdioCommandUnavailable = errors.New("the stdio command cannot be started")
 	// ErrMCPClientNotFound signals that no MCP client is registered under the
 	// given ID. Callers that surface this to an operator should map it to a
 	// 404 rather than a generic failure.
@@ -246,6 +249,13 @@ type MCPCredentialStore interface {
 	// other resolver type errors: there's no separate "admin" credential
 	// distinct from the shared one for those auth types.
 	AdminConnectionHeaders(ctx context.Context, config *MCPClientConfig) (http.Header, error)
+
+	// TryAdminConnectionHeaders hands try the headers AdminConnectionHeaders
+	// resolves and returns try's error, or the error resolving them when try
+	// never ran. A per_user_oauth client whose admin credential a caller's
+	// sign-in stands in for has more than one to offer: a sign-in try reports
+	// rejected is followed by the one before it.
+	TryAdminConnectionHeaders(ctx context.Context, config *MCPClientConfig, try func(http.Header) (rejected bool, err error)) error
 }
 
 // MCPConfig represents the configuration for MCP integration in Bifrost.
@@ -327,7 +337,7 @@ type MCPDiscovery struct {
 	// DiscoveredAt is when this discovery's tools were produced by an
 	// upstream tools/list. The manager compares it against a client's tool
 	// sync interval to decide when a refresh is due. Zero means unknown (e.g.
-	// restored from persisted config), which reads as "not due".
+	// restored from a store), which reads as "not due".
 	DiscoveredAt time.Time
 }
 
@@ -348,6 +358,15 @@ func (d *MCPDiscovery) GetInstructions() string {
 		return ""
 	}
 	return d.Instructions
+}
+
+// IsEmpty reports whether the discovery holds no tools, instructions,
+// resources, resource templates or prompts; nil-safe like GetTools. An empty
+// tool map counts as no tools, so a discovery that found nothing at all is
+// empty.
+func (d *MCPDiscovery) IsEmpty() bool {
+	return d == nil || (len(d.Tools) == 0 && d.Instructions == "" && len(d.Resources) == 0 &&
+		len(d.ResourceTemplates) == 0 && len(d.Prompts) == 0)
 }
 
 // MCPDiscoveryStore holds the discovery results of MCP clients. It is a plain
@@ -596,14 +615,21 @@ func (c *MCPToolManagerConfig) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	DefaultMaxAgentDepth        = 10
-	DefaultToolExecutionTimeout = 30 * time.Second
+	DefaultMaxAgentDepth = 10
+	// DefaultToolExecutionTimeout bounds one MCP tool call when neither tool_manager_config nor
+	// the client sets a timeout. Tools backed by mail, SSH or remote build servers routinely run
+	// past 30s; 3 minutes still bounds a hung server.
+	DefaultToolExecutionTimeout = 180 * time.Second
 
 	// Byte bounds on forwarded instructions. A gateway aggregating tens of upstreams can
 	// otherwise hand every caller an unbounded prefix, which on the inference path is billed
 	// on every request.
 	DefaultMaxInstructionsPerClient = 4096
 	DefaultMaxInstructionsTotal     = 16384
+
+	// MaxMCPClientDescriptionLength bounds an MCP client's description in characters (runes), as JSON Schema's maxLength counts. It is sent to the
+	// model in the code mode catalogue on every request that reaches the client, so it stays one line.
+	MaxMCPClientDescriptionLength = 200
 
 	DefaultCodeModeMaxSourceBytes  = 64 << 10
 	DefaultCodeModeMaxSteps        = 1_000_000
@@ -1261,6 +1287,7 @@ func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) b
 type MCPClientConfig struct {
 	ID                string            `json:"client_id"`                     // Client ID
 	Name              string            `json:"name"`                          // Client name
+	Description       string            `json:"description,omitempty"`         // What the server is for, shown to models in the code mode catalogue
 	EndpointSlug      string            `json:"endpoint_slug"`                 // URL-safe, immutable; serves /mcp/<slug>
 	IsCodeModeClient  bool              `json:"is_code_mode_client"`           // Whether the client is a code mode client
 	ConnectionType    MCPConnectionType `json:"connection_type"`               // How to connect (HTTP, STDIO, SSE, or InProcess)
@@ -1361,17 +1388,10 @@ type MCPClientConfig struct {
 	// config.json entry that omits it can keep the stored value.
 	PerUserDiscovery *bool `json:"per_user_discovery,omitempty"`
 
-	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
+	// LastUserCredential lets a caller's sign-in stand in for a dead admin discovery credential (per_user_oauth); empty inherits the global setting.
+	LastUserCredential MCPLastUserCredential `json:"last_user_credential"`
 
-	// Discovered tools for per-user OAuth clients (persisted so they survive restart)
-	DiscoveredTools map[string]ChatTool `json:"-"` // Discovered tool schemas keyed by prefixed name
-	// DiscoveredInstructions is the upstream's initialize `instructions`, persisted for the
-	// same reason DiscoveredTools is: per-call clients hold no connection to re-read it from.
-	DiscoveredInstructions string `json:"-"`
-	// The upstream's resources, resource templates and prompts, persisted for the same reason.
-	DiscoveredResources         []mcp.Resource         `json:"-"`
-	DiscoveredResourceTemplates []mcp.ResourceTemplate `json:"-"`
-	DiscoveredPrompts           []mcp.Prompt           `json:"-"` // names prefixed like tools
+	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
 
 	// PendingOAuthConfig holds the inline `oauth_config` block declared in
 	// config.json for shared-OAuth MCP clients (auth_type == "oauth").
@@ -1475,24 +1495,80 @@ const (
 	MCPServerTypeOnSlugDisabled MCPServerTypeOnSlug = "disabled"
 )
 
-// mcpServerTypeOnSlugInheritWire is the wire value of MCPServerTypeOnSlugInherit.
-const mcpServerTypeOnSlugInheritWire = "inherit"
+// MCPLastUserCredential is a client's last_user_credential setting. The empty value inherits the
+// global mcp_last_user_credential and is written as "inherit" on the wire.
+type MCPLastUserCredential string
 
-// ParseMCPServerTypeOnSlug converts a server_type_on_slug wire value, refusing an unknown one.
-func ParseMCPServerTypeOnSlug(value string) (MCPServerTypeOnSlug, error) {
-	switch mode := MCPServerTypeOnSlug(value); mode {
-	case mcpServerTypeOnSlugInheritWire:
-		return MCPServerTypeOnSlugInherit, nil
-	case MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled:
-		return mode, nil
+const (
+	MCPLastUserCredentialInherit  MCPLastUserCredential = ""
+	MCPLastUserCredentialEnabled  MCPLastUserCredential = "enabled"
+	MCPLastUserCredentialDisabled MCPLastUserCredential = "disabled"
+)
+
+// mcpInheritWire is the wire value of an inherit/enabled/disabled setting's empty (inherit) value.
+const mcpInheritWire = "inherit"
+
+// validateMCPInheritableSetting refuses a value that is not inherit, enabled or disabled.
+func validateMCPInheritableSetting(field, value string) error {
+	switch value {
+	case "", "enabled", "disabled":
+		return nil
 	}
-	return MCPServerTypeOnSlugInherit, fmt.Errorf("invalid server_type_on_slug %q: must be one of %q, %q, %q", value, mcpServerTypeOnSlugInheritWire, MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled)
+	return fmt.Errorf("invalid %s %q: must be one of %q, %q, %q", field, value, mcpInheritWire, "enabled", "disabled")
+}
+
+// unmarshalMCPInheritableSetting reads an inherit/enabled/disabled wire value; Validate checks it.
+func unmarshalMCPInheritableSetting[T ~string](data []byte, field string) (T, error) {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return "", fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if value == mcpInheritWire {
+		return "", nil
+	}
+	return T(value), nil
+}
+
+// String returns the wire value.
+func (m MCPLastUserCredential) String() string {
+	if m == MCPLastUserCredentialInherit {
+		return mcpInheritWire
+	}
+	return string(m)
+}
+
+// On reports whether the setting is on for a client, given the global setting it inherits.
+func (m MCPLastUserCredential) On(global bool) bool {
+	if m == MCPLastUserCredentialInherit {
+		return global
+	}
+	return m == MCPLastUserCredentialEnabled
+}
+
+// MarshalJSON writes the wire value.
+func (m MCPLastUserCredential) MarshalJSON() ([]byte, error) {
+	return json.Marshal(m.String())
+}
+
+// Validate refuses an unknown value.
+func (m MCPLastUserCredential) Validate() error {
+	return validateMCPInheritableSetting("last_user_credential", string(m))
+}
+
+// UnmarshalJSON reads a wire value.
+func (m *MCPLastUserCredential) UnmarshalJSON(data []byte) error {
+	mode, err := unmarshalMCPInheritableSetting[MCPLastUserCredential](data, "last_user_credential")
+	if err != nil {
+		return err
+	}
+	*m = mode
+	return nil
 }
 
 // String returns the wire value.
 func (m MCPServerTypeOnSlug) String() string {
 	if m == MCPServerTypeOnSlugInherit {
-		return mcpServerTypeOnSlugInheritWire
+		return mcpInheritWire
 	}
 	return string(m)
 }
@@ -1507,13 +1583,14 @@ func (m MCPServerTypeOnSlug) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m.String())
 }
 
-// UnmarshalJSON reads a wire value, refusing an unknown one.
+// Validate refuses an unknown value.
+func (m MCPServerTypeOnSlug) Validate() error {
+	return validateMCPInheritableSetting("server_type_on_slug", string(m))
+}
+
+// UnmarshalJSON reads a wire value.
 func (m *MCPServerTypeOnSlug) UnmarshalJSON(data []byte) error {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return fmt.Errorf("invalid server_type_on_slug: %w", err)
-	}
-	mode, err := ParseMCPServerTypeOnSlug(value)
+	mode, err := unmarshalMCPInheritableSetting[MCPServerTypeOnSlug](data, "server_type_on_slug")
 	if err != nil {
 		return err
 	}
@@ -1915,7 +1992,7 @@ type MCPClientState struct {
 	CancelFunc        context.CancelFunc       `json:"-"`               // Cancel function for SSE connections (not serialized)
 	State             MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *MCPConnectionFailure    `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
-	ConnGeneration    uint64                   `json:"-"`                      // Counts connection swaps; late writers bound to an older Conn compare against it to detect staleness (not serialized)
+	ConnGeneration    uint64                   `json:"-"`                      // Counts connection and per-call credential swaps; late writers compare against it to detect staleness (not serialized)
 	LastDiscoveryHash string                   `json:"-"`                      // Content hash of the last discovery (tools, instructions, resources, prompts) the change callback fired for; gates it to genuine changes (not serialized)
 }
 

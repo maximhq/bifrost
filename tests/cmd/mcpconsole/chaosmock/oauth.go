@@ -86,6 +86,16 @@ type OAuthConfig struct {
 	// with private_key_jwt client authentication and the ES256 and RS256
 	// algorithms it verifies.
 	ClientCredentials bool `json:"client_credentials,omitempty"`
+	// AuthorizationEndpoint replaces the authorization_endpoint the metadata
+	// publishes, verbatim and unchecked, so a client's handling of a bad
+	// discovered endpoint (a javascript: URL, say) can be tested. Empty
+	// publishes the server's own /authorize.
+	AuthorizationEndpoint string `json:"authorization_endpoint,omitempty"`
+	// RegistrationEndpoint replaces the registration_endpoint the metadata
+	// publishes when registration is on, verbatim and unchecked, so a client's
+	// handling of a discovered endpoint on another host can be tested. Empty
+	// publishes the server's own /register.
+	RegistrationEndpoint string `json:"registration_endpoint,omitempty"`
 }
 
 // validate rejects a configuration the server would otherwise misread.
@@ -674,8 +684,14 @@ func (s *Server) ServeAuthorizationServerMetadata(w http.ResponseWriter, r *http
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"},
 	}
+	if cfg.AuthorizationEndpoint != "" {
+		meta["authorization_endpoint"] = cfg.AuthorizationEndpoint
+	}
 	if cfg.Registration == nil || *cfg.Registration {
 		meta["registration_endpoint"] = issuer + "/register"
+		if cfg.RegistrationEndpoint != "" {
+			meta["registration_endpoint"] = cfg.RegistrationEndpoint
+		}
 	}
 	if cfg.MetadataDocuments == "advertised" {
 		meta["client_id_metadata_document_supported"] = true

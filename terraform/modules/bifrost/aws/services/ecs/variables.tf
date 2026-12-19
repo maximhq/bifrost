@@ -62,6 +62,12 @@ variable "security_group_ids" {
   type        = list(string)
 }
 
+variable "load_balancer_security_group_ids" {
+  description = "Security group IDs for the Application Load Balancer. Defaults to security_group_ids."
+  type        = list(string)
+  default     = null
+}
+
 # --- IAM & Secrets ---
 variable "execution_role_arn" {
   description = "ARN of the ECS task execution IAM role."
@@ -119,4 +125,54 @@ variable "assign_public_ip" {
   description = "Assign a public IP to the ECS task. Set to false for private subnet deployments."
   type        = bool
   default     = true
+}
+
+# --- Extra runtime environment ---
+variable "extra_environment" {
+  description = "Additional plain environment variables for the Bifrost container (name/value)."
+  type = list(object({
+    name  = string
+    value = string
+  }))
+  default = []
+}
+
+variable "extra_secrets" {
+  description = "Additional secret environment variables for the Bifrost container (name/valueFrom Secrets Manager ARN, optionally with a JSON key selector)."
+  type = list(object({
+    name      = string
+    valueFrom = string
+  }))
+  default = []
+}
+
+variable "config_hash" {
+  description = "Hash of the configuration document. Set as BIFROST_CONFIG_HASH on the container so a configuration change registers a new task definition revision and rolls the service; the BIFROST_CONFIG secret is referenced by an unversioned ARN, which running tasks never re-read."
+  type        = string
+  default     = null
+}
+
+variable "enable_https" {
+  description = "Add an HTTPS listener on 443 with certificate_arn and redirect port 80 to it."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "https_hostname" {
+  description = "Hostname the HTTPS service URLs are built from when enable_https is true."
+  type        = string
+  default     = null
+}
+
+variable "certificate_arn" {
+  description = "ACM certificate ARN for the HTTPS listener; used only when enable_https is true."
+  type        = string
+  default     = null
+}
+
+variable "https_ingress_rule_ids" {
+  description = "IDs of the 443 ingress rules the caller created for the load balancer security group; the HTTPS listener is created after them. Empty when the caller manages no such rule."
+  type        = list(string)
+  default     = []
 }

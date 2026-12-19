@@ -2822,9 +2822,39 @@ func (provider *AzureProvider) BatchResults(ctx *schemas.BifrostContext, keys []
 	return batchResultsResp, nil
 }
 
-// CountTokens is not supported by the Azure provider.
-func (provider *AzureProvider) CountTokens(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
+// CountTokens uses Azure's Anthropic endpoint for Claude deployments.
+func (provider *AzureProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
+	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
+	}
+	endpoint := resolveAzureEndpoint(ctx, key)
+	if endpoint == "" {
+		return nil, providerUtils.NewConfigurationError("endpoint not set")
+	}
+
+	authHeader, bifrostErr := provider.getAzureAuthHeaders(ctx, key, true)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	authHeader["anthropic-version"] = resolveAnthropicVersion(ctx)
+	return anthropic.HandleAnthropicCountTokensRequest(
+		ctx,
+		provider.client,
+		fmt.Sprintf("%s/anthropic/v1/messages/count_tokens", endpoint),
+		request,
+		anthropic.AnthropicRequestBuildConfig{
+			Provider:                  schemas.Azure,
+			Model:                     request.Model,
+			IsCountTokens:             true,
+			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
+			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
+			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+		},
+		authHeader,
+		provider.networkConfig.ExtraHeaders,
+		nil,
+		provider.logger,
+	)
 }
 
 // ModelRetrieve is not supported by the Azure provider.
@@ -3858,6 +3888,9 @@ func (provider *AzureProvider) PassthroughStream(
 		fasthttpReq.Header.Set(k, v)
 	}
 
+	if azurePassthroughAcceptsStreamOptions(url) {
+		req = openai.WithPassthroughStreamUsage(req)
+	}
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}
@@ -3929,6 +3962,40 @@ func (provider *AzureProvider) PassthroughStream(
 			},
 		},
 	), nil
+}
+
+// azurePassthroughAcceptsStreamOptions reports whether the built upstream URL addresses an Azure
+// surface that accepts stream_options. The versionless /openai/v1/ route does; a dated route
+// does only from the api-version that added it (see azureSupportsStreamOptions). Older versions
+// answer an unrecognized argument with 400, so their bodies must go upstream as written.
+func azurePassthroughAcceptsStreamOptions(upstreamURL string) bool {
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		return false
+	}
+	if strings.Contains(parsed.Path, "/openai/v1/") {
+		return true
+	}
+	return azureSupportsStreamOptions(parsed.Query().Get("api-version"))
+}
+
+// azureSupportsStreamOptions reports whether an Azure OpenAI api-version accepts stream_options.
+// Azure's REST specs add it in 2024-09-01-preview and the 2024-10-21 GA; 2024-02-01, 2024-06-01
+// and 2024-08-01-preview lack it. "preview" and "latest" track the newest surface. An empty or
+// unparsable version is treated as unsupported.
+func azureSupportsStreamOptions(apiVersion string) bool {
+	switch apiVersion {
+	case "preview", "latest":
+		return true
+	}
+	if len(apiVersion) < len(time.DateOnly) {
+		return false
+	}
+	date, err := time.Parse(time.DateOnly, apiVersion[:len(time.DateOnly)])
+	if err != nil {
+		return false
+	}
+	return !date.Before(time.Date(2024, time.September, 1, 0, 0, 0, 0, time.UTC))
 }
 
 // buildPassthroughURL constructs the full Azure URL for a passthrough request.

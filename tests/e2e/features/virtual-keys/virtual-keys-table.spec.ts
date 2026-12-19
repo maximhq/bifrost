@@ -193,20 +193,13 @@ test.describe('Virtual Keys Table', () => {
   })
 })
 
-// A shared or hand-edited link can carry a metadata filter key the server refuses. The page must not
-// send it (every list and export request would fail with 400) and must offer to clear it. The API is
-// mocked so the shared test gateway is untouched.
-test.describe('Virtual key metadata filter from the URL', () => {
+test.describe('Virtual key table with mocked API responses', () => {
   test.use({ skipAutoLogin: true })
 
-  test('an invalid metadata_key in the link is not sent and can be cleared', async ({ page }) => {
-    const listQueries: string[] = []
+  test.beforeEach(async ({ page }) => {
     await page.route('**/api/**', async route => {
       const url = new URL(route.request().url())
-      if (url.pathname === '/api/governance/virtual-keys') {
-        listQueries.push(url.search)
-        await route.fulfill({ json: { virtual_keys: [], count: 0, total_count: 0, limit: 25, offset: 0 } })
-      } else if (url.pathname === '/api/session/is-auth-enabled') {
+      if (url.pathname === '/api/session/is-auth-enabled') {
         await route.fulfill({ json: { is_auth_enabled: false, has_valid_token: false, auth_type: 'none', inference_auth_enforced: false } })
       } else if (url.pathname === '/api/version') {
         await route.fulfill({ json: '1.0.0' })
@@ -215,6 +208,38 @@ test.describe('Virtual key metadata filter from the URL', () => {
       } else {
         await route.fulfill({ json: {} })
       }
+    })
+  })
+
+  test('shows the effective active state in the table and when opening a key outside the current page', async ({ page }) => {
+    const legacy = {
+      id: 'legacy', name: 'Legacy key', value: 'test-value',
+      created_at: '2025-01-01T00:00:00Z', updated_at: '2025-01-01T00:00:00Z',
+    }
+    const disabled = { ...legacy, id: 'disabled', name: 'Disabled key', is_active: false }
+    const offPage = { ...legacy, id: 'off-page', name: 'Off-page key', is_active: null }
+    await page.route(url => url.pathname === '/api/governance/virtual-keys', route =>
+      route.fulfill({ json: { virtual_keys: [legacy, disabled], count: 2, total_count: 3, limit: 2, offset: 0 } }))
+    await page.route('**/api/governance/virtual-keys/off-page', route =>
+      route.fulfill({ json: { virtual_key: offPage, virtual_mcp_ids: [] } }))
+
+    await page.goto('/workspace/governance/virtual-keys')
+    await expect(page.getByTestId('vk-active-switch-Legacy key')).toBeChecked()
+    await expect(page.getByTestId('vk-active-switch-Disabled key')).not.toBeChecked()
+
+    await page.goto('/workspace/governance/virtual-keys?selected_vk=off-page')
+    const details = page.getByRole('dialog')
+    await expect(details.getByText('Off-page key', { exact: true })).toBeVisible()
+    await expect(details.getByText('Active', { exact: true })).toBeVisible()
+  })
+
+  // A shared or hand-edited link can carry a metadata filter key the server refuses. The page must not
+  // send it (every list and export request would fail with 400) and must offer to clear it.
+  test('an invalid metadata_key in the link is not sent and can be cleared', async ({ page }) => {
+    const listQueries: string[] = []
+    await page.route(url => url.pathname === '/api/governance/virtual-keys', route => {
+      listQueries.push(new URL(route.request().url()).search)
+      return route.fulfill({ json: { virtual_keys: [], count: 0, total_count: 0, limit: 25, offset: 0 } })
     })
 
     await page.goto('/workspace/governance/virtual-keys?metadata_key=cost%20center&metadata_value=cc-42')

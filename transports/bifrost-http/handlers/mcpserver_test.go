@@ -150,7 +150,7 @@ func callToolResult(t *testing.T, tm MCPToolExecutor) map[string]any {
 	t.Helper()
 	h := &MCPServerHandler{
 		toolExecutor: tm,
-		config:       &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
+		config:       libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 	}
 	h.mcpServer = h.buildServer()
 	tools, _ := h.serverTools([]schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-echo"}}})
@@ -233,7 +233,7 @@ func TestSyncMCPServer_ReadsToolsWithoutTheTriggersIdentity(t *testing.T) {
 	h := &MCPServerHandler{
 		toolExecutor: tm,
 		served:       served,
-		config:       &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
+		config:       libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 	}
 	h.mcpServer = h.buildServer()
 	admin := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -255,7 +255,7 @@ func initializeResult(t *testing.T, tm MCPToolExecutor, ctx context.Context) map
 	t.Helper()
 	h := &MCPServerHandler{
 		toolExecutor: tm,
-		config:       &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
+		config:       libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 	}
 	h.mcpServer = h.buildServer()
 
@@ -426,7 +426,7 @@ func startGateway(t testing.TB, h *MCPServerHandler) string {
 func newGatewayHandler(t testing.TB) *MCPServerHandler {
 	t.Helper()
 	tm := &echoToolManager{fakeInstructionsToolManager{instructions: "gateway instructions"}}
-	h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil)
+	h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), tm, nil, nil)
 	require.NoError(t, err)
 	return h
 }
@@ -493,6 +493,14 @@ func TestMCPGateway_TransportRules(t *testing.T) {
 			body:       modernList,
 			wantStatus: http.StatusBadRequest,
 			wantInBody: "-32020",
+		},
+		{
+			name:       "modern request that names its version only in the body is served",
+			method:     http.MethodPost,
+			headers:    map[string]string{"Content-Type": "application/json", "Mcp-Method": "tools/list"},
+			body:       modernList,
+			wantStatus: http.StatusOK,
+			wantInBody: "gw-echo",
 		},
 		{
 			name:       "unsupported protocol version",
@@ -570,6 +578,10 @@ func TestMCPGateway_ServerMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, int64(1), gjson.Get(body, "id").Int(), "the refusal answers the request's id: %s", body)
 	assert.Equal(t, `["2025-06-18","2025-03-26","2024-11-05"]`, gjson.Get(body, "error.data.supported").Raw, "the client falls back from this list: %s", body)
+	// The cap also holds when the version is named only in the body.
+	status, body = post(t, modernList, map[string]string{"Mcp-Method": "tools/list"})
+	assert.Equal(t, http.StatusBadRequest, status, body)
+	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, mcp.ProtocolVersion20250618, negotiated(t, mcp.ProtocolVersion20251125))
 	assert.Equal(t, mcp.ProtocolVersion20250326, negotiated(t, mcp.ProtocolVersion20250326))
 
@@ -624,7 +636,7 @@ func TestMCPGateway_OriginValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tm := &echoToolManager{fakeInstructionsToolManager{instructions: "gateway instructions"}}
-			cfg := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: tc.enforce, AllowedOrigins: tc.allowed}}
+			cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: tc.enforce, AllowedOrigins: tc.allowed}})
 			h, err := NewMCPServerHandler(context.Background(), cfg, tm, nil, nil)
 			require.NoError(t, err)
 			baseURL := startGateway(t, h)
@@ -669,7 +681,7 @@ func BenchmarkMCPGateway_RefuseOrigin(b *testing.B) {
 		{"listed origin", "https://app.example.com"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			h := &MCPServerHandler{config: &lib.Config{LiveStore: liveStoreForTest(b), ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"*", "https://app.example.com"}}}}
+			h := &MCPServerHandler{config: libtest.WithSettings(b, &lib.Config{LiveStore: liveStoreForTest(b)}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"*", "https://app.example.com"}}})}
 			ctx := &fasthttp.RequestCtx{}
 			if tc.origin != "" {
 				ctx.Request.Header.Set("Origin", tc.origin)
@@ -850,7 +862,7 @@ func (r *refusingToolManager) ExecuteChatMCPTool(ctx context.Context, call *sche
 // (governance, logging) run and the refusal says why, instead of mcp-go answering "not found".
 func TestMCPGateway_NarrowedToolCallReachesBifrost(t *testing.T) {
 	tm := &refusingToolManager{echoToolManager: echoToolManager{fakeInstructionsToolManager{}}}
-	h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil)
+	h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), tm, nil, nil)
 	require.NoError(t, err)
 	h.admitter = slugAdmitter{vmcps: map[string][]string{"nothing": {"other-tool"}}}
 	baseURL := startGateway(t, h)
@@ -933,7 +945,7 @@ func (s *servingToolManager) CompleteMCPArgument(ctx context.Context, params mcp
 func newServingGatewayHandler(t testing.TB) *MCPServerHandler {
 	t.Helper()
 	tm := &servingToolManager{echoToolManager{fakeInstructionsToolManager{}}}
-	h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil)
+	h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), tm, nil, nil)
 	require.NoError(t, err)
 	return h
 }
@@ -1035,7 +1047,7 @@ func TestMCPGateway_RecordsCallerCapabilities(t *testing.T) {
 				servingToolManager: servingToolManager{echoToolManager{fakeInstructionsToolManager{}}},
 				seen:               map[string]*mcp.ClientCapabilities{},
 			}
-			h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil)
+			h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), tm, nil, nil)
 			require.NoError(t, err)
 			baseURL := startGateway(t, h)
 
@@ -1118,7 +1130,7 @@ func (m *inputRequiringToolManager) ExecuteChatMCPTool(ctx context.Context, _ *s
 // with the call across rounds while a separate call gets its own.
 func TestMCPGateway_PassesInputRequiredThrough(t *testing.T) {
 	tm := &inputRequiringToolManager{echoToolManager: echoToolManager{fakeInstructionsToolManager{}}}
-	h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil)
+	h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), tm, nil, nil)
 	require.NoError(t, err)
 	baseURL := startGateway(t, h)
 
@@ -1234,7 +1246,7 @@ func testRelaysUpstreamProgress(t *testing.T, connectionType schemas.MCPConnecti
 		ID: "slow", Name: "slow", EndpointSlug: "slow", ConnectionType: connectionType,
 		ConnectionString: schemas.NewSecretVar(upstreamURL), ToolsToExecute: []string{"*"},
 	}
-	cfg := libtest.MCPClients(t, &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}}, upstreamConfig)
+	cfg := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), upstreamConfig)
 	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, bifrost.NewDefaultLogger(schemas.LogLevelError), nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
 	require.NoError(t, m.AddClient(ctx, upstreamConfig.ID))
@@ -1415,7 +1427,7 @@ func (c *chartToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.C
 // (images and structured content included); a result a plugin rewrote is rebuilt from the message
 // instead, and isError follows the message either way.
 func TestMCPGateway_ToolMetadataAndResultFidelity(t *testing.T) {
-	h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, &chartToolManager{}, nil, nil)
+	h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), &chartToolManager{}, nil, nil)
 	require.NoError(t, err)
 	baseURL := startGateway(t, h)
 	for _, version := range []string{mcp.ProtocolVersion20250618, mcp.ProtocolVersion20251125, mcp.ProtocolVersion20260728} {
@@ -1489,6 +1501,8 @@ func BenchmarkMCPGateway(b *testing.B) {
 		{"discover/2026-07-28", modern("server/discover", ""), `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + modernMeta + `}}`},
 		{"tools-list/2026-07-28", modern("tools/list", ""), `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"tools-call/2026-07-28", modern("tools/call", "gw-echo"), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gw-echo","arguments":{"text":"hi"},` + modernMeta + `}}`},
+		{"tools-list-no-version-header/2025-11-25", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+		{"tools-list-body-version/2026-07-28", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Method": "tools/list"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"prompts-get/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"gw-review","arguments":{"diff":"+1"}}}`},
 		{"resources-read/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"gw://notes/7"}}`},
 	}
@@ -1534,9 +1548,14 @@ func benchmarkGatewayRequest(b *testing.B, h *MCPServerHandler, name, slug strin
 			ctx.Request.Header.Set(k, v)
 		}
 		ctx.Request.SetBodyString(body)
+		// The handler fills a missing version header in; drop it so every iteration starts without one.
+		_, sendsVersion := headers["MCP-Protocol-Version"]
 		b.ReportAllocs()
 		for b.Loop() {
 			ctx.Response.Reset()
+			if !sendsVersion {
+				ctx.Request.Header.Del(mcp.HeaderProtocolVersion)
+			}
 			h.handleMCPServer(&ctx)
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -1840,12 +1859,8 @@ func newPerCallerGatewayHandler(t testing.TB) (*MCPServerHandler, *perCallerTool
 	store := &perCallerNamesStore{names: map[string]configstore.MCPPerUserDiscoveryNames{
 		"notes-id": {Tools: []string{"export", "search"}, Prompts: []string{"review"}, Resources: []string{"file:///alice.md", "file:///bob.md"}},
 	}}
-	config := &lib.Config{
-		LiveStore:    liveStoreForTest(t),
-		ClientConfig: &configstore.ClientConfig{},
-		ConfigStore:  store,
-		MCPConfig:    &schemas.MCPConfig{},
-	}
+	config := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	config.ConfigStore = store
 	libtest.MCPClients(t, config, []*schemas.MCPClientConfig{
 		{ID: "gw-id", Name: "gw"},
 		{ID: "notes-id", Name: "notes", PerUserDiscovery: schemas.Ptr(true)},
@@ -2278,7 +2293,7 @@ func newAppsGateway(tb testing.TB) *MCPServerHandler {
 	tb.Cleanup(ts.Close)
 
 	ctx := context.Background()
-	cfg := &lib.Config{LiveStore: liveStoreForTest(tb), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}}
+	cfg := libtest.WithSettings(tb, &lib.Config{LiveStore: liveStoreForTest(tb), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(tb, cfg, &schemas.MCPClientConfig{
 		ID: "apps", Name: "apps", EndpointSlug: "apps", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
@@ -2318,7 +2333,7 @@ func newCodeModeGateway(tb testing.TB, codeMode bool, slug schemas.MCPServerType
 
 	ctx := context.Background()
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	cfg := &lib.Config{LiveStore: liveStoreForTest(tb), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}}
+	cfg := libtest.WithSettings(tb, &lib.Config{LiveStore: liveStoreForTest(tb), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(tb, cfg, github, slack)
 	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
 	tb.Cleanup(func() { _ = m.Cleanup() })
@@ -2444,6 +2459,51 @@ func TestMCPGateway_ServerTypeOnSlug(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The code mode catalogue on the gateway: the installed listToolFiles is shared by every caller and
+// carries none, so tools/list fills in the caller's own, and initialize names the caller's code mode
+// servers. An endpoint that cannot reach a code mode server is told of none.
+func TestMCPGateway_CodeModeCatalogue(t *testing.T) {
+	ctx := context.Background()
+	baseURL := startGateway(t, newCodeModeGateway(t, true, ""))
+	pointer := "MCP servers available through code mode: github. Each one is a server: find its tools with listToolFiles and readToolFile, then call them from executeToolCode as <server>.<tool>(...)."
+
+	for path, want := range map[string]struct{ catalogue, instructions bool }{
+		"/mcp":        {catalogue: true, instructions: true},
+		"/mcp/bundle": {catalogue: true, instructions: true},
+		"/mcp/github": {catalogue: true, instructions: true},
+		"/mcp/slack":  {},
+	} {
+		tr, err := transport.NewStreamableHTTP(baseURL + path)
+		require.NoError(t, err)
+		c := client.NewClient(tr)
+		require.NoError(t, c.Start(ctx))
+		t.Cleanup(func() { _ = c.Close() })
+		init := mcp.InitializeRequest{}
+		init.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+		initialized, err := c.Initialize(ctx, init)
+		require.NoError(t, err, path)
+		if want.instructions {
+			assert.Equal(t, pointer, initialized.Instructions, "initialize on %s", path)
+		} else {
+			assert.NotContains(t, initialized.Instructions, "code mode", "initialize on %s", path)
+		}
+
+		tools, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		require.NoError(t, err, path)
+		description, listed := "", false
+		for _, tool := range tools.Tools {
+			if tool.Name == coremcp.ToolTypeListToolFiles {
+				description, listed = tool.Description, true
+			}
+		}
+		assert.Equal(t, want.catalogue, listed, "listToolFiles on %s", path)
+		if want.catalogue {
+			assert.True(t, strings.HasSuffix(description, "\n\nServers available through code mode:\n- github (1 tool: create_issue)"),
+				"listToolFiles on %s: %s", path, description)
+		}
 	}
 }
 
@@ -2664,7 +2724,7 @@ func TestMCPGateway_ServerGivenToolNames(t *testing.T) {
 			ConnectionString: schemas.NewSecretVar(url), ToolsToExecute: []string{"*"},
 		})
 	}
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}}
+	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, cfg, clients...)
 	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, bifrost.NewDefaultLogger(schemas.LogLevelError), nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
@@ -2858,6 +2918,42 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	}
 }
 
+// A server tool whose draft-07 schema keeps its types under "definitions" is listed on /mcp with them
+// under $defs and every $ref pointing there.
+func TestMCPGateway_ListsALegacyDefinitionsSchemaWithResolvableRefs(t *testing.T) {
+	ctx := context.Background()
+	upstream := server.NewMCPServer("calendar", "1.0.0", server.WithToolCapabilities(false))
+	upstream.AddTool(mcp.NewToolWithRawSchema("suggest_time", "Suggests a time", json.RawMessage(`{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"definitions": {"Window": {"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}},
+		"properties": {"when": {"$ref": "#/definitions/Window"}}
+	}`)), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	calendar := &schemas.MCPClientConfig{
+		ID: "calendar", Name: "calendar", EndpointSlug: "calendar", ConnectionType: schemas.MCPConnectionTypeInProcess,
+		InProcessServer: upstream, ToolsToExecute: []string{"*"},
+	}
+	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	libtest.MCPClients(t, cfg, calendar)
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+	t.Cleanup(func() { _ = m.Cleanup() })
+	require.NoError(t, m.AddClient(ctx, calendar.ID))
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"calendar": {"calendar-*"}}}, nil)
+	require.NoError(t, err)
+
+	raw, rpcErr := gatewayRequest(t, h, callerContext(""), "tools/list", map[string]any{})
+	require.Nil(t, rpcErr)
+	schema := gjson.GetBytes(raw, `tools.#(name=="calendar-suggest_time").inputSchema`)
+	require.True(t, schema.Exists(), "the tool is listed: %s", raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("properties.when.$ref").String(), schema.Raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("$defs.Window.properties.next.$ref").String(), schema.Raw)
+	assert.False(t, schema.Get("definitions").Exists(), schema.Raw)
+}
+
 // A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an
 // executeToolCode script, and reaches the REST upstream whichever protocol revision the caller speaks.
 func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
@@ -2879,7 +2975,7 @@ func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
 		}
 	}
 	traces, scripted := openAPIClient("traces", false), openAPIClient("scripted", true)
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}}
+	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, cfg, traces, scripted)
 	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()}, lib.NewBaseAccount(cfg), nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
 	t.Cleanup(func() { _ = m.Cleanup() })

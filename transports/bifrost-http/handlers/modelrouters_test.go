@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"gorm.io/gorm"
 )
 
@@ -259,12 +261,14 @@ func TestModelRouterTargetsEndpoint(t *testing.T) {
 	// the one only this endpoint makes, and bodies that do not say what the
 	// targets are: each would otherwise read as no targets and clear them.
 	invalid := map[string]string{
-		"weights do not sum":         `{"targets":[{"tier":"SIMPLE","model":"a","weight":0.5}]}`,
-		"config-only fallback field": `{"targets":[{"tier":"SIMPLE","model":"m","weight":1,"fallbacks":[{"provider":"openai","model":"gpt-4o","provider_key_name":"k"}]}]}`,
-		"empty body object":          `{}`,
-		"misspelled targets key":     `{"target":[{"tier":"SIMPLE","model":"m","weight":1}]}`,
-		"null targets":               `{"targets":null}`,
-		"unknown target field":       `{"targets":[{"tier":"SIMPLE","model":"m","weight":1,"ttft_timeout_ms":500}]}`,
+		"weights do not sum":            `{"targets":[{"tier":"SIMPLE","model":"a","weight":0.5}]}`,
+		"config-only fallback field":    `{"targets":[{"tier":"SIMPLE","model":"m","weight":1,"fallbacks":[{"provider":"openai","model":"gpt-4o","provider_key_name":"k"}]}]}`,
+		"empty body object":             `{}`,
+		"misspelled targets key":        `{"target":[{"tier":"SIMPLE","model":"m","weight":1}]}`,
+		"null targets":                  `{"targets":null}`,
+		"unknown target field":          `{"targets":[{"tier":"SIMPLE","model":"m","weight":1,"timeout_ms":500}]}`,
+		"first-token deadline too long": `{"targets":[{"tier":"SIMPLE","model":"m","weight":1,"ttft_timeout_ms":300001}]}`,
+		"a target without a tier":       `{"targets":[{"model":"m","weight":1}]}`,
 	}
 	for name, payload := range invalid {
 		t.Run(name, func(t *testing.T) {
@@ -283,6 +287,19 @@ func TestModelRouterTargetsEndpoint(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, status, "%v", body)
 	assert.Nil(t, body["targets"], "no targets clears them")
 
+	// A target can carry a first-token deadline, and can keep the request's
+	// provider and model by naming neither.
+	status, body = call(t, h.setModelRouterTargets,
+		`{"targets":[{"tier":"SIMPLE","model":"m","weight":1,"ttft_timeout_ms":500},{"tier":"MEDIUM","weight":1,"fallbacks":["openai/gpt-4o"]}]}`,
+		map[string]string{"router_id": "support"})
+	require.Equal(t, fasthttp.StatusOK, status, "%v", body)
+	stored, err = store.GetModelRouter(context.Background(), "support")
+	require.NoError(t, err)
+	require.Len(t, stored.Targets, 2)
+	assert.Nil(t, stored.Targets[0].Model, "the MEDIUM target keeps the request's model")
+	require.NotNil(t, stored.Targets[1].TTFTTimeoutMs)
+	assert.Equal(t, 500, *stored.Targets[1].TTFTTimeoutMs)
+
 	// Targets this version cannot read make the router unreadable; saving new
 	// targets replaces them and repairs it, as saving or resetting its config does.
 	status, body = call(t, h.setModelRouterTargets, targets, map[string]string{"router_id": "support"})
@@ -299,10 +316,9 @@ func TestModelRouterTargetsEndpoint(t *testing.T) {
 	require.NoError(t, err, "the save repaired the router")
 }
 
-// TestModelRouterWarmupRetryEndpoint pins the retry answers, as
-// TestRetryComplexitySemanticWarmup does for the Complexity Router page: a
-// failed warmup restarts (202), any other state is refused (409), a router
-// that is not saved is 404 and one saved but not served is 503.
+// TestModelRouterWarmupRetryEndpoint pins the retry answers: a failed warmup
+// restarts (202), any other state is refused (409), a router that is not saved
+// is 404 and one saved but not served is 503.
 func TestModelRouterWarmupRetryEndpoint(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 	for _, id := range []string{"failed", "ready", "unserved"} {
@@ -387,11 +403,11 @@ func TestModelRouterRoutingEndpoint(t *testing.T) {
 }
 
 // TestModelRouterRoutingEndpointUpdatesSentFields pins that a routing update
-// changes only the fields its body sends, as a routing rule update does, so a
-// switch that sends {"enabled": ...} never writes back a stale scope,
-// condition or priority. A condition sent without its builder state clears the
-// stored state, which described the old condition, and a misspelled field is
-// refused rather than dropped.
+// changes only the fields its body sends, so a switch that sends
+// {"enabled": ...} never writes back a stale scope, condition or priority. A
+// condition sent without its builder state clears the stored state, which
+// described the old condition, and a misspelled field is refused rather than
+// dropped.
 func TestModelRouterRoutingEndpointUpdatesSentFields(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 	status, body := call(t, h.createModelRouter, routerBody("support", "Support"), nil)
@@ -478,12 +494,12 @@ func modelRouterRead(t *testing.T, h *RoutingHandler, id string) map[string]any 
 // TestModelRouterListAcrossRouters walks several routers through the API: each
 // router created without routing starts off and global, one priority after the
 // last, a deleted router's priority is not handed out again, and the list
-// answers oldest first with every router's own routing and targets.
+// answers lowest priority first with every router's own routing and targets.
 func TestModelRouterListAcrossRouters(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 
 	// The ids are not in alphabetical order, so the order asserted below is the
-	// order of creation and not the order of the ids.
+	// order of the priorities and not the order of the ids.
 	for priority, id := range []string{"zulu", "mike", "alpha"} {
 		body := modelRouterOK(t, h.createModelRouter, routerBody(id, "Router "+id), nil)
 		assert.Equal(t, map[string]any{"enabled": false, "scope": "global", "priority": float64(priority)}, body["routing"],
@@ -522,6 +538,109 @@ func TestModelRouterListAcrossRouters(t *testing.T) {
 	}
 }
 
+// TestModelRouterListPages pins the routers list's paged form: limit and offset page the routers
+// lowest priority first with the total count, search matches the name, description or id ignoring case,
+// include_keywords=false leaves the classifier keywords out of either form while a router read by
+// id keeps them, enabled lists only the routers on or off, combined with search, and a search's %
+// and _ match themselves.
+func TestModelRouterListPages(t *testing.T) {
+	h, _, _ := modelRouterHandler(t)
+	for _, id := range []string{"zulu", "mike", "alpha", "bravo"} {
+		modelRouterOK(t, h.createModelRouter, routerBody(id, "Router "+id), nil)
+	}
+	list := func(query string) (int, map[string]any) {
+		t.Helper()
+		ctx := newTestRequestCtx("")
+		ctx.Request.SetRequestURI("/api/routing/model-routers?" + query)
+		h.listModelRouters(ctx)
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &decoded))
+		return ctx.Response.StatusCode(), decoded
+	}
+	listed := func(body map[string]any) (ids []string, keywords []any) {
+		routers, _ := body["routers"].([]any)
+		for _, router := range routers {
+			fields, _ := router.(map[string]any)
+			ids = append(ids, fields["id"].(string))
+			keywords = append(keywords, fields["keywords"])
+		}
+		return ids, keywords
+	}
+
+	status, page := list("limit=2&offset=1")
+	require.Equal(t, fasthttp.StatusOK, status, page)
+	ids, _ := listed(page)
+	assert.Equal(t, []string{"mike", "alpha"}, ids, "a page of routers, lowest priority first")
+	assert.Equal(t, map[string]any{"count": float64(2), "total_count": float64(4), "limit": float64(2), "offset": float64(1)},
+		map[string]any{"count": page["count"], "total_count": page["total_count"], "limit": page["limit"], "offset": page["offset"]})
+
+	_, page = list("search=ALPHA")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"alpha"}, ids, "search matches the id, ignoring case")
+	assert.Equal(t, float64(1), page["total_count"])
+	assert.Equal(t, float64(25), page["limit"], "a search pages 25 routers unless asked otherwise")
+	_, page = list("search=router%20b")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"bravo"}, ids, "search matches the name")
+
+	_, page = list("")
+	ids, keywords := listed(page)
+	assert.Equal(t, []string{"zulu", "mike", "alpha", "bravo"}, ids, "without paging every router is listed")
+	assert.NotContains(t, page, "total_count")
+	assert.Equal(t, []any{"s"}, keywords[0].(map[string]any)["simple_keywords"], "the list carries the keywords by default")
+	for _, query := range []string{"include_keywords=false", "limit=2&include_keywords=false"} {
+		_, page = list(query)
+		_, keywords = listed(page)
+		require.NotEmpty(t, keywords, query)
+		for _, kw := range keywords {
+			assert.Empty(t, kw.(map[string]any)["simple_keywords"], query)
+		}
+	}
+	read := modelRouterRead(t, h, "zulu")
+	assert.Equal(t, []any{"s"}, read["keywords"].(map[string]any)["simple_keywords"], "a router read by id keeps its keywords")
+
+	// Routers are created off; turn two on.
+	for i, id := range []string{"mike", "bravo"} {
+		status, body := call(t, h.setModelRouterRouting, fmt.Sprintf(`{"enabled":true,"scope":"global","priority":%d}`, 90+i), map[string]string{"router_id": id})
+		require.Equal(t, fasthttp.StatusOK, status, "%v", body)
+	}
+	// mike moved from priority 1 to 90, so the list follows the priorities, not the order of creation.
+	_, page = list("")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"zulu", "alpha", "mike", "bravo"}, ids, "the list follows the priorities")
+	_, page = list("limit=2&offset=1")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"alpha", "mike"}, ids, "a page follows the priorities")
+
+	_, page = list("enabled=true")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"mike", "bravo"}, ids, "enabled=true lists only the routers that are on")
+	assert.Equal(t, float64(2), page["total_count"])
+	assert.Equal(t, float64(25), page["limit"], "a filter pages 25 routers unless asked otherwise")
+	_, page = list("enabled=false")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"zulu", "alpha"}, ids, "enabled=false lists only the routers that are off")
+	_, page = list("enabled=true&search=router%20b")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"bravo"}, ids, "the filter narrows a search")
+	_, page = list("enabled=false&search=router%20b")
+	ids, _ = listed(page)
+	assert.Empty(t, ids, "a search the filter excludes lists nothing")
+	assert.Equal(t, float64(0), page["total_count"])
+
+	for _, query := range []string{"limit=x", "offset=-1", "include_keywords=maybe", "enabled=yes"} {
+		status, _ = list(query)
+		assert.Equal(t, fasthttp.StatusBadRequest, status, query)
+	}
+
+	modelRouterOK(t, h.createModelRouter, routerBody("eu_west", "Router eu_west"), nil)
+	for search, want := range map[string][]string{"_": {"eu_west"}, "u_w": {"eu_west"}, "%25": nil, "%5C": nil} {
+		_, page = list("search=" + search)
+		ids, _ = listed(page)
+		assert.Equal(t, want, ids, "search=%s matches the text, not a pattern", search)
+	}
+}
+
 // TestModelRouterDeleteFreesNameAndPriority pins that a deleted router leaves
 // nothing behind: a new router can take its id, its name and its priority, and
 // does not inherit the targets the deleted one had. Deleting a router that does
@@ -551,11 +670,39 @@ func TestModelRouterDeleteFreesNameAndPriority(t *testing.T) {
 	assert.Empty(t, manager.removedRouters, "a delete that finds no router removes nothing from the manager")
 }
 
+// TestModelRouterMovedScopeKeepsNamesUnique pins that a router moved to another scope may not
+// take a name a router there has, as creating or renaming one there may not, while a routing
+// save that keeps the scope never checks the name, so routers that share one keep saving.
+func TestModelRouterMovedScopeKeepsNamesUnique(t *testing.T) {
+	h, _, store := modelRouterHandler(t)
+	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
+	modelRouterOK(t, h.createModelRouter, modelRouterBody("team-eu", "EU traffic", `"routing":{"scope":"team","scope_id":"team-1","priority":0}`), nil)
+	modelRouterOK(t, h.createModelRouter, modelRouterBody("global-eu", "EU traffic", `"routing":{"scope":"global","priority":0}`), nil)
+
+	status, body := call(t, h.setModelRouterRouting, `{"scope":"team","scope_id":"team-1","priority":1}`, modelRouterPath("global-eu"))
+	assert.Equal(t, fasthttp.StatusConflict, status, "team-1 already has a router named EU traffic: %v", body)
+
+	modelRouterOK(t, h.setModelRouterRouting, `{"scope":"global","priority":2}`, modelRouterPath("global-eu"))
+	modelRouterOK(t, h.setModelRouterRouting, `{"priority":3}`, modelRouterPath("global-eu"))
+
+	// Two routers a migration left with one name in one scope still save their routing. The
+	// store keeps no constraint on names, so it can give both the same one.
+	modelRouterOK(t, h.createModelRouter, modelRouterBody("global-other", "Other", `"routing":{"scope":"global","priority":4}`), nil)
+	for _, id := range []string{"global-eu", "global-other"} {
+		router, err := store.GetModelRouter(context.Background(), id)
+		require.NoError(t, err)
+		router.Name = "Split"
+		require.NoError(t, store.UpdateModelRouter(context.Background(), router))
+	}
+	modelRouterOK(t, h.setModelRouterRouting, `{"scope":"global","priority":5}`, modelRouterPath("global-other"))
+}
+
 // TestModelRouterCreateAppliesRouting pins that routing sent in a create body is
 // stored with the router: whether it is on, its condition with the builder
 // state, its scope and its priority. A priority is unique per scope, so two
-// scopes can each hold the same one, and a scope's entity has to exist, except
-// a user, whose id the gateway cannot look up.
+// scopes can each hold the same one, and a routing without one goes after every
+// router in its scope. A scope's entity has to exist, except a user, whose id
+// the gateway cannot look up.
 func TestModelRouterCreateAppliesRouting(t *testing.T) {
 	h, _, store := modelRouterHandler(t)
 	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
@@ -597,6 +744,24 @@ func TestModelRouterCreateAppliesRouting(t *testing.T) {
 			routing: `{"scope":"global","scope_id":"team-1","priority":9}`,
 			want:    map[string]any{"enabled": false, "scope": "global", "priority": float64(9)},
 		},
+		{
+			name:    "no priority goes after every router in its scope",
+			id:      "after-global",
+			routing: `{"enabled":true,"scope":"global","cel_expression":"model == \"o3\""}`,
+			want:    map[string]any{"enabled": true, "scope": "global", "cel_expression": `model == "o3"`, "priority": float64(10)},
+		},
+		{
+			name:    "no priority in a team goes after that team's routers only",
+			id:      "after-team",
+			routing: `{"scope":"team","scope_id":"team-1"}`,
+			want:    map[string]any{"enabled": false, "scope": "team", "scope_id": "team-1", "priority": float64(8)},
+		},
+		{
+			name:    "no priority in a scope with no router is 0",
+			id:      "first-in-scope",
+			routing: `{"scope":"user","scope_id":"user-456"}`,
+			want:    map[string]any{"enabled": false, "scope": "user", "scope_id": "user-456", "priority": float64(0)},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -636,15 +801,15 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 		{"a virtual key that does not exist", withRouting(`{"scope":"virtual_key","scope_id":"no-such-key","priority":9}`), fasthttp.StatusBadRequest, "virtual key 'no-such-key' not found"},
 		{"a negative priority", withRouting(`{"scope":"global","priority":-1}`), fasthttp.StatusBadRequest, "priority must be 0 or greater"},
 		{"a priority another router in the scope holds", withRouting(`{"scope":"global","priority":4}`), fasthttp.StatusConflict, "use a different priority"},
-		{"a name another router has", modelRouterBody("fresh", "Support"), fasthttp.StatusConflict, `already exists: a model router with id "fresh" or name "Support"`},
-		{"an id another router has", modelRouterBody("support", "Fresh"), fasthttp.StatusConflict, `already exists: a model router with id "support" or name "Fresh"`},
+		{"a name another router in the scope has", modelRouterBody("fresh", "Support"), fasthttp.StatusConflict, `a model router named "Support" already exists in this scope`},
+		{"an id another router has", modelRouterBody("support", "Fresh"), fasthttp.StatusConflict, `already exists: a model router with id "support"`},
 		{"the reserved id", modelRouterBody("defaults", "Fresh"), fasthttp.StatusBadRequest, "reserved"},
-		{"an id with a slash", modelRouterBody("fresh/router", "Fresh"), fasthttp.StatusBadRequest, "may contain only letters, digits, '-' and '_'"},
-		{"an id with a space", modelRouterBody("fresh router", "Fresh"), fasthttp.StatusBadRequest, "may contain only letters, digits, '-' and '_'"},
-		{"an id longer than 64 characters", modelRouterBody(strings.Repeat("a", 65), "Fresh"), fasthttp.StatusBadRequest, "at most 64 characters"},
+		{"an id longer than 255 characters", modelRouterBody(strings.Repeat("a", 256), "Fresh"), fasthttp.StatusBadRequest, "at most 255 characters"},
+		{"an unknown mode", modelRouterBody("fresh", "Fresh", `"mode":"weighted"`), fasthttp.StatusBadRequest, `invalid mode "weighted"`},
 		{"no name", `{"id":"fresh",` + modelRouterPhrases + `}`, fasthttp.StatusBadRequest, "requires a name"},
 		{"no phrases", `{"id":"fresh","name":"Fresh"}`, fasthttp.StatusBadRequest, "keyword lists must be non-empty"},
 		{"an unknown field", modelRouterBody("fresh", "Fresh", `"priority":1`), fasthttp.StatusBadRequest, "unknown field"},
+		{"tier boundaries, which v3.0.0 removed", modelRouterBody("fresh", "Fresh", `"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}`), fasthttp.StatusBadRequest, `unknown field "tier_boundaries"`},
 		{"an unknown routing field", withRouting(`{"scope":"global","prioritiy":9}`), fasthttp.StatusBadRequest, "unknown field"},
 		{"a second JSON value after the router", modelRouterBody("fresh", "Fresh") + ` {"id":"second"}`, fasthttp.StatusBadRequest, "multiple JSON values"},
 		{"a body that is not JSON", `fresh`, fasthttp.StatusBadRequest, "Invalid request payload"},
@@ -665,11 +830,185 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 	}
 }
 
-// TestModelRouterCreateIgnoresTargetsAndGeneratesID pins that a create body's
-// targets are dropped, since targets have their own endpoint, that a router
-// sent without an id (or with a blank one) gets a generated id, and that the
-// manager is asked to serve the router under the id it was stored with.
-func TestModelRouterCreateIgnoresTargetsAndGeneratesID(t *testing.T) {
+// refusingClassifierManager is a model router manager whose classifier check refuses every config
+// and counts the checks it is asked for.
+type refusingClassifierManager struct {
+	modelRouterManagerFake
+	checks int
+}
+
+// ValidateComplexityAnalyzerConfig counts the check and refuses the config.
+func (m *refusingClassifierManager) ValidateComplexityAnalyzerConfig(context.Context, *complexity.AnalyzerConfig) error {
+	m.checks++
+	return errors.New("semantic complexity embedding executor is unavailable")
+}
+
+// TestModelRouterNameIsCheckedBeforeItsClassifiers checks that a create naming a router another
+// router in the scope has, and a rename to such a name, answer 409 before the router's classifiers
+// are checked, so the conflict is reported whatever that check would say; a free name is then
+// refused by the check.
+func TestModelRouterNameIsCheckedBeforeItsClassifiers(t *testing.T) {
+	h, _, _ := modelRouterHandler(t)
+	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
+	modelRouterOK(t, h.createModelRouter, routerBody("billing", "Billing"), nil)
+	refusing := &refusingClassifierManager{}
+	h.manager = refusing
+
+	status, body := call(t, h.createModelRouter, routerBody("fresh", "Support"), nil)
+	assert.Equal(t, fasthttp.StatusConflict, status, "a create with a taken name: %v", body)
+	status, body = call(t, h.updateModelRouter, routerBody("ignored", "Support"), map[string]string{"router_id": "billing"})
+	assert.Equal(t, fasthttp.StatusConflict, status, "a rename to a taken name: %v", body)
+	assert.Zero(t, refusing.checks, "the classifiers are not checked")
+
+	status, body = call(t, h.createModelRouter, routerBody("fresh", "Fresh"), nil)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	assert.Contains(t, modelRouterErrorMessage(body), "embedding executor is unavailable")
+	assert.Equal(t, 1, refusing.checks)
+}
+
+// TestModelRouterIDsAreDecodedFromThePath pins that a router's id may carry
+// characters a client has to encode in a path, and that every route that names
+// a router decodes its id: the router matches the path as it was sent and hands
+// the id back still encoded.
+func TestModelRouterIDsAreDecodedFromThePath(t *testing.T) {
+	h, _, store := modelRouterHandler(t)
+	ctx := context.Background()
+	id := "support team/eu"
+	modelRouterOK(t, h.createModelRouter, modelRouterBody(id, "Support EU"), nil)
+	encoded := map[string]string{"router_id": url.PathEscape(id)}
+	require.NotEqual(t, id, encoded["router_id"], "the id does not survive a path unencoded")
+
+	body := modelRouterOK(t, h.getModelRouter, "", encoded)
+	assert.Equal(t, id, body["id"])
+	modelRouterOK(t, h.updateModelRouter, `{"name":"Support Europe"}`, encoded)
+	modelRouterOK(t, h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","model":"m","weight":1}]}`, encoded)
+	modelRouterOK(t, h.setModelRouterRouting, `{"enabled":true}`, encoded)
+
+	stored, err := store.GetModelRouter(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "Support Europe", stored.Name)
+	assert.Len(t, stored.Targets, 1)
+	assert.True(t, stored.Routing.Enabled)
+
+	modelRouterOK(t, h.deleteModelRouter, "", encoded)
+	_, err = store.GetModelRouter(ctx, id)
+	require.ErrorIs(t, err, configstore.ErrNotFound)
+}
+
+// TestConditionalModelRouterEndpoints pins a conditional router over the API.
+// It is created with a mode and no classifier settings, and any sent are
+// dropped; its targets name no tier; its routing can chain; its mode is set
+// when it is created and no update changes it; and the routes that act on a
+// classifier refuse it, since it has none.
+func TestConditionalModelRouterEndpoints(t *testing.T) {
+	h, _, store := modelRouterHandler(t)
+	body := modelRouterOK(t, h.createModelRouter, `{"id":"fast-lane","name":"Fast lane","mode":"conditional","classifier":"llm"}`, nil)
+	assert.Equal(t, "conditional", body["mode"])
+	assert.NotContains(t, body, "classifier", "a conditional router stores no classifier settings")
+	path := modelRouterPath("fast-lane")
+
+	modelRouterOK(t, h.setModelRouterTargets, `{"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.5},{"weight":0.5}]}`, path)
+	status, _ := call(t, h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","model":"m","weight":1}]}`, path)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "a conditional router's targets name no tier")
+	stored, err := store.GetModelRouter(context.Background(), "fast-lane")
+	require.NoError(t, err)
+	assert.Len(t, stored.Targets, 2, "the refused targets changed nothing")
+
+	routingOf := func(body map[string]any) map[string]any {
+		routing, _ := body["routing"].(map[string]any)
+		return routing
+	}
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"enabled":true,"chain":true}`, path)
+	assert.Equal(t, true, routingOf(body)["chain"])
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"priority":7}`, path)
+	assert.Equal(t, true, routingOf(body)["chain"], "an update that does not send chain keeps it")
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"chain":false,"empty_target":"next_router"}`, path)
+	assert.NotContains(t, routingOf(body), "chain")
+	assert.Equal(t, "next_router", routingOf(body)["empty_target"])
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"enabled":false}`, path)
+	assert.Equal(t, "next_router", routingOf(body)["empty_target"], "an update that does not send empty_target keeps it")
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"empty_target":"original_model"}`, path)
+	assert.NotContains(t, routingOf(body), "empty_target", "original_model is what a routing without the field means, so it is not written back")
+	status, _ = call(t, h.setModelRouterRouting, `{"empty_target":"skip"}`, path)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "empty_target is next_router or original_model")
+
+	body = modelRouterOK(t, h.updateModelRouter, `{"name":"Fast lane","mode":"classifier"}`, path)
+	assert.Equal(t, "conditional", body["mode"], "the mode is set when the router is created")
+
+	status, _ = call(t, h.resetModelRouter, "", path)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "a conditional router has no phrases to reset")
+
+	// The routing plugin builds no classifier for a conditional router. The
+	// fake manager plays a router it has built none for under the id
+	// "unserved", so a route that asks for the classifier answers that this
+	// router has none, rather than that it failed to load.
+	modelRouterOK(t, h.createModelRouter, `{"id":"unserved","name":"Unserved","mode":"conditional"}`, nil)
+	status, answer := call(t, h.getModelRouterStatus, "", modelRouterPath("unserved"))
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "%v", answer)
+	assert.Contains(t, fmt.Sprint(answer), "has no classifier")
+
+	body = modelRouterOK(t, h.createModelRouter, modelRouterBody("support", "Support"), nil)
+	assert.Equal(t, "classifier", body["mode"], "a router created without a mode is a classifier")
+}
+
+// TestConditionalModelRouterFallbacks pins a conditional router's fallbacks over the API. Each
+// target carries its own chain, as a classifier router's targets do: a create saves them with the
+// targets, a targets write replaces them, and the router itself takes no chain, so a body that
+// sends one beside the targets is refused and saves nothing.
+func TestConditionalModelRouterFallbacks(t *testing.T) {
+	h, _, store := modelRouterHandler(t)
+	ctx := context.Background()
+	body := modelRouterOK(t, h.createModelRouter, `{"id":"fast-lane","name":"Fast lane","mode":"conditional",`+
+		`"targets":[{"provider":"openai","model":"gpt-4o","weight":1,"fallbacks":["anthropic/claude-sonnet-4"]}]}`, nil)
+	require.Len(t, body["targets"], 1)
+	assert.Equal(t, []any{"anthropic/claude-sonnet-4"}, body["targets"].([]any)[0].(map[string]any)["fallbacks"], "a create saves each target's chain")
+	assert.NotContains(t, body, "fallbacks", "the router has no chain of its own")
+	path := modelRouterPath("fast-lane")
+	stored := func() *configstore.ModelRouter {
+		router, err := store.GetModelRouter(ctx, "fast-lane")
+		require.NoError(t, err)
+		return router
+	}
+
+	chains := `"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.5,"fallbacks":["anthropic/claude-sonnet-4",{"provider":"anthropic","model":"claude-opus-4","key_id":"key-1"}]},` +
+		`{"provider":"openai","model":"gpt-4o","weight":0.5,"fallbacks":["openai/gpt-4o-mini"]}]`
+	body = modelRouterOK(t, h.setModelRouterTargets, `{`+chains+`}`, path)
+	got := map[string]any{}
+	for _, target := range body["targets"].([]any) {
+		got[target.(map[string]any)["model"].(string)] = target.(map[string]any)["fallbacks"]
+	}
+	assert.Equal(t, map[string]any{
+		"gpt-4o-mini": []any{"anthropic/claude-sonnet-4", map[string]any{"provider": "anthropic", "model": "claude-opus-4", "key_id": "key-1"}},
+		"gpt-4o":      []any{"openai/gpt-4o-mini"},
+	}, got, "each target answers its own chain, an unpinned fallback in its string form")
+
+	refused := map[string]string{
+		"a chain on the router":         `{` + chains + `,"fallbacks":["anthropic/claude-sonnet-4"]}`,
+		"a fallback naming no provider": `{"targets":[{"provider":"openai","model":"gpt-4o","weight":1,"fallbacks":["claude-sonnet-4"]}]}`,
+		"a fallback with a key name":    `{"targets":[{"provider":"openai","model":"gpt-4o","weight":1,"fallbacks":[{"provider":"anthropic","provider_key_name":"Anthropic Prod"}]}]}`,
+	}
+	for name, request := range refused {
+		status, answer := call(t, h.setModelRouterTargets, request, path)
+		assert.Equal(t, fasthttp.StatusBadRequest, status, "%s: %v", name, answer)
+	}
+	require.Len(t, stored().Targets, 2, "a refused write leaves the targets")
+	for _, target := range stored().Targets {
+		assert.NotEmpty(t, target.ParsedFallbacks, "and their chains")
+	}
+
+	status, answer := call(t, h.createModelRouter, `{"id":"on-router","name":"On router","mode":"conditional",`+
+		`"targets":[{"provider":"openai","model":"gpt-4o","weight":1}],"fallbacks":["anthropic/claude-sonnet-4"]}`, nil)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "a create that sends a chain on the router is refused: %v", answer)
+	_, err := store.GetModelRouter(ctx, "on-router")
+	require.ErrorIs(t, err, configstore.ErrNotFound, "a refused create stores nothing")
+}
+
+// TestModelRouterCreateSavesTargetsAndGeneratesID pins that a create body's
+// targets are saved with the router, that a router sent without an id (or with
+// a blank one) gets a generated id, and that the manager is asked to serve the
+// router under the id it was stored with. Targets that cannot be saved create
+// nothing.
+func TestModelRouterCreateSavesTargetsAndGeneratesID(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
 	targets := `"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]`
 
@@ -690,12 +1029,57 @@ func TestModelRouterCreateIgnoresTargetsAndGeneratesID(t *testing.T) {
 			assert.False(t, generated[id], "every generated id is new")
 			generated[id] = true
 			assert.Equal(t, []string{id}, manager.reloadedRouters, "the manager serves the router under its generated id")
-			assert.NotContains(t, body, "targets", "targets in a create body are ignored")
+			assert.Len(t, body["targets"], 1, "the answer carries the targets the create saved")
 
 			stored, err := store.GetModelRouter(context.Background(), id)
 			require.NoError(t, err, "the router is stored under the generated id")
-			assert.Empty(t, stored.Targets)
-			assert.Empty(t, manager.reloadedTargets, "a create never serves targets")
+			require.Len(t, stored.Targets, 1)
+			assert.Equal(t, "gpt-4o-mini", *stored.Targets[0].Model)
+			assert.Empty(t, manager.reloadedTargets, "a create serves the router whole, targets included")
+		})
+	}
+
+	t.Run("targets that cannot be saved create nothing", func(t *testing.T) {
+		status, answer := call(t, h.createModelRouter, modelRouterBody("half", "Half", `"targets":[{"tier":"SIMPLE","model":"m","weight":0.5}]`), nil)
+		assert.Equal(t, fasthttp.StatusBadRequest, status, "%v", answer)
+		_, err := store.GetModelRouter(context.Background(), "half")
+		require.ErrorIs(t, err, configstore.ErrNotFound)
+	})
+}
+
+// TestConditionalModelRouterIsOnUnlessToldOtherwise pins what a router created without saying
+// whether it is on gets: a conditional router is on, whether its body has routing or not; a
+// classifier router is off until its routing turns it on, since it would classify every request in
+// its scope.
+func TestConditionalModelRouterIsOnUnlessToldOtherwise(t *testing.T) {
+	h, _, _ := modelRouterHandler(t)
+	enabled := func(body map[string]any) any {
+		routing, _ := body["routing"].(map[string]any)
+		return routing["enabled"]
+	}
+	conditional := func(id, routing string) string {
+		body := `{"id":"` + id + `","name":"` + id + `","mode":"conditional","targets":[{"provider":"openai","model":"gpt-4o-mini","weight":1}]`
+		if routing != "" {
+			body += `,"routing":` + routing
+		}
+		return body + `}`
+	}
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"a conditional router without routing", conditional("no-routing", ""), true},
+		{"a conditional router whose routing does not say", conditional("silent", `{"scope":"global","priority":900,"cel_expression":"model == \"gpt-4o\""}`), true},
+		{"a conditional router whose routing says on", conditional("says-on", `{"enabled":true,"scope":"global","priority":901}`), true},
+		{"a conditional router whose routing says off", conditional("says-off", `{"enabled":false,"scope":"global","priority":902}`), false},
+		{"a classifier router without routing", modelRouterBody("tiered", "Tiered"), false},
+		{"a classifier router whose routing does not say", modelRouterBody("tiered-silent", "Tiered silent", `"routing":{"scope":"global","priority":950}`), false},
+		{"a classifier router whose routing says on", modelRouterBody("tiered-on", "Tiered on", `"routing":{"enabled":true,"scope":"global","priority":951}`), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, enabled(modelRouterOK(t, h.createModelRouter, tc.body, nil)))
 		})
 	}
 }
@@ -714,6 +1098,8 @@ func TestModelRouterUpdate(t *testing.T) {
 		`"routing":{"enabled":true,"scope":"team","scope_id":"team-1","cel_expression":"model == \"support-assistant\"","priority":2}`), nil)
 	modelRouterOK(t, h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, modelRouterPath("support"))
 	modelRouterOK(t, h.createModelRouter, modelRouterBody("billing", "Billing", `"description":"Billing desk"`), nil)
+	modelRouterOK(t, h.createModelRouter, modelRouterBody("team-billing", "Team billing",
+		`"routing":{"scope":"team","scope_id":"team-1","priority":3}`), nil)
 
 	refused := []struct {
 		name    string
@@ -721,8 +1107,8 @@ func TestModelRouterUpdate(t *testing.T) {
 		status  int
 		message string
 	}{
-		{"the name of another router", `{"name":"Billing"}`, fasthttp.StatusConflict, "already exists"},
-		{"tier boundaries out of order", `{` + modelRouterPhrases + `,"tier_boundaries":{"simple_medium":0.9,"medium_complex":0.1}}`, fasthttp.StatusBadRequest, "tier boundaries must satisfy"},
+		{"the name of another router in its scope", `{"name":"Team billing"}`, fasthttp.StatusConflict, `a model router named "Team billing" already exists in this scope`},
+		{"tier boundaries, which v3.0.0 removed", `{` + modelRouterPhrases + `,"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}`, fasthttp.StatusBadRequest, `unknown field "tier_boundaries"`},
 		{"an unknown classifier", `{` + modelRouterPhrases + `,"classifier":"bogus"}`, fasthttp.StatusBadRequest, "complexity classifier must be"},
 		{"a classifier setting without the phrases, which the config it replaces had", `{"classifier":"semantic"}`, fasthttp.StatusBadRequest, "keyword lists must be non-empty"},
 		{"an unknown field", `{"name":"Renamed","priority":1}`, fasthttp.StatusBadRequest, "unknown field"},
@@ -743,6 +1129,12 @@ func TestModelRouterUpdate(t *testing.T) {
 	t.Run("its own name is not a conflict", func(t *testing.T) {
 		body := modelRouterOK(t, h.updateModelRouter, `{"name":"Support"}`, modelRouterPath("support"))
 		assert.Equal(t, "Support", body["name"])
+	})
+
+	t.Run("a name a router in another scope has is not a conflict", func(t *testing.T) {
+		body := modelRouterOK(t, h.updateModelRouter, `{"name":"Billing"}`, modelRouterPath("support"))
+		assert.Equal(t, "Billing", body["name"], "the team's router may share a name with a global one")
+		modelRouterOK(t, h.updateModelRouter, `{"name":"Support"}`, modelRouterPath("support"))
 	})
 
 	t.Run("an id in the body never redirects the write", func(t *testing.T) {
@@ -769,12 +1161,33 @@ func TestModelRouterUpdate(t *testing.T) {
 		assert.Empty(t, manager.reloadedRouting, "an update never serves routing")
 	})
 
+	t.Run("the read-only migrated flag in the body is ignored, not read as a classifier setting", func(t *testing.T) {
+		// The decoder reads a field name in any letter case.
+		for _, flag := range []string{"migrated_from_routing_rules", "MIGRATED_FROM_ROUTING_RULES"} {
+			before := modelRouterRead(t, h, "support")
+			body := modelRouterOK(t, h.updateModelRouter, `{"name":"Support desk","`+flag+`":true}`, modelRouterPath("support"))
+			assert.Equal(t, "Support desk", body["name"], "%s", flag)
+			assert.NotContains(t, body, "migrated_from_routing_rules", "the flag is never stored")
+			before["name"] = "Support desk"
+			assert.Equal(t, before, modelRouterRead(t, h, "support"), "the stored classifier config is kept")
+			modelRouterOK(t, h.updateModelRouter, `{"name":"Support team"}`, modelRouterPath("support"))
+		}
+	})
+
 	t.Run("an empty description clears it", func(t *testing.T) {
 		body := modelRouterOK(t, h.updateModelRouter, `{"description":""}`, modelRouterPath("support"))
 		assert.NotContains(t, body, "description", "a description sent empty is cleared, where an omitted one is kept")
 		assert.Equal(t, "Support team", body["name"], "the omitted name is kept")
 		assert.NotContains(t, modelRouterRead(t, h, "support"), "description", "the cleared description is stored")
 		assert.Equal(t, "Billing desk", modelRouterRead(t, h, "billing")["description"], "another router's description is untouched")
+	})
+
+	t.Run("a field name is read in any letter case, as the decoder reads it", func(t *testing.T) {
+		before := modelRouterRead(t, h, "support")
+		body := modelRouterOK(t, h.updateModelRouter, `{"NAME":"Support desk"}`, modelRouterPath("support"))
+		assert.Equal(t, "Support desk", body["name"], "the name is changed, not put back")
+		assert.Equal(t, before["semantic"], body["semantic"], "the stored classifier config is kept")
+		modelRouterOK(t, h.updateModelRouter, `{"Name":"Support team"}`, modelRouterPath("support"))
 	})
 
 	t.Run("classifier settings replace the whole config", func(t *testing.T) {
@@ -896,6 +1309,24 @@ func TestModelRouterRoutingClearsConditionAndKeepsStoredOnRefusal(t *testing.T) 
 	})
 }
 
+// TestModelRouterUpdateAuditKeepsStoredFallbacks pins that a rename of a conditional router,
+// which keeps its stored targets and their fallbacks, is audited with them when the reload fails
+// and the read-back never refines the entry.
+func TestModelRouterUpdateAuditKeepsStoredFallbacks(t *testing.T) {
+	h, manager, _ := modelRouterHandler(t)
+	modelRouterOK(t, h.createModelRouter, `{"id":"fast-lane","name":"Fast lane","mode":"conditional",`+
+		`"targets":[{"provider":"openai","model":"gpt-4o","weight":1,"fallbacks":["anthropic/claude-sonnet-4"]}]}`, nil)
+	manager.serveErr = errors.New("plugin is restarting")
+
+	ctx := newTestRequestCtx(`{"name":"Faster lane"}`)
+	ctx.SetUserValue("router_id", "fast-lane")
+	h.updateModelRouter(ctx)
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	change := requireSingleAuditChange(t, ctx, "model_router.updated")
+	assert.Contains(t, string(change.After), "Faster lane")
+	assert.Contains(t, string(change.After), "anthropic/claude-sonnet-4", "the stored fallbacks are still there")
+}
+
 // TestModelRouterReloadFailures pins what a write answers when it was saved but
 // the manager could not serve it: the saved-but-not-loaded 500, which names the
 // change and carries no error text, and the store keeps the write, so the saved
@@ -946,7 +1377,7 @@ func TestModelRouterReloadFailures(t *testing.T) {
 		{"reset", h.resetModelRouter, "", support, "Model router reset", func(t *testing.T) {
 			assert.Equal(t, builtIn.Normalized().Keywords, read(t, "support").Keywords, "the built-in phrases are stored")
 		}},
-		{"delete", h.deleteModelRouter, "", support, "", func(t *testing.T) {
+		{"delete", h.deleteModelRouter, "", support, "Model router deleted", func(t *testing.T) {
 			_, err := store.GetModelRouter(context.Background(), "support")
 			assert.ErrorIs(t, err, configstore.ErrNotFound, "the router is deleted")
 			assert.Equal(t, []string{"support"}, manager.removedRouters)
@@ -957,13 +1388,8 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, body := call(t, step.handler, step.body, step.params)
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, "%v", body)
 			message := modelRouterErrorMessage(body)
-			if step.saved != "" {
-				assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
-				assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
-			} else {
-				assert.Contains(t, message, "plugin is restarting", "the answer says why the router is not served")
-				assert.Contains(t, message, "please restart bifrost to sync with the database")
-			}
+			assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
+			assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
 			step.stored(t)
 		})
 	}
@@ -1021,11 +1447,10 @@ func TestModelRouterResetKeepsRouting(t *testing.T) {
 // TestModelRouterScopeEntityRemoved pins what the API answers for a router
 // whose scope names an entity that was deleted after the router was saved. The
 // router stays stored and is still read and listed with the removed entity's
-// id. As for a routing rule, an update that leaves the scope as stored does
-// not look the entity up again, so the router can still be turned off,
-// reordered and given another condition; an update that names the scope is
-// checked, so the removed entity is refused; and moving the router to global
-// is accepted.
+// id. An update that leaves the scope as stored does not look the entity up
+// again, so the router can still be turned off, reordered and given another
+// condition; an update that names the scope is checked, so the removed entity
+// is refused; and moving the router to global is accepted.
 func TestModelRouterScopeEntityRemoved(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
 	ctx := context.Background()
@@ -1168,11 +1593,10 @@ func (s routerLookupStore) GetModelRouter(context.Context, string) (*configstore
 
 // TestVisibleModelRouterFailsClosed pins how the router check answers each
 // lookup result. A router the store does not return is 404. Any other failed
-// lookup is 500 and never reaches the handler, as getRoutingRule answers it: a
-// read that failed cannot say whether the caller may see the router. A found
-// router, and one found but stored in a form this version cannot read, reach
-// the handler, which reports the latter itself (an unreadable router can still
-// be deleted).
+// lookup is 500 and never reaches the handler: a read that failed cannot say
+// whether the caller may see the router. A found router, and one found but
+// stored in a form this version cannot read, reach the handler, which reports
+// the latter itself (an unreadable router can still be deleted).
 func TestVisibleModelRouterFailsClosed(t *testing.T) {
 	SetLogger(&mockLogger{})
 	cases := []struct {
@@ -1293,23 +1717,28 @@ func supportRouterWithFailingReadBack(t *testing.T, readBackErr error, failReadB
 
 // TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes checks every router write
 // whose read-back finds the router gone or stored in a form this version cannot read: it answers
-// 404 or 409 after one read, as reading the router does, and records the write's change.
+// 404 or 409, as reading the router does, and records the write's change. A router stored in a form
+// this version cannot read is answered after one read, since reading it again cannot change it. A
+// router not found is read again lib.DBLookupMaxRetries times first, as every read-back of a row it
+// does not find is (lib.ReadDBRowWithRetries): it cannot tell a row deleted since the write from one
+// this database does not show yet.
 func TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		err    error
-		status int
+		name      string
+		err       error
+		status    int
+		readBacks int
 	}{
-		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound},
-		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict},
+		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound, 1 + lib.DBLookupMaxRetries},
+		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict, 1},
 	} {
 		for _, route := range modelRouterWriteRoutes {
 			t.Run(tc.name+"/"+route.event, func(t *testing.T) {
 				h, failing := supportRouterWithFailingReadBack(t, tc.err, 100)
 				ctx := runWithParams(route.handler(h), route.body, route.params)
 				requireStatus(t, ctx, tc.status)
-				if failing.readBacks != 1 {
-					t.Fatalf("read the router back %d times, want once", failing.readBacks)
+				if failing.readBacks != tc.readBacks {
+					t.Fatalf("read the router back %d times, want %d", failing.readBacks, tc.readBacks)
 				}
 				if changes := liveAuditChanges(ctx); len(changes) != 1 || changes[0].EventName != route.event {
 					t.Fatalf("want one %s change, got %+v", route.event, changes)

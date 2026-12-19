@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
@@ -210,7 +211,8 @@ func shouldStripReasoningAfterClientError(err *schemas.BifrostError) bool {
 // Codex) would otherwise get the same 400 on every turn.
 //
 // It fires once per request, only on a host that takes the binding beta, and never for token
-// counting or a caller that set block_binding itself: that caller asked for the 400.
+// counting, a caller that set block_binding itself (that caller asked for the 400), or a
+// thinking.type that takes no binding (disabled, between_tools), which it would resend unchanged.
 // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
 func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, err *schemas.BifrostError, baseProvider schemas.ModelProvider) bool {
 	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 || req == nil ||
@@ -219,22 +221,31 @@ func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.
 		return false
 	}
 	var rawBody []byte
+	var binding *schemas.ReasoningBlockBinding
 	var extraParams map[string]interface{}
+	var model string
 	switch {
 	case req.ResponsesRequest != nil:
-		rawBody = req.ResponsesRequest.RawRequestBody
-		if req.ResponsesRequest.Params != nil {
-			extraParams = req.ResponsesRequest.Params.ExtraParams
+		rawBody, model = req.ResponsesRequest.RawRequestBody, req.ResponsesRequest.Model
+		if params := req.ResponsesRequest.Params; params != nil {
+			extraParams = params.ExtraParams
+			if params.Reasoning != nil {
+				binding = params.Reasoning.BlockBinding
+			}
 		}
 	case req.ChatRequest != nil:
-		rawBody = req.ChatRequest.RawRequestBody
-		if req.ChatRequest.Params != nil {
-			extraParams = req.ChatRequest.Params.ExtraParams
+		rawBody, model = req.ChatRequest.RawRequestBody, req.ChatRequest.Model
+		if params := req.ChatRequest.Params; params != nil {
+			extraParams = params.ExtraParams
+			if params.Reasoning != nil {
+				binding = params.Reasoning.BlockBinding
+			}
 		}
 	default:
 		return false
 	}
-	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, extraParams["thinking"])
+	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, binding, extraParams["thinking"]) &&
+		!anthropic.ThinkingDropBlockRetryNoop(ctx, rawBody, baseProvider, model)
 }
 
 // isEncryptedReasoningRejection reports whether err is an upstream refusal to accept
@@ -415,20 +426,25 @@ func stripChatUnverifiableReasoning(ctx *schemas.BifrostContext, req *schemas.Bi
 		// is needed, so the caller's slices are never mutated.
 		if assistant := rewritten[i].ChatAssistantMessage; assistant != nil && len(assistant.ToolCalls) > 0 {
 			var cloned []schemas.ChatAssistantMessageToolCall
-			for j := range assistant.ToolCalls {
-				id := assistant.ToolCalls[j].ID
-				if id == nil {
-					continue
-				}
-				base := providerUtils.StripThoughtSignature(*id)
-				if base == *id {
-					continue
-				}
+			clone := func() {
 				if cloned == nil {
 					cloned = make([]schemas.ChatAssistantMessageToolCall, len(assistant.ToolCalls))
 					copy(cloned, assistant.ToolCalls)
 				}
-				cloned[j].ID = &base
+			}
+			for j := range assistant.ToolCalls {
+				if id := assistant.ToolCalls[j].ID; id != nil {
+					if base := providerUtils.StripThoughtSignature(*id); base != *id {
+						clone()
+						cloned[j].ID = &base
+					}
+				}
+				// The Gemini chat converter also replays the signature from
+				// extra_content.google.thought_signature.
+				if extra, ok := stripExtraContentThoughtSignature(assistant.ToolCalls[j].ExtraContent); ok {
+					clone()
+					cloned[j].ExtraContent = extra
+				}
 			}
 			if cloned != nil {
 				assistantCopy := *assistant
@@ -468,6 +484,20 @@ func stripChatUnverifiableReasoning(ctx *schemas.BifrostContext, req *schemas.Bi
 	}
 	req.Input = rewritten
 	return true
+}
+
+// stripExtraContentThoughtSignature returns a copy of a tool call's extra_content without
+// google.thought_signature, and whether there was one to remove.
+func stripExtraContentThoughtSignature(extraContent json.RawMessage) (json.RawMessage, bool) {
+	const path = "google.thought_signature"
+	if len(extraContent) == 0 || !gjson.GetBytes(extraContent, path).Exists() {
+		return nil, false
+	}
+	stripped, err := sjson.DeleteBytes(extraContent, path)
+	if err != nil {
+		return nil, false
+	}
+	return stripped, true
 }
 
 // stripChatReasoningDetails returns the details with every signature and encrypted

@@ -17,6 +17,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -174,6 +175,32 @@ func startOfLocalDay(year int, month time.Month, day int, loc *time.Location) ti
 	return start
 }
 
+// histogramTimezone reads the timezone query parameter that histogram buckets are laid out in.
+// It returns nil when none is sent, which keeps UTC buckets, and an error for an unknown zone, so a
+// chart is never labelled in one zone while counted in another.
+func histogramTimezone(ctx *fasthttp.RequestCtx) (*time.Location, error) {
+	name := strings.TrimSpace(string(ctx.QueryArgs().Peek("timezone")))
+	if name == "" {
+		return nil, nil
+	}
+	if name == "UTC" {
+		return time.UTC, nil
+	}
+	if loc := periodLocation(name); loc != time.UTC {
+		return loc, nil
+	}
+	return nil, fmt.Errorf("invalid timezone: %s. Expected an IANA zone such as America/New_York", name)
+}
+
+// setHistogramTimezone stores the request's histogram zone where the log store reads it.
+func setHistogramTimezone(ctx *fasthttp.RequestCtx) error {
+	loc, err := histogramTimezone(ctx)
+	if err == nil && loc != nil {
+		ctx.SetUserValue(logstore.BucketLocationKey, loc)
+	}
+	return err
+}
+
 // periodLocations caches resolved IANA locations for calendar periods, since
 // time.LoadLocation reads and parses zone data on every call. Only successful
 // lookups are stored, so the map is bounded by the IANA zone list no matter
@@ -184,6 +211,7 @@ var periodLocations sync.Map // string -> *time.Location
 // Empty and unknown names resolve to UTC, and so does "Local", which
 // time.LoadLocation would otherwise map to the server's own timezone.
 func periodLocation(name string) *time.Location {
+	name = strings.TrimSpace(name)
 	if name == "" || name == "UTC" || name == "Local" {
 		return time.UTC
 	}
@@ -197,13 +225,6 @@ func periodLocation(name string) *time.Location {
 	periodLocations.Store(name, loc)
 	return loc
 }
-
-// pluginDisabledKey is a dedicated context key type for marking a plugin as disabled
-// rather than removed. Using a named type instead of a raw string follows Go best practices.
-type pluginDisabledKey struct{}
-
-// PluginDisabledKey is the context key used to indicate a plugin is being disabled.
-var PluginDisabledKey pluginDisabledKey
 
 // badRequestError wraps a client input validation error so that outer handlers
 // can distinguish it from internal server errors and return HTTP 400.
@@ -540,14 +561,47 @@ const SavedNotAppliedCode = "saved_not_applied"
 // saved names the change ("Team updated"), with the code SavedNotAppliedCode. The answer carries no
 // error text or ID; the failure itself is logged where it happened.
 func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
+	sendSaveFailures(ctx, []string{reloadFailure(saved)}, true)
+}
+
+// SendRestartNoticeFailure answers a write that is saved and needs a restart, but whose notice saying
+// so could not be saved, with a 500 that tells the caller to restart. saved names the change ("Proxy
+// config updated"). loaded is false when the in-memory reload after the write failed too: the answer
+// then names that failure first and carries SavedNotAppliedCode, as SendReloadFailure's does.
+func SendRestartNoticeFailure(ctx *fasthttp.RequestCtx, saved string, loaded bool) {
+	failures := []string{restartNoticeFailure(saved)}
+	if !loaded {
+		failures = append([]string{reloadFailure(saved)}, failures...)
+	}
+	sendSaveFailures(ctx, failures, !loaded)
+}
+
+// reloadFailure is the sentence naming saved, a change written whose in-memory reload failed.
+func reloadFailure(saved string) string {
+	return saved + " in database but failed to reload in-memory state"
+}
+
+// restartNoticeFailure is the sentence naming saved, a change written that needs a restart, whose
+// notice saying so could not be saved.
+func restartNoticeFailure(saved string) string {
+	return saved + ", but the restart notice could not be saved. Restart Bifrost for all changes to take effect"
+}
+
+// sendSaveFailures answers a write that saved what it was asked to but some of whose steps after a
+// commit failed, with one 500 naming each failure in order, so none hides another. It carries
+// SavedNotAppliedCode when notLoaded: memory did not follow a saved change. The answer carries no
+// error text; each failure is logged where it happened.
+func sendSaveFailures(ctx *fasthttp.RequestCtx, failures []string, notLoaded bool) {
+	message := strings.Join(failures, "; ")
+	if !notLoaded {
+		SendError(ctx, fasthttp.StatusInternalServerError, message)
+		return
+	}
 	code := SavedNotAppliedCode
 	statusCode := fasthttp.StatusInternalServerError
 	SendBifrostError(ctx, &schemas.BifrostError{
 		StatusCode: &statusCode,
-		Error: &schemas.ErrorField{
-			Code:    &code,
-			Message: saved + " in database but failed to reload in-memory state",
-		},
+		Error:      &schemas.ErrorField{Code: &code, Message: message},
 	})
 }
 
@@ -577,8 +631,9 @@ func MissingDependency(handler, param string) error {
 }
 
 // reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
-// never nil, the virtual keys holding a grant that a change to what they grant (an MCP client, an
-// agent, a relay, a Virtual MCP) just touched. Each id is reloaded once and empty ids are skipped.
+// never nil, the virtual keys holding a grant that a create or update of what they grant (an MCP
+// client, an agent) just touched; a delete's removal re-reads them through the live store's links.
+// Each id is reloaded once and empty ids are skipped.
 // The change itself is already saved, so the reload's error is returned for the caller to answer:
 // the keys keep their previous records until it succeeds.
 func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {

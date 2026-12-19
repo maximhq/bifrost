@@ -310,6 +310,9 @@ func (h *VirtualMCPHandler) updateVirtualMCP(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{"virtual_mcp": resp})
 }
 
+// deleteVirtualMCP handles DELETE /api/mcp/virtual-mcps/{id}: it deletes the definition, which cascades
+// over the keys' assignments of it, then drops it from memory and re-reads the keys the delete's
+// transaction found assigned it, so no key record keeps the deleted ID.
 func (h *VirtualMCPHandler) deleteVirtualMCP(ctx *fasthttp.RequestCtx) {
 	id, ok := h.parseID(ctx)
 	if !ok {
@@ -320,24 +323,19 @@ func (h *VirtualMCPHandler) deleteVirtualMCP(ctx *fasthttp.RequestCtx) {
 		h.sendLookupError(ctx, err)
 		return
 	}
-	// The delete cascades over the keys' assignments of this Virtual MCP. The keys holding one are
-	// listed first and reloaded once the rows are gone, so no key record keeps the deleted ID. Keys
-	// that cannot be listed cannot be reloaded, so nothing is deleted then.
-	assigned, err := h.store.ConfigStore.GetVirtualKeyIDsForVirtualMCP(ctx, id)
-	if err != nil {
-		h.logger.Error("failed to list the virtual keys assigned virtual MCP %d before deleting it: %v", id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to read the virtual keys assigned this Virtual MCP, so nothing was deleted")
-		return
-	}
 	if err := h.store.ConfigStore.DeleteVirtualMCP(ctx, id); err != nil {
+		// A definition gone since the read above was deleted elsewhere: 404, memory untouched.
+		if errors.Is(err, configstore.ErrNotFound) {
+			h.sendLookupError(ctx, err)
+			return
+		}
 		h.logger.Error("failed to delete virtual MCP: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete Virtual MCP")
 		return
 	}
 	lib.RecordAuditChange(ctx, "virtual_mcp.deleted", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, h.toResponse(def, nil), nil)
-	h.removeDefinition(ctx, id)
-	if err := reloadGrantingVirtualKeys(ctx, h.governanceManager, assigned); err != nil {
-		h.logger.Error("failed to reload the virtual keys assigned virtual MCP %d after delete: %v", id, err)
+	if err := h.governanceManager.RemoveVirtualMCP(ctx, id); err != nil {
+		h.logger.Error("failed to remove virtual MCP %d from memory after its delete: %v", id, err)
 		SendReloadFailure(ctx, "Virtual MCP deleted")
 		return
 	}
@@ -381,7 +379,7 @@ func (h *VirtualMCPHandler) attachVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_attached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, nil, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vk.Name})
-	if err := h.refreshAttachment(ctx, vkID, id, true); err != nil {
+	if err := h.governanceManager.ReloadVirtualMCPAssignment(ctx, vkID, id); err != nil {
 		h.logger.Error("failed to reload VK %s after attaching virtual MCP %d: %v", vkID, id, err)
 		SendReloadFailure(ctx, "Virtual MCP assignment attached")
 		return
@@ -417,7 +415,7 @@ func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_detached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vkName}, nil)
-	if err := h.refreshAttachment(ctx, vkID, id, false); err != nil {
+	if err := h.governanceManager.RemoveVirtualMCPAssignment(ctx, vkID, id); err != nil {
 		h.logger.Error("failed to reload VK %s after detaching virtual MCP %d: %v", vkID, id, err)
 		SendReloadFailure(ctx, "Virtual MCP assignment detached")
 		return
@@ -433,21 +431,6 @@ func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) erro
 		return err
 	}
 	return nil
-}
-
-// removeDefinition drops a deleted definition from the governance cache. A failure is logged: the
-// delete already persisted.
-func (h *VirtualMCPHandler) removeDefinition(ctx context.Context, id uint) {
-	if err := h.governanceManager.RemoveVirtualMCP(ctx, id); err != nil {
-		h.logger.Error("failed to drop virtual MCP %d from cache: %v", id, err)
-	}
-}
-
-// refreshAttachment brings a key's Virtual MCP assignment, attached or detached in the database, into
-// memory. A failure is returned so the caller answers it: until the key is reloaded, it keeps the
-// assignment it had before the write.
-func (h *VirtualMCPHandler) refreshAttachment(ctx context.Context, vkID string, id uint, attached bool) error {
-	return h.governanceManager.ReloadVirtualMCPAssignment(ctx, vkID, id, attached)
 }
 
 func (h *VirtualMCPHandler) parseID(ctx *fasthttp.RequestCtx) (uint, bool) {

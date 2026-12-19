@@ -176,9 +176,6 @@ func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, i
 	if store.LiveStore == nil {
 		return nil, MissingDependency("client gateway", "store.LiveStore")
 	}
-	if store.ClientConfig == nil {
-		return nil, MissingDependency("client gateway", "store.ClientConfig")
-	}
 	if len(profiles) == 0 {
 		profiles = clientGatewayProfiles
 	}
@@ -319,9 +316,7 @@ func (h *ClientGatewayHandler) RegisterInferenceRoutes(r *router.Router, client 
 // from it, and the Host-header fallback oauth2IssuerURL keeps for header-only
 // deployments is caller-controlled, so a gateway never runs on it.
 func (ep *clientGatewayEndpoint) enabled() bool {
-	ep.store.Mu.RLock()
-	defer ep.store.Mu.RUnlock()
-	cc := ep.store.ClientConfig
+	cc := ep.store.ClientSettings()
 	if !ep.profile.Enabled(cc.OAuth2ServerConfig) {
 		return false
 	}
@@ -814,9 +809,7 @@ func (ep *clientGatewayEndpoint) authenticate(ctx *fasthttp.RequestCtx) (int, st
 		ctx.SetUserValue(schemas.BifrostContextKeyAuthCredential, grant.NewCredential(grant.CredentialMCPToken, claims.Subject))
 		lib.MarkPreAuthenticated(ctx, lib.PreAuthClientGateway)
 	case schemas.MCPAuthModeSession:
-		ep.store.Mu.RLock()
-		enforceAuth := ep.store.ClientConfig.EnforceAuthOnInference
-		ep.store.Mu.RUnlock()
+		enforceAuth := ep.store.ClientSettings().EnforceAuthOnInference
 		if enforceAuth {
 			return fasthttp.StatusUnauthorized, "anonymous sessions are not accepted while authentication is enforced; " + hint + " using a virtual key or your account"
 		}
@@ -911,7 +904,7 @@ type gatewayTokenCache struct {
 	mu        sync.Mutex // serialises put: the size check, the sweep and the store
 	max       int
 	lastSweep time.Time
-	size      int // tokens the table holds; only put and its sweep change it
+	size      int // tokens counted by put; a removal of a caller's tokens lowers it only at the next sweep
 	entries   *livestore.Table[string, gatewayTokenEntry]
 }
 
@@ -923,13 +916,24 @@ type gatewayTokenEntry struct {
 	claims   *jwtMCPClaims
 }
 
-// newGatewayTokenCache creates a cache holding at most max tokens, in a table of live.
+// newGatewayTokenCache creates a cache holding at most max tokens, in a table of live labeled with
+// the caller each token names (see gatewayTokenLabels).
 func newGatewayTokenCache(live *livestore.Store, max int) (*gatewayTokenCache, error) {
-	entries, err := live.NewTable[string, gatewayTokenEntry](context.Background(), clientGatewayVerifiedTokensTable)
+	// caller-keyed: verified gateway tokens
+	entries, err := live.NewTable[string, gatewayTokenEntry](context.Background(), clientGatewayVerifiedTokensTable, livestore.WithLabels(gatewayTokenLabels))
 	if err != nil {
 		return nil, err
 	}
 	return &gatewayTokenCache{max: max, entries: entries}, nil
+}
+
+// gatewayTokenLabels files a verified token under the caller it was issued to, its mode and
+// subject, so removing the caller or changing its access clears it with one Store.DeleteByLabel.
+func gatewayTokenLabels(_ string, e gatewayTokenEntry) []string {
+	if e.claims == nil || e.claims.Subject == "" {
+		return nil
+	}
+	return []string{registry.CallerLabel(schemas.MCPAuthMode(e.claims.BfMode), e.claims.Subject)}
 }
 
 // get returns the verified claims for rawToken if it was verified for resource
@@ -944,7 +948,8 @@ func (c *gatewayTokenCache) get(rawToken, resource string, now time.Time) *jwtMC
 
 // put records claims verified for rawToken against resource. A token without an
 // expiry is never cached. When the cache is full, expired entries are swept (at
-// most once a minute); if it is still full the token is not cached.
+// most once a minute) and the size is counted again, since a caller's removal
+// drops its tokens without put; if it is still full the token is not cached.
 func (c *gatewayTokenCache) put(rawToken, resource string, claims *jwtMCPClaims, now time.Time) {
 	if claims == nil || claims.ExpiresAt == nil {
 		return
@@ -965,8 +970,8 @@ func (c *gatewayTokenCache) put(rawToken, resource string, claims *jwtMCPClaims,
 			})
 			for _, k := range expired {
 				c.entries.Delete(k)
-				c.size--
 			}
+			c.size = c.entries.Len()
 		}
 		if c.size >= c.max {
 			return

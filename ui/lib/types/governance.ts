@@ -1,6 +1,7 @@
 // Governance types that match the Go backend structures
 
 import { ModelProviderName, RequestType } from "./config";
+import type { RelayGrant } from "./relays";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
 export interface BudgetResetConfig {
@@ -108,7 +109,7 @@ export interface VirtualKey {
 	provider_configs?: VirtualKeyProviderConfig[];
 	mcp_configs?: VirtualKeyMCPConfig[];
 	agent_grants?: VirtualKeyAgentGrant[];
-	relay_grants?: { relay_name: string }[];
+	relay_configs?: RelayGrant[];
 	// Virtual MCPs this key is assigned to. Populated by the single-VK GET, not the list.
 	virtual_mcp_ids?: number[];
 	team_id?: string;
@@ -254,7 +255,7 @@ export interface CreateVirtualKeyRequest {
 	provider_configs?: VirtualKeyProviderConfigRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
-	relay_grants?: { relay_name: string }[];
+	relay_configs?: RelayGrant[];
 	team_id?: string;
 	customer_id?: string;
 	// Third owner, mutually exclusive with team_id and customer_id (enterprise).
@@ -276,7 +277,7 @@ export interface UpdateVirtualKeyRequest {
 	provider_configs?: VirtualKeyProviderConfigUpdateRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
-	relay_grants?: { relay_name: string }[];
+	relay_configs?: RelayGrant[];
 	team_id?: string | null;
 	customer_id?: string | null;
 	// Third owner, mutually exclusive with team_id and customer_id (enterprise); null clears it.
@@ -579,6 +580,8 @@ export interface PricingOverridePatch {
 	output_cost_per_token_ultrafast?: number;
 	input_cost_per_token_flex?: number;
 	output_cost_per_token_flex?: number;
+	input_cost_per_token_deferred?: number;
+	output_cost_per_token_deferred?: number;
 	input_cost_per_token_decisions?: number;
 	output_cost_per_token_decisions?: number;
 	input_cost_per_character?: number;
@@ -598,6 +601,8 @@ export interface PricingOverridePatch {
 	input_cost_per_token_above_200k_tokens_priority?: number;
 	output_cost_per_token_above_200k_tokens?: number;
 	output_cost_per_token_above_200k_tokens_priority?: number;
+	input_cost_per_token_above_200k_tokens_deferred?: number;
+	output_cost_per_token_above_200k_tokens_deferred?: number;
 	// 272k tier
 	input_cost_per_token_above_272k_tokens?: number;
 	input_cost_per_token_above_272k_tokens_priority?: number;
@@ -613,6 +618,7 @@ export interface PricingOverridePatch {
 	cache_creation_input_token_cost_above_200k_tokens?: number;
 	cache_read_input_token_cost_above_200k_tokens?: number;
 	cache_read_input_token_cost_above_200k_tokens_priority?: number;
+	cache_read_input_token_cost_above_200k_tokens_deferred?: number;
 	cache_creation_input_token_cost_above_1hr?: number;
 	cache_creation_input_token_cost_above_1hr_above_200k_tokens?: number;
 	cache_creation_input_token_cost_above_100k_tokens?: number;
@@ -622,6 +628,7 @@ export interface PricingOverridePatch {
 	cache_read_input_token_cost_priority?: number;
 	cache_read_input_token_cost_ultrafast?: number;
 	cache_read_input_token_cost_flex?: number;
+	cache_read_input_token_cost_deferred?: number;
 	cache_read_input_image_token_cost?: number;
 	cache_read_input_token_cost_above_272k_tokens?: number;
 	cache_read_input_token_cost_above_272k_tokens_priority?: number;
@@ -706,11 +713,16 @@ export interface PricingOverridePatch {
 	output_cost_per_standard_speech_audio_token_voice_live?: number;
 	input_cost_per_custom_speech_audio_token_voice_live?: number;
 	output_cost_per_custom_speech_audio_token_voice_live?: number;
+	// Realtime avatar
+	output_cost_per_avatar_second?: number;
+	output_cost_per_custom_avatar_second?: number;
 	// Other
 	web_search_cost_per_request?: number;
 	input_cost_per_query?: number;
 	code_interpreter_cost_per_session?: number;
 	inference_geo_us_multiplier?: number;
+	regional_processing_uplift_multiplier_us?: number;
+	regional_processing_uplift_multiplier_eu?: number;
 	cost_per_request?: number;
 	// OCR
 	ocr_cost_per_page?: number;

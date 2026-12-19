@@ -1,0 +1,9 @@
+{
+  "client": { "enforce_auth_on_inference": false },
+  "providers": {
+    "gemini": {
+      "keys": [{ "name": "fixture", "value": "dummy", "weight": 1, "models": ["*"] }],
+      "network_config": { "base_url": "http://127.0.0.1:18088", "max_retries": 0 }
+    }
+  }
+}

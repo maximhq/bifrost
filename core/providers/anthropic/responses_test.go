@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -446,6 +448,103 @@ func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthrop
 		if tool.Name == "bf_so_my_schema" {
 			t.Errorf("did not expect a synthetic tool for Anthropic, got %q", tool.Name)
 		}
+	}
+}
+
+// TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput is the Responses counterpart.
+// Claude rejects an assistant prefill and a message document with citations alongside native structured
+// outputs, so an opted-in Vertex request whose converted messages carry either keeps the synthetic tool,
+// built exactly as it is without the opt-in. A cited document inside a tool result is accepted natively.
+// Anthropic direct drops the schema beside citations as before.
+func TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput(t *testing.T) {
+	citedBlock := schemas.ResponsesMessageContentBlock{
+		Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+		ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileData: schemas.Ptr("Budget: $4.2M."), Filename: schemas.Ptr("budget.txt"), FileType: schemas.Ptr("text/plain")},
+		Citations:                             &schemas.Citations{Enabled: new(true)},
+	}
+	cited := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{citedBlock}},
+	}
+	plain := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+	}
+	prefill := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("{")},
+	}
+	emptyUser := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("")},
+	}
+	emptyAssistant := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("")},
+	}
+	call := schemas.ResponsesMessage{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("read_budget"), Arguments: schemas.Ptr("{}")},
+	}
+	citedOutput := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{
+			ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{citedBlock},
+		}},
+	}
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		model     string
+		optIn     bool
+		input     []schemas.ResponsesMessage
+		noPrefill bool
+		forceTool bool
+		want      string
+	}{
+		{name: "vertex opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "vertex opt-in with citations keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "vertex opt-in on opus 4.1 keeps the tool", provider: schemas.Vertex, model: "claude-opus-4-1", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex opt-in with an assistant prefill keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, want: "tool"},
+		{name: "vertex opt-in with a prefill the model trims goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, noPrefill: true, want: "native"},
+		{name: "vertex opt-in re-send after a schema rejection keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, forceTool: true, want: "tool"},
+		{name: "vertex opt-in with a prefill before an empty user turn keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill, emptyUser}, want: "tool"},
+		{name: "vertex opt-in with an empty assistant turn goes native", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, emptyAssistant}, want: "native"},
+		{name: "vertex opt-in with citations in a tool output goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, call, citedOutput}, want: "native"},
+		{name: "vertex without the opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex without the opt-in with citations", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "anthropic", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "anthropic with citations drops the schema", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(optIn bool) []byte {
+				req := &schemas.BifrostResponsesRequest{
+					Provider: tc.provider,
+					Model:    tc.model,
+					Input:    tc.input,
+					Params:   &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				if tc.noPrefill {
+					ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, false)
+				}
+				if tc.forceTool {
+					ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+				}
+				body, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+					Provider: tc.provider, Model: tc.model, NativeStructuredOutput: optIn,
+				})
+				if bifrostErr != nil {
+					t.Fatalf("build failed: %s", bifrostErr.GetErrorString())
+				}
+				return body
+			}
+			body := build(tc.optIn)
+			requireStructuredOutputShape(t, body, "bf_so_my_schema", tc.want)
+			if off := build(false); tc.optIn && tc.want == "tool" && string(off) != string(body) {
+				t.Errorf("an opted-in request that keeps the tool must be built as it is without the opt-in\nopt-in:  %s\nopt-out: %s", body, off)
+			}
+		})
 	}
 }
 
@@ -1398,12 +1497,26 @@ func TestToAnthropicResponsesRequest_PerMessageEffortSurvivesTextFallbacks(t *te
 
 	t.Run("unsupported surface emits no override on the hoist", func(t *testing.T) {
 		t.Parallel()
-		msgs, wire, _ := convert(t, schemas.Vertex, `[
+		var input []schemas.ResponsesMessage
+		if err := schemas.Unmarshal([]byte(`[
 			{"type":"message","role":"system","content":"Be terse.","output_config":{"effort":"low"}},
 			{"type":"message","role":"user","content":"Say hello."}
-		]`)
+		]`), &input); err != nil {
+			t.Fatalf("decode neutral input: %v", err)
+		}
+		// Bedrock rejects per-message effort on Opus 5 ("Extra inputs are not permitted").
+		out, err := ToAnthropicResponsesRequest(effortTestCtx(t), &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-opus-5",
+			Input:    input,
+			Params:   &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(128)},
+		})
+		if err != nil {
+			t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+		}
+		msgs, wire := jsonArrayOfObjects(t, out.Messages)
 		if len(msgs) != 1 || msgs[0]["role"] != "user" {
-			t.Fatalf("Vertex must receive only the user turn: %s", wire)
+			t.Fatalf("Bedrock Opus 5 must receive only the user turn: %s", wire)
 		}
 	})
 }
@@ -1429,6 +1542,106 @@ func TestAnthropicRoundTrip_PerMessageEffortDroppedWhenModelLacksSupport(t *test
 	}
 	if out.OutputConfig == nil || out.OutputConfig.Effort == nil || *out.OutputConfig.Effort != "high" {
 		t.Errorf("top-level output_config.effort = %v, want high (unchanged)", out.OutputConfig)
+	}
+}
+
+// TestBuildAnthropicResponsesRequestBody_PerMessageEffortInEffect drives the typed builder
+// (Anthropic, Vertex, Foundry, Mantle and Bedrock InvokeModel all build through it) with what
+// Pi sends: the top level pinned to "low" for caching and the active level in a trailing
+// effort-only message. A pair that takes per-message effort gets the marker and the pinned top
+// level untouched; any other pair runs the reply at the marker's level, not at "low".
+func TestBuildAnthropicResponsesRequestBody_PerMessageEffortInEffect(t *testing.T) {
+	t.Parallel()
+	pi := func(model, topLevel, thinking string) string {
+		top := ""
+		if topLevel != "" {
+			top = `"output_config":{"effort":"` + topLevel + `"},`
+		}
+		return `{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,` + top +
+			`"messages":[{"role":"user","content":"Review this diff."},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}]}`
+	}
+	const adaptive = `{"type":"adaptive"}`
+	for _, tc := range []struct {
+		name       string
+		provider   schemas.ModelProvider
+		model      string
+		body       string
+		wantTop    string
+		wantMarker bool
+	}{
+		{"anthropic opus 5.5 forwards the marker", schemas.Anthropic, "claude-opus-5-5", pi("claude-opus-5-5", "low", adaptive), "low", true},
+		{"anthropic haiku 5.5 forwards the marker", schemas.Anthropic, "claude-haiku-5-5", pi("claude-haiku-5-5", "low", adaptive), "low", true},
+		{"vertex opus 5.5 forwards the marker", schemas.Vertex, "claude-opus-5-5", pi("claude-opus-5-5", "low", adaptive), "low", true},
+		{"azure sonnet 5.5 forwards the marker", schemas.Azure, "claude-sonnet-5-5", pi("claude-sonnet-5-5", "low", adaptive), "low", true},
+		{"bedrock invoke opus 5.5 forwards the marker", schemas.Bedrock, "global.anthropic.claude-opus-5-5", pi("global.anthropic.claude-opus-5-5", "low", adaptive), "low", true},
+		{"bedrock invoke opus 5 runs at the marker's level", schemas.Bedrock, "global.anthropic.claude-opus-5", pi("global.anthropic.claude-opus-5", "low", adaptive), "xhigh", false},
+		{"mantle opus 5 runs at the marker's level", schemas.BedrockMantle, "anthropic.claude-opus-5", pi("anthropic.claude-opus-5", "low", adaptive), "xhigh", false},
+		{"anthropic fable 5 runs at the marker's level", schemas.Anthropic, "claude-fable-5", pi("claude-fable-5", "low", adaptive), "xhigh", false},
+		// Opus 4.6 has no xhigh: the moved level snaps onto its ladder (ties round up), never past it.
+		{"anthropic opus 4.6 snaps the marker's level onto its ladder", schemas.Anthropic, "claude-opus-4-6", pi("claude-opus-4-6", "low", adaptive), "max", false},
+		// The caller sent no top-level effort, so the native-surface restore clears the
+		// converter's default; the marker's level must survive that.
+		{"no top-level effort still runs at the marker's level", schemas.Anthropic, "claude-fable-5", pi("claude-fable-5", "", adaptive), "xhigh", false},
+		{"thinking disabled keeps the request-level effort", schemas.Bedrock, "global.anthropic.claude-opus-5", pi("global.anthropic.claude-opus-5", "low", `{"type":"disabled"}`), "low", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := effortTestCtx(t)
+			req := decodeAnthropicMessagesBody(t, tc.body).ToBifrostResponsesRequest(ctx)
+			req.Provider = tc.provider
+			req.Model = tc.model
+			out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: tc.provider})
+			if bifrostErr != nil {
+				t.Fatalf("BuildAnthropicResponsesRequestBody: %v", bifrostErr.Error)
+			}
+			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != tc.wantTop {
+				t.Errorf("top-level output_config.effort = %q, want %q; body=%s", got, tc.wantTop, out)
+			}
+			msgs := providerUtils.GetJSONField(out, "messages").Array()
+			hasMarker := len(msgs) == 2 && msgs[1].Get("output_config.effort").String() == "xhigh"
+			if hasMarker != tc.wantMarker || (!tc.wantMarker && len(msgs) != 1) {
+				t.Errorf("messages = %s, want marker forwarded = %v", providerUtils.GetJSONField(out, "messages").Raw, tc.wantMarker)
+			}
+		})
+	}
+}
+
+// BenchmarkHoistPerMessageEffort measures what the typed builder's hoist costs per request:
+// every Claude request without markers, and Pi's markers on a host that forwards them
+// natively and on one where the level is moved to the top level.
+func BenchmarkHoistPerMessageEffort(b *testing.B) {
+	history := func(turns int, markers bool) []schemas.ResponsesMessage {
+		var input []schemas.ResponsesMessage
+		for i := range turns {
+			if markers {
+				input = append(input, schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}, OutputConfig: &schemas.ResponsesMessageOutputConfig{Effort: new("high")}})
+			}
+			input = append(input,
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant), Content: &schemas.ResponsesMessageContent{ContentStr: new(fmt.Sprintf("reply %d", i))}},
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new(fmt.Sprintf("turn %d", i))}},
+			)
+		}
+		return input
+	}
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		markers  bool
+	}{
+		{"no_marker_bedrock_sonnet_4_6", schemas.Bedrock, "global.anthropic.claude-sonnet-4-6", false},
+		{"pi_markers_vertex_sonnet_5_5_native", schemas.Vertex, "claude-sonnet-5-5", true},
+		{"pi_markers_bedrock_sonnet_5_5_hoisted", schemas.Bedrock, "global.anthropic.claude-sonnet-5-5", true},
+	} {
+		for _, turns := range []int{100, 1000} {
+			input := history(turns, tc.markers)
+			b.Run(fmt.Sprintf("%s_%d_items", tc.name, len(input)), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					hoistPerMessageEffort(&AnthropicMessageRequest{}, input, tc.provider, tc.model)
+				}
+			})
+		}
 	}
 }
 
@@ -4052,6 +4265,153 @@ func TestToAnthropicResponsesRequest_EmptyTextMessagesDoNotShapeTurns(t *testing
 	})
 }
 
+// codexAgentMessage is a Codex multi-agent v2 agent_message: roleless, from author to recipient.
+func codexAgentMessage(author, recipient, text string) schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		Type:      new(schemas.ResponsesMessageTypeAgentMessage),
+		Author:    json.RawMessage(`"` + author + `"`),
+		Recipient: json.RawMessage(`"` + recipient + `"`),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: new(text)},
+		}},
+	}
+}
+
+// codexAgentMessageInputs are a subagent's first request, carrying its task, and the parent's
+// request after the subagent replied.
+func codexAgentMessageInputs() map[string][]schemas.ResponsesMessage {
+	task := "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nRead clue-a.txt"
+	reply := "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n17"
+	return map[string][]schemas.ResponsesMessage{
+		task: {
+			{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("<environment_context>cwd</environment_context>")}},
+			codexAgentMessage("/root", "/root/worker", task),
+		},
+		reply: {
+			{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("Spawn a worker")}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("wait_agent"), Arguments: new(`{}`),
+			}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("done")},
+			}},
+			codexAgentMessage("/root/worker", "/root", reply),
+		},
+	}
+}
+
+// Claude has no agent_message item, so a subagent's task and its reply to the parent reach it
+// as user turns, as on Gemini (#10258), on every host of the Anthropic converter.
+func TestToAnthropicResponsesRequest_AgentMessageBecomesUserTurn(t *testing.T) {
+	for want, input := range codexAgentMessageInputs() {
+		for _, host := range []struct {
+			provider schemas.ModelProvider
+			model    string
+		}{
+			{schemas.Anthropic, "claude-haiku-4-5"},
+			{schemas.Vertex, "claude-sonnet-4-6"},
+			{schemas.Azure, "claude-sonnet-5-5"},
+			{schemas.BedrockMantle, "anthropic.claude-opus-5"},
+		} {
+			t.Run(string(host.provider)+"/"+strings.SplitN(want, "\n", 2)[0], func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: host.provider, Model: host.model, Input: input})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				last := req.Messages[len(req.Messages)-1]
+				wire, _ := sonic.Marshal(req.Messages)
+				if last.Role != AnthropicMessageRoleUser {
+					t.Fatalf("last turn role = %q, want user: %s", last.Role, wire)
+				}
+				texts := []string{}
+				if last.Content.ContentStr != nil {
+					texts = append(texts, *last.Content.ContentStr)
+				}
+				for _, block := range last.Content.ContentBlocks {
+					if block.Text != nil {
+						texts = append(texts, *block.Text)
+					}
+				}
+				if !slices.Contains(texts, want) {
+					t.Fatalf("the agent_message text never reached Claude: %s", wire)
+				}
+			})
+		}
+	}
+}
+
+// An agent_message between parallel tool outputs must not split them: Anthropic wants every
+// tool_result of a tool_use turn in the next user message, ahead of any text.
+func TestToAnthropicResponsesRequest_AgentMessageWaitsBehindParallelToolResults(t *testing.T) {
+	call := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: new(id), Name: new("wait_agent"), Arguments: new(`{}`),
+		}}
+	}
+	output := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: new(id), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("done")},
+		}}
+	}
+	reply := "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n7391"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude-haiku-4-5", Input: []schemas.ResponsesMessage{
+		{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("Wait for both workers")}},
+		call("call_a"), call("call_b"), output("call_a"),
+		codexAgentMessage("/root/worker", "/root", reply),
+		output("call_b"),
+	}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wire, _ := sonic.Marshal(req.Messages)
+	if len(req.Messages) != 4 {
+		t.Fatalf("want user, tool_use turn, both results, agent text; got %d messages: %s", len(req.Messages), wire)
+	}
+	var results []string
+	for _, block := range req.Messages[2].Content.ContentBlocks {
+		if block.Type == AnthropicContentBlockTypeToolResult && block.ToolUseID != nil {
+			results = append(results, *block.ToolUseID)
+		}
+	}
+	if !slices.Equal(results, []string{"call_a", "call_b"}) {
+		t.Fatalf("both results must follow the tool_use turn together, got %v: %s", results, wire)
+	}
+	last := req.Messages[3]
+	if last.Role != AnthropicMessageRoleUser || len(last.Content.ContentBlocks) != 1 || last.Content.ContentBlocks[0].Text == nil || *last.Content.ContentBlocks[0].Text != reply {
+		t.Fatalf("the agent text must come after the results: %s", wire)
+	}
+}
+
+// BenchmarkToAnthropicResponsesRequest_AgentMessage measures a Codex parent turn that ends in a
+// subagent's reply, against the same turn without it.
+func BenchmarkToAnthropicResponsesRequest_AgentMessage(b *testing.B) {
+	for want, input := range codexAgentMessageInputs() {
+		if !strings.HasPrefix(want, "Message Type: FINAL_ANSWER") {
+			continue
+		}
+		for _, c := range []struct {
+			name  string
+			input []schemas.ResponsesMessage
+		}{
+			{"without_agent_message", input[:len(input)-1]},
+			{"with_agent_message", input},
+		} {
+			b.Run(c.name, func(b *testing.B) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req := &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude-haiku-4-5", Input: c.input}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := ToAnthropicResponsesRequest(ctx, req); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkToAnthropicResponsesRequest_TextMessages(b *testing.B) {
 	user := schemas.ResponsesInputMessageRoleUser
 	assistant := schemas.ResponsesInputMessageRoleAssistant
@@ -4922,4 +5282,98 @@ func BenchmarkToAnthropicResponsesRequest_ToolResultLookahead(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired checks that an
+// explicit required: [] reaches Anthropic on the /v1/responses route.
+func TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired(t *testing.T) {
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	result, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Anthropic,
+		Model:    "claude-sonnet-4-20250514",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("take_screenshot"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params, Strict: schemas.Ptr(true)},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 1 {
+		t.Fatalf("tools = %d, want 1", len(result.Tools))
+	}
+	out, err := schemas.MarshalSorted(result.Tools[0].InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"required":[]`) {
+		t.Fatalf("input_schema lost required: []: %s", out)
+	}
+}
+
+// TestNeutralReasoningSnapshotCoversEveryField: native thinking restoration decides from a
+// snapshot of the ingress reasoning whether a later layer (a plugin) changed it. A field left out
+// of the copy or the comparison reads as unchanged, so the restore undoes an edit to it
+// (BlockBinding was). Walks every field, so a field added later fails here by name.
+func TestNeutralReasoningSnapshotCoversEveryField(t *testing.T) {
+	typ := reflect.TypeOf(schemas.ResponsesParametersReasoning{})
+	full := schemas.ResponsesParametersReasoning{}
+	for i := range typ.NumField() {
+		reflect.ValueOf(&full).Elem().Field(i).Set(reasoningFieldValue(t, typ.Field(i), 1))
+	}
+	snapshot := copyResponsesReasoning(&full)
+	if !reflect.DeepEqual(*snapshot, full) {
+		t.Fatalf("copyResponsesReasoning drops a field:\n got  %+v\n want %+v", *snapshot, full)
+	}
+	if !neutralReasoningUnchanged(snapshot, &full) {
+		t.Fatal("an untouched reasoning must compare unchanged")
+	}
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		t.Run(field.Name, func(t *testing.T) {
+			edited := full
+			reflect.ValueOf(&edited).Elem().Field(i).Set(reasoningFieldValue(t, field, 2))
+			if neutralReasoningUnchanged(snapshot, &edited) {
+				t.Fatalf("an edit to %s compares unchanged, so the native restore would undo it", field.Name)
+			}
+		})
+	}
+	t.Run("an in-place edit after the snapshot", func(t *testing.T) {
+		*full.BlockBinding.PrefixMismatchBehavior = "edited"
+		if neutralReasoningUnchanged(snapshot, &full) {
+			t.Fatal("the snapshot shares the binding with the live request, so an in-place edit reads as unchanged")
+		}
+	})
+}
+
+// reasoningFieldValue builds a set value for one ResponsesParametersReasoning field, different
+// for each variant.
+func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) reflect.Value {
+	t.Helper()
+	switch field.Type {
+	case reflect.TypeOf((*string)(nil)):
+		return reflect.ValueOf(new(fmt.Sprintf("%s-%d", field.Name, variant)))
+	case reflect.TypeOf((*int)(nil)):
+		return reflect.ValueOf(new(variant))
+	case reflect.TypeOf((*schemas.ReasoningBlockBinding)(nil)):
+		return reflect.ValueOf(&schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(fmt.Sprintf("binding-%d", variant))})
+	case reflect.TypeOf((*schemas.ResponsesReasoningExperimental)(nil)):
+		return reflect.ValueOf(&schemas.ResponsesReasoningExperimental{Persistent: &schemas.ResponsesReasoningPersistent{Deadline: new(fmt.Sprintf("deadline-%d", variant))}})
+	}
+	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
+	return reflect.Value{}
 }
