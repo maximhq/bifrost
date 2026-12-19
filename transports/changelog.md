@@ -83,6 +83,7 @@
 
 ## 🐞 Fixed
 
+- **Decision request ordering** - Questions, choices, and structured state keep the caller's order across TypeSafe System One, OpenAI, Gemini, Databricks `ai_decide`, and decision emulation. Structured JSON is compacted once when decoded. Go callers that inspect structured input after JSON decoding should handle `schemas.OrderedDecisionJSON` for objects (and arrays in TypeSafe state).
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 

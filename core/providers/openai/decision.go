@@ -17,8 +17,9 @@ const openAIDecisionsPath = "/v1/decisions"
 
 // ToOpenAIDecisionRequest converts a normalized decision request into the
 // body of OpenAI's POST /v1/decisions. OpenAI takes text where the normalized
-// shape also carries Typesafe's structured values, so a structured input,
-// instruction, or description is sent as sorted JSON text, and a predicate's
+// shape also carries Typesafe's structured values, so a structured input is
+// sent as compact JSON text in caller order. Go maps use sorted keys.
+// Structured instructions and descriptions become JSON text, and a predicate's
 // criteria are folded into its instructions, as emulation renders them for a
 // chat model (as a final text part of instructions written as parts). Input
 // items (messages with their parts, tool calls, and tool outputs), instruction
@@ -171,8 +172,6 @@ func toOpenAIDecisionQuestion(index int, question schemas.DecisionQuestion) (Ope
 	return converted, nil
 }
 
-// openAIText returns decision text as OpenAI takes it: nil for none, text
-// unchanged, and a structured value as sorted JSON text.
 // openAITextParts returns the messages with each structured text part sent as
 // JSON text, since OpenAI's input_text carries a string. The input is not
 // modified, and is returned as it is when it has no structured text part.
@@ -210,6 +209,7 @@ func hasStructuredTextPart(messages []schemas.DecisionInputMessage) bool {
 	return false
 }
 
+// openAIText passes through plain text and renders structured values as JSON.
 func openAIText(text *schemas.DecisionText) *string {
 	if text == nil {
 		return nil

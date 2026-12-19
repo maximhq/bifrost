@@ -51,7 +51,7 @@ func TestDecisionInputJSON(t *testing.T) {
 	assert.Equal(t, "hi", *messages.Messages[0].Content.Text)
 
 	require.NoError(t, Unmarshal([]byte(`{"ticket":{"id":42}}`), &structured))
-	assert.Equal(t, map[string]interface{}{"ticket": map[string]interface{}{"id": float64(42)}}, structured.Structured)
+	assert.Equal(t, OrderedDecisionJSON(`{"ticket":{"id":42}}`), structured.Structured)
 
 	require.NoError(t, Unmarshal([]byte(`null`), &null))
 	assert.True(t, null.IsEmpty())
