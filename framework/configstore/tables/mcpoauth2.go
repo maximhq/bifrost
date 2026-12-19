@@ -216,7 +216,7 @@ type TableMCPOauthToken struct {
 	// with the empty string rather than rejected by a migration.
 	MCPClientID      string                       `gorm:"type:varchar(255);index" json:"mcp_client_id"`                      // Which MCP server
 	TargetKind       schemas.CredentialTargetKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"target_kind"` // Kind of target the credential is for; mcp_client on every row an older node wrote
-	TargetID         string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`                                // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
+	TargetID         string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`            // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
 	OauthConfigID    string                       `gorm:"type:varchar(255);index" json:"oauth_config_id"`                    // Template OAuth config (holds client_id, token_url, etc.)
 	SessionID        string                       `gorm:"type:varchar(255);index" json:"session_id,omitempty"`               // Session-mode identity: client-asserted x-bf-mcp-session-id. Empty for shared/vk/user mode rows.
 	VirtualKeyID     *string                      `gorm:"type:varchar(255);index" json:"virtual_key_id"`                     // VK identity (vk-mode rows)
@@ -352,7 +352,7 @@ type TableMCPOauthFlow struct {
 	ID            string                       `gorm:"type:varchar(255);primaryKey" json:"id"`                            // Flow UUID
 	MCPClientID   string                       `gorm:"type:varchar(255);not null;index" json:"mcp_client_id"`             // Which MCP server this auth is for
 	TargetKind    schemas.CredentialTargetKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"target_kind"` // Kind of target the flow is for
-	TargetID      string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`                                // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
+	TargetID      string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`            // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
 	OauthConfigID string                       `gorm:"type:varchar(255);not null;index" json:"oauth_config_id"`           // Template OAuth config (holds client_id, token_url, etc.)
 	// State is the CSRF state token sent to the OAuth provider. It is UNIQUE:
 	// one state maps to exactly one flow. The tag used to declare a plain index
