@@ -19,7 +19,8 @@ func ContentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 }
 
 // LenientContentArrayStreamResponseHandler behaves like ContentArrayStreamResponseHandler,
-// except invalid JSON or undecodable frames are logged and skipped rather than failing the stream.
+// except invalid JSON, undecodable, and content-array shape-invalid frames are logged and
+// skipped rather than failing the stream.
 func LenientContentArrayStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
 	return contentArrayStreamResponseHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, true)
 }
@@ -52,7 +53,14 @@ func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 
 	normalized, err := normalizeContentArrayStreamContent(responseBody)
 	if err != nil {
-		return nil, rawResponse, NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		if sendBackRawRequest && requestBody != nil {
+			rawRequest = compactRawJSON(requestBody)
+		}
+		if skipMalformed {
+			getLogger().Warn("Failed to parse stream response: %v", err)
+			return rawRequest, rawResponse, nil
+		}
+		return rawRequest, rawResponse, NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
 	}
 	rawRequest, _, bifrostErr = HandleProviderResponse(normalized, response, requestBody, sendBackRawRequest, false)
 	if bifrostErr != nil && skipMalformed {

@@ -77,6 +77,15 @@ func TestContentArrayStreamResponseHandler(t *testing.T) {
 			t.Fatal("expected error for numeric delta content, got nil")
 		}
 	})
+
+	t.Run("returns error on content-array shape error", func(t *testing.T) {
+		body := []byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":123}]}}]}`)
+		var resp schemas.BifrostChatResponse
+		_, _, bifrostErr := ContentArrayStreamResponseHandler(body, &resp, nil, false, false)
+		if bifrostErr == nil {
+			t.Fatal("expected error for content-array shape error, got nil")
+		}
+	})
 }
 
 func TestLenientContentArrayStreamResponseHandler(t *testing.T) {
@@ -140,6 +149,45 @@ func TestLenientContentArrayStreamResponseHandler(t *testing.T) {
 		}
 		if len(resp.Choices) != 0 {
 			t.Fatalf("expected empty choices for trailing-junk frame, got %+v", resp.Choices)
+		}
+	})
+
+	t.Run("skips content-array shape error between valid deltas", func(t *testing.T) {
+		frames := [][]byte{
+			[]byte(`{"choices":[{"index":0,"delta":{"content":"first"}}]}`),
+			[]byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":123}]}}]}`),
+			[]byte(`{"choices":[{"index":0,"delta":{"content":"second"}}]}`),
+		}
+
+		var got []string
+		for i, frame := range frames {
+			var resp schemas.BifrostChatResponse
+			_, _, bifrostErr := LenientContentArrayStreamResponseHandler(frame, &resp, nil, false, false)
+			if bifrostErr != nil {
+				t.Fatalf("frame %d unexpected error: %v", i, bifrostErr)
+			}
+			if i == 1 && len(resp.Choices) != 0 {
+				t.Fatalf("expected empty response choices for bad frame, got %+v", resp.Choices)
+			}
+			if len(resp.Choices) > 0 && resp.Choices[0].ChatStreamResponseChoice != nil && resp.Choices[0].ChatStreamResponseChoice.Delta != nil && resp.Choices[0].ChatStreamResponseChoice.Delta.Content != nil {
+				got = append(got, *resp.Choices[0].ChatStreamResponseChoice.Delta.Content)
+			}
+		}
+
+		if len(got) != 2 || got[0] != "first" || got[1] != "second" {
+			t.Fatalf("expected deltas [first second], got %v", got)
+		}
+	})
+
+	t.Run("skips thinking block after text block", func(t *testing.T) {
+		body := []byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"ALFA"},{"type":"thinking","thinking":[{"type":"text","text":"step 1"}]}]}}]}`)
+		var resp schemas.BifrostChatResponse
+		_, _, bifrostErr := LenientContentArrayStreamResponseHandler(body, &resp, nil, false, false)
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %v", bifrostErr)
+		}
+		if len(resp.Choices) != 0 {
+			t.Fatalf("expected empty choices for thinking-after-text frame, got %+v", resp.Choices)
 		}
 	})
 }
