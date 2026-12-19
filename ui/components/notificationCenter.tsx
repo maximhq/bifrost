@@ -15,7 +15,6 @@ import {
 	visibleSidekiqJobs,
 } from "@/components/notificationCenter.utils";
 import RSSFeedIcon from "@/components/rssFeedIcon";
-import RSSSourcesSheet from "@/components/rssSourcesSheet";
 import SidekiqJobsSection from "@/components/sidekiqJobsSection";
 import { countAttentionNotices, useLiveNotices, type LiveNotice } from "@/lib/registries/liveNotices";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -57,11 +56,14 @@ import {
 	TriangleAlert,
 	X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { LazyMount, OptionalChunk } from "@/components/ui/lazyMount";
+import { lazy, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 // Side-effect import: registers downstream live-notice sources (enterprise
 // cluster health). A no-op in OSS builds.
 import "@enterprise/lib/registrations/liveNotices";
+
+const RSSSourcesSheet = lazy(() => import("@/components/rssSourcesSheet"));
 
 const severityStyles: Record<NotificationSeverity, string> = {
 	info: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
@@ -76,6 +78,21 @@ const severityIcons = {
 	warning: TriangleAlert,
 	error: CircleAlert,
 };
+
+/**
+ * Loads the RSS sources sheet on first open and keeps it mounted afterwards, so a delete still in
+ * flight keeps its pending state (and its disabled button) when the sheet is closed and reopened.
+ * If its code fails to load, the sheet stays hidden and the page stays up.
+ */
+export function RSSSourcesSheetHost({ open, onClose }: { open: boolean; onClose: () => void }) {
+	return (
+		<LazyMount open={open}>
+			<OptionalChunk>
+				<RSSSourcesSheet open={open} onClose={onClose} />
+			</OptionalChunk>
+		</LazyMount>
+	);
+}
 
 export default function NotificationCenter() {
 	const { t, i18n } = useTranslation("governance");
@@ -461,7 +478,7 @@ export default function NotificationCenter() {
 					</Tabs>
 				</PopoverContent>
 			</Popover>
-			<RSSSourcesSheet open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
+			<RSSSourcesSheetHost open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
 		</>
 	);
 }

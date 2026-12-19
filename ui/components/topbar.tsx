@@ -27,9 +27,9 @@ import ViewAsDialog, { useCanViewAs } from "@enterprise/components/view-as/viewA
 import { getViewAsUserId, stopViewAs } from "@enterprise/lib/store/utils/viewAs";
 import type { UserInfo } from "@enterprise/lib/store/utils/tokenManager";
 import { getUserInfo } from "@enterprise/lib/store/utils/tokenManager";
-import { BooksIcon, DiscordLogoIcon, GithubLogoIcon } from "@phosphor-icons/react";
+import { DiscordIcon, GithubIcon } from "@/components/ui/socialIcons";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { BugIcon, ChevronDown, Eye, EyeOff, LogOut, Menu, User } from "lucide-react";
+import { BookOpen, BugIcon, ChevronDown, Eye, EyeOff, LogOut, Menu, User } from "lucide-react";
 import { useTheme } from "next-themes";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -148,12 +148,12 @@ export default function Topbar() {
 			{
 				title: t("topbar.discord"),
 				url: "https://discord.gg/exN5KAydbU",
-				icon: DiscordLogoIcon,
+				icon: DiscordIcon,
 			},
 			{
 				title: t("topbar.github"),
 				url: "https://github.com/maximhq/bifrost",
-				icon: GithubLogoIcon,
+				icon: GithubIcon,
 			},
 			{
 				title: t("topbar.reportBug"),
@@ -164,8 +164,8 @@ export default function Topbar() {
 			{
 				title: t("topbar.docs"),
 				url: "https://docs.getbifrost.ai",
-				icon: BooksIcon,
-				strokeWidth: 1,
+				icon: BookOpen,
+				strokeWidth: 1.5,
 			},
 		],
 		[t],
@@ -253,7 +253,7 @@ export default function Topbar() {
 						{externalLinks.map((item) => (
 							<DropdownMenuItem key={item.title} asChild>
 								<a href={item.url} target="_blank" rel="noopener noreferrer" className="cursor-pointer">
-									<item.icon className="size-4" size={16} weight="regular" strokeWidth={item.strokeWidth} />
+									<item.icon className="size-4" size={16} strokeWidth={item.strokeWidth} />
 									<span className="truncate">{item.title}</span>
 								</a>
 							</DropdownMenuItem>
