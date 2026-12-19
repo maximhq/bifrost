@@ -610,6 +610,7 @@ func TestConvertToBifrostContext_SessionTTLAndAffinityHeaders(t *testing.T) {
 		{"negative seconds", map[string]string{"x-bf-session-ttl": "-5"}, nil, nil},
 		{"a negative duration", map[string]string{"x-bf-session-ttl": "-1m"}, nil, nil},
 		{"neither a duration nor seconds", map[string]string{"x-bf-session-ttl": "soon"}, nil, nil},
+		{"more seconds than a duration holds", map[string]string{"x-bf-session-ttl": "18446744074"}, nil, nil},
 		{"affinity on", map[string]string{"x-bf-session-affinity": "on"}, nil, true},
 		{"affinity TRUE", map[string]string{"x-bf-session-affinity": "TRUE"}, nil, true},
 		{"affinity 1", map[string]string{"x-bf-session-affinity": "1"}, nil, true},

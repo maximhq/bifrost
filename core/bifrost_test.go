@@ -4182,6 +4182,75 @@ func TestRunPreRequestHooks_CommitsRoutingPinnedKey(t *testing.T) {
 	})
 }
 
+// preRequestCountingPlugin counts how often its PreRequestHook runs.
+type preRequestCountingPlugin struct{ calls atomic.Int32 }
+
+func (p *preRequestCountingPlugin) GetName() string { return "pre-request-counting" }
+func (p *preRequestCountingPlugin) Cleanup() error  { return nil }
+func (p *preRequestCountingPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	p.calls.Add(1)
+	return nil
+}
+func (p *preRequestCountingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *preRequestCountingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// TestRunPreRequestHooksWithoutContextLeavesTheSharedContextUnmarked covers an SDK caller that
+// passes a nil context to RunPreRequestHooks. The mark must not land on the shared bifrost.ctx:
+// an inference call that also passed nil and ran on that context would then skip its routing pass.
+func TestRunPreRequestHooksWithoutContextLeavesTheSharedContextUnmarked(t *testing.T) {
+	plugin := &preRequestCountingPlugin{}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:    NewMockAccount(),
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	client.RunPreRequestHooks(nil, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini"},
+	})
+	if got := plugin.calls.Load(); got != 1 {
+		t.Fatalf("PreRequestHook ran %d times, want 1", got)
+	}
+	if client.ctx.TakePreRequestHooksDone() {
+		t.Fatal("RunPreRequestHooks(nil) marked the shared bifrost.ctx")
+	}
+}
+
+// BenchmarkPluginPipelineRunPreRequestHooks measures the shared PreRequestHook runner, which
+// every inference request and the WebSocket Responses handler pass through, with no-op plugins.
+func BenchmarkPluginPipelineRunPreRequestHooks(b *testing.B) {
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5.5",
+		},
+	}
+	for _, count := range []int{0, 1, 5} {
+		b.Run(fmt.Sprintf("plugins=%d", count), func(b *testing.B) {
+			plugins := make([]schemas.LLMPlugin, count)
+			for i := range plugins {
+				plugins[i] = &preRequestCountingPlugin{}
+			}
+			pipeline := newRoutingCommitPipeline(plugins...)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				pipeline.RunPreRequestHooks(ctx, req)
+			}
+		})
+	}
+}
+
 // modelRewritingPlugin rewrites the model in PreRequestHook the way a routing rule does, and
 // records what its PreLLMHook then reads for the caller's original route.
 type modelRewritingPlugin struct {
@@ -4218,9 +4287,12 @@ func (p *modelRewritingPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *sc
 // TestRequestedRouteSurvivesPreRequestRewrite pins that the provider/model the caller sent stay
 // readable after a PreRequestHook rewrites the model: on the context for a later plugin's
 // PreLLMHook, and on RoutingInfo next to the routed model, for JSON and streaming responses.
+// With transportRouted the hooks run first through RunPreRequestHooks, as a transport such as the
+// WebSocket Responses HTTP bridge runs them, and the inference call then skips them.
 func TestRequestedRouteSurvivesPreRequestRewrite(t *testing.T) {
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+	for _, tc := range []struct{ stream, transportRouted bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		stream := tc.stream
+		t.Run(fmt.Sprintf("stream=%v/transportRouted=%v", stream, tc.transportRouted), func(t *testing.T) {
 			server, _ := openAICompatFallbackServer(t)
 			account := NewMockAccount()
 			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
@@ -4247,6 +4319,17 @@ func TestRequestedRouteSurvivesPreRequestRewrite(t *testing.T) {
 				Input: []schemas.ChatMessage{
 					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
 				},
+			}
+
+			if tc.transportRouted {
+				requestType := schemas.ChatCompletionRequest
+				if stream {
+					requestType = schemas.ChatCompletionStreamRequest
+				}
+				client.RunPreRequestHooks(ctx, &schemas.BifrostRequest{RequestType: requestType, ChatRequest: req})
+				if req.Model != "gpt-4o" {
+					t.Fatalf("RunPreRequestHooks left model %q, want the rewritten gpt-4o", req.Model)
+				}
 			}
 
 			var got schemas.RoutingInfo

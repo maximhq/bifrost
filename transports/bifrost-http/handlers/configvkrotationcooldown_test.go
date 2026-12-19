@@ -34,16 +34,16 @@ func (stubConfigManager) ValidateSetupToken(string) bool { return true }
 // ValidateConfiguredSetupToken accepts no token.
 func (stubConfigManager) ValidateConfiguredSetupToken(string) bool { return false }
 
-// ReloadClientConfigFromConfigStore re-reads the client settings record when the stub has a config.
-func (m stubConfigManager) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+// ReloadClientConfig re-reads the client settings record when the stub has a config.
+func (m stubConfigManager) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if m.config == nil {
 		return nil
 	}
 	return m.config.RefreshClientSettings(ctx, opts...)
 }
 
-// UpdateSyncConfig re-reads the framework settings record when the stub has a config.
-func (m stubConfigManager) UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+// ReloadFrameworkConfig re-reads the framework settings record when the stub has a config.
+func (m stubConfigManager) ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if m.config == nil {
 		return nil
 	}
@@ -177,10 +177,10 @@ type dropExcessRecorder struct {
 	applied []bool
 }
 
-// ReloadClientConfigFromConfigStore re-reads the client settings record, then records the
+// ReloadClientConfig re-reads the client settings record, then records the
 // drop_excess_requests value it holds.
-func (r *dropExcessRecorder) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
-	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...); err != nil {
+func (r *dropExcessRecorder) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := r.stubConfigManager.ReloadClientConfig(ctx, opts...); err != nil {
 		return err
 	}
 	r.applied = append(r.applied, r.config.ClientSettings().DropExcessRequests)
@@ -195,11 +195,11 @@ type tokenizerRecorder struct {
 	applied [][]string
 }
 
-// ReloadClientConfigFromConfigStore records the stored tokenizer families, then re-reads the client
+// ReloadClientConfig records the stored tokenizer families, then re-reads the client
 // settings record as the stub does.
-func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+func (r *tokenizerRecorder) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	r.applied = append(r.applied, r.stored())
-	return r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...)
+	return r.stubConfigManager.ReloadClientConfig(ctx, opts...)
 }
 
 // PUT /api/config sets usage_estimation_tokenizers: names are normalized and persisted, and
