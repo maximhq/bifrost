@@ -160,8 +160,19 @@ func (c ModelCaps) NormalizeReasoningEffort(effort string, fallback *EffortContr
 	if renamed, ok := renames[effort]; ok {
 		return renamed
 	}
+	return c.ClampReasoningEffort(effort, fallback)
+}
+
+// ClampReasoningEffort snaps effort onto the model's published levels without
+// applying the rename table, for values an earlier pass already renamed.
+func (c ModelCaps) ClampReasoningEffort(effort string, fallback *EffortControl) string {
 	levels := c.ReasoningEffortLevels(fallback)
 	if slices.Contains(levels, effort) {
+		return effort
+	}
+	// A rename target is the row's own spelling of a valid value; a ladder
+	// without it is the wrong oracle, not the value.
+	if c.renamesToEffort(effort) {
 		return effort
 	}
 	// Snap onto the nearest rung the model actually publishes. Hard-coding
@@ -175,8 +186,15 @@ func (c ModelCaps) NormalizeReasoningEffort(effort string, fallback *EffortContr
 	if rank < 0 {
 		return effort
 	}
+	// A row publishing a single level accepts only that label; it cannot be ranked.
+	if len(levels) == 1 && c.activeEffortLabel(levels[0]) {
+		return levels[0]
+	}
 	best, bestDistance := "", 0
 	for _, candidate := range levels {
+		if !c.activeEffortLabel(candidate) {
+			continue
+		}
 		idx := slices.Index(effortLadder, candidate)
 		if idx < 0 {
 			continue
@@ -190,9 +208,71 @@ func (c ModelCaps) NormalizeReasoningEffort(effort string, fallback *EffortContr
 		}
 	}
 	if best == "" {
+		// No published rung is rankable: fall back to the row's first active
+		// label, so the value sent belongs to the row's published levels.
+		for _, candidate := range levels {
+			if c.activeEffortLabel(candidate) {
+				return candidate
+			}
+		}
 		return effort
 	}
 	return best
+}
+
+// renamesToEffort reports whether effort is a target of the row's rename map —
+// the wire label the row itself publishes for some canonical value.
+func (c ModelCaps) renamesToEffort(effort string) bool {
+	if c.record == nil {
+		return false
+	}
+	for _, label := range c.record.ReasoningEffortRenames {
+		if label == effort {
+			return true
+		}
+	}
+	return false
+}
+
+// activeEffortLabel reports whether a published label is an active rung: the
+// disabled spelling only counts when the row cannot disable reasoning.
+func (c ModelCaps) activeEffortLabel(label string) bool {
+	// The canonical "none" is the disabled value itself, never an active level: no row
+	// can turn it into one, so no clamp may select it.
+	if label == ReasoningEffortNone {
+		return false
+	}
+	if !c.disabledEffortLabel(label) {
+		return true
+	}
+	return c.record != nil && c.record.SupportsReasoningDisable != nil && !*c.record.SupportsReasoningDisable
+}
+
+// IsDisabledEffortLabel reports whether label is the row's spelling of the
+// disabled state: "none", or the row's rename target for it. A row can spell
+// "none" in its own dialect (none -> off), so a guard that must catch an explicit
+// disable cannot test the literal value alone.
+func (c ModelCaps) IsDisabledEffortLabel(label string) bool {
+	if label == ReasoningEffortNone {
+		return true
+	}
+	target, ok := c.EffortLabelFor(ReasoningEffortNone)
+	return ok && target == label
+}
+
+// disabledEffortLabel is IsDisabledEffortLabel for the checks in this package.
+func (c ModelCaps) disabledEffortLabel(label string) bool {
+	return c.IsDisabledEffortLabel(label)
+}
+
+// EffortLabelFor returns the row's wire label for a canonical effort value
+// when reasoning_effort_renames translates it.
+func (c ModelCaps) EffortLabelFor(canonical string) (string, bool) {
+	if c.record == nil {
+		return "", false
+	}
+	label, ok := c.record.ReasoningEffortRenames[canonical]
+	return label, ok
 }
 
 // ReasoningBudgetRange returns the model's allowed thinking-budget range. ok is
@@ -227,6 +307,39 @@ func (c ModelCaps) SupportsReasoningBudget(fallback bool) bool {
 		return *c.record.SupportsReasoningBudget
 	}
 	return fallback
+}
+
+// NamesReasoningEffort reports whether label is a level a caller can reason at: one
+// the row publishes, one on the canonical ladder, or the row's own wire spelling of
+// an ACTIVE level (a rename target whose source is not the disabled state). A label
+// naming none of those is a dialect spelling of something else rather than an effort
+// the model reasons at.
+func (c ModelCaps) NamesReasoningEffort(label string, fallback *EffortControl) bool {
+	if slices.Contains(c.ReasoningEffortLevels(fallback), label) {
+		return true
+	}
+	if slices.Contains(effortLadder, label) {
+		return true
+	}
+	// A row can rename an active level onto its own word (high -> deep); that word
+	// names the level, so a default written with it is still an effort. A rename whose
+	// source is the disabled state names the absence of reasoning instead.
+	var renames map[string]string
+	switch {
+	case c.record != nil && c.record.ReasoningEffortRenames != nil:
+		renames = c.record.ReasoningEffortRenames
+	case fallback != nil:
+		renames = fallback.Renames
+	}
+	for from, to := range renames {
+		if to != label {
+			continue
+		}
+		if from != ReasoningEffortNone && slices.Contains(effortLadder, from) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanDisableReasoning reports whether the model accepts an explicit "off".
@@ -276,3 +389,36 @@ func (c ModelCaps) SupportsDynamicReasoningBudget(fallback bool) bool {
 }
 
 // ---- Name-based fallbacks, relocated verbatim from the provider packages ----
+
+// LowestActiveReasoningEffort returns the level an always-reasoning model receives
+// in place of a request that asked to disable reasoning: the first level the row
+// publishes that is not merely a spelling of the disabled state. It scans the
+// published ladder in order rather than clamping "minimal" onto it, because a clamp
+// can only rank the canonical labels and would skip a row's own lowest rung
+// ("shallow") for a higher one it can rank; when the ladder is empty, the fallback
+// ladder answers instead.
+//
+// "Active" is decided by the effective disable decision, CanDisableReasoning with
+// this caller's fallback, not the row's flag alone: a row that leaves
+// supports_reasoning_disable unset inherits the answer from the fallback, and a row
+// that cannot disable reasoning publishes its none-rename target as a real rung —
+// exactly where the correction belongs. ClampReasoningEffort keeps answering from
+// activeEffortLabel, which reads the row's flag because an EffortControl carries no
+// disable decision; that is why this helper asks the caller instead of delegating.
+func (c ModelCaps) LowestActiveReasoningEffort(fallback *EffortControl, canDisable bool) string {
+	for _, candidate := range c.ReasoningEffortLevels(fallback) {
+		// The canonical "none" is the disabled value itself, never an active level,
+		// even on a row where every other spelling is eligible.
+		if candidate == ReasoningEffortNone {
+			continue
+		}
+		// A disabled spelling is only a usable rung on a row that cannot disable
+		// reasoning, where it is what the row calls its lowest active level.
+		if !c.IsDisabledEffortLabel(candidate) || !canDisable {
+			return candidate
+		}
+	}
+	// Every published level spells the disabled state on a row that can disable, so
+	// no rung qualifies: clamp instead, which skips those spellings itself.
+	return c.ClampReasoningEffort(ReasoningEffortMinimal, fallback)
+}

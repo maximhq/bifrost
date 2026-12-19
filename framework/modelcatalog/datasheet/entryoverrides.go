@@ -318,7 +318,10 @@ func (s *Store) installEntryOverrides(overrides []EntryOverride) {
 	s.entryOverridesMu.Lock()
 	s.entryOverrides.store(overrides)
 	s.paramsPatches.store(patches)
+	providers := patchCapabilityProvidersOf(patches)
+	s.patchCapabilityProviders.store(providers)
 	s.entryOverridesMu.Unlock()
+	s.rebuildCapabilityPresence()
 }
 
 // parseEntryOverrideRows parses rows, skipping (and logging) invalid ones so a

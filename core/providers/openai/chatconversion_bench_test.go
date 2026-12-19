@@ -111,6 +111,23 @@ func benchOpenAIChatRequest(b *testing.B) *OpenAIChatRequest {
 	return &req
 }
 
+// benchOpenAIResponsesRequest builds the Responses-API twin of
+// benchOpenAIChatRequest: a short multi-turn input, so the conversion walks the
+// same compatibility passes rather than returning early.
+func benchOpenAIResponsesRequest(b *testing.B) *schemas.BifrostResponsesRequest {
+	b.Helper()
+	return &schemas.BifrostResponsesRequest{
+		Model: "openai/gpt-4o",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("What's the weather in San Francisco and Bengaluru?")},
+			},
+		},
+		Params: &schemas.ResponsesParameters{},
+	}
+}
+
 // BenchmarkOpenAIChatRequestUnmarshal measures parsing the inbound payload,
 // including the extra-params capture that keeps unknown client fields.
 func BenchmarkOpenAIChatRequestUnmarshal(b *testing.B) {
@@ -210,6 +227,40 @@ func BenchmarkToOpenAIChatRequestGroq(b *testing.B) {
 	for b.Loop() {
 		if out := ToOpenAIChatRequest(ctx, bifrostReq); out == nil {
 			b.Fatal("nil OpenAI request")
+		}
+	}
+}
+
+// BenchmarkToOpenAIChatRequestGroqEffort pins the lazy canDisable path: the
+// same Groq fixture with an effort set, so an eager CanDisableReasoning shows
+// up as a cost regression rather than a silent extra lookup.
+func BenchmarkToOpenAIChatRequestGroqEffort(b *testing.B) {
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	bifrostReq := benchOpenAIChatRequest(b).ToBifrostChatRequest(ctx)
+	bifrostReq.Provider = schemas.Groq
+	bifrostReq.Model = "qwen3-32b"
+	bifrostReq.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("high")}
+	b.ReportAllocs()
+	for b.Loop() {
+		if out := ToOpenAIChatRequest(ctx, bifrostReq); out == nil {
+			b.Fatal("nil OpenAI request")
+		}
+	}
+}
+
+// BenchmarkToOpenAIResponsesRequestGroqEffort is the Responses twin of
+// BenchmarkToOpenAIChatRequestGroqEffort: the same rowless provider with an
+// effort set, pinning the lazily computed canDisable here too.
+func BenchmarkToOpenAIResponsesRequestGroqEffort(b *testing.B) {
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	bifrostReq := benchOpenAIResponsesRequest(b)
+	bifrostReq.Provider = schemas.Groq
+	bifrostReq.Model = "qwen3-32b"
+	bifrostReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high")}
+	b.ReportAllocs()
+	for b.Loop() {
+		if out := ToOpenAIResponsesRequest(ctx, bifrostReq); out == nil {
+			b.Fatal("nil OpenAI responses request")
 		}
 	}
 }
