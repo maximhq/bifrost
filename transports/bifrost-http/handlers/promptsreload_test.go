@@ -80,17 +80,31 @@ type countingPromptReloader struct {
 	err           error
 }
 
-// RefreshPrompts records the prompts named and whether they were removed.
-func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
+// ReloadPrompts records the prompts named.
+func (r *countingPromptReloader) ReloadPrompts(_ context.Context, promptIDs []string, _ ...livestore.RefreshOption) error {
 	r.calls++
-	r.ids, r.removed = promptIDs, removed
+	r.ids, r.removed = promptIDs, false
 	return r.err
 }
 
-// RefreshFolder records the folder named and whether it was removed.
-func (r *countingPromptReloader) RefreshFolder(_ context.Context, id string, removed bool, _ ...livestore.RefreshOption) error {
+// RemovePrompt records the prompt named as removed.
+func (r *countingPromptReloader) RemovePrompt(_ context.Context, id string) error {
 	r.calls++
-	r.folderID, r.folderRemoved = id, removed
+	r.ids, r.removed = []string{id}, true
+	return r.err
+}
+
+// ReloadPromptFolder records the folder named.
+func (r *countingPromptReloader) ReloadPromptFolder(_ context.Context, id string, _ ...livestore.RefreshOption) error {
+	r.calls++
+	r.folderID, r.folderRemoved = id, false
+	return r.err
+}
+
+// RemovePromptFolder records the folder named as removed.
+func (r *countingPromptReloader) RemovePromptFolder(_ context.Context, id string) error {
+	r.calls++
+	r.folderID, r.folderRemoved = id, true
 	return r.err
 }
 

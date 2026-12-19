@@ -427,8 +427,8 @@ type failingSettingsReloadManager struct {
 	stubConfigManager
 }
 
-// ReloadClientConfigFromConfigStore fails as a re-read that still fails after its retries does.
-func (failingSettingsReloadManager) ReloadClientConfigFromConfigStore(context.Context, ...livestore.RefreshOption) error {
+// ReloadClientConfig fails as a re-read that still fails after its retries does.
+func (failingSettingsReloadManager) ReloadClientConfig(context.Context, ...livestore.RefreshOption) error {
 	return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
 }
 
@@ -654,8 +654,8 @@ func (m *commitPointTestManager) ResetBudgetUsageInMemory(context.Context, Budge
 	return nil
 }
 
-func (m *commitPointTestManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride, ...livestore.RefreshOption) error {
-	if m.fail == "UpsertPricingOverride" {
+func (m *commitPointTestManager) ReloadPricingOverride(context.Context, string, ...livestore.RefreshOption) error {
+	if m.fail == "ReloadPricingOverride" {
 		return errCommitPointInjected
 	}
 	return nil
@@ -1070,7 +1070,7 @@ func TestCommitPoint_VirtualMCPWritesAnswerSavedNotLoadedWhenReloadFails(t *test
 
 func TestCommitPoint_PricingOverrideRecordedWhenUpsertFails(t *testing.T) {
 	h, manager, _ := newCommitPointGovernanceHandler(t)
-	manager.fail = "UpsertPricingOverride"
+	manager.fail = "ReloadPricingOverride"
 	body := `{"name":"Override","scope_kind":"global","match_type":"exact","pattern":"gpt-4.1","request_types":["chat_completion"],"patch":{"input_cost_per_token":1}}`
 
 	create := newTestRequestCtx(body)
@@ -2725,7 +2725,7 @@ func callsAny(line string, names map[string]bool) string {
 
 // TestCommitPointRule fails when a handler answers a saved-then-failed 500 before its first audit
 // record, which means the change it saved reaches the audit log only as a failed request. A 500
-// sent through a helper (refreshPrompts, sendMCPClientReloadError) counts, and so does a record
+// sent through a helper (reloadPrompts, sendMCPClientReloadError) counts, and so does a record
 // made through a wrapper (recordMCPClientAction).
 func TestCommitPointRule(t *testing.T) {
 	entries, err := os.ReadDir(".")
@@ -3031,20 +3031,20 @@ type stepFailingManager struct {
 	client, framework, auth bool
 }
 
-// ReloadClientConfigFromConfigStore fails when client is set.
-func (m stepFailingManager) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+// ReloadClientConfig fails when client is set.
+func (m stepFailingManager) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if m.client {
 		return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
 	}
-	return m.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...)
+	return m.stubConfigManager.ReloadClientConfig(ctx, opts...)
 }
 
-// UpdateSyncConfig fails when framework is set.
-func (m stepFailingManager) UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+// ReloadFrameworkConfig fails when framework is set.
+func (m stepFailingManager) ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if m.framework {
 		return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
 	}
-	return m.stubConfigManager.UpdateSyncConfig(ctx, opts...)
+	return m.stubConfigManager.ReloadFrameworkConfig(ctx, opts...)
 }
 
 // ReloadAuthConfig fails when auth is set.

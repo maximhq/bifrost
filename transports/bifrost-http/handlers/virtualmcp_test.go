@@ -106,9 +106,15 @@ type failingAssignmentGovernanceManager struct {
 	reloads []bool
 }
 
-// ReloadVirtualMCPAssignment records the reload and fails it.
-func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, attached bool, opts ...livestore.RefreshOption) error {
-	m.reloads = append(m.reloads, attached)
+// ReloadVirtualMCPAssignment records the attach reload and fails it.
+func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(context.Context, string, uint, ...livestore.RefreshOption) error {
+	m.reloads = append(m.reloads, true)
+	return errors.New("reload failed")
+}
+
+// RemoveVirtualMCPAssignment records the detach reload and fails it.
+func (m *failingAssignmentGovernanceManager) RemoveVirtualMCPAssignment(context.Context, string, uint, ...livestore.RefreshOption) error {
+	m.reloads = append(m.reloads, false)
 	return errors.New("reload failed")
 }
 

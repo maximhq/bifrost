@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -1837,6 +1838,8 @@ func shouldSkipToolForRequest(ctx context.Context, clientName, toolName string) 
 
 // convertMCPToolToBifrostSchema converts an MCP tool definition to Bifrost format.
 func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) schemas.ChatTool {
+	foldLegacyDefinitions(&mcpTool.InputSchema)
+
 	var properties *schemas.OrderedMap
 	if len(mcpTool.InputSchema.Properties) > 0 {
 		// Fix array schemas on the source map before copying to OrderedMap
@@ -1854,8 +1857,8 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		properties = schemas.NewOrderedMap()
 	}
 
-	// Preserve JSON Schema definitions ($defs). The MCP SDK already folds legacy
-	// "definitions" into Defs on unmarshal, so we only need to handle Defs here.
+	// Preserve JSON Schema definitions ($defs). foldLegacyDefinitions has moved a
+	// legacy "definitions" into Defs, so we only need to handle Defs here.
 	// Without this, any $ref pointing at #/$defs/... rides along inside Properties
 	// while the definitions it targets are dropped, leaving a dangling $ref that
 	// providers reject (e.g. Vertex Gemini returns INVALID_ARGUMENT).
@@ -1912,6 +1915,66 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		},
 		Annotations: annotations,
 		MCP:         toolMetadata(mcpTool),
+	}
+}
+
+// foldLegacyDefinitions moves a draft-07 "definitions" that mcp-go left in AdditionalFields into
+// Defs and points its local refs at #/$defs. A schema that already has $defs is left as it is.
+func foldLegacyDefinitions(schema *mcp.ToolInputSchema) {
+	if schema.Defs != nil {
+		return
+	}
+	definitions, ok := schema.AdditionalFields["definitions"].(map[string]any)
+	if !ok {
+		return
+	}
+	schema.Defs = definitions
+	delete(schema.AdditionalFields, "definitions")
+	for _, definition := range schema.Defs {
+		rewriteLegacyDefinitionRefs(definition, false)
+	}
+	for _, property := range schema.Properties {
+		rewriteLegacyDefinitionRefs(property, false)
+	}
+	rewriteLegacyDefinitionRefs(schema.AdditionalProperties, false)
+	rewriteLegacyDefinitionRefs(schema.AdditionalFields, true)
+}
+
+// rewriteLegacyDefinitionRefs rewrites the local "#/definitions/..." $refs of the schema at node to
+// "#/$defs/...". It follows schema keywords only, so a $ref inside enum, const, default or examples
+// stays as data, and it stops at a nested schema whose $id gives it definitions of its own.
+func rewriteLegacyDefinitionRefs(node any, isRoot bool) {
+	const legacyPrefix = "#/definitions/"
+	schema, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	// Draft-07 ignores the siblings of $ref, $id among them, so the ref is rewritten first.
+	if ref, ok := schema["$ref"].(string); ok && strings.HasPrefix(ref, legacyPrefix) {
+		schema["$ref"] = "#/$defs/" + ref[len(legacyPrefix):]
+	}
+	if id, ok := schema["$id"].(string); ok && !isRoot && id != "" && !strings.HasPrefix(id, "#") {
+		return
+	}
+	for keyword, value := range schema {
+		switch keyword {
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies":
+			if children, ok := value.(map[string]any); ok {
+				for _, child := range children {
+					rewriteLegacyDefinitionRefs(child, false)
+				}
+			}
+		case "additionalProperties", "additionalItems", "contains", "propertyNames", "not", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema":
+			rewriteLegacyDefinitionRefs(value, false)
+		case "items", "allOf", "anyOf", "oneOf", "prefixItems":
+			if children, ok := value.([]any); ok {
+				for _, child := range children {
+					rewriteLegacyDefinitionRefs(child, false)
+				}
+			} else if keyword == "items" {
+				rewriteLegacyDefinitionRefs(value, false)
+			}
+		}
 	}
 }
 
@@ -2060,6 +2123,18 @@ func ValidatePerUserDiscovery(config *schemas.MCPClientConfig) error {
 	return nil
 }
 
+// ValidateLastUserCredential reports whether config may have last_user_credential
+// enabled: only per_user_oauth keeps an admin discovery credential a caller's sign-in can stand in for.
+func ValidateLastUserCredential(config *schemas.MCPClientConfig) error {
+	if config == nil || config.LastUserCredential != schemas.MCPLastUserCredentialEnabled {
+		return nil
+	}
+	if config.AuthType != schemas.MCPAuthTypePerUserOauth {
+		return fmt.Errorf("last_user_credential can only be enabled for the per_user_oauth auth type, not '%s', in client '%s'", config.AuthType, config.Name)
+	}
+	return nil
+}
+
 // ValidateClientConfig is the one check every MCP client record passes: a write runs it on the
 // record it is about to store, and the manager runs it again on the record the Account serves
 // before it connects or edits the client (AddClient, UpdateClient), so a record it refuses never
@@ -2119,7 +2194,16 @@ func ValidateClientConfig(config *schemas.MCPClientConfig) error {
 			return fmt.Errorf("oauth_config_id must not be set for per_user_headers auth type in client '%s'", config.Name)
 		}
 	}
+	if err := config.ServerTypeOnSlug.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
+	if err := config.LastUserCredential.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
 	if err := ValidatePerUserDiscovery(config); err != nil {
+		return err
+	}
+	if err := ValidateLastUserCredential(config); err != nil {
 		return err
 	}
 	if config.AuthType == schemas.MCPAuthTypeClientCredentials {
@@ -2239,8 +2323,12 @@ func parseToolName(toolName string) string {
 	if toolName == "" {
 		return ""
 	}
+	if isParsedToolName(toolName) {
+		return toolName
+	}
 
 	var result strings.Builder
+	result.Grow(len(toolName))
 	runes := []rune(toolName)
 
 	// Process first character - must be letter, underscore, or dollar sign
@@ -2284,6 +2372,21 @@ func parseToolName(toolName string) string {
 	}
 
 	return parsed
+}
+
+// isParsedToolName reports whether parseToolName returns name unchanged: a
+// lowercase ASCII identifier that does not end in '_'. Most tool names are, so
+// they are normalized without allocating.
+func isParsedToolName(name string) bool {
+	if name[len(name)-1] == '_' || (name[0] >= '0' && name[0] <= '9') {
+		return false
+	}
+	for i := range len(name) {
+		if c := name[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '$' {
+			return false
+		}
+	}
+	return true
 }
 
 // validateNormalizedToolName validates a normalized tool name to prevent path traversal.
@@ -2435,6 +2538,110 @@ func StripClientPrefix(prefixedToolName, clientName string) string {
 	}
 	// If prefix doesn't match, return as-is (shouldn't happen, but be safe)
 	return prefixedToolName
+}
+
+// CodeModeCallableNames maps each raw tool name of one server to the exact
+// identifier code mode calls it by, which is also its file name and its def
+// name. Raw names such as get-user and get_user normalize to one canonical
+// name. A tool whose raw name is that canonical name keeps it, and otherwise
+// the first in raw-name order does. The others get the canonical name with the
+// smallest suffix _2, _3, ... that is no tool's canonical name and not yet
+// given out, so every callable name names exactly one tool, whatever order the
+// tools are listed in.
+func CodeModeCallableNames(clientName string, rawNames []string) map[string]string {
+	names, _, _ := codeModeCallableNames(clientName, rawNames)
+	return names
+}
+
+// CodeModeToolNames returns the callable names of one server's tools (see
+// CodeModeCallableNames) and the bindings executeToolCode makes on it: every
+// identifier it binds, mapped to the raw name of the tool it calls. Those are
+// each tool's callable name, then each raw name that is itself a valid
+// identifier, then the compatibility alias of a raw name (the raw name with
+// '-' as '_', case kept), each only when no earlier step took it. The same
+// order resolves a name in getToolDocs and readToolFile, so a name documents
+// the tool it calls. Raw-name order picks between tools sharing an alias.
+// Both come from one pass over the tools, so a caller that needs both
+// computes them once.
+func CodeModeToolNames(clientName string, rawNames []string) (names, bindings map[string]string) {
+	names, bindings, sorted := codeModeCallableNames(clientName, rawNames)
+	for _, raw := range sorted {
+		if exact := StripClientPrefix(raw, clientName); isCodeModeIdentifier(exact) {
+			if _, bound := bindings[exact]; !bound {
+				bindings[exact] = raw
+			}
+		}
+	}
+	for _, raw := range sorted {
+		alias := strings.ReplaceAll(StripClientPrefix(raw, clientName), "-", "_")
+		if _, bound := bindings[alias]; !bound && isCodeModeIdentifier(alias) {
+			bindings[alias] = raw
+		}
+	}
+	return names, bindings
+}
+
+// codeModeCallableNames computes CodeModeCallableNames. claimed maps each
+// callable name back to its raw name, and sorted holds the distinct raw names
+// in order.
+func codeModeCallableNames(clientName string, rawNames []string) (names, claimed map[string]string, sorted []string) {
+	sorted = slices.Clone(rawNames)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	canonical := make([]string, len(sorted))
+	names = make(map[string]string, len(sorted))
+	claimed = make(map[string]string, len(sorted))
+	for i, raw := range sorted {
+		exact := StripClientPrefix(raw, clientName)
+		canonical[i] = parseToolName(exact)
+		if _, held := claimed[exact]; !held && exact == canonical[i] {
+			names[raw] = exact
+			claimed[exact] = raw
+		}
+	}
+	var taken map[string]bool // every canonical name, built on the first collision
+	// next holds, per canonical name, the suffix to try first. Names are only ever claimed, never
+	// released, so a suffix found unavailable stays unavailable and the search resumes there: the
+	// smallest free suffix is still chosen, and k tools sharing a name cost O(k), not O(k^2).
+	var next map[string]int
+	for i, raw := range sorted {
+		if _, done := names[raw]; done {
+			continue
+		}
+		name := canonical[i]
+		if _, held := claimed[name]; held {
+			if taken == nil {
+				taken = make(map[string]bool, len(canonical))
+				for _, c := range canonical {
+					taken[c] = true
+				}
+				next = make(map[string]int)
+			}
+			n := max(next[name], 2)
+			for {
+				candidate := canonical[i] + "_" + strconv.Itoa(n)
+				n++
+				if _, held := claimed[candidate]; !held && !taken[candidate] {
+					name = candidate
+					break
+				}
+			}
+			next[canonical[i]] = n
+		}
+		names[raw] = name
+		claimed[name] = raw
+	}
+	return names, claimed, sorted
+}
+
+// isCodeModeIdentifier reports whether name can be used directly in code mode scripts.
+func isCodeModeIdentifier(name string) bool {
+	for i, r := range name {
+		if !unicode.IsLetter(r) && r != '_' && r != '$' && (i == 0 || !unicode.IsDigit(r)) {
+			return false
+		}
+	}
+	return name != ""
 }
 
 // FixArraySchemas recursively fixes array schemas by ensuring they have an 'items' field.

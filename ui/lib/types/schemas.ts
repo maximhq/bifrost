@@ -308,6 +308,7 @@ export const vertexKeyConfigSchema = z
 		auth_credentials: secretVarSchema.optional(),
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
+		use_native_structured_output: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
 		batch_gcs_config: batchGCSConfigSchema.optional(),
 	})
@@ -1832,7 +1833,7 @@ export const coreConfigSchema = z.object({
 	allowed_origins: z.array(z.string()).default(["*"]),
 	max_request_body_size_mb: z.number().min(1).default(100),
 	mcp_agent_depth: z.number().min(1).default(10),
-	mcp_tool_execution_timeout: z.number().min(1).default(30),
+	mcp_tool_execution_timeout: z.number().min(1).default(180),
 	mcp_code_mode_binding_level: z.enum(["server", "tool"]).default("server"),
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
@@ -1856,7 +1857,9 @@ export const coreConfigSchema = z.object({
 		})
 		.optional(),
 	mcp_enable_temp_token_auth: z.boolean().default(false),
+	mcp_last_user_credential: z.boolean().default(false),
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
+	mcp_oauth_return_url_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
 	object_storage_tags: z
@@ -1920,8 +1923,12 @@ export const debuggingFormSchema = z.object({
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
 
 // Pricing tab (provider-reported cost handling)
+export const clientDisconnectModeSchema = z.enum(["cancel", "complete", "complete_if_billed"]);
+
 export const pricingFormSchema = z.object({
 	ignore_provider_cost: z.boolean(),
+	on_client_disconnect_unary: clientDisconnectModeSchema,
+	on_client_disconnect_stream: clientDisconnectModeSchema,
 });
 
 export type PricingFormSchema = z.infer<typeof pricingFormSchema>;
@@ -2263,6 +2270,7 @@ export const mcpClientUpdateSchema = z
 		is_ping_available: z.boolean().optional(),
 		needs_session_stickiness: z.boolean().optional(),
 		per_user_discovery: z.boolean().optional(),
+		last_user_credential: z.enum(["inherit", "enabled", "disabled"]).optional(),
 		allow_by_default: z.boolean().optional(),
 		disabled: z.boolean().optional(),
 		// openapi clients only; undefined = leave the stored document alone.

@@ -420,6 +420,7 @@ func (r *OpenAIRerankRequest) GetExtraParams() map[string]interface{} {
 type OpenAIRerankResponse struct {
 	ID      string                       `json:"id"`
 	Results []OpenAIRerankResponseResult `json:"results"`
+	Data    []OpenAIRerankResponseResult `json:"data,omitempty"` // Voyage rerank returns ranked results under "data"
 	Meta    *OpenAIRerankMeta            `json:"meta,omitempty"`
 	Usage   *schemas.BifrostLLMUsage     `json:"usage,omitempty"`
 }
@@ -1626,6 +1627,7 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 			Context:         resp.Reasoning.Context,
 			Mode:            resp.Reasoning.Mode,
 			MaxTokens:       nil, // Always set to nil
+			Experimental:    resp.Reasoning.Experimental,
 		}
 	}
 
@@ -1633,9 +1635,9 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 	if err != nil || resp.Reasoning == nil {
 		return data, err
 	}
-	if resp.omitReasoningEffort {
-		// Effort has no omitempty, and an upstream that rejects reasoning_effort
-		// may reject the key even when it is null.
+	// Effort has no omitempty: a row that rejects reasoning_effort may reject the key
+	// even when it is null, and persistent reasoning requires effort left unset.
+	if resp.omitReasoningEffort || (resp.Reasoning.Experimental != nil && resp.Reasoning.Effort == nil) {
 		if data, err = providerUtils.DeleteJSONField(data, "reasoning.effort"); err != nil {
 			return nil, err
 		}
