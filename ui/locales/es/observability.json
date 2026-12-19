@@ -95,7 +95,8 @@
 			"allTabs": "Todas las pestañas",
 			"currentTab": "Tab actual",
 			"poweredBy": "Con tecnología de",
-			"mcpUsage": "Uso de MCP"
+			"mcpUsage": "Uso de MCP",
+			"failed": "La exportación falló. Inténtalo de nuevo."
 		},
 		"charts": {
 			"requestVolume": "Solicitud de volumen",

@@ -95,7 +95,8 @@
 			"allTabs": "Tutte le schede",
 			"currentTab": "Scheda corrente",
 			"poweredBy": "Con tecnologia",
-			"mcpUsage": "Utilizzo MCP"
+			"mcpUsage": "Utilizzo MCP",
+			"failed": "Esportazione non riuscita. Riprova."
 		},
 		"charts": {
 			"requestVolume": "Volume delle richieste",
