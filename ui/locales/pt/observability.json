@@ -503,6 +503,7 @@
 			"messageCount_one": "{{count}} mensagem",
 			"messageCount_other": "{{count}} mensagens",
 			"loadingDetails": "A carregar os detalhes do registo",
+			"refreshStopped": "A atualização deste log foi interrompida após erros repetidos.",
 			"viewSession": "Ver sessão",
 			"entityLog": "registo",
 			"assessments": "Avaliações",

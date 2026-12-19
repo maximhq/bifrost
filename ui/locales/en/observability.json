@@ -505,6 +505,7 @@
 			"messageCount_one": "{{count}} Message",
 			"messageCount_other": "{{count}} Messages",
 			"loadingDetails": "Loading log details",
+			"refreshStopped": "Stopped refreshing this log after repeated errors.",
 			"viewSession": "View Session",
 			"entityLog": "log",
 			"assessments": "Assessments",

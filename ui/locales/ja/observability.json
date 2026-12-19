@@ -498,6 +498,7 @@
 			"messageCount_one": "{{count}} メッセージ",
 			"messageCount_other": "{{count}} メッセージ",
 			"loadingDetails": "ログ詳細を読み込み中",
+			"refreshStopped": "エラーが続いたため、このログの更新を停止しました。",
 			"viewSession": "セッションを見る",
 			"entityLog": "ログ",
 			"assessments": "評価",

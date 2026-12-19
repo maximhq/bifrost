@@ -503,6 +503,7 @@
 			"messageCount_one": "Mensaje{{count}}",
 			"messageCount_other": "Mensajes{{count}}",
 			"loadingDetails": "Cargando datos del registro",
+			"refreshStopped": "Se dejó de actualizar este registro tras varios errores.",
 			"viewSession": "Ver sesión",
 			"entityLog": "registro",
 			"assessments": "Evaluaciones",

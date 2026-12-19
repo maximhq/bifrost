@@ -27,6 +27,7 @@ import type { ModelRankingsTabViewHandle } from "./components/tabViews/modelRank
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import type { ProviderUsageTabViewHandle } from "./components/tabViews/providerUsageTabView";
 import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
+import { refreshStillRunning } from "./utils/refreshState";
 import { waitForAttachedRefs } from "./utils/waitForRefs";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -58,6 +59,27 @@ const preloadTabChunks = async (scope: ExportTab) => {
 
 const toChartType = (value: string): ChartType => (value === "line" ? "line" : "bar");
 
+const DASHBOARD_QUERY_ENDPOINTS = new Set([
+	"getLogsHistogram",
+	"getLogsTokenHistogram",
+	"getLogsCostHistogram",
+	"getLogsModelHistogram",
+	"getLogsLatencyHistogram",
+	"getLogsThroughputHistogram",
+	"getLogsStats",
+	"getLogsProviderCostHistogram",
+	"getLogsProviderTokenHistogram",
+	"getLogsProviderLatencyHistogram",
+	"getLogsProviderThroughputHistogram",
+	"getModelRankings",
+	"getDimensionRankings",
+	"getMCPHistogram",
+	"getMCPCostHistogram",
+	"getMCPTopTools",
+	"getMCPAvailableFilterData",
+	"getAvailableFilterData",
+]);
+
 /** Wait two frames: one for React to commit, one for the browser to lay the result out. */
 const nextFrames = () =>
 	new Promise<void>((resolve) => {
@@ -82,8 +104,6 @@ function TabViewLoading() {
 export default function DashboardPage() {
 	usePrefetchWhenIdle(loadProviderUsageTabView, loadModelRankingsTabView, loadDimensionRankingsTabView, loadMCPTabView);
 	const { t } = useTranslation("observability");
-	// MCP filter data
-	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery();
 
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
 
@@ -157,6 +177,13 @@ export default function DashboardPage() {
 			shallow: false,
 		},
 	);
+
+	const activeTab = (urlState.tab || "overview") as DashboardTab;
+
+	// Only fetch MCP filter options while the MCP tab is active.
+	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery(undefined, {
+		skip: activeTab !== "mcp",
+	});
 
 	// Parse string-backed MCP filter values from URL state
 	const selectedMcpToolNames = useMemo(() => (urlState.mcp_tool_names ? [urlState.mcp_tool_names] : []), [urlState.mcp_tool_names]);
@@ -574,21 +601,34 @@ export default function DashboardPage() {
 	}, []);
 
 	const dispatch = useAppDispatch();
-	const queriesPending = useAppSelector((state) => Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending"));
 	const [refreshing, setRefreshing] = useState(false);
+	const [sawDashboardPending, setSawDashboardPending] = useState(false);
+	const dashboardPending = useAppSelector((state) => {
+		if (!refreshing) return false;
+		return Object.values(state[baseApi.reducerPath].queries).some(
+			(q) => q?.status === "pending" && q.endpointName !== undefined && DASHBOARD_QUERY_ENDPOINTS.has(q.endpointName),
+		);
+	});
+	const anyPending = useAppSelector((state) => {
+		if (!refreshing) return false;
+		return Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending");
+	});
+	if (dashboardPending && !sawDashboardPending) setSawDashboardPending(true);
+	const stillRunning = refreshing && refreshStillRunning({ dashboardPending, anyPending, sawDashboardPending });
 	// Spins from the click until the refetches settle, with a short floor so a fast reply still shows feedback.
 	useEffect(() => {
-		if (!refreshing || queriesPending) return;
-		const id = setTimeout(() => setRefreshing(false), 400);
+		if (!refreshing || stillRunning) return;
+		const id = setTimeout(() => {
+			setRefreshing(false);
+			setSawDashboardPending(false);
+		}, 400);
 		return () => clearTimeout(id);
-	}, [refreshing, queriesPending]);
+	}, [refreshing, stillRunning]);
 
 	const handleRefresh = useCallback(() => {
 		setRefreshing(true);
 		dispatch(baseApi.util.invalidateTags(["Logs", "MCPLogs"]));
 	}, [dispatch]);
-
-	const activeTab = (urlState.tab || "overview") as DashboardTab;
 
 	return (
 		<div

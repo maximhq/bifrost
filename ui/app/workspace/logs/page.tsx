@@ -27,12 +27,14 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
+import { readTablePageSizePreference } from "@/lib/hooks/useTablePageSizePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getLiveToggleState } from "@/lib/utils/timeRange";
 import { parseAsBoolean, parseAsFloat, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const loadLogDetailSheet = () => import("@/app/workspace/logs/sheets/logDetailsSheet");
 const loadSessionDetailsSheet = () => import("@/app/workspace/logs/sheets/sessionDetailsSheet");
@@ -85,6 +87,8 @@ export default function LogsPage() {
 	const { search } = useLocation();
 	const hasExplicitTimeRange = (search as Record<string, unknown>)?.start_time && (search as Record<string, unknown>)?.end_time;
 
+	const initialPageSize = useMemo(() => readTablePageSizePreference("bifrost.logs.pageSize"), []);
+
 	// URL state management with nuqs - all filters and pagination in URL
 	const [urlState, setUrlState] = useQueryStates(
 		{
@@ -129,7 +133,7 @@ export default function LogsPage() {
 			max_tokens: parseAsInteger,
 			start_time: parseAsInteger.withDefault(defaultTimeRange.startTime),
 			end_time: parseAsInteger.withDefault(defaultTimeRange.endTime),
-			limit: parseAsInteger.withDefault(25), // Default fallback, actual value calculated based on table height
+			limit: parseAsInteger.withDefault(initialPageSize),
 			offset: parseAsInteger.withDefault(0),
 			sort_by: parseAsString.withDefault("timestamp"),
 			order: parseAsString.withDefault("desc"),
@@ -392,8 +396,7 @@ export default function LogsPage() {
 			groupSessions: grouped,
 		},
 		{
-			pollingInterval: showEmptyState || polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(showEmptyState || polling ? 10000 : 0),
 		},
 	);
 
@@ -408,8 +411,7 @@ export default function LogsPage() {
 			comparePrevious: true,
 		},
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -423,8 +425,7 @@ export default function LogsPage() {
 	} = useGetLogsLatencyHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -435,8 +436,7 @@ export default function LogsPage() {
 	} = useGetLogsCostHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -450,8 +450,7 @@ export default function LogsPage() {
 			filters,
 		},
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
