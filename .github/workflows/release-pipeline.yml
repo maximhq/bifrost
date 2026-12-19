@@ -1113,6 +1113,10 @@ jobs:
           fi
           go test -timeout 20m "${packages[@]}"
 
+      - name: code mode parity guard
+        working-directory: tests/codemodeparity
+        run: GOWORK=off go test -count=1 ./...
+
   # Break-glass for a test-core failure that survived its retries.
   #
   # test-core already re-runs its failed items twice via RERUN_FAILED (see

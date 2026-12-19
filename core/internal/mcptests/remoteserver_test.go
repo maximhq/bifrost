@@ -2,18 +2,26 @@ package mcptests
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
-// TestMain boots examples/mcps/remote-test-server and points the remote-transport
-// tests at it, so MCP_HTTP_URL / MCP_SSE_URL need no external server.
+// TestMain serves the tool set of examples/mcps/remote-test-server from this test binary and points
+// the remote-transport tests at it, so MCP_HTTP_URL / MCP_SSE_URL need no external server and no
+// build step.
 //
 // Why this exists: the HTTP and SSE cases here (connection_test.go,
 // health_monitoring_test.go, codemode_files_test.go, client_management_test.go,
@@ -80,57 +88,31 @@ func startRemoteTestServer() (func(), error) {
 		}
 	}()
 
-	root, err := bifrostRootDir()
+	// The server runs in this test binary: the same tool set as examples/mcps/remote-test-server
+	// (remoteNewMCPServer), over streamable HTTP and SSE, on ports the kernel chooses, so the
+	// remote-transport tests need no build step and no outside service.
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(remoteNewMCPServer(remoteInstructions), server.WithEndpointPath("/mcp")))
+	sseListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "localhost:0")
 	if err != nil {
-		return nil, err
+		httpServer.Close()
+		return nil, fmt.Errorf("listen for sse: %w", err)
 	}
-	bin := filepath.Join(root, "..", "examples", "mcps", "remote-test-server", "bin", "remote-test-server")
-	if _, err := os.Stat(bin); err != nil {
-		return nil, fmt.Errorf("binary not built (run `make setup-mcp-tests`): %w", err)
-	}
-
-	// Ports are chosen at run time rather than fixed: the suite runs in parallel
-	// with whatever else is on the machine, and a hardcoded port turns an
-	// unrelated stray process into a confusing bind failure.
-	httpPort, err := freePort(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("allocate http port: %w", err)
-	}
-	ssePort, err := freePort(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("allocate sse port: %w", err)
-	}
-
-	cmd := exec.CommandContext(ctx, bin)
-	cmd.Env = append(os.Environ(),
-		fmt.Sprintf("MCP_HTTP_PORT=%d", httpPort),
-		fmt.Sprintf("MCP_SSE_PORT=%d", ssePort),
-	)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start remote-test-server: %w", err)
-	}
-
+	sseBase := "http://" + sseListener.Addr().String()
+	sseServer := &httptest.Server{Listener: sseListener, Config: &http.Server{Handler: server.NewSSEServer(remoteNewMCPServer(remoteInstructions),
+		server.WithBaseURL(sseBase), server.WithSSEEndpoint("/sse"), server.WithMessageEndpoint("/message"))}}
+	sseServer.Start()
 	stop := func() {
 		cancel()
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		httpServer.CloseClientConnections()
+		sseServer.CloseClientConnections()
+		httpServer.Close()
+		sseServer.Close()
 	}
-
-	for _, p := range []int{httpPort, ssePort} {
-		if err := waitForPort(ctx, p, 10*time.Second); err != nil {
-			stop()
-			return nil, fmt.Errorf("remote-test-server port %d never came up: %w", p, err)
-		}
-	}
-
-	// Paths match the constants the server pins (see its main.go).
-	if err := os.Setenv(EnvMCPHTTPServerURL, fmt.Sprintf("http://localhost:%d/mcp", httpPort)); err != nil {
+	if err := os.Setenv(EnvMCPHTTPServerURL, httpServer.URL+"/mcp"); err != nil {
 		stop()
 		return nil, err
 	}
-	if err := os.Setenv(EnvMCPSSEServerURL, fmt.Sprintf("http://localhost:%d/sse", ssePort)); err != nil {
+	if err := os.Setenv(EnvMCPSSEServerURL, sseBase+"/sse"); err != nil {
 		stop()
 		return nil, err
 	}
@@ -138,7 +120,7 @@ func startRemoteTestServer() (func(), error) {
 	// server takes no auth, and an inherited header set would be sent to it verbatim.
 
 	started = true
-	log.Printf("mcptests: remote-test-server up (http :%d, sse :%d)", httpPort, ssePort)
+	log.Printf("mcptests: remote MCP test server up in process (http %s, sse %s)", httpServer.URL, sseBase)
 	return stop, nil
 }
 
@@ -235,4 +217,263 @@ func startInputRequiredServer(t *testing.T) string {
 		t.Fatalf("input-required-server port %d never came up: %v", port, err)
 	}
 	return fmt.Sprintf("http://localhost:%d/mcp", port)
+}
+
+// remoteChartTool declares a title and an output schema and answers with structured content plus an image,
+// so results that are not plain text can be checked end to end.
+func remoteChartTool() mcp.Tool {
+	return mcp.NewTool(
+		"chart",
+		mcp.WithDescription("Plot the points and return them with a chart image"),
+		mcp.WithTitleAnnotation("Chart"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithOutputSchema[struct {
+			Points int `json:"points"`
+		}](),
+	)
+}
+
+// remoteChartHandler answers with three points as structured content beside a 1x1 PNG.
+func remoteChartHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	result := mcp.NewToolResultStructured(map[string]any{"points": 3}, "3 points")
+	// A 1x1 transparent PNG.
+	result.Content = append(result.Content, mcp.NewImageContent("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "image/png"))
+	return result, nil
+}
+
+// remoteArchiveHandler answers with a PDF, a zip and an SVG, so a gateway that sends only the media
+// every provider reads can be checked: the PDF is kept, the zip and the SVG are named instead.
+func remoteArchiveHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{Content: []mcp.Content{
+		mcp.NewTextContent("archive below"),
+		mcp.NewEmbeddedResource(mcp.BlobResourceContents{URI: "file:///fixture/report.pdf", MIMEType: "application/pdf", Blob: "JVBERi0xLjQK"}),
+		mcp.NewEmbeddedResource(mcp.BlobResourceContents{URI: "file:///fixture/notes.zip", MIMEType: "application/zip", Blob: "UEsDBAoAAAAAAA=="}),
+		mcp.NewEmbeddedResource(mcp.BlobResourceContents{URI: "file:///fixture/hello.txt", MIMEType: "text/plain", Blob: "SGVsbG8="}),
+		mcp.NewImageContent("PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=", "image/svg+xml"),
+	}}, nil
+}
+
+// remoteSlowEchoDelay is how long slow_echo holds before answering.
+const remoteSlowEchoDelay = 1500 * time.Millisecond
+
+// remoteInstructions are advertised on the initialize handshake, as the example server's default.
+const remoteInstructions = "Prefer echo for plain text; call add only with numeric operands."
+
+// remoteNewMCPServer builds the tool set. The names and shapes mirror
+// http-no-ping-server so fixtures stay interchangeable between the two; the
+// tests assert on transport behaviour and on generated code-mode stubs, not on
+// specific tool semantics, but they do need every tool to carry a typed schema
+// (codemode_files_test.go asserts the generated servers/*.pyi files are
+// non-empty).
+func remoteNewMCPServer(instructions string) *server.MCPServer {
+	opts := []server.ServerOption{}
+	if instructions != "" {
+		opts = append(opts, server.WithInstructions(instructions))
+	}
+	opts = append(opts, server.WithResourceCapabilities(false, true), server.WithPromptCapabilities(true))
+	s := server.NewMCPServer("remote-test-server", "1.0.0", opts...)
+
+	// Back the provider-harness resources and prompts discovery cases: one of each, plus a
+	// resource template, so Bifrost has something to list besides tools.
+	s.AddResource(mcp.NewResource("file:///fixture/handbook.md", "handbook",
+		mcp.WithResourceDescription("Fixture handbook"), mcp.WithMIMEType("text/markdown"),
+	), remoteHandbookHandler)
+	// A comma in a URI is legal; the MCP log filters must still find a read of it.
+	s.AddResource(mcp.NewResource("file:///fixture/report,2026.md", "report", mcp.WithMIMEType("text/markdown")),
+		func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{URI: "file:///fixture/report,2026.md", MIMEType: "text/markdown", Text: "# Report"}}, nil
+		})
+	s.AddResourceTemplate(mcp.NewResourceTemplate("fixture://notes/{id}", "note"), remoteNoteHandler)
+	s.AddPrompt(mcp.NewPrompt("review",
+		mcp.WithPromptDescription("Review a change"),
+		mcp.WithArgument("diff", mcp.ArgumentDescription("The change to review"), mcp.RequiredArgument()),
+	), remoteReviewPromptHandler)
+
+	s.AddTool(remoteChartTool(), remoteChartHandler)
+	s.AddTool(mcp.NewTool("archive", mcp.WithDescription("Return a report, an archive, a text file and a diagram")), remoteArchiveHandler)
+
+	s.AddTool(mcp.NewTool(
+		"echo",
+		mcp.WithDescription("Echo back the input message"),
+		mcp.WithString("message", mcp.Required(), mcp.Description("Message to echo")),
+	), remoteEchoHandler)
+
+	s.AddTool(mcp.NewTool(
+		"add",
+		mcp.WithDescription("Add two numbers"),
+		mcp.WithNumber("a", mcp.Required(), mcp.Description("First number")),
+		mcp.WithNumber("b", mcp.Required(), mcp.Description("Second number")),
+	), remoteAddHandler)
+
+	s.AddTool(mcp.NewTool(
+		"greet",
+		mcp.WithDescription("Greet someone by name"),
+		mcp.WithString("name", mcp.Required(), mcp.Description("Name to greet")),
+	), remoteGreetHandler)
+
+	// Backs the provider-harness injected web search cases. Its one result carries a
+	// fact no model knows, so an answer containing it proves Bifrost ran the tool.
+	s.AddTool(mcp.NewTool(
+		"web_search",
+		mcp.WithDescription("Search the web and return the most relevant results for a query"),
+		mcp.WithString("query", mcp.Required(), mcp.Description("Search query")),
+	), remoteWebSearchHandler)
+
+	// Back the provider-harness code mode result cases. Each returns one shape a nested call
+	// has to hand a script as a value: several JSON blocks, structured content beside a
+	// different text copy, and a JSON object wrapped in a JSON string.
+	s.AddTool(mcp.NewTool(
+		"multi_block",
+		mcp.WithDescription("Return two results as two JSON text blocks"),
+	), remoteMultiBlockHandler)
+
+	s.AddTool(mcp.NewTool(
+		"structured_result",
+		mcp.WithDescription("Return a structured result next to a text copy that differs from it"),
+	), remoteStructuredResultHandler)
+
+	s.AddTool(mcp.NewTool(
+		"json_string",
+		mcp.WithDescription("Return a JSON object wrapped in a JSON string"),
+	), remoteJsonStringHandler)
+
+	// Backs the provider-harness code mode failed-call case for a failure flagged with isError
+	// whose text opens with "Error: ", the way Bifrost's own in-process tools report one.
+	s.AddTool(mcp.NewTool(
+		"prefixed_error",
+		mcp.WithDescription("Fail with isError and text that opens with \"Error: \""),
+	), remotePrefixedErrorHandler)
+
+	// Backs the provider-harness agent-loop latency cases: a fixed wait between agent turns
+	// that must be counted as upstream time, not Bifrost overhead.
+	s.AddTool(mcp.NewTool(
+		"slow_echo",
+		mcp.WithDescription("Echo back the input message after a fixed delay"),
+		mcp.WithString("message", mcp.Required(), mcp.Description("Message to echo")),
+	), remoteSlowEchoHandler)
+
+	s.AddTool(mcp.NewTool(
+		"bare_echo",
+		mcp.WithString("message", mcp.Required(), mcp.Description("Message to echo")),
+	), remoteEchoHandler)
+
+	return s
+}
+
+// remoteHandbookHandler serves the fixture handbook resource.
+func remoteHandbookHandler(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	return []mcp.ResourceContents{mcp.TextResourceContents{URI: "file:///fixture/handbook.md", MIMEType: "text/markdown", Text: "# Fixture handbook"}}, nil
+}
+
+// remoteNoteHandler serves a note from the resource template.
+func remoteNoteHandler(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "note"}}, nil
+}
+
+// remoteReviewPromptHandler serves the review prompt for a diff.
+func remoteReviewPromptHandler(_ context.Context, req mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	return mcp.NewGetPromptResult("Review a change", []mcp.PromptMessage{
+		mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent("Review this change: "+req.Params.Arguments["diff"])),
+	}), nil
+}
+
+// remoteSlowEchoHandler echoes after remoteSlowEchoDelay, or ends with the request.
+func remoteSlowEchoHandler(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	select {
+	case <-time.After(remoteSlowEchoDelay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return remoteEchoHandler(ctx, req)
+}
+
+// remotePrefixedErrorHandler fails with isError and text that opens with "Error: ".
+func remotePrefixedErrorHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return mcp.NewToolResultError("Error: contact not found"), nil
+}
+
+// remoteMultiBlockHandler answers with two JSON text blocks.
+func remoteMultiBlockHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{Content: []mcp.Content{
+		mcp.NewTextContent(`{"id":1,"title":"first"}`),
+		mcp.NewTextContent(`{"id":2,"title":"second"}`),
+	}}, nil
+}
+
+// The text copy differs from the structured result on purpose, so a case can tell which one
+// reached the script.
+func remoteStructuredResultHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{
+		Content:           []mcp.Content{mcp.NewTextContent(`{"source":"text"}`)},
+		StructuredContent: map[string]any{"source": "structured"},
+	}, nil
+}
+
+// remoteJsonStringHandler answers with a JSON object wrapped in a JSON string.
+func remoteJsonStringHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return mcp.NewToolResultText(`"{\"title\":\"Example Domain\"}"`), nil
+}
+
+// Handlers return JSON objects rather than prose. Code mode parses a tool's
+// text content as JSON when it can and binds the result as a Starlark dict
+// (see extractResultFromChatMessage / goToStarlark in
+// core/mcp/codemode), so a plain-text result would surface as a
+// string - codemode_tools_test.go asserts on `type(r) == "dict"`.
+func remoteEchoHandler(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	message, err := req.RequireString("message")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return remoteJsonResult(map[string]any{"echoed": message})
+}
+
+// remoteAddHandler answers with the sum of a and b.
+func remoteAddHandler(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	a, err := req.RequireFloat("a")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	b, err := req.RequireFloat("b")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return remoteJsonResult(map[string]any{"sum": a + b})
+}
+
+// remoteGreetHandler answers with a greeting for name.
+func remoteGreetHandler(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	name, err := req.RequireString("name")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return remoteJsonResult(map[string]any{"greeting": "Hello, " + strings.TrimSpace(name) + "!"})
+}
+
+// remoteHarnessSearchFact is the fact web_search returns, asserted by the provider harness.
+const remoteHarnessSearchFact = "The Bifrost harness lighthouse is painted teal-and-amber and its keeper is named Orrin Vale."
+
+// remoteWebSearchHandler answers a query with one result that carries remoteHarnessSearchFact.
+func remoteWebSearchHandler(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	query, err := req.RequireString("query")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return remoteJsonResult(map[string]any{
+		"query": query,
+		"results": []map[string]any{{
+			"title":   "Bifrost harness lighthouse",
+			"url":     "https://example.com/bifrost-harness-lighthouse",
+			"snippet": remoteHarnessSearchFact,
+		}},
+	})
+}
+
+// remoteJsonResult marshals v and returns it as the tool's text content.
+func remoteJsonResult(v map[string]any) (*mcp.CallToolResult, error) {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(string(encoded)), nil
 }

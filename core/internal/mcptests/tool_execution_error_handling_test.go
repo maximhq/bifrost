@@ -532,105 +532,77 @@ func TestToolExecution_LargeErrorMessage(t *testing.T) {
 
 func TestExecuteToolCode_SyntaxError(t *testing.T) {
 	t.Parallel()
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		config := GetTestConfig(t)
+		if config.HTTPServerURL == "" {
+			t.Skip("MCP_HTTP_URL not set")
+		}
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		manager := setupMCPManagerIn(t, language, codeModeClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
+		ctx := createTestContext()
 
-	config := GetTestConfig(t)
-	if config.HTTPServerURL == "" {
-		t.Skip("MCP_HTTP_URL not set")
-	}
-
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	manager := setupMCPManager(t, codeModeClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
-
-	ctx := createTestContext()
-
-	syntaxErrorCodes := []string{
-		`return "missing semicolon"`,
-		`const x = `,
-		`function foo() { return `,
-		`if (true) { `,
-		`const x = {key: "value"`,
-	}
-
-	for i, code := range syntaxErrorCodes {
-		t.Run(fmt.Sprintf("syntax_error_%d", i), func(t *testing.T) {
-			toolCall := CreateExecuteToolCodeCall(fmt.Sprintf("call-%d", i), code)
-			result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-
-			// Should return error or error in result
-			if bifrostErr != nil {
-				t.Logf("Got expected error: %v", bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
-				// Syntax errors typically either:
-				// 1. Produce no return value (hasError=true), or
-				// 2. Return a string value if the code is valid but incomplete (like "return 'missing semicolon'")
-				if hasError {
-					// No return value - this is expected for malformed syntax
-					t.Logf("Got expected parsing error: %s", errorMsg)
-				} else {
-					// Has a return value - check if it's an object with error or a string
-					if returnObj, ok := returnValue.(map[string]interface{}); ok {
-						errorField := returnObj["error"]
-						assert.NotNil(t, errorField, "execution result should have 'error' field")
-					} else {
-						// String response means it's the error message itself (transpilation error like "missing semicolon")
-						assert.NotNil(t, returnValue, "execution result should have error message")
-					}
-				}
-			}
-		})
-	}
+		// Each script fails to parse in its own language; none of them runs a statement.
+		syntaxErrorCodes := []Src{
+			{Starlark: "result = (", JavaScript: "const x = "},
+			{Starlark: "def foo(:\n    return 42", JavaScript: "function foo() { return "},
+			{Starlark: "if True", JavaScript: "if (true) { "},
+			{Starlark: "x = {\"key\": \"value\"", JavaScript: "const x = {key: \"value\""},
+			{Starlark: "result = = 1", JavaScript: "return = 1"},
+		}
+		for i, code := range syntaxErrorCodes {
+			t.Run(fmt.Sprintf("syntax_error_%d", i), func(t *testing.T) {
+				toolCall := CreateExecuteToolCodeCallFor(language, fmt.Sprintf("call-%d", i), code)
+				result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+				require.Nil(t, bifrostErr, "a script error is a tool result, not a request error")
+				require.NotNil(t, result)
+				require.NotNil(t, result.Content)
+				require.NotNil(t, result.Content.ContentStr)
+				_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				assert.True(t, hasError, "a syntax error must fail the run:\n%s", *result.Content.ContentStr)
+				assert.Contains(t, errorMsg, Src{Starlark: "code.star:1", JavaScript: "code.js:1"}.For(language), "the error names the line")
+			})
+		}
+	})
 }
 
 func TestExecuteToolCode_RuntimeError(t *testing.T) {
 	t.Parallel()
+	forEachCodeModeLanguage(t, func(t *testing.T, language schemas.CodeModeLanguage) {
+		config := GetTestConfig(t)
+		if config.HTTPServerURL == "" {
+			t.Skip("MCP_HTTP_URL not set")
+		}
+		codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
+		manager := setupMCPManagerIn(t, language, codeModeClient)
+		bifrost := setupBifrost(t)
+		require.NoError(t, mcpattach.Attach(bifrost, manager))
+		ctx := createTestContext()
 
-	config := GetTestConfig(t)
-	if config.HTTPServerURL == "" {
-		t.Skip("MCP_HTTP_URL not set")
-	}
-
-	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
-	manager := setupMCPManager(t, codeModeClient)
-	bifrost := setupBifrost(t)
-	require.NoError(t, mcpattach.Attach(bifrost, manager))
-
-	ctx := createTestContext()
-
-	runtimeErrorCodes := []string{
-		`throw new Error("Runtime error")`,
-		`const x = null; return x.property`,
-		`const y = undefined; return y.method()`,
-		`return nonExistentVariable`,
-		`const arr = []; return arr[1000].property`,
-	}
-
-	for i, code := range runtimeErrorCodes {
-		t.Run(fmt.Sprintf("runtime_error_%d", i), func(t *testing.T) {
-			toolCall := CreateExecuteToolCodeCall(fmt.Sprintf("call-%d", i), code)
-			result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
-
-			// Should handle runtime error gracefully
-			if bifrostErr != nil {
-				t.Logf("Got bifrost error (expected): %v", bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
-				if hasError {
-					// Runtime error was caught and reported
-					t.Logf("Got expected runtime error: %s", errorMsg)
-				} else {
-					// Response was successfully parsed - check if it contains error information
-					if returnObj, ok := returnValue.(map[string]interface{}); ok {
-						// Runtime errors should have an error field in the response
-						errorField := returnObj["error"]
-						assert.NotNil(t, errorField, "execution result should have 'error' field for runtime errors")
-					} else {
-						t.Logf("Got return value: %v", returnValue)
-					}
-				}
-			}
-		})
-	}
+		// Each script parses and then fails while it runs, with the message it fails with.
+		runtimeErrorCodes := []struct {
+			code Src
+			want Src
+		}{
+			{Src{Starlark: "fail(\"Runtime error\")", JavaScript: "throw new Error(\"Runtime error\")"}, Src{Starlark: "Runtime error", JavaScript: "Runtime error"}},
+			{Src{Starlark: "x = None\nresult = x.property", JavaScript: "const x = null; return x.property"}, Src{Starlark: "property", JavaScript: "property"}},
+			{Src{Starlark: "y = None\nresult = y.method()", JavaScript: "const y = undefined; return y.method()"}, Src{Starlark: "method", JavaScript: "method"}},
+			{Src{Starlark: "result = nonExistentVariable", JavaScript: "return nonExistentVariable"}, Src{Starlark: "nonExistentVariable", JavaScript: "nonExistentVariable"}},
+			{Src{Starlark: "arr = []\nresult = arr[1000]", JavaScript: "const arr = []; return arr[1000].property"}, Src{Starlark: "index", JavaScript: "property"}},
+		}
+		for i, tc := range runtimeErrorCodes {
+			t.Run(fmt.Sprintf("runtime_error_%d", i), func(t *testing.T) {
+				toolCall := CreateExecuteToolCodeCallFor(language, fmt.Sprintf("call-%d", i), tc.code)
+				result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
+				require.Nil(t, bifrostErr, "a script error is a tool result, not a request error")
+				require.NotNil(t, result)
+				require.NotNil(t, result.Content)
+				require.NotNil(t, result.Content.ContentStr)
+				_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				assert.True(t, hasError, "a runtime error must fail the run:\n%s", *result.Content.ContentStr)
+				assert.Contains(t, errorMsg, tc.want.For(language))
+			})
+		}
+	})
 }
