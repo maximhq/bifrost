@@ -1,0 +1,8 @@
+```text
+# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+# Read the server .pyi file before executeToolCode to confirm exact tool names and parameters.
+# Servers with their own usage instructions: github. Read their .pyi before calling their tools.
+
+servers/
+  github.pyi
+```

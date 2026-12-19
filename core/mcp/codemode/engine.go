@@ -17,6 +17,10 @@ type Engine interface {
 	// Language names the language the engine runs.
 	Language() schemas.CodeModeLanguage
 
+	// Profile returns how the language presents itself to the model. It is the same, and
+	// unmodified, for the engine's whole life.
+	Profile() *Profile
+
 	// Run evaluates one script and reports what it produced. It returns when the script
 	// ends, fails, exceeds a limit or ctx is done, and never panics into the caller.
 	Run(ctx context.Context, run Run) Result

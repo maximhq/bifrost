@@ -1,0 +1,20 @@
+```python
+# Total lines: 18 (complete)
+# github server tools
+# Usage: github.tool_name(param=value)
+# The def names below are the exact callable names to use in executeToolCode.
+# Read this file before executeToolCode to confirm parameters and return shape.
+# Results: the decoded JSON when the server sends JSON (a dict or list, or a number, bool or None), otherwise a str.
+# json.decode(s) parses a str that holds JSON; plain text raises.
+# A call that fails returns an error value: check hasattr(r, "error"); r.error holds the message, and fail(r.error) stops the run.
+# For detailed docs: use getToolDocs(server="github", tool="tool_name")
+# Note: Descriptions may be truncated. Use getToolDocs for full details.
+#
+# ---- server instructions (from the upstream handshake) ----
+# Always pass the repository owner.
+# Prefer open issues.
+# ---- end server instructions ----
+
+def create_issue(title: str, labels: list[str] = None, state: Literal["open", "closed"] = None) -> dict:  # Create an issue in a repository.
+def list_issues() -> dict:  # List issues.
+```

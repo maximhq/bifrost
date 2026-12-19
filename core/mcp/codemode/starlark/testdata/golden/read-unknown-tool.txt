@@ -1,0 +1,4 @@
+[error]
+Tool 'close_issue' not found in server 'github'. Available tools in this server are:
+  - servers/github/create_issue.pyi
+  - servers/github/list_issues.pyi

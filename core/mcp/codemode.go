@@ -49,6 +49,13 @@ type CodeMode interface {
 	SetDependencies(deps *CodeModeDependencies)
 }
 
+// CodeModeCallExampler is implemented by a CodeMode that writes a call to a server's tool in its
+// own language, e.g. "result = github.create_issue(...)". The agent loop uses it in the hint that
+// answers a code mode server called as a tool; a CodeMode without it gets the Starlark form.
+type CodeModeCallExampler interface {
+	CallExample(ctx context.Context, server, tool string) string
+}
+
 // CodeModeConfig holds the configuration for a CodeMode implementation.
 type CodeModeConfig struct {
 	// BindingLevel controls how tools are exposed in the VFS: "server" or "tool"
