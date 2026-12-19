@@ -88,6 +88,18 @@ func FeedHTTPClient(timeout time.Duration, publicOnly bool) *http.Client {
 	return NewHTTPClient(timeout)
 }
 
+// feedRequestError keeps the host and transport cause without logging a signed
+// request URL. An invalid redirect can also put the Location in the cause.
+func feedRequestError(host string, err error) error {
+	if requestErr, ok := errors.AsType[*url.Error](err); ok {
+		err = requestErr.Err
+	}
+	if msg := err.Error(); strings.ContainsAny(msg, "?#") || strings.Contains(msg, "://") || strings.Contains(msg, "Location header") {
+		return fmt.Errorf("request to %s failed", host)
+	}
+	return fmt.Errorf("%s: %w", host, err)
+}
+
 // SyncMode determines whether a failed download can fall back to stored rows.
 type SyncMode uint8
 
@@ -362,7 +374,7 @@ func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse pricing URL: %w", err)
+		return nil, errors.New("failed to parse pricing URL")
 	}
 
 	var data []byte
@@ -384,11 +396,11 @@ func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error
 		client := FeedHTTPClient(DefaultPricingTimeout, publicOnly)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+			return nil, fmt.Errorf("failed to create HTTP request: %w", feedRequestError(parsed.Host, err))
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("failed to download pricing data: %w", err)
+			return nil, fmt.Errorf("failed to download pricing data: %w", feedRequestError(parsed.Host, err))
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {

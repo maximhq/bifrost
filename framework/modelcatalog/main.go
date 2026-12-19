@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -72,8 +71,9 @@ type ModelCatalog struct {
 	afterSyncHook              func(ctx context.Context)
 	startupNotificationPending bool
 
-	// A committed batch can need another local read before the next download.
-	pricingReloadPending atomic.Bool
+	// A failed post-commit read gets its own timer even when both downloads
+	// are disabled. Protected by syncMu.
+	pricingReloadTimer *time.Timer
 
 	// Background sync orchestration. The ticker, distributed lock, and gossip
 	// hook live at this level — datasheet.Store has no internal scheduler.
@@ -221,7 +221,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 			// catalog the caller discarded — and the loader builds its own
 			// context, so cancelling syncCtx does not stop it.
 			providerUtils.SetCapabilityResolver(nil)
-			mc.syncCancel()
+			mc.stopSyncWorkers()
 			// The caller keeps the live store, so stop following its overrides.
 			mc.cancelOverrides()
 		}
@@ -533,6 +533,9 @@ type PricingCommitFunc func(pricingUpdated, modelParametersUpdated bool)
 
 // ForceReloadPricingWithCommit reports each manual write as it commits.
 func (mc *ModelCatalog) ForceReloadPricingWithCommit(ctx context.Context, onCommit PricingCommitFunc) error {
+	if mc.takePricingReload() {
+		mc.retryPricingReload(ctx)
+	}
 	return mc.reloadPricing(ctx, datasheet.ManualSync, true, onCommit)
 }
 
@@ -608,14 +611,7 @@ func (mc *ModelCatalog) Cleanup() error {
 		// lookups would otherwise keep running against a torn-down catalog. With no
 		// resolver installed every gate falls back to name detection.
 		providerUtils.SetCapabilityResolver(nil)
-		if mc.syncCancel != nil {
-			mc.syncCancel()
-		}
-		if mc.syncTicker != nil {
-			mc.syncTicker.Stop()
-		}
-		close(mc.done)
-		mc.wg.Wait()
+		mc.stopSyncWorkers()
 		if mc.cancelOverrides != nil {
 			mc.cancelOverrides()
 		}
@@ -628,6 +624,72 @@ func (mc *ModelCatalog) Cleanup() error {
 }
 
 // --- Sync ticker (orchestrates datasheet.Store sync methods) ---
+
+// schedulePricingReload coalesces failed reads. A committed batch belongs to
+// this node even after a change of leader or download schedule.
+func (mc *ModelCatalog) schedulePricingReload() {
+	mc.syncMu.Lock()
+	defer mc.syncMu.Unlock()
+	select {
+	case <-mc.done:
+		return
+	default:
+	}
+	if mc.pricingReloadTimer != nil {
+		return
+	}
+	mc.pricingReloadTimer = time.AfterFunc(syncWorkerTickerPeriod, func() {
+		mc.syncMu.Lock()
+		if mc.pricingReloadTimer == nil {
+			mc.syncMu.Unlock()
+			return
+		}
+		mc.pricingReloadTimer = nil
+		mc.wg.Add(1)
+		mc.syncMu.Unlock()
+		defer mc.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), DefaultPricingTimeout)
+		defer cancel()
+		mc.retryPricingReload(ctx)
+	})
+}
+
+// takePricingReload lets a manual request or a scheduler tick claim the read.
+// Once the timer has fired, its callback owns that read.
+func (mc *ModelCatalog) takePricingReload() bool {
+	mc.syncMu.Lock()
+	defer mc.syncMu.Unlock()
+	if mc.pricingReloadTimer == nil || !mc.pricingReloadTimer.Stop() {
+		return false
+	}
+	mc.pricingReloadTimer = nil
+	return true
+}
+
+func (mc *ModelCatalog) retryPricingReload(ctx context.Context) {
+	if err := mc.ReloadPricing(ctx); err != nil {
+		mc.schedulePricingReload()
+		mc.logger.Error("failed to reload committed pricing data: %v", err)
+	}
+}
+
+func (mc *ModelCatalog) stopSyncWorkers() {
+	if mc.syncCancel != nil {
+		mc.syncCancel()
+	}
+	if mc.syncTicker != nil {
+		mc.syncTicker.Stop()
+	}
+	// Prevent a timer callback from adding work once shutdown starts waiting.
+	mc.syncMu.Lock()
+	close(mc.done)
+	if mc.pricingReloadTimer != nil {
+		mc.pricingReloadTimer.Stop()
+		mc.pricingReloadTimer = nil
+	}
+	mc.syncMu.Unlock()
+	mc.wg.Wait()
+}
 
 func (mc *ModelCatalog) startSyncWorker(ctx context.Context, pricingInterval, libraryInterval time.Duration) {
 	// The two syncs share a fixed ticker but have independent schedules.
@@ -661,7 +723,7 @@ func (mc *ModelCatalog) syncWorker(ctx context.Context, ticker *time.Ticker) {
 
 func (mc *ModelCatalog) syncTick(ctx context.Context) {
 	pricingDue := mc.datasheet.SyncDue(time.Now())
-	reloadPending := mc.pricingReloadPending.Load() && mc.datasheet.SyncInterval() > 0
+	reloadPending := mc.takePricingReload()
 	mcpLibraryDue := mc.isMCPLibrarySyncDue()
 	if !pricingDue && !reloadPending && !mcpLibraryDue {
 		return
@@ -688,11 +750,8 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 			defer outerWg.Done()
 			// Reading committed rows is local to this node. It needs no
 			// leadership, new download, write or peer notification.
-			if reloadPending && mc.pricingReloadPending.Swap(false) {
-				if err := mc.ReloadPricing(ctx); err != nil {
-					mc.pricingReloadPending.Store(true)
-					mc.logger.Error("failed to reload committed pricing data: %v", err)
-				}
+			if reloadPending {
+				mc.retryPricingReload(ctx)
 			}
 			if !pricingDue {
 				return
@@ -748,7 +807,7 @@ func (mc *ModelCatalog) runPricingSync(ctx context.Context, mode datasheet.SyncM
 	}
 	updated, err := mc.datasheet.SyncPricing(ctx, mode, committed)
 	if updated && err != nil {
-		mc.pricingReloadPending.Store(true)
+		mc.schedulePricingReload()
 	}
 	return feedSyncResult{attempted: true, updated: updated}, err
 }

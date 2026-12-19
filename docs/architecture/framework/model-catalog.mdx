@@ -44,7 +44,9 @@ The catalog calls the registered hook once if either feed commits rows, includin
 
 The scheduler tracks automatic attempts separately. If one feed is empty or falls back to stored rows, the next scheduled download waits for the configured interval. If the node loses leadership and skips a feed, the next check can retry as soon as the node regains leadership.
 
-After saving prices, the catalog retries a failed read of the base prices using the same policy as other configuration writes, even with automatic sync disabled. If those retries fail and automatic sync is enabled, the node tries the read again at each five-minute check until it succeeds. These retries only reload base prices. They leave the download schedule unchanged and send no peer notification.
+After saving prices, the catalog retries a failed read of the base prices using the same policy as other configuration writes. If those retries fail, the node schedules another database read in five minutes, even when automatic sync is disabled. A scheduler check or a manual sync can retry the read sooner. The node keeps retrying until the read succeeds. These reads do not download either feed, rewrite rows or notify peers.
+
+A manual sync still attempts both downloads after retrying a pending read. If a feed is unavailable, the node can serve the previously saved prices while the manual sync reports the download failure.
 
 ### **2. Multi-Modal Cost Calculation**
 

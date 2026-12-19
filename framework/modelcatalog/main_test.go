@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/keyconfig"
 	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestPricingSyncDisabled(t *testing.T) {
@@ -222,7 +223,7 @@ func TestPendingReloadCannotOverwriteForcedPrices(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "params.json"), []byte(`{"old":{"max_output_tokens":100}}`), 0o600))
 	mc := initDatasheetOverrideCatalog(t, store, dir)
 	store.pause.Store(true)
-	mc.pricingReloadPending.Store(true)
+	mc.schedulePricingReload()
 	ticked := make(chan struct{})
 	go func() { mc.syncTick(ctx); close(ticked) }()
 	select {
@@ -252,8 +253,14 @@ func TestPendingReloadCannotOverwriteForcedPrices(t *testing.T) {
 
 type failingPricingReloadStore struct {
 	configstore.ConfigStore
-	fail  atomic.Bool
-	reads atomic.Int32
+	fail   atomic.Bool
+	reads  atomic.Int32
+	writes atomic.Int32
+}
+
+func (s *failingPricingReloadStore) UpsertModelPricesBatch(ctx context.Context, rows []tables.TableModelPricing, tx ...*gorm.DB) error {
+	s.writes.Add(1)
+	return s.ConfigStore.UpsertModelPricesBatch(ctx, rows, tx...)
 }
 
 func (s *failingPricingReloadStore) GetModelPrices(ctx context.Context) ([]tables.TableModelPricing, error) {
@@ -262,6 +269,80 @@ func (s *failingPricingReloadStore) GetModelPrices(ctx context.Context) ([]table
 		return nil, errors.New("pricing read unavailable")
 	}
 	return s.ConfigStore.GetModelPrices(ctx)
+}
+
+func TestManualPricingReloadRetriesAfterCommit(t *testing.T) {
+	for _, retry := range []string{"timer", "tick", "force"} {
+		t.Run(retry, func(t *testing.T) {
+			ctx := t.Context()
+			logger := bifrost.NewNoOpLogger()
+			cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+				Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+				Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+			}, logger)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cs.Close(context.Background()) })
+			store := &failingPricingReloadStore{ConfigStore: cs}
+			var fetches, hooks atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if fetches.Add(1) > 2 {
+					_, _ = w.Write([]byte(`{}`))
+				} else if r.URL.Path == "/pricing" {
+					_, _ = w.Write([]byte(`{"committed-model":{"provider":"openai","mode":"chat","input_cost_per_token":0.0000025}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"committed-model":{"max_output_tokens":16384}}`))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			live := livestoretest.New(t)
+			require.NoError(t, live.LoadAll(ctx, cs.DB()))
+			mc, err := Init(ctx, &Config{
+				PricingURL: new(srv.URL + "/pricing"), ModelParametersURL: new(srv.URL + "/params"),
+				PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0)),
+			}, store, live, logger)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = mc.Cleanup() })
+			require.Nil(t, mc.syncTicker)
+			mc.SetAfterSyncHook(func(context.Context) { hooks.Add(1) })
+			store.fail.Store(true)
+			var partial *PartialSyncError
+			require.ErrorAs(t, mc.ForceReloadPricing(ctx), &partial)
+			require.True(t, partial.ReloadFailed)
+			require.Nil(t, mc.GetPricingEntryForModel("committed-model", "openai"))
+			require.EqualValues(t, 2, fetches.Load())
+
+			before := store.reads.Load()
+			store.fail.Store(false)
+			switch retry {
+			case "timer":
+				// Advance just the pending read. Both feed schedulers are off.
+				mc.syncMu.RLock()
+				timer := mc.pricingReloadTimer
+				mc.syncMu.RUnlock()
+				require.NotNil(t, timer)
+				require.True(t, timer.Reset(0))
+				require.Eventually(t, func() bool {
+					return mc.GetPricingEntryForModel("committed-model", "openai") != nil
+				}, 5*time.Second, 10*time.Millisecond)
+				require.EqualValues(t, 2, fetches.Load())
+			case "tick":
+				mc.SetShouldSyncGate(func(context.Context) bool { return false })
+				mc.syncTick(ctx)
+				require.EqualValues(t, 2, fetches.Load())
+			case "force":
+				// Both feeds are now empty. Report the failed downloads even
+				// though the previous write can be applied from the database.
+				require.ErrorContains(t, mc.ForceReloadPricing(ctx), "no records")
+				require.EqualValues(t, 4, fetches.Load())
+			}
+			require.NotNil(t, mc.GetPricingEntryForModel("committed-model", "openai"))
+			mc.syncTick(ctx)
+			require.Equal(t, before+1, store.reads.Load())
+			require.EqualValues(t, 1, store.writes.Load())
+			require.EqualValues(t, 1, hooks.Load())
+			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+		})
+	}
 }
 
 func TestAutomaticPricingReloadRetriesAfterCommit(t *testing.T) {
@@ -635,7 +716,15 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *ModelCatalo
 func TestCleanupIsSafeToCallTwice(t *testing.T) {
 	catalog, err := NewTestCatalog(nil)
 	require.NoError(t, err)
+	catalog.schedulePricingReload()
+	timer := catalog.pricingReloadTimer
+	require.NotNil(t, timer)
+	catalog.schedulePricingReload()
+	require.Same(t, timer, catalog.pricingReloadTimer)
 	require.NoError(t, catalog.Cleanup())
+	require.False(t, timer.Stop(), "cleanup stops the pending read")
+	catalog.schedulePricingReload()
+	require.Nil(t, catalog.pricingReloadTimer, "a late failure cannot start a read after cleanup")
 	require.NotPanics(t, func() { require.NoError(t, catalog.Cleanup()) })
 }
 
