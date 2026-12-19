@@ -75,12 +75,27 @@
 		}
 		defineProperty(g, "servers", constant(freeze(servers)));
 	};
+	// installLog binds console.log and print to logLine.
+	const installLog = function (logLine) {
+		const log = freeze(function () {
+			logLine(arguments);
+		});
+		const console = create(null);
+		defineProperty(console, "log", constant(log));
+		defineProperty(g, "console", constant(freeze(console)));
+		defineProperty(g, "print", constant(log));
+	};
 
 	// toJSONText is JSON.stringify in one pass with a replacer that writes a BigInt as its decimal
 	// string, as a Starlark integer beyond int64 is. A BigInt over 4096 bits is refused, as
 	// Starlark refuses it, by throwing bigLimit, which the gateway recognizes by identity and
 	// treats as a size limit the script cannot catch.
 	const bigLimit = Object.freeze(new TypeError("a BigInt over 4096 bits exceeds the code mode integer size limit"));
+	// logJSONText is toJSONText for a log line, which also throws cycle, recognized by identity, for
+	// a value that holds itself. It tracks the ancestors from each call's holder by identity, in an
+	// object with no prototype, so telling a cycle from a script's own throw runs no script code.
+	const cycle = Object.freeze(create(null));
+	let logJSONText;
 	const toJSONText = (function () {
 		const plain = JSON.stringify;
 		const bigToString = BigInt.prototype.toString;
@@ -94,6 +109,24 @@
 				throw bigLimit;
 			}
 			return call(bigToString, value, []);
+		};
+		logJSONText = function (value) {
+			const line = create(null);
+			let depth = 0;
+			return plain(value, function (key, value) {
+				while (depth > 0 && line[depth - 1] !== this) {
+					depth--;
+				}
+				if (typeof value === "object" && value !== null) {
+					for (let i = 0; i < depth; i++) {
+						if (line[i] === value) {
+							throw cycle;
+						}
+					}
+					line[depth++] = value;
+				}
+				return replacer(key, value);
+			});
 		};
 		return function (value) {
 			return plain(value, replacer);
@@ -116,7 +149,10 @@
 	})();
 	const intrinsics = Object.create(null);
 	intrinsics.install = install;
+	intrinsics.installLog = installLog;
 	intrinsics.stringify = toJSONText;
+	intrinsics.logStringify = logJSONText;
+	intrinsics.cycle = cycle;
 	intrinsics.bigLimit = bigLimit;
 	intrinsics.slice = slice;
 	intrinsics.unitAt = unitAt;
