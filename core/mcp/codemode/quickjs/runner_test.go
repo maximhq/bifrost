@@ -6,9 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"os"
+	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +72,9 @@ func (l *ledger) gateway(ctx context.Context, call codemode.ToolCall) (interface
 	case strings.HasSuffix(call.Tool, "wait"):
 		<-ctx.Done()
 		return nil, ctx.Err()
+	case strings.HasSuffix(call.Tool, "sleep"):
+		time.Sleep(150 * time.Millisecond)
+		return "slept", nil
 	case strings.HasSuffix(call.Tool, "log"):
 		call.Log("[TOOL] srv.log ran")
 		return "logged", nil
@@ -74,7 +82,7 @@ func (l *ledger) gateway(ctx context.Context, call codemode.ToolCall) (interface
 	return map[string]interface{}{"echo": call.Args}, nil
 }
 
-var srvTools = map[string][]string{"srv": {"srv-echo", "srv-fail", "srv-failed", "srv-big", "srv-deep", "srv-wait", "srv-log"}}
+var srvTools = map[string][]string{"srv": {"srv-echo", "srv-fail", "srv-failed", "srv-big", "srv-deep", "srv-wait", "srv-log", "srv-sleep"}}
 
 // runJS runs source on the engine against the ledger's gateway.
 func runJS(t testing.TB, ctx context.Context, limits schemas.MCPCodeModeLimits, bindings map[string][]string, source string) (codemode.Result, *ledger) {
@@ -452,6 +460,467 @@ func TestRunnerLogsNeverConvertAThrownValue(t *testing.T) {
 	}
 }
 
+// max_steps bounds script time, excluding the time a tool call is awaited: a busy loop ends at
+// the budget, long before the run's deadline, whatever the script does to catch it, and a
+// script that waits on a slow tool longer than the budget is not stopped.
+func TestRunnerStepBudget(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 50_000} // 50ms of script time
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, source := range []string{
+		`for (;;) {}`,
+		`try { for (;;) {} } catch (e) { return "caught" } finally { return "finally" }`,
+		`function f(n) { return f(n + 1) } try { return f(0) } catch (e) { for (;;) {} }`,
+		`const f = (n) => n < 0 ? 0 : f(n); return f(1)`,
+		`srv.echo({}); for (;;) {}`,
+		`}); for (;;) {} (function(){`,
+		`(async () => { for (;;) {} })(); return 1`,
+	} {
+		start := time.Now()
+		result, _ := runJS(t, ctx, limits, srvTools, source)
+		if result.Errors == nil || !strings.Contains(result.Errors.Message, "step limit exceeded") || result.HasResult || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: %+v after %v", source, result.Errors, time.Since(start))
+		}
+	}
+	result, l := runJS(t, ctx, limits, srvTools, `const a = srv.sleep({}); const b = srv.sleep({}); return a + b`)
+	if result.Errors != nil || resultJSON(t, result) != `"sleptslept"` || l.count() != 2 {
+		t.Fatalf("waiting on tools spent the budget: %+v", result.Errors)
+	}
+}
+
+// The step budget charges the script's own computation, not time the runner waits for a CPU: with
+// every CPU busy, runs that compute almost nothing never end at a budget their wall time passes.
+// It holds where the budget reads the thread's CPU clock; the wall clock fallback charges waiting
+// by design (TestWallClockFallbackAllowance).
+func TestRunnerStepBudgetIgnoresContention(t *testing.T) {
+	if !lockThread {
+		t.Skip("this platform charges wall time with an allowance; see TestWallClockFallbackAllowance")
+	}
+	stop := make(chan struct{})
+	var hogs sync.WaitGroup
+	for i := 0; i < 4*runtime.GOMAXPROCS(0); i++ {
+		hogs.Add(1)
+		go func() {
+			defer hogs.Done()
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}()
+	}
+	defer func() { close(stop); hogs.Wait() }()
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 50_000} // 50ms of computation, headroom under -race; the hogs would add seconds
+	var wg sync.WaitGroup
+	failures := make(chan string, 1000)
+	for i := 0; i < 1000; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, _ := runJS(t, context.Background(), limits, srvTools, `const a = [1, 2, 3].map((x) => x * 2); return a.length`)
+			if result.Errors != nil {
+				failures <- result.Errors.Message
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for message := range failures {
+		t.Fatalf("a run that computes almost nothing failed under contention: %s", message)
+	}
+}
+
+// processThreads returns the OS threads of this process, or -1 where /proc is not available.
+func processThreads() int {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return -1
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Threads:"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err == nil {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
+// withComputeSlots replaces the compute slots with n for the test, so a test can hold more
+// computing runs than slots without starting thousands. No run may be in flight when it is called.
+func withComputeSlots(t *testing.T, n int) {
+	saved := computeSlots
+	computeSlots = make(chan struct{}, n)
+	t.Cleanup(func() { computeSlots = saved })
+}
+
+// TestRunnerBusyRunsShareBoundedThreads checks that many runs computing at once hold a bounded
+// number of OS threads (the compute slots, plus the threads Go runs itself), and that every one
+// still ends at its own step budget. It uses a small slot count and four times as many runs, so
+// the bound is what holds the threads. It runs in a fresh process: Go keeps the idle threads
+// earlier tests locked, which would let the runs reuse them under any bound.
+func TestRunnerBusyRunsShareBoundedThreads(t *testing.T) {
+	if os.Getenv("CODEMODE_THREAD_BOUND_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestRunnerBusyRunsShareBoundedThreads$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), "CODEMODE_THREAD_BOUND_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestRunnerBusyRunsShareBoundedThreads") && !strings.Contains(string(out), "--- SKIP") {
+			t.Fatalf("fresh process: %v\n%s", err, out)
+		}
+		return
+	}
+	before := processThreads()
+	if before < 0 {
+		t.Skip("no /proc thread count on this platform")
+	}
+	slots := 4 * runtime.GOMAXPROCS(0)
+	withComputeSlots(t, slots)
+	bound := slots + runtime.GOMAXPROCS(0) + 16
+	runs := 4 * slots
+	var peak atomic.Int64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			if n := int64(processThreads()); n > peak.Load() {
+				peak.Store(n)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	var ended atomic.Int64
+	for i := 0; i < runs; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, _ := runJS(t, context.Background(), schemas.MCPCodeModeLimits{MaxSteps: 20000}, srvTools, `for (;;) {}`)
+			if result.Errors != nil && strings.Contains(result.Errors.Message, "step limit") {
+				ended.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	<-sampled
+	if got := ended.Load(); got != int64(runs) {
+		t.Errorf("%d of %d busy runs ended at the step limit", got, runs)
+	}
+	if int(peak.Load()) > bound {
+		t.Errorf("%d busy runs reached %d OS threads, want at most %d (%d before)", runs, peak.Load(), bound, before)
+	}
+}
+
+// TestComputeSlotCapacityFollowsThePidLimit checks how many scripts may compute at once: 64 per
+// CPU, at most 1024, at most half of the smallest finite cgroup pid limit on the process's own cgroup
+// and its ancestors (v2 and the v1 pids controller), and at least one. The limit bounds threads
+// computing at once, never the number of executions.
+func TestComputeSlotCapacityFollowsThePidLimit(t *testing.T) {
+	files := func(entries map[string]string) func(string) ([]byte, error) {
+		return func(path string) ([]byte, error) {
+			if text, ok := entries[path]; ok {
+				return []byte(text), nil
+			}
+			return nil, os.ErrNotExist
+		}
+	}
+	const v2, v1 = "0::/kubepods/pod1/ctr\n", "12:cpu,cpuacct:/x\n5:pids:/kubepods/pod1/ctr\n"
+	for _, tc := range []struct {
+		name  string
+		cpus  int
+		files map[string]string
+		want  int
+	}{
+		{"unreadable", 8, nil, 512},
+		{"cap", 128, map[string]string{"/proc/self/cgroup": v2}, 1024},
+		{"root without a limit", 8, map[string]string{"/proc/self/cgroup": "0::/\n"}, 512},
+		{"unlimited all the way up", 8, map[string]string{"/proc/self/cgroup": v2, "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "max\n", "/sys/fs/cgroup/kubepods/pod1/pids.max": "max\n"}, 512},
+		{"own cgroup", 64, map[string]string{"/proc/self/cgroup": v2, "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "1000\n"}, 500},
+		{"inherited from an ancestor", 64, map[string]string{"/proc/self/cgroup": v2, "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "max\n", "/sys/fs/cgroup/kubepods/pod1/pids.max": "300\n"}, 150},
+		{"nested, smallest wins", 64, map[string]string{"/proc/self/cgroup": v2, "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "600\n", "/sys/fs/cgroup/kubepods/pids.max": "5000\n", "/sys/fs/cgroup/kubepods/pod1/pids.max": "max\n"}, 300},
+		{"v1 pids controller", 64, map[string]string{"/proc/self/cgroup": v1, "/sys/fs/cgroup/pids/kubepods/pids.max": "400\n", "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "10\n"}, 200},
+		{"limit smaller than the cpus", 64, map[string]string{"/proc/self/cgroup": v2, "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "40\n"}, 20},
+		{"tiny limit keeps one slot", 64, map[string]string{"/proc/self/cgroup": v2, "/sys/fs/cgroup/kubepods/pod1/ctr/pids.max": "1\n"}, 1},
+		{"path escaping the mount", 8, map[string]string{"/proc/self/cgroup": "0::/../..\n", "/sys/pids.max": "2\n"}, 512},
+	} {
+		if got := computeSlotCapacity(tc.cpus, pidLimit(files(tc.files))); got != tc.want {
+			t.Errorf("%s: %d CPUs gave %d compute slots, want %d", tc.name, tc.cpus, got, tc.want)
+		}
+	}
+}
+
+// TestWallClockFallbackAllowance checks the clock platforms without a thread CPU clock use: wall
+// time divided by wallAllowance, so a budget allows wallAllowance times its length of wall time.
+func TestWallClockFallbackAllowance(t *testing.T) {
+	clock := wallClock()
+	start := clock.read()
+	wall := time.Now()
+	time.Sleep(60 * time.Millisecond)
+	charged, elapsed := clock.read()-start, time.Since(wall)
+	if want := elapsed / wallAllowance; charged < want-5*time.Millisecond || charged > want+5*time.Millisecond {
+		t.Fatalf("the wall clock charged %v for %v of wall time, want about %v", charged, elapsed, want)
+	}
+}
+
+// TestStepBudgetSettlesBeforeTheResult checks, with an injected clock and a budget no timer
+// reaches during the test, that computation charged after the timer's last check still ends the
+// run at the step limit instead of accepting its result.
+func TestStepBudgetSettlesBeforeTheResult(t *testing.T) {
+	var reading atomic.Int64
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 1_000_000_000}.WithDefaults()
+	err := execute(context.Background(), options{
+		limits: limits,
+		source: `return 1`,
+		clock:  func() time.Duration { return time.Duration(reading.Load()) },
+		finish: func(*execution, qjs.Value) error {
+			// Converting the value spends more than the whole budget.
+			reading.Store(int64(2 * stepBudget(limits.MaxSteps)))
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "step limit") {
+		t.Fatalf("a run over its budget at the end: %v, want the step limit", err)
+	}
+	// Within the budget the result is accepted.
+	reading.Store(0)
+	if err := execute(context.Background(), options{limits: limits, source: `return 1`, clock: func() time.Duration { return time.Duration(reading.Load()) }}); err != nil {
+		t.Fatalf("a run within its budget: %v", err)
+	}
+}
+
+// TestStepBudgetSettlesBeforeTheScriptError checks, with an injected clock, that an uncaught
+// exception whose rendering spends past the budget (a finite but costly toString) ends as the step
+// limit, and that one rendered within the budget keeps its own message.
+func TestStepBudgetSettlesBeforeTheScriptError(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 1_000_000_000}.WithDefaults()
+	for _, tc := range []struct {
+		spend time.Duration
+		want  string
+	}{{2 * stepBudget(limits.MaxSteps), "step limit"}, {0, "rendered"}} {
+		var reading atomic.Int64
+		err := execute(context.Background(), options{
+			limits: limits,
+			source: `throw {toString() { burn(); return "rendered" }}`,
+			clock:  func() time.Duration { return time.Duration(reading.Load()) },
+			install: func(e *execution) error {
+				return e.rt.Set("burn", func() { reading.Store(int64(tc.spend)) })
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("spending %v while the exception renders: %v, want %q", tc.spend, err, tc.want)
+		}
+	}
+}
+
+// TestStepBudgetSettlesOnEveryErrorExit checks, with an injected clock, that a run whose
+// conversion or install step spends past the budget and then fails reports the step limit, and
+// keeps its own error within the budget.
+func TestStepBudgetSettlesOnEveryErrorExit(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 1_000_000_000}.WithDefaults()
+	failing := &scriptError{kind: codemode.ExecutionErrorTypeRuntime, message: "the step's own error"}
+	for _, step := range []string{"finish", "install"} {
+		for _, tc := range []struct {
+			spend time.Duration
+			want  string
+		}{{2 * stepBudget(limits.MaxSteps), "step limit"}, {0, "the step's own error"}} {
+			var reading atomic.Int64
+			spendAndFail := func(*execution) error { reading.Store(int64(tc.spend)); return failing }
+			opts := options{limits: limits, source: `return 1`, clock: func() time.Duration { return time.Duration(reading.Load()) }}
+			if step == "finish" {
+				opts.finish = func(e *execution, _ qjs.Value) error { return spendAndFail(e) }
+			} else {
+				opts.install = spendAndFail
+			}
+			if err := execute(context.Background(), opts); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s spending %v, then failing: %v, want %q", step, tc.spend, err, tc.want)
+			}
+		}
+	}
+}
+
+// TestStepBudgetKeepsAnEarlierDeadline checks that a run whose deadline passed while its uncaught
+// exception rendered reports the deadline, even when the rendering also spent past the budget.
+func TestStepBudgetKeepsAnEarlierDeadline(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 1_000_000_000}.WithDefaults()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	var reading atomic.Int64
+	err := execute(ctx, options{
+		limits: limits,
+		source: `throw {toString() { burn(); return "rendered" }}`,
+		clock:  func() time.Duration { return time.Duration(reading.Load()) },
+		install: func(e *execution) error {
+			return e.rt.Set("burn", func() { <-ctx.Done(); reading.Store(int64(2 * stepBudget(limits.MaxSteps))) })
+		},
+	})
+	if err == nil || err.Error() != "code mode execution timed out" {
+		t.Fatalf("the deadline passed first: %v, want the timeout", err)
+	}
+}
+
+// TestStepBudgetReportsWhicheverEndCameFirst checks that a run reports the cause that actually
+// ended it: a deadline that passed while the result converted wins over a budget found spent
+// afterwards, and a budget the timer spent while an uncaught exception rendered wins over the
+// script's own message.
+func TestStepBudgetReportsWhicheverEndCameFirst(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{MaxSteps: 1_000_000_000}.WithDefaults()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	var reading atomic.Int64
+	err := execute(ctx, options{
+		limits: limits,
+		source: `return 1`,
+		clock:  func() time.Duration { return time.Duration(reading.Load()) },
+		finish: func(e *execution, _ qjs.Value) error {
+			<-ctx.Done()
+			reading.Store(int64(2 * stepBudget(limits.MaxSteps)))
+			return nil
+		},
+	})
+	if err == nil || err.Error() != "code mode execution timed out" {
+		t.Fatalf("the deadline passed while the result converted: %v, want the timeout", err)
+	}
+	err = execute(context.Background(), options{
+		limits: limits,
+		source: `throw {toString() { expire(); return "rendered" }}`,
+		install: func(e *execution) error {
+			return e.rt.Set("expire", func() { e.cancel(errStepLimit) })
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "step limit") {
+		t.Fatalf("the timer spent the budget while the exception rendered: %v, want the step limit", err)
+	}
+}
+
+// TestRunnerReportsATimeoutWhateverItsCause checks that a parent context that times out with a
+// cause of its own ends a run as a timeout, not a cancellation, while it computes and while it
+// waits on a tool.
+func TestRunnerReportsATimeoutWhateverItsCause(t *testing.T) {
+	for _, source := range []string{`while (true) {}`, `return srv.wait({})`} {
+		ctx, cancel := context.WithTimeoutCause(context.Background(), 50*time.Millisecond, errors.New("the request's own budget"))
+		result, _ := runJS(t, ctx, schemas.MCPCodeModeLimits{MaxSteps: 1_000_000_000}, srvTools, source)
+		cancel()
+		if result.Errors == nil || result.Errors.Message != "code mode execution timed out" {
+			t.Fatalf("%s: %+v, want the timeout", source, result.Errors)
+		}
+	}
+}
+
+// TestStepClockGivesBackItsSlotWhenItsFirstReadPanics checks, with an injected clock that panics
+// on its first read, that the run ends as an internal error and gives back the compute slot and
+// the thread it took before that read.
+func TestStepClockGivesBackItsSlotWhenItsFirstReadPanics(t *testing.T) {
+	free := cap(computeSlots) - len(computeSlots)
+	for range 3 {
+		err := execute(context.Background(), options{
+			limits: schemas.MCPCodeModeLimits{MaxSteps: 1_000_000}.WithDefaults(),
+			source: `return 1`,
+			clock:  func() time.Duration { panic("clock unreadable") },
+		})
+		if err == nil || err.Error() != errInternal.Error() {
+			t.Fatalf("a clock that cannot be read: %v, want the internal error", err)
+		}
+	}
+	if left := cap(computeSlots) - len(computeSlots); left != free {
+		t.Fatalf("%d compute slots free after the panics, want %d", left, free)
+	}
+}
+
+// TestRunnerWaitsForAComputeSlotUnderItsContext checks that a run with every compute slot taken
+// waits without being charged, and ends with its own cancellation while it waits.
+func TestRunnerWaitsForAComputeSlotUnderItsContext(t *testing.T) {
+	if !lockThread {
+		t.Skip("compute slots bound locked threads; this platform locks none")
+	}
+	for i := 0; i < cap(computeSlots); i++ {
+		computeSlots <- struct{}{}
+	}
+	freed := false
+	free := func() {
+		if !freed {
+			freed = true
+			for i := 0; i < cap(computeSlots); i++ {
+				<-computeSlots
+			}
+		}
+	}
+	defer free()
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(50*time.Millisecond, cancel)
+	defer timer.Stop()
+	result, l := runJS(t, ctx, schemas.MCPCodeModeLimits{MaxSteps: 1000}, srvTools, `srv.echo({}); return 1`)
+	if result.Errors == nil || result.Errors.Message != "code mode execution cancelled" || l.count() != 0 {
+		t.Fatalf("cancelled while waiting for a slot: %+v, ledger %q", result.Errors, l.calls)
+	}
+	// A wait longer than the whole budget is not charged: the run computes once a slot frees.
+	time.AfterFunc(20*time.Millisecond, free)
+	result, _ = runJS(t, context.Background(), schemas.MCPCodeModeLimits{MaxSteps: 5000}, srvTools, `return [1, 2, 3].map((x) => x * 2)`)
+	if result.Errors != nil {
+		t.Fatalf("a run that waited for a slot: %+v", result.Errors)
+	}
+}
+
+// TestRunnerRunsWaitingOnToolsHoldNoSlot checks that executions waiting on a tool hold no compute
+// slot: with four slots where the platform uses them, 1,000 runs all reach the tool at once.
+func TestRunnerRunsWaitingOnToolsHoldNoSlot(t *testing.T) {
+	const runs = 1000
+	if lockThread {
+		withComputeSlots(t, 4)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := &ledger{}
+	var wg sync.WaitGroup
+	for i := 0; i < runs; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			engine{}.Run(ctx, codemode.Run{Source: `return srv.wait({})`, Limits: schemas.MCPCodeModeLimits{}.WithDefaults(), Bindings: srvTools, Call: l.gateway})
+		}()
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for l.count() < runs && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	started := l.count()
+	cancel()
+	wg.Wait()
+	if started != runs {
+		t.Fatalf("%d of %d runs reached the tool they wait on", started, runs)
+	}
+}
+
+// TestErrorRenderingStopsAtTheStepBudget checks that the script code reading an uncaught exception
+// runs (a toString) is charged to the step budget and stopped by it.
+func TestErrorRenderingStopsAtTheStepBudget(t *testing.T) {
+	start := time.Now()
+	result, l := runJS(t, context.Background(), schemas.MCPCodeModeLimits{MaxSteps: 50000}, srvTools, `throw {toString() { for (;;) {} }}`)
+	if result.Errors == nil || !strings.Contains(result.Errors.Message, "step limit") || l.count() != 0 || time.Since(start) > 5*time.Second {
+		t.Fatalf("an endless toString: %+v after %v", result.Errors, time.Since(start))
+	}
+}
+
+// A max_steps too large for a duration saturates instead of overflowing into an expired budget.
+func TestStepBudgetSaturates(t *testing.T) {
+	for _, steps := range []int{math.MaxInt, math.MaxInt64 / 1000, math.MaxInt64/1000 + 1} {
+		if budget := stepBudget(steps); budget <= 0 {
+			t.Fatalf("max_steps %d gives a budget of %v", steps, budget)
+		}
+		result, _ := runJS(t, context.Background(), schemas.MCPCodeModeLimits{MaxSteps: steps}, srvTools, `return 1`)
+		if result.Errors != nil {
+			t.Fatalf("max_steps %d: %s", steps, result.Errors.Message)
+		}
+	}
+}
+
 // FuzzRunner runs hostile scripts against a gateway that checks, at every call, that the call
 // came from the script body (the runner is awaiting the tool on an open runtime), within the
 // tool call budget, with an object argument; and after the run, that nothing reached it once the
@@ -545,5 +1014,37 @@ func TestRunnerRefusesAnOversizedSourceWithoutReadingIt(t *testing.T) {
 	large := refused(strings.Repeat(line, (8<<20)/len(line)))
 	if large > small+(64<<10) {
 		t.Fatalf("a refused 8 MiB source allocated %d bytes, a refused 2 KiB one %d: the refusal reads the source", large, small)
+	}
+}
+
+// statelessEcho answers a tool call with its arguments under "echo" and records nothing, so a
+// benchmark measures the run and not a ledger that grows with b.N.
+func statelessEcho(_ context.Context, call codemode.ToolCall) (interface{}, error) {
+	return map[string]interface{}{"echo": call.Args}, nil
+}
+
+// BenchmarkStepBudget measures what the step budget costs a run: a small script and one making
+// eight tool calls, each with the budget on (the default max_steps) and off (max_steps 0, which
+// starts no clock), so the difference is the clock, its timer and its compute slot.
+func BenchmarkStepBudget(b *testing.B) {
+	for _, bc := range []struct{ name, source string }{
+		{"small", `return 1 + 1`},
+		{"eight tool calls", `let n = 0; for (let i = 0; i < 8; i++) n += srv.echo({i}).echo.i; return n`},
+	} {
+		for _, budget := range []struct {
+			name  string
+			steps int
+		}{{"on", schemas.DefaultCodeModeMaxSteps}, {"off", 0}} {
+			b.Run(bc.name+"/"+budget.name, func(b *testing.B) {
+				limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+				limits.MaxSteps = budget.steps
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if result := (engine{}).Run(context.Background(), codemode.Run{Source: bc.source, Limits: limits, Bindings: srvTools, Call: statelessEcho}); result.Errors != nil || !result.HasResult {
+						b.Fatalf("%+v", result.Errors)
+					}
+				}
+			})
+		}
 	}
 }
