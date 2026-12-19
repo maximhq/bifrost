@@ -412,7 +412,8 @@ Controls model pricing catalog sync and background model discovery:
 {
   "framework": {
     "pricing": {
-      "pricing_url": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "pricing_url": "https://getbifrost.ai/datasheet",
+      "model_parameters_url": "https://getbifrost.ai/datasheet/model-parameters",
       "pricing_sync_interval": 86400,
       "live_models_sync_interval": 3600
     }
@@ -422,10 +423,36 @@ Controls model pricing catalog sync and background model discovery:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `pricing.pricing_url` | LiteLLM catalog | URL of a model pricing JSON file |
-| `pricing.pricing_sync_interval` | `86400` | Sync interval in seconds (minimum: `3600`) |
+| `pricing.pricing_url` | Bifrost datasheet | URL of a model pricing JSON file |
+| `pricing.model_parameters_url` | Bifrost model parameters | URL of the model parameters JSON file |
+| `pricing.pricing_sync_interval` | `86400` | Seconds between pricing and model parameter syncs. Set to `0` for manual sync only or `3600` to `9223372036` for automatic sync. |
+| `pricing.mcp_library_sync_interval` | `86400` | Seconds between MCP library syncs. Set to `0` for manual sync only or at least `3600` for automatic sync. |
 | `pricing.live_models_sync_interval` | `3600` | How often each provider's model list is re-fetched, in seconds. `0` disables it (minimum when enabled: `60`) |
 | `pricing.openapi_url` | Unset | OpenAPI spec `/v1/mcp` builds its tools from: an http(s) URL, or a path relative to the app directory for air-gapped installs (absolute paths and paths leaving it are refused). Unset reads `https://getbifrost.ai/openapi-oss.json`. Saving a new value rebuilds `/v1/mcp` from it. If the new spec cannot be loaded, the previous tools stay in service and the new spec is tried again on a later settings save or on restart. A save that also turns off `client.bifrost_mcp_allow_writes` or clears `client.bifrost_url` never leaves the previous, broader tools in service: `/v1/mcp` either serves within the new settings or answers `503` and retries in the background |
+
+### Manual datasheet sync
+
+Set `framework.pricing.pricing_sync_interval` to `0` to skip pricing and model parameter downloads at startup, on settings changes and in the background. Bifrost loads any rows already in the config store. With an empty store, the datasheets stay empty until you select **Force Sync Now** in **Model Settings** or call `POST /api/pricing/force-sync`. A manual sync updates both datasheets and leaves automatic sync off.
+
+If `pricing_url` references a missing environment variable, Bifrost keeps the stored URL and its access restrictions. On upgrade from a version that saved no file hash for this case, Bifrost also keeps the stored interval unless the file explicitly sets `pricing_sync_interval` to `0`.
+
+API edits survive a restart while both the file settings and their resolved environment values stay the same. For example, if `pricing_url` is `env.PRICING_URL` and you later define `PRICING_URL`, the next restart applies the resolved URL and any `pricing_sync_interval` specified in the file.
+
+Only a full sync advances the last successful sync time. The endpoint returns HTTP 500 if either datasheet fails to sync or the node skips it. A closed sync gate prevents the node from fetching a datasheet even when the source is healthy. In that case the endpoint returns the same `failed to force pricing sync` message as a failed download.
+
+When `error.code` is `saved_not_applied`, Bifrost saved the prices but one of two steps failed.
+
+- **Reloading base prices.** Bifrost retries the database read without repeating the write. If the retries fail, the gateway may still serve the previous prices.
+- **Refreshing pricing overrides.** The new base prices are already in memory. The gateway may still apply the previous overrides to them.
+
+Bifrost keeps any committed rows even if the request fails. What other nodes see depends on the edition.
+
+- **Bifrost OSS** does not notify peers. Other nodes keep their in-memory data until they reload independently, even if they share the database.
+- **Bifrost Enterprise** notifies peers in the cluster once to reload both datasheets if either feed commits rows, even if the values are unchanged. If neither feed writes rows, it sends no notification.
+
+Bifrost OSS keeps audit changes only in the request context. In Bifrost Enterprise with [audit logging](/enterprise/audit-logs) enabled, a successful manual sync records `pricing.synced`. If the request fails after a write, `pricing.partially_synced` uses the `pricing_updated` and `model_parameters_updated` flags to show which feeds committed rows. A request that writes no rows produces neither pricing event.
+
+The MCP library and provider model lists have independent intervals. See [Air-gapped deployment](/deployment-guides/how-to/airgapped) for local file sources.
 
 ### Background model discovery
 

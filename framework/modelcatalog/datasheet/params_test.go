@@ -507,3 +507,21 @@ func TestApplyModelParameters_TextCompletionBackfillMatchesAnyCase(t *testing.T)
 		t.Fatal("expected text_completion to be backfilled from the GPT-3.5-Turbo-Instruct pricing row")
 	}
 }
+
+func TestTextCompletionBackfillFollowsPricingReloads(t *testing.T) {
+	s := testStore(t, nil)
+	s.applyModelParameters(map[string]json.RawMessage{
+		"implicit": json.RawMessage(`{"provider":"openai","max_output_tokens":2048}`),
+		"explicit": json.RawMessage(`{"provider":"openai","mode":"completion"}`),
+	})
+	require.False(t, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "implicit", Provider: "openai", Mode: "completion"},
+	})
+	require.True(t, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "implicit", Provider: "other", Mode: "completion"},
+	})
+	require.False(t, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+	require.True(t, s.IsRequestTypeSupported("explicit", schemas.TextCompletionRequest))
+}

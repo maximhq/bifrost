@@ -826,6 +826,7 @@ export interface LatestReleaseResponse {
 export interface FrameworkConfig {
 	id: number;
 	pricing_url: string;
+	/** Seconds between pricing and model parameter syncs. 0 enables manual sync only. */
 	pricing_sync_interval: number;
 	model_parameters_url: string;
 	mcp_library_url?: string;
@@ -834,6 +835,11 @@ export interface FrameworkConfig {
 	live_models_sync_interval?: number;
 	/** OpenAPI spec /v1/mcp builds its tools from; empty reads dev's openapi-oss.json. */
 	openapi_url?: string;
+}
+
+/** The pricing form uses hours. Only an omitted interval defaults to 24 hours. */
+export function pricingSyncHours(seconds: number | undefined): number {
+	return Math.round((seconds ?? 86400) / 3600);
 }
 
 /** Seconds between background model-list refreshes when the user has not set one. */

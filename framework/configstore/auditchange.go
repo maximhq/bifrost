@@ -2,11 +2,13 @@ package configstore
 
 import "encoding/json"
 
+type auditContextKey string
+
 // AuditChangesUserValueKey is the fasthttp user value under which OSS handlers
 // stash the AuditChange records for the in-flight request. OSS never reads it;
 // an enterprise audit layer drains it after the handler returns and turns each
 // record into a typed audit event with a before/after diff.
-const AuditChangesUserValueKey = "bifrost-audit-changes"
+const AuditChangesUserValueKey auditContextKey = "bifrost-audit-changes"
 
 // AuditChange describes one entity change a management handler made. Before
 // and After are JSON snapshots taken when the handler records the change, so a

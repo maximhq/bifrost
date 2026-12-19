@@ -44,6 +44,12 @@ type AuditRecord struct {
 
 // SetAfter replaces the recorded after state, e.g. with the row a reload returned.
 func (r *AuditRecord) SetAfter(after any) {
+	r.SetOutcome("", after)
+}
+
+// SetOutcome refines a committed change once a multi-step write finishes.
+// An empty event name keeps the original name.
+func (r *AuditRecord) SetOutcome(eventName string, after any) {
 	if r == nil {
 		return
 	}
@@ -51,7 +57,12 @@ func (r *AuditRecord) SetAfter(after any) {
 	if !ok {
 		return // unencodable: a nil After would read as a delete, so keep the commit-time snapshot
 	}
-	r.update(func(c *configstore.AuditChange) { c.After = data })
+	r.update(func(c *configstore.AuditChange) {
+		if eventName != "" {
+			c.EventName = eventName
+		}
+		c.After = data
+	})
 }
 
 // Discard drops the change, for a handler whose rollback undid the write.

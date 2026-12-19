@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Generate the model-catalog wiring Postman collection.
 //
+// The manual sync scenario checks that a forced sync leaves automatic sync disabled.
 // Live-upstream scenarios stand up isolated, run-namespaced custom providers
 // (OpenAI, Anthropic, or Gemini). The vLLM fixture needs a dedicated gateway.
-// Each scenario drives provider/key mutations
+// Each provider scenario drives provider/key mutations
 // through the management API, and asserts the catalog read endpoints reflect
 // each mutation. The live-model cache is populated asynchronously by the key
 // hooks, so every post-mutation catalog read polls with exponential backoff; an
@@ -200,16 +201,113 @@ function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minR
 // Step expansion
 // --------------------------------------------------------------------------- //
 
+// Both config PUTs must preserve client settings, including key order and
+// numbers outside JavaScript's exact integer range.
+const captureClient = String.raw`// The response has already been validated as JSON. Skip quoted strings and
+// nested values to find the original bytes of a field at this object's root.
+function rawField(text, key) {
+  var tokens = /"(?:\\.|[^"\\])*"|[{}\[\],:]/g;
+  var depth = 0, previous, start = -1, match;
+  while ((match = tokens.exec(text))) {
+    var token = match[0];
+    if (depth === 1 && start >= 0 && (token === ',' || token === '}')) {
+      var raw = text.slice(start, match.index);
+      return { value: raw.trim(), offset: start + raw.search(/\S/) };
+    }
+    if (token === '{' || token === '[') { depth++; }
+    else if (token === '}' || token === ']') { depth--; }
+    else if (depth === 1 && token === ':' && JSON.parse(previous) === key) { start = tokens.lastIndex; }
+    previous = token;
+  }
+}
+var field = rawField(pm.response.text(), 'client_config');
+pm.expect(field && field.value[0], 'client_config must be an object').to.equal('{');
+var client = field.value;
+// The gateway can return zero or omit retention but requires at least one day on PUT.
+if (!(config.client_config.log_retention_days >= 1)) {
+  var days = rawField(client, 'log_retention_days');
+  if (days) {
+    client = client.slice(0, days.offset) + '1' + client.slice(days.offset + days.value.length);
+  } else {
+    var comma = Object.keys(config.client_config).length ? ',' : '';
+    client = '{"log_retention_days":1' + comma + client.slice(1);
+  }
+}`.split("\n");
+
+// Keep failed assertions visible in Newman without redirecting or stopping
+// the collection. A failed read must also prevent the following restore.
+function checkCleanup(name, lines) {
+  return [
+    "var cleanupOK = false;",
+    `pm.test(${JSON.stringify(name)}, function () {`,
+    ...lines.map((line) => "  " + line),
+    "  cleanupOK = true;",
+    "});",
+    `if (!cleanupOK) { console.error(${JSON.stringify(name)} + ' failed (HTTP ' + pm.response.code + ')'); }`,
+  ];
+}
+
 function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
   const seg = providerSeg(sid);
-  const cleanupName = `cleanup: delete provider [${sid}]`;
+  const changesInterval = sc.steps.some((step) => step.type === "disablePricingSync");
+  const cleanupName = changesInterval ? `cleanup: read current client settings [${sid}]` : `cleanup: delete provider [${sid}]`;
   const items = [];
   let counter = 0;
   let ordinal = 0;
   const nextId = (tag) => `catwiring-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
+
+  // PUT also writes client_config. Read it immediately before each write so
+  // cleanup keeps client edits made since the scenario started.
+  // When the initial read fails, nothing changed and neither cleanup request is needed.
+  const skipWithoutInterval = [
+    "if (pm.collectionVariables.get('catalog_interval') === undefined) {",
+    "  pm.execution.skipRequest();",
+    "  return;",
+    "}",
+  ];
+  const readSettings = (name, captureInterval) => {
+    const checks = [
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+      "var config = pm.response.json();",
+      ...captureClient,
+      ...(captureInterval ? [
+        "var interval = config.framework_config.pricing_sync_interval;",
+        "pm.expect(Number.isSafeInteger(interval) && interval >= 0, 'invalid pricing sync interval').to.equal(true);",
+        "pm.collectionVariables.set('catalog_interval', String(interval));",
+      ] : []),
+      "pm.collectionVariables.set('catalog_client', client);",
+    ];
+    return item(
+      nextId("read-settings"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
+      events(captureInterval ? null : skipWithoutInterval, [
+        "pm.collectionVariables.unset('catalog_client');",
+        ...(captureInterval
+          ? ["pm.collectionVariables.unset('catalog_interval');", ...singleTest(name, checks, cleanupName)]
+          : checkCleanup(name, checks)),
+      ])
+    );
+  };
+
+  const saveInterval = (name, restore) => item(
+    nextId("save-interval"), name, request("PUT", url(["api", "config"]), {}),
+    events([
+      ...(restore ? skipWithoutInterval : []),
+      "var client = pm.collectionVariables.get('catalog_client');",
+      "pm.collectionVariables.unset('catalog_client');",
+      `var interval = ${restore ? "Number(pm.collectionVariables.get('catalog_interval'))" : "0"};`,
+      "if (!client || !Number.isSafeInteger(interval)) {",
+      "  console.error('Skipping pricing sync update without current client settings or a saved interval');",
+      "  pm.execution.skipRequest();",
+      "  return;",
+      "}",
+      `pm.request.body.raw = '{"client_config":' + client + ',"framework_config":{"pricing_sync_interval":' + interval + '}}';`,
+    ], restore
+      ? checkCleanup(name, ["pm.expect(pm.response.code, pm.response.text()).to.equal(200);"])
+      : mutationTest(name, [200], cleanupName))
+  );
 
   const addKey = (k) => {
     const name = uniq("add key " + k.id);
@@ -223,6 +321,27 @@ function expandScenario(sc) {
 
   for (const step of sc.steps) {
     switch (step.type) {
+      case "disablePricingSync": {
+        items.push(readSettings(uniq("read stored sync settings"), true));
+        items.push(saveInterval(uniq("disable automatic datasheet sync"), false));
+        break;
+      }
+      case "forcePricingSync": {
+        const name = uniq("manually sync pricing and model parameters");
+        items.push(item(nextId("force-sync"), name, request("POST", url(["api", "pricing", "force-sync"])),
+          events(null, mutationTest(name, [200], cleanupName))));
+        break;
+      }
+      case "assertPricingSyncDisabled": {
+        const name = uniq(step.fromDB ? "stored interval remains disabled" : "automatic sync is disabled");
+        const query = step.fromDB ? [{ key: "from_db", value: "true" }] : undefined;
+        items.push(item(nextId("assert-interval"), name, request("GET", url(["api", "config"], query)),
+          events(null, singleTest(name, [
+            "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+            "pm.expect(pm.response.json().framework_config.pricing_sync_interval).to.equal(0);",
+          ], cleanupName))));
+        break;
+      }
       case "addProvider": {
         const customProviderConfig = { base_provider_type: provider.type, is_key_less: !!step.keyless };
         if (step.allowedRequests) customProviderConfig.allowed_requests = step.allowedRequests;
@@ -319,17 +438,20 @@ function expandScenario(sc) {
     }
   }
 
-  const cleanupItem = item(
+  const cleanupItems = changesInterval ? [
+    readSettings(cleanupName, false),
+    saveInterval(`cleanup: restore pricing sync interval [${sid}]`, true),
+  ] : [item(
     `catwiring-${sid}-cleanup`,
     cleanupName,
     request("DELETE", url(["api", "providers", seg]), null),
     events(null, cleanupTest(cleanupName))
-  );
+  )];
 
   return {
     name: sc.title,
     description: sc.description,
-    item: [...items, { name: "Cleanup", item: [cleanupItem] }],
+    item: [...items, { name: "Cleanup", item: cleanupItems }],
     event: events(folderPrerequest(sc.requires || []), null),
   };
 }
@@ -473,9 +595,20 @@ function scenariosFor(provider) {
   ].map((sc) => ({ ...sc, provider }));
 }
 
-// Scenarios whose wiring is base-type independent run once instead of per
-// provider; they all use the first provider entry as an arbitrary base type.
+// Scenarios independent of the provider type run only once.
 const GLOBAL_SCENARIOS = [
+  {
+    id: "manual-datasheet-sync",
+    title: "Manual datasheet sync with automatic sync disabled",
+    description: "Turn off automatic pricing and model parameter syncs, force one sync and verify the opt-out persists.",
+    steps: [
+      { type: "disablePricingSync" },
+      { type: "assertPricingSyncDisabled" },
+      { type: "forcePricingSync" },
+      { type: "assertPricingSyncDisabled", fromDB: true },
+      { type: "cleanup" },
+    ],
+  },
   // A keyless custom provider is gate-unrestricted at request time but
   // contributes no rows to the catalog read: there is no live discovery
   // without keys, and datasheet rows are keyed by standard provider names only.
@@ -811,10 +944,10 @@ const collection = buildCollection({
   id: "bifrost-model-catalog-wiring",
   name: "Bifrost Model Catalog Wiring",
   description:
-    "End-to-end wiring tests between the management API and the model catalog. Live-upstream scenarios use " +
+    "End-to-end wiring tests for datasheet sync settings and provider changes. Live-upstream scenarios use " +
     "isolated, run-namespaced custom providers backed by a real upstream (OpenAI, Anthropic, or Gemini). The vLLM " +
     "scenarios use the standard vLLM provider on a dedicated gateway with a local fixture, both started by the runner. " +
-    "Scenarios mutate their providers and keys and assert the catalog read endpoints reflect each mutation. Reads that " +
+    "Provider scenarios mutate providers and keys and assert the catalog read endpoints reflect each mutation. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",
   expandedScenarios: [...SCENARIOS.map(expandScenario), vllmKeyFilterScenario(), vllmServedNamesScenario()],

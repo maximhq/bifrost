@@ -693,7 +693,7 @@ false
 {{- if .Values.bifrost.framework.pricing.modelParametersUrl }}
 {{- $_ := set $pricing "model_parameters_url" .Values.bifrost.framework.pricing.modelParametersUrl }}
 {{- end }}
-{{- if .Values.bifrost.framework.pricing.pricingSyncInterval }}
+{{- if not (kindIs "invalid" .Values.bifrost.framework.pricing.pricingSyncInterval) }}
 {{- $_ := set $pricing "pricing_sync_interval" .Values.bifrost.framework.pricing.pricingSyncInterval }}
 {{- end }}
 {{- if .Values.bifrost.framework.pricing.mcpLibraryUrl }}
@@ -711,7 +711,7 @@ false
 {{- if hasKey .Values.bifrost.framework.pricing "openapiUrl" }}
 {{- $_ := set $pricing "openapi_url" .Values.bifrost.framework.pricing.openapiUrl }}
 {{- end }}
-{{- if or $pricing.pricing_url $pricing.model_parameters_url $pricing.pricing_sync_interval $pricing.mcp_library_url (hasKey $pricing "mcp_library_sync_interval") (hasKey $pricing "live_models_sync_interval") (hasKey $pricing "openapi_url") }}
+{{- if $pricing }}
 {{- $_ := set $framework "pricing" $pricing }}
 {{- end }}
 {{- end }}

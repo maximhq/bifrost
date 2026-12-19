@@ -227,6 +227,11 @@ const (
 	DefaultWriteRetryWait   = 2 * time.Second
 )
 
+// RetryWriteErrors applies the shared error retry policy for post-commit reads.
+func RetryWriteErrors() RefreshOption {
+	return RetryErrorsWithin(DefaultWriteRetryBudget, DefaultWriteRetryWait)
+}
+
 // retryError reports whether a read that failed on attempt (0 for the first read) is read again:
 // while RetryErrors' count lasts or, with RetryErrorsWithin, when a read after the wait would
 // start before the limit.

@@ -6972,7 +6972,7 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 //
 // DB values are authoritative once written — this allows runtime changes via the
 // management API to persist across restarts without requiring a config.json edit.
-// When the DB is absent or contains a corrupted/zero value the file config is used,
+// When the DB is absent or contains an invalid value the file config is used,
 // with the DB backfilled so the next startup finds a valid value.
 //
 // pricing_url supports the "env.VAR_NAME" prefix for full-string env substitution.
@@ -6989,11 +6989,8 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 // built-in default is unmarked, so private-network mirrors and file:// keep
 // working.
 //
-// NOTE on pricingSyncInterval naming:
-// Despite its name, pricingSyncInterval is NOT a scheduling frequency.
-// It defines the minimum allowed elapsed time between sync executions.
-// The actual check occurs on a fixed ticker (syncWorkerTickerPeriod).
-// Effective sync frequency = max(syncWorkerTickerPeriod, pricingSyncInterval).
+// A zero sync interval disables automatic sync. Positive intervals specify
+// the minimum time between syncs, checked on a fixed ticker.
 func ResolveFrameworkPricingConfig(
 	dbConfig *configstoreTables.TableFrameworkConfig,
 	fileConfig *framework.FrameworkConfig,
@@ -7052,9 +7049,9 @@ func ResolveFrameworkPricingConfig(
 		if fileConfig.Pricing.PricingSyncInterval != nil {
 			val := *fileConfig.Pricing.PricingSyncInterval
 			switch {
-			case val <= 0:
+			case val < 0 || val > modelcatalog.MaximumPricingSyncIntervalSec:
 				logger.Warn("pricing_sync_interval in config.json is invalid (%d seconds), ignoring — using default (%d seconds)", val, defaultSyncSeconds)
-			case val < modelcatalog.MinimumPricingSyncIntervalSec:
+			case val != modelcatalog.PricingSyncDisabled && val < modelcatalog.MinimumPricingSyncIntervalSec:
 				clamped := modelcatalog.MinimumPricingSyncIntervalSec
 				logger.Warn("pricing_sync_interval in config.json is below minimum (%d seconds), clamping to %d seconds", val, clamped)
 				fileSyncSeconds = &clamped
@@ -7193,46 +7190,57 @@ func ResolveFrameworkPricingConfig(
 	pricingURLPublicOnly, modelParametersURLPublicOnly, mcpLibraryURLPublicOnly := false, false, false
 
 	// Hash the file-resolved values; skip if nothing valid survived Phase 1.
-	fileHash := ""
-	fileHasHashableMCPConfig := (fileMCPLibraryURL != nil && !skipMCPLibraryURLBackfill) || fileMCPLibrarySyncSeconds != nil
-	// Folded into the same predicate so a config.json edit that touches only
-	// live_models_sync_interval still registers as a file change.
-	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil
-	if fileConfig != nil && fileConfig.Pricing != nil && !skipURLBackfill && (filePricingURL != nil || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig) {
-		var h string
-		var err error
-		if fileHasHashableOptionalConfig {
-			mcpHashURL := fileMCPLibraryURL
-			if skipMCPLibraryURLBackfill {
-				mcpHashURL = nil
-			}
-			h, err = configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, fileSyncSeconds, configstore.FrameworkConfigHashOptions{
-				MCPLibraryURL:          mcpHashURL,
-				MCPLibrarySyncInterval: fileMCPLibrarySyncSeconds,
-				LiveModelsSyncInterval: fileLiveModelsSyncSeconds,
-				OpenAPIURL:             fileOpenAPIURL,
-			})
-		} else {
-			h, err = configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, fileSyncSeconds)
-		}
-		if err != nil {
-			logger.Warn("failed to compute framework config hash: %v", err)
-		} else {
-			fileHash = h
-		}
-	}
-
 	storedHash := ""
 	if dbConfig != nil {
 		storedHash = dbConfig.ConfigHash
 	}
-	fileChanged := fileHash != "" && fileHash != storedHash
+	fileHash := ""
+	legacyZero := false
+	fileHasHashableMCPConfig := (fileMCPLibraryURL != nil && !skipMCPLibraryURLBackfill) || fileMCPLibrarySyncSeconds != nil
+	// Folded into the same predicate so a config.json edit that touches only
+	// live_models_sync_interval still registers as a file change.
+	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil
+	// An unresolved URL cannot replace a stored URL. Keep its literal in the
+	// digest when another field is set so an interval edit applies only once.
+	if (filePricingURL != nil && !skipURLBackfill) || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig {
+		opts := configstore.FrameworkConfigHashOptions{
+			MCPLibraryURL:          fileMCPLibraryURL,
+			MCPLibrarySyncInterval: fileMCPLibrarySyncSeconds,
+			LiveModelsSyncInterval: fileLiveModelsSyncSeconds,
+			OpenAPIURL:             fileOpenAPIURL,
+		}
+		if skipMCPLibraryURLBackfill {
+			opts.MCPLibraryURL = nil
+		}
+		h, err := configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, fileSyncSeconds, opts)
+		if err != nil {
+			logger.Warn("failed to compute framework config hash: %v", err)
+		} else {
+			fileHash = h
+			// Older versions ignored an explicit zero and hashed a nil interval.
+			// If only that encoding changed, apply zero once and preserve API edits
+			// to the other settings, including the URLs' public-only flags.
+			if storedHash != "" && storedHash != h && fileSyncSeconds != nil && *fileSyncSeconds == modelcatalog.PricingSyncDisabled {
+				legacy, err := configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, nil, opts)
+				legacyZero = err == nil && legacy == storedHash
+			}
+		}
+	}
+
+	hashChanged := fileHash != "" && fileHash != storedHash
+	// The old resolver recorded no hash when pricing_url could not resolve.
+	// Save the first hash as a baseline and keep API edits. An explicit zero
+	// still opts out once, just as it does when upgrading the old zero hash.
+	firstUnresolvedHash := hashChanged && storedHash == "" && skipURLBackfill
+	fileChanged := hashChanged && !legacyZero && !firstUnresolvedHash
+	applyFileInterval := fileSyncSeconds != nil && (fileChanged || (hashChanged && *fileSyncSeconds == modelcatalog.PricingSyncDisabled))
 
 	if dbConfig != nil {
 		configID = dbConfig.ID
+		needsDBUpdate = firstUnresolvedHash
 
 		if dbConfig.PricingURL != nil {
-			if fileChanged && filePricingURL != nil {
+			if fileChanged && filePricingURL != nil && !skipURLBackfill {
 				logger.Info("pricing_url from config.json overrides DB (file hash changed) — updating DB")
 				needsDBUpdate = true
 			} else {
@@ -7256,17 +7264,17 @@ func ResolveFrameworkPricingConfig(
 
 		if dbConfig.PricingSyncInterval != nil {
 			val := *dbConfig.PricingSyncInterval
-			if val <= 0 {
+			if val < 0 || val > modelcatalog.MaximumPricingSyncIntervalSec {
 				logger.Warn("pricing_sync_interval in DB is corrupted (%d seconds), ignoring — backfilling with %d seconds", val, *resolvedSyncSeconds)
 				needsDBUpdate = true
-			} else if val < modelcatalog.MinimumPricingSyncIntervalSec {
+			} else if val != modelcatalog.PricingSyncDisabled && val < modelcatalog.MinimumPricingSyncIntervalSec {
 				logger.Warn("pricing_sync_interval in DB is below minimum (%d seconds) — backfilling", val)
-				if !fileChanged || fileSyncSeconds == nil {
+				if !applyFileInterval {
 					clamped := modelcatalog.MinimumPricingSyncIntervalSec
 					resolvedSyncSeconds = &clamped
 				}
 				needsDBUpdate = true
-			} else if fileChanged && fileSyncSeconds != nil {
+			} else if applyFileInterval {
 				logger.Info("pricing_sync_interval from config.json overrides DB (file hash changed): file=%d db=%d seconds — updating DB", *fileSyncSeconds, val)
 				needsDBUpdate = true
 			} else {
@@ -7401,13 +7409,9 @@ func ResolveFrameworkPricingConfig(
 		resolvedLiveModelsSyncInterval = &defaultLiveModelsSyncSeconds
 	}
 
-	// Only update the stored hash when the file actually changed; preserve the
-	// existing hash for correction-only DB updates (null backfill, corruption fix).
-	persistedHash := ""
-	if dbConfig != nil {
-		persistedHash = dbConfig.ConfigHash
-	}
-	if fileChanged {
+	// Save the new digest on migration too, so later API edits survive a restart.
+	persistedHash := storedHash
+	if hashChanged {
 		persistedHash = fileHash
 	}
 
