@@ -674,8 +674,8 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "You can only refresh tools for your own MCP sessions.")
 		return
 	}
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, session.mcpClientID)
-	if err != nil || config == nil {
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, session.mcpClientID)
+	if err != nil || row == nil {
 		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			logger.Error("[mcp/sessions] load MCP client to refresh failed: id=%s err=%v", session.mcpClientID, err)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to load the session's MCP client")
@@ -684,6 +684,8 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusNotFound, "The session's MCP client no longer exists")
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	config := &stored
 	switch {
 	case !perUserDiscoveryOn(config):
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("MCP client %s keeps one tool list for every caller; refresh it from the MCP registry instead", config.Name))
@@ -796,6 +798,11 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 	}
 	bfCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
 	defer cancel()
+	// Only an OAuth session has a callback to return from; a header credential ignores it.
+	returnURL, ok := bodyOAuthReturnURL(ctx, h.store)
+	if !ok {
+		return
+	}
 
 	// Header credential rows and OAuth token rows are both UUIDs in
 	// separate tables. Try headers first; on miss fall through to OAuth.
@@ -862,7 +869,7 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 
 	provider := h.store.OAuthProvider
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "")
+	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "", returnURL)
 	if err != nil {
 		logger.Error("[mcp/sessions] reauth flow init failed: token=%s err=%v", rowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to initiate reauthentication")
@@ -942,7 +949,8 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 // mcpSessionConnectRequest is the body of POST /api/mcp/sessions/connect.
 type mcpSessionConnectRequest struct {
 	MCPClientID string `json:"mcp_client_id"`
-	Origin      string `json:"origin,omitempty"` // dashboard page the sign-in starts from (tables.MCPOauthFlowOrigin*), which the OAuth callback returns to
+	Origin      string `json:"origin,omitempty"`     // Deprecated: send the dashboard page as a return_url path instead
+	ReturnURL   string `json:"return_url,omitempty"` // page the OAuth callback returns to: a /workspace/ path, or a URL whose origin is on mcp_oauth_return_url_allowlist
 }
 
 // connect starts the calling user's own sign-in to an MCP client: the first
@@ -954,8 +962,9 @@ type mcpSessionConnectRequest struct {
 // own credential.
 //
 // per_user_oauth: starts or reuses the user's pending flow for the client and
-// answers the provider's authorize URL, for the browser to open directly. An
-// origin makes the callback return a signed-in caller to that page.
+// answers the provider's authorize URL, for the browser to open directly. A
+// return_url makes the callback return to that dashboard path or to the
+// caller's own page; the deprecated origin names the Home page.
 // per_user_headers: starts a submission flow and answers its ID and the header
 // names to submit, for PUT /api/mcp/per-user-headers/flows/{id}.
 func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
@@ -968,16 +977,22 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Unknown origin %q", req.Origin))
 		return
 	}
+	returnURL, ok := checkOAuthReturnURL(ctx, h.store, req.ReturnURL)
+	if !ok {
+		return
+	}
 	userID := callerUserIDFromCtx(ctx)
 	if userID == "" {
 		SendError(ctx, fasthttp.StatusForbidden, "Connecting to an MCP server needs a signed-in user.")
 		return
 	}
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, req.MCPClientID)
-	if err != nil || config == nil || !h.manager.IsMCPAllowedForUser(ctx, config.Name, userID) {
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, req.MCPClientID)
+	if err != nil || row == nil || !h.manager.IsMCPAllowedForUser(ctx, row.Name, userID) {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP server not found")
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	config := &stored
 	switch {
 	case config.Disabled:
 		SendError(ctx, fasthttp.StatusConflict, "This MCP server is disabled.")
@@ -990,7 +1005,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 	defer cancel()
 	switch config.AuthType {
 	case schemas.MCPAuthTypePerUserOauth:
-		h.connectOAuth(ctx, bfCtx, userID, config, req.Origin)
+		h.connectOAuth(ctx, bfCtx, userID, config, req.Origin, returnURL)
 	case schemas.MCPAuthTypePerUserHeaders:
 		h.connectHeaders(ctx, bfCtx, userID, config)
 	default:
@@ -999,7 +1014,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 }
 
 // connectOAuth is connect's per_user_oauth branch.
-func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig, origin string) {
+func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig, origin, returnURL string) {
 	provider := h.store.OAuthProvider
 	if provider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
@@ -1011,7 +1026,7 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 	}
 	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	initiation, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.ID, redirectURI, schemas.MCPAuthModeUser, origin)
+	initiation, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.ID, redirectURI, schemas.MCPAuthModeUser, origin, returnURL)
 	if err != nil {
 		logger.Error("[mcp/sessions] connect flow init failed: mcp_client=%s err=%v", config.ID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start signing in")
@@ -1400,27 +1415,17 @@ const flowStartNotFromPageMessage = "Authentication can only be started from the
 // owner's virtual key or session.
 //
 // The page calls this route with fetch, never by navigating, so a navigation is refused from
-// anywhere. A fetch that names its origin is taken from the gateway's own origin, a localhost
-// origin (the development UI runs on its own port) or an origin the operator listed by name in
-// allowed_origins; the bare "*" names nobody. A request from another site that names no origin
-// (an image, a script) is refused. A same-origin fetch, and a client that sends no fetch
-// metadata at all, go through. Returns true when the request was refused and answered.
+// anywhere. Everything else follows the rule for cookie-authenticated writes
+// (isOtherOriginBrowserWrite), checked before the flow's browser binding changes: same-origin fetch
+// metadata, the gateway's own origin or an origin listed exactly in allowed_origins goes through,
+// and so does a client that sends no fetch metadata at all. Other localhost ports, wildcard
+// patterns, an opaque origin and a request from another site that names no origin are refused.
+// Returns true when the request was refused and answered.
 func (h *MCPSessionsHandler) refuseSteeredFlowStart(ctx *fasthttp.RequestCtx) bool {
-	refuse := func() bool {
+	if string(ctx.Request.Header.Peek("Sec-Fetch-Mode")) == "navigate" ||
+		isOtherOriginBrowserWrite(ctx, h.store.ClientSettings().AllowedOrigins, false) {
 		SendError(ctx, fasthttp.StatusForbidden, flowStartNotFromPageMessage)
 		return true
-	}
-	if string(ctx.Request.Header.Peek("Sec-Fetch-Mode")) == "navigate" {
-		return refuse()
-	}
-	if origin := string(ctx.Request.Header.Peek("Origin")); origin != "" {
-		if originExplicitlyAllowed(origin, h.store.ClientSettings().AllowedOrigins) || isOwnOrigin(ctx, origin) {
-			return false
-		}
-		return refuse()
-	}
-	if site := string(ctx.Request.Header.Peek("Sec-Fetch-Site")); site != "" && site != "same-origin" {
-		return refuse()
 	}
 	return false
 }

@@ -167,6 +167,10 @@ VertexKeyConfig:
             required: [bucket_name]
             additionalProperties: false
       additionalProperties: false
+    use_native_structured_output:
+      type: boolean
+      default: false
+      description: Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.
     aws_workload_identity:
       type: object
       description: >-
@@ -237,6 +241,9 @@ BedrockKeyConfig:
                 type: string
               is_default:
                 type: boolean
+        allow_any_bucket:
+          type: boolean
+          description: With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets.
 
 SageMakerKeyConfig:
   type: object
@@ -400,6 +407,14 @@ CloudflareKeyConfig:
   required:
     - account_id
 
+CoreWeaveForgeKeyConfig:
+  type: object
+  description: CoreWeave Forge-specific key configuration
+  properties:
+    project:
+      type: string
+      description: CoreWeave "<team>/<project>" to bill usage to, sent as the OpenAI-Project header. When omitted, Forge bills the default team and project "inference".
+
 VLLMKeyConfig:
   type: object
   description: vLLM-specific key configuration for per-key routing to different vLLM instances
@@ -555,6 +570,8 @@ Key:
       $ref: '#/GithubCopilotKeyConfig'
     cloudflare_key_config:
       $ref: '#/CloudflareKeyConfig'
+    coreweave_forge_key_config:
+      $ref: '#/CoreWeaveForgeKeyConfig'
     replicate_key_config:
       $ref: '#/ReplicateKeyConfig'
     oauth_key_config:

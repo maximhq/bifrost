@@ -8,7 +8,7 @@ region      = "us-central1"
 name_prefix = "bifrost"
 
 # Pin a released version for production.
-image_tag = "latest"
+# image_tag = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
 
 # Enterprise: use the Artifact Registry path issued for your organization.
 # image_repository = "us-west1-docker.pkg.dev/bifrost-enterprise/your-org/bifrost"

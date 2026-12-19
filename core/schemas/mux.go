@@ -1165,12 +1165,14 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 							FileID:      block.FileID,
 						}
 					}
-					if block.Audio != nil {
+					// Either input_audio shape: the nested object, or a flat audio_url data URL.
+					// A file_id-only block has no bytes to inline and keeps no InputAudio.
+					if data, format, ok := block.InlineAudio(); ok {
 						chatBlocks[i].InputAudio = &ChatInputAudio{
-							Data: block.Audio.Data,
+							Data: data,
 						}
-						if block.Audio.Format != "" {
-							chatBlocks[i].InputAudio.Format = &block.Audio.Format
+						if format != "" {
+							chatBlocks[i].InputAudio.Format = &format
 						}
 					}
 				}
@@ -1471,6 +1473,7 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 			Temperature:          cr.Params.Temperature,
 			TopLogProbs:          cr.Params.TopLogProbs,
 			TopP:                 cr.Params.TopP,
+			User:                 cr.Params.User,
 			ExtraParams:          cr.Params.ExtraParams,
 
 			// Map specific fields
@@ -1506,13 +1509,14 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 		}
 
 		// Handle Reasoning from reasoning_effort
-		if cr.Params.Reasoning != nil && (cr.Params.Reasoning.Enabled != nil || cr.Params.Reasoning.Effort != nil || cr.Params.Reasoning.MaxTokens != nil || cr.Params.Reasoning.Type != nil || cr.Params.Reasoning.Mode != nil || cr.Params.Reasoning.Summary != nil) {
+		if cr.Params.Reasoning != nil && (cr.Params.Reasoning.Enabled != nil || cr.Params.Reasoning.Effort != nil || cr.Params.Reasoning.MaxTokens != nil || cr.Params.Reasoning.Type != nil || cr.Params.Reasoning.Mode != nil || cr.Params.Reasoning.Summary != nil || cr.Params.Reasoning.BlockBinding != nil) {
 			brr.Params.Reasoning = &ResponsesParametersReasoning{
-				Effort:    cr.Params.Reasoning.Effort,
-				MaxTokens: cr.Params.Reasoning.MaxTokens,
-				Type:      cr.Params.Reasoning.Type,
-				Mode:      cr.Params.Reasoning.Mode,
-				Summary:   cr.Params.Reasoning.Summary,
+				Effort:       cr.Params.Reasoning.Effort,
+				MaxTokens:    cr.Params.Reasoning.MaxTokens,
+				Type:         cr.Params.Reasoning.Type,
+				Mode:         cr.Params.Reasoning.Mode,
+				Summary:      cr.Params.Reasoning.Summary,
+				BlockBinding: cr.Params.Reasoning.BlockBinding,
 			}
 		}
 
@@ -1542,6 +1546,7 @@ func (brr *BifrostResponsesRequest) ToChatRequest() *BifrostChatRequest {
 	if brr == nil {
 		return &BifrostChatRequest{}
 	}
+	brr = brr.HoistPerMessageEffort()
 
 	bcr := &BifrostChatRequest{
 		Provider:  brr.Provider,
@@ -1606,11 +1611,12 @@ func (brr *BifrostResponsesRequest) ToChatRequest() *BifrostChatRequest {
 		// Handle Reasoning from Reasoning
 		if brr.Params.Reasoning != nil {
 			bcr.Params.Reasoning = &ChatReasoning{
-				Effort:    brr.Params.Reasoning.Effort,
-				MaxTokens: brr.Params.Reasoning.MaxTokens,
-				Type:      brr.Params.Reasoning.Type,
-				Mode:      brr.Params.Reasoning.Mode,
-				Summary:   brr.Params.Reasoning.Summary,
+				Effort:       brr.Params.Reasoning.Effort,
+				MaxTokens:    brr.Params.Reasoning.MaxTokens,
+				Type:         brr.Params.Reasoning.Type,
+				Mode:         brr.Params.Reasoning.Mode,
+				Summary:      brr.Params.Reasoning.Summary,
+				BlockBinding: brr.Params.Reasoning.BlockBinding,
 			}
 		}
 
@@ -1852,11 +1858,13 @@ func (cr *BifrostChatResponse) ToBifrostResponsesResponse() *BifrostResponsesRes
 			responsesResp.Status = Ptr(status)
 			responsesResp.IncompleteDetails = incompleteDetails
 			responsesResp.StopReason = responsesStopReasonFromChatFinishReason(choice.FinishReason)
+			responsesResp.StopSequence, responsesResp.StopDetails = choice.StopSequence, choice.StopDetails
 			hasCompletedFinishReason = false
 			break
 		}
 		if responsesResp.StopReason == nil {
 			responsesResp.StopReason = responsesStopReasonFromChatFinishReason(choice.FinishReason)
+			responsesResp.StopSequence, responsesResp.StopDetails = choice.StopSequence, choice.StopDetails
 		}
 		hasCompletedFinishReason = true
 	}
@@ -1944,8 +1952,11 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 			choice := BifrostResponseChoice{
 				Index:        i,
 				FinishReason: finishReason,
+				StopSequence: responsesResp.StopSequence,
+				StopDetails:  responsesResp.StopDetails,
 				ChatNonStreamResponseChoice: &ChatNonStreamResponseChoice{
-					Message: &chatMsg,
+					Message:    &chatMsg,
+					StopString: responsesResp.StopSequence,
 				},
 			}
 			if src := sources[i]; src >= 0 {
@@ -2712,6 +2723,8 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			Usage:             usage,
 			Status:            &responseStatus,
 			StopReason:        responsesStopReasonFromChatFinishReason(choice.FinishReason),
+			StopSequence:      choice.StopSequence,
+			StopDetails:       choice.StopDetails,
 			IncompleteDetails: terminalIncompleteDetails,
 			ServiceTier:       state.ServiceTier,
 			Speed:             state.Speed,
@@ -3069,11 +3082,14 @@ func (rsr *BifrostResponsesStreamResponse) ToBifrostChatResponse() *BifrostChatR
 		var (
 			incompleteDetails *ResponsesResponseIncompleteDetails
 			stopReason        *string
+			stopSequence      *string
+			stopDetails       *ResponsesStopDetails
 			output            []ResponsesMessage
 		)
 		if rsr.Response != nil {
 			incompleteDetails = rsr.Response.IncompleteDetails
 			stopReason = rsr.Response.StopReason
+			stopSequence, stopDetails = rsr.Response.StopSequence, rsr.Response.StopDetails
 			output = rsr.Response.Output
 			if rsr.Response.Usage != nil {
 				resp.Usage = rsr.Response.Usage.ToBifrostLLMUsage()
@@ -3090,6 +3106,8 @@ func (rsr *BifrostResponsesStreamResponse) ToBifrostChatResponse() *BifrostChatR
 			{
 				Index:        0,
 				FinishReason: finishReason,
+				StopSequence: stopSequence,
+				StopDetails:  stopDetails,
 				ChatStreamResponseChoice: &ChatStreamResponseChoice{
 					Delta: &ChatStreamResponseChoiceDelta{},
 				},

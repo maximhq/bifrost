@@ -47,11 +47,53 @@ export function getLocalTimezone(): string {
  * picker's own option list uses.
  */
 export function getPreferredTimezone(): string {
+	const stored = readStoredTimezone();
+	if (sessionTimezone && sessionTimezone.storedAtPick === stored) return sessionTimezone.zone;
 	try {
-		const stored = localStorage.getItem(TIMEZONE_STORAGE_KEY);
 		if (stored) return new Intl.DateTimeFormat(undefined, { timeZone: stored }).resolvedOptions().timeZone;
 	} catch {
-		// localStorage unavailable (e.g. SSR, privacy mode), or the stored value is not a timezone.
+		// The stored value is not a timezone.
 	}
 	return getLocalTimezone();
+}
+
+function readStoredTimezone(): string | null {
+	try {
+		return localStorage.getItem(TIMEZONE_STORAGE_KEY);
+	} catch {
+		return null;
+	}
+}
+
+const timezoneListeners = new Set<() => void>();
+// The zone picked in this tab when localStorage refused it; it applies until storage changes.
+let sessionTimezone: { zone: string; storedAtPick: string | null } | null = null;
+
+/** Calls listener whenever the preferred timezone changes, in this tab or another. */
+export function subscribeTimezone(listener: () => void): () => void {
+	timezoneListeners.add(listener);
+	const onStorage = (event: StorageEvent) => {
+		// A null key is localStorage.clear() in another tab, which drops the stored zone too.
+		if (event.key !== TIMEZONE_STORAGE_KEY && event.key !== null) return;
+		// Another tab could write storage, so its zone replaces the one this tab kept in memory.
+		sessionTimezone = null;
+		listener();
+	};
+	window.addEventListener("storage", onStorage);
+	return () => {
+		timezoneListeners.delete(listener);
+		window.removeEventListener("storage", onStorage);
+	};
+}
+
+/** Stores the preferred timezone and tells every subscriber. */
+export function setPreferredTimezone(tz: string): void {
+	try {
+		localStorage.setItem(TIMEZONE_STORAGE_KEY, tz);
+		sessionTimezone = null;
+	} catch {
+		// localStorage unavailable: keep the zone for this tab only.
+		sessionTimezone = { zone: tz, storedAtPick: readStoredTimezone() };
+	}
+	for (const listener of timezoneListeners) listener();
 }

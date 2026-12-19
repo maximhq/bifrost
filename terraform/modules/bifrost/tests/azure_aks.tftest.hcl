@@ -184,3 +184,16 @@ run "aks_existing_vnet" {
     existing_subnet_ids = ["/subscriptions/00000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet1"]
   }
 }
+
+run "aks_network_policy_through_root_module" {
+  command = plan
+  module { source = "./tests/setup" }
+  variables {
+    cloud_provider = "azure"
+    service        = "aks"
+    region         = "eastus"
+    config_json    = jsonencode({})
+    network_policy = "azure"
+  }
+}
+

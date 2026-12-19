@@ -126,10 +126,10 @@ type Ref struct {
 	Remove bool // drop now, without reading the database: deletes
 }
 
-// MissingError reports rows a refresh with RetryMissing could not find. Their records are
-// left as they were, unless the same refresh also reads a record the row is a child of: the
-// parent's read of its children then settles the row's record as it settles any child's, so the
-// record can be updated or removed although the row is still reported here.
+// MissingError reports rows a refresh with KeepMissing could not find. Their records are left as
+// they were, unless the same refresh also reads a record the row is a child of: the parent's read
+// of its children then settles the row's record as it settles any child's, so the record can be
+// updated or removed although the row is still reported here.
 type MissingError struct {
 	Refs []Ref
 }
@@ -160,15 +160,27 @@ type refreshOptions struct {
 	errUntil  time.Time
 }
 
-// RetryMissing re-reads a missing row up to n times, wait apart. A row still missing after
-// that is left as it is and reported in a MissingError, not removed (unless the same refresh
-// reads its parent; see MissingError): the caller cannot know the row was deleted, since a
-// message about a write can arrive before the row is readable. Deletes are Remove refs instead.
+// RetryMissing re-reads a missing row up to n times, wait apart, when memory holds no record for
+// it: a row written elsewhere can be named before it is readable here. A missing row whose record
+// memory holds is gone, since a row once read does not come back, so its record is removed at once
+// without a retry, and a row still missing after the retries is removed too (nothing is published
+// for a row memory never held). Deletes are Remove refs, which read nothing.
 func RetryMissing(n int, wait time.Duration) RefreshOption {
 	return func(o *refreshOptions) {
-		o.keepMissing = true
 		o.retries = n
 		o.wait = wait
+	}
+}
+
+// KeepMissing leaves the record of a row the refresh does not find as it is and reports the row in
+// a MissingError, instead of removing it (unless the same refresh reads its parent; see
+// MissingError), for a row that is never deleted, so a missing one is a failed read, and for a load
+// that has nothing to publish when the row is not there. It composes with RetryMissing, whose
+// retries then run before the row is reported, for every missing row, whether or not memory holds a
+// record for it.
+func KeepMissing() RefreshOption {
+	return func(o *refreshOptions) {
+		o.keepMissing = true
 	}
 }
 
@@ -176,8 +188,8 @@ func RetryMissing(n int, wait time.Duration) RefreshOption {
 // for a caller that cannot report the failure back, such as one applying a change made
 // elsewhere. A failed read publishes nothing, and each retry reads every row again. It never
 // retries once the context is cancelled or past its deadline, and returns the last read's error
-// when the retries run out. It composes with RetryMissing, which handles a read that succeeds
-// without finding a row. It replaces a RetryErrorsWithin given before it.
+// when the retries run out. It composes with RetryMissing and KeepMissing, which handle a read that
+// succeeds without finding a row. It replaces a RetryErrorsWithin given before it.
 func RetryErrors(n int, wait time.Duration) RefreshOption {
 	return func(o *refreshOptions) {
 		o.errRetries = n
@@ -194,8 +206,8 @@ func RetryErrors(n int, wait time.Duration) RefreshOption {
 // limit is checked before each retry starts; a retry that has started then waits for its record
 // locks like any refresh, so its read can run past the limit and its result is returned. As
 // with RetryErrors, a failed read publishes nothing and each retry reads every row again; the one
-// of the two given last applies. It composes with RetryMissing, which handles a read that succeeds
-// without finding a row.
+// of the two given last applies. It composes with RetryMissing and KeepMissing, which handle a read
+// that succeeds without finding a row.
 func RetryErrorsWithin(budget, wait time.Duration) RefreshOption {
 	return func(o *refreshOptions) {
 		o.errRetries = 0
@@ -230,6 +242,53 @@ func (o refreshOptions) retryError(attempt int) bool {
 // the count alone decides.
 func (o refreshOptions) withinLimit() bool {
 	return !o.errWithin || time.Now().Before(o.errUntil)
+}
+
+// RetryRead runs read, a read of one row made outside Refresh, with the retries opts give a
+// Refresh's reads, so a caller that reads a row itself waits for it exactly as a Refresh given the
+// same options waits for a row memory holds no record for: RetryRead does not know what memory
+// holds, so it waits for any row it does not find. read reports whether it found the row: one it
+// did not find is read again as RetryMissing says, wait apart, and a read that fails with an error
+// is run again, with the missing-row retries, as RetryErrors or RetryErrorsWithin says. It returns
+// the last read's result, so a row still missing after the retries is found false with a nil error,
+// and a read still failing returns its error; a context that ends while it waits to read a missing row
+// again returns the context's error instead. With neither option a missing row is returned at once
+// and a failed read is not retried.
+func RetryRead(ctx context.Context, read func(context.Context) (bool, error), opts ...RefreshOption) (bool, error) {
+	var cfg refreshOptions
+	for _, o := range opts {
+		o(&cfg)
+	}
+	if cfg.errWithin {
+		if deadline, ok := ctx.Deadline(); ok {
+			cfg.errUntil = deadline
+		} else {
+			cfg.errUntil = time.Now().Add(cfg.errBudget)
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		found, err := readWaitingForMissing(ctx, read, cfg)
+		if err == nil || !cfg.retryError(attempt) || ctx.Err() != nil {
+			return found, err
+		}
+		if retryWait(ctx, cfg.errWait) != nil || !cfg.withinLimit() {
+			return false, err
+		}
+	}
+}
+
+// readWaitingForMissing is one attempt of RetryRead: read, then read again while the row is
+// missing, as many times as RetryMissing allows, the wait apart, as Refresh reads a row it did not
+// find. A failed read or an ended context ends the attempt with its error.
+func readWaitingForMissing(ctx context.Context, read func(context.Context) (bool, error), cfg refreshOptions) (bool, error) {
+	found, err := read(ctx)
+	for attempt := 0; err == nil && !found && attempt < cfg.retries; attempt++ {
+		if err := sleep(ctx, cfg.wait); err != nil {
+			return false, err
+		}
+		found, err = read(ctx)
+	}
+	return found, err
 }
 
 // Record is one record handed to LoadRecords. Build it with Rec.
@@ -274,7 +333,7 @@ type Store struct {
 	tablesMu sync.RWMutex // guards tables, states and caches; see Store
 	tables   map[string]tableHandle
 	states   map[Kind][]tableHandle
-	caches   []string // the names of the caches, whose two tables Snapshot reports as one
+	caches   []cacheHandle // every cache; its two tables are also in tables, as internal ones
 
 	recordLocks [recordLockStripes]sync.Mutex
 
@@ -575,7 +634,8 @@ func (s *Store) LoadRecords(ctx context.Context, recs []Record) error {
 }
 
 // Refresh brings the named rows into memory from the database. A row that exists replaces its
-// record, and a row that is gone removes it, unless RetryMissing is given. A read that fails
+// record, and a row that is gone removes it: with RetryMissing after its retries when memory held
+// no record for the row, and kept and reported when KeepMissing is given. A read that fails
 // publishes nothing and returns its error, unless RetryErrors or RetryErrorsWithin is given.
 // Children declared with ChildOf follow their parents: a refreshed parent's children are re-read,
 // and a removed parent's children are removed or re-read as its OnDelete says. A lock per record
@@ -980,19 +1040,27 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 			return nil, nil, nil, fmt.Errorf("livestore: refresh %s: %w", kind, err)
 		}
 		lost := absent(ids, found)
-		for attempt := 0; attempt < cfg.retries && len(lost) > 0; attempt++ {
+		// Only a row memory holds no record for is waited for: one it holds was read before, so a
+		// read that misses it now finds it deleted. Under KeepMissing a missing row is not a delete,
+		// so every one is waited for.
+		waiting := lost
+		if !cfg.keepMissing {
+			waiting = unheld(h, lost)
+		}
+		for attempt := 0; attempt < cfg.retries && len(waiting) > 0; attempt++ {
 			if err := sleep(ctx, cfg.wait); err != nil {
 				return nil, nil, nil, err
 			}
-			more, err := h.loadByID(ctx, s.db, lost)
+			more, err := h.loadByID(ctx, s.db, waiting)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("livestore: refresh %s: %w", kind, err)
 			}
 			for id, v := range more {
 				found[id] = v
 			}
-			lost = absent(lost, more)
+			waiting = absent(waiting, more)
 		}
+		lost = absent(lost, found)
 		for id, v := range found {
 			p.upsert(kind, id, v)
 		}
@@ -1493,6 +1561,17 @@ func (p *plan) remove(kind Kind, id string) {
 	m[id] = struct{}{}
 }
 
+// unheld lists the IDs of ids that h holds no record for, in order.
+func unheld(h kindHandle, ids []string) []string {
+	var out []string
+	for _, id := range ids {
+		if _, ok := h.heldRecord(id); !ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // lockedStripes marks the lock stripes of refs.
 func lockedStripes(refs []Ref) *[recordLockStripes]bool {
 	var held [recordLockStripes]bool
@@ -1588,12 +1667,22 @@ type internedHandle interface {
 	holds(p unsafe.Pointer) bool
 }
 
-// tableHandle is what the store needs from a table without knowing its key and value types.
+// tableHandle is what the store needs from a table without knowing its key and value types:
+// Store.DeleteByLabel calls its DeleteByLabel, as it calls a cache's EvictByLabel.
 type tableHandle interface {
 	sweep(at int64)
 	clear()
 	deleteKey(id string)
 	stats(z *sizer, sample int) StructureStats
+	DeleteByLabel(label string) int
+}
+
+// cacheHandle is what the store holds of a cache: its name, under which Snapshot reports its two
+// tables as one, and its label eviction, which Store.DeleteByLabel calls so the cache's generation
+// and index move with what it removes.
+type cacheHandle interface {
+	cacheName() string
+	EvictByLabel(label string) int
 }
 
 // sharedID returns the copy of id that the record of kind with that ID holds, or id when the store

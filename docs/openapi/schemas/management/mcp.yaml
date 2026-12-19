@@ -503,6 +503,19 @@ MCPClientCreateRequestBase:
           `per_user_discovery` discovers each caller's tools with their own
           credential, so it only applies to the per-user auth types, and not to
           an openapi client, whose tools come from its document.
+    - if:
+        required: [last_user_credential]
+        properties:
+          last_user_credential:
+            const: enabled
+      then:
+        required: [auth_type]
+        properties:
+          auth_type:
+            const: per_user_oauth
+        description: |
+          `last_user_credential` lets a user's sign-in stand in for the admin
+          discovery credential, which only `per_user_oauth` keeps.
   properties:
     client_id:
       type: string
@@ -510,6 +523,15 @@ MCPClientCreateRequestBase:
     name:
       type: string
       description: Display name for the MCP client
+    description:
+      type: string
+      description: >-
+        One-line summary of what the MCP server is for (for example "Dashboards,
+        alerts, Prometheus and Loki queries"). Models see it in the code mode
+        catalogue. Surrounding whitespace is trimmed, and what is left may be at
+        most 200 characters; more than that, or any control character (newline,
+        carriage return and tab included), is rejected with 400. Omitted or empty
+        means no description.
     is_code_mode_client:
       type: boolean
     server_type_on_slug:
@@ -602,6 +624,18 @@ MCPClientCreateRequestBase:
         Required when creating a client with auth_type "oauth" or "per_user_oauth".
         This will trigger the OAuth flow and return an authorization URL
         (see the pending_oauth response variant).
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
+        Only used when the request starts an OAuth sign-in.
     tools_to_execute:
       type: array
       items:
@@ -728,6 +762,18 @@ MCPClientCreateRequestBase:
         connected yet is offered the client's `<name>-connect` tool. When false
         or omitted, every caller is served what was discovered with the admin
         credential.
+    last_user_credential:
+      type: string
+      enum: [inherit, enabled, disabled]
+      default: inherit
+      description: |
+        "enabled" is only for auth_type `per_user_oauth`; with any other auth
+        type it answers 400. When on and the admin discovery credential needs
+        reauthorization, the tool list keeps refreshing with the token of the
+        user who signed in most recently. "inherit" follows the global
+        `mcp_last_user_credential` setting, "enabled" and "disabled" override
+        it. It has no effect while `per_user_discovery` is on, which keeps no
+        admin credential.
     user_headers:
       type: object
       additionalProperties:
@@ -1066,6 +1112,13 @@ MCPClientUpdateRequest:
     name:
       type: string
       description: Display name for the MCP client
+    description:
+      type: string
+      description: >-
+        One-line summary of what the MCP server is for, shown to models in the
+        code mode catalogue. Omitting it keeps the stored description; an empty
+        string clears it. Trimmed and validated as on create (at most 200
+        characters after trimming, no control characters), otherwise 400.
     is_code_mode_client:
       type: boolean
       description: Whether this client is available in code mode
@@ -1251,6 +1304,13 @@ MCPClientUpdateRequest:
         POST /api/mcp/client/{id}/reauthorize return 400, as do
         POST /api/mcp/client/{id}/verify-headers and
         POST /api/mcp/client/{id}/verify-exchange on a verified client.
+    last_user_credential:
+      type: string
+      enum: [inherit, enabled, disabled]
+      description: |
+        "enabled" is only for auth_type `per_user_oauth`; with any other auth
+        type it answers 400. Omitted preserves the stored value. See the
+        create request's `last_user_credential` for what it does.
     token_exchange:
       $ref: '#/MCPTokenExchangeConfig'
       description: |
@@ -1275,10 +1335,22 @@ MCPClientUpdateRequest:
         Sending an `env.` or `vault.` reference requires an authenticated admin
         (403 when dashboard authentication is off); to change other settings,
         omit `client_credentials` and the stored block is kept.
-        If the token request succeeds but reconnecting the live client fails,
-        the change is saved and the response is 200 with status
-        `partial_success`; the client retries with the new credentials, so do
-        not resend them.
+        A failed discovery or token request answers 400 with nothing changed.
+        On an enabled client the change is then tried against the server, and
+        a refusal answers 422 with nothing changed. If applying it to the live
+        client then fails, the change is saved and the answer is 500 with code
+        `saved_not_applied`: a client with a persistent connection keeps
+        serving on it with the previous credentials and uses the saved ones
+        from its next reconnect, and POST /api/mcp/client/{id}/reconnect
+        applies them now; a per-call client uses the saved ones from its next
+        call, and POST /api/mcp/client/{id}/refresh-tools retries the tool
+        discovery that failed. The same answer follows when the gateway cannot
+        read the saved change back. When that read fails before the client
+        takes the change, the client keeps its previous credentials until it
+        is saved again or Bifrost restarts: a per-call client calls with them,
+        and a client with a persistent connection reconnects with them. When
+        it fails once the client has taken it, the client is left as when
+        applying the change fails.
     aws_sigv4:
       $ref: '#/MCPAWSSigV4Config'
       description: |
@@ -1290,11 +1362,23 @@ MCPClientUpdateRequest:
         disabled client stores the change and uses it when it is enabled
         again. A masked plain-text value round-tripped from a prior GET keeps
         the stored value; an `env.` or `vault.` reference is stored as sent.
-        If applying it fails, the change is still stored and the response is
-        200 with status `partial_success`. An HTTP or SSE persistent connection
-        keeps its current settings until it reconnects; an `openapi` client is
-        rebuilt from scratch, so its tool calls fail until a rebuild succeeds.
-        POST /api/mcp/client/{id}/reconnect retries.
+        On an enabled HTTP or SSE client a change is first tried against the
+        server, and a failure answers 422 with nothing changed. If applying it
+        to the live client then fails, the change is still stored and the
+        answer is 500 with code `saved_not_applied`. An HTTP or SSE persistent
+        connection keeps its current settings until it reconnects, and an
+        `openapi` client is rebuilt from scratch, so its tool calls fail until
+        a rebuild succeeds; POST /api/mcp/client/{id}/reconnect retries either.
+        A per-call client signs its next call with the change, and POST
+        /api/mcp/client/{id}/refresh-tools retries the tool discovery that
+        failed. The same answer follows when the gateway cannot read the saved
+        change back. When that read fails before the client takes the change,
+        the client keeps its previous settings until it is saved again or
+        Bifrost restarts: a per-call client signs its calls with them, and a
+        persistent connection or an `openapi` client reconnects with them.
+        When it fails once the client has taken it, an `openapi` client
+        already serves with the change, and any other client is left as when
+        applying the change fails.
     disabled:
       type: boolean
       default: false
@@ -1312,15 +1396,27 @@ MCPClientUpdateRequest:
         an OpenAPI client rebuilds the HTTP client that calls the API.
         A per-call client with none, headers or oauth auth also refreshes its tool list
         with it; a per-user client's tool list picks it up at its next periodic check.
-        For headers and none auth the change is first tried against the server, and a
-        failure answers 422 with nothing changed. If applying it to the live client then
-        fails, the change is still stored and the answer is 200 with status
-        partial_success. A client with a persistent connection then keeps serving on its
-        current connection and uses the stored change from its next reconnect; call
-        POST /api/mcp/client/{id}/reconnect to apply it now. The exception is a redial
-        that finds the client's OAuth credential needs re-authorization: the connection
-        is closed and the client moves to needs_reauth until it is reauthorized. A
-        disabled client stores the change and connects with it when it is enabled again.
+        On an enabled HTTP or SSE client, other than a per-user one or one awaiting its
+        admin's verification, the change is first tried against the server with the
+        client's own credential, and a failure answers 422 with nothing changed. If
+        applying it to the live client then fails, the change is still stored and the
+        answer is 500 with code saved_not_applied. An HTTP or SSE client with a persistent
+        connection then keeps serving on its current connection and uses the stored change
+        from its next reconnect; call POST /api/mcp/client/{id}/reconnect to apply it now.
+        The exception is a redial that finds the client's OAuth credential needs
+        re-authorization: the connection is closed and the client moves to needs_reauth
+        until it is reauthorized. An OpenAPI client is rebuilt from scratch, so its tool
+        calls fail until a rebuild succeeds; its connection checker retries, and the
+        reconnect route retries now. A per-call client uses the stored change from its next
+        call, and POST /api/mcp/client/{id}/refresh-tools retries the tool discovery that
+        failed. The same 500 follows when the gateway cannot read the saved change back.
+        When that read fails before the client takes the change, the client keeps its
+        previous settings until it is saved again or Bifrost restarts: a per-call client
+        calls with them, and a client with a persistent connection or an OpenAPI client
+        reconnects with them. When it fails once the client has taken it, an OpenAPI
+        client already serves with the change, and any other client is left as when
+        applying the change fails. A disabled client stores the change and connects
+        with it when it is enabled again.
       properties:
         insecure_skip_verify:
           type: boolean
@@ -1507,6 +1603,15 @@ MCPClientConfig:
         with their own credential, and the client keeps no admin credential or
         discovery of its own. The list response's `tools` are then the names
         seen in callers' discoveries (see `callers_by_tool`).
+    last_user_credential:
+      type: string
+      enum: [inherit, enabled, disabled]
+      default: inherit
+      description: |
+        For `per_user_oauth` clients. When on, a user's sign-in stands in
+        for the admin discovery credential while that credential needs
+        reauthorization. "inherit" follows the global
+        `mcp_last_user_credential` setting.
     disabled:
       type: boolean
       default: false
@@ -1713,6 +1818,40 @@ MCPClient:
         names seen in its callers' discoveries, names only, since descriptions
         and schemas can differ from one caller to another: how many callers'
         discoveries include each. Absent until a caller holds one.
+    last_user_credential_in_use:
+      type: object
+      required: [auth_mode, used_at]
+      description: |
+        Present only while a user's sign-in is standing in for the admin
+        discovery credential, which needs reauthorization (see the config's
+        `last_user_credential`): whose sign-in refreshes the tool list.
+      properties:
+        auth_mode:
+          type: string
+          enum: [user, vk, session]
+          description: What the sign-in is bound to.
+        user_id:
+          type: string
+        user:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        virtual_key:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        signed_in_at:
+          type: string
+          format: date-time
+          description: When that caller signed in.
+        used_at:
+          type: string
+          format: date-time
+          description: When the sign-in was last used to refresh the tool list.
     state:
       $ref: '#/MCPConnectionState'
     last_failure:
@@ -2189,9 +2328,40 @@ MCPSessionConnectRequest:
     origin:
       type: string
       enum: [home]
+      deprecated: true
       description: |
-        The dashboard page the sign-in starts from. The OAuth callback returns
-        the browser to that page. Omit it to return to the default page.
+        Deprecated: send the page as a return_url path instead, for example
+        /workspace/home?tab=access. Returns the browser to the Home page,
+        adding sign_in=connected|failed, mcp_client_id and, on failure, error.
+        Ignored when return_url is also sent.
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
+        Only used for a per_user_oauth server.
+
+MCPOAuthReturnURLRequest:
+  type: object
+  description: Optional body of a request that starts an MCP OAuth sign-in.
+  properties:
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends, instead of a Bifrost
+        result page. Either a dashboard path under /workspace/, written
+        without server.base_path (for example /workspace/home?tab=access), or
+        an absolute URL whose origin is listed in
+        client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+        A value that is neither is refused with 400 and no sign-in starts.
 
 MCPSessionConnectResponse:
   type: object

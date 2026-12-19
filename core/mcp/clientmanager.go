@@ -6,11 +6,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -66,7 +69,12 @@ func (m *MCPManager) AcquireClientConn(ctx *schemas.BifrostContext, state *schem
 // through it too, so a credential its upstream rejects is refreshed there as well.
 func (m *MCPManager) acquireClientConn(ctx *schemas.BifrostContext, state *schemas.MCPClientState) (*client.Client, func(), string, error) {
 	conn, release, instructions, err := m.dialClientConn(ctx, state)
-	if err == nil || !isAuthRequiredError(err) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
+	if err == nil {
+		return conn, release, instructions, nil
+	}
+	// An aws_sigv4 signer reports a 401/403 as its own error, which mcp-go never sees.
+	_, sigv4Rejected := errors.AsType[*utils.AWSSigV4RejectedError](err)
+	if !(isAuthRequiredError(err) || sigv4Rejected) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
 		return conn, release, instructions, err
 	}
 	if refreshErr := m.credStore.ForceRefresh(ctx, state.ExecutionConfig); refreshErr != nil {
@@ -83,7 +91,7 @@ func refreshesOnConnectRejection(credStore schemas.MCPCredentialStore, config *s
 		return false
 	}
 	switch config.AuthType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 		return true
 	}
 	return false
@@ -182,7 +190,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-user", config.Name),
 					Version: "1.0.0",
@@ -215,16 +223,17 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 					m.logger.Warn("%s Failed to close ephemeral client during retry: %v", MCPLogPrefix, closeErr)
 				}
 			}
-			httpTransport, err := transport.NewStreamableHTTP(targetURL, perUserOpts...)
+			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
 				return fmt.Errorf("failed to create HTTP transport: %w", err)
 			}
 			request := initRequest
+			perCallTransport := signerSafeTransport(config, httpTransport)
 			if pinned != "" {
 				request.Params.ProtocolVersion = pinned
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
+				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
 			} else {
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips)
+				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
 			if err := tempClient.Start(ctx); err != nil {
 				return err
@@ -323,6 +332,9 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		// no live transport — we have nothing to execute against.
 		return nil, nil, "", fmt.Errorf("ephemeral MCP connection was short-circuited by plugin for %s", config.Name)
 	}
+	if ctx.Value(schemas.BifrostContextKeyMCPProgressReporter) != nil {
+		relayProgress(tempClient)
+	}
 
 	release := func() {
 		if err := tempClient.Close(); err != nil {
@@ -339,6 +351,8 @@ type perCallConn struct {
 	insecureSkipVerify  bool
 	caCertPEM           string
 	requirePublicTarget bool
+	awsSigV4            *schemas.MCPAWSSigV4Config // the signer's settings; nil when requests are not signed
+	awsSigV4Server      string                     // the server URL the signer is pinned to; "" when not signed
 
 	httpClient *http.Client
 	negotiated atomic.Pointer[negotiatedVersion]
@@ -352,7 +366,30 @@ type negotiatedVersion struct {
 
 func newPerCallConn(config *schemas.MCPClientConfig, httpClient *http.Client) *perCallConn {
 	insecure, caPEM := perCallTLSSettings(config)
-	return &perCallConn{insecureSkipVerify: insecure, caCertPEM: caPEM, requirePublicTarget: config.RequirePublicTarget, httpClient: httpClient}
+	conn := &perCallConn{insecureSkipVerify: insecure, caCertPEM: caPEM, requirePublicTarget: config.RequirePublicTarget, awsSigV4: perCallAWSSigV4(config), httpClient: httpClient}
+	if conn.awsSigV4 != nil {
+		conn.awsSigV4Server = config.ConnectionString.GetValue()
+	}
+	return conn
+}
+
+// perCallAWSSigV4 is a copy of the aws_sigv4 block config's requests are signed with, or nil.
+func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+	block := signingBlock(config)
+	if block == nil {
+		return nil
+	}
+	cfg := *block
+	return &cfg
+}
+
+// signingBlock returns the aws_sigv4 block config's requests are signed with, or nil
+// for every other auth type. It returns the record's own block, so callers only read it.
+func signingBlock(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return config.AWSSigV4
 }
 
 func perCallTLSSettings(config *schemas.MCPClientConfig) (insecure bool, caPEM string) {
@@ -365,7 +402,20 @@ func perCallTLSSettings(config *schemas.MCPClientConfig) (insecure bool, caPEM s
 // builtFrom reports whether p's HTTP client matches the settings config asks for.
 func (p *perCallConn) builtFrom(config *schemas.MCPClientConfig) bool {
 	insecure, caPEM := perCallTLSSettings(config)
-	return p.insecureSkipVerify == insecure && p.caCertPEM == caPEM && p.requirePublicTarget == config.RequirePublicTarget
+	// A client without signing on either side pays only the auth type check.
+	return p.insecureSkipVerify == insecure && p.caCertPEM == caPEM && p.requirePublicTarget == config.RequirePublicTarget &&
+		((p.awsSigV4 == nil && config.AuthType != schemas.MCPAuthTypeAWSSigV4) || p.signsWith(config))
+}
+
+// signsWith reports whether p's HTTP client signs with the aws_sigv4 block config asks for,
+// for the server URL config names, both nil counting as equal. O(1) field compares plus
+// O(len) string compares; it allocates nothing.
+func (p *perCallConn) signsWith(config *schemas.MCPClientConfig) bool {
+	block := signingBlock(config)
+	if !p.awsSigV4.Equal(block) {
+		return false
+	}
+	return block == nil || p.awsSigV4Server == config.ConnectionString.GetValue()
 }
 
 // knownVersion returns the version the upstream at url last negotiated, or "".
@@ -611,7 +661,7 @@ func (m *MCPManager) AwaitReconnect(clientID string, budget time.Duration) (bool
 func (m *MCPManager) CloseAndMarkNeedsReauth(id string) (retErr error) {
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return fmt.Errorf("reconnect or connection credential update already in progress for MCP client %s", id)
+		return fmt.Errorf("mcp client %s: %w", id, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 
@@ -665,7 +715,7 @@ func (m *MCPManager) ReconnectClient(id string) (retErr error) {
 	// Acquire per-client reconnect/update guard before reading config snapshot.
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return errReconnectInProgress
+		return ErrMCPClientBusy
 	}
 	defer func() { finish(retErr) }()
 	return m.reconnect(id, m.ctx)
@@ -679,7 +729,7 @@ func (m *MCPManager) reconnectFromChecker(id string) (retErr error) {
 	defer cancel()
 	finish, ok := m.beginClientOp(id, cancel, false)
 	if !ok {
-		return errReconnectInProgress
+		return ErrMCPClientBusy
 	}
 	defer func() { finish(retErr) }()
 	return m.reconnect(id, dialCtx)
@@ -721,11 +771,12 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	return m.connectToMCPClientWithin(dialCtx, dialCtx, config)
 }
 
-// writeBackDiscovery installs a discovery found over an existing connection (the checker,
-// RefreshClientTools) and fires the change callback on a genuine change. A connGeneration
-// mismatch means a reconnect replaced the connection meanwhile, so the result is dropped. State is
-// left to the connection checker. Instructions are only replaced when instructionsKnown (the
-// discovery ran initialize). Returns whether the write landed.
+// writeBackDiscovery installs a discovery found over an existing connection or a per-call dial
+// (the checker, RefreshClientTools) and fires the change callback on a genuine change. A
+// connGeneration mismatch means the connection or the client's credentials were replaced
+// meanwhile, so the result is dropped. State is left to the connection checker. Instructions are
+// only replaced when instructionsKnown (the discovery ran initialize). Returns whether the write
+// landed.
 func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, discovery *schemas.MCPDiscovery, instructionsKnown bool) bool {
 	// Precompute serialized JSON before the lock (see precomputeToolSerialization),
 	// so per-request logging/marshal reuse the bytes and the manager mutex isn't
@@ -741,7 +792,7 @@ func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, 
 	}
 	if clientState.ConnGeneration != connGeneration {
 		m.mu.Unlock()
-		m.logger.Debug("%s Skipping tool write-back for %s: connection was replaced during discovery", MCPLogPrefix, clientID)
+		m.logger.Debug("%s Skipping tool write-back for %s: the connection or the client's credentials were replaced during discovery", MCPLogPrefix, clientID)
 		return false
 	}
 	installed := &schemas.MCPDiscovery{
@@ -1017,25 +1068,25 @@ func (m *MCPManager) RefreshClientTools(ctx context.Context, clientID string) (i
 //
 // AddClient connects the MCP client with this ID, whose configuration it reads from the Account,
 // using the provided context for request-scoped connect hooks. Existing transport lifetimes still
-// use the manager context so persistent MCP connections are not tied to the caller.
+// use the manager context so persistent MCP connections are not tied to the caller. A dial that
+// fails keeps the client, unstable with the failure recorded, and a connection checker recovers it
+// (see keepAfterFailedDial); the dial's error is returned.
 func (m *MCPManager) AddClient(requestCtx context.Context, id string) error {
 	config := m.config(id)
 	if config == nil {
 		return fmt.Errorf("mcp client %s is not configured in the account: %w", id, schemas.ErrMCPClientNotFound)
 	}
-	_, err := m.addClient(requestCtx, config, false)
+	_, err := m.addClient(requestCtx, config)
 	return err
 }
 
-// addClient is AddClient. With keepOnDialFailure, as the boot dial asks, a
-// failed dial keeps the client instead of removing it (see
-// keepAfterFailedBootDial). dialed reports whether the dial was reached, so a
-// caller can tell a failed dial from a client refused before it.
-func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPClientConfig, keepOnDialFailure bool) (dialed bool, retErr error) {
+// addClient is AddClient. dialed reports whether the dial was reached, so a caller can tell a
+// failed dial, whose client is kept, from a client refused before it, which is not added.
+func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPClientConfig) (dialed bool, retErr error) {
 	if requestCtx == nil {
 		requestCtx = m.ctx
 	}
-	if err := validateMCPClientConfig(config); err != nil {
+	if err := ValidateClientConfig(config); err != nil {
 		return false, fmt.Errorf("invalid MCP client configuration: %w", err)
 	}
 	// Make a copy of the config to use after unlocking
@@ -1052,6 +1103,10 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	}
 
 	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return false, m.ctx.Err()
+	}
 
 	if _, ok := m.clientMap[config.ID]; ok {
 		m.mu.Unlock()
@@ -1067,27 +1122,11 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 			dialed:              config,
 			pendingVerification: config.PendingVerification,
 		}
-		// Persisted tools for per-user auth types survive restarts in the client's record.
-		if m.credStore.RequiresPerCallConnection(config) && len(config.DiscoveredTools) > 0 {
-			restored := make(map[string]schemas.ChatTool, len(config.DiscoveredTools))
-			for toolName, tool := range config.DiscoveredTools {
-				_ = tool.EnsureSerialized() // cache serialized JSON at the source (see precomputeToolSerialization)
-				restored[toolName] = tool
-			}
-			// Zero DiscoveredAt: restored from persisted config, not a fresh
-			// upstream answer. What was persisted with the tools comes back
-			// with them.
-			m.discoveryStore.SetDiscovery(m.ctx, config, &schemas.MCPDiscovery{
-				Tools:             restored,
-				Instructions:      config.DiscoveredInstructions,
-				Resources:         config.DiscoveredResources,
-				ResourceTemplates: config.DiscoveredResourceTemplates,
-				Prompts:           config.DiscoveredPrompts,
-			})
-			if config.ConnectionString != nil {
-				url := config.ConnectionString.GetValue()
-				clientState.ConnectionInfo.ConnectionURL = &url
-			}
+		// A per-call client whose tools the discovery store holds shows its URL while disabled,
+		// still with no connection and no workers.
+		if m.credStore.RequiresPerCallConnection(config) && len(m.installedDiscovery(config).GetTools()) > 0 && config.ConnectionString != nil {
+			url := config.ConnectionString.GetValue()
+			clientState.ConnectionInfo.ConnectionURL = &url
 		}
 		m.clientMap[config.ID] = clientState
 		m.mu.Unlock()
@@ -1120,7 +1159,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	if !ok {
 		delete(m.clientMap, config.ID)
 		m.mu.Unlock()
-		return false, fmt.Errorf("client %s: conflicting operation already in progress", config.Name)
+		return false, fmt.Errorf("mcp client %s: %w", config.Name, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 
@@ -1159,46 +1198,18 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 				url := config.ConnectionString.GetValue()
 				client.ConnectionInfo.ConnectionURL = &url
 			}
-			// Restore discovered tools from config (persisted in DB across restarts).
-			// Applies to every per-call-connection auth type — currently per-user
-			// OAuth and per-user headers — since both populate DiscoveredTools at
-			// admin-test time and never hold a persistent client.Conn.
-			var restored map[string]schemas.ChatTool
-			if len(config.DiscoveredTools) > 0 {
-				restored = make(map[string]schemas.ChatTool, len(config.DiscoveredTools))
-				for toolName, tool := range config.DiscoveredTools {
-					_ = tool.EnsureSerialized() // cache serialized JSON at the source (see precomputeToolSerialization)
-					restored[toolName] = tool
-				}
-				markClientHealthy(client)
-				m.logger.Debug("%s Per-user (%s) MCP client '%s' restored with %d tools", MCPLogPrefix, config.AuthType, config.Name, len(config.DiscoveredTools))
-			} else {
-				// No dedicated "pending tools" state: Healthy + an empty
-				// discovery already says "no tools discovered yet" on its own —
-				// nothing downstream (execution gating, GetToolPerClient)
-				// ever treated the two differently.
-				markClientHealthy(client)
-				m.logger.Debug("%s Per-user (%s) MCP client '%s' registered (connection deferred to runtime)", MCPLogPrefix, config.AuthType, config.Name)
-			}
-			// The instructions, resources and prompts are restored for the same reason the tools
-			// are, even when there are no tools: a per-call client holds no connection to re-run
-			// initialize against. Zero DiscoveredAt: restored, not freshly discovered. The change
-			// hash is seeded from what was restored (restoring is not a change), so an identical
-			// rediscovery no-ops; nothing saved leaves it empty, so the first discovery persists.
-			if len(restored) > 0 || config.DiscoveredInstructions != "" || len(config.DiscoveredResources) > 0 ||
-				len(config.DiscoveredResourceTemplates) > 0 || len(config.DiscoveredPrompts) > 0 {
-				m.discoveryStore.SetDiscovery(m.ctx, config, &schemas.MCPDiscovery{
-					Tools:             restored,
-					Instructions:      config.DiscoveredInstructions,
-					Resources:         config.DiscoveredResources,
-					ResourceTemplates: config.DiscoveredResourceTemplates,
-					Prompts:           config.DiscoveredPrompts,
-				})
-				client.LastDiscoveryHash = computeDiscoveryHash(m.installedDiscovery(config))
-			} else if installed := m.installedDiscovery(config); len(installed.GetTools()) > 0 || installed.GetInstructions() != "" {
-				// The discovery store already holds what the row saved (a store can fill itself from
-				// the rows when the client's configuration carries no tools): seeded from it, as from
-				// a restore.
+			// No dedicated "pending tools" state: Healthy + an empty
+			// discovery already says "no tools discovered yet" on its own;
+			// nothing downstream (execution gating, GetToolPerClient)
+			// ever treated the two differently. What a per-call client
+			// discovered before a restart reaches it through the discovery
+			// store, which is filled before the client is added.
+			markClientHealthy(client)
+			m.logger.Debug("%s Per-user (%s) MCP client '%s' registered (connection deferred to runtime)", MCPLogPrefix, config.AuthType, config.Name)
+			// The change hash is seeded from what the store already holds (installing a saved
+			// discovery is not a change), so an identical rediscovery no-ops; a store holding
+			// nothing for the client leaves it empty, so the first discovery is stored.
+			if installed := m.installedDiscovery(config); !installed.IsEmpty() {
 				client.LastDiscoveryHash = computeDiscoveryHash(installed)
 			}
 		}
@@ -1220,12 +1231,15 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 		// A failure does not fail the add: it is recorded as the client's
 		// state, and the checker started below retries it. Tools the
 		// discovery store already holds count as restored.
-		if len(config.DiscoveredTools) == 0 && len(m.installedDiscovery(config).GetTools()) == 0 {
+		if len(m.installedDiscovery(config).GetTools()) == 0 {
 			if discovery, discErr := m.performAdminToolDiscovery(requestCtx, config, 0); discErr != nil {
 				m.recordFailedFirstDiscovery(config.ID, config.Name, discErr)
 			} else {
 				m.SetClientDiscovery(config.ID, discovery)
 			}
+		}
+		if m.ctx.Err() != nil {
+			return false, m.ctx.Err()
 		}
 		// Start the connection checker so this client's tools stay current
 		// going forward. Released BEFORE this, mirroring connectToMCPClient's
@@ -1237,15 +1251,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 
 	// Connect using the copied config
 	if err := m.connectToMCPClient(requestCtx, configCopy); err != nil {
-		if keepOnDialFailure {
-			m.keepAfterFailedBootDial(configCopy, placeholder)
-			return true, err
-		}
-		// Clean up the failed entry — this is a user-initiated action (UI/API),
-		// so surface the error cleanly rather than retaining a ghost entry.
-		m.mu.Lock()
-		delete(m.clientMap, config.ID)
-		m.mu.Unlock()
+		m.keepAfterFailedDial(configCopy, placeholder)
 		// Returned as is: the caller says the connect failed, and repeating it
 		// here is how create errors came to read "failed to connect" three times.
 		return true, err
@@ -1254,12 +1260,12 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	return true, nil
 }
 
-// keepAfterFailedBootDial keeps a boot client whose dial failed: the entry the
-// failed dial left unstable, with its failure recorded, gets a checker that
-// recovers it. Nothing is kept once entry is no longer the client's: the API
-// serves while the boot dial runs, and recovering a client an admin removed
-// meanwhile would bring it back.
-func (m *MCPManager) keepAfterFailedBootDial(config *schemas.MCPClientConfig, entry *clientConn) {
+// keepAfterFailedDial keeps a client whose first dial failed, at boot as after a write: the entry
+// the failed dial left unstable, with its failure recorded and no tools, gets a checker that
+// recovers it, so a client saved while its upstream is down connects once the upstream is back.
+// Nothing is kept once entry is no longer the client's: recovering a client removed meanwhile would
+// bring it back.
+func (m *MCPManager) keepAfterFailedDial(config *schemas.MCPClientConfig, entry *clientConn) {
 	m.mu.RLock()
 	current := m.clientMap[config.ID]
 	m.mu.RUnlock()
@@ -1298,21 +1304,68 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		if tlsClient != nil {
 			opts = append(opts, transport.WithHTTPClient(tlsClient))
 		}
-		sseTransport, err := transport.NewSSE(url, opts...)
+		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
 		}
-		return sseTransport, nil
+		return signerSafeTransport(config, sseTransport), nil
 	}
 	opts := []transport.StreamableHTTPCOption{transport.WithHTTPHeaders(headers)}
 	if tlsClient != nil {
 		opts = append(opts, transport.WithHTTPBasicClient(tlsClient))
 	}
-	httpTransport, err := transport.NewStreamableHTTP(url, opts...)
+	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
 	}
-	return httpTransport, nil
+	return signerSafeTransport(config, httpTransport), nil
+}
+
+// VerifyClient checks that the client config describes connects, as a build of it would, and keeps
+// no connection: it dials the upstream with the credential the client would connect with, through
+// the connect plugin gate, initializes, lists what the server offers, closes the connection and
+// returns what it discovered. It checks a shared HTTP or SSE client, sticky or per call. A stdio
+// client is neither started nor passed through the gate: only its configured command is looked up
+// on PATH (see stdioCommandError), and nil discovery is returned for it. It answers nil, nil for a client it cannot check without building it or that a
+// build would not dial: an in-process or OpenAPI client (nothing is dialed until a tool is called),
+// a disabled client, a client waiting for its admin step, and a client whose callers bring their
+// own credential (its admin step checks it). A client_credentials token it
+// mints is cached under the credentials it was minted with, the token a build of the same record
+// uses. An aws_sigv4 signer refusal (a message endpoint on another origin, a redirect) stays behind
+// the error it returns, as a connect's does (connectGateFailure).
+func (m *MCPManager) VerifyClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	if err := ValidateClientConfig(config); err != nil {
+		return nil, fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	if config.Disabled || awaitsAdminVerification(config) || config.AuthType.IsPerUser() {
+		return nil, nil
+	}
+	if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+		return nil, stdioCommandError(config)
+	}
+	if config.ConnectionType != schemas.MCPConnectionTypeHTTP && config.ConnectionType != schemas.MCPConnectionTypeSSE {
+		return nil, nil
+	}
+	authHeaders, err := m.credStore.ConnectionHeaders(schemas.NewBifrostContext(ctx, schemas.NoDeadline), config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve the client's credential: %w", err)
+	}
+	headers := make(map[string]string, len(authHeaders))
+	for k := range authHeaders {
+		headers[k] = authHeaders.Get(k)
+	}
+	return m.verifyHeadersConnection(ctx, config, headers, 0, true)
+}
+
+// stdioCommandError reports, without starting the process or running any hook, whether a stdio
+// client's configured command resolves on this process's PATH, as starting it resolves it. A
+// failure wraps schemas.ErrMCPStdioCommandUnavailable. The environment variables the client lists
+// are checked when its process is started, not here.
+func stdioCommandError(config *schemas.MCPClientConfig) error {
+	if _, err := exec.LookPath(config.StdioConfig.Command); err != nil {
+		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
+	}
+	return nil
 }
 
 // VerifyPerUserOAuthConnection creates a temporary MCP connection using the
@@ -1407,7 +1460,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1509,11 +1562,14 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 //   - map[string]schemas.ChatTool: discovered tools keyed by prefixed name
 //   - error: any error during verification
 func (m *MCPManager) VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string) (*schemas.MCPDiscovery, error) {
-	return m.verifyHeadersConnection(ctx, config, userHeaders, 0)
+	return m.verifyHeadersConnection(ctx, config, userHeaders, 0, false)
 }
 
 // verifyHeadersConnection is VerifyHeadersConnection; eachList as in verifyPerUserOAuthConnection.
-func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string, eachList time.Duration) (*schemas.MCPDiscovery, error) {
+// keepSignerRefusal keeps an aws_sigv4 signer refusal behind a failed gate's error, as
+// connectGateFailure does for a connect, for the check a client gets before it is saved; the
+// per-user and discovery callers get the gate's text alone, which their retry classifiers read.
+func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string, eachList time.Duration, keepSignerRefusal bool) (*schemas.MCPDiscovery, error) {
 	if config.ConnectionString == nil || config.ConnectionString.GetValue() == "" {
 		return nil, fmt.Errorf("connection URL is required for per-user headers verification")
 	}
@@ -1593,7 +1649,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1635,6 +1691,9 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 	})
 
 	if gateErr != nil {
+		if keepSignerRefusal {
+			return nil, fmt.Errorf("failed to verify MCP connection: %w", connectGateFailure(gateErr))
+		}
 		return nil, fmt.Errorf("failed to verify MCP connection: %s", gateErr.GetErrorString())
 	}
 	if tempClient == nil {
@@ -1674,11 +1733,34 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 //     real tool call would (see each resolver's AdminConnectionHeaders —
 //     there is no separate "admin" concept for these types).
 func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *schemas.MCPClientConfig, eachList time.Duration) (*schemas.MCPDiscovery, error) {
-	headers, err := m.credStore.AdminConnectionHeaders(ctx, config)
-	if err != nil {
+	// Discovery also serves caller-owned requests; either owner must be able
+	// to cancel the temporary connection without canceling the other context.
+	if err := m.ctx.Err(); err != nil {
+		return nil, err
+	}
+	discoveryCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	ctx = discoveryCtx
+	// last_user_credential: a stand-in sign-in the MCP server rejects is followed by the one before it.
+	var discovery *schemas.MCPDiscovery
+	tried := false
+	err := m.credStore.TryAdminConnectionHeaders(ctx, config, func(headers http.Header) (bool, error) {
+		tried = true
+		var discErr error
+		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList)
+		return discErr != nil && isAuthFailureErrorText(discErr.Error()), discErr
+	})
+	if err != nil && !tried {
 		return nil, fmt.Errorf("failed to resolve admin credential: %w", err)
 	}
-	return m.discoverWithHeaders(ctx, config, headers, eachList)
+	if err != nil {
+		return nil, err
+	}
+	return discovery, nil
 }
 
 // discoverWithHeaders runs the one-shot connect-discover-close cycle with a
@@ -1692,22 +1774,23 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 		authType = schemas.MCPAuthTypeHeaders
 	}
 	switch authType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
-		// All three resolve to a bearer credential (the retained bootstrap
-		// token, a client-credentials token for token exchange, or the
-		// shared oauth token), so they share the bearer-based one-shot
-		// verification path.
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials:
+		// All resolve to a bearer credential (the retained bootstrap token,
+		// a client-credentials token for token exchange, the shared oauth
+		// token, or a client_credentials grant token), so they share the
+		// bearer-based one-shot verification path.
 		accessToken := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 		if accessToken == "" {
 			return nil, fmt.Errorf("admin credential resolved no access token")
 		}
 		return m.verifyPerUserOAuthConnection(ctx, config, accessToken, eachList)
-	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone:
+	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
+		// aws_sigv4 resolves no headers: the HTTP client signs each request.
 		userHeaders := make(map[string]string, len(headers))
 		for k := range headers {
 			userHeaders[k] = headers.Get(k)
 		}
-		return m.verifyHeadersConnection(ctx, config, userHeaders, eachList)
+		return m.verifyHeadersConnection(ctx, config, userHeaders, eachList, false)
 	default:
 		return nil, fmt.Errorf("admin tool discovery not supported for auth_type %q", authType)
 	}
@@ -1716,6 +1799,9 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 // SetClientDiscovery installs a discovery discovered outside client creation: per-user verification,
 // per-call discovery, or a cluster peer's stored result. A client that was in pending_verification
 // also gets its connection checker started here.
+//
+// On a per-call client the install also moves ConnGeneration, so a check or refresh that began
+// before it drops its tools and state instead of writing them over this discovery.
 func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPDiscovery) {
 	if discovery == nil {
 		discovery = &schemas.MCPDiscovery{}
@@ -1757,6 +1843,15 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 	// this process must stop reading the client as unverified too, even before
 	// the row is loaded again. The discovery itself is the discovery store's.
 	client.pendingVerification = false
+	// A per-call client is checked and refreshed with whatever credential was
+	// current when that check began. This discovery supersedes any such check
+	// still in flight, so the generation moves and the check's tools and state
+	// are dropped when it finishes. A sticky client keeps its generation,
+	// connected or not: it identifies the connection to the writers bound to
+	// it, and only a dial or a teardown moves it.
+	if client.Conn == nil && m.credStore.RequiresPerCallConnection(config) {
+		client.ConnGeneration++
+	}
 	markClientHealthy(client)
 	m.logger.Debug("%s Set %d tools on client '%s'", MCPLogPrefix, len(tools), client.Name)
 	fire := m.discoveryChanged(client, clientID)
@@ -1782,6 +1877,33 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 	if current != nil {
 		m.startPerCallChecker(current)
 	}
+}
+
+// ReloadClient makes the client with this ID follow the record the Account serves for it, once the
+// caller changed that record: a client the manager does not hold yet is added and connected
+// (AddClient, which keeps it with a connection checker when its dial fails), a held one is edited (UpdateClient: its connection is kept when nothing it dials with
+// changed and redialed when something did), and a held one the Account no longer serves is removed.
+// The removal reads the Account again under the manager's lock, so a client that another reload
+// added for a record created meanwhile is kept. Adding and editing both run ValidateClientConfig on
+// the record first, so a record it refuses leaves a held client as it was and its error is
+// returned. A client neither held nor served is left alone.
+func (m *MCPManager) ReloadClient(ctx context.Context, id string) error {
+	if m.config(id) == nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, held := m.clientMap[id]; !held || m.config(id) != nil {
+			return nil
+		}
+		m.pendingRenegotiation.Delete(id)
+		return m.removeClientUnsafe(id)
+	}
+	m.mu.RLock()
+	_, held := m.clientMap[id]
+	m.mu.RUnlock()
+	if held {
+		return m.UpdateClient(id)
+	}
+	return m.AddClient(ctx, id)
 }
 
 // RemoveClient removes an MCP client from the manager.
@@ -2052,8 +2174,8 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 	}
 	m.mu.Unlock()
 	if err := m.connectToMCPClient(m.ctx, configCopy); err != nil {
-		// The connection failed, but the enable itself stands: the caller keeps
-		// its persisted disabled=false (see ErrMCPEnableConnectFailed).
+		// The connection failed, but the enable itself stands (see
+		// errMCPEnableConnectFailed).
 		//
 		// The client stays Unstable, as the failed dial left it, and the
 		// checker started below redials it on the unstable interval, so it
@@ -2089,11 +2211,10 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 			m.checkerManager.StartChecking(checker)
 		}
 
-		// %w twice: callers match ErrMCPEnableConnectFailed to decide whether
-		// to keep the persisted disabled=false (they must), while the
+		// %w twice: the enable is marked as one that stands, while the
 		// underlying dial error stays readable so the admin sees why it
 		// failed rather than a bare "enable failed".
-		return fmt.Errorf("%w for '%s': %w", ErrMCPEnableConnectFailed, configCopy.Name, err)
+		return fmt.Errorf("%w for '%s': %w", errMCPEnableConnectFailed, configCopy.Name, err)
 	}
 
 	m.logger.Debug("%s MCP client '%s' enabled successfully", MCPLogPrefix, configCopy.Name)
@@ -2111,33 +2232,20 @@ func (m *MCPManager) RequiresPerCallConnection(config *schemas.MCPClientConfig) 
 	return m.credStore.RequiresPerCallConnection(config)
 }
 
-// ErrMCPSharedConnectFailedAfterUpdate signals that UpdateClient's own field
-// update already committed (the client's entry now reflects the new record,
-// with no rollback path) before the needs_session_stickiness
-// per-call->sticky dial was attempted and failed. Callers that persist config
-// to a store before calling UpdateClient (see the HTTP update handler) must
-// not roll back that persisted row on this specific error — doing so would
-// diverge the DB (old value) from the runtime (new value, parked Unstable
-// with a checker already retrying the connection) until a restart re-reads
-// the DB and silently discards the change. Wrapped via %w so errors.Is still
-// finds it under the caller-facing message.
-var ErrMCPSharedConnectFailedAfterUpdate = errors.New("mcp client fields updated, but establishing the shared connection failed")
+// errMCPSharedConnectFailedAfterUpdate marks an UpdateClient whose field update
+// already took effect (the client's entry holds the new record) before the
+// connection the new record needs failed: the client is parked Unstable with a
+// checker retrying it, so the update stands and only the connection is late.
+// Wrapped via %w so errors.Is still finds it under the caller-facing message.
+var errMCPSharedConnectFailedAfterUpdate = errors.New("mcp client fields updated, but establishing the shared connection failed")
 
-// ErrMCPEnableConnectFailed signals that EnableClient already un-disabled the
-// client (its entry is no longer Disabled and a connection checker is
-// retrying) before its first dial failed. The client is left Unstable, its
-// checker redialling it, except for a dead OAuth2 credential, which keeps the
-// more specific NeedsReauth. Callers that persist disabled=false to a store before
-// calling EnableClient (see the HTTP update handler) must NOT roll that row
-// back on this specific error: the client is genuinely enabled and retrying in
-// the background, so a rolled-back row would say disabled while the runtime
-// keeps reconnecting, and a restart would then silently re-disable a client
-// the admin turned on.
-// The failure is reported to the caller either way — it just isn't a reason
-// to undo the enable. Mirrors ErrMCPSharedConnectFailedAfterUpdate's contract
-// for the update path. Wrapped via %w so errors.Is finds it under the
-// caller-facing message.
-var ErrMCPEnableConnectFailed = errors.New("mcp client enabled, but establishing its connection failed")
+// errMCPEnableConnectFailed marks an EnableClient that already un-disabled the
+// client (its entry is no longer Disabled and a connection checker is retrying)
+// before its first dial failed. The client is left Unstable, its checker
+// redialling it, except for a dead OAuth2 credential, which keeps the more
+// specific NeedsReauth: the enable stands and only the connection is late.
+// Wrapped via %w so errors.Is finds it under the caller-facing message.
+var errMCPEnableConnectFailed = errors.New("mcp client enabled, but establishing its connection failed")
 
 // rebindToolsToClientName returns a copy of tools keyed, and named, under
 // clientName: a tool is addressed as "<client>-<tool>" in both its map key and
@@ -2186,7 +2294,7 @@ func rebindName(name, clientName string) string {
 // method.
 //
 // A client being enabled whose dial fails stays enabled, with a checker retrying,
-// and ErrMCPEnableConnectFailed is returned (see it).
+// and an error saying so is returned.
 //
 // Parameters:
 //   - id: ID of the client to edit
@@ -2196,7 +2304,7 @@ func rebindName(name, clientName string) string {
 func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return fmt.Errorf("reconnect or connection credential update already in progress for MCP client %s", id)
+		return fmt.Errorf("mcp client %s: %w", id, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 
@@ -2225,11 +2333,14 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		}
 		oldConfig := client.dialed
 
-		if err := ValidateMCPClientName(newConfig.Name); err != nil {
+		// The record is held to the check AddClient runs, before anything changes.
+		if err := ValidateClientConfig(newConfig); err != nil {
 			return fmt.Errorf("invalid MCP client configuration: %w", err)
 		}
-		if err := validateMCPTLSConfig(newConfig); err != nil {
-			return fmt.Errorf("invalid MCP client configuration: %w", err)
+		// The signing block and headers are checked as at create, so an update cannot
+		// sign for a service outside the allowlist.
+		if err := validateAWSSigV4Update(newConfig); err != nil {
+			return err
 		}
 
 		// A client is created with these and keeps them: a record that changed one is refused.
@@ -2264,10 +2375,6 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// regardless of the field, e.g. per-user, never show a transition here).
 		wasPerCall := m.credStore.RequiresPerCallConnection(oldConfig)
 
-		// Held to AddClient's rule.
-		if err := ValidatePerUserDiscovery(newConfig); err != nil {
-			return fmt.Errorf("invalid MCP client configuration: %w", err)
-		}
 		// Turning per_user_discovery on or off clears the stored tools and resets the record of
 		// the admin step along with it.
 		wasPerUserDiscovery := perUserDiscoveryOn(oldConfig)
@@ -2278,12 +2385,9 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// shape as the per-call -> sticky transition below). Synthesized tool
 		// names are shortened to fit beside the client name, so a rename rebuilds
 		// too. The resolver and guarded HTTP client handed to the factory are
-		// built from the headers, extras allow-list, per-user keys and TLS
-		// settings at connect time, so an edit to any of them is also a rebuild.
+		// built from the headers, extras allow-list, per-user keys, TLS settings
+		// and aws_sigv4 block at connect time, so an edit to any of them is also a rebuild.
 		if oldConfig.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
-			if err := validateOpenAPIClientConfig(newConfig); err != nil {
-				return fmt.Errorf("invalid MCP client configuration: %w", err)
-			}
 			if openAPIConfigChanged(oldConfig.OpenAPIConfig, newConfig.OpenAPIConfig) || newConfig.Name != oldConfig.Name ||
 				openAPIConnectionInputsChanged(oldConfig, newConfig) {
 				rebuildOpenAPI = true
@@ -2463,7 +2567,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// refuses it); EnableClient builds from the stored config instead.
 		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
 			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
-			return fmt.Errorf("client updated, but rebuilding the OpenAPI server from the new configuration failed: %w: %w", ErrMCPSharedConnectFailedAfterUpdate, connErr)
+			return fmt.Errorf("client updated, but rebuilding the OpenAPI server from the new configuration failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' rebuilt its OpenAPI-synthesized server after a configuration change", MCPLogPrefix, clientName)
 		m.mu.RLock()
@@ -2481,7 +2585,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		m.pendingRenegotiation.Store(id, struct{}{})
 		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
 			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
-			return fmt.Errorf("client updated, but reconnecting at the new max protocol version failed: %w: %w", ErrMCPSharedConnectFailedAfterUpdate, connErr)
+			return fmt.Errorf("client updated, but reconnecting at the new max protocol version failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' reconnected after its max protocol version changed", MCPLogPrefix, clientName)
 	}
@@ -2495,7 +2599,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// one explicitly, same as EnableClient does.
 		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
 			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
-			return fmt.Errorf("client updated, but establishing the shared connection for needs_session_stickiness=true failed: %w: %w", ErrMCPSharedConnectFailedAfterUpdate, connErr)
+			return fmt.Errorf("client updated, but establishing the shared connection for needs_session_stickiness=true failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' switched to a shared connection (needs_session_stickiness=true): established it now", MCPLogPrefix, clientName)
 	}
@@ -2514,7 +2618,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 func (m *MCPManager) rebuildOpenAPIClient(ctx context.Context, clientID string) (n int, retErr error) {
 	finish, ok := m.beginExclusiveClientOp(clientID)
 	if !ok {
-		return 0, fmt.Errorf("another operation is already in progress for mcp client %s, try again once it completes", clientID)
+		return 0, fmt.Errorf("mcp client %s: %w", clientID, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 	m.mu.RLock()
@@ -2619,7 +2723,7 @@ func openAPIConfigChanged(oldCfg, newCfg *schemas.MCPOpenAPIConfig) bool {
 // openAPIConnectionInputsChanged reports whether an edit touched a client field
 // that createOpenAPIConnection bakes into the synthesized server outside
 // openapi_config: static headers, the extras allow-list, per-user header keys,
-// TLS settings and the public-target restriction on its HTTP client.
+// TLS settings, the public-target restriction and the aws_sigv4 block on its HTTP client.
 func openAPIConnectionInputsChanged(oldCfg, newCfg *schemas.MCPClientConfig) bool {
 	if oldCfg.RequirePublicTarget != newCfg.RequirePublicTarget {
 		return true
@@ -2642,7 +2746,25 @@ func openAPIConnectionInputsChanged(oldCfg, newCfg *schemas.MCPClientConfig) boo
 	if oldCfg.TLSConfig != nil && (oldCfg.TLSConfig.InsecureSkipVerify != newCfg.TLSConfig.InsecureSkipVerify || !oldCfg.TLSConfig.CACertPEM.Equals(newCfg.TLSConfig.CACertPEM)) {
 		return true
 	}
-	return false
+	// The guarded HTTP client signs with the block it was built from.
+	return !oldCfg.AWSSigV4.Equal(newCfg.AWSSigV4)
+}
+
+// validateAWSSigV4Update checks the signing block and headers of an aws_sigv4 client's
+// updated record as AddClient does, so an update cannot drop the block, sign for a
+// service outside the allowlist, or configure a header the signer sets. Other auth
+// types pass.
+func validateAWSSigV4Update(config *schemas.MCPClientConfig) error {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	if err := config.AWSSigV4.Validate(); err != nil {
+		return fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	if err := schemas.CheckAWSSigV4Headers(config.Headers, config.AllowedExtraHeaders); err != nil {
+		return fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	return nil
 }
 
 func derefString(s *string) string {
@@ -2676,7 +2798,7 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 	// restores the record it was built from.
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return errReconnectInProgress
+		return ErrMCPClientBusy
 	}
 	defer func() { finish(retErr) }()
 
@@ -2690,6 +2812,10 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 	if newConfig == nil {
 		m.mu.RUnlock()
 		return fmt.Errorf("client %s has no configuration in the account; cannot update connection", id)
+	}
+	if err := validateAWSSigV4Update(newConfig); err != nil {
+		m.mu.RUnlock()
+		return err
 	}
 	// Per-call clients have no persistent connection to update — this covers
 	// both genuine per-user auth types (always per-call) and a shared HTTP
@@ -2714,27 +2840,6 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 			if cs, exists := m.clientMap[id]; exists && cs.State == schemas.MCPConnectionStatePendingVerification {
 				cs.dialed = newConfig
 				cs.pendingVerification = newConfig.PendingVerification
-				if len(newConfig.DiscoveredTools) > 0 {
-					// Replace, not merge, mirroring AddClient's own restore:
-					// the persisted DiscoveredTools are the complete set, and
-					// a pending_verification entry holds no tools of its own
-					// worth keeping anyway. Copied into a fresh map so the
-					// store never aliases the config's own map.
-					restored := make(map[string]schemas.ChatTool, len(newConfig.DiscoveredTools))
-					for toolName, tool := range newConfig.DiscoveredTools {
-						_ = tool.EnsureSerialized() // cache serialized JSON at the source (see precomputeToolSerialization)
-						restored[toolName] = tool
-					}
-					// Zero DiscoveredAt: restored, not freshly discovered. What was
-					// persisted with the tools comes back with them.
-					m.discoveryStore.SetDiscovery(m.ctx, newConfig, &schemas.MCPDiscovery{
-						Tools:             restored,
-						Instructions:      newConfig.DiscoveredInstructions,
-						Resources:         newConfig.DiscoveredResources,
-						ResourceTemplates: newConfig.DiscoveredResourceTemplates,
-						Prompts:           newConfig.DiscoveredPrompts,
-					})
-				}
 				markClientHealthy(cs)
 			}
 			m.mu.Unlock()
@@ -2747,7 +2852,7 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 			// healthyInterval, not the fast Unstable one, for an
 			// already-Healthy client). A failure is recorded as the client's
 			// state, and the checker started below retries it.
-			if len(newConfig.DiscoveredTools) == 0 && len(m.installedDiscovery(newConfig).GetTools()) == 0 && !perUserDiscoveryOn(newConfig) {
+			if len(m.installedDiscovery(newConfig).GetTools()) == 0 && !perUserDiscoveryOn(newConfig) {
 				if discovery, discErr := m.performAdminToolDiscovery(m.ctx, newConfig, 0); discErr != nil {
 					m.recordFailedFirstDiscovery(id, newConfig.Name, discErr)
 				} else {
@@ -2799,13 +2904,33 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 		isDisabled := client.State == schemas.MCPConnectionStateDisabled
 		m.mu.RUnlock()
 		switch newConfig.AuthType {
-		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone:
+		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 			if isDisabled {
 				return fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable)
 			}
+			// The credential swap counts as a connection swap: a check or refresh
+			// that captured the generation from the previous record drops its
+			// result instead of installing tools found with the old credentials.
+			// It moves before the discovery, so a result from the old record is
+			// dropped even when this discovery fails.
+			m.mu.Lock()
+			if cs, exists := m.clientMap[id]; exists {
+				cs.ConnGeneration++
+			}
+			m.mu.Unlock()
 			discovery, discErr := m.performAdminToolDiscovery(m.ctx, newConfig, 0)
 			if discErr != nil {
 				return fmt.Errorf("credentials updated but tool discovery with them failed for MCP client %s: %w", newConfig.Name, discErr)
+			}
+			// The signing block is part of the connection, as on the sticky branch: once
+			// discovery with it succeeds the entry records it, and the per-call HTTP
+			// client is rebuilt from it on the next call (perCallConn.builtFrom).
+			if newConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+				m.mu.Lock()
+				if cs, exists := m.clientMap[id]; exists {
+					cs.dialed = newConfig
+				}
+				m.mu.Unlock()
 			}
 			m.SetClientDiscovery(id, discovery)
 			return nil
@@ -3021,6 +3146,10 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	var entry *clientConn
 
 	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return m.ctx.Err()
+	}
 	if existingClient, exists := m.clientMap[config.ID]; exists {
 		// A disabled client is dialed only by an enable, which moves the entry off
 		// Disabled first while it holds the client's exclusive operation. Every
@@ -3108,10 +3237,9 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	var longLivedCancel context.CancelFunc
 
 	if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-		// Create long-lived context for the connection (subprocess lifetime)
-		// Use context.Background() to avoid inheriting deadline from m.ctx
-		// This prevents STDIO/SSE from being limited by HTTP request timeouts
-		longLivedCtx, longLivedCancel = context.WithCancel(context.Background())
+		// Preserve the deadline-free transport lifetime, but let Cleanup cancel
+		// startup even before this candidate has a registered CancelFunc.
+		longLivedCtx, longLivedCancel = context.WithCancel(m.connectionCtx)
 		// dialCtx may stop the dial, never the connection it produced.
 		stopDialCancel := context.AfterFunc(dialCtx, longLivedCancel)
 		defer stopDialCancel()
@@ -3257,7 +3385,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		extInitRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s", config.Name),
 					Version: "1.0.0",
@@ -3328,7 +3456,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		needsReauth := gateErr.Error != nil && errors.Is(gateErr.Error.Error, schemas.ErrOAuth2TokenExpired)
 		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, needsReauth, recordable(errors.New(gateErr.GetErrorString())))
 		// The reason alone: each caller says what failed and for which client.
-		return errors.New(gateErr.GetErrorString())
+		return connectGateFailure(gateErr)
 	}
 
 	tools := make(map[string]schemas.ChatTool)
@@ -3349,6 +3477,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		if listChanges(initResult) {
 			toolChanges = m.newToolChangeListener(config.ID, externalClient)
 		}
+		relayProgress(externalClient)
 		// Retrieve tools from the external server through the list_tools plugin gate.
 		// Use a bounded timeout context to prevent indefinite hangs during tool retrieval.
 		// For STDIO/SSE, ctx is longLivedCtx (no timeout), so we create a separate one here.
@@ -3365,13 +3494,9 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		} else {
 			tools = t
 			m.mu.RLock()
-			previous := *m.installedDiscovery(config) // a copy: the lists below must not land on the stored one
-			if entry.LastDiscoveryHash == "" && (len(config.DiscoveredResources) > 0 || len(config.DiscoveredResourceTemplates) > 0 || len(config.DiscoveredPrompts) > 0) {
-				// Nothing installed since restart: the lists the configuration saved are what a failed
-				// list call keeps. A configuration carrying none leaves the store's, restored from the
-				// client's row.
-				previous.Resources, previous.ResourceTemplates, previous.Prompts = config.DiscoveredResources, config.DiscoveredResourceTemplates, config.DiscoveredPrompts
-			}
+			// A copy: the lists below must not land on the stored one. After a restart the store
+			// holds what the client's row saved, so a failed list call keeps those lists.
+			previous := *m.installedDiscovery(config)
 			m.mu.RUnlock()
 			// Without tools, tools/list never reached the server; its resources and prompts lists did.
 			caps := externalClient.GetServerCapabilities()
@@ -3748,7 +3873,274 @@ func (m *MCPManager) failConnectAttempt(entry *clientConn, config *schemas.MCPCl
 // client's life, must resolve to a public address. The registration-time
 // check in the HTTP handler only sees one DNS answer; this is what holds when
 // the name later resolves somewhere else.
+//
+// An aws_sigv4 client's requests are SigV4-signed on top of all of the above
+// (utils.NewAWSSigV4MCPClient, which also refuses any request outside the
+// connection string's scheme, host and port, a URL a connect hook rewrites
+// included); buildUnsignedTLSHTTPClient is the same client without signing,
+// for fetches that must not carry Bifrost's AWS identity.
 func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
+	httpClient, err := m.buildUnsignedTLSHTTPClient(config)
+	if err != nil || config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return httpClient, err
+	}
+	if config.AWSSigV4 == nil {
+		return nil, misconfiguredError{fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type in client '%s'", config.Name)}
+	}
+	if config.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
+		// An OpenAPI upstream's 401 or 403 is the API's own answer, and its calls go to
+		// the operations' URLs rather than one MCP endpoint.
+		return utils.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
+	}
+	// Every request is pinned to the configured server's origin, so an SSE server
+	// cannot direct a signed message post to another scheme, host or port.
+	signed, err := utils.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
+	if err != nil {
+		return nil, misconfiguredError{fmt.Errorf("%w in client '%s'", err, config.Name)}
+	}
+	return signed, nil
+}
+
+// signerSafeHTTPLogger is the logger option of an aws_sigv4 client's streamable HTTP
+// transport: mcp-go logs errors its background listener meets (a standalone GET that met a
+// redirect) where Bifrost never sees them, so those logs go through signerSafeLogger.
+// Other clients get no option and keep mcp-go's default logger.
+func signerSafeHTTPLogger(config *schemas.MCPClientConfig) []transport.StreamableHTTPCOption {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return []transport.StreamableHTTPCOption{transport.WithHTTPLogger(signerSafeLogger())}
+}
+
+// signerSafeSSELogger is signerSafeHTTPLogger for an SSE transport.
+func signerSafeSSELogger(config *schemas.MCPClientConfig) []transport.ClientOption {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return []transport.ClientOption{transport.WithSSELogger(signerSafeLogger())}
+}
+
+// signerSafeLogger logs through slog.Default's handler, with every error attribute passed
+// through utils.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
+// net/http wrapped it with.
+func signerSafeLogger() *slog.Logger {
+	return slog.New(signerSafeLogHandler{slog.Default().Handler()})
+}
+
+// signerSafeLogHandler is a slog.Handler that strips the signer request URL from error
+// attributes before the wrapped handler sees them.
+type signerSafeLogHandler struct{ slog.Handler }
+
+// Handle passes r on with its error attributes stripped.
+func (h signerSafeLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := slog.NewRecord(r.Time, r.Level, stripSignerURLText(r.Message), r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		clean.AddAttrs(stripSignerAttr(a))
+		return true
+	})
+	return h.Handler.Handle(ctx, clean)
+}
+
+// WithAttrs returns the handler with attrs added, their errors stripped.
+func (h signerSafeLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		clean[i] = stripSignerAttr(a)
+	}
+	return signerSafeLogHandler{h.Handler.WithAttrs(clean)}
+}
+
+// WithGroup returns the handler with the group opened.
+func (h signerSafeLogHandler) WithGroup(name string) slog.Handler {
+	return signerSafeLogHandler{h.Handler.WithGroup(name)}
+}
+
+// stripSignerAttr returns a without a signer request URL: an error value is passed through
+// utils.StripSignerRequestURL, and an error or string whose text still quotes one (an error
+// already formatted, a string attribute) has it removed from the text
+// (stripSignerURLText). A group's attributes are stripped the same way.
+func stripSignerAttr(a slog.Attr) slog.Attr {
+	switch v := a.Value.Resolve(); v.Kind() {
+	case slog.KindString:
+		if text := stripSignerURLText(v.String()); text != v.String() {
+			a.Value = slog.StringValue(text)
+		}
+	case slog.KindGroup:
+		group := v.Group()
+		clean := make([]slog.Attr, len(group))
+		for i, g := range group {
+			clean[i] = stripSignerAttr(g)
+		}
+		a.Value = slog.GroupValue(clean...)
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok {
+			err = utils.StripSignerRequestURL(err)
+			if text := stripSignerURLText(err.Error()); text != err.Error() {
+				a.Value = slog.StringValue(text)
+			} else {
+				a.Value = slog.AnyValue(err)
+			}
+		}
+	}
+	return a
+}
+
+// signerURLDecoration matches the text net/http puts before an error it wraps with the
+// request URL (`Get "https://host/path?query": `) when the error is the aws_sigv4 signer's.
+var signerURLDecoration = regexp.MustCompile(`[A-Z][a-z]+ "[^"]*": (aws_sigv4: )`)
+
+// stripSignerURLText returns s without any request URL quoted before a signer error. It
+// costs one substring search for text with no signer error, and runs only on the log
+// records of aws_sigv4 transports.
+func stripSignerURLText(s string) string {
+	if !strings.Contains(s, "aws_sigv4: ") {
+		return s
+	}
+	return signerURLDecoration.ReplaceAllString(s, "$1")
+}
+
+// connectGateFailure is the error a connect whose gate failed returns: the gate's text
+// alone, except that an aws_sigv4 signer refusal (awsSigV4ConfigRefusal) is kept behind
+// it, so a caller can tell a configuration the signer refuses on every attempt from any
+// other failure. Only the refusal's sentinel is kept, never the rest of the chain, and the
+// text is the same either way.
+func connectGateFailure(gateErr *schemas.BifrostError) error {
+	text := gateErr.GetErrorString()
+	if gateErr.Error != nil {
+		if refusal := awsSigV4ConfigRefusal(gateErr.Error.Error); refusal != nil {
+			return &signerRefusalError{text: text, refusal: refusal}
+		}
+	}
+	return errors.New(text)
+}
+
+// awsSigV4ConfigRefusal returns the sentinel of a request the aws_sigv4 signer refused
+// because of where the configured server led it (a message endpoint on another origin, a
+// redirect) when err carries one, and nil otherwise.
+func awsSigV4ConfigRefusal(err error) error {
+	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+		return utils.ErrAWSSigV4OriginMismatch
+	}
+	if errors.Is(err, utils.ErrAWSSigV4Redirect) {
+		return utils.ErrAWSSigV4Redirect
+	}
+	return nil
+}
+
+// signerRefusalError is a connect gate's text with the aws_sigv4 refusal sentinel behind it.
+type signerRefusalError struct {
+	text    string
+	refusal error
+}
+
+// Error returns the gate's text.
+func (e *signerRefusalError) Error() string { return e.text }
+
+// Unwrap returns the signer's refusal sentinel.
+func (e *signerRefusalError) Unwrap() error { return e.refusal }
+
+// signerSafeTransport returns t, wrapped for an aws_sigv4 client so that an error the
+// signer raises reaches mcp-go without the URL net/http names it with
+// (utils.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
+// to. Other clients get t as it is. The wrapper embeds the transport, so every
+// optional interface mcp-go looks for is kept.
+func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface) transport.Interface {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return t
+	}
+	switch v := t.(type) {
+	case *transport.SSE:
+		signed := &signedSSETransport{SSE: v}
+		v.SetConnectionLostHandler(signed.connectionLost)
+		return signed
+	case *transport.StreamableHTTP:
+		return &signedStreamableHTTPTransport{StreamableHTTP: v}
+	}
+	return t
+}
+
+// signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
+// The signer ends the stream with utils.ErrAWSSigV4OriginMismatch when the server
+// advertises its message endpoint on another origin; a start waiting for that endpoint
+// then fails at once with the refusal instead of waiting until mcp-go's endpoint timeout.
+type signedSSETransport struct {
+	*transport.SSE
+	lost     atomic.Pointer[func(error)]             // the handler SetConnectionLostHandler set
+	starting atomic.Pointer[context.CancelCauseFunc] // cancels the start in flight
+}
+
+// Start starts the stream, reporting a signer error without its URL, and the signer's
+// refusal of the advertised endpoint as utils.ErrAWSSigV4OriginMismatch.
+func (t *signedSSETransport) Start(ctx context.Context) error {
+	// The stream runs under the start's context, so it is cancelled only by a refusal.
+	startCtx, cancel := context.WithCancelCause(ctx)
+	t.starting.Store(&cancel)
+	err := t.SSE.Start(startCtx)
+	t.starting.Store(nil)
+	if err != nil {
+		if cause := context.Cause(startCtx); errors.Is(cause, utils.ErrAWSSigV4OriginMismatch) {
+			return utils.ErrAWSSigV4OriginMismatch
+		}
+	}
+	return utils.StripSignerRequestURL(err)
+}
+
+// connectionLost passes the stream's error on without a signer URL, failing a start in
+// flight when the signer refused the advertised endpoint.
+func (t *signedSSETransport) connectionLost(err error) {
+	err = utils.StripSignerRequestURL(err)
+	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+		if cancel := t.starting.Load(); cancel != nil {
+			(*cancel)(utils.ErrAWSSigV4OriginMismatch)
+		}
+	}
+	if handler := t.lost.Load(); handler != nil {
+		(*handler)(err)
+	}
+}
+
+// SendRequest posts request, reporting a signer error without its URL.
+func (t *signedSSETransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	resp, err := t.SSE.SendRequest(ctx, request)
+	return resp, utils.StripSignerRequestURL(err)
+}
+
+// SendNotification posts notification, reporting a signer error without its URL.
+func (t *signedSSETransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return utils.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
+}
+
+// SetConnectionLostHandler hands handler the stream's errors without a signer URL.
+func (t *signedSSETransport) SetConnectionLostHandler(handler func(error)) {
+	if handler == nil {
+		t.lost.Store(nil)
+		return
+	}
+	t.lost.Store(&handler)
+}
+
+// signedStreamableHTTPTransport is an aws_sigv4 client's streamable HTTP transport; see
+// signerSafeTransport.
+type signedStreamableHTTPTransport struct{ *transport.StreamableHTTP }
+
+// Start starts the transport, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) Start(ctx context.Context) error {
+	return utils.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
+}
+
+// SendRequest posts request, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	resp, err := t.StreamableHTTP.SendRequest(ctx, request)
+	return resp, utils.StripSignerRequestURL(err)
+}
+
+// SendNotification posts notification, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return utils.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
+}
+
+// buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.
+func (m *MCPManager) buildUnsignedTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
 	return m.buildTLSHTTPClientWithProxy(config, network.DefaultProxyFunc(network.ClientPurposeAPI))
 }
 
@@ -4000,7 +4392,7 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 	if listenOn != "" {
 		opts = append(opts, transport.WithContinuousListening())
 	}
-	httpTransport, err := transport.NewStreamableHTTP(url, opts...)
+	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create HTTP transport: %w", err)
 	}
@@ -4009,9 +4401,9 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 		ConnectionURL: &url,
 	}
 	if listenOn != "" {
-		return client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
+		return client.NewClient(signerSafeTransport(config, httpTransport), manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
 	}
-	return client.NewClient(httpTransport, manualInputRoundTrips), connectionInfo, nil
+	return client.NewClient(signerSafeTransport(config, httpTransport), manualInputRoundTrips), connectionInfo, nil
 }
 
 // createSTDIOConnection creates a STDIO-based MCP client connection without holding locks.
@@ -4113,7 +4505,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 	if sseHTTPClient != nil {
 		sseOpts = append(sseOpts, transport.WithHTTPClient(sseHTTPClient))
 	}
-	sseTransport, err := transport.NewSSE(url, sseOpts...)
+	sseTransport, err := transport.NewSSE(url, append(sseOpts, signerSafeSSELogger(config)...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create SSE transport: %w", err)
 	}
@@ -4122,7 +4514,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 		Type:          config.ConnectionType,
 		ConnectionURL: &url,
 	}
-	return client.NewClient(sseTransport), connectionInfo, nil
+	return client.NewClient(signerSafeTransport(config, sseTransport)), connectionInfo, nil
 }
 
 // createInProcessConnection creates an in-process MCP client connection without holding locks.
@@ -4173,10 +4565,18 @@ func (m *MCPManager) createOpenAPIConnection(ctx context.Context, config *schema
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to build HTTP client for OpenAPI upstream: %w", err)
 	}
+	// The spec URL is not the upstream API, so a signing client fetches it unsigned.
+	specClient := httpClient
+	if config.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		if specClient, err = m.buildUnsignedTLSHTTPClient(config); err != nil {
+			return nil, nil, fmt.Errorf("failed to build HTTP client for the OpenAPI spec: %w", err)
+		}
+	}
 	srv, err := factory(ctx, config, schemas.InProcessServerDeps{
-		HTTPClient: httpClient,
-		Headers:    m.openAPIHeaderResolver(config, staticHeaders),
-		Logger:     m.logger,
+		HTTPClient:     httpClient,
+		SpecHTTPClient: specClient,
+		Headers:        m.openAPIHeaderResolver(config, staticHeaders),
+		Logger:         m.logger,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to synthesize MCP server from OpenAPI spec: %w", err)

@@ -3,9 +3,11 @@
 package mcp
 
 import (
+	"context"
 	"sync"
 	"time"
 
+	"github.com/mark3labs/mcp-go/client"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -73,6 +75,14 @@ type CodeModeDependencies struct {
 	// CredentialStore resolves per-call credentials (Bearer tokens, headers)
 	// and signals whether a client requires an ephemeral upstream connection.
 	CredentialStore schemas.MCPCredentialStore
+
+	// RecoverToolCall reacts to a failed upstream tool call the way a direct
+	// tool call does: on a clean auth rejection or a dead session it reconnects
+	// the client and, when the tool is safe to retry, runs retry once on the
+	// fresh connection, with the tool as the reconnected client's discovery
+	// describes it. It returns (recovered, budgetExhausted): whether the retry
+	// succeeded, and whether ctx's deadline ran out during recovery. Optional.
+	RecoverToolCall func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
 }
 
 // DefaultCodeModeConfig returns the default configuration for CodeMode.

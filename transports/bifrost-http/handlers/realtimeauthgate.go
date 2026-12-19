@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"fmt"
+
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/plugins/governance"
 )
@@ -95,4 +97,28 @@ func refuseUnresolvedRealtimeCredential(
 		return nil
 	}
 	return newRealtimeWireBifrostError(401, "invalid_request_error", realtimeUnresolvedCredentialMessage)
+}
+
+// refuseUngrantedRealtimeModel is the third admission question, asked once the per-request
+// pipeline has resolved the request's access and the target provider and model are known: may
+// this access reach them? A key that exists but was not given the model would otherwise select the
+// operator's provider key and open an upstream session (a WebSocket dial or an SDP exchange) that
+// every turn then refuses.
+//
+// It reads governance's own answer (governance.RecordedAccessReaches) and refuses with the status,
+// type and wording governance refuses the turn with, so admission and turns cannot disagree. It
+// settles no limits. Unlike the two questions above it does not follow EnforceAuthOnInference: a
+// presented key that restricts models restricts them on an open deployment too, and a caller with
+// no recorded access is never narrowed here.
+//
+// Returns nil when the connection may proceed.
+func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *schemas.BifrostError {
+	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, provider, model)
+	if !providerAllowed {
+		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyProviderBlocked), fmt.Sprintf("Provider '%s' is not allowed", provider))
+	}
+	if !modelAllowed {
+		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyModelBlocked), fmt.Sprintf("Model '%s' is not allowed", model))
+	}
+	return nil
 }

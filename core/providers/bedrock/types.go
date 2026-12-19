@@ -792,7 +792,8 @@ type BedrockGuardrailTraceDetail struct {
 
 // BedrockCountTokensRequest represents a Bedrock CountTokens API request
 type BedrockCountTokensRequest struct {
-	Input struct {
+	ModelID string `json:"-"` // From URL path
+	Input   struct {
 		Converse    *BedrockConverseRequest             `json:"converse,omitempty"`
 		InvokeModel *BedrockCountTokensInvokeModelInput `json:"invokeModel,omitempty"`
 	} `json:"input"`
@@ -822,6 +823,7 @@ type BedrockInvokeMessagesResponse struct {
 	Model        string                              `json:"model"`
 	StopReason   string                              `json:"stop_reason,omitempty"`
 	StopSequence *string                             `json:"stop_sequence,omitempty"`
+	StopDetails  *schemas.ResponsesStopDetails       `json:"stop_details,omitempty"` // Refusal detail; set only when stop_reason is "refusal"
 	Usage        *BedrockInvokeMessagesUsage         `json:"usage,omitempty"`
 
 	GuardrailAction string          `json:"amazon-bedrock-guardrailAction,omitempty"` // "INTERVENED" or "NONE" when a guardrail applied

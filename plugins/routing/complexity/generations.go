@@ -75,11 +75,6 @@ var ErrGenerationActive = errors.New("generation is currently serving classifica
 // naming scheme.
 var ErrNotAGeneration = errors.New("namespace is not a complexity routing generation")
 
-// ErrClassifierUnavailable is returned when there is no semantic classifier to
-// answer for the vector store at all, so neither success nor failure of an
-// operation on it can be reported honestly.
-var ErrClassifierUnavailable = errors.New("semantic complexity classifier is not available")
-
 // ListGenerations reports every exemplar generation this classifier's store is
 // holding, flagging the one being served.
 //
@@ -97,6 +92,19 @@ func (c *SemanticClassifier) ListGenerations(ctx context.Context) ([]GenerationI
 	}
 	c.mu.Unlock()
 
+	generations, err := ListStoreGenerations(ctx, store)
+	if err != nil {
+		return nil, err
+	}
+	for i := range generations {
+		generations[i].Active = generations[i].Namespace == active
+	}
+	return generations, nil
+}
+
+// ListStoreGenerations reports every exemplar generation a vector store holds, none flagged as
+// served: only a classifier knows which generation it serves. A nil store holds none.
+func ListStoreGenerations(ctx context.Context, store vectorstore.VectorStore) ([]GenerationInfo, error) {
 	if store == nil {
 		return []GenerationInfo{}, nil
 	}
@@ -106,7 +114,7 @@ func (c *SemanticClassifier) ListGenerations(ctx context.Context) ([]GenerationI
 	}
 	generations := make([]GenerationInfo, 0, len(namespaces))
 	for _, namespace := range namespaces {
-		generations = append(generations, GenerationInfo{Namespace: namespace, Active: namespace == active})
+		generations = append(generations, GenerationInfo{Namespace: namespace})
 	}
 	return generations, nil
 }
@@ -174,6 +182,16 @@ func (c *SemanticClassifier) DeleteGeneration(ctx context.Context, namespace str
 		c.mu.Unlock()
 	}()
 
+	return DeleteStoreGeneration(ctx, store, namespace)
+}
+
+// DeleteStoreGeneration removes one generation from a vector store, for a generation no classifier
+// holds. Like DeleteGeneration it refuses a namespace outside the classifiers' naming scheme, since
+// the store is shared with other features. A nil store holds nothing to delete.
+func DeleteStoreGeneration(ctx context.Context, store vectorstore.VectorStore, namespace string) error {
+	if !strings.HasPrefix(namespace, SemanticVectorStoreNamespace+"_") {
+		return fmt.Errorf("%w: %s", ErrNotAGeneration, namespace)
+	}
 	if store == nil {
 		return nil
 	}

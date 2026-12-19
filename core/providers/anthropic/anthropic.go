@@ -1179,6 +1179,9 @@ func HandleAnthropicChatCompletionStreaming(
 		var messageID string
 		var modelName string
 		var finishReason *string
+		// Matched stop sequence and refusal detail from message_delta, set on the final chunk.
+		var stopSequence *string
+		var stopDetails *schemas.ResponsesStopDetails
 
 		usage := &schemas.BifrostLLMUsage{}
 		var promptUsage anthropicStreamPromptUsage
@@ -1353,6 +1356,10 @@ func HandleAnthropicChatCompletionStreaming(
 			if event.Delta != nil && event.Delta.StopReason != nil {
 				mappedReason := ConvertAnthropicFinishReasonToBifrost(*event.Delta.StopReason)
 				finishReason = &mappedReason
+				if *event.Delta.StopReason == AnthropicStopReasonStopSequence {
+					stopSequence = event.Delta.StopSequence
+				}
+				stopDetails = stopDetailsToBifrost(event.Delta.StopDetails)
 
 				// Override finish reason for structured output only when the SO tool
 				// was consumed into content AND no real tool calls were also emitted.
@@ -1430,6 +1437,7 @@ func HandleAnthropicChatCompletionStreaming(
 			schemas.AddStreamConvert(ctx, time.Since(convStart))
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -1480,6 +1488,8 @@ func HandleAnthropicChatCompletionStreaming(
 
 		normalizeUsage()
 		response := providerUtils.CreateBifrostChatCompletionChunkResponse(messageID, usage, finishReason, chunkIndex, modelName, 0)
+		response.Choices[0].StopSequence = stopSequence
+		response.Choices[0].StopDetails = stopDetails
 		if postResponseConverter != nil {
 			response = postResponseConverter(response)
 			if response == nil {
@@ -1902,6 +1912,12 @@ func HandleAnthropicResponsesStream(
 		// a custom provider aliasing Bedrock behaves the same.
 		var invokeGuardrailAction string
 		var invokeGuardrailTrace json.RawMessage
+		// A frame that makes no chunk (message_delta off the Anthropic routes) is held for a later one.
+		// On the Anthropic routes a chunk's raw is echoed to the client as one SSE event, so nothing is
+		// held there.
+		captureRaw := providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse)
+		holdRaw := captureRaw && ctx.Value(schemas.BifrostContextKeyIntegrationType) != "anthropic"
+		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatAnthropicMessagesStreamEvent}
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2026,6 +2042,7 @@ func HandleAnthropicResponsesStream(
 					return
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -2042,6 +2059,7 @@ func HandleAnthropicResponsesStream(
 					break
 				}
 			}
+			rawAttached := false
 			// Handle each response in the slice
 			for i, response := range responses {
 				if response != nil {
@@ -2059,9 +2077,18 @@ func HandleAnthropicResponsesStream(
 					lastChunkTime = time.Now()
 					chunkIndex++
 
-					if providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse) && i == rawIdx {
-						response.ExtraFields.RawResponse = eventData
-						response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+					if captureRaw {
+						switch {
+						case i == rawIdx:
+							response.ExtraFields.RawResponse = eventData
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+							rawAttached = true
+							// The stream's last event takes the held ones ahead of its own.
+							held.Attach(&response.ExtraFields, isLastChunk)
+						case i < rawIdx:
+							// Only responses ahead of this event's own frame take held ones, keeping the record in order.
+							held.Attach(&response.ExtraFields, false)
+						}
 					}
 
 					// Carry safeguard_results (Claude Code auto-mode classifier) so the
@@ -2107,6 +2134,9 @@ func HandleAnthropicResponsesStream(
 					}
 					providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				}
+			}
+			if holdRaw && !rawAttached {
+				held.Hold(eventData)
 			}
 
 		}

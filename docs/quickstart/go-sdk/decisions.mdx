@@ -47,8 +47,10 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 	return &schemas.ProviderConfig{}, nil
 }
 
-// An Account also serves its MCP clients: GetConfiguredMCPClients, GetConfigForMCPClient and
-// GetConfigForMCPClientByName, as in the setup guide (an app with none returns none).
+// An Account also serves its MCP clients (GetConfiguredMCPClients, GetConfigForMCPClient and
+// GetConfigForMCPClientByName), its relays (GetConfiguredRelays and GetConfigForRelay) and its
+// agent registrations (GetConfiguredAgents and GetConfigForAgent), as in the setup guide (an app
+// with none returns none).
 ```
 
 ```go
@@ -144,6 +146,25 @@ func main() {
 | `Questions[].Choices` | Choice only: each choice's value (string or boolean) and description |
 | `Questions[].Levels` | Score only: the ordered levels, each with a label and description |
 | `SafetyIdentifier` | Stable end-user identifier, forwarded to models that accept one |
+
+For Gemini files, set `Processing` on the `schemas.DecisionInputPart` inside a message's `Content.Parts`. Leave it nil for the model defaults.
+
+```go
+part := schemas.DecisionInputPart{
+    Type:     schemas.DecisionInputPartTypeFile,
+    MimeType: schemas.Ptr("application/pdf"),
+    Data:     schemas.DecisionData{File: pdfBytes},
+    Processing: &schemas.DecisionMediaProcessing{
+        PageOptions: &schemas.DecisionPageOptions{
+            StartPage:     schemas.Ptr(1),
+            EndPage:       schemas.Ptr(2),
+            ContentLayers: []string{"page_text"},
+        },
+    },
+}
+```
+
+For audio or video, set `Processing.VideoMetadata` to `&schemas.VideoMetadata{StartOffset: schemas.Ptr("1s"), EndOffset: schemas.Ptr("4s")}`. Only video uses `FPS`. See [the gateway example](/quickstart/gateway/decisions#files) for URL and multipart inputs.
 
 A model that cannot read part of a request (an image or any other non-text part sent to a TypeSafe or custom TypeSafe-based model) rejects that attempt with a 400, so a fallback can serve it. Fallbacks work like every other request type via the `Fallbacks` field.
 

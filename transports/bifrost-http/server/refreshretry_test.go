@@ -28,13 +28,17 @@ import (
 // readFailures fails reads of a database: the next few, or every one while it is set to fail
 // them all.
 type readFailures struct {
-	left atomic.Int32 // reads still to fail; below zero, every read fails
+	left  atomic.Int32 // reads still to fail; below zero, every read fails
+	table string       // when set, only reads of this table fail
 }
 
 // install registers the failures on db's query callbacks.
 func (f *readFailures) install(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:read_failures", func(tx *gorm.DB) {
+		if f.table != "" && tx.Statement.Table != f.table {
+			return
+		}
 		for {
 			left := f.left.Load()
 			if left == 0 {
@@ -69,7 +73,7 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			require.NoError(t, store.CreateVirtualMCP(ctx, def))
 			require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
 			require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
-			_, err := server.ReloadVirtualKey(ctx, "vk-1")
+			err := server.ReloadVirtualKey(ctx, "vk-1")
 			require.NoError(t, err)
 			require.Equal(t, []uint{def.ID}, assignedVirtualMCPs(t, server, gs, "vk-1"))
 
@@ -77,7 +81,7 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			reads := &readFailures{}
 			reads.install(t, store.DB())
 			reads.left.Store(tc.failures)
-			err = server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, false)
+			err = server.RemoveVirtualMCPAssignment(ctx, "vk-1", def.ID)
 			reads.left.Store(0)
 			if tc.failures > 0 {
 				require.NoError(t, err, "the retry reads the key")
@@ -130,6 +134,57 @@ func TestVirtualMCPDefinitionReloadRetriesItsRead(t *testing.T) {
 	}
 }
 
+// TestVirtualKeyReloadRetriesItsModelConfigRead checks that the read of a key's scoped model configs,
+// which a key reload makes after the key's own read and before its refresh, retries a failed read,
+// so a read failing once still brings the edited key into memory, and that when every retry fails
+// the reload returns a saved but not loaded error and memory keeps the previous record.
+func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+	}{
+		{name: "a read failing once is retried", failures: 1},
+		{name: "reads failing past the retries keep the previous record", failures: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := governedServer(t)
+			ctx := context.Background()
+			store := server.Config.ConfigStore
+			storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
+			require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1")}))
+			err := server.ReloadVirtualKey(ctx, "vk-1")
+			require.NoError(t, err)
+			before, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+			require.True(t, ok)
+			row, err := store.GetVirtualKey(ctx, "vk-1")
+			require.NoError(t, err)
+			row.Name = "app-v2"
+			require.NoError(t, store.UpdateVirtualKey(ctx, row))
+
+			reads := &readFailures{table: configstoreTables.TableModelConfig{}.TableName()}
+			reads.install(t, store.DB())
+			reads.left.Store(tc.failures)
+			readCtx := ctx
+			if tc.failures < 0 {
+				readCtx = shortDeadline(t)
+			}
+			err = server.ReloadVirtualKey(readCtx, "vk-1")
+			reads.left.Store(0)
+
+			after, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+			require.True(t, ok)
+			if tc.failures > 0 {
+				require.NoError(t, err, "the retry reads the model configs")
+				require.Equal(t, "app-v2", after.Name, "memory holds the edited key")
+				return
+			}
+			require.Error(t, err)
+			require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
+			require.Same(t, before, after, "memory keeps the previous record")
+		})
+	}
+}
+
 // notVisibleYetStore is a config store whose first reads of a virtual key find no row, as a read
 // that runs before the write is visible to it does.
 type notVisibleYetStore struct {
@@ -157,9 +212,7 @@ func TestReloadVirtualKeyWaitsForARowNotVisibleYet(t *testing.T) {
 	store.missing.Store(1)
 	server.Config.ConfigStore = store
 
-	row, err := server.ReloadVirtualKey(ctx, "vk-1")
-	require.NoError(t, err, "the row is read again until it is visible")
-	require.Equal(t, "vk-1", row.ID)
+	require.NoError(t, server.ReloadVirtualKey(ctx, "vk-1"), "the row is read again until it is visible")
 	require.Equal(t, int32(2), store.reads.Load(), "one read found no row, the next read it")
 	_, ok := gs.GetVirtualKeyByID(ctx, "vk-1")
 	require.True(t, ok, "the key is in memory")
@@ -186,10 +239,10 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
 				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
-				_, err := server.ReloadTeam(ctx, "team-1")
+				err := server.ReloadTeam(ctx, "team-1")
 				require.NoError(t, err)
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}))
-				_, err = server.ReloadVirtualKey(ctx, "vk-1")
+				err = server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			},
 			remove: func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error {
@@ -216,7 +269,7 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualMCP(ctx, def))
 				require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
 				require.NoError(t, server.Config.ConfigStore.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
-				_, err := server.ReloadVirtualKey(ctx, "vk-1")
+				err := server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			},
 			remove: func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error {
@@ -240,9 +293,9 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai"}))
 				require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-openai", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
-				_, err := server.ReloadModelConfig(ctx, "mc-openai")
+				err := server.ReloadModelConfig(ctx, "mc-openai")
 				require.NoError(t, err)
-				_, err = server.ReloadVirtualKey(ctx, "vk-1")
+				err = server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 				client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
 				require.NoError(t, err)
@@ -314,6 +367,63 @@ func (s *servedMCPTools) names() []string {
 	return nil
 }
 
+// TestMCPClientReloadRetriesItsRead checks that the refresh after an MCP client write retries a
+// failed read of the client's row, so a read failing once still brings the edited client into
+// memory, and that when every retry fails the reload returns a saved but not loaded error, which
+// the route answers with its 500, and memory keeps the previous client.
+func TestMCPClientReloadRetriesItsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+	}{
+		{name: "a read failing once is retried", failures: 1},
+		{name: "reads failing past the retries keep the previous record", failures: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
+			upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("found"), nil
+			})
+			ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
+			t.Cleanup(ts.Close)
+
+			server, _ := governedServer(t)
+			client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+			require.NoError(t, err)
+			t.Cleanup(client.Shutdown)
+			server.Client = client
+			server.Config.SetBifrostClient(client)
+			store := server.Config.ConfigStore
+			docs := &schemas.MCPClientConfig{
+				ID: "docs-id", Name: "docs", Description: "first", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
+			}
+			require.NoError(t, store.CreateMCPClientConfig(ctx, docs, nil))
+			require.NoError(t, server.ReloadMCPClient(ctx, docs.ID))
+			row, err := store.GetMCPClientByID(ctx, docs.ID)
+			require.NoError(t, err)
+			row.Description = "second"
+			require.NoError(t, store.UpdateMCPClientConfig(ctx, docs.ID, row))
+
+			reads := &readFailures{table: configstoreTables.TableMCPClient{}.TableName()}
+			reads.install(t, store.DB())
+			reads.left.Store(tc.failures)
+			err = server.ReloadMCPClient(ctx, docs.ID)
+			reads.left.Store(0)
+			live, ok := server.Config.LiveStore.Collections.MCPClients.Get(docs.ID)
+			require.True(t, ok, "the client stays in memory")
+			if tc.failures > 0 {
+				require.NoError(t, err, "the retry reads the client")
+				require.Equal(t, "second", live.Config.Description, "the edited client is in memory")
+				return
+			}
+			require.True(t, lib.IsSavedNotApplied(err), "the failed refresh is saved but not loaded, for the route to answer: %v", err)
+			require.Equal(t, "first", live.Config.Description, "memory keeps the previous client")
+		})
+	}
+}
+
 // TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails checks an MCP
 // client delete whose re-read of the key granting the client fails once the delete commits: the
 // runtime stops serving the client, and the hosted /mcp server drops the client's tools, whatever
@@ -337,13 +447,13 @@ func TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails(t
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs))
-	require.NoError(t, server.Config.AddMCPClient(ctx, docs.ID))
+	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs, nil))
+	require.NoError(t, server.Config.ReloadMCPClient(ctx, docs.ID))
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 	row, err := server.Config.ConfigStore.GetMCPClientByID(ctx, docs.ID)
 	require.NoError(t, err)
 	require.NoError(t, server.Config.ConfigStore.DB().Create(&configstoreTables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-1", MCPClientID: row.ID}).Error)
-	_, err = server.ReloadVirtualKey(ctx, "vk-1")
+	err = server.ReloadVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
 	vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
@@ -385,5 +495,203 @@ func TestServerRefreshesWithoutALiveStoreAreSavedButNotLoaded(t *testing.T) {
 	} {
 		require.Truef(t, lib.IsSavedNotApplied(err), "%s: %v", name, err)
 		require.ErrorIs(t, err, livestore.ErrNoLiveStore, name)
+	}
+}
+
+// preReadStore is a config store whose first reads through one getter find no row, as a read that
+// runs before the write is visible to it does, or fail, as a read the database cannot answer does.
+type preReadStore struct {
+	configstore.ConfigStore
+	method  string       // the getter whose reads find no row or fail
+	missing atomic.Int32 // its reads still to find no row
+	failing atomic.Int32 // its reads still to fail, once none is left to find no row
+	reads   atomic.Int32 // its reads
+}
+
+// errPreReadFailed is the error a failing read returns.
+var errPreReadFailed = errors.New("read failed")
+
+// fault counts a read through method and returns what it finds instead of the row: no row, a
+// failure, or nothing when the read goes through.
+func (s *preReadStore) fault(method string) error {
+	if method != s.method {
+		return nil
+	}
+	s.reads.Add(1)
+	if s.missing.Add(-1) >= 0 {
+		return configstore.ErrNotFound
+	}
+	if s.failing.Add(-1) >= 0 {
+		return errPreReadFailed
+	}
+	return nil
+}
+
+// GetVirtualKey finds no row or fails while the virtual key reads are set to.
+func (s *preReadStore) GetVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+	if err := s.fault("GetVirtualKey"); err != nil {
+		return nil, err
+	}
+	return s.ConfigStore.GetVirtualKey(ctx, id)
+}
+
+// GetModelConfigsByScopeAndScopeIDs finds no row or fails while the scoped model config reads are set to.
+func (s *preReadStore) GetModelConfigsByScopeAndScopeIDs(ctx context.Context, scope string, ids []string, tx ...*gorm.DB) ([]configstoreTables.TableModelConfig, error) {
+	if err := s.fault("GetModelConfigsByScopeAndScopeIDs"); err != nil {
+		return nil, err
+	}
+	return s.ConfigStore.GetModelConfigsByScopeAndScopeIDs(ctx, scope, ids, tx...)
+}
+
+// GetTeam finds no row or fails while the team reads are set to.
+func (s *preReadStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB) (*configstoreTables.TableTeam, error) {
+	if err := s.fault("GetTeam"); err != nil {
+		return nil, err
+	}
+	return s.ConfigStore.GetTeam(ctx, id, tx...)
+}
+
+// GetCustomer finds no row or fails while the customer reads are set to.
+func (s *preReadStore) GetCustomer(ctx context.Context, id string, tx ...*gorm.DB) (*configstoreTables.TableCustomer, error) {
+	if err := s.fault("GetCustomer"); err != nil {
+		return nil, err
+	}
+	return s.ConfigStore.GetCustomer(ctx, id, tx...)
+}
+
+// GetModelConfigByID finds no row or fails while the model config reads are set to.
+func (s *preReadStore) GetModelConfigByID(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+	if err := s.fault("GetModelConfigByID"); err != nil {
+		return nil, err
+	}
+	return s.ConfigStore.GetModelConfigByID(ctx, id)
+}
+
+// TestReloadPreReadsFollowTheirOptions checks that every reload reading its row before its refresh
+// reads it with the retry options it is given: options that wait for a missing row read it again
+// until it is visible, and options that do not wait return the missing row at once as a saved but
+// not loaded error, with memory keeping the previous record; a read that keeps failing is retried as
+// many times as the options say and then returned the same way. Given no options every reload reads
+// with lib.RefreshRetry, which waits for a missing row, so the cases pass options with short waits.
+func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
+	keySeed := func(t *testing.T, server *BifrostHTTPServer) {
+		storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
+		err := server.ReloadVirtualKey(context.Background(), "vk-1")
+		require.NoError(t, err)
+	}
+	keyReload := func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
+		err := server.ReloadVirtualKey(context.Background(), "vk-1", opts...)
+		return err
+	}
+	keyRecord := func(server *BifrostHTTPServer) any {
+		vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+		require.True(t, ok)
+		return vk
+	}
+	for _, tc := range []struct {
+		name   string
+		method string // the getter the reload reads its row through
+		seed   func(t *testing.T, server *BifrostHTTPServer)
+		reload func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error
+		record func(server *BifrostHTTPServer) any // the record memory holds
+	}{
+		{name: "virtual key", method: "GetVirtualKey", seed: keySeed, reload: keyReload, record: keyRecord},
+		{name: "virtual key model configs", method: "GetModelConfigsByScopeAndScopeIDs", seed: keySeed, reload: keyReload, record: keyRecord},
+		{
+			name: "team", method: "GetTeam",
+			seed: func(t *testing.T, server *BifrostHTTPServer) {
+				ctx := context.Background()
+				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
+				err := server.ReloadTeam(ctx, "team-1")
+				require.NoError(t, err)
+			},
+			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
+				err := server.ReloadTeam(context.Background(), "team-1", opts...)
+				return err
+			},
+			record: func(server *BifrostHTTPServer) any {
+				team, ok := server.Config.LiveStore.Collections.Teams.Get("team-1")
+				require.True(t, ok)
+				return team
+			},
+		},
+		{
+			name: "customer", method: "GetCustomer",
+			seed: func(t *testing.T, server *BifrostHTTPServer) {
+				ctx := context.Background()
+				require.NoError(t, server.Config.ConfigStore.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
+				err := server.ReloadCustomer(ctx, "cust-1")
+				require.NoError(t, err)
+			},
+			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
+				err := server.ReloadCustomer(context.Background(), "cust-1", opts...)
+				return err
+			},
+			record: func(server *BifrostHTTPServer) any {
+				customer, ok := server.Config.LiveStore.Collections.Customers.Get("cust-1")
+				require.True(t, ok)
+				return customer
+			},
+		},
+		{
+			name: "model config", method: "GetModelConfigByID",
+			seed: func(t *testing.T, server *BifrostHTTPServer) {
+				ctx := context.Background()
+				require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
+				err := server.ReloadModelConfig(ctx, "mc-1")
+				require.NoError(t, err)
+			},
+			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
+				err := server.ReloadModelConfig(context.Background(), "mc-1", opts...)
+				return err
+			},
+			record: func(server *BifrostHTTPServer) any {
+				mc, ok := server.Config.LiveStore.Collections.ModelConfigs.Get("mc-1")
+				require.True(t, ok)
+				return mc
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("options that wait read the row again", func(t *testing.T) {
+				server, _ := governedServer(t)
+				tc.seed(t, server)
+				store := &preReadStore{ConfigStore: server.Config.ConfigStore, method: tc.method}
+				store.missing.Store(1)
+				server.Config.ConfigStore = store
+
+				require.NoError(t, tc.reload(server, []livestore.RefreshOption{livestore.RetryMissing(1, 0)}), "the row is read again once it is visible")
+				require.Equal(t, int32(2), store.reads.Load(), "one read found no row, the next read it")
+			})
+			t.Run("options that do not wait return the missing row", func(t *testing.T) {
+				server, _ := governedServer(t)
+				tc.seed(t, server)
+				before := tc.record(server)
+				store := &preReadStore{ConfigStore: server.Config.ConfigStore, method: tc.method}
+				store.missing.Store(1)
+				server.Config.ConfigStore = store
+
+				err := tc.reload(server, []livestore.RefreshOption{livestore.RetryErrors(1, 0)})
+				require.Error(t, err)
+				require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
+				require.Equal(t, int32(1), store.reads.Load(), "a missing row is not read again")
+				require.Same(t, before, tc.record(server), "memory keeps the previous record")
+			})
+			t.Run("a read failing past its retries returns the failure", func(t *testing.T) {
+				server, _ := governedServer(t)
+				tc.seed(t, server)
+				before := tc.record(server)
+				store := &preReadStore{ConfigStore: server.Config.ConfigStore, method: tc.method}
+				store.failing.Store(2)
+				server.Config.ConfigStore = store
+
+				err := tc.reload(server, []livestore.RefreshOption{livestore.RetryErrors(1, 0)})
+				require.Error(t, err)
+				require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
+				require.ErrorIs(t, err, errPreReadFailed)
+				require.Equal(t, int32(2), store.reads.Load(), "the failed read is retried once, as the options say")
+				require.Same(t, before, tc.record(server), "memory keeps the previous record")
+			})
+		})
 	}
 }

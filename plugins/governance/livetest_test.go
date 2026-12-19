@@ -523,7 +523,7 @@ func (h *liveHarness) ensureMCPClient(clientID, name, slug string, allowByDefaul
 		ID: clientID, Name: name, EndpointSlug: slug, AllowByDefault: allowByDefault,
 		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://" + clientID + ".example/mcp"),
 		AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
-	}); err != nil {
+	}, nil); err != nil {
 		return 0, err
 	}
 	if err := h.db.Select("id").Where("client_id = ?", clientID).First(&row).Error; err != nil {

@@ -2,17 +2,41 @@ package lib
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"gorm.io/gorm"
 )
+
+// defaultConditionalRoutersOn turns on each conditional router of config.json
+// whose routing does not say enabled. section is the model_routers list as written, which is the only
+// place a routing that leaves enabled out can be told from one that says
+// false. A classifier router stays off until its routing turns it on.
+func defaultConditionalRoutersOn(section json.RawMessage, routers []configstore.ModelRouter) {
+	var written []struct {
+		Routing *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"routing"`
+	}
+	if json.Unmarshal(section, &written) != nil || len(written) != len(routers) {
+		return
+	}
+	for i := range routers {
+		conditional := strings.EqualFold(strings.TrimSpace(routers[i].Mode), configstoreTables.ModelRouterModeConditional)
+		if conditional && routers[i].Routing != nil && written[i].Routing != nil && written[i].Routing.Enabled == nil {
+			routers[i].Routing.Enabled = true
+		}
+	}
+}
 
 // fileModelRouters validates config.json's model_routers entries and returns
 // the valid ones, keeping the first valid declaration of an id and skipping,
@@ -32,7 +56,7 @@ func fileModelRouters(configData *ConfigData) []declaredModelRouter {
 			continue
 		}
 		seen[router.ID] = true
-		declared = append(declared, declaredModelRouter{router: router, asWritten: asWritten})
+		declared = append(declared, declaredModelRouter{router: router, asWritten: asWritten, migration: entry.Migration})
 	}
 	return declared
 }
@@ -42,23 +66,70 @@ func fileModelRouters(configData *ConfigData) []declaredModelRouter {
 type declaredModelRouter struct {
 	router    configstore.ModelRouter
 	asWritten *configstore.ComplexityAnalyzerConfig
+	migration *configstore.ModelRouterFileMigration
+}
+
+// priorityMoveOnly recognizes a CLI move already applied by the database.
+// Check the entire old declaration after resolving key names, so a real
+// file change still wins over dashboard edits in split mode.
+func (d *declaredModelRouter) priorityMoveOnly(current *configstore.ModelRouter) bool {
+	if d.migration == nil || d.migration.PreviousPriority == nil || current.ConfigHash == "" ||
+		d.router.Routing == nil || current.Routing == nil || d.router.Routing.Priority != current.Routing.Priority {
+		return false
+	}
+	original := d.router
+	routing := *original.Routing
+	routing.Priority = *d.migration.PreviousPriority
+	original.Routing = &routing
+	return configstore.GenerateModelRouterHash(original) == current.ConfigHash
+}
+
+// complexityAnalyzerConfigFromFile validates a file-backed analyzer config (label
+// names it in logs) and returns the normalized config (what source-of-truth mode persists), the file as
+// written (what the split-mode merge reads), and the canonical section hashes used
+// to detect whether config.json changed. Hashes and the merge take presence from
+// the file as written: GenerateComplexityAnalyzerConfigHashes and
+// MergeComplexityAnalyzerConfigByHashes treat an omitted classifier, decision or
+// semantic section as "no opinion", and normalizing first would hand them a default
+// classifier, hash it, and then apply it over the one chosen in the dashboard.
+func complexityAnalyzerConfigFromFile(label string, raw *configstore.ComplexityAnalyzerConfig) (normalized, asWritten *configstore.ComplexityAnalyzerConfig, hashes configstore.ComplexityAnalyzerConfigHashes, ok bool) {
+	fileConfig, err := complexity.ValidateAndNormalize(raw)
+	if err != nil {
+		logger.Error("invalid %s in config file: %v", label, err)
+		return nil, nil, configstore.ComplexityAnalyzerConfigHashes{}, false
+	}
+	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(raw)
+	if err != nil {
+		logger.Warn("failed to generate %s hashes: %v", label, err)
+		return nil, nil, configstore.ComplexityAnalyzerConfigHashes{}, false
+	}
+	fileConfig.ConfigHashes = fileHashes
+	fileCopy := *raw
+	fileCopy.ConfigHashes = fileHashes
+	return fileConfig, &fileCopy, fileHashes, true
 }
 
 // fileModelRouter validates one config.json router and returns it normalized,
 // with its section hashes, the targets and routing it declares, and its
-// identity hash, plus the config as written for the split-mode merge.
+// identity hash, plus the config as written for the split-mode merge. A
+// conditional router classifies nothing, so an entry in that mode has no
+// classifier settings to check: any it writes are dropped, as the store drops
+// them.
 func fileModelRouter(entry configstore.ModelRouter) (router configstore.ModelRouter, asWritten *configstore.ComplexityAnalyzerConfig, ok bool) {
 	if err := configstore.ValidateModelRouterIdentity(&entry); err != nil {
 		logger.Error("invalid model_routers entry in config file: %v", err)
 		return configstore.ModelRouter{}, nil, false
 	}
-	raw := entry.ComplexityAnalyzerConfig
-	normalized, asWritten, _, ok := complexityAnalyzerConfigFromFile(fmt.Sprintf("model router %q", entry.ID), &raw)
-	if !ok {
-		return configstore.ModelRouter{}, nil, false
+	normalized, asWritten := &configstore.ComplexityAnalyzerConfig{}, &configstore.ComplexityAnalyzerConfig{}
+	if entry.Mode != configstoreTables.ModelRouterModeConditional {
+		raw := entry.ComplexityAnalyzerConfig
+		normalized, asWritten, _, ok = complexityAnalyzerConfigFromFile(fmt.Sprintf("model router %q", entry.ID), &raw)
+		if !ok {
+			return configstore.ModelRouter{}, nil, false
+		}
 	}
 	if entry.Targets != nil {
-		if err := configstore.ValidateModelRouterTargets(entry.Targets); err != nil {
+		if err := configstore.ValidateModelRouterTargets(entry.Mode, entry.Targets); err != nil {
 			logger.Error("invalid targets for model router %q in config file: %v", entry.ID, err)
 			return configstore.ModelRouter{}, nil, false
 		}
@@ -79,6 +150,7 @@ func fileModelRouter(entry configstore.ModelRouter) (router configstore.ModelRou
 		ID:                       entry.ID,
 		Name:                     entry.Name,
 		Description:              entry.Description,
+		Mode:                     entry.Mode,
 		ComplexityAnalyzerConfig: *normalized,
 		Targets:                  entry.Targets,
 		Routing:                  entry.Routing,
@@ -86,12 +158,13 @@ func fileModelRouter(entry configstore.ModelRouter) (router configstore.ModelRou
 	}, asWritten, true
 }
 
-// resolveModelRouterFallbackKeyNames replaces each target fallback's
-// provider_key_name with the key_id of that provider's key, as a routing
-// rule's fallbacks are resolved at load, so only the key_id is stored.
-func resolveModelRouterFallbackKeyNames(ctx context.Context, store configstore.ConfigStore, router *configstore.ModelRouter) error {
+// resolveModelRouterKeyNames replaces the provider_key_name of each target,
+// and of each target fallback, with the key_id of that provider's key at
+// load, so only the key_id is stored.
+func resolveModelRouterKeyNames(ctx context.Context, store configstore.ConfigStore, router *configstore.ModelRouter) error {
 	named := false
 	for _, target := range router.Targets {
+		named = named || target.ProviderKeyName != nil
 		for _, fallback := range target.ParsedFallbacks {
 			named = named || fallback.ProviderKeyName != nil
 		}
@@ -101,6 +174,29 @@ func resolveModelRouterFallbackKeyNames(ctx context.Context, store configstore.C
 	}
 	return store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		for i := range router.Targets {
+			target := &router.Targets[i]
+			keyName := ""
+			if target.ProviderKeyName != nil {
+				keyName = strings.TrimSpace(*target.ProviderKeyName)
+			}
+			target.ProviderKeyName = nil
+			if keyName != "" {
+				provider := ""
+				if target.Provider != nil {
+					provider = strings.TrimSpace(*target.Provider)
+				}
+				if target.KeyID != nil && strings.TrimSpace(*target.KeyID) != "" {
+					return fmt.Errorf("targets[%d] cannot set key_id together with provider_key_name", i)
+				}
+				if provider == "" {
+					return fmt.Errorf("targets[%d] provider_key_name requires provider to be set", i)
+				}
+				keyID, err := modelRouterFallbackKeyID(ctx, tx, provider, keyName)
+				if err != nil {
+					return fmt.Errorf("targets[%d] provider_key_name resolution failed: %w", i, err)
+				}
+				target.KeyID = &keyID
+			}
 			for j := range router.Targets[i].ParsedFallbacks {
 				fallback := &router.Targets[i].ParsedFallbacks[j]
 				keyName := ""
@@ -129,7 +225,7 @@ func resolveModelRouterFallbackKeyNames(ctx context.Context, store configstore.C
 }
 
 // modelRouterFallbackKeyID looks up the key_id of the provider's key named
-// keyName, as routing rule fallbacks resolve provider_key_name.
+// keyName, for a target or a fallback.
 func modelRouterFallbackKeyID(ctx context.Context, tx *gorm.DB, provider string, keyName string) (string, error) {
 	var key configstoreTables.TableKey
 	err := tx.WithContext(ctx).
@@ -207,10 +303,9 @@ type pendingModelRouter struct {
 
 // dropModelRouterPriorityConflicts decides which declared routers can have
 // their routing written without two routers sharing a priority in a scope.
-// As for routing rules (dropRoutingRulePriorityConflicts), the check runs on
-// the state after the sync, so routers can swap priorities: a router whose
-// routing the sync leaves as it is wins over one it would write, and among
-// routers it would write the one declared first wins. A skipped router is
+// The check runs on the state after the sync, so routers can swap
+// priorities: a router whose routing the sync leaves as it is wins over one
+// it would write, and among routers it would write the one declared first wins. A skipped router is
 // skipped whole and keeps its stored routing, which can take a priority
 // another write wants, so the check repeats until nothing more is skipped. It
 // returns the ids it skipped. A new router is created after every global
@@ -367,8 +462,8 @@ func modelRouterPriorityKey(routing *configstore.ModelRouterRouting) string {
 }
 
 // modelRouterScopeResolves reports whether a config.json router's scope
-// entity exists, once governance has synced. As with routing rules,
-// config.json cannot scope a router to a user.
+// entity exists, once governance has synced. config.json cannot
+// scope a router to a user.
 func modelRouterScopeResolves(ctx context.Context, store configstore.ConfigStore, routing *configstore.ModelRouterRouting) bool {
 	if routing.Scope == "global" {
 		return true
@@ -391,8 +486,7 @@ func modelRouterScopeResolves(ctx context.Context, store configstore.ConfigStore
 }
 
 // syncModelRoutersFromFile reconciles config.json's model routers with the
-// store when the file has a model_routers section. Routers are independent of
-// governance.complexity_analyzer_config, which mergeGovernanceConfig applies.
+// store when the file has a model_routers section.
 //
 // In source-of-truth mode the file's config is written whenever it differs
 // from the stored one, and stored routers the file does not declare are
@@ -407,7 +501,7 @@ func modelRouterScopeResolves(ctx context.Context, store configstore.ConfigStore
 // a warning. A null section decodes to a nil list and is treated as omitted;
 // only an explicit `[]` prunes every router.
 //
-// An entry is skipped whole, as a routing rule is, when its routing cannot be
+// An entry is skipped whole when its routing cannot be
 // written: its scope entity does not exist yet, or another router in the
 // scope holds its priority once the sync is done (see
 // dropModelRouterPriorityConflicts). A new router is then not created and a
@@ -430,6 +524,14 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		logger.Warn("config file declares model_routers, but there is no config store to keep them; skipping")
 		return
 	}
+	// A target's fallback may name a custom provider, and one is known only once the live store
+	// has loaded it, which is after this check. The providers this boot loads are made known first,
+	// so a router that falls back to one is not refused as naming no provider.
+	if config.boot != nil {
+		for provider := range config.boot.providers {
+			schemas.RegisterKnownProvider(provider)
+		}
+	}
 	declared := fileModelRouters(configData)
 
 	stored, err := config.ConfigStore.GetModelRouters(ctx)
@@ -444,7 +546,7 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 	sourceOfTruth := configData.isConfigJSONSourceOfTruth()
 
 	// Undeclared routers go first, so a declared router can take the name of
-	// one being removed, as routing rules are pruned before their inserts.
+	// one being removed.
 	deleted := map[string]bool{}
 	if sourceOfTruth {
 		keep := map[string]bool{}
@@ -455,6 +557,14 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		}
 		for _, router := range stored {
 			if keep[router.ID] {
+				continue
+			}
+			if router.MigratedFromRoutingRules && router.ConfigHash == "" {
+				// The upgrade made this router from a routing rule, after the file was written,
+				// and the file has never declared it: it has no config hash. Deleting it would drop
+				// routing the gateway had, so it stays until the file declares it or it is deleted
+				// by hand. Once declared it is the file's, and leaving the file deletes it.
+				logger.Warn("model router %q was made from a routing rule and the config file has never declared it; it is kept. Declare it under model_routers to make the file the source of truth for it, or delete it", router.ID)
 				continue
 			}
 			if err := config.ConfigStore.DeleteModelRouter(ctx, router.ID); err != nil && !errors.Is(err, configstore.ErrNotFound) {
@@ -472,14 +582,28 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		if exists {
 			c.outcome = "keeping its last persisted version"
 		}
-		if err := resolveModelRouterFallbackKeyNames(ctx, config.ConfigStore, &c.router); err != nil {
+		// A router's mode is fixed when it is created, so an entry that declares the other one
+		// would write that mode's targets and settings onto it, which its save refuses.
+		if declaredMode, storedMode := configstoreTables.NormalizeModelRouterMode(c.router.Mode), configstoreTables.NormalizeModelRouterMode(current.Mode); exists && declaredMode != storedMode {
+			logger.Warn("model router %s: config file declares mode %q but the stored router is %q, and a router's mode cannot change; delete the router to declare it again, or declare its mode; %s",
+				c.router.ID, declaredMode, storedMode, c.outcome)
+			continue
+		}
+		if err := resolveModelRouterKeyNames(ctx, config.ConfigStore, &c.router); err != nil {
 			logger.Error("model router %s: %v; %s", c.router.ID, err, c.outcome)
 			continue
 		}
-		// Hashed with the key ids its names resolved to, as routing rules are
-		// hashed after resolving theirs, so a rotated key re-applies the entry.
+		// Hashed with the key ids its names resolved to, so a rotated key
+		// re-applies the entry.
 		c.router.ConfigHash = configstore.GenerateModelRouterHash(c.router)
 		c.entryChanged = !exists || current.ConfigHash != c.router.ConfigHash
+		if c.entryChanged && !sourceOfTruth && c.priorityMoveOnly(&current) {
+			c.entryChanged = false
+		}
+		if !exists && c.migration != nil && c.migration.ChainGroup != "" && c.router.Routing != nil && c.router.Routing.Chain {
+			// File imports may share a chain key, never a historical log ID.
+			c.router.Meta = &configstoreTables.ModelRouterMeta{ChainGroup: "file:" + c.migration.ChainGroup}
+		}
 		if routing := c.router.Routing; modelRouterRoutingToApply(routing, current.Routing, c.entryChanged, sourceOfTruth) {
 			if !modelRouterScopeResolves(ctx, config.ConfigStore, routing) {
 				scopeID := ""
@@ -523,14 +647,17 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 				}
 				next.ComplexityAnalyzerConfig = *merged
 			}
-			if identityChanged {
-				next.Name, next.Description, next.ConfigHash = c.router.Name, c.router.Description, c.router.ConfigHash
+			// Record the new hash even for an automatic move. Replaying
+			// the old declaration would undo the dashboard's changes.
+			next.ConfigHash = c.router.ConfigHash
+			if c.entryChanged {
+				next.Name, next.Description = c.router.Name, c.router.Description
 			}
 		}
 		// Targets and routing are applied on their own below, so a router is
 		// created with the default routing and its routing set after.
 		next.Targets, next.Routing = current.Targets, current.Routing
-		applied, waits := next, (c.writeRouting || c.router.Targets != nil) && next.ConfigHash != current.ConfigHash
+		applied, waits := next, c.entryChanged && (c.writeRouting || c.router.Targets != nil) && next.ConfigHash != current.ConfigHash
 		if waits {
 			next.ConfigHash = current.ConfigHash
 		}
@@ -540,7 +667,10 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 				err = config.ConfigStore.UpdateModelRouter(ctx, &next)
 			}
 		} else {
-			next.Routing = &configstore.ModelRouterRouting{Scope: "global", Priority: nextGlobal}
+			// An entry with routing of its own is created off and gets that routing next. One
+			// without is on when it is conditional, as the store's default routing is.
+			next.Routing = &configstore.ModelRouterRouting{Scope: "global", Priority: nextGlobal,
+				Enabled: c.router.Routing == nil && next.Mode == configstoreTables.ModelRouterModeConditional}
 			err = config.ConfigStore.CreateModelRouter(ctx, &next)
 			if errors.Is(err, configstore.ErrModelRouterPriorityTaken) {
 				// A row this version cannot read is not in the stored list, so

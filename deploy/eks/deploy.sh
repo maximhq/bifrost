@@ -14,7 +14,7 @@
 #   AWS_REGION                 Region (prompted when unset)
 #   BIFROST_NAME_PREFIX        Resource name prefix        (default: bifrost)
 #   BIFROST_IMAGE_REPOSITORY   Image repository            (default: maximhq/bifrost)
-#   BIFROST_IMAGE_TAG          Image tag                   (default: latest)
+#   BIFROST_IMAGE_TAG          Image tag                   (default: deploy/image-tag for maximhq/bifrost, else latest)
 #   BIFROST_AUTO_APPROVE=1     Skip the terraform apply confirmations
 # =============================================================================
 set -euo pipefail
@@ -50,7 +50,34 @@ if [ -z "$REGION" ]; then
 fi
 NAME_PREFIX="${BIFROST_NAME_PREFIX:-bifrost}"
 IMAGE_REPOSITORY="${BIFROST_IMAGE_REPOSITORY:-maximhq/bifrost}"
-IMAGE_TAG="${BIFROST_IMAGE_TAG:-latest}"
+# The tag: an explicit BIFROST_IMAGE_TAG; for a first deploy of the default
+# public image, the stable tag shipped in deploy/image-tag (moved by every
+# release); otherwise latest. A rerun keeps the tag saved in terraform.tfvars.
+# A state with resources (local or remote backend, read by terraform state
+# pull; no snapshot is a fresh workspace) is a deployed stack even without
+# terraform.tfvars; a state that cannot be read keeps latest, with a warning.
+DEPLOYED_STATE=0
+if [ -z "${BIFROST_IMAGE_TAG:-}" ] && [ "$IMAGE_REPOSITORY" = "maximhq/bifrost" ] && [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ]; then
+  (cd "$EXAMPLE_DIR" && terraform init -input=false >/dev/null) || die "terraform init failed in $EXAMPLE_DIR; nothing was written, so fix it and rerun."
+  STATE=$(cd "$EXAMPLE_DIR" && terraform state pull 2>/dev/null) || DEPLOYED_STATE=unknown
+  [[ "${STATE//[[:space:]]/}" != *'"resources":[{'* ]] || DEPLOYED_STATE=1
+fi
+if [ -n "${BIFROST_IMAGE_TAG:-}" ]; then
+  IMAGE_TAG="$BIFROST_IMAGE_TAG"
+elif [ "$IMAGE_REPOSITORY" = "maximhq/bifrost" ] && [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ] && [ "$DEPLOYED_STATE" = 0 ]; then
+  IMAGE_TAG="$(cat "$SCRIPT_DIR/../image-tag" 2>/dev/null || true)"
+  if ! [[ "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Warning: deploy/image-tag is missing or does not hold one vX.Y.Z tag; using latest." >&2
+    IMAGE_TAG="latest"
+  fi
+else
+  IMAGE_TAG="latest"
+  if [ "$DEPLOYED_STATE" = 1 ]; then
+    echo "Warning: the Terraform state holds a deployed stack but terraform.tfvars is missing; the release tag in deploy/image-tag is not applied to it. Set BIFROST_IMAGE_TAG to choose the tag." >&2
+  elif [ "$DEPLOYED_STATE" = unknown ]; then
+    echo "Warning: could not read the Terraform state (terraform state pull failed), so this may be a deployed stack; using latest instead of the release tag in deploy/image-tag. Set BIFROST_IMAGE_TAG to choose the tag." >&2
+  fi
+fi
 
 log "Deployment settings"
 cat <<SETTINGS

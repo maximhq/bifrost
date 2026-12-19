@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -547,18 +547,16 @@ func processGeminiStreamedFunctionCallPart(part *Part, state *GeminiResponsesStr
 		if closeResponses := state.closeTextItemIfOpen(sequenceNumber); closeResponses != nil {
 			responses = append(responses, closeResponses...)
 		}
-		outputIndex := state.nextOutputIndex()
-		toolUseID := fc.ID
-		if toolUseID == "" {
-			toolUseID = fc.Name
+		toolUseID := state.assignCallID(fc)
+		// The signature goes out in a reasoning item ahead of the call, using the same allocated ID.
+		if len(part.ThoughtSignature) > 0 {
+			responses = append(responses, signatureReasoningEvents(state, sequenceNumber+len(responses), callSignatureContent(toolUseID, part.ThoughtSignature), nil)...)
 		}
+		outputIndex := state.nextOutputIndex()
 		itemID := "fc_" + schemas.GetRandomString(50)
 		state.ItemIDs[outputIndex] = itemID
 		state.ToolCallIDs[outputIndex] = toolUseID
 		state.ToolCallNames[outputIndex] = fc.Name
-		if len(part.ThoughtSignature) > 0 && !strings.Contains(toolUseID, thoughtSignatureSeparator) {
-			toolUseID = fmt.Sprintf("%s%s%s", toolUseID, thoughtSignatureSeparator, base64.RawURLEncoding.EncodeToString(part.ThoughtSignature))
-		}
 		call.begin(outputIndex, toolUseID, fc.Name)
 		call.itemID = itemID
 		state.HasStartedToolCall = true
@@ -1207,7 +1205,7 @@ func (s *BifrostToGeminiStreamState) drainStreamedCalls() []*Part {
 // startPart opens the call: name, id and the thought signature its call id carries, as the
 // whole call's part on this route does.
 func (c *geminiEgressCall) startPart() *Part {
-	part := &Part{FunctionCall: &FunctionCall{Name: c.name, ID: c.callID, WillContinue: new(true)}}
+	part := &Part{FunctionCall: &FunctionCall{Name: c.name, ID: providerUtils.StripThoughtSignature(c.callID), WillContinue: new(true)}}
 	if _, sig, ok := strings.Cut(c.callID, thoughtSignatureSeparator); ok {
 		if decoded, err := base64.RawURLEncoding.DecodeString(sig); err == nil {
 			part.ThoughtSignature = decoded

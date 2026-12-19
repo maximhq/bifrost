@@ -304,9 +304,89 @@ func (p *OAuth2Provider) GetAdminAccessToken(ctx context.Context, mcpClientID st
 		return "", fmt.Errorf("failed to load admin oauth token: %w", err)
 	}
 	if token == nil {
-		return "", fmt.Errorf("no admin token retained for this MCP client")
+		return "", fmt.Errorf("no admin token retained for this MCP client: %w", schemas.ErrOAuth2TokenNotFound)
 	}
 	return p.resolveAccessToken(ctx, token)
+}
+
+// lastUserTokenCandidates bounds how many sign-ins GetLastUserAccessToken tries.
+const lastUserTokenCandidates = 5
+
+// standInMarkInterval is how stale a stand-in mark may get before it is rewritten.
+const standInMarkInterval = time.Minute
+
+// mcpLastUserCredentialEnabled reports the global last_user_credential setting MCP clients inherit, read
+// from the client settings on each call. The provider is built before they load, so it checks for them
+// here; without any the setting is off.
+func (p *OAuth2Provider) mcpLastUserCredentialEnabled() bool {
+	settings := p.clientSettings.Get()
+	return settings != nil && settings.MCPLastUserCredential
+}
+
+// markStandIn records token as the sign-in standing in for the client's admin
+// credential (nil: none is), so the dashboard can name it. Best effort.
+func (p *OAuth2Provider) markStandIn(ctx context.Context, mcpClientID string, token *tables.TableMCPOauthToken) {
+	tokenID := ""
+	if token != nil {
+		if token.StoodInAt != nil && time.Since(*token.StoodInAt) < standInMarkInterval {
+			return
+		}
+		tokenID = token.ID
+	}
+	if err := p.configStore.SetOauthStandInToken(ctx, mcpClientID, tokenID, time.Now()); err != nil {
+		logger.Debug("failed to record the oauth stand-in token: mcp_client_id=%s err=%v", mcpClientID, err)
+	}
+}
+
+// GetLastUserAccessToken resolves the token of the caller who signed in to the
+// MCP client most recently, refreshing it when expired. A sign-in that can no
+// longer be used is skipped for the one before it, up to lastUserTokenCandidates.
+// skip passes over that many usable sign-ins, newest first. The sign-in it
+// settles on is recorded as the client's stand-in.
+func (p *OAuth2Provider) GetLastUserAccessToken(ctx context.Context, mcpClientID string, mode schemas.MCPLastUserCredential, skip int) (string, error) {
+	// The global setting is only read for a client that inherits it.
+	if !mode.On(mode == schemas.MCPLastUserCredentialInherit && p.mcpLastUserCredentialEnabled()) {
+		return "", schemas.ErrOAuth2TokenNotFound
+	}
+	tokens, err := p.configStore.GetLastSignedInOauthUserTokens(ctx, mcpClientID, lastUserTokenCandidates)
+	if err != nil {
+		return "", fmt.Errorf("failed to load the last signed-in oauth tokens: %w", err)
+	}
+	expired := func(t *tables.TableMCPOauthToken) bool {
+		return t.ExpiresAt != nil && time.Now().After(*t.ExpiresAt)
+	}
+	for i := range tokens {
+		token := &tokens[i]
+		if expired(token) {
+			if strings.TrimSpace(token.RefreshToken) == "" {
+				continue
+			}
+			if err := p.RefreshAccessToken(ctx, token.ID); err != nil {
+				// The caller stopped waiting: do not start on the next sign-in.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return "", ctxErr
+				}
+				logger.Debug("skipping a signed-in oauth token that could not be refreshed: token_id=%s err=%v", token.ID, err)
+				continue
+			}
+			token, err = p.configStore.GetOauthTokenByID(ctx, token.ID)
+			if err != nil || token == nil || token.Status != "active" || expired(token) {
+				continue
+			}
+		}
+		accessToken := strings.TrimSpace(token.AccessToken)
+		if accessToken == "" {
+			continue
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		p.markStandIn(ctx, mcpClientID, token)
+		return accessToken, nil
+	}
+	p.markStandIn(ctx, mcpClientID, nil)
+	return "", schemas.ErrOAuth2TokenNotFound
 }
 
 // RefreshAccessToken refreshes any MCP OAuth token row — the single shared
@@ -816,6 +896,9 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 			discover = DiscoverTokenEndpointMetadata
 		}
 		metadata, err := discover(ctx, config.ServerURL)
+		if errors.Is(err, ErrProxiedLookupUnavailable) { // a retry may succeed: no manual endpoints asked for
+			return nil, fmt.Errorf("OAuth discovery did not start: %w", err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}
@@ -974,6 +1057,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		FlowMode:      "admin",
 		Status:        "pending",
 		ExpiresAt:     expiresAt,
+		ReturnURL:     config.ReturnURL,
 
 		Issuer:                oauthConfigRecord.Issuer,
 		IssParameterSupported: oauthConfigRecord.IssParameterSupported,
@@ -1538,7 +1622,7 @@ func sleepIfNotLastAttempt(ctx context.Context, attempt int, baseDelay time.Dura
 // Anything unresolvable is public-only.
 func (p *OAuth2Provider) requirePublicTargetFor(ctx context.Context, mcpClientID string, oauthConfig *tables.TableOauthConfig) bool {
 	if mcpClientID != "" {
-		client, err := p.configStore.GetMCPClientConfigByID(ctx, mcpClientID)
+		client, err := p.configStore.GetMCPClientByID(ctx, mcpClientID)
 		if client != nil && err == nil {
 			return client.RequirePublicTarget
 		}
@@ -1680,7 +1764,7 @@ func generateSecureRandomString(length int) (string, error) {
 //
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
-func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
+func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string, returnURL string) (*schemas.OAuth2FlowInitiation, string, error) {
 	// 1. Load template OAuth config.
 	templateConfig, err := p.configStore.GetOauthConfigByID(ctx, oauthConfigID)
 	if err != nil {
@@ -1768,6 +1852,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		existing.Issuer, existing.IssParameterSupported = templateConfig.Issuer, templateConfig.IssParameterSupported
 		// This attempt starts where its caller is, not where an earlier one did.
 		existing.Origin = origin
+		existing.ReturnURL = returnURL
 		if err := p.configStore.UpdateOauthUserSession(ctx, existing); err != nil {
 			return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
 		}
@@ -1791,6 +1876,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 			Status:        "pending",
 			ExpiresAt:     expiresAt,
 			Origin:        origin,
+			ReturnURL:     returnURL,
 
 			Issuer:                templateConfig.Issuer,
 			IssParameterSupported: templateConfig.IssParameterSupported,
@@ -2420,40 +2506,6 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 		return
 	}
 	p.userTokens.EvictByMCPClient(mcpClientID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.clientID == mcpClientID })
+	p.idjagGrants.evictByMCPClient(mcpClientID)
 	p.resourceEndpoints.Delete(mcpClientID)
-}
-
-// EvictUserTokensByVirtualKey drops every cached vk-mode access token bound
-// to the given virtual key, across all MCP clients. Used after virtual key
-// mutations that orphan or delete its token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByVirtualKey(virtualKeyID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByVirtualKey(virtualKeyID)
-}
-
-// EvictUserTokensByUser drops every cached user-mode access token bound to
-// the given user, across all MCP clients. Used after user-level mutations
-// that orphan or delete the user's token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByUser(userID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByUser(userID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.userID == userID })
-}
-
-// FlushUserTokenCache drops every cached per-user access token. The coarse
-// fallback for mutations whose blast radius cannot be scoped to one client
-// or virtual key. Side-effect only.
-func (p *OAuth2Provider) FlushUserTokenCache() {
-	if p == nil {
-		return
-	}
-	p.userTokens.Flush()
-	p.evictIDJAGGrants(func(idjagGrantKey) bool { return true })
 }

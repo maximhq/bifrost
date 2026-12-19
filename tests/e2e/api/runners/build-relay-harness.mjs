@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { resolveOutPath, writeCollection } from "./lib/collection-builder.mjs";
 import { COLLECTION_PRE, COLLECTION_TEST, FIXTURE_PORT, SETUP_TOKEN_VAR, finishCollection, retargetFixture } from "./lib/relay-harness.mjs";
 import { accessGrants } from "./relay-harness/access.mjs";
-import { disabledRoutes, headerMatchers, headerMatcherNames, routing } from "./relay-harness/routes.mjs";
+import { disabledRoutes, globalHeaderFilter, headerMatchers, headerMatcherNames, routing } from "./relay-harness/routes.mjs";
 import { formulaCost, measures } from "./relay-harness/pricing.mjs";
 import { budget, rateLimit, governance } from "./relay-harness/governance.mjs";
 import { forcedFields, previewedBody, relayLevelFields, routeOptOut, savedRelay, jsonTypes } from "./relay-harness/body-overrides.mjs";
@@ -36,7 +36,7 @@ if (!Number.isInteger(PORT) || PORT <= 0) throw new Error("--fixture-port must b
 
 // Run order. A folder may rely on state an earlier one set up (budgets, rate windows, logs).
 const FOLDERS = [
-  accessGrants, disabledRoutes, headerMatchers, formulaCost, budget, rateLimit, headerMatcherNames,
+  accessGrants, disabledRoutes, headerMatchers, formulaCost, budget, rateLimit, headerMatcherNames, globalHeaderFilter,
   forcedFields, previewedBody, relayLevelFields, routeOptOut, savedRelay, textractJobs, callerOverrides,
   errorsAndLimits, liveMatching, jobEdgeCases, auth, routing, measures, streaming, timeouts, jsonTypes,
   statusChecks, governance, relayLogs, management, validation, previewCases,

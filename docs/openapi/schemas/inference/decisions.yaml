@@ -219,6 +219,11 @@ DecisionInputText:
           additionalProperties: true
         - type: array
           items: {}
+    annotations:
+      type: array
+      description: Citations for Gemini. Use url_citation for images and url_citation or file_citation for text.
+      items:
+        $ref: './responses.yaml#/ResponsesOutputMessageContentTextAnnotation'
     prompt_cache_breakpoint:
       $ref: '#/DecisionPromptCacheBreakpoint'
 
@@ -248,6 +253,11 @@ DecisionOutputText:
       enum: [output_text]
     text:
       type: string
+    annotations:
+      type: array
+      description: Gemini URL or file citations with offsets relative to this text.
+      items:
+        $ref: './responses.yaml#/ResponsesOutputMessageContentTextAnnotation'
 
 DecisionRefusal:
   type: object
@@ -271,10 +281,18 @@ DecisionInputImage:
     image_url:
       type: string
       description: A base64 data URL or an HTTP(S) URL
+    mime_type:
+      type: string
+      description: Image media type for Gemini URLs without a recognized extension
     detail:
       type: string
-      enum: [low, high, auto, original]
+      enum: [low, medium, high, auto, original]
       description: Image detail level, forwarded to models that read images (OpenAI's defaults to `auto`)
+    annotations:
+      type: array
+      description: Citations for Gemini. Use url_citation for images and url_citation or file_citation for text.
+      items:
+        $ref: './responses.yaml#/ResponsesOutputMessageContentTextAnnotation'
     prompt_cache_breakpoint:
       $ref: '#/DecisionPromptCacheBreakpoint'
 
@@ -328,8 +346,72 @@ DecisionInputFile:
       description: In a multipart request, the name of the file part that holds the file. A JSON request cannot use it.
     detail:
       type: string
-      enum: [low, high, auto]
-      description: A video's resolution. Audio and PDFs take none.
+      enum: [low, medium, high, original, auto]
+      description: Video or PDF resolution for Gemini
+    channels:
+      type: integer
+      description: Number of channels for Gemini audio/L16 input only
+    sample_rate:
+      type: integer
+      description: Sample rate in Hz for Gemini audio/L16 input only
+    video_name:
+      type: string
+      description: Label for the Gemini video block, independent of the multipart field name
+    processing:
+      description: Optional Gemini file settings. Omit for the provider defaults.
+      oneOf:
+        - type: string
+          enum: [static, agentic]
+        - $ref: '#/DecisionMediaProcessing'
+
+DecisionMediaProcessing:
+  type: object
+  properties:
+    type:
+      type: string
+      default: static
+      enum: [static]
+    start_offset:
+      type: string
+      description: Start time for audio or video in seconds, such as 1.5s
+    end_offset:
+      type: string
+      description: End time for audio or video in seconds, such as 4s
+    fps:
+      type: number
+      description: Video sampling rate in frames per second
+    content_layers:
+      type: array
+      items:
+        type: string
+        enum: [frames, audio, transcript]
+    page_options:
+      type: object
+      description: One-based inclusive page range
+      properties:
+        start_page:
+          type: integer
+        end_page:
+          type: integer
+        content_layers:
+          type: array
+          items:
+            type: string
+            enum: [page_image, page_text]
+    spreadsheet_options:
+      type: object
+      properties:
+        sheet_index:
+          type: integer
+          description: One-based worksheet index
+        visible_cells:
+          type: string
+          example: A1:B3
+        content_layers:
+          type: array
+          items:
+            type: string
+            enum: [data, formulas, visual]
 
 DecisionQuestion:
   type: object

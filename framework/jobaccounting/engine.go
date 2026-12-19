@@ -165,6 +165,9 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 	out.Complete = settlement.Complete
 
 	entry := recorder.Entry(req, settlement, out, now, userAgentFromContext(ctx))
+	// The row and its charge land inside one hold, so a usage sync never sees one without the other.
+	ctx, endUsage := entry.BeginUsage(ctx)
+	defer endUsage()
 	if !settlement.Complete {
 		// Some work priced and some did not. out.Cost is therefore only the known part
 		// of the bill, and persisting it as the row's cost would be a lie with
@@ -275,6 +278,16 @@ func (e *llmLogsRecord) Emit(ctx context.Context) {
 
 func (e *llmLogsRecord) CanReport() bool { return e.req.UsageReporter != nil }
 
+func (e *llmLogsRecord) BeginUsage(ctx context.Context) (context.Context, func()) {
+	gate, ok := e.req.UsageReporter.(UsageGate)
+	if !ok {
+		return ctx, func() {}
+	}
+	return gate.BeginUsage(ctx,
+		stringSliceFromParsedOrJSON(e.log.BudgetIDsParsed, e.log.BudgetIDs),
+		stringSliceFromParsedOrJSON(e.log.RateLimitIDsParsed, e.log.RateLimitIDs))
+}
+
 func (e *llmLogsRecord) Report(ctx context.Context) error {
 	report := usageReportFor(e.req.Provider, e.log, e.out)
 	report.SkipRequestCount = e.settlement.SkipRequestCount
@@ -372,14 +385,17 @@ func pricingScopesForJob(scopes *modelcatalog.PricingLookupScopes, provider sche
 	return scopes
 }
 
+// usageReportFor builds the report a settled job sends to its usage reporter from
+// the aggregate log row and the settled outcome.
 func usageReportFor(provider schemas.ModelProvider, entry *logstore.Log, out *Outcome) UsageReport {
 	report := UsageReport{
-		RequestID:    entry.ID,
-		Provider:     provider,
-		Model:        entry.Model,
-		TokensUsed:   int64(entry.TotalTokens),
-		BudgetIDs:    stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
-		RateLimitIDs: stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
+		RequestID:        entry.ID,
+		Provider:         provider,
+		Model:            entry.Model,
+		TokensUsed:       int64(entry.TotalTokens),
+		CachedReadTokens: cachedReadTokensOf(&out.Usage),
+		BudgetIDs:        stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
+		RateLimitIDs:     stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
 	}
 	if entry.UserID != nil {
 		report.UserID = *entry.UserID
@@ -408,7 +424,12 @@ func modelUsageFromBreakdowns(breakdowns map[string]schemas.BatchModelBreakdown)
 		if breakdown.Cost != nil {
 			cost = *breakdown.Cost
 		}
-		usage = append(usage, ModelUsage{Model: model, Cost: cost, TokensUsed: int64(breakdown.Usage.TotalTokens)})
+		usage = append(usage, ModelUsage{
+			Model:            model,
+			Cost:             cost,
+			TokensUsed:       int64(breakdown.Usage.TotalTokens),
+			CachedReadTokens: cachedReadTokensOf(&breakdown.Usage),
+		})
 	}
 	if len(usage) == 0 {
 		return nil
@@ -416,6 +437,15 @@ func modelUsageFromBreakdowns(breakdowns map[string]schemas.BatchModelBreakdown)
 	// These become billing keys, so order must be stable across retries.
 	sort.Slice(usage, func(i, j int) bool { return usage[i].Model < usage[j].Model })
 	return usage
+}
+
+// cachedReadTokensOf returns the prompt cache read count usage carries, or zero
+// when it has no prompt token detail.
+func cachedReadTokensOf(usage *schemas.BifrostLLMUsage) int64 {
+	if usage == nil || usage.PromptTokensDetails == nil {
+		return 0
+	}
+	return int64(usage.PromptTokensDetails.CachedReadTokens)
 }
 
 func stringSliceFromParsedOrJSON(parsed []string, raw *string) []string {
@@ -510,6 +540,10 @@ func buildAggregateLog(req JobRequest, settlement *Settlement, out *Outcome, now
 	}
 	if settlement.ApplyDebug != nil {
 		settlement.ApplyDebug(entry)
+	}
+	// The job's create already counted as a request, so the usage sync must not count this row as one.
+	if settlement.SkipRequestCount {
+		entry.GovernanceSkipRequests = true
 	}
 	// The parent now points at the request that created the job, so record which
 	// request actually settled it here instead. Empty means the sweeper did.
@@ -608,8 +642,8 @@ func applyLogAttribution(entry *logstore.Log, source *logstore.Log) {
 func applyLogDenormalizations(entry *logstore.Log, source *logstore.Log) {
 	entry.SelectedKeyName = source.SelectedKeyName
 	entry.VirtualKeyName = source.VirtualKeyName
-	entry.RoutingRuleID = source.RoutingRuleID
-	entry.RoutingRuleName = source.RoutingRuleName
+	entry.ModelRouterID = source.ModelRouterID
+	entry.ModelRouterName = source.ModelRouterName
 	entry.UserID = source.UserID
 	entry.UserName = source.UserName
 	entry.TeamID = source.TeamID

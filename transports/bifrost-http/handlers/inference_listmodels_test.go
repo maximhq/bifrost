@@ -19,6 +19,8 @@ import (
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/elevenlabs"
+	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -37,6 +39,11 @@ import (
 // Real catalog, governance and provider code; only ElevenLabs' HTTP responses
 // are mocked. The live model response deliberately omits all Scribe models.
 func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys []configtables.TableVirtualKey) (*CompletionHandler, *modelcatalog.ModelCatalog, *atomic.Int32) {
+	tb.Helper()
+	return newElevenlabsScribeHandlerWithClient(tb, keys, virtualKeys, &configstore.ClientConfig{}, bifrost.NewNoOpLogger())
+}
+
+func newElevenlabsScribeHandlerWithClient(tb testing.TB, keys []schemas.Key, virtualKeys []configtables.TableVirtualKey, clientConfig *configstore.ClientConfig, log schemas.Logger) (*CompletionHandler, *modelcatalog.ModelCatalog, *atomic.Int32) {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "pricing.json")
 	require.NoError(tb, os.WriteFile(path, []byte(`{
@@ -100,9 +107,8 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 		}
 	}))
 	tb.Cleanup(upstream.Close)
-	log := bifrost.NewNoOpLogger()
 	SetLogger(log)
-	config := libtest.FileOnlyGovernance(tb, libtest.WithSettings(tb, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.FileOnlyGovernance(tb, libtest.WithSettings(tb, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: clientConfig}), map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Elevenlabs: {
 			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
@@ -241,6 +247,59 @@ func TestElevenlabsScribeTranscriptionVirtualKey(t *testing.T) {
 	require.Equal(t, before, calls.Load())
 }
 
+func TestVLLMConfiguredServedNameListing(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected upstream path %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"alias-a"},{"id":"alias-b"}]}`)
+	}))
+	defer upstream.Close()
+	catalog := catalogForTest(t, nil)
+	key := schemas.Key{
+		ID: "vllm-key", Models: schemas.WhiteList{"*"}, Weight: 1,
+		VLLMKeyConfig: &schemas.VLLMKeyConfig{URL: *schemas.NewSecretVar(upstream.URL), ModelName: "alias-a"},
+	}
+	catalog.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key})
+	log := bifrost.NewNoOpLogger()
+	SetLogger(log)
+	config := libtest.WithSettings(t, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	config = libtest.FileOnlyGovernance(t, config, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.VLLM: {
+			NetworkConfig:            &schemas.NetworkConfig{AllowPrivateNetwork: true},
+			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+		},
+	}, map[schemas.ModelProvider][]schemas.Key{schemas.VLLM: {key}}, nil)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(config), Logger: log, ModelCatalog: catalog,
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	handler, err := NewInferenceHandler(nil, client, config)
+	require.NoError(t, err)
+	openaiRouter := router.New()
+	integrations.NewOpenAIRouter(client, config, nil, log).RegisterRoutes(openaiRouter)
+	for _, path := range []string{"/v1/models?provider=vllm", "/v1/models", "/openai/v1/models?provider=vllm"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetRequestURI(path)
+			if strings.HasPrefix(path, "/openai/") {
+				openaiRouter.Handler(ctx)
+			} else {
+				handler.listModels(ctx)
+			}
+			require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			var response schemas.BifrostListModelsResponse
+			require.NoError(t, schemas.Unmarshal(ctx.Response.Body(), &response))
+			require.Len(t, response.Data, 1)
+			require.Equal(t, "vllm/alias-a", response.Data[0].ID)
+		})
+	}
+}
+
 // A catalog-known Scribe model is authorized separately from upstream inventory.
 // Provider ListModels must not synthesize catalog entries, even with a catalog wired.
 func TestElevenlabsProviderListingDoesNotSynthesizeCatalog(t *testing.T) {
@@ -345,6 +404,45 @@ func TestElevenlabsScribeDiscoveryVirtualKey(t *testing.T) {
 	require.False(t, slices.ContainsFunc(response.Data, func(model schemas.Model) bool { return model.ID == "elevenlabs/scribe_v2" }), "%s", ctx.Response.Body())
 }
 
+// listModelsWarnCounter counts the per-provider failure warnings a models fan-out logs.
+type listModelsWarnCounter struct {
+	schemas.Logger
+	providerFailures atomic.Int32
+}
+
+func (l *listModelsWarnCounter) Warn(msg string, args ...any) {
+	if strings.HasPrefix(msg, "failed to list models for provider") {
+		l.providerFailures.Add(1)
+	}
+}
+
+// With auth enforced, an anonymous GET /v1/models is refused once with governance's own 401 instead
+// of being fanned out to every provider and refused per provider; a keyed listing is unchanged.
+func TestListModelsRefusesAnonymousCallerOnceWhenAuthEnforced(t *testing.T) {
+	vk := scribeVirtualKey("listing", schemas.WhiteList{"*"}, nil, true)
+	log := &listModelsWarnCounter{Logger: bifrost.NewNoOpLogger()}
+	handler, _, _ := newElevenlabsScribeHandlerWithClient(t, []schemas.Key{scribeProviderKey()}, []configtables.TableVirtualKey{vk}, &configstore.ClientConfig{EnforceAuthOnInference: true}, log)
+
+	anonymous := &fasthttp.RequestCtx{}
+	anonymous.Request.SetRequestURI("/v1/models")
+	handler.listModels(anonymous)
+	require.Equal(t, fasthttp.StatusUnauthorized, anonymous.Response.StatusCode(), string(anonymous.Response.Body()))
+	var refusal schemas.BifrostError
+	require.NoError(t, schemas.Unmarshal(anonymous.Response.Body(), &refusal))
+	require.NotNil(t, refusal.Type)
+	require.Equal(t, "virtual_key_required", *refusal.Type)
+	require.Zero(t, log.providerFailures.Load(), "an anonymous listing must not be asked of each provider")
+
+	keyed := &fasthttp.RequestCtx{}
+	keyed.Request.SetRequestURI("/v1/models")
+	keyed.Request.Header.Set("x-bf-vk", vk.Value.GetValue())
+	handler.listModels(keyed)
+	require.Equal(t, fasthttp.StatusOK, keyed.Response.StatusCode(), string(keyed.Response.Body()))
+	var listing schemas.BifrostListModelsResponse
+	require.NoError(t, schemas.Unmarshal(keyed.Response.Body(), &listing))
+	require.True(t, slices.ContainsFunc(listing.Data, func(model schemas.Model) bool { return model.ID == "openai/gpt-4o-mini" }), "%s", keyed.Response.Body())
+}
+
 func TestElevenlabsScribeProviderKeyRestrictions(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -446,6 +544,40 @@ func BenchmarkElevenlabsScribeDiscovery(b *testing.B) {
 		if failure != nil {
 			b.Fatal(failure.GetErrorString())
 		}
+	}
+}
+
+// BenchmarkListModelsAuthGuard runs GET /v1/models through the handler: an anonymous listing with
+// auth off (the fan-out), an anonymous listing with auth on (refused by the guard) and a keyed
+// listing with auth on (the guard's predicate, then the fan-out).
+func BenchmarkListModelsAuthGuard(b *testing.B) {
+	vk := scribeVirtualKey("bench", schemas.WhiteList{"*"}, nil, true)
+	open, _, _ := newElevenlabsScribeHandlerWithClient(b, []schemas.Key{scribeProviderKey()}, []configtables.TableVirtualKey{vk}, &configstore.ClientConfig{}, bifrost.NewNoOpLogger())
+	enforced, _, _ := newElevenlabsScribeHandlerWithClient(b, []schemas.Key{scribeProviderKey()}, []configtables.TableVirtualKey{vk}, &configstore.ClientConfig{EnforceAuthOnInference: true}, bifrost.NewNoOpLogger())
+	for _, tc := range []struct {
+		name    string
+		handler *CompletionHandler
+		vk      string
+		status  int
+	}{
+		{name: "auth-off-anonymous", handler: open, status: fasthttp.StatusOK},
+		{name: "auth-on-anonymous", handler: enforced, status: fasthttp.StatusUnauthorized},
+		{name: "auth-on-keyed", handler: enforced, vk: vk.Value.GetValue(), status: fasthttp.StatusOK},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI("/v1/models")
+				if tc.vk != "" {
+					ctx.Request.Header.Set("x-bf-vk", tc.vk)
+				}
+				tc.handler.listModels(ctx)
+				if ctx.Response.StatusCode() != tc.status {
+					b.Fatalf("status %d, want %d: %s", ctx.Response.StatusCode(), tc.status, ctx.Response.Body())
+				}
+			}
+		})
 	}
 }
 
@@ -557,6 +689,57 @@ func TestModelRetrieveTarget(t *testing.T) {
 	}
 }
 
+// Provider pagination runs before governance filters each page, so a page can come back empty
+// while more pages remain. Listing must keep following NextPageToken past such pages.
+func TestListAllModels_ContinuesAfterAuthorizationFilteredEmptyPages(t *testing.T) {
+	// Pages 1, 2 and 4 hold only denied models; the two permitted models land on pages 3 and 5.
+	models := make([]openai.OpenAIModel, 4*schemas.DefaultPageSize+1)
+	for i := range models {
+		models[i] = openai.OpenAIModel{ID: fmt.Sprintf("model-%04d", i), Object: "model", OwnedBy: "test"}
+	}
+	allowedModels := schemas.WhiteList{
+		models[2*schemas.DefaultPageSize].ID,
+		models[4*schemas.DefaultPageSize].ID,
+	}
+	body, err := providerUtils.MarshalSorted(openai.OpenAIListModelsResponse{Object: "list", Data: models})
+	require.NoError(t, err)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	defer upstream.Close()
+
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	config := libtest.FileOnlyGovernance(t, &lib.Config{}, nil, nil,
+		&configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{{
+			ID: "pagination-vk", Name: "pagination-vk", Value: *schemas.NewSecretVar("sk-bf-pagination"), IsActive: new(true),
+			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{
+				Provider: "openai", AllowedModels: allowedModels, AllowAllKeys: true,
+			}},
+		}}})
+	plugin, err := governance.Init(t.Context(), nil, logger, nil, config.LiveStore, nil, nil)
+	require.NoError(t, err)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: inferenceSetupAccount{url: upstream.URL}, Logger: logger, LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-pagination")
+	lib.SettleIdentity(ctx)
+	response, bifrostErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, bifrostErr, "%+v", bifrostErr)
+	require.NotNil(t, response)
+
+	ids := make([]string, 0, len(response.Data))
+	for _, model := range response.Data {
+		ids = append(ids, model.ID)
+	}
+	require.Equal(t, []string{"openai/" + allowedModels[0], "openai/" + allowedModels[1]}, ids,
+		"every permitted model must survive pagination without leaking denied models")
+}
+
 // catalogForTest returns a test model catalog that is cleaned up when the test
 // ends, failing the test if it cannot be built.
 func catalogForTest(t testing.TB, baseModelIndex map[string]string) *modelcatalog.ModelCatalog {
@@ -583,6 +766,7 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
 // TestResponsesRetrieveForwardsLastEventID pins that GET /v1/responses/{id}?stream=true resumes a
 // Gemini Interactions stream at the caller's last_event_id rather than replaying it from the start.
 func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {

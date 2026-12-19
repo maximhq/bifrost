@@ -32,7 +32,7 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 		schemas.OpenAI: {key("k1"), key("k2"), key("k3")},
 	})
 	db := store.DB()
-	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("c1")))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("c1"), nil))
 
 	now := time.Now().Truncate(time.Millisecond)
 	expired, graceUntil := now.Add(-time.Hour), now.Add(time.Hour)

@@ -80,7 +80,7 @@ circuit-breaker-policies:
       '409':
         description: A policy with this name already exists.
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 circuit-breaker-policy-by-name:
   put:
@@ -134,7 +134,7 @@ circuit-breaker-policy-by-name:
       '404':
         description: Policy not found.
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
   delete:
     operationId: deleteCircuitBreakerPolicy
@@ -179,7 +179,7 @@ circuit-breaker-policy-by-name:
       '404':
         description: Policy not found.
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 circuit-breaker-state:
   get:
