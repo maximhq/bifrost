@@ -3,8 +3,8 @@
 // refreshes the live store itself, directly or through a method of the configuration type that
 // does, and a manager method that writes the config store, directly, through a function or method
 // of its own package, or through a method of the configuration type that does. What it finds is
-// checked against an allowlist that gives each exception its reason. It is a module of its own
-// under tests/, with no dependencies, so any module can run the same rule over its own tree.
+// checked against an allowlist that gives each exception its reason. It is a package of the
+// tests/lint module, which has no dependencies, so any module can run the same rule over its own tree.
 //
 // It also reports a handler constructor (an exported New...Handler function) whose last result is
 // not an error: a constructor refuses a missing required dependency, so a server wired without it
@@ -23,6 +23,12 @@
 // It also reports a handler that writes the config store again in the branch that handles its
 // manager's failure (a rollback, or a delete of the row it just wrote): a committed write stays, so
 // such a write is a crossing the allowlist must name.
+//
+// It also reports a manager method named for no memory step and one that takes a bool: a method a
+// handler calls after its write is Reload<X> for a create or update, Remove<X> for a delete and
+// Evict<X> for a cache drop, and a removal is its own method, never a flag on the reload. A method
+// that only reads or checks is named for that (Get, List, Is, Validate, ...); anything else is an
+// action the allowlist names with its reason.
 //
 // It is a syntax check. It sees the config store through a selector or variable named
 // ConfigStore or configStore, or a local variable assigned from one; the configuration type
@@ -49,6 +55,8 @@ const (
 	ManagerWrite   = "managerwrite"   // a manager method writes the config store
 	CoreStore      = "corestore"      // a core package declares a store interface
 	Rollback       = "rollback"       // a handler writes the config store again after its manager failed
+	ManagerVerb    = "managerverb"    // a manager method named for no memory step
+	ManagerFlag    = "managerflag"    // a manager method that takes a bool
 )
 
 // Finding is one crossing: its kind, the package it is in, the function (Type.Method or Func)
@@ -533,6 +541,81 @@ func ManagerMethods(files []*ast.File) map[string]bool {
 			}
 			return true
 		})
+	}
+	return out
+}
+
+// managerVerbs are the prefixes of a manager method named for a memory step: Reload<X> brings a
+// created or updated record into memory, Remove<X> drops a deleted one and Evict<X> drops what is
+// cached. managerReadPrefixes are those of a method that reads or checks and changes nothing.
+var (
+	managerVerbs        = []string{"Reload", "Remove", "Evict"}
+	managerReadPrefixes = []string{"Get", "List", "Is", "Validate", "Verify", "Requires", "Resolve", "Overlay", "Narrow", "Inspect", "Estimate", "Test"}
+)
+
+// ManagerNames reports, for each interface in files whose name ends in "Manager", each method whose
+// name starts with neither a manager verb nor a read prefix, or that ends in FromConfigStore
+// (ManagerVerb, named Interface.Method), and each bool parameter of a method (ManagerFlag, named
+// Interface.Method(param), or by position when unnamed).
+func ManagerNames(pkg string, files []*ast.File) []Finding {
+	var out []Finding
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			spec, ok := n.(*ast.TypeSpec)
+			if !ok || !strings.HasSuffix(spec.Name.Name, "Manager") {
+				return true
+			}
+			iface, ok := spec.Type.(*ast.InterfaceType)
+			if !ok {
+				return true
+			}
+			for _, m := range iface.Methods.List {
+				fn, isFunc := m.Type.(*ast.FuncType)
+				if !isFunc {
+					continue
+				}
+				for _, name := range m.Names {
+					method := spec.Name.Name + "." + name.Name
+					if !hasAnyPrefix(name.Name, managerVerbs) && !hasAnyPrefix(name.Name, managerReadPrefixes) || strings.HasSuffix(name.Name, "FromConfigStore") {
+						out = append(out, Finding{Kind: ManagerVerb, Package: pkg, Name: method})
+					}
+					for _, param := range boolParams(fn) {
+						out = append(out, Finding{Kind: ManagerFlag, Package: pkg, Name: method + "(" + param + ")"})
+					}
+				}
+			}
+			return true
+		})
+	}
+	sortFindings(out)
+	return out
+}
+
+// hasAnyPrefix reports whether name starts with one of prefixes.
+func hasAnyPrefix(name string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) })
+}
+
+// boolParams returns the names of fn's parameters of type bool, an unnamed one by its position.
+func boolParams(fn *ast.FuncType) []string {
+	var out []string
+	position := 0
+	for _, field := range fn.Params.List {
+		ident, isBool := field.Type.(*ast.Ident)
+		isBool = isBool && ident.Name == "bool"
+		if len(field.Names) == 0 {
+			if isBool {
+				out = append(out, fmt.Sprintf("#%d", position))
+			}
+			position++
+			continue
+		}
+		for _, name := range field.Names {
+			if isBool {
+				out = append(out, name.Name)
+			}
+			position++
+		}
 	}
 	return out
 }

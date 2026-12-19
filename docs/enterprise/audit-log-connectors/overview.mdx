@@ -35,7 +35,7 @@ Connectors forward events recorded after they are turned on. They do not backfil
 4. Select **Send test event** to send one synthetic event with the settings in the form. Nothing is saved yet. The test event has the tag `bifrost_connector_test`, so you can find it at the destination and filter it out of dashboards.
 5. Turn on **Enabled** and select **Save**.
 
-Saving a connector applies it on every node in a cluster. There is no restart.
+Saving a connector applies it on every node in a cluster. There is no restart. If the saved settings cannot start the connector, for example a CA certificate with no certificate in it, the save answers that the settings are saved but not applied, and a connector that was delivering keeps delivering with its previous settings until settings that start are saved.
 
 <Frame caption="A Splunk connector defined in config.json and since edited in the dashboard. The status card shows cluster-wide totals.">
   <img src="/media/enterprise-audit-connectors-splunk.png" alt="Audit log connectors page with the Splunk connector selected" />
@@ -132,13 +132,13 @@ Each connector page shows its status:
 
 | Field | Meaning |
 | --- | --- |
-| State | `active`, `disabled`, or `error` when the connector could not start with its saved settings. |
-| Sent | Events the destination accepted since the connector was last saved. |
-| Dropped | Events Bifrost gave up on since the connector was last saved. A failed test event also counts. |
+| State | `active`, `disabled`, or `error` when the connector could not start with its saved settings. A connector that was delivering before keeps delivering with its previous settings, and the message says so. |
+| Sent | Events the destination accepted since the settings the connector runs were saved. |
+| Dropped | Events Bifrost gave up on since the settings the connector runs were saved. A failed test event also counts. |
 | Last success | When the destination last accepted a batch. |
 | Last error | The most recent delivery error, such as `destination answered 403` or `put object: AWS error AccessDenied`. |
 
-Sent and Dropped add up the counts of every node in the cluster, so every node shows the same numbers. Each node adds its counts every 5 seconds. Saving the connector starts both counters from zero.
+Sent and Dropped add up the counts of every node in the cluster, so every node shows the same numbers. Each node adds its counts every 5 seconds. Saving settings that start the connector starts both counters from zero. While saved settings cannot start, the counters keep counting what the previous settings deliver.
 
 ---
 

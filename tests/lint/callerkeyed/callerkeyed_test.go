@@ -1,8 +1,8 @@
 // Package callerkeyed is the lint rule that keeps every store holding something for a caller in the
 // caller-keyed cache contract: a live-store table or cache created with a "// caller-keyed: <store>"
 // comment right above it must name a store a callerkeyedcaches_test.go file covers, and a labeled
-// table or cache (livestore.WithLabels, livestore.WithCacheLabels) must carry that comment. It is a module of its own under
-// tests/, with no dependencies, so any module can run the same rule over its own tree.
+// table or cache (livestore.WithLabels, livestore.WithCacheLabels) must carry that comment. It is a package of the
+// tests/lint module, which has no dependencies, so any module can run the same rule over its own tree.
 package callerkeyed
 
 import (
@@ -295,7 +295,7 @@ var rows = []string{"covered tokens"}
 // changes its access. It scans the repository root, two levels up; tests/ (this module included),
 // examples/ and the git-ignored scratch directory are not scanned.
 func TestRepositoryKeepsCallerKeyedStoresInTheContract(t *testing.T) {
-	fset, files, contracts := scan(t, filepath.Join("..", ".."), "tests", "examples", "tmp")
+	fset, files, contracts := scan(t, filepath.Join("..", "..", ".."), "tests", "examples", "tmp")
 	got := check(fset, files, contracts)
 	for _, pos := range got.unmarked {
 		t.Errorf("%s: a labeled table or cache needs a %q comment naming its store in the contract", pos, "// "+marker+" <store>")
