@@ -208,7 +208,7 @@ type ServerCallbacks interface {
 	// the provider's own write evictions here, since those reach only this
 	// process.
 	EvictOauthTokenCacheByID(ctx context.Context, tokenID string)
-	// EvictOauthTokenCacheByTarget drops every cached per-caller OAuth
+	// EvictOauthTokenCacheByTarget drops every cached per-user OAuth
 	// access token bound to target (an MCP client, or another kind of
 	// target) after a target-level mutation that invalidates its token rows
 	// as a set (credential rotation, access reconciliation, deletion).
@@ -219,7 +219,7 @@ type ServerCallbacks interface {
 	// also forwards the provider's own write evictions here, since those
 	// reach only this process.
 	EvictMCPHeaderCredentialCacheByID(ctx context.Context, credentialID string)
-	// EvictHeaderCredentialCacheByTarget drops every cached per-caller
+	// EvictHeaderCredentialCacheByTarget drops every cached per-user
 	// header credential bound to target after a target-level mutation that
 	// invalidates its credential rows as a set (needs_update schema flip,
 	// access reconciliation, deletion).
@@ -1618,7 +1618,7 @@ func (s *BifrostHTTPServer) EvictOauthTokenCacheByID(ctx context.Context, tokenI
 	s.Config.OAuthProvider.EvictUserTokenByID(tokenID)
 }
 
-// EvictOauthTokenCacheByTarget drops every cached per-caller OAuth access
+// EvictOauthTokenCacheByTarget drops every cached per-user OAuth access
 // token bound to target from the in-memory cache. A clustered deployment
 // overrides this to also notify peers.
 func (s *BifrostHTTPServer) EvictOauthTokenCacheByTarget(ctx context.Context, target schemas.CredentialTarget) {
@@ -1660,7 +1660,7 @@ func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByID(ctx context.Contex
 	s.Config.MCPHeadersProvider.EvictCredentialByID(credentialID)
 }
 
-// EvictHeaderCredentialCacheByTarget drops every cached per-caller header
+// EvictHeaderCredentialCacheByTarget drops every cached per-user header
 // credential bound to target from the in-memory cache. A clustered
 // deployment overrides this to also notify peers.
 func (s *BifrostHTTPServer) EvictHeaderCredentialCacheByTarget(ctx context.Context, target schemas.CredentialTarget) {

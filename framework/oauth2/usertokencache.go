@@ -25,7 +25,7 @@ type cachedUserToken struct {
 	expiresAt   *time.Time
 }
 
-// userTokenCache adapts lrucache.Cache to per-caller OAuth access-token
+// userTokenCache adapts lrucache.Cache to per-user OAuth access-token
 // lookups: it owns the binding-key scheme, registers each entry under its
 // token row ID for targeted eviction (refresh, revoke, needs_reauth), treats
 // expired entries as misses via the validator so the database path keeps
