@@ -202,6 +202,21 @@ func TestClassifyErrorType(t *testing.T) {
 			explanation: "our capacity problem, not the upstream's — must not read as provider_overloaded off the 503",
 		},
 		{
+			name: "retiring provider queue drops the request",
+			err: &BifrostError{
+				StatusCode: statusPtr(503),
+				Error:      &ErrorField{Type: Ptr(ProviderShuttingDown)},
+			},
+			requestType: ChatCompletionRequest,
+			want:        ErrorTypeBifrostDropped,
+		},
+		{
+			name:        "upstream 503 without a shutdown marker",
+			err:         providerErr(503),
+			requestType: ChatCompletionRequest,
+			want:        ErrorTypeProviderOverloaded,
+		},
+		{
 			name:        "bifrost failed with no type and no status",
 			err:         &BifrostError{IsBifrostError: true, Error: &ErrorField{Message: "conversion failed"}},
 			requestType: ChatCompletionRequest,
@@ -222,6 +237,25 @@ func TestClassifyErrorType(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ClassifyErrorType(tc.err, tc.requestType); got != tc.want {
 				t.Errorf("ClassifyErrorType() = %q, want %q (%s)", got, tc.want, tc.explanation)
+			}
+		})
+	}
+}
+
+func BenchmarkClassifyErrorType(b *testing.B) {
+	shutdown := providerErr(503)
+	shutdown.Error = &ErrorField{Type: Ptr(ProviderShuttingDown)}
+	for _, tc := range []struct {
+		name string
+		err  *BifrostError
+	}{
+		{"ProviderShutdown", shutdown},
+		{"Upstream503", providerErr(503)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ClassifyErrorType(tc.err, ChatCompletionRequest)
 			}
 		})
 	}
@@ -255,7 +289,7 @@ func TestClassifierOnlyReturnsPublishedVocabulary(t *testing.T) {
 		check(providerErr(status), FileRetrieveRequest)
 	}
 	for _, marker := range []string{
-		RequestCancelled, RequestTimedOut, RequestDropped, ProviderConnectionFailed,
+		RequestCancelled, RequestTimedOut, RequestDropped, ProviderShuttingDown, ProviderConnectionFailed,
 		NoKeySupportsModel, "invalid_request_error", "something_unknown",
 	} {
 		check(bifrostErr(marker, nil), ChatCompletionRequest)

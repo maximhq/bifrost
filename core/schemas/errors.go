@@ -7,6 +7,7 @@ const (
 	RequestTimedOut          = "request_timed_out"
 	RequestDropped           = "request_dropped"
 	ProviderConnectionFailed = "provider_connection_failed"
+	ProviderShuttingDown     = "provider_shutting_down"
 	// Classification reads the declaration core makes at the same site, not this.
 	NoKeySupportsModel = "no_key_supports_model"
 )
@@ -44,7 +45,7 @@ const (
 	ErrorTypeProviderCredentialsExhausted ErrorType = "provider_credentials_exhausted" // every key in the pool was dead
 
 	// bifrost: Bifrost itself failed.
-	ErrorTypeBifrostDropped  ErrorType = "bifrost_dropped" // queue full, request shed
+	ErrorTypeBifrostDropped  ErrorType = "bifrost_dropped" // queue full or shutting down
 	ErrorTypeBifrostInternal ErrorType = "bifrost_internal"
 
 	// Nobody declared and no rule matched. Alarm on it. "_OTHER" is the OTel
@@ -147,7 +148,7 @@ func ClassifyErrorType(err *BifrostError, requestType RequestType) ErrorType {
 			return ErrorTypeCallerCancelled
 		case RequestTimedOut:
 			return ErrorTypeProviderTimeout
-		case RequestDropped:
+		case RequestDropped, ProviderShuttingDown:
 			return ErrorTypeBifrostDropped
 		case ProviderConnectionFailed:
 			return ErrorTypeProviderConnectionFailed
