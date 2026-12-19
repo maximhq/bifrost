@@ -229,8 +229,12 @@ func TestVirtualKeyMetricRemovedWithGovernanceKey(t *testing.T) {
 
 	require.NoError(t, server.Config.ConfigStore.DeleteVirtualKey(ctx, keyID))
 	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
-	// Cleanup stops the plugin's delete worker after a final drain.
-	require.NoError(t, metrics.Cleanup())
+	// The plugin is still running, so only the delete worker can have removed the series; the
+	// shutdown sweep registered with t.Cleanup above runs after this assertion.
+	deadline := time.Now().Add(5 * time.Second)
+	for hasKeySeries(t, metrics, keyID) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	require.False(t, hasKeySeries(t, metrics, keyID), "deleted virtual key still has a metric series")
 }
 
