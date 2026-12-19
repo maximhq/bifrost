@@ -1472,7 +1472,7 @@ func extractResponsesOutputMessages(resp *schemas.BifrostResponsesResponse) []Re
 			})
 
 		case schemas.ResponsesMessageTypeReasoning:
-			reasoning := extractResponsesReasoning(msg.ResponsesReasoning)
+			reasoning := extractResponsesReasoningItem(&msg)
 			if reasoning == "" {
 				continue
 			}
@@ -1542,7 +1542,9 @@ func extractResponsesOutputMessages(resp *schemas.BifrostResponsesResponse) []Re
 			})
 
 		case schemas.ResponsesMessageTypeFileSearchCall,
-			schemas.ResponsesMessageTypeImageGenerationCall:
+			schemas.ResponsesMessageTypeImageGenerationCall,
+			schemas.ResponsesMessageTypeVideoReadCall,
+			schemas.ResponsesMessageTypeVideoMetadataCall:
 			result = append(result, ResponsesMessageSummary{
 				Role:    "assistant",
 				Content: responsesItemTag(&msg, msgType),
@@ -1583,7 +1585,7 @@ func extractResponsesInputMessages(messages []schemas.ResponsesMessage) []Respon
 			result = append(result, summary)
 
 		case schemas.ResponsesMessageTypeReasoning:
-			reasoning := extractResponsesReasoning(msg.ResponsesReasoning)
+			reasoning := extractResponsesReasoningItem(&msg)
 			if reasoning == "" {
 				continue
 			}
@@ -1694,11 +1696,22 @@ func extractResponsesInputMessages(messages []schemas.ResponsesMessage) []Respon
 			})
 
 		case schemas.ResponsesMessageTypeFileSearchCall,
-			schemas.ResponsesMessageTypeImageGenerationCall:
+			schemas.ResponsesMessageTypeImageGenerationCall,
+			schemas.ResponsesMessageTypeVideoReadCall,
+			schemas.ResponsesMessageTypeVideoMetadataCall:
 			result = append(result, ResponsesMessageSummary{
 				Role:    "assistant",
 				Content: responsesItemTag(&msg, msgType),
 			})
+
+		case schemas.ResponsesMessageTypeVideoReadCallOutput,
+			schemas.ResponsesMessageTypeVideoMetadataCallOutput:
+			// Tagged, never expanded: a client-run video_read output carries every sampled frame.
+			summary := ResponsesMessageSummary{Role: "tool", Content: responsesItemTag(&msg, msgType)}
+			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
+				summary.ToolCallID = *msg.ResponsesToolMessage.CallID
+			}
+			result = append(result, summary)
 
 		case schemas.ResponsesMessageTypeLocalShellCallOutput,
 			schemas.ResponsesMessageTypeShellCallOutput,
@@ -1856,6 +1869,49 @@ func extractResponsesReasoning(r *schemas.ResponsesReasoning) string {
 		}
 	}
 	return sb.String()
+}
+
+// extractResponsesReasoningItem returns a reasoning item's text. Providers that
+// return raw thinking (Anthropic, Gemini, Bedrock) carry it in reasoning_text
+// content blocks with an empty summary; the summary wins when both are set.
+// Several blocks are joined with "\n", as core/schemas/mux.go does, so the
+// trace reads like what the client sees. One block is returned without a copy.
+func extractResponsesReasoningItem(msg *schemas.ResponsesMessage) string {
+	if summary := extractResponsesReasoning(msg.ResponsesReasoning); summary != "" {
+		return summary
+	}
+	if msg.Content == nil {
+		return ""
+	}
+	count, size := 0, 0
+	var first string
+	for _, block := range msg.Content.ContentBlocks {
+		if isReasoningTextBlock(block) {
+			if count == 0 {
+				first = *block.Text
+			}
+			count++
+			size += len(*block.Text)
+		}
+	}
+	if count <= 1 {
+		return first
+	}
+	var sb strings.Builder
+	sb.Grow(size + count - 1)
+	for _, block := range msg.Content.ContentBlocks {
+		if isReasoningTextBlock(block) {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(*block.Text)
+		}
+	}
+	return sb.String()
+}
+
+func isReasoningTextBlock(block schemas.ResponsesMessageContentBlock) bool {
+	return block.Type == schemas.ResponsesOutputMessageContentTypeReasoning && block.Text != nil && *block.Text != ""
 }
 
 // extractMessageContent concatenates a chat message's text blocks. Kept as a

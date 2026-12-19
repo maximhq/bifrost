@@ -393,6 +393,7 @@ func (response *GenerateContentResponse) ToBifrostChatResponse() *schemas.Bifros
 // GeminiStreamState tracks tool-call index across streaming chunks.
 type GeminiStreamState struct {
 	nextToolCallIndex int
+	sentRole          bool
 	hadToolCalls      bool // true if any tool calls were seen in this stream
 	streamedCall      geminiStreamedCall
 	callIDs           map[string]struct{} // base call IDs used so far; allocated on the first call
@@ -584,7 +585,8 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 	// Process content parts
 	if candidate.Content != nil && len(candidate.Content.Parts) > 0 {
 		// Set role from the first chunk (Gemini uses "model" for assistant)
-		if candidate.Content.Role != "" {
+		if !state.sentRole && candidate.Content.Role != "" {
+			state.sentRole = true
 			role := candidate.Content.Role
 			if role == string(RoleModel) {
 				role = string(schemas.ChatMessageRoleAssistant)
@@ -634,7 +636,7 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 					jsonArgs = string(part.FunctionCall.Args)
 				}
 
-				callID := upstreamCallID(part.FunctionCall.ID, part.FunctionCall.Name, state.callIDTaken)
+				callID := streamCallID(part.FunctionCall, state.callIDTaken)
 				state.takeCallID(callID)
 				callID = joinThoughtSignature(callID, part.ThoughtSignature)
 

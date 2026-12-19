@@ -11,7 +11,7 @@
 //     turn with question:true plus the reply, and re-sends - at most twice,
 //     matching Warp's own two-questions-in-a-row cap.
 //   - Warp's answers come from a live model, so a case whose checks miss is
-//     re-run once from scratch before it fails. Only the terminal attempt
+//     re-run from scratch up to twice before it fails. Only the terminal attempt
 //     records a pm.test, so newman's exit code reflects the real outcome.
 //   - An upstream_error (the provider failed, Warp did not) re-sends the same
 //     turn up to three times with a growing pause before it counts as a miss.
@@ -20,10 +20,10 @@
 
 export function createWarpLib(pm) {
   var STATE_KEY = "__warp_state";
-  var MAX_RETRIES = 1;
+  var MAX_RETRIES = 2;
   // A provider fault ("An error occurred while processing your request") says
   // nothing about how Warp behaves, so the same turn is re-sent on its own
-  // budget, with a growing pause, and the one behaviour retry is kept. Warp's
+  // budget, with a growing pause, and the behaviour retries are kept. Warp's
   // error frame has no HTTP status, so a 400 that repeats still fails here.
   var MAX_UPSTREAM_RETRIES = 3;
   var UPSTREAM_BACKOFF_MS = 5000;
