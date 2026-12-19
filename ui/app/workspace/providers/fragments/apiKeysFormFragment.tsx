@@ -225,6 +225,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 	const isDatabricks = effectiveProvider === "databricks";
 	const isGithubCopilot = effectiveProvider === "github-copilot";
 	const isCloudflare = effectiveProvider === "cloudflare";
+	const isCoreWeaveForge = effectiveProvider === "coreweave_forge";
 	// openai, and every custom provider built on the openai base, may mint its bearer from
 	// oauth_key_config instead of carrying a static API key.
 	const isOpenAICompatible = effectiveProvider === "openai";
@@ -1143,6 +1144,25 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							</FormItem>
 						)}
 					/>
+					<FormField
+						control={control}
+						name="key.vertex_key_config.use_native_structured_output"
+						render={({ field }) => (
+							<FormItem className="flex flex-row items-center justify-between rounded-sm border p-2">
+								<div className="space-y-1.5">
+									<FormLabel>{t("providers.keys.nativeStructuredOutput")}</FormLabel>
+									<FormDescription>{t("providers.keys.nativeStructuredOutputHelp")}</FormDescription>
+								</div>
+								<FormControl>
+									<Switch
+										data-testid="apikey-vertex-use-native-structured-output-switch"
+										checked={field.value ?? false}
+										onCheckedChange={field.onChange}
+									/>
+								</FormControl>
+							</FormItem>
+						)}
+					/>
 					{supportsBatchAPI && <BatchAPIFormField control={control} form={form} />}
 					<ServiceTierFormField control={control} tiers={serviceTiers} />
 				</div>
@@ -1414,6 +1434,32 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 								<FormDescription>{t("providers.keys.cloudflareAccountIdHelp")}</FormDescription>
 								<FormControl>
 									<SecretVarInput data-testid="key-input-cloudflare-account-id" placeholder="env.CLOUDFLARE_ACCOUNT_ID" {...field} />
+								</FormControl>
+								<FormMessage />
+							</FormItem>
+						)}
+					/>
+				</div>
+			)}
+			{isCoreWeaveForge && (
+				<div className="space-y-4">
+					<FormField
+						control={control}
+						name="key.coreweave_forge_key_config.project"
+						render={({ field }) => (
+							<FormItem>
+								<FormLabel>
+									{t("providers.keys.coreweaveForgeProject")} {t("providers.optionalParen")}
+								</FormLabel>
+								<FormDescription>{t("providers.keys.coreweaveForgeProjectHelp")}</FormDescription>
+								<FormControl>
+									<Input
+										data-testid="key-input-coreweave-forge-project"
+										// i18n-ignore: example <team>/<project> identifier format
+										placeholder="my-team/my-project"
+										{...field}
+										value={field.value ?? ""}
+									/>
 								</FormControl>
 								<FormMessage />
 							</FormItem>

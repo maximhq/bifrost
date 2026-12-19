@@ -151,6 +151,17 @@ describe("profileBudgetLines", () => {
 	it("leaves a single profile's lines unlabelled", () => {
 		expect(profileBudgetLines([profile(1, "Admin", 0, 500)])[0].label).toBeUndefined();
 	});
+
+	it("keeps each profile's reset mode on its own lines", () => {
+		const lines = profileBudgetLines([
+			profile(1, "Aligned", 0, 500, { calendar_aligned: true }),
+			profile(2, "Rolling", 0, 2000, { calendar_aligned: false }),
+		]);
+		expect(lines.map((l) => [l.label, l.calendarAligned])).toEqual([
+			["Aligned", true],
+			["Rolling", false],
+		]);
+	});
 });
 
 describe("allProfilesSpent", () => {
@@ -172,6 +183,17 @@ describe("allProfilesSpent", () => {
 	});
 });
 describe("summarizeProfileBudgets", () => {
+	it("marks the shared period calendar-aligned only when every budgeted profile is", () => {
+		const aligned = profile(1, "A", 0, 500, { calendar_aligned: true });
+		const rolling = profile(2, "B", 0, 500, { calendar_aligned: false });
+		const mixed = summarizeProfileBudgets([aligned, rolling]);
+		expect(mixed.calendarAligned).toBe(false);
+		expect(mixed.lines.map((l) => l.calendarAligned)).toEqual([true, false]);
+		expect(summarizeProfileBudgets([aligned, { ...rolling, calendar_aligned: true }]).calendarAligned).toBe(true);
+		// A profile with no budget does not decide the period's label.
+		expect(summarizeProfileBudgets([aligned, profile(3, "Free", 0, 0, { budgets: [] })]).calendarAligned).toBe(true);
+	});
+
 	it("folds the reported case into one total that is not spent", () => {
 		const summary = summarizeProfileBudgets([
 			profile(1, "Admin", 500.01, 500),

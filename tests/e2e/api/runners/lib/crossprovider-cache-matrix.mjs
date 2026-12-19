@@ -135,8 +135,8 @@ const REASONING_MAX_TOKENS = 4096;
 // matrix (vertex/claude-opus-4-7, vertex/claude-opus-4-8, bedrock_mantle/anthropic.claude-opus-4-8)
 // answered inside 256 and stay unlisted, per the observed-truncation-only rule above.
 const REASONING_BUDGET_MODELS = new Set([
-  "openai/gpt-5",
-  "openai/gpt-5-mini",
+  "openai/gpt-5.1",
+  "openai/gpt-5.4-mini",
   "bedrock/global.anthropic.claude-sonnet-5",
 ]);
 
@@ -224,8 +224,8 @@ const CELLS = [
   // --- OpenAI API, GPT family: latest through several generations back -----------------------
   { provider: "openai", family: "gpt", model: "openai/gpt-5.6", shape: "chat", mechanism: "implicit" },
   { provider: "openai", family: "gpt", model: "openai/gpt-5.6-sol", shape: "chat", mechanism: "implicit" },
-  { provider: "openai", family: "gpt", model: "openai/gpt-5", shape: "chat", mechanism: "implicit" },
-  { provider: "openai", family: "gpt", model: "openai/gpt-5-mini", shape: "chat", mechanism: "implicit" },
+  { provider: "openai", family: "gpt", model: "openai/gpt-5.1", shape: "chat", mechanism: "implicit" },
+  { provider: "openai", family: "gpt", model: "openai/gpt-5.4-mini", shape: "chat", mechanism: "implicit" },
   { provider: "openai", family: "gpt", model: "openai/gpt-4.1", shape: "chat", mechanism: "implicit" },
   { provider: "openai", family: "gpt", model: "openai/gpt-4o-mini", shape: "chat", mechanism: "implicit" },
 

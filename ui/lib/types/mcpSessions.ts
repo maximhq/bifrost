@@ -179,12 +179,15 @@ export interface MCPFlowStartResponse {
 	authorize_url: string;
 }
 
-// The page a sign-in starts from, which the OAuth callback returns a signed-in caller to.
+/** @deprecated Send the dashboard page as a `return_url` path instead. */
 export type MCPSessionConnectOrigin = "home";
 
 export interface MCPSessionConnectRequest {
 	mcp_client_id: string;
+	/** @deprecated Use `return_url`. */
 	origin?: MCPSessionConnectOrigin;
+	// Where the OAuth callback returns to, with status and error appended: a /workspace/ path, or an allowlisted URL.
+	return_url?: string;
 }
 
 // POST /mcp/sessions/connect: an OAuth sign-in answers the provider's authorize URL to open;

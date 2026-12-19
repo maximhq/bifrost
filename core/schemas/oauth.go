@@ -18,6 +18,14 @@ type OAuth2Provider interface {
 	// every retained admin credential carries.
 	GetAdminAccessToken(ctx context.Context, mcpClientID string) (string, error)
 
+	// GetLastUserAccessToken resolves the token of the caller who signed in to
+	// the MCP client most recently, for a client whose admin credential is
+	// dead. skip passes over that many usable sign-ins, for a caller whose
+	// earlier ones the MCP server rejected. ErrOAuth2TokenNotFound when mode,
+	// or the global setting it inherits, is off, and when no caller holds a
+	// usable token.
+	GetLastUserAccessToken(ctx context.Context, mcpClientID string, mode MCPLastUserCredential, skip int) (string, error)
+
 	// ValidateToken checks if the token is still valid
 	ValidateToken(ctx context.Context, oauthConfigID string) (bool, error)
 
@@ -42,9 +50,11 @@ type OAuth2Provider interface {
 	// (external MCP client OAuth init), the column is left NULL and stamped
 	// at completion. origin names the dashboard page the sign-in starts from,
 	// which the callback returns a signed-in caller to; "" for none. A reused
-	// pending flow takes the origin of this initiation. Returns (flow
-	// initiation details, flow row ID, error).
-	InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode MCPAuthMode, origin string) (*OAuth2FlowInitiation, string, error)
+	// pending flow takes the origin of this initiation. returnURL is the
+	// caller's own page the callback redirects to instead, already checked
+	// against the allowlist; "" for none, and a reused flow takes it the same
+	// way. Returns (flow initiation details, flow row ID, error).
+	InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode MCPAuthMode, origin string, returnURL string) (*OAuth2FlowInitiation, string, error)
 
 	// CompleteUserOAuthFlow handles the OAuth callback for a per-user flow.
 	// Returns the caller and MCP client the new token was stored for, as the
@@ -238,6 +248,7 @@ type OAuth2Config struct {
 
 	RequirePublicTarget bool   `json:"-"` // Server-set from the owning MCP client: OAuth requests may reach only public addresses
 	ClientMetadataURL   string `json:"-"` // Server-set: Bifrost's Client ID Metadata Document URL
+	ReturnURL           string `json:"-"` // Server-set: allowlisted page the callback redirects to; "" keeps the Bifrost page
 }
 
 // OauthToken represents OAuth access and refresh tokens

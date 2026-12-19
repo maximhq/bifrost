@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -723,6 +724,26 @@ func TestPerformanceIndexesCoverProjectIDs(t *testing.T) {
 	assert.Equal(t, "mcp_tool_logs", tables["idx_mcp_logs_project_id"])
 }
 
+// TestRankingIndexStepRunsBeforeModelRouterColumns pins a SQLite upgrade from a release older
+// than the ranking index step: logs_add_ranking_name_timestamp_indexes runs before
+// logs_add_model_routing_columns adds model_router_id, so it must not index that column, and
+// logs_add_model_router_timestamp_index builds the router composite once the column exists.
+func TestRankingIndexStepRunsBeforeModelRouterColumns(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	// The logs table as a release before model routers left it.
+	require.NoError(t, db.Migrator().CreateTable(&Log{}))
+	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_model_router_ts"))
+	require.NoError(t, db.Migrator().DropColumn(&Log{}, "model_router_id"))
+
+	require.NoError(t, migrationAddRankingNameTimestampIndexes(ctx, db, testLogger{}), "the ranking step only indexes columns an older table has")
+
+	require.NoError(t, db.Migrator().AddColumn(&Log{}, "ModelRouterID"))
+	require.NoError(t, migrationAddModelRouterTimestampIndex(ctx, db, testLogger{}))
+	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_model_router_ts"), "the last step builds the router composite")
+}
+
 // TestPerformanceIndexesHaveNoDuplicateColumns keeps the background builder from building the
 // same index twice under two names: a second index on the same columns costs a full build on
 // every upgraded deployment and a write on every insert, and the planner still picks one. A
@@ -1263,6 +1284,32 @@ func TestIndexBuildersIgnoreSameNamedIndexInOtherSchema(t *testing.T) {
 		require.NoError(t, db.Raw("SELECT to_regclass(?) IS NOT NULL", shadow+"."+idx.name).Scan(&shadowKept).Error)
 		assert.True(t, shadowKept, "the builders must not drop %s.%s", shadow, idx.name)
 	}
+}
+
+// TestUsageIndexBuilderReplacesANonBtreeIndex pins that the builder and CheckUsageIndexes agree on the shape of
+// the usage index: a valid whole-table BRIN index on (inc_number, timestamp, id) under the usage index's name is
+// rebuilt as the btree, so readiness does not stay refused after a restart.
+func TestUsageIndexBuilderReplacesANonBtreeIndex(t *testing.T) {
+	_, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Exec("DROP INDEX IF EXISTS idx_logs_inc_number").Error)
+	require.NoError(t, db.Exec("CREATE INDEX idx_logs_inc_number ON logs USING brin (inc_number, timestamp, id)").Error)
+
+	conn := acquirePerfTestSQLConn(t, ctx, db)
+	require.NoError(t, ensurePerformanceIndexes(ctx, conn, testLogger{}))
+
+	var method string
+	require.NoError(t, db.Raw(`
+		SELECT am.amname
+		FROM pg_index pi
+		JOIN pg_class ic ON ic.oid = pi.indexrelid
+		JOIN pg_am am ON am.oid = ic.relam
+		WHERE pi.indrelid = to_regclass(?) AND ic.relname = 'idx_logs_inc_number' AND pi.indisvalid
+	`, pgTestSchema+".logs").Scan(&method).Error)
+	require.Equal(t, "btree", method, "the BRIN index is rebuilt as the btree the usage reads need")
+	on, err := pgIndexOnColumns(ctx, conn, "logs", "idx_logs_inc_number", usageIndexColumns)
+	require.NoError(t, err)
+	require.True(t, on)
 }
 
 // parkedLogIndexBuild is a CREATE INDEX CONCURRENTLY that pod 1 started and that
@@ -1862,4 +1909,298 @@ func TestObjectStoreIDColumnMigration_Postgres(t *testing.T) {
 	for _, model := range objectStoreIDColumnModels {
 		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added on Postgres", model)
 	}
+}
+
+// TestMigrationWidenModelRouterIDColumns_Postgres runs the step on logs tables
+// shaped as before it and after it, each with the partial router index, a
+// filter view that selects every column of logs, as the team, customer and
+// business unit filter views do, and a filter view that names its columns.
+func TestMigrationWidenModelRouterIDColumns_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	const step = "logs_widen_model_router_id_columns"
+	setup := func(t *testing.T, width int) {
+		t.Helper()
+		drop := func() {
+			db.Exec("DROP MATERIALIZED VIEW IF EXISTS router_report")
+			db.Exec("DROP TABLE IF EXISTS logs CASCADE")
+			db.Exec("DROP TABLE IF EXISTS model_routing_suggestions CASCADE")
+		}
+		drop()
+		t.Cleanup(drop)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE logs (id VARCHAR(255) PRIMARY KEY, timestamp TIMESTAMP NOT NULL, team_id VARCHAR(255), model VARCHAR(255), model_router_id VARCHAR(%d))`, width)).Error)
+		require.NoError(t, db.Exec(`CREATE INDEX idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_teams AS SELECT DISTINCT f.team_id AS id FROM (SELECT l.* FROM logs l) f`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_models AS SELECT DISTINCT model FROM logs`).Error)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE model_routing_suggestions (id VARCHAR(36) PRIMARY KEY, router_id VARCHAR(%d) NOT NULL)`, width)).Error)
+		db.Exec(`DELETE FROM migrations WHERE id = ?`, step)
+	}
+	// Each statement the step runs, in order.
+	var statements []string
+	require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:capture_widen_statements", func(tx *gorm.DB) {
+		statements = append(statements, tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() { _ = db.Callback().Raw().Remove("test:capture_widen_statements") })
+	position := func(prefix string) int {
+		for i, sql := range statements {
+			if strings.HasPrefix(sql, prefix) {
+				return i
+			}
+		}
+		return -1
+	}
+	exists := func(kind, name string) bool {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = ? AND c.relkind = ?`, name, kind).Scan(&n).Error)
+		return n > 0
+	}
+	width := func(table, column string) int64 {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT character_maximum_length FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, table, column).Scan(&n).Error)
+		return n
+	}
+	long := strings.Repeat("r", 255)
+	insert := `INSERT INTO logs (id, timestamp, model_router_id) VALUES (?, NOW(), ?)`
+
+	t.Run("a column of 64 characters is widened once the index and views on it are gone", func(t *testing.T) {
+		setup(t, 64)
+		require.Error(t, db.Exec(insert, "before", long).Error, "varchar(64) refuses it before the migration")
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+
+		alter := position("ALTER TABLE logs ")
+		require.GreaterOrEqual(t, alter, 0, "logs is widened")
+		assert.Less(t, position("DROP INDEX IF EXISTS idx_logs_model_router_id"), alter, "the partial index is dropped before the widening, which would otherwise rebuild it under the lock")
+		assert.Less(t, position("DROP MATERIALIZED VIEW IF EXISTS mv_filter_teams"), alter, "the view reading the column is dropped before the widening, which it would otherwise block")
+		assert.False(t, exists("i", "idx_logs_model_router_id"))
+		assert.False(t, exists("m", "mv_filter_teams"), "the view upkeep makes it again after the migrations")
+		assert.True(t, exists("m", "mv_filter_models"), "a view that names its columns is kept")
+		assert.EqualValues(t, 255, width("logs", "model_router_id"))
+		assert.EqualValues(t, 255, width("model_routing_suggestions", "router_id"))
+		require.NoError(t, db.Exec(insert, "after", long).Error)
+		rebuilt := false
+		for _, idx := range modelRouterTimestampIndexes {
+			rebuilt = rebuilt || (idx.column == "model_router_id" && idx.replaces == "idx_logs_model_router_id")
+		}
+		assert.True(t, rebuilt, "the background index build makes the router index again")
+	})
+
+	t.Run("a column already 255 characters wide is left as it is", func(t *testing.T) {
+		setup(t, 255)
+		var before, after int64
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&before).Error)
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&after).Error)
+		assert.Equal(t, before, after, "the index is kept, not rebuilt")
+		assert.True(t, exists("m", "mv_filter_teams"), "the view is kept")
+		assert.Negative(t, position("ALTER TABLE "), "nothing is altered")
+	})
+
+	t.Run("a view this store does not manage is left alone, and the step changes nothing", func(t *testing.T) {
+		setup(t, 64)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW router_report AS SELECT l.* FROM logs l`).Error)
+		require.Error(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}), "Postgres refuses the widening while that view reads the column")
+		assert.True(t, exists("m", "router_report"))
+		assert.True(t, exists("m", "mv_filter_teams"), "the step's drops roll back with it")
+		assert.True(t, exists("i", "idx_logs_model_router_id"))
+		assert.EqualValues(t, 64, width("logs", "model_router_id"))
+	})
+}
+
+// incNumberModels is the model of each table incNumberStep covers.
+var incNumberModels = map[string]any{"mcp_tool_logs": &MCPToolLog{}, "agent_logs": &AgentLog{}, "relay_logs": &RelayLog{}}
+
+// forgetIncNumberMigrations clears the ledger rows of the inc_number steps so a test can run them again.
+func forgetIncNumberMigrations(db *gorm.DB) {
+	for table := range incNumberModels {
+		db.Exec("DELETE FROM migrations WHERE id = ?", table+"_add_inc_number_column")
+	}
+}
+
+// runIncNumberSteps runs the inc_number step of each table in order and stops at the first error.
+func runIncNumberSteps(ctx context.Context, db *gorm.DB) error {
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		if err := incNumberStep(table, incNumberModels[table]).run(ctx, db, testLogger{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestMigrationAddIncNumberToLogTables_Postgres pins that the three log tables from before the column gain a
+// nullable inc_number fed by a sequence of their own, keep their rows with a NULL number, number the rows
+// written after it, survive a second run, and that the rollback takes the default, the sequence and the column
+// away again.
+func TestMigrationAddIncNumberToLogTables_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	drop := func() {
+		for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+			db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE")
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)")
+	forgetIncNumberMigrations(db)
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, db.Exec("CREATE TABLE "+table+" (id VARCHAR(255) PRIMARY KEY)").Error)
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('existing')").Error)
+	}
+
+	ctx := context.Background()
+	require.NoError(t, runIncNumberSteps(ctx, db))
+	forgetIncNumberMigrations(db)
+	require.NoError(t, runIncNumberSteps(ctx, db), "the migration is idempotent")
+
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		var sequence string
+		require.NoError(t, db.Raw("SELECT COALESCE(pg_get_serial_sequence(?, 'inc_number'), '')", table).Scan(&sequence).Error)
+		require.Contains(t, sequence, table+"_inc_number_seq", "the sequence is owned by the column")
+
+		type numberedRow struct {
+			ID        string
+			IncNumber *int64
+		}
+		var existing []numberedRow
+		require.NoError(t, db.Raw("SELECT id, inc_number FROM "+table+" WHERE id = 'existing'").Scan(&existing).Error)
+		require.Len(t, existing, 1, "the row from before the column is kept in %s", table)
+		require.Nil(t, existing[0].IncNumber, "the row from before the column has no number, and nothing was backfilled")
+
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('new1')").Error)
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('new2')").Error)
+		var numbered []numberedRow
+		require.NoError(t, db.Raw("SELECT id, inc_number FROM "+table+" WHERE id IN ('new1', 'new2') ORDER BY id").Scan(&numbered).Error)
+		require.Len(t, numbered, 2)
+		require.NotNil(t, numbered[0].IncNumber)
+		require.NotNil(t, numbered[1].IncNumber)
+		require.Positive(t, *numbered[0].IncNumber, "new1 takes a number from the sequence")
+		require.Greater(t, *numbered[1].IncNumber, *numbered[0].IncNumber, "new2, inserted after new1, gets a larger number")
+	}
+
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, incNumberMigration(ctx, testLogger{}, table, incNumberModels[table]).Rollback(tx))
+	}
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		var columns int
+		require.NoError(t, tx.Raw("SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = 'inc_number'", table).Scan(&columns).Error)
+		require.Zero(t, columns, "rollback drops the column of %s", table)
+		var sequences int
+		require.NoError(t, tx.Raw("SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relnamespace = to_regnamespace(current_schema()) AND relname = ?", table+"_inc_number_seq").Scan(&sequences).Error)
+		require.Zero(t, sequences, "rollback drops the sequence of %s", table)
+	}
+}
+
+// TestMigrationAddIncNumberToLogTables_SQLite pins that the column is added without a sequence, rows are
+// kept, and a second run changes nothing. SQLite's cut uses the row id, as it does for logs.
+func TestMigrationAddIncNumberToLogTables_SQLite(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, db.Exec("CREATE TABLE "+table+" (id TEXT PRIMARY KEY)").Error)
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('existing')").Error)
+	}
+	ctx := context.Background()
+	require.NoError(t, runIncNumberSteps(ctx, db))
+	require.NoError(t, runIncNumberSteps(ctx, db), "the migration is idempotent")
+	for _, model := range []any{&MCPToolLog{}, &AgentLog{}, &RelayLog{}} {
+		require.True(t, db.Migrator().HasColumn(model, "IncNumber"))
+	}
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		var existing []struct {
+			IncNumber *int64
+		}
+		require.NoError(t, db.Raw("SELECT inc_number FROM "+table+" WHERE id = 'existing'").Scan(&existing).Error)
+		require.Len(t, existing, 1, "the row from before the column is kept in %s", table)
+		require.Nil(t, existing[0].IncNumber, "the row from before the column has no number in %s", table)
+	}
+}
+
+// TestIncNumberIndexesAreInThePerformanceBuilder pins that every log table's btree on inc_number is built by
+// the background builder, which is what keeps the migration and the boot from waiting on a large table, and
+// that the usage sync checks the index of each table it reads.
+func TestIncNumberIndexesAreInThePerformanceBuilder(t *testing.T) {
+	built := map[string]string{}
+	for _, idx := range performanceIndexes {
+		built[idx.name] = idx.table
+		if strings.Contains(idx.sql, "(inc_number") {
+			require.Contains(t, idx.sql, "CREATE INDEX CONCURRENTLY IF NOT EXISTS", idx.name)
+			require.NotContains(t, idx.sql, "WHERE", "%s is not partial: the first round reads the rows without a number", idx.name)
+		}
+	}
+	// The builder stops at the first failed index, so these go last: a failed build on logs must not block
+	// the indexes of other features after it.
+	for _, idx := range performanceIndexes[len(performanceIndexes)-4:] {
+		require.Contains(t, idx.sql, "(inc_number", "%s is among the last four", idx.name)
+	}
+	// The three the sync reads walk the rows with no number by (timestamp, id), and are built gently.
+	for _, idx := range performanceIndexes {
+		if _, read := usageIndexes[idx.table]; read && idx.name == usageIndexes[idx.table] {
+			require.Contains(t, idx.sql, "(inc_number, timestamp, id)", idx.name)
+			require.Equal(t, usageIndexColumns, idx.columns, idx.name)
+			require.True(t, idx.gentle, idx.name)
+		}
+	}
+	assert.Equal(t, "logs", built["idx_logs_inc_number"])
+	assert.Equal(t, "mcp_tool_logs", built["idx_mcp_logs_inc_number"])
+	assert.Equal(t, "agent_logs", built["idx_agent_logs_inc_number"])
+	assert.Equal(t, "relay_logs", built["idx_relay_logs_inc_number"])
+	for _, source := range usageSources {
+		assert.Equal(t, source.table, built[usageIndexes[source.table]], "the sync checks an index on %s", source.table)
+	}
+}
+
+// TestMigrationAddIncNumberToLogTablesBoundsLockWait pins the boot behaviour on a busy table: a read that
+// holds relay_logs makes the step fail on its own 5 s lock_timeout, as a lock-not-available error the step
+// retry recognises, instead of queueing for the lock and stalling every query behind it. Each table is its own
+// transaction, so the tables before the blocked one are already committed and hold no lock, and the blocked
+// step succeeds once the read ends.
+func TestMigrationAddIncNumberToLogTablesBoundsLockWait(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	drop := func() {
+		for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+			db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE")
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)")
+	forgetIncNumberMigrations(db)
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, db.Exec("CREATE TABLE "+table+" (id VARCHAR(255) PRIMARY KEY)").Error)
+	}
+
+	holder := db.Begin()
+	require.NoError(t, holder.Error)
+	require.NoError(t, holder.Exec("SELECT 1 FROM relay_logs LIMIT 1").Error)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	started := time.Now()
+	err := runIncNumberSteps(ctx, db)
+	elapsed := time.Since(started)
+	require.NoError(t, holder.Rollback().Error)
+
+	require.Error(t, err, "the migration must not wait out a held table lock")
+	require.True(t, postgresconn.IsLockNotAvailableError(err), "the step retry must recognise it: %v", err)
+	require.Less(t, elapsed, 15*time.Second)
+	require.True(t, db.Migrator().HasColumn("mcp_tool_logs", "inc_number"), "the tables before the blocked one are committed on their own")
+	require.True(t, db.Migrator().HasColumn("agent_logs", "inc_number"))
+	require.False(t, db.Migrator().HasColumn("relay_logs", "inc_number"))
+
+	require.NoError(t, runIncNumberSteps(context.Background(), db))
+	require.True(t, db.Migrator().HasColumn("relay_logs", "inc_number"))
 }
