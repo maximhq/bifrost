@@ -1,0 +1,158 @@
+---
+title: "Scaleway"
+description: "Connect Scaleway Generative APIs Serverless to Bifrost using a custom OpenAI-compatible provider."
+icon: "cloud"
+---
+
+## Overview
+
+[Scaleway Generative APIs](https://www.scaleway.com/en/docs/generative-apis/quickstart/) provide an OpenAI-compatible API for accessing hosted language models.
+
+Bifrost supports Scaleway through its existing [custom provider](/providers/custom-providers) mechanism using the OpenAI base format. No additional provider implementation is required.
+
+This guide covers Generative APIs Serverless model discovery and chat completions. Dedicated Deployments are outside its scope.
+
+## Prerequisites
+
+- A Scaleway account with access to Generative APIs.
+- A Scaleway API secret key.
+- A running Bifrost gateway.
+- `curl` and `jq` for the verification examples.
+
+## Configure Scaleway
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers** and click **Add New Provider**.
+2. Add a custom provider with the name `scaleway`.
+3. Select **OpenAI** as the base format.
+4. Set **Base URL** to `https://api.scaleway.ai`.
+5. Under **Allowed Request Types**, enable **List Models** and **Chat Completion**. Disable unrelated request types.
+6. Add a key named `scaleway-key` using your Scaleway API secret key.
+7. Allow all models for this key to avoid maintaining a static model list.
+8. Save the configuration.
+
+</Tab>
+<Tab title="config.json">
+
+Make the `SCW_SECRET_KEY` environment variable available to the Bifrost process.
+
+Add the following provider configuration to your `config.json`:
+
+```json
+{
+  "providers": {
+    "scaleway": {
+      "keys": [
+        {
+          "name": "scaleway-key",
+          "value": "env.SCW_SECRET_KEY",
+          "models": ["*"],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.scaleway.ai"
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true
+        }
+      }
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+### Configuration fields
+
+| Field | Required for this setup | Value |
+|---|---|---|
+| Provider name | Yes | `scaleway` |
+| Base provider type | Yes | `openai` |
+| Base URL | Yes | `https://api.scaleway.ai` |
+| API secret key | Yes | `env.SCW_SECRET_KEY` |
+| Key name | Yes | A descriptive name such as `scaleway-key` |
+| Allowed models | Recommended | `["*"]` for dynamic model discovery |
+| Key weight | Recommended | `1.0` |
+| Allowed request types | Recommended | Model listing and chat completion |
+| Project ID | No | Optional URL path segment |
+
+### Optional project ID
+
+To target a specific Scaleway project, replace the Base URL with:
+
+```text
+https://api.scaleway.ai/<project_id>
+```
+
+Replace `<project_id>` with your Scaleway project identifier.
+
+The generic custom provider configuration does not expose a separate Scaleway project ID field.
+
+<Note>
+Do not append `/v1` to the Base URL. Bifrost's OpenAI provider adds `/v1/models` and `/v1/chat/completions` to the configured URL.
+</Note>
+
+## Discover available models
+
+Scaleway model availability may change over time. Retrieve the current model list rather than hardcoding model identifiers.
+
+```bash
+curl -fsS http://localhost:8080/v1/models \
+  | jq -r '.data[].id | select(startswith("scaleway/"))'
+```
+
+Select a chat-capable model from the returned list.
+
+See the [Scaleway supported models documentation](https://www.scaleway.com/en/docs/generative-apis/reference-content/supported-models/) for model capabilities.
+
+## Send a chat completion
+
+Set `MODEL_ID` to a chat-capable model identifier returned by the previous command, including the `scaleway/` prefix.
+
+```bash
+curl -fsS http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg model "$MODEL_ID" '{
+    model: $model,
+    messages: [
+      {
+        role: "user",
+        content: "Reply only with OK"
+      }
+    ],
+    max_tokens: 16
+  }')"
+```
+
+A successful request returns an OpenAI-compatible chat completion response with an assistant message.
+
+If authentication is enabled on your Bifrost gateway, include the appropriate gateway credentials in both requests.
+
+## Pricing
+
+If pricing information is unavailable for a custom Scaleway model, configure a [pricing override](/providers/custom-pricing) using the current Scaleway pricing information.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Authentication error | Verify the Scaleway API secret key and project permissions. |
+| Model listing fails | Verify the Base URL and that List Models is enabled. |
+| Model not found | Refresh the model list and check the allowed models configuration. |
+| Unexpected 404 response | Ensure the Base URL does not end with `/v1`. |
+| Unsupported operation | Verify that Chat Completion is enabled. |
+
+## Further reading
+
+- [Scaleway Generative APIs quickstart](https://www.scaleway.com/en/docs/generative-apis/quickstart/)
+- [Scaleway supported models](https://www.scaleway.com/en/docs/generative-apis/reference-content/supported-models/)
+- [Custom providers](/providers/custom-providers)
+- [Custom pricing](/providers/custom-pricing)

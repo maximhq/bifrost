@@ -197,6 +197,7 @@
               "providers/reasoning",
               "providers/performance",
               "providers/custom-providers",
+              "providers/scaleway",
               "providers/self-hosted-decision-models",
               "providers/custom-pricing",
               "providers/datasheet-editor",
