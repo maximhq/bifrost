@@ -108,7 +108,7 @@ S3 fields (all values support the `env.<NAME>` indirection to read from environm
 | `secret_access_key` | conditional | Pairs with `access_key_id`. |
 | `session_token` | optional | For temporary STS credentials. |
 | `role_arn` | optional | Assume this role instead of using static keys. |
-| `endpoint` | optional | Override for S3-compatible stores (MinIO, Wasabi). For Cloudflare R2, use `type: "r2"` instead; see [Cloudflare R2](/deployment-guides/config-json/storage#cloudflare-r2). |
+| `endpoint` | optional | Override for S3-compatible stores (MinIO, Wasabi). Cloudflare R2 has its own `type`; see [Cloudflare R2](#cloudflare-r2). |
 | `force_path_style` | optional | Set `true` for most S3-compatible endpoints. |
 | `prefix` | optional | Object key prefix. Defaults to `bifrost`. |
 | `compress` | optional | Legacy gzip switch, same as `"compression": "gzip"`. Defaults to `false`. |
@@ -116,6 +116,48 @@ S3 fields (all values support the `env.<NAME>` indirection to read from environm
 | `compression` | optional | `none`, `gzip`, `snappy` or `zstd`. For `json` only `none` and `gzip` are allowed. Defaults to `none` for JSON (`gzip` when `compress` is `true`) and `snappy` for Parquet. |
 
 A live example is checked in at `examples/configs/withobjectstorages3/config.json`.
+
+### Cloudflare R2
+
+Use `type: "r2"` for Cloudflare R2, not `type: "s3"` with an R2 `endpoint`. The S3 backend sends object tags, which R2 does not support, and optional checksum trailers, which can make R2 reject gzip uploads with `SignatureDoesNotMatch`. The R2 backend leaves out both.
+
+```json
+{
+  "logs_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "/app/data/logs.db"
+    },
+    "object_storage": {
+      "type": "r2",
+      "bucket": "env.R2_BUCKET",
+      "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+      "access_key_id": "env.R2_ACCESS_KEY_ID",
+      "secret_access_key": "env.R2_SECRET_ACCESS_KEY",
+      "prefix": "bifrost/logs",
+      "compress": true
+    },
+    "object_storage_exclude_fields": []
+  }
+}
+```
+
+R2 fields (all values support the `env.<NAME>` indirection):
+
+| Field | Required | Notes |
+|---|---|---|
+| `type` | yes | Must be `"r2"`. |
+| `bucket` | yes | R2 bucket name. |
+| `endpoint` | yes | Account-level S3 API URL, `https://<account-id>.r2.cloudflarestorage.com`, or the jurisdiction-specific one. It must be HTTPS with no path: the bucket settings page shows the URL with the bucket name appended, so remove it and set it in `bucket`. |
+| `access_key_id` | yes | R2 API token access key ID. |
+| `secret_access_key` | yes | Pairs with `access_key_id`. |
+| `session_token` | optional | For temporary R2 credentials. |
+| `region` | optional | Defaults to `auto`. |
+| `prefix` | optional | Object key prefix. Defaults to `bifrost`. |
+| `format`, `compression`, `compress` | optional | Same JSON/gzip and Parquet options as S3. |
+
+`role_arn` is not supported. R2 stores no object tags, so use bucket or prefix lifecycle rules rather than tag-based ones. Each object is limited to 1 GiB, stored and uncompressed. See [Cloudflare R2](/deployment-guides/config-json/storage#cloudflare-r2) in the storage guide for more detail.
 
 ### Google Cloud Storage
 
@@ -192,7 +234,7 @@ See `examples/configs/withobjectstorageazure/config.json` for a connection-strin
 
 ### Payload format: JSON or Parquet
 
-By default each offloaded payload is stored as a JSON object. Set `format` to `parquet` to store each payload as a single-row Parquet file instead, so the bucket can be queried directly with compatible data tools. Parquet is supported on **S3 and Azure**; GCS does not yet support it. The Athena examples below are S3-specific.
+By default each offloaded payload is stored as a JSON object. Set `format` to `parquet` to store each payload as a single-row Parquet file instead, so the bucket can be queried directly with compatible data tools. Parquet is supported on **S3, R2 and Azure**; GCS does not yet support it. The Athena examples below are S3-specific.
 
 ```json
 {
