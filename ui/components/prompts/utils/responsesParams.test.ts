@@ -54,12 +54,23 @@ describe("toResponsesParams", () => {
 		expect(toResponsesParams({ reasoning_effort: "medium" })).toEqual({ store: false, reasoning: { effort: "medium" } });
 	});
 
+	it.each(["low", "medium", "high"])("maps %s web search context without changing saved options", (size) => {
+		const tool = { type: "web_search", filters: { allowed_domains: ["example.com"] } };
+		const params = { web_search: true, web_search_options: { search_context_size: size }, tools: [tool] };
+		const before = structuredClone(params);
+		expect(toResponsesParams(params)).toEqual({
+			store: false,
+			tools: [{ ...tool, search_context_size: size }],
+			include: ["web_search_call.action.sources"],
+		});
+		expect(params).toEqual(before);
+	});
 	it("merges requested logprobs and web search without duplicating tools or includes", () => {
 		const params = { tools: [{ type: "function", name: "lookup" }], include: ["reasoning.encrypted_content"] };
 		const expected = {
 			store: false,
 			tools: [...params.tools, { type: "web_search" }],
-			include: [...params.include, "message.output_text.logprobs"],
+			include: [...params.include, "message.output_text.logprobs", "web_search_call.action.sources"],
 		};
 		expect(toResponsesParams({ ...params, web_search: true, logprobs: true })).toEqual(expected);
 		expect(toResponsesParams({ ...expected, web_search: true, logprobs: true })).toEqual(expected);

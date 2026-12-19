@@ -913,6 +913,16 @@
 		"itemCount_other": "{{count}} 項"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "網路搜尋",
+			"size": "搜尋上下文大小",
+			"default": "預設",
+			"low": "低",
+			"medium": "中",
+			"high": "高",
+			"sources": "來源",
+			"unsupported": "此供應商或模型不支援透過閘道進行網路搜尋。"
+		},
 		"reasoning": {
 			"title": "推理",
 			"encrypted": "供應商傳回了加密的推理內容，沒有可讀的文字。",

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Message, type ToolCall } from "@/lib/message";
 import { buildRequestHeaders, buildResponsesBody, executePrompt, executeToolCall, MCPAuthRequiredError } from "./executor";
+import { droppedWebSearch } from "./webSearch";
 import type { ResponsesResult } from "./responsesOutput";
 
 vi.mock("@/lib/utils/basePath", () => ({ getBasePath: () => "/base" }));
@@ -63,6 +64,18 @@ describe("request extras", () => {
 });
 
 describe("playground execution", () => {
+	it("retains dropped search only for the live response across message reindexing", async () => {
+		const { message } = await run(
+			Response.json({ output: [{ type: "message", content: "answer" }], extra_fields: { dropped_unsupported_tools: ["web_search"] } }),
+		);
+		expect(droppedWebSearch.has(message.withIndex(2).responses!.items)).toBe(true);
+		expect(droppedWebSearch.has(Message.deserialize(message.serialized).responses!.items)).toBe(false);
+		expect(message.serialized.responses).toEqual({
+			provider: config.provider,
+			model: config.model,
+			items: [{ type: "message", content: "answer" }],
+		});
+	});
 	it("posts resolved input, preserves headers and signal, and saves chat and raw output together", async () => {
 		const output = [
 			{ type: "reasoning", encrypted_content: "encrypted" },

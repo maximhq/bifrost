@@ -914,6 +914,16 @@
 		"itemCount_other": "{{count}} elementos"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "Búsqueda web",
+			"size": "Tamaño del contexto de búsqueda",
+			"default": "Predeterminado",
+			"low": "Bajo",
+			"medium": "Medio",
+			"high": "Alto",
+			"sources": "Fuentes",
+			"unsupported": "Este proveedor o modelo no admite la búsqueda web a través de la puerta de enlace."
+		},
 		"reasoning": {
 			"title": "Razonamiento",
 			"encrypted": "El proveedor devolvió un razonamiento cifrado sin texto legible.",

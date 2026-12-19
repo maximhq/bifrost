@@ -11,7 +11,10 @@ export interface ResponsesResult {
 	message?: string;
 	incomplete_details?: ResponsesResponseIncompleteDetails | null;
 	error?: ResponseError | null;
-	extra_fields?: { routing_info?: { provider?: string; model?: string; server_side_fallback_model?: string } };
+	extra_fields?: {
+		dropped_unsupported_tools?: string[];
+		routing_info?: { provider?: string; model?: string; server_side_fallback_model?: string };
+	};
 }
 
 export function responseError(error: ResponsesResult["error"]): string | undefined {

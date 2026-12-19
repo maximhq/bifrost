@@ -914,6 +914,16 @@
 		"itemCount_other": "{{count}} Elemente"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "Websuche",
+			"size": "Größe des Suchkontexts",
+			"default": "Standard",
+			"low": "Niedrig",
+			"medium": "Mittel",
+			"high": "Hoch",
+			"sources": "Quellen",
+			"unsupported": "Dieser Anbieter oder dieses Modell unterstützt keine Websuche über das Gateway."
+		},
 		"reasoning": {
 			"title": "Denken",
 			"encrypted": "Der Anbieter hat verschlüsselte Denkschritte ohne lesbaren Text zurückgegeben.",

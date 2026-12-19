@@ -914,6 +914,16 @@
 		"itemCount_other": "{{count}} elementi"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "Ricerca web",
+			"size": "Dimensione del contesto di ricerca",
+			"default": "Predefinita",
+			"low": "Bassa",
+			"medium": "Media",
+			"high": "Alta",
+			"sources": "Fonti",
+			"unsupported": "Questo fornitore o modello non supporta la ricerca web tramite il gateway."
+		},
 		"reasoning": {
 			"title": "Ragionamento",
 			"encrypted": "Il provider ha restituito un ragionamento crittografato senza testo leggibile.",

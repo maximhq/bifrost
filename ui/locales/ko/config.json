@@ -913,6 +913,16 @@
 		"itemCount_other": "{{count}}개 항목"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "웹 검색",
+			"size": "검색 컨텍스트 크기",
+			"default": "기본값",
+			"low": "작게",
+			"medium": "중간",
+			"high": "크게",
+			"sources": "출처",
+			"unsupported": "이 제공업체 또는 모델은 게이트웨이를 통한 웹 검색을 지원하지 않습니다."
+		},
 		"reasoning": {
 			"title": "추론",
 			"encrypted": "제공자가 암호화된 추론만 반환하여 표시할 텍스트가 없습니다.",

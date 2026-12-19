@@ -913,6 +913,16 @@
 		"itemCount_other": "{{count}} 件"
 	},
 	"promptRepo": {
+		"webSearch": {
+			"label": "ウェブ検索",
+			"size": "検索コンテキストのサイズ",
+			"default": "デフォルト",
+			"low": "小",
+			"medium": "中",
+			"high": "大",
+			"sources": "出典",
+			"unsupported": "このプロバイダーまたはモデルは、ゲートウェイ経由のウェブ検索に対応していません。"
+		},
 		"reasoning": {
 			"title": "推論",
 			"encrypted": "プロバイダーは暗号化された推論のみを返したため、表示できるテキストはありません。",

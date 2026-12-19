@@ -7,6 +7,8 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentPro
 import { useTranslation } from "react-i18next";
 import { getReasoningParts } from "../../utils/reasoning";
 import { ReasoningView } from "./reasoningView";
+import { citationPlugin, webCitations } from "../../utils/webSearch";
+import { CitationSources, WebSearchCalls } from "./webSearchView";
 import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 import { usePromptContext } from "../../context";
@@ -52,6 +54,8 @@ export function AssistantMessageView({
 	const [editMode, setEditMode] = useState(false);
 	const containerRef = useRef<HTMLDivElement>(null);
 	const content = message.content;
+	const { markers, sources } = useMemo(() => webCitations(message.responses?.items ?? []), [message.responses]);
+	const citations = useMemo(() => (markers.length ? citationPlugin(markers) : undefined), [markers]);
 	const isEmpty = !content;
 	const usage = message.usage;
 	const items = streamingItems ?? message.responses?.items;
@@ -153,6 +157,7 @@ export function AssistantMessageView({
 
 			<ReasoningView {...reasoning} isStreaming={isStreaming} />
 			<div>
+				<WebSearchCalls responses={message.responses} />
 				{isStreaming && isEmpty ? (
 					<div className="flex items-center gap-1 py-1">
 						<span className="bg-muted-foreground h-1.5 w-1.5 animate-bounce rounded-full opacity-60" style={{ animationDelay: "0ms" }} />
@@ -215,10 +220,11 @@ export function AssistantMessageView({
 						}}
 					>
 						{!isStreaming && format === "json_schema" && <SchemaMismatchNotice />}
-						<Markdown content={content} isStreaming={isStreaming} className="text-muted-foreground" />
+						<Markdown rehypePlugin={citations} content={content} isStreaming={isStreaming} className="text-muted-foreground" />
 					</div>
 				)}
 			</div>
+			{!editMode && <CitationSources sources={sources} />}
 			<IncompleteNotice reason={message.incompleteReason} />
 		</div>
 	);
