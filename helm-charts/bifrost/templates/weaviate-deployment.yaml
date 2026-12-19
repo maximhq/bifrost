@@ -21,10 +21,18 @@ spec:
         {{- include "bifrost.labels" . | nindent 8 }}
         app.kubernetes.io/component: vectorstore
     spec:
+      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" (.Values.vectorStore.weaviate.podSecurityContext | default dict)) }}
+      securityContext:
+        {{- . | nindent 8 }}
+      {{- end }}
       containers:
         - name: weaviate
           image: "{{ .Values.vectorStore.weaviate.image.repository }}:{{ .Values.vectorStore.weaviate.image.tag }}"
           imagePullPolicy: IfNotPresent
+          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" (.Values.vectorStore.weaviate.containerSecurityContext | default dict)) }}
+          securityContext:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080

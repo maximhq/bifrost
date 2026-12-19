@@ -10,6 +10,13 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### Upcoming
 
+- Added `openshift.enabled` (default `false`) to run every pod the chart creates under OpenShift's default `restricted-v2` SCC with no extra SCC grant: it drops `runAsUser`, `runAsGroup` and `fsGroup` from all security contexts so the SCC assigns them, defaults pods to `runAsNonRoot: true` and `seccompProfile: RuntimeDefault` and containers to `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`, and moves the bundled Qdrant's snapshots and init marker onto its data volume. See [OpenShift (restricted-v2 SCC)](#openshift-restricted-v2-scc) and `values-examples/openshift.yaml`.
+- Added `openshift.route` to render a `route.openshift.io/v1` Route for the gateway with edge TLS and `haproxy.router.openshift.io/timeout` (default `300s`). Its path follows `bifrost.server.basePath`.
+- Added optional `podSecurityContext` and `containerSecurityContext` fields to `vectorStore.qdrant`, `vectorStore.weaviate` and `vectorStore.redis.master`, and `containerSecurityContext` to `vectorStore.redis.metrics`. The samples in `values.yaml` are commented out, so nothing changes unless you set them or `openshift.enabled`.
+- The gateway's default `podSecurityContext` now sets `seccompProfile.type: RuntimeDefault`, and its default `securityContext` sets `allowPrivilegeEscalation: false`, so the gateway pod meets the pod security `restricted` profile on any cluster.
+- The Bifrost and PostgreSQL pods no longer render a `securityContext:` key when it would be empty.
+- User-supplied `initContainers` and `extraContainers` now receive the same restricted-v2 security-context normalization as the gateway container when `openshift.enabled` is set.
+
 - Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
 - Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
 - **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
@@ -762,39 +769,79 @@ cd bifrost/helm-charts/bifrost
 
 ### OpenShift (restricted-v2 SCC)
 
-The default install pins `runAsUser: 1000` (pod and container level) and
-`podSecurityContext.fsGroup: 1000`. The UID pin is required on vanilla
-Kubernetes: images before v1.6.4 declare a non-numeric `USER appuser`, so
-kubelet cannot verify `runAsNonRoot: true` without an explicit numeric UID and
-rejects the container with:
+Set `openshift.enabled: true` to run every pod the chart creates (the
+gateway and the bundled PostgreSQL, Redis, Qdrant and Weaviate) under
+OpenShift Container Platform 4's default `restricted-v2` SCC. No `anyuid`,
+`nonroot-v2` or custom SCC grant is needed, and the project's pod security
+labels stay at their defaults.
 
-```text
-container has runAsNonRoot and image has non-numeric user (appuser), cannot verify user is non-root
+```bash
+oc new-project bifrost
+helm install bifrost bifrost/bifrost -n bifrost \
+  --set image.tag=v2.9.1 \
+  --set openshift.enabled=true \
+  --set openshift.route.enabled=true
 ```
 
-OpenShift's `restricted-v2` SCC enforces `MustRunAsRange` / `MustRunAs`
-against the namespace's allocated UID/GID ranges and rejects those pinned
-values at admission:
+From a Bifrost checkout, run this variant from the repository root to use the
+included example values:
 
-```text
-fsGroup: Invalid value: []int64{1000}: 1000 is not an allowed group
+```bash
+helm install bifrost ./helm-charts/bifrost -n bifrost \
+  -f helm-charts/bifrost/values-examples/openshift.yaml \
+  --set image.tag=v2.9.1
 ```
 
-To deploy on OpenShift, clear all three pins so the SCC can assign an
-in-range UID/GID:
+`openshift.enabled` changes the rendered pods as follows:
 
-```yaml
-podSecurityContext:
-  # Helm merges maps, so `{}` does NOT clear these - you must use null.
-  runAsUser: null
-  fsGroup: null
-  runAsNonRoot: true
+- `runAsUser`, `runAsGroup` and `fsGroup` are dropped from every pod and
+  container security context, including values you set. `restricted-v2`
+  assigns them from the project's `openshift.io/sa.scc.uid-range` and
+  `openshift.io/sa.scc.supplemental-groups` annotations (`MustRunAsRange` /
+  `MustRunAs`) and rejects anything outside those ranges, for example the
+  chart's default pins:
 
-securityContext:
-  runAsUser: null
-```
+  ```text
+  fsGroup: Invalid value: []int64{1000}: 1000 is not an allowed group
+  ```
 
-Or equivalently on the command line:
+- Pods default to `runAsNonRoot: true` and `seccompProfile: RuntimeDefault`.
+  Containers default to `allowPrivilegeEscalation: false` and
+  `capabilities.drop: [ALL]`. These match `restricted-v2` and also the pod
+  security admission `restricted` profile, so no PodSecurity warnings are
+  printed. Your own `podSecurityContext` / `containerSecurityContext` keys win
+  over these defaults.
+  User-supplied `initContainers` and `extraContainers` receive the same
+  container security-context treatment.
+- The bundled Qdrant gets `QDRANT__STORAGE__SNAPSHOTS_PATH` and
+  `QDRANT_INIT_FILE_PATH` pointing at its data volume. Its image's `/qdrant`
+  working directory is not writable by an arbitrary UID, and without these
+  settings Qdrant panics at startup creating `./snapshots`.
+
+Use Bifrost image v1.6.4 or later on OpenShift. The SCC assigns an arbitrary
+in-range UID with GID 0, and only v1.6.4+ images make the data directory
+group-0-owned and group-writable at build time; earlier images assume UID 1000
+owns `/app/data` and fail to write `config.db`. The bundled PostgreSQL
+(`postgres:16-alpine`), Redis (`redis/redis-stack-server`), Weaviate and the
+Redis exporter run unchanged under an arbitrary UID, writing only to their
+fsGroup-owned data volumes.
+
+**Route.** OpenShift converts the chart's Ingress into a Route on its own. To
+create a Route directly, set `openshift.route.enabled: true`. It routes to the
+gateway Service with edge TLS (`openshift.route.tls`) and sets
+`haproxy.router.openshift.io/timeout` from `openshift.route.timeout` (default
+`300s`), because the router's 30s default cuts off long LLM completions. Leave
+`openshift.route.host` empty for a generated `<release>-<namespace>.<apps domain>`
+hostname. The Route path follows `bifrost.server.basePath`; an empty value or
+`/` leaves `spec.path` unset, and a trailing slash is removed.
+
+**Cluster-scoped RBAC.** `rbac.licenseCheck.create` (default `true`) renders a
+ClusterRole and ClusterRoleBinding, which a project admin cannot create. Install
+as a cluster admin, or set it to `false` (Enterprise cluster-bound licenses then
+need the rule applied by hand).
+
+Without `openshift.enabled`, the same result for the gateway comes from setting
+the pins to null (`{}` does not clear them, because Helm merges maps):
 
 ```bash
 helm install bifrost bifrost/bifrost \
@@ -804,16 +851,9 @@ helm install bifrost bifrost/bifrost \
   --set securityContext.runAsUser=null
 ```
 
-Use image v1.6.4 or later on OpenShift. The SCC injects an arbitrary in-range
-UID at admission (so `runAsNonRoot` verification always passes there), but
-only v1.6.4+ images make the data directory group-0-owned and group-writable
-at build time; earlier images assume UID 1000 owns `/app/data` and fail to
-write `config.db` under an arbitrary UID.
-
-The Bifrost image supports arbitrary UIDs with group 0: the data directory is
-owned by group 0 and group-writable at build time, so the restricted-v2 UID
-(with GID 0) can write `config.db` and `logs.db` — no custom SCC or `anyuid` is
-needed.
+The default install keeps `runAsUser: 1000` and `fsGroup: 1000` for vanilla
+Kubernetes: images before v1.6.4 declare a non-numeric `USER appuser`, so
+kubelet cannot verify `runAsNonRoot: true` without an explicit numeric UID.
 
 > **Behavior change:** the entrypoint's ownership repair now runs only as root
 > (uid 0). A non-root container that re-groups the data directory (for example
