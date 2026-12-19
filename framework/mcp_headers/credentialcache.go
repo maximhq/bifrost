@@ -25,7 +25,7 @@ type cachedHeaderCredential struct {
 	credential   *schemas.MCPHeadersUserCredential
 }
 
-// headerCredentialCache adapts lrucache.Cache to per-caller header
+// headerCredentialCache adapts lrucache.Cache to per-user header
 // credential lookups: it owns the binding-key scheme, registers each entry
 // under its credential row ID for targeted eviction (upsert, delete,
 // revoke), and provides the scoped bulk evictions the credential lifecycle
