@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	sourceName    = "code.js" // what errors call the script
-	maxErrorBytes = 2048      // model-facing error text
-	maxErrorLines = 8         // stack frames kept in a model-facing error
+	sourceName    = "code.js"         // what errors call the script
+	maxErrorBytes = 2048              // model-facing error text
+	maxErrorLines = 8                 // stack frames kept in a model-facing error
+	maxScanBytes  = 8 * maxErrorBytes // prefix of an exception's stack the host reads
 )
 
 // phase is where an execution is. Tool callbacks are honored only in phaseBody; a call in any
@@ -270,7 +271,7 @@ func (e *execution) describe(err error) error {
 	}
 	var syntax *qjs.SyntaxError
 	if errors.As(err, &syntax) {
-		message := strings.TrimPrefix(syntax.Error(), "quickjs: ")
+		message := strings.TrimPrefix(prefix(syntax.Error(), maxErrorBytes), "quickjs: ")
 		return &scriptError{kind: codemode.ExecutionErrorTypeSyntax, message: e.cap(e.clamp(message))}
 	}
 	var thrown *qjs.Error
@@ -288,16 +289,17 @@ func (e *execution) describe(err error) error {
 // render reads an uncaught exception's message and stack. Reading them can run the script's own
 // code (a toString, a message or stack getter, a Proxy trap), so they are read inside an engine
 // call bound to the run's context, in the done phase: the deadline, the step budget and a
-// cancellation stop that code there, and it can neither call a tool nor log. It reports false
-// when the run was stopped or failed during the read, or had ended before it.
+// cancellation stop that code there, and it can neither call a tool nor log. Each is converted and
+// cut inside the runtime (the bootstrap's excerpt), so the host copies at most a bounded prefix
+// whatever the script threw. It reports false when the run was stopped or failed during the read,
+// or had ended before it.
 func (e *execution) render(thrown *qjs.Error) (message, stack string, ok bool) {
 	if e.closed || e.fatal != nil || e.ctx.Err() != nil {
 		return "", "", false
 	}
 	e.phase = phaseDone
 	read, err := e.rt.Encode(func() {
-		message = thrown.Error()
-		stack = thrown.Stack()
+		message, stack = e.excerptThrown(thrown)
 	})
 	if err != nil {
 		e.debug("code mode error rendering failed: %v", err)
@@ -313,6 +315,38 @@ func (e *execution) render(thrown *qjs.Error) (message, stack string, ok bool) {
 	return message, stack, true
 }
 
+// excerptThrown returns bounded prefixes of a thrown value's message and stack. The message is
+// the value's string conversion, or "<kind>" when the conversion throws. The stack is an object's
+// stack property, or for a thrown primitive the frames the engine recorded at the throw. A message
+// that had to be cut gets no stack: the engine writes an error's stack from its message, so
+// reading it would copy the message whole. It runs inside render's engine call.
+func (e *execution) excerptThrown(thrown *qjs.Error) (message, stack string) {
+	value := thrown.Value()
+	message, whole := e.excerpt(value, maxErrorBytes)
+	if !whole {
+		return message, ""
+	}
+	if !value.IsObject() {
+		return message, prefix(strings.TrimPrefix(thrown.Stack(), message), maxScanBytes)
+	}
+	if own, err := value.Get("stack"); err == nil && !own.IsNullish() {
+		stack, _ = e.excerpt(own, maxScanBytes)
+	}
+	return message, stack
+}
+
+// excerpt converts value to a string inside the runtime and returns at most its first limit code
+// units, cut again to limit bytes. whole reports that the string is shorter than limit bytes, so
+// nothing was cut. A conversion that throws gives "<kind>".
+func (e *execution) excerpt(value qjs.Value, limit int) (text string, whole bool) {
+	cut, err := e.intrinsics.excerpt.Call(value, limit)
+	if err != nil || !cut.IsString() {
+		return "<" + value.Kind().String() + ">", true
+	}
+	text = cut.String()
+	return prefix(text, limit), len(text) < limit
+}
+
 // stopped is the model-facing error of a run that could not be described: its fatal cause, the
 // end of its context, or an internal error.
 func (e *execution) stopped() error {
@@ -325,42 +359,72 @@ func (e *execution) stopped() error {
 	return errInternal
 }
 
-// trace renders an uncaught exception: its message, then the script's own frames.
+// trace renders an uncaught exception: the first line of its message, then the script's own
+// frames. It reads only a bounded prefix of the message and the stack, walking the stack line by
+// line without splitting it, so a huge message or a stack of many lines costs the host no more than
+// that prefix.
 func (e *execution) trace(message, stack string) string {
-	message = strings.TrimPrefix(message, "quickjs: ")
+	message = strings.TrimPrefix(prefix(message, maxErrorBytes+len("quickjs: ")), "quickjs: ")
 	var sb strings.Builder
 	head, _, _ := strings.Cut(message, "\n")
 	sb.WriteString(e.clamp(head))
 	frames := 0
-	for _, line := range strings.Split(stack, "\n") {
+	for rest := prefix(stack, maxScanBytes); rest != ""; {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "at ") || !strings.Contains(line, sourceName+":") || strings.Contains(line, bootstrapName) {
 			continue
 		}
-		if frames == maxErrorLines {
+		if frames == maxErrorLines || sb.Len() >= maxErrorBytes {
 			sb.WriteString("\n    ...")
 			break
 		}
 		sb.WriteString("\n    ")
-		sb.WriteString(e.clamp(line))
+		sb.WriteString(e.clamp(prefix(line, maxErrorBytes)))
 		frames++
 	}
 	return sb.String()
 }
 
-// clamp rewrites every script position in text so its line is within the script.
+// prefix returns at most the first limit bytes of text, cut on a rune boundary. It does not copy.
+func prefix(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && (text[limit]&0xC0) == 0x80 {
+		limit--
+	}
+	return text[:limit]
+}
+
+// clamp rewrites every script position in text so its line is within the script. It scans the
+// text once and builds the result in one buffer.
 func (e *execution) clamp(text string) string {
-	return positionPattern.ReplaceAllStringFunc(text, func(position string) string {
-		match := positionPattern.FindStringSubmatch(position)
-		line, err := strconv.Atoi(match[1])
+	matches := positionPattern.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+	var digits [20]byte
+	last := 0
+	for _, m := range matches {
+		line, err := strconv.Atoi(text[m[2]:m[3]])
 		if err != nil || line > e.lines {
 			line = e.lines
 		}
-		if line < 1 {
-			line = 1
-		}
-		return sourceName + ":" + strconv.Itoa(line) + ":" + match[2]
-	})
+		line = max(line, 1)
+		sb.WriteString(text[last:m[0]])
+		sb.WriteString(sourceName)
+		sb.WriteByte(':')
+		sb.Write(strconv.AppendInt(digits[:0], int64(line), 10))
+		sb.WriteByte(':')
+		sb.WriteString(text[m[4]:m[5]])
+		last = m[1]
+	}
+	sb.WriteString(text[last:])
+	return sb.String()
 }
 
 // cap bounds model-facing text, cutting on a rune boundary.

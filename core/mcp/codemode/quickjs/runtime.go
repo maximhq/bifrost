@@ -41,6 +41,7 @@ var bootstrapProgram = sync.OnceValues(func() (*qjs.Program, error) {
 type intrinsics struct {
 	stringify qjs.Value // JSON.stringify
 	parse     qjs.Value // JSON.parse
+	excerpt   qjs.Value // (value, limit) => a string conversion of value cut to limit code units
 	allowed   string    // the allowlist the bootstrap enforced, comma separated
 }
 
@@ -85,6 +86,12 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	}
 	if captures.parse, err = captured.Get("parse"); err != nil {
 		return captures, err
+	}
+	if captures.excerpt, err = captured.Get("excerpt"); err != nil {
+		return captures, err
+	}
+	if !captures.excerpt.IsFunction() {
+		return captures, errors.New("bootstrap captured no excerpt function")
 	}
 	allowed, err := captured.Get("allowed")
 	if err != nil {

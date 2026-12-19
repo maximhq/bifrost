@@ -38,5 +38,59 @@
 	intrinsics.stringify = JSON.stringify;
 	intrinsics.parse = JSON.parse;
 	intrinsics.allowed = allowed.join(",");
+	{
+		// excerpt converts a value to a string as the language does (a Symbol throws) and keeps at most
+		// its first limit code units, so the gateway copies only that prefix out of the runtime. An
+		// object that converts through the built-in Error.prototype.toString has its name and message
+		// cut before they are joined, as that method joins them, so a huge message is never copied whole.
+		// It cuts with the methods captured here, which a script cannot replace.
+		const errorToString = Error.prototype.toString;
+		const toPrimitive = Symbol.toPrimitive;
+		const apply = Reflect.apply;
+		const stringSlice = String.prototype.slice;
+		const clip = (text, limit) => (text.length > limit ? apply(stringSlice, text, [0, limit]) : text);
+		const isPrimitive = (value) => value === null || (typeof value !== "object" && typeof value !== "function");
+		// text converts value to a string as the language's ToString does, reading each conversion
+		// hook (Symbol.toPrimitive, toString, valueOf) once and calling the hook it read.
+		const text = (value, limit) => {
+			if (isPrimitive(value)) {
+				return clip(`${value}`, limit);
+			}
+			const exotic = value[toPrimitive];
+			if (exotic !== undefined && exotic !== null) {
+				const primitive = apply(exotic, value, ["string"]);
+				if (!isPrimitive(primitive)) {
+					throw new TypeError("Cannot convert object to primitive value");
+				}
+				return clip(`${primitive}`, limit);
+			}
+			const toString = value.toString;
+			if (toString === errorToString) {
+				// Error.prototype.toString converts name before it reads message.
+				const name = value.name;
+				const head = name === undefined ? "Error" : clip(`${name}`, limit);
+				const message = value.message;
+				const body = message === undefined ? "" : clip(`${message}`, limit);
+				return clip(head === "" ? body : body === "" ? head : head + ": " + body, limit);
+			}
+			if (typeof toString === "function") {
+				const primitive = apply(toString, value, []);
+				if (isPrimitive(primitive)) {
+					return clip(`${primitive}`, limit);
+				}
+			}
+			const valueOf = value.valueOf;
+			if (typeof valueOf === "function") {
+				const primitive = apply(valueOf, value, []);
+				if (isPrimitive(primitive)) {
+					return clip(`${primitive}`, limit);
+				}
+			}
+			throw new TypeError("Cannot convert object to primitive value");
+		};
+		intrinsics.excerpt = function (value, limit) {
+			return text(value, limit);
+		};
+	}
 	return Object.freeze(intrinsics);
 })
