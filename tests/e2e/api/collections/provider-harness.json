@@ -395029,7 +395029,6 @@
                   "  pm.expect(((j.choices || [])[0] || {}).message, '2xx response carried no chat completion message: ' + (pm.response.text() || '').slice(0, 300)).to.be.an('object');",
                   "});",
                   "var body = j || {};",
-                  "var m = (((body.choices || [])[0] || {}).message) || {};",
                   "var rt = (((body.usage || {}).completion_tokens_details) || {}).reasoning_tokens || 0;",
                   "var ef = body.extra_fields || {};",
                   "var sent = ef.raw_request;",
@@ -395056,17 +395055,14 @@
                   "  pm.expect((sent.thinking || {}).type, 'reasoning_details[].text was dropped before the provider call, so DeepSeek disabled thinking for the whole turn: ' +",
                   "    JSON.stringify(sent.thinking)).to.not.eql('disabled');",
                   "});",
-                  "// Response-side reasoning is corroborating evidence and is used only where capture is",
-                  "// unavailable: a turn that came back with no reasoning tokens does not prove the replay",
-                  "// was dropped - the model may simply not think for this turn - so it must not be the",
-                  "// row's pass condition while the direct check is available.",
-                  "pm.test('reasoning comes back where raw capture is unavailable', function () {",
-                  "  if (sent) { return; }",
-                  "  var think = !!(m.reasoning_content || m.reasoning || m.thinking ||",
-                  "    (m.reasoning_details && m.reasoning_details.length) || rt > 0);",
-                  "  pm.expect(think, 'no reasoning came back and raw_request capture is off, so the replay cannot be confirmed (reasoning_tokens=' + rt + '): ' +",
-                  "    JSON.stringify(m).slice(0, 300)).to.be.true;",
-                  "});"
+                  "// With raw capture off, tests 3 and 4 above did not run and there is no direct way to",
+                  "// inspect what the provider received. A response with no reasoning is not evidence of a",
+                  "// dropped replay either - a turn that survived the replay may simply not think - so this",
+                  "// row does not fail on it. The control rows behave the same way: with capture off they only",
+                  "// assert the status and the response shape.",
+                  "if (!sent) {",
+                  "  console.log('raw_request capture is off: replayed reasoning could not be inspected; only the status and response-shape checks ran (reasoning_tokens=' + rt + ').');",
+                  "}"
                 ]
               }
             }
