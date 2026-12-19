@@ -332,6 +332,9 @@ func isMarkableResponsesInputBlock(b schemas.ResponsesMessageContentBlock, openA
 		return b.Text != nil
 	case schemas.ResponsesInputMessageContentBlockTypeImage, schemas.ResponsesInputMessageContentBlockTypeFile:
 		return openAIFamily
+	case schemas.ResponsesInputMessageContentBlockTypeAudio:
+		// OpenAI documents a breakpoint on the flat input_audio item only.
+		return openAIFamily && b.HasFlatAudio()
 	}
 	return false
 }
@@ -624,12 +627,95 @@ func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 	return false
 }
 
+// checkResponsesInputMedia rejects, as an invalid request, input content the target model is
+// known not to accept, so the caller gets a 400 naming the model (and fallbacks still run)
+// instead of an upstream error or the model answering without the media. Known means the
+// datasheet row says no or, with no row, the name fallback says no: flat audio is refused on
+// OpenAI and Azure models other than gpt-6.3-astra and passes elsewhere, and a video reference
+// is refused wherever the video_read tool would be dropped. Requests
+// without such content only pay for the scan of their input blocks.
+func checkResponsesInputMedia(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) error {
+	if req == nil {
+		return nil
+	}
+	media := scanResponsesInputMedia(req.Input)
+	if media == 0 {
+		return nil
+	}
+	capModel := schemas.ResolveCanonicalModel(ctx, req.Model)
+	baseProvider := schemas.ResolveBaseProvider(ctx, req.Provider)
+	caps := schemas.ResolveModelCaps(baseProvider, capModel)
+	fallback := defaultSupportsAstraInput(baseProvider, capModel)
+	if media&inputMediaFlatAudio != 0 && !caps.SupportsResponsesAudioInput(fallback) {
+		return utils.InvalidParamErrorf("invalid_value", "input", "model %q does not accept input_audio with audio_url or file_id on the Responses API; route the request to a model that does", req.Model)
+	}
+	// A reference is only read by the video_read tool, so it follows the tool's gate, not the input one.
+	if media&inputMediaVideoReference != 0 && !caps.SupportsVideoRead(defaultSupportsAstraFeature(baseProvider, capModel)) {
+		return utils.InvalidParamErrorf("invalid_value", "tools", "model %q does not accept input_video_reference; video_read needs a model that supports it", req.Model)
+	}
+	return nil
+}
+
+// inputMedia flags the gated content kinds scanResponsesInputMedia found.
+type inputMedia uint8
+
+const (
+	inputMediaFlatAudio inputMedia = 1 << iota
+	inputMediaVideoReference
+)
+
+// defaultSupportsAstraFeature is the name-based fallback for the tools and parameters
+// gpt-6.3-astra introduced (video_read, persistent reasoning and its clock tool): with no
+// datasheet row, only that model on OpenAI and Azure takes them, and they are dropped elsewhere.
+func defaultSupportsAstraFeature(provider schemas.ModelProvider, model string) bool {
+	return (provider == schemas.OpenAI || provider == schemas.Azure) && schemas.IsGPT63AstraModel(model)
+}
+
+// defaultSupportsAstraInput is the name-based fallback for content gpt-6.3-astra introduced:
+// on OpenAI and Azure only that model takes it; elsewhere Bifrost does not know, so it passes.
+func defaultSupportsAstraInput(provider schemas.ModelProvider, model string) bool {
+	switch provider {
+	case schemas.OpenAI, schemas.Azure:
+		return schemas.IsGPT63AstraModel(model)
+	}
+	return true
+}
+
+// scanResponsesInputMedia reports which gated content kinds the messages and tool outputs in
+// input carry: a flat input_audio block (see ResponsesMessageContentBlock.HasFlatAudio) or an
+// input_video_reference.
+func scanResponsesInputMedia(input []schemas.ResponsesMessage) inputMedia {
+	var found inputMedia
+	for i := range input {
+		if input[i].Content != nil {
+			found |= scanResponsesBlocksMedia(input[i].Content.ContentBlocks)
+		}
+		found |= scanResponsesBlocksMedia(responsesToolOutputBlocks(&input[i]))
+	}
+	return found
+}
+
+func scanResponsesBlocksMedia(blocks []schemas.ResponsesMessageContentBlock) inputMedia {
+	var found inputMedia
+	for j := range blocks {
+		if blocks[j].Type == schemas.ResponsesInputMessageContentBlockTypeVideoReference {
+			found |= inputMediaVideoReference
+		} else if blocks[j].HasFlatAudio() {
+			found |= inputMediaFlatAudio
+		}
+	}
+	return found
+}
+
 func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest) *OpenAIResponsesRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil
 	}
+	// Anthropic's per-message effort has no OpenAI equivalent: the effort-only items are
+	// dropped and the effort in effect becomes reasoning.effort.
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
-	// Canonical model for capability gating only; wire model is untouched.
+	// Canonical model for capability gating only.
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 	caps := schemas.ResolveModelCaps(baseProvider, capModel)
@@ -646,6 +732,8 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	keepsReasoningItemIDs := baseProvider == schemas.BedrockMantle || baseProvider == schemas.Bedrock
 	joinsReasoningBlocks := baseProvider == schemas.VLLM
 	keepConfigurationUpdate := supportsConfigurationUpdateItem(ctx, bifrostReq.Provider)
+	persistentReasoning := caps.SupportsPersistentReasoning(defaultSupportsAstraFeature(baseProvider, capModel))
+	droppedExperimental := false
 	replayAssistantTextAsInput := isMantleGPTOSSResponses(ctx, bifrostReq.Provider, capModel)
 	// Like Codex, send encrypted_function_args to OpenAI only; custom providers are not assumed to be OpenAI.
 	keepEncryptedFunctionArgs := bifrostReq.Provider == schemas.OpenAI
@@ -659,19 +747,22 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			hoistedTools = append(hoistedTools, hoistAdditionalTools(message)...)
 			continue
 		}
-		if !keepConfigurationUpdate && message.Type != nil &&
-			*message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
-			continue
-		}
-		// Anthropic's per-message effort override (a system item with empty content and
-		// output_config.effort) has no OpenAI equivalent: the key is unknown to OpenAI and an
-		// empty content array is rejected, so the effort-only item is dropped and any other
-		// item sheds the key. `message` is the range copy, so the caller's input is untouched.
-		if message.OutputConfig != nil {
-			if message.IsEffortOnlySystemItem() {
+		if message.Type != nil && *message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
+			// A configuration update cannot switch on persistent reasoning the request itself loses.
+			// This runs before the provider-wide skip so a dropped item still reports it.
+			if !persistentReasoning {
+				stripped, changed, keep := message.WithoutReasoningExperimental()
+				if changed {
+					droppedExperimental = true
+					if !keep {
+						continue
+					}
+					message = stripped
+				}
+			}
+			if !keepConfigurationUpdate {
 				continue
 			}
-			message.OutputConfig = nil
 		}
 		// Role is swapped for a new pointer, so the caller's message keeps "developer".
 		if developerAsSystem && (message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&
@@ -1112,6 +1203,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			OpenAIResponsesRequestInputArray: messages,
 		},
 	}
+	// Vertex returns meta/muse-* but its /publishers/meta/ endpoint rejects
+	// the redundant publisher in the request body. Keep the caller's ID intact.
+	if baseProvider == schemas.Vertex && strings.HasPrefix(req.Model, "meta/muse-") {
+		req.Model = strings.TrimPrefix(req.Model, "meta/")
+	}
 
 	if params != nil {
 		req.ResponsesParameters = *params
@@ -1174,6 +1270,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
 				// Clear max_tokens since OpenAI doesn't use it
 				req.ResponsesParameters.Reasoning.MaxTokens = nil
+			} else if req.ResponsesParameters.Reasoning.MaxTokens != nil && req.ResponsesParameters.Reasoning.Experimental != nil && persistentReasoning {
+				// OpenAI rejects an effort beside persistent reasoning, so the budget is not turned into one.
+				req.ResponsesParameters.Reasoning.MaxTokens = nil
 			} else if req.ResponsesParameters.Reasoning.MaxTokens != nil {
 				// Estimate effort from max_tokens
 				maxTokens := *req.ResponsesParameters.Reasoning.MaxTokens
@@ -1190,6 +1289,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			if e := req.ResponsesParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
 				!caps.CanDisableReasoning(defaultCanDisableReasoning(capModel)) {
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControl(req.Provider, capModel)))
+			}
+
+			// Persistent reasoning goes only where it is known to run; the drop is reported below.
+			if req.ResponsesParameters.Reasoning.Experimental != nil && !persistentReasoning {
+				req.ResponsesParameters.Reasoning.Experimental = nil
+				droppedExperimental = true
 			}
 
 			// summary:"none" is Anthropic-specific (maps to display:"omitted"); strip it for OpenAI.
@@ -1363,6 +1468,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	// survives for a fallback to OpenAI.
 	if req.AccessPrograms != nil && schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) != schemas.OpenAI {
 		req.AccessPrograms = nil
+	}
+
+	// Persistent reasoning dropped from the parameters or a configuration_update item is reported
+	// once (x-bifrost-dropped-compat-params); the request runs as ordinary reasoning.
+	if droppedExperimental {
+		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyCompatDroppedParams, "reasoning.experimental")
 	}
 
 	return req
@@ -1600,6 +1711,10 @@ func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.Mod
 		return provider != schemas.BedrockMantle && provider != schemas.Bedrock
 	case schemas.ResponsesToolTypeXSearch:
 		return provider == schemas.XAI
+	case schemas.ResponsesToolTypeVideoRead:
+		return caps.SupportsVideoRead(defaultSupportsAstraFeature(provider, caps.Model()))
+	case schemas.ResponsesToolTypeClock:
+		return caps.SupportsPersistentReasoning(defaultSupportsAstraFeature(provider, caps.Model()))
 	}
 	return false
 }
@@ -1636,6 +1751,10 @@ func vertexServesToolType(t schemas.ResponsesToolType, caps schemas.ModelCaps) b
 		return caps.SupportsApplyPatch(false)
 	case schemas.ResponsesToolTypeProgrammaticToolCalling:
 		return caps.SupportsProgrammaticToolCalling(false)
+	case schemas.ResponsesToolTypeVideoRead:
+		return caps.SupportsVideoRead(false)
+	case schemas.ResponsesToolTypeClock:
+		return caps.SupportsPersistentReasoning(false)
 	}
 	return false
 }

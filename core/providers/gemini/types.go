@@ -4003,12 +4003,17 @@ const (
 // decision's input takes. A media block carries its bytes in Data or a location
 // in URI, and always its MimeType.
 type GeminiInteractionsContent struct {
-	Type       string  `json:"type"`
-	Text       *string `json:"text,omitempty"`
-	Data       *string `json:"data,omitempty"` // base64
-	URI        *string `json:"uri,omitempty"`  // Files API URI or HTTPS URL
-	MimeType   *string `json:"mime_type,omitempty"`
-	Resolution *string `json:"resolution,omitempty"` // image or video: "low", "medium", "high", or "ultra_high"
+	Type        string          `json:"type"`
+	Text        *string         `json:"text,omitempty"`
+	Data        *string         `json:"data,omitempty"` // base64
+	URI         *string         `json:"uri,omitempty"`  // Files API URI or HTTPS URL
+	MimeType    *string         `json:"mime_type,omitempty"`
+	Resolution  *string         `json:"resolution,omitempty"`
+	Processing  any             `json:"processing,omitempty"` // mode string or *schemas.DecisionMediaProcessing
+	Channels    *int            `json:"channels,omitempty"`
+	SampleRate  *int            `json:"sample_rate,omitempty"`
+	Name        *string         `json:"name,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 }
 
 // Gemini decision question types.
@@ -4063,10 +4068,17 @@ type GeminiNoulCriteria struct {
 	FalseDescription *string `json:"false_description,omitempty"`
 }
 
+// GeminiDecisionPromptFeedback reports an input block in a Decisions response.
+type GeminiDecisionPromptFeedback struct {
+	BlockReason        string `json:"block_reason"`
+	BlockReasonMessage string `json:"block_reason_message,omitempty"`
+}
+
 // GeminiDecisionResponse is the body of a successful decisions response.
 type GeminiDecisionResponse struct {
-	Answers map[string]GeminiDecisionAnswer `json:"answers"`
-	Usage   *GeminiDecisionUsage            `json:"usage,omitempty"`
+	Answers        map[string]GeminiDecisionAnswer `json:"answers"`
+	Usage          *GeminiDecisionUsage            `json:"usage,omitempty"`
+	PromptFeedback *GeminiDecisionPromptFeedback   `json:"prompt_feedback,omitempty"`
 }
 
 // GeminiDecisionAnswer is one answer, under its question's name. Which of Noul,

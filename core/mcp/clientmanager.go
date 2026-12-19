@@ -1745,11 +1745,22 @@ func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *sche
 		cancel()
 	}()
 	ctx = discoveryCtx
-	headers, err := m.credStore.AdminConnectionHeaders(ctx, config)
-	if err != nil {
+	// last_user_credential: a stand-in sign-in the MCP server rejects is followed by the one before it.
+	var discovery *schemas.MCPDiscovery
+	tried := false
+	err := m.credStore.TryAdminConnectionHeaders(ctx, config, func(headers http.Header) (bool, error) {
+		tried = true
+		var discErr error
+		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList)
+		return discErr != nil && isAuthFailureErrorText(discErr.Error()), discErr
+	})
+	if err != nil && !tried {
 		return nil, fmt.Errorf("failed to resolve admin credential: %w", err)
 	}
-	return m.discoverWithHeaders(ctx, config, headers, eachList)
+	if err != nil {
+		return nil, err
+	}
+	return discovery, nil
 }
 
 // discoverWithHeaders runs the one-shot connect-discover-close cycle with a
@@ -4039,7 +4050,9 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 	}
 	switch v := t.(type) {
 	case *transport.SSE:
-		return &signedSSETransport{SSE: v}
+		signed := &signedSSETransport{SSE: v}
+		v.SetConnectionLostHandler(signed.connectionLost)
+		return signed
 	case *transport.StreamableHTTP:
 		return &signedStreamableHTTPTransport{StreamableHTTP: v}
 	}
@@ -4047,11 +4060,43 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 }
 
 // signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
-type signedSSETransport struct{ *transport.SSE }
+// The signer ends the stream with utils.ErrAWSSigV4OriginMismatch when the server
+// advertises its message endpoint on another origin; a start waiting for that endpoint
+// then fails at once with the refusal instead of waiting until mcp-go's endpoint timeout.
+type signedSSETransport struct {
+	*transport.SSE
+	lost     atomic.Pointer[func(error)]             // the handler SetConnectionLostHandler set
+	starting atomic.Pointer[context.CancelCauseFunc] // cancels the start in flight
+}
 
-// Start starts the stream, reporting a signer error without its URL.
+// Start starts the stream, reporting a signer error without its URL, and the signer's
+// refusal of the advertised endpoint as utils.ErrAWSSigV4OriginMismatch.
 func (t *signedSSETransport) Start(ctx context.Context) error {
-	return utils.StripSignerRequestURL(t.SSE.Start(ctx))
+	// The stream runs under the start's context, so it is cancelled only by a refusal.
+	startCtx, cancel := context.WithCancelCause(ctx)
+	t.starting.Store(&cancel)
+	err := t.SSE.Start(startCtx)
+	t.starting.Store(nil)
+	if err != nil {
+		if cause := context.Cause(startCtx); errors.Is(cause, utils.ErrAWSSigV4OriginMismatch) {
+			return utils.ErrAWSSigV4OriginMismatch
+		}
+	}
+	return utils.StripSignerRequestURL(err)
+}
+
+// connectionLost passes the stream's error on without a signer URL, failing a start in
+// flight when the signer refused the advertised endpoint.
+func (t *signedSSETransport) connectionLost(err error) {
+	err = utils.StripSignerRequestURL(err)
+	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+		if cancel := t.starting.Load(); cancel != nil {
+			(*cancel)(utils.ErrAWSSigV4OriginMismatch)
+		}
+	}
+	if handler := t.lost.Load(); handler != nil {
+		(*handler)(err)
+	}
 }
 
 // SendRequest posts request, reporting a signer error without its URL.
@@ -4067,7 +4112,11 @@ func (t *signedSSETransport) SendNotification(ctx context.Context, notification 
 
 // SetConnectionLostHandler hands handler the stream's errors without a signer URL.
 func (t *signedSSETransport) SetConnectionLostHandler(handler func(error)) {
-	t.SSE.SetConnectionLostHandler(func(err error) { handler(utils.StripSignerRequestURL(err)) })
+	if handler == nil {
+		t.lost.Store(nil)
+		return
+	}
+	t.lost.Store(&handler)
 }
 
 // signedStreamableHTTPTransport is an aws_sigv4 client's streamable HTTP transport; see

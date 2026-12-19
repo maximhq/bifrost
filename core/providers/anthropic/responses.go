@@ -9,6 +9,7 @@ import (
 	"hash"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -230,8 +231,11 @@ type anthropicToResponsesStreamState struct {
 	// converter-built, so consuming the index would skip a number.
 	passthrough bool
 
-	pendingHostedToolSearches []hostedToolSearchCall // hosted tool_search_calls awaiting their outputs, oldest first
-	emittedToolUse            bool                   // a tool_use block went out, so an unspecified stop reason is tool_use
+	pendingHostedToolSearches []hostedToolSearchCall                    // hosted tool_search_calls awaiting their outputs, oldest first
+	heldSignature             []*schemas.BifrostResponsesStreamResponse // current redacted item's added/done pair
+	signatureRunID            *byte                                     // unique per converter, allocated only for consecutive signatures
+	emittedText               bool                                      // a text delta reached the client
+	emittedToolUse            bool                                      // a tool_use block went out, so an unspecified stop reason is tool_use
 
 	// codeExecToolNameByItem remembers each code_interpreter_call's Anthropic
 	// sub-tool name (captured at output_item.added) so the code block's input can be
@@ -342,6 +346,63 @@ func (s *anthropicToResponsesStreamState) clearBlockProgress(blockIndex int) {
 	delete(s.emittedInputJSONOverflow, blockIndex)
 }
 
+// Keep longer runs outside the request context. Each converter owns its entry
+// until the next content or terminal event. Cleanup also covers abandoned streams.
+var signatureRuns sync.Map // *byte -> []*schemas.BifrostResponsesStreamResponse
+
+func (s *anthropicToResponsesStreamState) holdPreviousSignature() {
+	if s.signatureRunID == nil {
+		s.signatureRunID = new(byte)
+		runtime.AddCleanup(s, func(id *byte) { signatureRuns.Delete(id) }, s.signatureRunID)
+	}
+	previous, _ := signatureRuns.Load(s.signatureRunID)
+	run, _ := previous.([]*schemas.BifrostResponsesStreamResponse)
+	signatureRuns.Store(s.signatureRunID, append(run, s.heldSignature...))
+}
+
+// Keep consecutive redacted items following text until more content confirms
+// they belong in the answer. A terminal event drops the entire suffix (#5820).
+func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.BifrostResponsesStreamResponse) ([]*schemas.BifrostResponsesStreamResponse, bool) {
+	if s.passthrough {
+		return nil, false
+	}
+	switch resp.Type {
+	case schemas.ResponsesStreamResponseTypePing, "message_delta", schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeInProgress, schemas.ResponsesStreamResponseTypeQueued:
+		return nil, false
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if encrypted, hasSummary := reasoningPayloadAndSummary(resp.Item); s.emittedText &&
+			isReasoningItem(resp.Item) && encrypted != "" && !hasSummary {
+			if len(s.heldSignature) > 0 {
+				s.holdPreviousSignature()
+			}
+			s.heldSignature = make([]*schemas.BifrostResponsesStreamResponse, 1, 2)
+			s.heldSignature[0] = resp
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if len(s.heldSignature) == 1 && reverseStreamItemKey(resp) == reverseStreamItemKey(s.heldSignature[0]) {
+			s.heldSignature = append(s.heldSignature, resp)
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete,
+		schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if s.signatureRunID != nil {
+			signatureRuns.Delete(s.signatureRunID)
+		}
+		s.heldSignature = nil
+		return nil, false
+	}
+	released := s.heldSignature
+	if len(released) > 0 && s.signatureRunID != nil {
+		if previous, ok := signatureRuns.LoadAndDelete(s.signatureRunID); ok {
+			released = append(previous.([]*schemas.BifrostResponsesStreamResponse), released...)
+		}
+	}
+	s.heldSignature = nil
+	return released, false
+}
+
 // recordEmittedTextEvents tracks text deltas and non-empty input_json_delta frames
 // that survived protocol validation on still-open blocks. Batches that also close
 // the block (such as synthetic deltas in output_item.done) already cleared
@@ -367,6 +428,7 @@ func (s *anthropicToResponsesStreamState) recordEmittedTextEvents(events []*Anth
 		case AnthropicStreamDeltaTypeText:
 			if event.Delta.Text != nil {
 				s.recordEmittedText(idx, *event.Delta.Text)
+				s.emittedText = s.emittedText || *event.Delta.Text != ""
 			}
 		case AnthropicStreamDeltaTypeInputJSON:
 			if event.Delta.PartialJSON != nil && *event.Delta.PartialJSON != "" {
@@ -934,7 +996,21 @@ func copyResponsesReasoning(in *schemas.ResponsesParametersReasoning) *schemas.R
 		out.MaxTokens = schemas.Ptr(*in.MaxTokens)
 	}
 	out.BlockBinding = neutralThinkingBlockBinding((*AnthropicThinkingBlockBinding)(in.BlockBinding))
+	if in.Experimental != nil {
+		out.Experimental = &schemas.ResponsesReasoningExperimental{}
+		if in.Experimental.Persistent != nil {
+			out.Experimental.Persistent = &schemas.ResponsesReasoningPersistent{Deadline: copyStr(in.Experimental.Persistent.Deadline)}
+		}
+	}
 	return &out
+}
+
+// experimentalDeadline returns the persistent reasoning deadline an experimental block carries, or nil.
+func experimentalDeadline(e *schemas.ResponsesReasoningExperimental) *string {
+	if e == nil || e.Persistent == nil {
+		return nil
+	}
+	return e.Persistent.Deadline
 }
 
 // neutralReasoningUnchanged reports whether the neutral request still carries
@@ -962,7 +1038,10 @@ func neutralReasoningUnchanged(recorded, current *schemas.ResponsesParametersRea
 		eqPtr(recorded.Type, current.Type) &&
 		eqPtr(recorded.MaxTokens, current.MaxTokens) &&
 		(recorded.BlockBinding == nil) == (current.BlockBinding == nil) &&
-		(recorded.BlockBinding == nil || eqPtr(recorded.BlockBinding.PrefixMismatchBehavior, current.BlockBinding.PrefixMismatchBehavior))
+		(recorded.BlockBinding == nil || eqPtr(recorded.BlockBinding.PrefixMismatchBehavior, current.BlockBinding.PrefixMismatchBehavior)) &&
+		(recorded.Experimental == nil) == (current.Experimental == nil) &&
+		(recorded.Experimental == nil || (recorded.Experimental.Persistent == nil) == (current.Experimental.Persistent == nil)) &&
+		eqPtr(experimentalDeadline(recorded.Experimental), experimentalDeadline(current.Experimental))
 }
 
 // eqPtr compares two optional values: equal when both are absent, or both are
@@ -3663,6 +3742,24 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 // what the others opened, which is how a reasoning block opened as redacted_thinking
 // and a tool call opened as thinking both reached clients and aborted their turns.
 func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostResponsesStreamResponse) []*AnthropicStreamEvent {
+	var state *anthropicToResponsesStreamState
+	var released []*schemas.BifrostResponsesStreamResponse
+	if ctx != nil {
+		state = getOrCreateAnthropicToResponsesStreamState(ctx)
+	}
+	if state != nil && bifrostResp != nil {
+		var held bool
+		if released, held = state.holdTrailingSignature(bifrostResp); held {
+			return nil
+		}
+	}
+	// Record each released block before converting the next event. A late summary
+	// needs the redacted block's type to reopen it as thinking.
+	var prior []*AnthropicStreamEvent
+	for _, resp := range released {
+		frames := toAnthropicResponsesStreamEvents(ctx, resp)
+		prior = append(prior, enforceStreamBlockTypes(state, frames)...)
+	}
 	events := toAnthropicResponsesStreamEvents(ctx, bifrostResp)
 	// Restore safeguard_results (Claude Code auto-mode classifier) captured from
 	// the upstream event onto the first re-rendered frame, so re-rendering does
@@ -3670,11 +3767,16 @@ func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp
 	if len(events) > 0 && events[0] != nil && bifrostResp != nil && len(bifrostResp.SafeguardResults) > 0 {
 		events[0].SafeguardResults = bifrostResp.SafeguardResults
 	}
-	if len(events) == 0 || ctx == nil {
+	if state == nil {
 		return events
 	}
-	state := getOrCreateAnthropicToResponsesStreamState(ctx)
 	events = enforceStreamBlockTypes(state, events)
+	if len(prior) > 0 {
+		events = append(prior, events...)
+	}
+	if len(events) == 0 {
+		return events
+	}
 	state.recordEmittedTextEvents(events)
 	// The terminal frame is the last one that can carry usage worth reshaping, so
 	// the prompt-usage readings are released once it has been rendered -- here,
@@ -5212,6 +5314,12 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 
 // ToAnthropicResponsesRequest converts a BifrostRequest with Responses structure back to AnthropicMessageRequest
 func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest) (*AnthropicMessageRequest, error) {
+	return toAnthropicResponsesRequest(ctx, bifrostReq, false)
+}
+
+// toAnthropicResponsesRequest is ToAnthropicResponsesRequest; nativeStructuredOutput sends text.format
+// as output_config.format on hosts that otherwise get the synthetic tool.
+func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest, nativeStructuredOutput bool) (*AnthropicMessageRequest, error) {
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
@@ -5283,9 +5391,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 		}
 		if bifrostReq.Params.Text != nil {
+			synthetic := ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider)
+			// Citations cannot be used together with Structured Outputs in anthropic.
+			hasCitationsEnabled := !synthetic && responsesInputHasCitations(bifrostReq.Input)
+			native := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
 			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format), so convert to a tool instead.
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) {
+			// (output_config.format) unless the key opts in, so convert to a tool instead.
+			if synthetic && !native {
 				if bifrostReq.Params.Text.Format != nil {
 					responseFormatTool, err := convertResponsesTextFormatToTool(ctx, bifrostReq.Params.Text)
 					if err != nil {
@@ -5307,36 +5419,12 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 						}
 					}
 				}
-			} else {
-				// Citations cannot be used together with Structured Outputs in anthropic.
-				hasCitationsEnabled := false
-				// loop over input messages and check if any message has citations enabled
-				for _, message := range bifrostReq.Input {
-					if message.Content == nil || message.Content.ContentBlocks == nil {
-						continue
-					}
-					if message.Content.ContentBlocks != nil {
-						for _, block := range message.Content.ContentBlocks {
-							if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
-								block.Citations != nil &&
-								block.Citations.Enabled != nil &&
-								*block.Citations.Enabled {
-								hasCitationsEnabled = true
-								break
-							}
-						}
-					}
-					if hasCitationsEnabled {
-						break
-					}
-				}
-				if !hasCitationsEnabled {
-					// Use GA structured outputs (output_config.format) instead of beta (output_format)
-					outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
-					if outputFormat != nil {
-						anthropicReq.OutputConfig = &AnthropicOutputConfig{
-							Format: outputFormat,
-						}
+			} else if !hasCitationsEnabled {
+				// Use GA structured outputs (output_config.format) instead of beta (output_format)
+				outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
+				if outputFormat != nil {
+					anthropicReq.OutputConfig = &AnthropicOutputConfig{
+						Format: outputFormat,
 					}
 				}
 			}
@@ -5782,6 +5870,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 
 		// Set regular messages
 		anthropicReq.Messages = anthropicMessages
+	}
+
+	// An opted-in request whose messages Claude rejects beside output_config.format is built
+	// again with the synthetic tool.
+	if nativeStructuredOutput && anthropicReq.OutputConfig != nil && anthropicReq.OutputConfig.Format != nil &&
+		!nativeStructuredOutputAccepted(anthropicReq.Messages) {
+		return toAnthropicResponsesRequest(ctx, bifrostReq, false)
 	}
 
 	// See the same call in ToAnthropicChatRequest: over the cap the provider rejects the request
@@ -8858,6 +8953,31 @@ func perMessageOutputConfigFor(msg *schemas.ResponsesMessage, supported bool) *A
 		return &AnthropicMessageOutputConfig{Effort: schemas.Ptr(effort)}
 	}
 	return nil
+}
+
+// hoistPerMessageEffort sets the top-level effort to the per-message effort in effect when the
+// target cannot carry it and the conversion dropped it (perMessageOutputConfigFor). It runs after
+// restoreNativeAnthropicRequestSurface, which clears an effort the caller did not send top-level.
+// It walks input only when an item carries OutputConfig and the target cannot forward it.
+func hoistPerMessageEffort(req *AnthropicMessageRequest, input []schemas.ResponsesMessage, provider schemas.ModelProvider, capModel string) {
+	if !schemas.HasPerMessageOutputConfig(input) {
+		return
+	}
+	caps := schemas.ResolveModelCaps(provider, capModel)
+	if supportsPerMessageOutputConfig(caps) {
+		return
+	}
+	effort := schemas.PerMessageEffortInEffect(input)
+	if effort == "" {
+		return
+	}
+	var thinkingType string
+	if req.Thinking != nil {
+		thinkingType = req.Thinking.Type
+	}
+	if effort = hoistedPerMessageEffort(effort, thinkingType, caps); effort != "" {
+		setEffortOnOutputConfig(req, effort)
+	}
 }
 
 // convertBifrostMessageToAnthropicMessage converts a regular Bifrost message to Anthropic message

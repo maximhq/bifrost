@@ -3,6 +3,7 @@ package gemini
 import (
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -142,7 +143,7 @@ func toGeminiDecisionInput(input schemas.DecisionInput) (GeminiDecisionInput, er
 // call or output as its JSON text. When the messages come from more than one
 // role, or carry tool items, each message opens with its role ("user: ") so
 // the model can tell who said what; with one speaker a label would add
-// nothing. An input that comes out as text alone is sent as a string.
+// nothing. Plain text without annotations or media is sent as a string.
 func geminiDecisionMessages(messages []schemas.DecisionInputMessage) (GeminiDecisionInput, error) {
 	labelled := geminiDecisionHasSpeakers(messages)
 	var input geminiDecisionInputBuilder
@@ -251,7 +252,7 @@ func (b *geminiDecisionInputBuilder) addLayout(text string) {
 	b.pending.WriteString(text)
 }
 
-func (b *geminiDecisionInputBuilder) addMedia(block GeminiInteractionsContent) {
+func (b *geminiDecisionInputBuilder) addBlock(block GeminiInteractionsContent) {
 	b.hasContent = true
 	b.flush()
 	b.blocks = append(b.blocks, block)
@@ -266,7 +267,7 @@ func (b *geminiDecisionInputBuilder) flush() {
 	b.pending.Reset()
 }
 
-// build returns the input: a string when there is no media, the blocks
+// build returns the input: a string for plain text, the blocks
 // otherwise, and an empty input when no message contributed content, so
 // labels and separators alone do not pass as one.
 func (b *geminiDecisionInputBuilder) build() GeminiDecisionInput {
@@ -288,7 +289,15 @@ func (b *geminiDecisionInputBuilder) addPart(part schemas.DecisionInputPart) err
 	switch part.Type {
 	case schemas.DecisionInputPartTypeText, schemas.DecisionInputPartTypeOutputText:
 		if part.Text != nil {
-			b.addText(providerUtils.DecisionTextString(part.Text))
+			text := providerUtils.DecisionTextString(part.Text)
+			// Citation offsets are relative to this block, so keep it separate.
+			if len(part.Annotations) > 0 && strings.TrimSpace(text) != "" {
+				if annotations := responsesAnnotationsToGeminiInteractions(part.Annotations); len(annotations) > 0 {
+					b.addBlock(GeminiInteractionsContent{Type: GeminiContentTypeText, Text: new(text), Annotations: annotations})
+					return nil
+				}
+			}
+			b.addText(text)
 		}
 	case schemas.DecisionInputPartTypeRefusal:
 		if part.Refusal != nil {
@@ -308,13 +317,13 @@ func (b *geminiDecisionInputBuilder) addPart(part schemas.DecisionInputPart) err
 		if err != nil {
 			return err
 		}
-		b.addMedia(block)
+		b.addBlock(block)
 	case schemas.DecisionInputPartTypeFile:
 		block, err := geminiDecisionFile(part)
 		if err != nil {
 			return err
 		}
-		b.addMedia(block)
+		b.addBlock(block)
 	case "":
 		return providerUtils.InvalidRequestErrorf("decision input carries a part without a type")
 	default:
@@ -325,7 +334,7 @@ func (b *geminiDecisionInputBuilder) addPart(part schemas.DecisionInputPart) err
 
 // geminiDecisionImage converts an input_image part. A data URL's payload is
 // sent as data, as it is, under the data URL's media type; any other URL as a
-// uri, under the media type its extension names, since Gemini requires one. An
+// uri, with an explicit image type or one inferred from the extension. An
 // image sent by reference (a Typesafe asset) is rejected: Gemini reads only
 // images given as evidence.
 func geminiDecisionImage(part schemas.DecisionInputPart) (GeminiInteractionsContent, error) {
@@ -336,6 +345,9 @@ func geminiDecisionImage(part schemas.DecisionInputPart) (GeminiInteractionsCont
 		return GeminiInteractionsContent{}, providerUtils.InvalidRequestErrorf("decision input carries an input_image part without an image_url")
 	}
 	block := GeminiInteractionsContent{Type: GeminiContentTypeImage, Resolution: geminiDecisionResolution(part.Detail, GeminiContentTypeImage)}
+	if len(part.Annotations) > 0 {
+		block.Annotations = geminiInteractionsCitations(part.Annotations, true)
+	}
 	url := *part.ImageURL
 	if strings.HasPrefix(url, "data:") {
 		mediaType, payload, ok := geminiDataURLParts(url)
@@ -349,10 +361,15 @@ func geminiDecisionImage(part schemas.DecisionInputPart) (GeminiInteractionsCont
 		return block, nil
 	}
 	mediaType := mimeTypeFromURI(url)
+	if part.MimeType != nil {
+		if explicit := strings.ToLower(strings.TrimSpace(*part.MimeType)); strings.HasPrefix(explicit, "image/") {
+			mediaType = explicit
+		}
+	}
 	if !strings.HasPrefix(mediaType, "image/") {
 		// The URL is not named: a signed URL's query string is a credential, and
 		// this message is kept in the request's log row.
-		return GeminiInteractionsContent{}, providerUtils.InvalidRequestErrorf("the media type of an input_image URL cannot be told from its extension; send the image as a base64 data URL")
+		return GeminiInteractionsContent{}, providerUtils.InvalidRequestErrorf("the media type of an input_image URL cannot be told from its extension; set mime_type or send the image as a base64 data URL")
 	}
 	block.URI, block.MimeType = &url, &mediaType
 	return block, nil
@@ -397,6 +414,15 @@ func geminiDecisionFile(part schemas.DecisionInputPart) (GeminiInteractionsConte
 		blockType = GeminiContentTypeVideo
 	}
 	block := GeminiInteractionsContent{Type: blockType, MimeType: &mediaType, Resolution: geminiDecisionResolution(part.Detail, blockType)}
+	switch blockType {
+	case GeminiContentTypeAudio:
+		block.Channels, block.SampleRate = part.Channels, part.SampleRate
+	case GeminiContentTypeVideo:
+		block.Name = part.VideoName
+	}
+	if part.Processing != nil {
+		block.Processing = geminiDecisionProcessing(part.Processing, blockType)
+	}
 	if len(part.Data.File) > 0 {
 		data := base64.StdEncoding.EncodeToString(part.Data.File)
 		block.Data = &data
@@ -407,14 +433,33 @@ func geminiDecisionFile(part schemas.DecisionInputPart) (GeminiInteractionsConte
 	return block, nil
 }
 
+// geminiDecisionProcessing builds only the options for this block. Keep the
+// original request intact for retries and omit processing entirely by default.
+func geminiDecisionProcessing(p *schemas.DecisionMediaProcessing, blockType string) any {
+	if p.Type != "" && p.Type != "static" {
+		return p.Type
+	}
+	out := &schemas.DecisionMediaProcessing{Type: "static"}
+	switch blockType {
+	case GeminiContentTypeAudio:
+		if vm := p.VideoMetadata; vm != nil {
+			out.VideoMetadata = &schemas.VideoMetadata{StartOffset: vm.StartOffset, EndOffset: vm.EndOffset}
+		}
+	case GeminiContentTypeVideo:
+		out.VideoMetadata, out.ContentLayers = p.VideoMetadata, p.ContentLayers
+	case GeminiContentTypeDocument:
+		out.PageOptions, out.SpreadsheetOptions = p.PageOptions, p.SpreadsheetOptions
+	}
+	return out
+}
+
 // geminiDecisionResolution maps a part's detail onto Gemini's media
 // resolution for a block of blockType. The detail is read case-insensitively.
 // "auto", or no detail, leaves it to Gemini; "original", the full resolution,
 // is the highest the block takes: ultra_high for an image (Gemini serves it for
 // images only) and high for anything else; any other value, such as "low",
 // "high", or Gemini's own "medium", is sent lowercased. Gemini checks which
-// blocks take a resolution (audio and documents take none), so a detail it
-// does not take gets Gemini's own error rather than being dropped.
+// blocks take a resolution and reports unsupported settings itself.
 func geminiDecisionResolution(detail *string, blockType string) *string {
 	if detail == nil {
 		return nil
@@ -672,6 +717,18 @@ func isDecisionInstructionPartList(parts []interface{}) bool {
 // model, so the requested one is reported, and a score answer without a legend
 // gets the one its levels give.
 func ToBifrostDecisionResponse(resp *GeminiDecisionResponse, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	// A filtered prompt has no answers. Surface the same provider code and
+	// message as a Decisions HTTP 400 before checking individual answer keys.
+	if feedback := resp.PromptFeedback; feedback != nil && feedback.BlockReason != "" && len(resp.Answers) == 0 {
+		message := feedback.BlockReasonMessage
+		if message == "" {
+			message = feedback.BlockReason
+		}
+		return nil, &schemas.BifrostError{
+			StatusCode: new(http.StatusBadRequest),
+			Error:      &schemas.ErrorField{Code: &feedback.BlockReason, Message: message},
+		}
+	}
 	names, err := schemas.DecisionQuestionNames(request.Questions)
 	if err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), nil)
