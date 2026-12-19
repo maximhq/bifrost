@@ -10666,6 +10666,9 @@
         "passthrough": {
           "$ref": "#/$defs/passthrough_policy"
         },
+        "on_client_disconnect": {
+          "$ref": "#/$defs/client_disconnect_policy"
+        },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
         }

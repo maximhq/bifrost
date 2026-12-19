@@ -5816,6 +5816,23 @@ func TestValidateConfigSchema_RapidMLXRawRequestResponseMode(t *testing.T) {
 	}
 }
 
+func TestValidateConfigSchema_RapidMLXClientDisconnect(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for name, block := range map[string]string{
+		"unary":  `{"unary":"complete"}`,
+		"stream": `{"stream":"complete_if_billed"}`,
+		"bogus":  `{"stream":"bogus"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := fmt.Sprintf(`{"providers":{"rapidmlx":{"keys":[{"name":"local","weight":1,"rapidmlx_key_config":{"url":"http://localhost:8000"}}],"on_client_disconnect":%s}}}`, block)
+			err := ValidateConfigSchema([]byte(config), schema)
+			if (err != nil) != (name == "bogus") {
+				t.Fatalf("on_client_disconnect %s: %v", name, err)
+			}
+		})
+	}
+}
+
 func TestValidateConfigSchema_RapidMLXSafeguardsClassifier(t *testing.T) {
 	schema := loadLocalSchema(t)
 	for name, block := range map[string]string{
