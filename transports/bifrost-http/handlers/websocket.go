@@ -15,7 +15,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -33,6 +33,11 @@ type WebSocketClient struct {
 	roleID     uint
 	hasRole    bool
 	localAdmin bool
+	userID     string
+	isAPIKey   bool
+	// sessionToken is the dashboard session the upgrade authenticated with; "" when none did.
+	// Ending that session closes this socket, so it cannot outlive the session it was opened under.
+	sessionToken string
 
 	// closed is set under mu once the connection's owning handler is done with
 	// it. It cannot be inferred from conn: fasthttp hands the upgrade handler a
@@ -52,6 +57,24 @@ type WebSocketClient struct {
 func (c *WebSocketClient) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closeLocked()
+}
+
+// end closes a client whose upgrade handler is still running, from another goroutine. close() alone
+// cannot: with fasthttp's default KeepHijackedConns, closing a hijacked connection is a no-op, and
+// the socket closes only when the upgrade handler returns. So end tells the peer why with a close
+// frame, then expires the read deadline so the handler's read fails and it returns, deregistering
+// the client. The client is marked closed first, so no broadcast writes to it in between.
+func (c *WebSocketClient) end(code int, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.conn == nil {
+		return
+	}
+	conn := c.conn
+	now := time.Now()
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), now.Add(time.Second))
+	_ = conn.SetReadDeadline(now)
 	c.closeLocked()
 }
 
@@ -77,15 +100,19 @@ type WebSocketHandler struct {
 	done           chan struct{} // Channel to signal when heartbeat goroutine has stopped
 }
 
-// NewWebSocketHandler creates a new WebSocket handler instance
-func NewWebSocketHandler(ctx context.Context, allowedOrigins []string) *WebSocketHandler {
+// NewWebSocketHandler creates a new WebSocket handler instance. ctx is required; allowedOrigins may
+// be empty.
+func NewWebSocketHandler(ctx context.Context, allowedOrigins []string) (*WebSocketHandler, error) {
+	if ctx == nil {
+		return nil, MissingDependency("websocket", "ctx")
+	}
 	return &WebSocketHandler{
 		ctx:            ctx,
 		allowedOrigins: allowedOrigins,
 		clients:        make(map[*websocket.Conn]*WebSocketClient),
 		stopChan:       make(chan struct{}),
 		done:           make(chan struct{}),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers all WebSocket-related routes
@@ -151,6 +178,9 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 		}
 		client.roleID, client.hasRole = notificationRoleID(ctx)
 		client.localAdmin, _ = ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
+		client.sessionToken, _ = ctx.UserValue(schemas.BifrostContextKeySessionToken).(string)
+		client.userID, _ = ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
+		client.isAPIKey, _ = ctx.UserValue(schemas.IsAPIKeyAuthContextKey).(bool)
 
 		// Register new client
 		h.mu.Lock()
@@ -244,9 +274,17 @@ func (h *WebSocketHandler) writeSafely(client *WebSocketClient, write func(conn 
 	return nil
 }
 
-// sendMessageSafely sends a message to a client with proper locking and error handling
-func (h *WebSocketHandler) sendMessageSafely(client *WebSocketClient, messageType int, data []byte) error {
+// sendMessageSafely sends a message to a client with proper locking and error handling.
+//
+// A non-nil allow runs under the client's write lock, right before the write, and the message is skipped
+// when it returns false. Checking after the lock is held means a write queued behind a slow one still sees
+// a permission revoked while it waited. Because allow runs under the client lock, it must be quick and must
+// not call back into the handler.
+func (h *WebSocketHandler) sendMessageSafely(client *WebSocketClient, messageType int, data []byte, allow func(client *WebSocketClient) bool) error {
 	return h.writeSafely(client, func(conn *websocket.Conn) error {
+		if allow != nil && !allow(client) {
+			return nil
+		}
 		// Set a write deadline to prevent hanging connections
 		if err := conn.SetWriteDeadline(time.Now().Add(websocketWriteTimeout)); err != nil {
 			return err
@@ -341,7 +379,7 @@ func (h *WebSocketHandler) BroadcastNotification(notification *schemas.Notificat
 	}
 	h.mu.RUnlock()
 	for _, client := range clients {
-		if err := h.sendMessageSafely(client, websocket.TextMessage, data); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data, nil); err != nil && !errors.Is(err, errWebSocketClientClosed) {
 			logger.Error("failed to send notification to client: %v", err)
 		}
 	}
@@ -360,10 +398,96 @@ func (h *WebSocketHandler) BroadcastMarshaledMessage(data []byte) {
 	// Send message to each client safely. A client that disconnected between the
 	// snapshot and the write is expected, not an error worth logging.
 	for _, client := range clients {
-		if err := h.sendMessageSafely(client, websocket.TextMessage, data); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data, nil); err != nil && !errors.Is(err, errWebSocketClientClosed) {
 			logger.Error("failed to send message to client: %v", err)
 		}
 	}
+}
+
+// DashboardSockets closes open dashboard sockets when the sessions they were opened under end.
+// Authentication is checked once, at the upgrade, so whatever ends a session must also end its
+// sockets, or they keep receiving events after the logout.
+type DashboardSockets interface {
+	// CloseSessionClients closes every socket opened under the session token.
+	CloseSessionClients(token string)
+	// CloseAllClients closes every socket, for when every session ends at once.
+	CloseAllClients()
+}
+
+// CloseSessionClients closes every socket opened under the session token. An empty token matches
+// nothing: sockets no session opened end only with CloseAllClients.
+func (h *WebSocketHandler) CloseSessionClients(token string) {
+	if token == "" {
+		return
+	}
+	h.closeClients(func(client *WebSocketClient) bool { return client.sessionToken == token })
+}
+
+// CloseAllClients closes every open socket. The handler keeps accepting new upgrades.
+func (h *WebSocketHandler) CloseAllClients() {
+	h.closeClients(func(*WebSocketClient) bool { return true })
+}
+
+// closeClients ends the sockets match selects. Each socket's upgrade handler then sees its read
+// fail and deregisters it, as on any disconnect. end() runs outside h.mu: it waits on the client's
+// write lock, and a write holding that lock takes h.mu to deregister itself.
+func (h *WebSocketHandler) closeClients(match func(*WebSocketClient) bool) {
+	h.mu.RLock()
+	matched := make([]*WebSocketClient, 0, len(h.clients))
+	for _, client := range h.clients {
+		if match(client) {
+			matched = append(matched, client)
+		}
+	}
+	h.mu.RUnlock()
+	for _, client := range matched {
+		client.end(websocket.ClosePolicyViolation, "session ended")
+	}
+}
+
+// BroadcastMarshaledMessageTo sends data only to the connected clients allow accepts, for messages not every
+// signed-in user may see. allow runs for each client right before its write, under that client's write lock
+// and outside the client-list lock, so a permission that changes while earlier writes are in progress, or while
+// this write waits for the client's lock, applies to every client not yet written to. Because it runs under
+// the client's write lock, allow must be quick and must not call back into the handler.
+// A client's identity is the one it connected with (see RoleID and IsLocalAdmin).
+func (h *WebSocketHandler) BroadcastMarshaledMessageTo(data []byte, allow func(client *WebSocketClient) bool) {
+	h.mu.RLock()
+	clients := make([]*WebSocketClient, 0, len(h.clients))
+	for _, client := range h.clients {
+		clients = append(clients, client)
+	}
+	h.mu.RUnlock()
+
+	for _, client := range clients {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data, allow); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+			logger.Error("failed to send message to client: %v", err)
+		}
+	}
+}
+
+// RoleID returns the role the client authenticated with when it connected, and false when it has none, as for
+// a local admin or an API key.
+func (c *WebSocketClient) RoleID() (uint, bool) {
+	return c.roleID, c.hasRole
+}
+
+// IsLocalAdmin reports whether the client connected as the local admin.
+func (c *WebSocketClient) IsLocalAdmin() bool {
+	return c.localAdmin
+}
+
+// UserID returns the user ID the auth middleware set when the client connected, and "" when it set none, as for
+// a local admin. For an API-key connection it can hold the key creator's ID, which is not a session login, so a
+// permission check must test IsAPIKey before trusting it.
+func (c *WebSocketClient) UserID() string {
+	return c.userID
+}
+
+// IsAPIKey reports whether the client authenticated with an API key when it connected, rather than with a
+// session.
+func (c *WebSocketClient) IsAPIKey() bool {
+	return c.isAPIKey
 }
 
 // StartHeartbeat starts sending periodic heartbeat messages to keep connections alive

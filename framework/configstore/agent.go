@@ -47,7 +47,7 @@ func cloneUpstreamAuth(auth *schemas.UpstreamAuth) *schemas.UpstreamAuth {
 }
 
 func registrationToTable(r *schemas.AgentRegistration) tables.TableAgentRegistration {
-	return tables.TableAgentRegistration{Name: r.Name, AgentCardURL: r.AgentCardURL, Tenant: r.Tenant, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: cloneUpstreamAuth(r.DiscoveryAuth), ExtensionURIs: slices.Clone(r.ExtensionURIs), RuntimeAuth: cloneUpstreamAuth(r.RuntimeAuth), ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	return tables.TableAgentRegistration{Name: r.Name, AgentCardURL: r.AgentCardURL, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: cloneUpstreamAuth(r.DiscoveryAuth), CredentialOrigins: slices.Clone(r.CredentialOrigins), RequirePublicTarget: r.RequirePublicTarget, RuntimeAuth: cloneUpstreamAuth(r.RuntimeAuth), ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 }
 
 // tableToRegistration rebuilds the domain registration from its row and its grant
@@ -56,7 +56,7 @@ func registrationToTable(r *schemas.AgentRegistration) tables.TableAgentRegistra
 // exists.
 func tableToRegistration(r tables.TableAgentRegistration, grants []string) schemas.AgentRegistration {
 	sort.Strings(grants)
-	return schemas.AgentRegistration{Name: r.Name, AgentCardURL: r.AgentCardURL, Tenant: r.Tenant, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: r.DiscoveryAuth, RuntimeAuth: r.RuntimeAuth, ExtensionURIs: slices.Clone(r.ExtensionURIs), VirtualKeyIDs: grants, ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	return schemas.AgentRegistration{Name: r.Name, AgentCardURL: r.AgentCardURL, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: r.DiscoveryAuth, RuntimeAuth: r.RuntimeAuth, CredentialOrigins: slices.Clone(r.CredentialOrigins), RequirePublicTarget: r.RequirePublicTarget, VirtualKeyIDs: grants, ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 }
 
 // missingFrom returns the requested items that are absent from found, preserving
@@ -102,7 +102,9 @@ func validateAgentVirtualKeyIDs(ctx context.Context, tx *gorm.DB, virtualKeyIDs 
 
 // CreateAgentRegistration persists a registration and its direct virtual-key grants
 // in one transaction, so a caller never observes an agent without its intended
-// grants or grants without their agent. Referenced virtual keys are validated first.
+// grants or grants without their agent. Referenced virtual keys are validated first. A name already
+// taken is ErrAlreadyExists, also when another create takes it after the check, which the
+// database's unique name refuses.
 func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := validateAgentVirtualKeyIDs(ctx, tx, registration.VirtualKeyIDs); err != nil {
@@ -115,11 +117,18 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 			return err
 		}
 		if count > 0 {
-			return errors.New("agent with name '" + registration.Name + "' already exists")
+			return fmt.Errorf("agent with name %q %w", registration.Name, ErrAlreadyExists)
 		}
 		row := registrationToTable(registration)
 		if err := tx.Create(&row).Error; err != nil {
-			return err
+			return s.parseGormError(err)
+		}
+		// enabled has a default:true, which gorm writes in place of a false on insert, so a disabled
+		// registration is stored disabled by a write of its own.
+		if !registration.Enabled {
+			if err := tx.Model(&tables.TableAgentRegistration{}).Where("name = ?", registration.Name).UpdateColumn("enabled", false).Error; err != nil {
+				return err
+			}
 		}
 		for _, vkID := range registration.VirtualKeyIDs {
 			if err := tx.Create(&tables.TableVirtualKeyAgentGrant{VirtualKeyID: vkID, AgentName: registration.Name, CreatedAt: registration.CreatedAt}).Error; err != nil {
@@ -153,7 +162,7 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 		// sync). API updates carry an empty hash and must not clear the stored
 		// checkpoint: leaving it stale is what lets split-mode reconciliation keep
 		// UI/API edits when the file itself has not changed.
-		fields := []string{"agent_card_url", "tenant", "enabled", "allow_by_default", "forward_accepted_credential", "forward_accepted_credential_overrides_auth", "discovery_auth", "extension_uris", "runtime_auth", "encryption_status", "updated_at"}
+		fields := []string{"agent_card_url", "enabled", "allow_by_default", "forward_accepted_credential", "forward_accepted_credential_overrides_auth", "discovery_auth", "credential_origins", "require_public_target", "runtime_auth", "encryption_status", "updated_at"}
 		if registration.ConfigHash != "" {
 			fields = append(fields, "config_hash")
 		}
@@ -174,10 +183,12 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 
 // ListAgentRegistrations loads every registration plus all grants in two ordered
 // queries and joins them in memory, avoiding a per-agent grant query during startup
-// reload. Deterministic ordering keeps reload and API output stable.
+// reload. Deterministic ordering keeps reload and API output stable. Registration
+// rows are read on ScopedDB, so a request-driven read honors the caller's DAC scope;
+// startup and cluster reloads carry no scope and see every agent.
 func (s *RDBConfigStore) ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error) {
 	var rows []tables.TableAgentRegistration
-	if err := s.DB().WithContext(ctx).Order("created_at ASC").Find(&rows).Error; err != nil {
+	if err := s.ScopedDB(ctx).Order("created_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	var grants []tables.TableVirtualKeyAgentGrant
@@ -197,9 +208,11 @@ func (s *RDBConfigStore) ListAgentRegistrations(ctx context.Context) ([]schemas.
 
 // GetAgentRegistration loads one registration with its grants, translating a missing
 // row into ErrNotFound so handlers can map it to a 404 without inspecting GORM errors.
+// The row is read on ScopedDB, so an agent outside the caller's DAC scope is also
+// ErrNotFound, and the management routes that read it first answer 404 for it.
 func (s *RDBConfigStore) GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error) {
 	var row tables.TableAgentRegistration
-	if err := s.DB().WithContext(ctx).First(&row, "name = ?", name).Error; err != nil {
+	if err := s.ScopedDB(ctx).First(&row, "config_agent_registrations.name = ?", name).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}

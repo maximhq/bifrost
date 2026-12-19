@@ -9,6 +9,9 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// maxPlainErrorBody bounds a text/html error body that is surfaced verbatim as the message.
+const maxPlainErrorBody = 512
+
 // DatabricksError is the error envelope the Databricks workspace REST APIs return. The
 // inference surfaces return the OpenAI-shaped {"error": {...}} instead, so both shapes are
 // declared here and whichever is populated wins.
@@ -58,6 +61,8 @@ func parseDatabricksError(resp *fasthttp.Response) *schemas.BifrostError {
 		}
 	}
 
+	surfacePlainTextError(bifrostErr)
+
 	// Neither shape carried a message — HandleProviderAPIError leaves it empty on a body
 	// that parses but matches nothing we know, so fall back to something that at least
 	// names the status rather than surfacing an empty error.
@@ -69,4 +74,20 @@ func parseDatabricksError(resp *fasthttp.Response) *schemas.BifrostError {
 		}
 	}
 	return bifrostErr
+}
+
+// surfacePlainTextError restores the text of a short plain-text error body. Databricks answers a
+// token whose scopes do not cover the path with a 403 whose body is a single line ("Invalid
+// scope, required scopes: model-serving") but whose Content-Type is text/html, so the shared
+// handler files it as an HTML page and drops the text. A short body with no markup is the
+// message itself, so it is surfaced as-is.
+func surfacePlainTextError(bifrostErr *schemas.BifrostError) {
+	if bifrostErr == nil || bifrostErr.Error == nil {
+		return
+	}
+	if bifrostErr.Error.Message == schemas.ErrProviderResponseHTML && bifrostErr.Error.Error != nil {
+		if text := strings.TrimSpace(bifrostErr.Error.Error.Error()); text != "" && len(text) <= maxPlainErrorBody && !strings.ContainsAny(text, "<>") {
+			bifrostErr.Error.Message = text
+		}
+	}
 }

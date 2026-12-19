@@ -1,5 +1,5 @@
 // Unified async customer selector — the single way to pick a governance
-// customer (routing rules, model limits, pricing overrides).
+// customer (model routers, model limits, pricing overrides).
 //
 // Lives in OSS because /governance/customers is an OSS endpoint; there is no
 // enterprise customers API.
@@ -43,8 +43,7 @@ export function CustomerSelector({ limit = ENTITY_SELECTOR_PAGE_SIZE, ...props }
 		{ skip: search.skip },
 	);
 
-	// Memoized because multi mode hands the merged list to react-select as
-	// defaultOptions, which re-syncs on identity change.
+	// Memoized so EntitySelector's effects don't re-run every render.
 	const entries = useMemo(
 		() =>
 			currentData?.customers?.map((customer) => ({

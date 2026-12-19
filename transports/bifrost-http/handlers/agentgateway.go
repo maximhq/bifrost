@@ -8,18 +8,23 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/agent"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
@@ -66,44 +71,49 @@ type AgentGatewayIdentityResolver func(context.Context, string) (string, bool)
 // AgentGatewayVirtualKeyValidator is the narrow governance-cache contract used
 // by Agent Gateway authentication middleware. Authentication remains DB-free.
 type AgentGatewayVirtualKeyValidator interface {
-	VirtualKeyCache
-	GetVirtualKey(ctx context.Context, value string) (*tables.TableVirtualKey, bool)
+	GetVirtualKey(ctx context.Context, value string) (*registry.VirtualKey, bool)
 }
 
-// VirtualKeyReloader refreshes one virtual key in the governance plugin's
-// in-memory store. The Agent Gateway needs it because the agent-side
-// virtual_key_ids field writes the same grant rows the virtual-key-side
-// agent_grants field writes, and the governance authorization decision reads
-// those rows from the cached virtual key; the virtual-key APIs already reload
-// after their own writes, so the agent APIs must do the same for the virtual keys
-// they touch, exactly as the MCP client APIs do after changing VK assignments.
-type VirtualKeyReloader interface {
-	ReloadVirtualKey(ctx context.Context, id string) (*tables.TableVirtualKey, error)
-}
-
-// AgentRegistrationManager owns registration mutations and the local runtime
-// updates they require. Deployments may wrap these callbacks with additional
-// coordination without exposing that concern to the HTTP handler.
-type AgentRegistrationManager interface {
-	CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error)
-	UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error)
-	DeleteAgentRegistration(ctx context.Context, name string) error
-}
-
-type localAgentRegistrationManager struct {
-	manager *agent.Manager
-}
-
-func (m localAgentRegistrationManager) CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error) {
-	return m.manager.Create(ctx, req)
-}
-
-func (m localAgentRegistrationManager) UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error) {
-	return m.manager.Update(ctx, name, req)
-}
-
-func (m localAgentRegistrationManager) DeleteAgentRegistration(ctx context.Context, name string) error {
-	return m.manager.Delete(ctx, name)
+// AgentManager makes memory follow the registration writes the handler makes: the live-store
+// record, the agent's runtime, and any coordination a deployment adds. Every reload or removal
+// returns its error once the write is committed; the handler answers it with SendReloadFailure. It
+// also reaches the agent runtime for the agent gateway handler and the gRPC binding, which hold no
+// runtime of their own: validation before a write, the bindings each agent serves, and the stored
+// push configurations.
+type AgentManager interface {
+	// ReloadAgentRegistration brings a registration's row, just written, into the live store,
+	// retried with lib.RefreshRetry unless opts are given, then rebuilds the agent's runtime from the
+	// account. When the re-read fails, the record and the runtime keep their previous state and the
+	// error is a *lib.SavedNotAppliedError. A registration the runtime's validator refuses is a
+	// *lib.NotAppliedError, with the previous runtime still serving; both are saved but not applied
+	// (lib.IsSavedNotApplied).
+	ReloadAgentRegistration(ctx context.Context, name string, opts ...livestore.RefreshOption) error
+	// RemoveAgentRegistration retires a deleted registration's runtime and drops its record; the
+	// records that held a grant of the agent are re-read. The removal stands whatever the re-read
+	// returns; a failed re-read is a *lib.SavedNotAppliedError.
+	RemoveAgentRegistration(ctx context.Context, name string) error
+	// ValidateAgent checks a registration a create or update is about to write with the one
+	// registration validator the runtime runs again when it builds the agent, and proves an enabled
+	// one's upstream reachable; a refused registration wraps agent.ErrInvalidRegistration.
+	ValidateAgent(ctx context.Context, reg *schemas.AgentRegistration) error
+	// InspectAgent fetches and validates the agent card at agentCardURL without registering it, with
+	// discoveryAuth as given (stored credentials already put back in place of masked ones).
+	InspectAgent(ctx context.Context, agentCardURL string, discoveryAuth *schemas.UpstreamAuth) (agent.InspectResponse, error)
+	// AgentCardHandler, AgentRESTHandler and AgentProtocolHandler return the card, HTTP+JSON and
+	// JSON-RPC bindings of the agent named, and AgentRequestHandler the request handler they share;
+	// each reports false for an agent not served.
+	AgentCardHandler(name, requestOrigin string) (http.Handler, bool)
+	AgentRESTHandler(name string) (http.Handler, bool)
+	AgentProtocolHandler(name string) (http.Handler, bool)
+	AgentRequestHandler(name string) (a2asrv.RequestHandler, bool)
+	// AcceptAgentPushCallback authenticates and queues one upstream push, returning the status to
+	// answer.
+	AcceptAgentPushCallback(ctx context.Context, agentName, token string, body []byte) (int, error)
+	// ListAgentPushConfigs, ListAgentPushConfigAgentNames and DeleteAgentPushConfig read and delete
+	// the stored push configurations.
+	ListAgentPushConfigs(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfigView, int64, error)
+	ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error)
+	DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error)
 }
 
 // AgentGatewayHandler exposes the Agent Gateway over HTTP in two deliberately
@@ -111,82 +121,37 @@ func (m localAgentRegistrationManager) DeleteAgentRegistration(ctx context.Conte
 // dashboard middleware, and A2A protocol routes behind their own virtual-key
 // authentication. A virtual key can therefore never reach the management APIs.
 type AgentGatewayHandler struct {
-	manager             *agent.Manager
-	registrationManager AgentRegistrationManager
-	config              *lib.Config
-	// vkReloader refreshes the governance in-memory copy of every virtual key an
-	// agent mutation granted or revoked. Optional: without it, agent-side grant
-	// changes would only be observed after the next virtual-key reload.
-	vkReloader VirtualKeyReloader
+	manager AgentManager
+	config  *lib.Config
+	// governanceManager reloads every virtual key an agent mutation granted or revoked, as the MCP
+	// client APIs do after changing VK assignments: the agent-side virtual_key_ids field writes the
+	// same grant rows the virtual-key-side agent_grants field writes, and the governance decision
+	// reads them from the cached key.
+	governanceManager GovernanceManager
 }
 
-// NewAgentGatewayHandler returns nil when a required dependency is missing. The
-// handler owns protocol dispatch and management only; request authentication is
-// supplied independently when protocol routes are registered.
-func NewAgentGatewayHandler(manager *agent.Manager, registrationManager AgentRegistrationManager, config *lib.Config, vkReloader VirtualKeyReloader) *AgentGatewayHandler {
-	if manager == nil || config == nil {
-		return nil
+// NewAgentGatewayHandler builds the handler. manager, config with its config store and live store,
+// and governanceManager are required: the management routes write registrations
+// through the config store, and the card route reads them from the live store. The handler owns
+// protocol dispatch and management only; request authentication is supplied independently when
+// protocol routes are registered.
+func NewAgentGatewayHandler(manager AgentManager, config *lib.Config, governanceManager GovernanceManager) (*AgentGatewayHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("agent gateway", "manager")
 	}
-	if registrationManager == nil {
-		registrationManager = localAgentRegistrationManager{manager: manager}
+	if config == nil {
+		return nil, MissingDependency("agent gateway", "config")
 	}
-	return &AgentGatewayHandler{manager: manager, registrationManager: registrationManager, config: config, vkReloader: vkReloader}
-}
-
-// ResyncFromStore rebuilds every agent runtime from persisted registrations and
-// refreshes the enabled-agent policy map.
-func (h *AgentGatewayHandler) ResyncFromStore(ctx context.Context) error {
-	if err := h.manager.Reload(ctx); err != nil {
-		return err
+	if config.ConfigStore == nil {
+		return nil, MissingDependency("agent gateway", "config.ConfigStore")
 	}
-	return h.SyncEnabledAgents(ctx)
-}
-
-// GetRegistration returns one redacted persisted registration.
-func (h *AgentGatewayHandler) GetRegistration(ctx context.Context, name string) (schemas.AgentRegistrationView, error) {
-	return h.manager.Get(ctx, name)
-}
-
-// ReloadRegistration replaces one runtime and its enabled-agent policy from the
-// persisted registration.
-func (h *AgentGatewayHandler) ReloadRegistration(ctx context.Context, name string) error {
-	view, err := h.manager.ReloadRegistration(ctx, name)
-	if err != nil {
-		return err
+	if config.LiveStore == nil {
+		return nil, MissingDependency("agent gateway", "config.LiveStore")
 	}
-	h.config.SetEnabledAgent(view.Name, view.Enabled, view.AllowByDefault)
-	return nil
-}
-
-// RemoveRegistration unpublishes one runtime and removes its enabled-agent policy.
-func (h *AgentGatewayHandler) RemoveRegistration(name string) {
-	h.manager.RemoveRuntime(name)
-	h.config.DeleteEnabledAgent(name)
-}
-
-// SyncEnabledAgents replaces the HTTP-owned enabled-agent policy map from
-// persisted registrations at startup or an explicit reload boundary.
-func (h *AgentGatewayHandler) SyncEnabledAgents(ctx context.Context) error {
-	views, err := h.manager.List(ctx)
-	if err != nil {
-		return err
+	if governanceManager == nil {
+		return nil, MissingDependency("agent gateway", "governanceManager")
 	}
-	agents := make(map[string]bool, len(views))
-	for _, view := range views {
-		if view.Enabled {
-			agents[view.Name] = view.AllowByDefault
-		}
-	}
-	h.config.ReplaceEnabledAgents(agents)
-	return nil
-}
-
-// Close shuts the gateway down during server teardown, draining upstream clients.
-// It is nil-safe so shutdown does not need to know whether the gateway was enabled.
-func (h *AgentGatewayHandler) Close() {
-	if h != nil && h.manager != nil {
-		h.manager.Close()
-	}
+	return &AgentGatewayHandler{manager: manager, config: config, governanceManager: governanceManager}, nil
 }
 
 // AgentGatewayAuthPolicy adapts live server configuration into the policy the core
@@ -196,12 +161,7 @@ func (h *AgentGatewayHandler) Close() {
 func AgentGatewayAuthPolicy(config *lib.Config) schemas.AgentGatewayAuthPolicy {
 	return schemas.AgentGatewayAuthPolicy{
 		EnforceAuthentication: func() bool {
-			if config == nil {
-				return false
-			}
-			config.Mu.RLock()
-			defer config.Mu.RUnlock()
-			return config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
+			return config != nil && config.ClientSettings().EnforceAuthOnInference
 		},
 	}
 }
@@ -214,6 +174,7 @@ func (h *AgentGatewayHandler) RegisterManagementRoutes(r *router.Router, middlew
 	r.DELETE("/api/agents/push-configs/{agent}/{task}/{config}", lib.ChainMiddlewares(h.deletePushConfig, middlewares...))
 	r.POST("/api/agents", lib.ChainMiddlewares(h.create, middlewares...))
 	r.POST("/api/agents/inspect", lib.ChainMiddlewares(h.inspect, middlewares...))
+	r.POST("/api/agents/{name}/inspect", lib.ChainMiddlewares(h.inspect, middlewares...))
 	r.GET("/api/agents", lib.ChainMiddlewares(h.list, middlewares...))
 	r.GET("/api/agents/{name}", lib.ChainMiddlewares(h.get, middlewares...))
 	r.PUT("/api/agents/{name}", lib.ChainMiddlewares(h.update, middlewares...))
@@ -228,12 +189,14 @@ func (h *AgentGatewayHandler) RegisterManagementRoutes(r *router.Router, middlew
 	r.GET("/api/agents/history/filterdata", lib.ChainMiddlewares(h.historyFilterData, middlewares...))
 	r.GET("/api/agents/history/stats", lib.ChainMiddlewares(h.historyStats, middlewares...))
 	r.GET("/api/agents/history/histogram", lib.ChainMiddlewares(h.historyHistogram, middlewares...))
+	r.GET("/api/agents/history/top-agents", lib.ChainMiddlewares(h.historyTopAgents, middlewares...))
 	r.GET("/api/agents/history/{id}", lib.ChainMiddlewares(h.getHistoryEntry, middlewares...))
 }
 
 // RegisterProtocolRoutes mounts all A2A endpoints through the supplied transport
 // middleware and the Agent Gateway authentication boundary.
 func (h *AgentGatewayHandler) RegisterProtocolRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
+	middlewares = append([]schemas.BifrostHTTPMiddleware{h.requireAgentGatewayURL}, middlewares...)
 	r.GET("/agents/a2a/{name}/.well-known/agent-card.json", lib.ChainMiddlewares(h.card, middlewares...))
 	r.POST("/agents/a2a/{name}"+agent.GatewayJSONRPCPathSuffix, lib.ChainMiddlewares(h.protocol, middlewares...))
 	for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodDelete} {
@@ -246,21 +209,39 @@ func (h *AgentGatewayHandler) RegisterProtocolRoutes(r *router.Router, middlewar
 // agent authenticates with the per-config token Bifrost minted at push-config
 // registration, never with a downstream virtual key.
 func (h *AgentGatewayHandler) RegisterPushIngressRoute(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
+	middlewares = append([]schemas.BifrostHTTPMiddleware{h.requireAgentGatewayURL}, middlewares...)
 	r.POST("/agents/a2a/{name}"+agent.GatewayPushCallbackPathSuffix, lib.ChainMiddlewares(h.pushCallback, middlewares...))
+}
+
+// requireAgentGatewayURL rejects disabled protocol endpoints before authentication or plugin short-circuits.
+func (h *AgentGatewayHandler) requireAgentGatewayURL(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		if h.config.GetA2AExternalClientURL() == "" {
+			sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "agent gateway disabled: configure a2a_external_client_url")
+			return
+		}
+		next(ctx)
+	}
 }
 
 // pushCallback accepts one upstream push event. Authentication, task
 // verification, and durable enqueueing are the manager's responsibility; the
 // transport only carries the token header and body across.
 func (h *AgentGatewayHandler) pushCallback(ctx *fasthttp.RequestCtx) {
+	if h.config.GetA2AExternalClientURL() == "" {
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "agent gateway disabled: configure a2a_external_client_url")
+		return
+	}
 	token := string(ctx.Request.Header.Peek(agent.PushNotificationTokenHeader))
-	status, err := h.manager.AcceptPushCallback(ctx, pathName(ctx), token, ctx.PostBody())
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	status, err := h.manager.AcceptAgentPushCallback(workCtx, pathName(ctx), token, ctx.PostBody())
 	if err != nil {
 		if status >= fasthttp.StatusInternalServerError {
-			SendError(ctx, status, "failed to accept push notification")
+			sendAgentGatewayError(ctx, status, "failed to accept push notification")
 			return
 		}
-		SendError(ctx, status, err.Error())
+		sendAgentGatewayError(ctx, status, err.Error())
 		return
 	}
 	ctx.SetStatusCode(status)
@@ -284,7 +265,9 @@ func (h *AgentGatewayHandler) listPushConfigs(ctx *fasthttp.RequestCtx) {
 	limit, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("limit")))
 	offset, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("offset")))
 	limit, offset = ClampPaginationParams(limit, offset)
-	configs, total, err := h.manager.ListStoredPushConfigs(ctx, schemas.AgentPushConfigQuery{
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	configs, total, err := h.manager.ListAgentPushConfigs(workCtx, schemas.AgentPushConfigQuery{
 		AgentNames: pushConfigAgentNames(ctx.QueryArgs().Peek("agent_names")),
 		TaskID:     string(ctx.QueryArgs().Peek("task_id")),
 		ConfigID:   string(ctx.QueryArgs().Peek("config_id")),
@@ -293,12 +276,12 @@ func (h *AgentGatewayHandler) listPushConfigs(ctx *fasthttp.RequestCtx) {
 		Offset:     offset,
 	})
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list agent push configurations")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to list agent push configurations")
 		return
 	}
-	names, err := h.manager.ListStoredPushConfigAgentNames(ctx)
+	names, err := h.manager.ListAgentPushConfigAgentNames(workCtx)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list agent push configuration filters")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to list agent push configuration filters")
 		return
 	}
 	SendJSON(ctx, map[string]any{
@@ -316,122 +299,324 @@ func (h *AgentGatewayHandler) deletePushConfig(ctx *fasthttp.RequestCtx) {
 	taskID, _ := ctx.UserValue("task").(string)
 	configID, _ := ctx.UserValue("config").(string)
 	if agentName == "" || taskID == "" || configID == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "agent, task, and config are required")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "agent, task, and config are required")
 		return
 	}
-	deleted, err := h.manager.DeleteStoredPushConfig(ctx, agentName, taskID, configID)
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	deleted, err := h.manager.DeleteAgentPushConfig(workCtx, agentName, taskID, configID)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to delete agent push configuration")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to delete agent push configuration")
 		return
 	}
 	if !deleted {
-		SendError(ctx, fasthttp.StatusNotFound, "agent push configuration not found")
+		sendAgentGatewayError(ctx, fasthttp.StatusNotFound, "agent push configuration not found")
 		return
 	}
+	lib.RecordAuditChange(ctx, "agent_push_config.deleted", "agent_push_config", configID, agentName, map[string]any{"agent": agentName, "task_id": taskID, "config_id": configID}, nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
-// create registers an agent. Request validation and upstream reachability failures
-// are client errors; persistence and runtime failures remain internal.
+// agentRegistrationFields are the fields a create and an update both send. Credentials are
+// write-only, and virtual_key_ids grants access from the agent side of the same join table the
+// virtual key APIs write from the other side.
+type agentRegistrationFields struct {
+	AllowByDefault                         bool                  `json:"allow_by_default"`
+	ForwardAcceptedCredential              bool                  `json:"forward_accepted_credential"`
+	ForwardAcceptedCredentialOverridesAuth bool                  `json:"forward_accepted_credential_overrides_auth"`
+	DiscoveryAuth                          *schemas.UpstreamAuth `json:"discovery_auth,omitempty"`
+	RuntimeAuth                            *schemas.UpstreamAuth `json:"runtime_auth,omitempty"`
+	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
+	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
+}
+
+// agentCreateRequest is the body of an agent create; enabled defaults to true when omitted.
+type agentCreateRequest struct {
+	Name         string `json:"name"`
+	AgentCardURL string `json:"agent_card_url"`
+	Enabled      *bool  `json:"enabled,omitempty"`
+	agentRegistrationFields
+}
+
+// agentUpdateRequest is the body of an agent replacement, every field but the name, which the path
+// names. agent_card_url and enabled are pointers so a partial body is refused rather than clearing
+// them.
+type agentUpdateRequest struct {
+	AgentCardURL *string `json:"agent_card_url"`
+	Enabled      *bool   `json:"enabled"`
+	agentRegistrationFields
+}
+
+// agentInspectRequest is the body of an agent card inspection.
+type agentInspectRequest struct {
+	AgentCardURL  string                `json:"agent_card_url"`
+	DiscoveryAuth *schemas.UpstreamAuth `json:"discovery_auth,omitempty"`
+}
+
+// newAgentRegistration builds the registration a write stores from what its request sent: the grant
+// IDs sorted, the credential origins in canonical form when they are valid (agent.ValidateRegistration
+// refuses them otherwise, so they are kept as sent), both timestamps now and the public-target
+// policy the request's authentication sets. It checks nothing; ValidateAgent does.
+func newAgentRegistration(name, agentCardURL string, enabled, requirePublicTarget bool, fields agentRegistrationFields) *schemas.AgentRegistration {
+	ids := slices.Clone(fields.VirtualKeyIDs)
+	sort.Strings(ids)
+	origins := fields.CredentialOrigins
+	if canonical, err := agent.ValidateCredentialOrigins(fields.CredentialOrigins); err == nil {
+		origins = canonical
+	}
+	now := time.Now().UTC()
+	return &schemas.AgentRegistration{
+		Name:                                   name,
+		AgentCardURL:                           agentCardURL,
+		Enabled:                                enabled,
+		AllowByDefault:                         fields.AllowByDefault,
+		ForwardAcceptedCredential:              fields.ForwardAcceptedCredential,
+		ForwardAcceptedCredentialOverridesAuth: fields.ForwardAcceptedCredentialOverridesAuth,
+		DiscoveryAuth:                          fields.DiscoveryAuth,
+		RuntimeAuth:                            fields.RuntimeAuth,
+		CredentialOrigins:                      origins,
+		VirtualKeyIDs:                          ids,
+		RequirePublicTarget:                    requirePublicTarget,
+		CreatedAt:                              now,
+		UpdatedAt:                              now,
+	}
+}
+
+// invalidAgentRegistration marks err as a refused registration, answered 400 as
+// agent.ErrInvalidRegistration is.
+func invalidAgentRegistration(err error) error {
+	return fmt.Errorf("%w: %w", agent.ErrInvalidRegistration, err)
+}
+
+// create registers an agent: the registration is checked with the one registration validator the
+// runtime runs again when it builds the agent, and an enabled agent's upstream is proved reachable,
+// before the handler writes the row; then the manager brings it into memory. Validation and
+// upstream reachability failures are client errors; persistence failures remain internal, and a row
+// saved whose reload failed is answered with SendReloadFailure.
 func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
-	var req agent.CreateRequest
+	var req agentCreateRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "invalid agent registration")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "invalid agent registration")
 		return
 	}
-	view, err := h.registrationManager.CreateAgentRegistration(ctx, req)
-	if err != nil {
+	if rejectAgentSecretReferencesIfAuthBypassed(ctx, req.DiscoveryAuth, req.RuntimeAuth) {
+		return
+	}
+	if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed && len(req.CredentialOrigins) > 0 {
+		sendAgentGatewayError(ctx, fasthttp.StatusForbidden, "Changing credential origins requires dashboard authentication")
+		return
+	}
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
+	workCtx = agent.WithPublicTargetsOnly(workCtx, bypassed)
+	reg := newAgentRegistration(strings.TrimSpace(req.Name), req.AgentCardURL, req.Enabled == nil || *req.Enabled, bypassed, req.agentRegistrationFields)
+	// A name another agent holds is refused before the registration is checked, so the conflict is
+	// reported whether or not the agent's card is reachable; the write still refuses a name another
+	// create takes meanwhile.
+	if _, err := h.config.ConfigStore.GetAgentRegistration(workCtx, reg.Name); err == nil {
+		h.registrationMutationError(ctx, configstore.ErrAlreadyExists)
+		return
+	} else if !errors.Is(err, configstore.ErrNotFound) {
 		h.registrationMutationError(ctx, err)
 		return
 	}
-	h.config.SetEnabledAgent(view.Name, view.Enabled, view.AllowByDefault)
-	h.reloadGrantedVirtualKeys(ctx, view.VirtualKeyIDs)
+	if err := h.manager.ValidateAgent(workCtx, reg); err != nil {
+		h.registrationMutationError(ctx, err)
+		return
+	}
+	if err := h.config.ConfigStore.CreateAgentRegistration(workCtx, reg); err != nil {
+		h.registrationMutationError(ctx, err)
+		return
+	}
+	view := reg.Redacted()
+	lib.RecordAuditChange(ctx, "agent.created", "agent", view.Name, view.Name, nil, auditAgentRegistration(&view))
+	reloadErr := h.manager.ReloadAgentRegistration(workCtx, view.Name)
+	// The keys are reloaded even when the agent's own reload failed: a retried create is refused
+	// as a duplicate, so it would never reload them.
+	keysErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, view.VirtualKeyIDs)
+	if err := errors.Join(reloadErr, keysErr); err != nil {
+		logger.Error("failed to reload in-memory state after creating agent %s: %v", view.Name, err)
+		SendReloadFailure(ctx, "Agent created")
+		return
+	}
 	ctx.SetStatusCode(fasthttp.StatusCreated)
 	SendJSON(ctx, view)
 }
 
+// inspect fetches an agent card without registering it. On
+// /api/agents/{name}/inspect it refetches that saved agent's card with its stored
+// credentials in place of the masked placeholders the management API returns.
 func (h *AgentGatewayHandler) inspect(ctx *fasthttp.RequestCtx) {
-	var req agent.InspectRequest
+	var req agentInspectRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "invalid agent inspection request")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "invalid agent inspection request")
 		return
 	}
-	result, err := h.manager.Inspect(ctx, req)
+	if rejectAgentSecretReferencesIfAuthBypassed(ctx, req.DiscoveryAuth) {
+		return
+	}
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
+	workCtx = agent.WithPublicTargetsOnly(workCtx, bypassed)
+	// The stored row is the merge base for masked secrets, as for an update; the nameless route,
+	// used before an agent exists, has none and restores nothing.
+	if name := pathName(ctx); name != "" {
+		// The card URL is checked before the read, so a bad URL answers 400 whether the agent is
+		// missing or its read fails.
+		if err := agent.ValidateAgentCardURL(req.AgentCardURL); err != nil {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		stored, err := h.config.ConfigStore.GetAgentRegistration(workCtx, name)
+		if err != nil {
+			h.managementError(ctx, err)
+			return
+		}
+		if err := req.DiscoveryAuth.MergeRedacted(stored.DiscoveryAuth); err != nil {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, invalidAgentRegistration(err).Error())
+			return
+		}
+	}
+	result, err := h.manager.InspectAgent(workCtx, req.AgentCardURL, req.DiscoveryAuth)
 	if err != nil {
+		var blocked *network.PrivateTargetNotAllowedError
+		if errors.As(err, &blocked) || errors.Is(err, agent.ErrInvalidRegistration) {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	SendJSON(ctx, result)
 }
 
-// update replaces a registration. A missing agent is distinguished from a rejected
-// body so callers get 404 rather than 400 when the target does not exist.
+// update replaces a registration: the replacement keeps the stored row's name and creation time,
+// takes its stored credentials wherever the body echoes a masked placeholder (MergeRedacted), and is
+// checked as a create is, before the handler writes it; then the manager brings it into memory. A
+// missing agent is distinguished from a rejected body so callers get 404 rather than 400 when the
+// target does not exist, and a row saved whose reload failed is answered with SendReloadFailure.
 func (h *AgentGatewayHandler) update(ctx *fasthttp.RequestCtx) {
-	var req agent.UpdateRequest
+	var req agentUpdateRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "invalid agent replacement")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "invalid agent replacement")
+		return
+	}
+	if rejectAgentSecretReferencesIfAuthBypassed(ctx, req.DiscoveryAuth, req.RuntimeAuth) {
 		return
 	}
 	name := pathName(ctx)
-	// The grants being replaced are read before the write so the virtual keys that
-	// lose access are refreshed too, not just the ones that gain it.
-	previous, err := h.manager.Get(ctx, name)
+	if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed && len(req.CredentialOrigins) > 0 {
+		sendAgentGatewayError(ctx, fasthttp.StatusForbidden, "Changing credential origins requires dashboard authentication")
+		return
+	}
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
+	workCtx = agent.WithPublicTargetsOnly(workCtx, bypassed)
+	// The stored row is the merge base for masked secrets, and its grants are read before the write
+	// so the virtual keys that lose access are refreshed too, not just the ones that gain it.
+	stored, err := h.config.ConfigStore.GetAgentRegistration(workCtx, name)
 	if err != nil {
 		h.managementError(ctx, err)
 		return
 	}
-	view, err := h.registrationManager.UpdateAgentRegistration(ctx, name, req)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, agent.ErrNotFound) {
-			h.managementError(ctx, configstore.ErrNotFound)
+	previous := stored.Redacted()
+	if bypassed {
+		req.CredentialOrigins = previous.CredentialOrigins
+	}
+	if req.AgentCardURL == nil || req.Enabled == nil {
+		h.registrationMutationError(ctx, invalidAgentRegistration(errors.New("agent_card_url and enabled are required")))
+		return
+	}
+	reg := newAgentRegistration(stored.Name, *req.AgentCardURL, *req.Enabled, bypassed, req.agentRegistrationFields)
+	if err := reg.MergeRedacted(stored); err != nil {
+		h.registrationMutationError(ctx, invalidAgentRegistration(err))
+		return
+	}
+	reg.CreatedAt = stored.CreatedAt
+	if err := h.manager.ValidateAgent(workCtx, reg); err != nil {
+		h.registrationMutationError(ctx, err)
+		return
+	}
+	if err := h.config.ConfigStore.UpdateAgentRegistration(workCtx, reg); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			h.managementError(ctx, err)
 			return
 		}
 		h.registrationMutationError(ctx, err)
 		return
 	}
-	h.config.SetEnabledAgent(view.Name, view.Enabled, view.AllowByDefault)
-	h.reloadGrantedVirtualKeys(ctx, previous.VirtualKeyIDs, view.VirtualKeyIDs)
+	view := reg.Redacted()
+	lib.RecordAuditChange(ctx, "agent.updated", "agent", view.Name, view.Name, auditAgentRegistration(&previous), auditAgentRegistration(&view))
+	reloadErr := h.manager.ReloadAgentRegistration(workCtx, view.Name)
+	// The keys are reloaded even when the agent's own reload failed: a retry reads the registration
+	// already written, which no longer names a key this update dropped.
+	keysErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, previous.VirtualKeyIDs, view.VirtualKeyIDs)
+	if err := errors.Join(reloadErr, keysErr); err != nil {
+		logger.Error("failed to reload in-memory state after updating agent %s: %v", view.Name, err)
+		SendReloadFailure(ctx, "Agent updated")
+		return
+	}
 	SendJSON(ctx, view)
 }
 
-// list returns redacted registration summaries with a count, including disabled
-// agents so administrators can see everything they have configured.
+// list returns redacted registration summaries with a count, read from the config store in
+// creation order with their grants, including disabled agents so administrators can see everything
+// they have configured.
 func (h *AgentGatewayHandler) list(ctx *fasthttp.RequestCtx) {
-	views, err := h.manager.List(ctx)
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	regs, err := h.config.ConfigStore.ListAgentRegistrations(workCtx)
 	if err != nil {
-		SendError(ctx, 500, "failed to list agents")
+		sendAgentGatewayError(ctx, 500, "failed to list agents")
 		return
+	}
+	views := make([]schemas.AgentRegistrationView, 0, len(regs))
+	for _, reg := range regs {
+		views = append(views, reg.Redacted())
 	}
 	SendJSON(ctx, map[string]any{"agents": views, "count": len(views)})
 }
 
-// get returns one redacted registration; secrets are never included.
+// get returns one redacted registration, read from the config store with its grants; secrets are
+// never included.
 func (h *AgentGatewayHandler) get(ctx *fasthttp.RequestCtx) {
-	view, err := h.manager.Get(ctx, pathName(ctx))
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	reg, err := h.config.ConfigStore.GetAgentRegistration(workCtx, pathName(ctx))
 	if err != nil {
 		h.managementError(ctx, err)
 		return
 	}
-	SendJSON(ctx, view)
+	SendJSON(ctx, reg.Redacted())
 }
 
-// delete removes a registration and its grants, responding 204 because there is no
-// remaining representation to return.
+// delete removes a registration and its grants, then has the manager retire the agent and drop its
+// record, the virtual keys that granted it being re-read, responding 204 because there is no
+// remaining representation to return. A missing agent answers 404 and changes nothing.
 func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 	name := pathName(ctx)
-	// Read the grants before deleting so the virtual keys whose cascade-deleted
-	// rows just disappeared stop carrying a stale grant for this agent name.
-	previous, err := h.manager.Get(ctx, name)
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	// The registration is read for the audit snapshot.
+	stored, err := h.config.ConfigStore.GetAgentRegistration(workCtx, name)
 	if err != nil {
 		h.managementError(ctx, err)
 		return
 	}
-	if err := h.registrationManager.DeleteAgentRegistration(ctx, name); err != nil {
+	if err := h.config.ConfigStore.DeleteAgentRegistration(workCtx, name); err != nil {
 		h.managementError(ctx, err)
 		return
 	}
-	h.config.DeleteEnabledAgent(name)
-	h.reloadGrantedVirtualKeys(ctx, previous.VirtualKeyIDs)
+	previous := stored.Redacted()
+	lib.RecordAuditChange(ctx, "agent.deleted", "agent", name, name, auditAgentRegistration(&previous), nil)
+	if err := h.manager.RemoveAgentRegistration(workCtx, name); err != nil {
+		logger.Error("failed to reload in-memory state after deleting agent %s: %v", name, err)
+		SendReloadFailure(ctx, "Agent deleted")
+		return
+	}
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
@@ -439,12 +624,12 @@ const agentHistoryDefaultLimit = 50
 
 func (h *AgentGatewayHandler) listHistory(ctx *fasthttp.RequestCtx) {
 	if h.config.LogsStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return
 	}
 	filter, pagination, err := parseAgentHistorySearch(ctx)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	logCtx := agentGatewayLogContext(ctx)
@@ -452,7 +637,7 @@ func (h *AgentGatewayHandler) listHistory(ctx *fasthttp.RequestCtx) {
 	if ctx.QueryArgs().GetBool("hydrate") {
 		result, err := h.config.LogsStore.ListAgentLogOperations(logCtx, filter, pagination)
 		if err != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, "failed to list agent operations")
+			sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to list agent operations")
 			return
 		}
 		sanitizeAgentLogOperations(result.Logs)
@@ -461,7 +646,7 @@ func (h *AgentGatewayHandler) listHistory(ctx *fasthttp.RequestCtx) {
 	}
 	result, err := h.config.LogsStore.ListAgentLogHistory(logCtx, filter, pagination)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list agent history")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to list agent history")
 		return
 	}
 	for i := range result.Logs {
@@ -474,32 +659,33 @@ func (h *AgentGatewayHandler) listHistory(ctx *fasthttp.RequestCtx) {
 // correlated stream-event rows sharing the deleted entries' request IDs.
 func (h *AgentGatewayHandler) deleteHistory(ctx *fasthttp.RequestCtx) {
 	if h.config.LogsStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return
 	}
 	var req struct {
 		IDs []string `json:"ids"`
 	}
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
 		return
 	}
 	if len(req.IDs) == 0 {
-		SendError(ctx, fasthttp.StatusBadRequest, "No log IDs provided")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "No log IDs provided")
 		return
 	}
 	logCtx := agentGatewayLogContext(ctx)
 	defer logCtx.Cancel()
 	if err := h.config.LogsStore.DeleteAgentLogs(logCtx, req.IDs); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete agent logs")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "Failed to delete agent logs")
 		return
 	}
+	lib.RecordAuditChange(ctx, "agent_logs.deleted", "agent_logs", "agent_logs", "Agent logs", auditDeletedIDs(req.IDs), nil)
 	SendJSON(ctx, map[string]any{"message": "Agent logs deleted successfully"})
 }
 
 func (h *AgentGatewayHandler) historyFilterData(ctx *fasthttp.RequestCtx) {
 	if h.config.LogsStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return
 	}
 	dimensions := strings.Split(strings.TrimSpace(string(ctx.QueryArgs().Peek("dimensions"))), ",")
@@ -510,7 +696,7 @@ func (h *AgentGatewayHandler) historyFilterData(ctx *fasthttp.RequestCtx) {
 	defer logCtx.Cancel()
 	result, err := h.config.LogsStore.GetAgentFilterData(logCtx, dimensions, 100, strings.TrimSpace(string(ctx.QueryArgs().Peek("q"))))
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history filter data")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history filter data")
 		return
 	}
 	SendJSON(ctx, result)
@@ -520,41 +706,66 @@ func (h *AgentGatewayHandler) historyFilterData(ctx *fasthttp.RequestCtx) {
 // endpoint's filter parsing so every sidebar filter narrows the totals too.
 func (h *AgentGatewayHandler) historyStats(ctx *fasthttp.RequestCtx) {
 	if h.config.LogsStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return
 	}
 	filter, _, err := parseAgentHistorySearch(ctx)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	logCtx := agentGatewayLogContext(ctx)
 	defer logCtx.Cancel()
 	stats, err := h.config.LogsStore.GetAgentLogStats(logCtx, filter)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history stats")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history stats")
 		return
 	}
 	SendJSON(ctx, stats)
+}
+
+// historyTopAgents serves GET /api/agents/history/top-agents: the ten Agents
+// with the most operations under the same filters as the list endpoint.
+func (h *AgentGatewayHandler) historyTopAgents(ctx *fasthttp.RequestCtx) {
+	if h.config.LogsStore == nil {
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		return
+	}
+	filter, _, err := parseAgentHistorySearch(ctx)
+	if err != nil {
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	logCtx := agentGatewayLogContext(ctx)
+	defer logCtx.Cancel()
+	result, err := h.config.LogsStore.GetAgentTopAgents(logCtx, filter, 10)
+	if err != nil {
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to get top agents")
+		return
+	}
+	SendJSON(ctx, result)
 }
 
 // historyHistogram serves GET /api/agents/history/histogram, the volume chart's
 // source. Bucket size follows the same time-range ladder as the LLM histogram.
 func (h *AgentGatewayHandler) historyHistogram(ctx *fasthttp.RequestCtx) {
 	if h.config.LogsStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return
 	}
 	filter, _, err := parseAgentHistorySearch(ctx)
+	if err == nil {
+		err = setHistogramTimezone(ctx)
+	}
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	logCtx := agentGatewayLogContext(ctx)
 	defer logCtx.Cancel()
 	result, err := h.config.LogsStore.GetAgentHistogram(logCtx, filter, calculateBucketSize(filter.StartTime, filter.EndTime))
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history histogram")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history histogram")
 		return
 	}
 	SendJSON(ctx, result)
@@ -562,12 +773,12 @@ func (h *AgentGatewayHandler) historyHistogram(ctx *fasthttp.RequestCtx) {
 
 func (h *AgentGatewayHandler) getHistoryEntry(ctx *fasthttp.RequestCtx) {
 	if h.config.LogsStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return
 	}
 	id, _ := ctx.UserValue("id").(string)
 	if id == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "history entry id is required")
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "history entry id is required")
 		return
 	}
 	logCtx := agentGatewayLogContext(ctx)
@@ -576,10 +787,10 @@ func (h *AgentGatewayHandler) getHistoryEntry(ctx *fasthttp.RequestCtx) {
 		operation, err := h.config.LogsStore.FindAgentLogOperation(logCtx, id)
 		if err != nil {
 			if errors.Is(err, logstore.ErrNotFound) {
-				SendError(ctx, fasthttp.StatusNotFound, "agent history entry not found")
+				sendAgentGatewayError(ctx, fasthttp.StatusNotFound, "agent history entry not found")
 				return
 			}
-			SendError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history entry")
+			sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history entry")
 			return
 		}
 		sanitizeAgentLogOperation(operation)
@@ -589,10 +800,10 @@ func (h *AgentGatewayHandler) getHistoryEntry(ctx *fasthttp.RequestCtx) {
 	entry, err := h.config.LogsStore.FindAgentLog(logCtx, id)
 	if err != nil {
 		if errors.Is(err, logstore.ErrNotFound) {
-			SendError(ctx, fasthttp.StatusNotFound, "agent history entry not found")
+			sendAgentGatewayError(ctx, fasthttp.StatusNotFound, "agent history entry not found")
 			return
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history entry")
+		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "failed to get agent history entry")
 		return
 	}
 	detail := newSanitizedAgentLogDetail(entry)
@@ -644,8 +855,8 @@ func parseAgentHistorySearch(ctx *fasthttp.RequestCtx) (logstore.AgentLogHistory
 		VirtualKeyID: values("virtual_key_id"), TeamID: values("team_id"), CustomerID: values("customer_id"),
 		BusinessUnitID: values("business_unit_id"), ProjectID: values("project_id"), RequestID: value("request_id"), TraceID: value("trace_id"),
 		TaskID: value("task_id"), ContextID: value("context_id"), PushConfigID: value("push_config_id"),
-		DeliveryID: value("delivery_id"), AttemptID: value("attempt_id"), EventType: values("event_type"), TaskState: values("task_state"), Status: values("status"), RecordKind: values("record_kind"),
-		Search: value("search"),
+		DeliveryID: value("delivery_id"), AttemptID: value("attempt_id"), CallerCorrelationID: value("caller_correlation_id"), EventType: values("event_type"), TaskState: values("task_state"), Status: values("status"), RecordKind: values("record_kind"),
+		Search: value("search"), GroupSessions: args.GetBool("group_sessions"),
 	}
 	for name, target := range map[string]**time.Time{"start_time": &filter.StartTime, "end_time": &filter.EndTime} {
 		if raw := value(name); raw != "" {
@@ -731,70 +942,59 @@ func sanitizeAgentHistoryPayload(payload *string) *string {
 	return &result
 }
 
+// redactAgentHistorySecrets removes credentials while preserving public OAuth definitions.
 func redactAgentHistorySecrets(value any) {
+	redactAgentHistoryValue(value, false)
+}
+
+// redactAgentHistoryValue tracks OAuth scheme definitions to distinguish public authorization fields from credentials.
+func redactAgentHistoryValue(value any, oauthDefinition bool) {
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
 			normalized := strings.ToLower(strings.TrimSpace(key))
-			if schemas.IsSensitiveHeader(normalized) || normalized == "password" || normalized == "client_secret" || normalized == "access_token" || normalized == "refresh_token" {
+			_, flowDefinition := child.(map[string]any)
+			publicOAuthField := oauthDefinition && (key == "authorizationCode" && flowDefinition || key == "authorizationUrl")
+			if !publicOAuthField && (schemas.IsSensitiveHeader(normalized) || normalized == "password" || normalized == "client_secret" || normalized == "access_token" || normalized == "refresh_token") {
 				typed[key] = schemas.RedactedAttrValue
 				continue
 			}
-			redactAgentHistorySecrets(child)
+			redactAgentHistoryValue(child, oauthDefinition || key == "oauth2SecurityScheme")
 		}
 	case []any:
 		for _, child := range typed {
-			redactAgentHistorySecrets(child)
-		}
-	}
-}
-
-// reloadGrantedVirtualKeys refreshes the governance in-memory copy of every
-// virtual key whose agent grants an agent mutation just changed, so the
-// authorization decision observes the new rows on the very next protocol request
-// without reading them from the database. Each key is reloaded at most once, and
-// a failure is logged rather than failing the mutation, which is already durably
-// committed. This mirrors what the MCP client APIs do after changing virtual-key
-// assignments.
-func (h *AgentGatewayHandler) reloadGrantedVirtualKeys(ctx context.Context, virtualKeyIDSets ...[]string) {
-	if h.vkReloader == nil {
-		return
-	}
-	reloaded := make(map[string]struct{})
-	for _, virtualKeyIDs := range virtualKeyIDSets {
-		for _, id := range virtualKeyIDs {
-			if id == "" {
-				continue
-			}
-			if _, done := reloaded[id]; done {
-				continue
-			}
-			reloaded[id] = struct{}{}
-			if _, err := h.vkReloader.ReloadVirtualKey(ctx, id); err != nil {
-				logger.Error("failed to reload virtual key %s after agent grant change: %v", id, err)
-			}
+			redactAgentHistoryValue(child, oauthDefinition)
 		}
 	}
 }
 
 // registrationMutationError exposes only errors that the caller can correct.
 func (h *AgentGatewayHandler) registrationMutationError(ctx *fasthttp.RequestCtx, err error) {
-	if errors.Is(err, agent.ErrInvalidRegistration) {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+	if errors.Is(err, configstore.ErrAlreadyExists) {
+		sendAgentGatewayError(ctx, fasthttp.StatusConflict, "An agent with this name already exists")
 		return
 	}
-	SendError(ctx, fasthttp.StatusInternalServerError, "agent operation failed")
+	if errors.Is(err, agent.ErrInvalidRegistration) {
+		var upstream *agent.UpstreamError
+		if errors.As(err, &upstream) {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "agent operation failed")
 }
 
 // managementError maps store errors to responses, reporting 404 only for a genuine
 // missing record and otherwise a generic 500 so internal failure details are not
 // leaked to API clients.
 func (h *AgentGatewayHandler) managementError(ctx *fasthttp.RequestCtx, err error) {
-	if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, agent.ErrNotFound) {
-		SendError(ctx, 404, "agent not found")
+	if errors.Is(err, configstore.ErrNotFound) {
+		sendAgentGatewayError(ctx, 404, "agent not found")
 		return
 	}
-	SendError(ctx, 500, "agent operation failed")
+	sendAgentGatewayError(ctx, 500, "agent operation failed")
 }
 
 // card serves the gateway agent card. It goes through the same authenticated path
@@ -817,22 +1017,27 @@ func (h *AgentGatewayHandler) rest(ctx *fasthttp.RequestCtx) {
 // serveProtocol performs protocol dispatch after HTTP middleware has established
 // authentication. Authorization remains in PreA2A after SDK decoding.
 func (h *AgentGatewayHandler) serveProtocol(ctx *fasthttp.RequestCtx, binding agentBinding) {
+	baseURL := strings.TrimRight(h.config.GetA2AExternalClientURL(), "/")
+	if baseURL == "" {
+		sendAgentGatewayError(ctx, fasthttp.StatusServiceUnavailable, "agent gateway disabled: configure a2a_external_client_url")
+		return
+	}
 	authentication, _ := ctx.UserValue(agentGatewayAuthenticationContextKey).(agentAuthenticationResult)
 	name := pathName(ctx)
 	var handler http.Handler
 	var found bool
 	switch binding {
 	case agentBindingCard:
-		handler, found = h.manager.CardHandler(name, lib.BuildBaseURL(ctx, h.config.GetA2AExternalClientURL()))
+		handler, found = h.manager.AgentCardHandler(name, baseURL)
 	case agentBindingREST:
-		handler, found = h.manager.RESTHandler(name)
+		handler, found = h.manager.AgentRESTHandler(name)
 		if found {
 			// The SDK's REST routes are declared relative to the binding's mount
 			// point, so the explicit agent-scoped REST prefix is removed before dispatch.
 			handler = http.StripPrefix("/agents/a2a/"+name+agent.GatewayRESTPathSuffix, handler)
 		}
 	default:
-		handler, found = h.manager.ProtocolHandler(name)
+		handler, found = h.manager.AgentProtocolHandler(name)
 		if found {
 			// Keep the SDK JSON-RPC handler mounted at its transport root after
 			// matching the explicit agent-scoped JSON-RPC suffix.
@@ -861,7 +1066,7 @@ func (h *AgentGatewayHandler) serveProtocol(ctx *fasthttp.RequestCtx, binding ag
 		}
 	}
 	downstreamTransport := binding.String()
-	requestOrigin := lib.BuildBaseURL(ctx, "")
+	requestOrigin := baseURL
 	ctx.SetUserValue(schemas.BifrostContextKeyA2ADownstreamTransport, downstreamTransport)
 	ctx.SetUserValue(schemas.BifrostContextKeyA2ARequestOrigin, requestOrigin)
 	if bifrostCtx, ok := ctx.UserValue(agentGatewayBifrostContextKey).(*schemas.BifrostContext); ok {
@@ -890,12 +1095,12 @@ func (h *AgentGatewayHandler) setCardCachingHeaders(ctx *fasthttp.RequestCtx, na
 		return
 	}
 	ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "private, no-cache")
-	ctx.Response.Header.Set(fasthttp.HeaderVary, "Authorization, x-bf-vk, api-key, x-api-key, x-goog-api-key")
+	ctx.Response.Header.Set(fasthttp.HeaderVary, "Authorization, x-bf-vk, api-key, x-api-key, x-goog-api-key, xi-api-key")
 	sum := sha256.Sum256(ctx.Response.Body())
 	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 	ctx.Response.Header.Set(fasthttp.HeaderETag, etag)
-	if view, err := h.manager.Get(ctx, name); err == nil && !view.UpdatedAt.IsZero() {
-		ctx.Response.Header.Set(fasthttp.HeaderLastModified, view.UpdatedAt.UTC().Format(http.TimeFormat))
+	if record, ok := h.config.LiveStore.Collections.Agents.Get(name); ok && !record.UpdatedAt.IsZero() {
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, record.UpdatedAt.UTC().Format(http.TimeFormat))
 	}
 	if etagMatches(string(ctx.Request.Header.Peek(fasthttp.HeaderIfNoneMatch)), etag) {
 		ctx.Response.ResetBody()
@@ -1026,9 +1231,7 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 				binding = agentBindingREST
 			}
 
-			config.Mu.RLock()
-			enforceAuth := config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
-			config.Mu.RUnlock()
+			enforceAuth := config.ClientSettings().EnforceAuthOnInference
 
 			rawVirtualKey, source := lib.ResolveVirtualKeyFromHeaders(ctx)
 			userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
@@ -1042,11 +1245,11 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 					return
 				}
 				vk, ok := validator.GetVirtualKey(ctx, rawVirtualKey)
-				if !ok || vk == nil || !vk.IsActiveValue() {
+				if !ok || vk == nil || !vk.Active {
 					writeProtocolDenial(ctx, binding)
 					return
 				}
-				authentication := agentAuthenticationResult{credentialSource: source, rawVirtualKey: vk.Value.GetValue()}
+				authentication := agentAuthenticationResult{credentialSource: source, rawVirtualKey: vk.Value}
 				if header := source.HeaderName(); header != "" {
 					authentication.acceptedCredential = &schemas.AcceptedBifrostCredential{
 						Header: header,
@@ -1349,4 +1552,25 @@ func bifrostIdentityContext(fastCtx *fasthttp.RequestCtx, parent context.Context
 	}
 	lib.SettleIdentity(bifrostCtx)
 	return bifrostCtx
+}
+
+// sendAgentGatewayError reports a gateway-generated failure without changing other transports' attribution.
+func sendAgentGatewayError(ctx *fasthttp.RequestCtx, statusCode int, message string) {
+	SendBifrostError(ctx, &schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     &statusCode,
+		Error:          &schemas.ErrorField{Message: message},
+	})
+}
+
+// auditAgentRegistration snapshots an already-redacted agent registration, also masking credentials embedded in its card URL.
+func auditAgentRegistration(view *schemas.AgentRegistrationView) json.RawMessage {
+	if view == nil {
+		return nil
+	}
+	c := *view
+	c.AgentCardURL = lib.RedactURLCredentials(c.AgentCardURL)
+	c.DiscoveryAuth = c.DiscoveryAuth.Redacted()
+	c.RuntimeAuth = c.RuntimeAuth.Redacted()
+	return lib.AuditSnapshot(c)
 }

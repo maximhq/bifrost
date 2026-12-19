@@ -7,10 +7,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -644,6 +649,100 @@ func TestContextTransport_TruncatedChunkedStreamReadsAsEOFAndDiscardsConn(t *tes
 	}
 }
 
+func TestContextTransport_TruncatedContentLengthStreamReportsUnexpectedEOFAndDiscardsConn(t *testing.T) {
+	for _, payload := range []string{"", "{}"} {
+		t.Run(fmt.Sprintf("received_%d_bytes", len(payload)), func(t *testing.T) {
+			var requests atomic.Int32
+			srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
+				if !readRequest(br) {
+					return
+				}
+				if requests.Add(1) == 1 {
+					writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"+payload)
+					return // Close before the declared body length, without Connection: close.
+				}
+				writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			})
+			client := BuildStreamingClient(srv.client(5 * time.Second))
+			t.Cleanup(client.CloseIdleConnections)
+
+			req, resp := streamGet(t, client, "GET")
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+			stream := resp.BodyStream().(*streamBody)
+			body, err := io.ReadAll(stream)
+			t.Logf("body = %q, err = %v, fullyRead = %v", body, err, stream.fullyRead)
+			if string(body) != payload {
+				t.Errorf("body = %q, want %q", body, payload)
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("read error = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if stream.fullyRead {
+				t.Error("truncated fixed-length body was marked fully read")
+			}
+			if err := resp.CloseBodyStream(); err != nil {
+				t.Fatalf("CloseBodyStream: %v", err)
+			}
+
+			// POST must succeed on a new socket; a stale pooled socket cannot be
+			// hidden by fasthttp's automatic retry of idempotent requests.
+			req2, resp2 := streamGet(t, client, "POST")
+			defer fasthttp.ReleaseRequest(req2)
+			defer fasthttp.ReleaseResponse(resp2)
+			body, err = io.ReadAll(resp2.BodyStream())
+			if err != nil || string(body) != "ok" {
+				t.Fatalf("subsequent POST body = %q, err = %v", body, err)
+			}
+			if got := srv.accepted.Load(); got != 2 {
+				t.Errorf("connections accepted = %d, want 2 (truncated connection must be discarded)", got)
+			}
+		})
+	}
+}
+
+func TestStreamBodyReader_ContentLengthBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		length  int
+		body    string
+		tail    string
+		wantErr error
+	}{
+		{name: "empty", length: 0, tail: "next response"},
+		{name: "exact", length: 5, body: "hello"},
+		{name: "preserves_next_response", length: 5, body: "hello", tail: "next response"},
+		{name: "missing_body", length: 100, wantErr: io.ErrUnexpectedEOF},
+		{name: "short_valid_json", length: 100, body: "{}", wantErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseResponse(resp)
+			resp.Header.SetContentLength(tc.length)
+			// DataErrReader also exercises a final read returning bytes and EOF
+			// together, rather than returning EOF on a separate read.
+			br := bufio.NewReaderSize(iotest.DataErrReader(strings.NewReader(tc.body+tc.tail)), 16)
+			reader := newStreamBodyReader(resp, br)
+			body, err := io.ReadAll(reader)
+			if string(body) != tc.body || !errors.Is(err, tc.wantErr) {
+				t.Errorf("body = %q, err = %v, want body = %q, err = %v", body, err, tc.body, tc.wantErr)
+			}
+			_, err = reader.Read(make([]byte, 1))
+			wantErr := tc.wantErr
+			if wantErr == nil {
+				wantErr = io.EOF
+			}
+			if !errors.Is(err, wantErr) {
+				t.Errorf("subsequent read error = %v, want %v", err, wantErr)
+			}
+			tail, err := io.ReadAll(br)
+			if err != nil || string(tail) != tc.tail {
+				t.Errorf("remaining bytes = %q, err = %v, want %q", tail, err, tc.tail)
+			}
+		})
+	}
+}
+
 // TestContextTransport_ContentLengthAndIdentityBodies covers the two
 // non-chunked framings of a streamed body.
 func TestContextTransport_ContentLengthAndIdentityBodies(t *testing.T) {
@@ -1019,5 +1118,316 @@ func TestContextTransport_BufferedLateCancelDoesNotPoisonPool(t *testing.T) {
 	}
 	if got := srv.accepted.Load(); got != 1 {
 		t.Fatalf("connections accepted = %d, want 1: the pooled connection was closed by a late cancellation", got)
+	}
+}
+
+// TestSetExtraHeaders_ResolvesSecretVarValues checks that both header setters send the
+// resolved value of an env-backed header, send literals as-is, and still never overwrite
+// a header the request already carries.
+func TestSetExtraHeaders_ResolvesSecretVarValues(t *testing.T) {
+	t.Setenv("BF_TEST_EXTRA_HEADER", "from-env")
+	headers := map[string]schemas.SecretVar{
+		"X-Plain":       *schemas.NewSecretVar("literal"),
+		"X-Env":         *schemas.NewSecretVar("env.BF_TEST_EXTRA_HEADER"),
+		"Authorization": *schemas.NewSecretVar("Bearer override"),
+	}
+
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	req.Header.Set("Authorization", "Bearer keep")
+	SetExtraHeaders(context.Background(), req, headers, nil)
+	if got := string(req.Header.Peek("X-Plain")); got != "literal" {
+		t.Errorf("fasthttp X-Plain = %q", got)
+	}
+	if got := string(req.Header.Peek("X-Env")); got != "from-env" {
+		t.Errorf("fasthttp X-Env = %q", got)
+	}
+	if got := string(req.Header.Peek("Authorization")); got != "Bearer keep" {
+		t.Errorf("fasthttp Authorization overwritten: %q", got)
+	}
+
+	httpReq, err := http.NewRequest(http.MethodGet, "http://example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer keep")
+	SetExtraHeadersHTTP(context.Background(), httpReq, headers, nil)
+	if got := httpReq.Header.Get("X-Plain"); got != "literal" {
+		t.Errorf("http X-Plain = %q", got)
+	}
+	if got := httpReq.Header.Get("X-Env"); got != "from-env" {
+		t.Errorf("http X-Env = %q", got)
+	}
+	if got := httpReq.Header.Get("Authorization"); got != "Bearer keep" {
+		t.Errorf("http Authorization overwritten: %q", got)
+	}
+}
+
+// setBifrostUserAgentForTest sets the Bifrost User-Agent for one test and restores
+// the default afterwards.
+func setBifrostUserAgentForTest(t testing.TB, version string, enabled bool) {
+	t.Helper()
+	network.SetBifrostUserAgent(version, enabled)
+	t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
+}
+
+// fasthttpUserAgentServer starts a fasthttp server on loopback that records the
+// User-Agent of the last request, and returns its URL. The handler runs on the
+// server's goroutine, so the value is stored atomically.
+func fasthttpUserAgentServer(t *testing.T, got *atomic.Value) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		got.Store(string(ctx.Request.Header.Peek("User-Agent")))
+	}}
+	go server.Serve(ln) //nolint:errcheck
+	t.Cleanup(func() { _ = server.Shutdown() })
+	return "http://" + ln.Addr().String() + "/v1/chat/completions"
+}
+
+// netHTTPUserAgentServer starts an httptest server that records the User-Agent of
+// the last request, stored atomically for the same reason.
+func netHTTPUserAgentServer(t *testing.T, got *atomic.Value) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("User-Agent"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestBifrostUserAgent checks that provider clients send bifrost/<version> when a
+// request has no User-Agent of its own, and leave every deliberate choice alone: a
+// value the provider sets per request (GitHub Copilot needs its own), a client Name,
+// and a client that opted out of a default. With the setting off, nothing changes.
+func TestBifrostUserAgent(t *testing.T) {
+	const want = "bifrost/v9.9.9"
+
+	// sendFasthttp builds the client the way providers do (ConfigureDialer), unless
+	// the case built it already, and sends one request with MakeRequestWithContext.
+	sendFasthttp := func(t *testing.T, client *fasthttp.Client, callerValue string, streaming bool) string {
+		t.Helper()
+		var got atomic.Value
+		uri := fasthttpUserAgentServer(t, &got)
+		client = ConfigureDialer(client, false)
+		if streaming {
+			client = BuildStreamingClient(client)
+		}
+		req := fasthttp.AcquireRequest()
+		resp := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseRequest(req)
+		defer fasthttp.ReleaseResponse(resp)
+		req.SetRequestURI(uri)
+		req.Header.SetMethod(http.MethodPost)
+		if callerValue != "" {
+			req.Header.Set("User-Agent", callerValue)
+		}
+		_, bifrostErr, wait := MakeRequestWithContext(context.Background(), client, req, resp)
+		wait()
+		if bifrostErr != nil {
+			t.Fatalf("request failed: %v", bifrostErr.Error)
+		}
+		return got.Load().(string)
+	}
+
+	// sendNetHTTP sends req to the test server with DoHTTPRequest.
+	sendNetHTTP := func(t *testing.T, edit func(*http.Request) *http.Request) string {
+		t.Helper()
+		var got atomic.Value
+		srv := netHTTPUserAgentServer(t, &got)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		if edit != nil {
+			req = edit(req)
+		}
+		resp, err := DoHTTPRequest(srv.Client(), req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+		return got.Load().(string)
+	}
+
+	t.Run("enabled", func(t *testing.T) {
+		setBifrostUserAgentForTest(t, "v9.9.9", true)
+
+		fasthttpCases := []struct {
+			name        string
+			client      *fasthttp.Client
+			callerValue string
+			streaming   bool
+			want        string
+		}{
+			{name: "fasthttp default", client: &fasthttp.Client{}, want: want},
+			{name: "fasthttp streaming client", client: &fasthttp.Client{}, streaming: true, want: want},
+			{name: "fasthttp caller value preserved", client: &fasthttp.Client{}, callerValue: "caller-app/1.0", want: "caller-app/1.0"},
+			{name: "fasthttp client name preserved", client: &fasthttp.Client{Name: "provider-sdk/1.0"}, want: "provider-sdk/1.0"},
+			{name: "fasthttp no default user agent", client: &fasthttp.Client{NoDefaultUserAgentHeader: true}, want: ""},
+		}
+		for _, tc := range fasthttpCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := sendFasthttp(t, tc.client, tc.callerValue, tc.streaming); got != tc.want {
+					t.Errorf("User-Agent = %q, want %q", got, tc.want)
+				}
+			})
+		}
+
+		netHTTPCases := []struct {
+			name string
+			edit func(*http.Request) *http.Request
+			want string
+		}{
+			{name: "net/http default", want: want},
+			{name: "net/http caller value preserved", edit: func(r *http.Request) *http.Request {
+				r.Header.Set("User-Agent", "caller-app/1.0")
+				return r
+			}, want: "caller-app/1.0"},
+			// Go's own default is what net/http sends for no value, so it counts as unset.
+			{name: "net/http explicit Go default replaced", edit: func(r *http.Request) *http.Request {
+				r.Header.Set("User-Agent", netHTTPDefaultUserAgent)
+				return r
+			}, want: want},
+			// net/http omits the header when the value is empty, so an explicit
+			// empty value is a deliberate opt-out.
+			{name: "net/http empty value preserved", edit: func(r *http.Request) *http.Request {
+				r.Header.Set("User-Agent", "")
+				return r
+			}, want: ""},
+			// DoHTTPRequest is exported, so a caller can pass a struct-literal
+			// request whose Header is nil.
+			{name: "net/http nil header", edit: func(r *http.Request) *http.Request {
+				return (&http.Request{Method: r.Method, URL: r.URL}).WithContext(r.Context())
+			}, want: want},
+		}
+		for _, tc := range netHTTPCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := sendNetHTTP(t, tc.edit); got != tc.want {
+					t.Errorf("User-Agent = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	// Sign-in token clients opt out of a default User-Agent, so token exchanges never
+	// carry the Bifrost User-Agent.
+	t.Run("sign-in client sends none", func(t *testing.T) {
+		setBifrostUserAgentForTest(t, "v9.9.9", true)
+		var got atomic.Value
+		srv := netHTTPUserAgentServer(t, &got)
+		client := NewProviderHTTPClient(nil, schemas.DefaultNetworkConfig, testLogger{})
+		resp, err := client.Post(srv.URL, "application/x-www-form-urlencoded", nil)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+		if ua := got.Load().(string); ua != "" {
+			t.Errorf("User-Agent = %q, want none", ua)
+		}
+	})
+
+	// With disable_bifrost_user_agent set, the HTTP libraries' own defaults go out.
+	t.Run("disabled", func(t *testing.T) {
+		setBifrostUserAgentForTest(t, "v9.9.9", false)
+
+		if got := sendFasthttp(t, &fasthttp.Client{}, "", false); got != "fasthttp" {
+			t.Errorf("fasthttp User-Agent = %q, want the library default %q", got, "fasthttp")
+		}
+		if got := sendNetHTTP(t, nil); got != netHTTPDefaultUserAgent {
+			t.Errorf("net/http User-Agent = %q, want the library default %q", got, netHTTPDefaultUserAgent)
+		}
+	})
+
+	// A client built while the setting was on keeps its Name: the value is read when
+	// provider clients are built, and changing it takes a restart.
+	t.Run("read when the client is built", func(t *testing.T) {
+		setBifrostUserAgentForTest(t, "v9.9.9", true)
+		client := ConfigureDialer(&fasthttp.Client{}, false)
+		network.SetBifrostUserAgent("v9.9.9", false)
+		if client.Name != want {
+			t.Errorf("client.Name = %q, want %q", client.Name, want)
+		}
+	})
+}
+
+// BenchmarkBifrostUserAgent measures a provider request on each egress path:
+// MakeRequestWithContext on a client built by ConfigureDialer, and DoHTTPRequest.
+func BenchmarkBifrostUserAgent(b *testing.B) {
+	for _, enabled := range []bool{true, false} {
+		name := "on"
+		if !enabled {
+			name = "off"
+		}
+		b.Run("fasthttp/"+name, func(b *testing.B) {
+			setBifrostUserAgentForTest(b, "v9.9.9", enabled)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				b.Fatalf("listen: %v", err)
+			}
+			server := &fasthttp.Server{Handler: func(*fasthttp.RequestCtx) {}}
+			go server.Serve(ln) //nolint:errcheck
+			b.Cleanup(func() { _ = server.Shutdown() })
+			client := ConfigureDialer(&fasthttp.Client{}, false)
+			uri := "http://" + ln.Addr().String() + "/v1/chat/completions"
+			req := fasthttp.AcquireRequest()
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				req.Reset()
+				req.SetRequestURI(uri)
+				req.Header.SetMethod(http.MethodPost)
+				_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+				wait()
+				if bifrostErr != nil {
+					b.Fatalf("request failed: %v", bifrostErr.Error)
+				}
+			}
+		})
+		b.Run("nethttp/"+name, func(b *testing.B) {
+			setBifrostUserAgentForTest(b, "v9.9.9", enabled)
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			b.Cleanup(srv.Close)
+			client := srv.Client()
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+				if err != nil {
+					b.Fatalf("new request: %v", err)
+				}
+				resp, err := DoHTTPRequest(client, req)
+				if err != nil {
+					b.Fatalf("request failed: %v", err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		})
+	}
+}
+
+// BenchmarkBifrostUserAgentPerRequest measures only the User-Agent work each request
+// does. A fasthttp client carries the value as Client.Name from when it is built, so
+// that path does none; net/http requests go through SetUserAgentHTTP.
+func BenchmarkBifrostUserAgentPerRequest(b *testing.B) {
+	setBifrostUserAgentForTest(b, "v9.9.9", true)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://test.local/v1/chat/completions", nil)
+	if err != nil {
+		b.Fatalf("new request: %v", err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		delete(req.Header, "User-Agent")
+		SetUserAgentHTTP(req)
 	}
 }

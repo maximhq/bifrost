@@ -11,9 +11,9 @@ These examples are split into composable value files so you can combine them wit
 - `values-client-configs.yaml` - Client settings layer (non-MCP, non-model client config options)
 - `values-semantic-search-redis.yaml` - Semantic cache + Redis vector store layer
 - `values-semantic-search-weaviate.yaml` - Semantic cache + Weaviate vector store layer
-- `values-mcp-routing.yaml` - MCP + routing layer (latest `mcp.*` globals, MCP client config, chain rule/fallback examples)
+- `values-mcp-routing.yaml` - MCP + routing layer (latest `mcp.*` globals, MCP client config, chained router/fallback examples)
 - `values-governance-teams.yaml` - Governance base layer (budgets, rate limits, customers, teams)
-- `values-with-routing-rules-pricing.yaml` - Advanced governance layer (virtual keys, routing rules, pricing overrides, access profile)
+- `values-with-routing-rules-pricing.yaml` - Advanced governance layer (virtual keys, model routers, pricing overrides, access profile)
 - `values-with-pod-label.yaml` - Pod label overlay for StatefulSet template change testing
 
 ## Prerequisites
