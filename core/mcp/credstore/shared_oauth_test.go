@@ -28,10 +28,10 @@ func (f *fakeSharedOAuthProvider) ValidateToken(_ context.Context, _ string) (bo
 	return false, nil
 }
 func (f *fakeSharedOAuthProvider) RevokeToken(_ context.Context, _ string) error { return nil }
-func (f *fakeSharedOAuthProvider) GetUserAccessTokenByMode(_ context.Context, _ schemas.MCPAuthMode, _, _ string) (string, error) {
+func (f *fakeSharedOAuthProvider) GetUserAccessTokenByMode(_ context.Context, _ schemas.MCPAuthMode, _ string, _ schemas.CredentialTarget) (string, error) {
 	return "", nil
 }
-func (f *fakeSharedOAuthProvider) InitiateUserOAuthFlow(_ context.Context, _ string, _ string, _ string, _ schemas.MCPAuthMode, _ string, _ string) (*schemas.OAuth2FlowInitiation, string, error) {
+func (f *fakeSharedOAuthProvider) InitiateUserOAuthFlow(_ context.Context, _ string, _ schemas.CredentialTarget, _ string, _ schemas.MCPAuthMode, _ string, _ string) (*schemas.OAuth2FlowInitiation, string, error) {
 	return nil, "", nil
 }
 func (f *fakeSharedOAuthProvider) CompleteUserOAuthFlow(_ context.Context, _ string, _ string) (*schemas.UserOAuthCompletion, error) {
@@ -39,6 +39,9 @@ func (f *fakeSharedOAuthProvider) CompleteUserOAuthFlow(_ context.Context, _ str
 }
 func (f *fakeSharedOAuthProvider) RefreshAccessToken(_ context.Context, _ string) error { return nil }
 func (f *fakeSharedOAuthProvider) ForceRefreshAccessToken(_ *schemas.BifrostContext, _ *schemas.MCPClientConfig) error {
+	return nil
+}
+func (f *fakeSharedOAuthProvider) ForceRefreshUserAccessToken(_ *schemas.BifrostContext, _ schemas.CredentialTarget) error {
 	return nil
 }
 func (f *fakeSharedOAuthProvider) TokenExchangeAvailable() bool { return false }

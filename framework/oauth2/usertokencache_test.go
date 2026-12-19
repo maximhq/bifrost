@@ -117,39 +117,52 @@ func TestUserTokenCache_EvictByTokenID(t *testing.T) {
 	assert.Equal(t, 1, c.Len())
 }
 
-func TestUserTokenCache_EvictByMCPClient(t *testing.T) {
+func TestUserTokenCache_EvictByTarget(t *testing.T) {
 	c := newUserTokenCache(8)
-	keyA1 := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", "client-a", "")
-	keyA2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", "client-a", "")
-	keyB := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", "client-b", "")
-	for i, k := range []string{keyA1, keyA2, keyB} {
+	keyA1 := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-a"), "")
+	keyA2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.MCPClientCredentialTarget("client-a"), "")
+	keyB := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-b"), "")
+	// A relay whose name equals the MCP client's ID is a different target.
+	relayA := schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "client-a"}
+	keyRelay := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", relayA, "")
+	for i, k := range []string{keyA1, keyA2, keyB, keyRelay} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("t%d", i), "access", nil)))
 		require.NoError(t, err)
 	}
+	assert.NotEqual(t, keyA1, keyRelay, "an MCP client and a relay with the same ID must not share a cache entry")
 
-	c.EvictByMCPClient("client-a")
+	c.EvictByTarget(schemas.MCPClientCredentialTarget("client-a"))
 	_, ok := c.Get(keyA1)
 	assert.False(t, ok, "user-mode entry for the client must be gone")
 	_, ok = c.Get(keyA2)
 	assert.False(t, ok, "vk-mode entry for the client must be gone")
 	_, ok = c.Get(keyB)
 	assert.True(t, ok, "entry for another client must survive")
-	assert.Equal(t, 1, c.Len())
+	_, ok = c.Get(keyRelay)
+	assert.True(t, ok, "entry for a relay with the same ID must survive")
+	assert.Equal(t, 2, c.Len())
 
-	// Empty client ID and unknown client IDs are no-ops.
-	c.EvictByMCPClient("")
-	c.EvictByMCPClient("client-x")
+	c.EvictByTarget(relayA)
+	_, ok = c.Get(keyRelay)
+	assert.False(t, ok, "the relay's entry must be gone")
+	_, ok = c.Get(keyB)
+	assert.True(t, ok, "an MCP client's entry must survive a relay eviction")
+
+	// An unset target and unknown targets are no-ops.
+	c.EvictByTarget(schemas.CredentialTarget{})
+	c.EvictByTarget(schemas.MCPClientCredentialTarget(""))
+	c.EvictByTarget(schemas.MCPClientCredentialTarget("client-x"))
 	assert.Equal(t, 1, c.Len())
 }
 
 func TestUserTokenCache_EvictByVirtualKey(t *testing.T) {
 	c := newUserTokenCache(8)
-	keyVK1A := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", "client-a", "")
-	keyVK1B := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", "client-b", "")
-	keyVK2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk2", "client-a", "")
+	keyVK1A := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.MCPClientCredentialTarget("client-a"), "")
+	keyVK1B := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.MCPClientCredentialTarget("client-b"), "")
+	keyVK2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk2", schemas.MCPClientCredentialTarget("client-a"), "")
 	// A user-mode identity that happens to equal the VK ID must survive:
 	// the eviction is scoped to vk-mode entries only.
-	keyUser := userTokenCacheKey(schemas.MCPAuthModeUser, "vk1", "client-a", "")
+	keyUser := userTokenCacheKey(schemas.MCPAuthModeUser, "vk1", schemas.MCPClientCredentialTarget("client-a"), "")
 	for i, k := range []string{keyVK1A, keyVK1B, keyVK2, keyUser} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("vt%d", i), "access", nil)))
 		require.NoError(t, err)
@@ -173,12 +186,12 @@ func TestUserTokenCache_EvictByVirtualKey(t *testing.T) {
 
 func TestUserTokenCache_EvictByUser(t *testing.T) {
 	c := newUserTokenCache(8)
-	keyU1A := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", "client-a", "")
-	keyU1B := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", "client-b", "")
-	keyU2 := userTokenCacheKey(schemas.MCPAuthModeUser, "u2", "client-a", "")
+	keyU1A := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-a"), "")
+	keyU1B := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.MCPClientCredentialTarget("client-b"), "")
+	keyU2 := userTokenCacheKey(schemas.MCPAuthModeUser, "u2", schemas.MCPClientCredentialTarget("client-a"), "")
 	// A vk-mode identity that happens to equal the user ID must survive:
 	// the eviction is scoped to user-mode entries only.
-	keyVK := userTokenCacheKey(schemas.MCPAuthModeVK, "u1", "client-a", "")
+	keyVK := userTokenCacheKey(schemas.MCPAuthModeVK, "u1", schemas.MCPClientCredentialTarget("client-a"), "")
 	for i, k := range []string{keyU1A, keyU1B, keyU2, keyVK} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("ut%d", i), "access", nil)))
 		require.NoError(t, err)
@@ -425,6 +438,31 @@ func seedUserToken(store *testConfigStore, tokenID, oauthConfigID, mcpClientID, 
 	}
 }
 
+// TestGetUserAccessTokenByMode_TargetsOfDifferentKindsDoNotMix pins that an MCP client and a relay
+// with the same ID each get their own caller's token, from the database and from the cache.
+func TestGetUserAccessTokenByMode_TargetsOfDifferentKindsDoNotMix(t *testing.T) {
+	store := newCountingConfigStore()
+	seedUserToken(store.testConfigStore, "tok-mcp", "cfg-1", "shared-id", "sess-1", "mcp-access", bifrost.Ptr(time.Now().Add(time.Hour)))
+	seedUserToken(store.testConfigStore, "tok-relay", "cfg-1", "shared-id", "sess-1", "relay-access", bifrost.Ptr(time.Now().Add(time.Hour)))
+	store.oauthTokens["tok-relay"].TargetKind = schemas.CredentialTargetRelay
+	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	relay := schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "shared-id"}
+
+	for range 2 {
+		got, err := provider.GetUserAccessTokenByMode(context.Background(), schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("shared-id"))
+		require.NoError(t, err)
+		assert.Equal(t, "mcp-access", got)
+		got, err = provider.GetUserAccessTokenByMode(context.Background(), schemas.MCPAuthModeSession, "sess-1", relay)
+		require.NoError(t, err)
+		assert.Equal(t, "relay-access", got)
+	}
+
+	provider.EvictUserTokensByTarget(relay)
+	got, err := provider.GetUserAccessTokenByMode(context.Background(), schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("shared-id"))
+	require.NoError(t, err)
+	assert.Equal(t, "mcp-access", got, "evicting the relay must leave the MCP client's token served")
+}
+
 func TestGetUserAccessTokenByMode_SecondCallServedFromCache(t *testing.T) {
 	store := newCountingConfigStore()
 	seedUserToken(store.testConfigStore, "tok-1", "cfg-1", "mcp-1", "sess-1", "cached-access", bifrost.Ptr(time.Now().Add(1*time.Hour)))
@@ -432,12 +470,12 @@ func TestGetUserAccessTokenByMode_SecondCallServedFromCache(t *testing.T) {
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	access, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	access, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "cached-access", access)
 	assert.Equal(t, int64(1), store.getUserTokenByModeCalls.Load())
 
-	access, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	access, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "cached-access", access)
 	assert.Equal(t, int64(1), store.getUserTokenByModeCalls.Load(), "second call must be served from cache, not the store")
@@ -479,7 +517,7 @@ func TestGetUserAccessTokenByMode_ExpiredRefreshesOnceUnderConcurrency(t *testin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+			results[i], errs[i] = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 		}()
 	}
 	wg.Wait()
@@ -498,7 +536,7 @@ func TestGetUserAccessTokenByMode_EvictByIDAfterDelete(t *testing.T) {
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	_, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 
 	// Delete the row directly through the store (as the sessions revoke
@@ -508,7 +546,7 @@ func TestGetUserAccessTokenByMode_EvictByIDAfterDelete(t *testing.T) {
 	store.mu.Unlock()
 	provider.EvictUserTokenByID("tok-1")
 
-	_, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound, "post-eviction lookup must see the delete, not the cached token")
 }
@@ -520,7 +558,7 @@ func TestGetUserAccessTokenByMode_FlushAfterNeedsReauth(t *testing.T) {
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	_, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 
 	// Credential rotation marks every token row for the config
@@ -530,7 +568,7 @@ func TestGetUserAccessTokenByMode_FlushAfterNeedsReauth(t *testing.T) {
 
 	// The active-only lookup no longer matches the row, so the caller sees
 	// the re-auth requirement instead of the cached token.
-	_, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
 }
@@ -540,7 +578,7 @@ func TestGetUserAccessTokenByMode_NegativeNotCached(t *testing.T) {
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	_, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	_, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound)
 
@@ -550,7 +588,7 @@ func TestGetUserAccessTokenByMode_NegativeNotCached(t *testing.T) {
 	seedUserToken(store.testConfigStore, "tok-1", "cfg-1", "mcp-1", "sess-1", "fresh-access", bifrost.Ptr(time.Now().Add(1*time.Hour)))
 	store.mu.Unlock()
 
-	access, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	access, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "fresh-access", access, "a failed lookup must never be cached")
 }
@@ -574,7 +612,7 @@ func TestGetUserAccessTokenByMode_ForceRefreshEvictsAndServesNewToken(t *testing
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	access, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	access, err := provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.Equal(t, "rejected-upstream", access)
 
@@ -589,7 +627,7 @@ func TestGetUserAccessTokenByMode_ForceRefreshEvictsAndServesNewToken(t *testing
 	bfCtx.SetValue(schemas.BifrostContextKeyMCPSessionID, "sess-1")
 	require.NoError(t, provider.ForceRefreshAccessToken(bfCtx, config))
 
-	access, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	access, err = provider.GetUserAccessTokenByMode(ctx, schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	assert.Equal(t, "force-refreshed-access", access, "force refresh must evict the cached copy so the next read serves the new token")
 }

@@ -121,11 +121,11 @@ func (p *Provider) mcpTempTokenAuthEnabled(ctx context.Context) bool {
 // are never cached, so a caller completing a submission flow becomes
 // visible on the very next call. Every hit returns a fresh deep copy so a
 // caller mutating the result can never corrupt the cached value.
-func (p *Provider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*schemas.MCPHeadersUserCredential, error) {
+func (p *Provider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*schemas.MCPHeadersUserCredential, error) {
 	if p.configStore == nil {
 		return nil, schemas.ErrHeadersCredentialProviderNotAvailable
 	}
-	if strings.TrimSpace(mcpClientID) == "" {
+	if target.Kind == "" || strings.TrimSpace(target.ID) == "" {
 		return nil, schemas.ErrHeadersCredentialNotFound
 	}
 	if mode != schemas.MCPAuthModeAdmin && strings.TrimSpace(identity) == "" {
@@ -133,18 +133,18 @@ func (p *Provider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuth
 	}
 	if mode == schemas.MCPAuthModeAdmin {
 		// The store lookup ignores identity for admin mode (the retained
-		// bootstrap credential is keyed by client alone), so normalize it
+		// bootstrap credential is keyed by target alone), so normalize it
 		// before building the cache key. A non-empty identity would alias
 		// the same row under multiple keys, and the byID index can only
 		// evict one of them.
 		identity = ""
 	}
-	key := headerCredentialCacheKey(mode, identity, mcpClientID)
+	key := headerCredentialCacheKey(mode, identity, target)
 	if cached, ok := p.credentials.Get(key); ok {
 		return copyHeaderCredential(cached.credential), nil
 	}
 	cached, err := p.credentials.Fill(ctx, key, func() (cachedHeaderCredential, error) {
-		return p.loadCredentialByMode(ctx, mode, identity, mcpClientID)
+		return p.loadCredentialByMode(ctx, mode, identity, target)
 	})
 	if err != nil {
 		return nil, err
@@ -154,8 +154,8 @@ func (p *Provider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuth
 
 // loadCredentialByMode is GetCredentialByMode's cache-miss path: the full
 // database lookup plus row-to-schema conversion.
-func (p *Provider) loadCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedHeaderCredential, error) {
-	row, err := p.configStore.GetMCPPerUserHeaderCredentialByMode(ctx, mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
+func (p *Provider) loadCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (cachedHeaderCredential, error) {
+	row, err := p.configStore.GetMCPPerUserHeaderCredentialByMode(ctx, mode, identity, target)
 	if err != nil {
 		return cachedHeaderCredential{}, fmt.Errorf("load mcp per-user header credential: %w", err)
 	}
@@ -208,8 +208,8 @@ func (p *Provider) UpsertCredential(ctx context.Context, cred *schemas.MCPHeader
 	if cred == nil {
 		return errors.New("nil credential")
 	}
-	if strings.TrimSpace(cred.MCPClientID) == "" {
-		return errors.New("mcp_client_id is required")
+	if cred.Target.Kind == "" || strings.TrimSpace(cred.Target.ID) == "" {
+		return errors.New("a credential target is required")
 	}
 	row, err := credentialToRow(cred)
 	if err != nil {
@@ -241,8 +241,8 @@ func (p *Provider) CompleteFlow(ctx context.Context, flowID string, cred *schema
 	if cred == nil {
 		return errors.New("nil credential")
 	}
-	if strings.TrimSpace(cred.MCPClientID) == "" {
-		return errors.New("mcp_client_id is required")
+	if cred.Target.Kind == "" || strings.TrimSpace(cred.Target.ID) == "" {
+		return errors.New("a credential target is required")
 	}
 	row, err := credentialToRow(cred)
 	if err != nil {
@@ -274,9 +274,9 @@ func (p *Provider) DeleteCredential(ctx context.Context, id string) error {
 }
 
 // EvictCredential drops the cached credential for one (mode, identity,
-// mcp client) binding. Side-effect only and safe to call when the cache is
+// target) binding. Side-effect only and safe to call when the cache is
 // absent; the next lookup for the binding reads the database.
-func (p *Provider) EvictCredential(mode schemas.MCPAuthMode, identity, mcpClientID string) {
+func (p *Provider) EvictCredential(mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) {
 	if p == nil {
 		return
 	}
@@ -287,7 +287,7 @@ func (p *Provider) EvictCredential(mode schemas.MCPAuthMode, identity, mcpClient
 		// never installed, leaving the stale admin credential cached.
 		identity = ""
 	}
-	p.credentials.Evict(headerCredentialCacheKey(mode, identity, mcpClientID))
+	p.credentials.Evict(headerCredentialCacheKey(mode, identity, target))
 }
 
 // EvictCredentialByID drops the cached credential backed by the given row
@@ -329,20 +329,20 @@ func (p *Provider) credentialWritten(ctx context.Context, credentialID string) {
 	}
 }
 
-// EvictCredentialsByMCPClient drops every cached credential bound to the
-// given MCP client, across all auth modes and identities. Used after
-// client-level mutations that invalidate its credential rows as a set, such
-// as a needs_update schema flip, access reconciliation, or client deletion.
-// Side-effect only and safe to call when the cache is absent.
-func (p *Provider) EvictCredentialsByMCPClient(mcpClientID string) {
+// EvictCredentialsByTarget drops every cached credential bound to target,
+// across all auth modes and identities. Used after target-level mutations
+// that invalidate its credential rows as a set, such as a needs_update schema
+// flip, access reconciliation, or the target's deletion. Side-effect only and
+// safe to call when the cache is absent.
+func (p *Provider) EvictCredentialsByTarget(target schemas.CredentialTarget) {
 	if p == nil {
 		return
 	}
-	p.credentials.EvictByMCPClient(mcpClientID)
+	p.credentials.EvictByTarget(target)
 }
 
 // EvictCredentialsByVirtualKey drops every cached vk-mode credential bound
-// to the given virtual key, across all MCP clients. Used after virtual key
+// to the given virtual key, across all targets. Used after virtual key
 // mutations that orphan or delete its credential rows as a set. Side-effect
 // only and safe to call when the cache is absent.
 func (p *Provider) EvictCredentialsByVirtualKey(virtualKeyID string) {
@@ -353,7 +353,7 @@ func (p *Provider) EvictCredentialsByVirtualKey(virtualKeyID string) {
 }
 
 // EvictCredentialsByUser drops every cached user-mode credential bound to
-// the given user, across all MCP clients. Used after user-level mutations
+// the given user, across all targets. Used after user-level mutations
 // that orphan or delete the user's credential rows as a set. Side-effect
 // only and safe to call when the cache is absent.
 func (p *Provider) EvictCredentialsByUser(userID string) {
@@ -374,7 +374,7 @@ func (p *Provider) FlushCredentialCache() {
 }
 
 // InitiateUserSubmissionFlow creates a pending mcp_per_user_header_flows
-// row keyed by (mode, identity, mcp_client_id), mints a
+// row keyed by (mode, identity, target), mints a
 // mcp_headers_auth temp-token bound to the new row's ID, and returns the
 // auth-page URL with the token embedded as a `#t=<token>` fragment.
 // Mirrors oauth2.OAuth2Provider.InitiateUserOAuthFlow.
@@ -383,12 +383,12 @@ func (p *Provider) FlushCredentialCache() {
 // without a fragment and remains usable for callers already authenticated
 // to the dashboard. The behavior is the same as the OAuth equivalent so
 // the two surfaces feel uniform.
-func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID, baseURL string) (*schemas.MCPHeadersFlowInitiation, error) {
+func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget, baseURL string) (*schemas.MCPHeadersFlowInitiation, error) {
 	if p.configStore == nil {
 		return nil, schemas.ErrHeadersCredentialProviderNotAvailable
 	}
-	if strings.TrimSpace(mcpClientID) == "" {
-		return nil, errors.New("mcp_client_id is required")
+	if target.Kind == "" || strings.TrimSpace(target.ID) == "" {
+		return nil, errors.New("a credential target is required")
 	}
 	if strings.TrimSpace(identity) == "" {
 		return nil, errors.New("identity is required to initiate per-user-headers submission flow")
@@ -398,11 +398,11 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 	}
 
 	// Single canonical lookup: at most one pending row per (mode, identity,
-	// mcp_client). If a pending row already exists, refresh its ExpiresAt
+	// target). If a pending row already exists, refresh its ExpiresAt
 	// in place rather than spawning a duplicate (which a user clicking
 	// "Edit values" repeatedly would otherwise produce). Mirrors
 	// oauth2.InitiateUserOAuthFlow's find-or-update pattern.
-	existing, lookupErr := p.configStore.GetMCPPerUserHeaderFlowByModeIdentityAndTarget(ctx, mode, identity, schemas.MCPClientCredentialTarget(mcpClientID))
+	existing, lookupErr := p.configStore.GetMCPPerUserHeaderFlowByModeIdentityAndTarget(ctx, mode, identity, target)
 	if lookupErr != nil {
 		return nil, fmt.Errorf("look up existing header flow: %w", lookupErr)
 	}
@@ -423,8 +423,8 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 		// so the sessions UI rendering stays uniform.
 		flow = &tables.TableMCPPerUserHeaderFlow{
 			ID:         uuid.NewString(),
-			TargetKind: schemas.CredentialTargetMCPClient,
-			TargetID:   mcpClientID,
+			TargetKind: target.Kind,
+			TargetID:   target.ID,
 			FlowMode:   string(mode),
 			Status:     "pending",
 			ExpiresAt:  now.Add(SubmissionFlowTTL),
@@ -500,7 +500,7 @@ func rowToCredential(row *tables.TableMCPPerUserHeaderCredential) (*schemas.MCPH
 	}
 	return &schemas.MCPHeadersUserCredential{
 		ID:           row.ID,
-		MCPClientID:  row.TargetID,
+		Target:       row.Target(),
 		AuthMode:     schemas.MCPAuthMode(row.AuthMode),
 		UserID:       row.UserID,
 		VirtualKeyID: row.VirtualKeyID,
@@ -521,8 +521,8 @@ func credentialToRow(cred *schemas.MCPHeadersUserCredential) (*tables.TableMCPPe
 	}
 	row := &tables.TableMCPPerUserHeaderCredential{
 		ID:           cred.ID,
-		TargetKind:   schemas.CredentialTargetMCPClient,
-		TargetID:     cred.MCPClientID,
+		TargetKind:   cred.Target.Kind,
+		TargetID:     cred.Target.ID,
 		AuthMode:     string(cred.AuthMode),
 		UserID:       cred.UserID,
 		VirtualKeyID: cred.VirtualKeyID,
