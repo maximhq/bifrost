@@ -4694,3 +4694,39 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 		})
 	}
 }
+
+func TestBifrostConfigPassesTheEmbedderKeyHooksToCore(t *testing.T) {
+	newServer := func(t *testing.T) *BifrostHTTPServer {
+		return &BifrostHTTPServer{
+			Config: libtest.WithSettings(t, &lib.Config{SharedTables: &lib.SharedTables{}}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		}
+	}
+
+	t.Run("set", func(t *testing.T) {
+		s := newServer(t)
+		s.KeySelector = func(*schemas.BifrostContext, []schemas.Key, schemas.ModelProvider, string) (schemas.Key, error) {
+			return schemas.Key{ID: "from-selector"}, nil
+		}
+		s.KeyPoolFilter = func(*schemas.BifrostContext, schemas.ModelProvider, string, []schemas.Key) ([]schemas.Key, error) {
+			return []schemas.Key{{ID: "from-filter"}}, nil
+		}
+
+		config := s.bifrostConfig(nil, nil)
+
+		require.NotNil(t, config.KeySelector)
+		key, err := config.KeySelector(nil, nil, schemas.OpenAI, "gpt-4o")
+		require.NoError(t, err)
+		assert.Equal(t, "from-selector", key.ID)
+		require.NotNil(t, config.KeyPoolFilter)
+		keys, err := config.KeyPoolFilter(nil, schemas.OpenAI, "gpt-4o", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []schemas.Key{{ID: "from-filter"}}, keys)
+	})
+
+	t.Run("unset", func(t *testing.T) {
+		config := newServer(t).bifrostConfig(nil, nil)
+
+		assert.Nil(t, config.KeySelector)
+		assert.Nil(t, config.KeyPoolFilter)
+	})
+}
