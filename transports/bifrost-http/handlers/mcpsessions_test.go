@@ -185,6 +185,37 @@ func TestFlowStart_ExpiredOAuthFlowIsGone(t *testing.T) {
 	assert.Contains(t, body, "OAuth flow is no longer pending; restart authentication")
 }
 
+// TestFlowDetail_NamesTheFlowsRelayOrMCPClient reads two pending sign-ins with the same target ID:
+// the relay's names the relay and no MCP client, and the MCP client's names the client and no relay.
+func TestFlowDetail_NamesTheFlowsRelayOrMCPClient(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	vk := "vk-1"
+	for _, kind := range []schemas.CredentialTargetKind{schemas.CredentialTargetRelay, schemas.CredentialTargetMCPClient} {
+		require.NoError(t, h.store.ConfigStore.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+			ID: "flow-" + string(kind), TargetKind: kind, TargetID: "crm", OauthConfigID: "oauth-config-1", State: "state-" + string(kind),
+			VirtualKeyID: &vk, FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
+		}))
+	}
+	sessions := NewMCPSessionsHandler(h.store, nil, gatewayCredentials{})
+
+	status, body := doMCPRequest(t, sessions.flowDetail, fasthttp.MethodGet, "", "flow-relay", false)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	var relayFlow mcpFlowDetailResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &relayFlow))
+	require.NotNil(t, relayFlow.Relay, body)
+	assert.Equal(t, "crm", relayFlow.Relay.Name)
+	assert.Nil(t, relayFlow.MCPClient, body)
+
+	status, body = doMCPRequest(t, sessions.flowDetail, fasthttp.MethodGet, "", "flow-mcp_client", false)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	var mcpFlow mcpFlowDetailResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &mcpFlow))
+	require.NotNil(t, mcpFlow.MCPClient, body)
+	assert.Equal(t, "crm", mcpFlow.MCPClient.ClientID)
+	assert.Nil(t, mcpFlow.Relay, body)
+}
+
 // evictionLog records every cache eviction a handler asks for, one line per call.
 type evictionLog struct {
 	mu    sync.Mutex

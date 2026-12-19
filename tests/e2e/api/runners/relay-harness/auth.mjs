@@ -479,6 +479,7 @@ export const perUserOAuth = folder("Per-user OAuth: each virtual key signs in to
       ...authRequiredLines("no credential", "puoRelay", "oauth"),
       "pm.test('no credential: the URL to visit is the authorize URL', function () { pm.expect((authRequired() || {}).authorize_url, pm.response.text()).to.be.a('string').and.not.empty; });",
       "pm.collectionVariables.set('puoAliceFlow', (authRequired() || {}).session_id || '');",
+      "api('GET', '/api/oauth/per-user/flows/' + encodeURIComponent((authRequired() || {}).session_id || ''), undefined, function (err, res, j) { pm.test('no credential: the sign-in page names the relay and no MCP client', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); pm.expect((j.relay || {}).name, res.text()).to.eql(pm.collectionVariables.get('puoRelay')); pm.expect(j.mcp_client, res.text()).to.equal(undefined); }); });",
     ],
   }),
   puCall({

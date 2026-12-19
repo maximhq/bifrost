@@ -1364,6 +1364,7 @@ type mcpFlowDetailResponse struct {
 	FlowMode      string             `json:"flow_mode"`
 	Status        string             `json:"status"`
 	MCPClient     *mcpClientSummary  `json:"mcp_client,omitempty"`
+	Relay         *relaySummary      `json:"relay,omitempty"` // Set on a flow for a relay instead of an MCP client
 	OauthConfigID string             `json:"oauth_config_id"`
 	UserID        *string            `json:"user_id,omitempty"`
 	User          *userSummary       `json:"user,omitempty"`
@@ -1414,6 +1415,7 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 	} else if mcpClientID := mcpClientIDOf(flow.Target()); mcpClientID != "" {
 		resp.MCPClient = &mcpClientSummary{ClientID: mcpClientID}
 	}
+	resp.Relay = relaySummaryOf(flow.Target())
 	if flow.VirtualKey != nil {
 		resp.VirtualKey = &virtualKeySummary{ID: flow.VirtualKey.ID, Name: flow.VirtualKey.Name}
 	} else if flow.VirtualKeyID != nil {
