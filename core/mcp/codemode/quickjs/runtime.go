@@ -1,0 +1,110 @@
+//go:build !tinygo && !wasm
+
+// Package quickjs is the JavaScript code mode engine. A script runs in a QuickJS runtime
+// (github.com/go-quickjs/go-quickjs) inside the gateway process: one fresh runtime per
+// execution, set up in a fixed order, with every global off a reviewed allowlist removed,
+// no code generation, and every crossing between the script and the gateway made as JSON
+// text through intrinsics captured before the script runs.
+//
+// The runtime is the only isolation: an engine bug that crashes the Go runtime or corrupts
+// memory, or an engine operation that cannot be interrupted, reaches the whole gateway.
+package quickjs
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	qjs "github.com/go-quickjs/go-quickjs"
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+const (
+	bootstrapName = "bifrost-internal.js" // what errors call the bootstrap; its frames are stripped
+	stackSlots    = 1 << 16               // value slots shared by all call frames
+	maxCallDepth  = 1000                  // frames, independent of the slots
+	fixedLocale   = "en-US"               // Date and number formatting never follow the host
+)
+
+//go:embed bifrost-internal.js
+var bootstrapSource string
+
+// bootstrapProgram is the bootstrap compiled once and shared by every runtime.
+var bootstrapProgram = sync.OnceValues(func() (*qjs.Program, error) {
+	return qjs.Compile(bootstrapName, bootstrapSource, qjs.WithStrict())
+})
+
+// intrinsics are the bootstrap's captures, held by Go so a script cannot replace them.
+type intrinsics struct {
+	stringify qjs.Value // JSON.stringify
+	parse     qjs.Value // JSON.parse
+	allowed   string    // the allowlist the bootstrap enforced, comma separated
+}
+
+// newRuntime builds the runtime one execution uses. It is the one place runtime options are
+// set: memory, stack and call depth bounded, code generation off (eval and every Function
+// constructor refuse), a fixed locale and UTC, and Atomics.wait unable to block. The runtime
+// has no standard library, debugger, module loader, workers, Wasm or JIT: none is added here.
+func newRuntime(limits schemas.MCPCodeModeLimits) *qjs.Runtime {
+	rt := qjs.New(
+		qjs.WithoutCodeGeneration(),
+		qjs.WithMemoryLimit(int64(limits.MaxMemoryBytes)),
+		qjs.WithStackSize(stackSlots),
+		qjs.WithMaxCallDepth(maxCallDepth),
+		qjs.WithLocale(fixedLocale),
+	)
+	rt.SetTimeZone(time.UTC)
+	rt.SetCanBlock(false)
+	return rt
+}
+
+// bootstrap runs the trusted bootstrap on rt, which removes every global off the allowlist and
+// fails closed, and returns the intrinsics it captured after checking they behave as the
+// built-ins do. It runs before any script code, on the goroutine that owns rt.
+func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err error) {
+	program, err := bootstrapProgram()
+	if err != nil {
+		return captures, err
+	}
+	factory, err := rt.RunProgramContext(ctx, program)
+	if err != nil {
+		return captures, err
+	}
+	if !factory.IsFunction() {
+		return captures, errors.New("bootstrap did not return a function")
+	}
+	captured, err := factory.CallContext(ctx)
+	if err != nil {
+		return captures, err
+	}
+	if captures.stringify, err = captured.Get("stringify"); err != nil {
+		return captures, err
+	}
+	if captures.parse, err = captured.Get("parse"); err != nil {
+		return captures, err
+	}
+	allowed, err := captured.Get("allowed")
+	if err != nil {
+		return captures, err
+	}
+	captures.allowed = allowed.String()
+	// The captures must be the real JSON functions: a round trip proves both work.
+	if !captures.stringify.IsFunction() || !captures.parse.IsFunction() {
+		return captures, errors.New("bootstrap captured no JSON functions")
+	}
+	parsed, err := captures.parse.CallContext(ctx, `{"a":[1,"x",null]}`)
+	if err != nil {
+		return captures, err
+	}
+	text, err := captures.stringify.CallContext(ctx, parsed)
+	if err != nil {
+		return captures, err
+	}
+	if !text.IsString() || text.String() != `{"a":[1,"x",null]}` {
+		return captures, fmt.Errorf("captured JSON functions do not round trip: %q", text.String())
+	}
+	return captures, nil
+}
