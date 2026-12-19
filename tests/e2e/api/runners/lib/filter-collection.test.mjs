@@ -55,6 +55,30 @@ try {
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
   }
+  test("filtering by issue includes both Gemini stream error routes", () => {
+    const out = join(scratch, "gemini-stream-errors.json");
+    execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", "gemini", "--feature", "8283"], { stdio: "pipe" });
+    const rows = rowNames(JSON.parse(readFileSync(out, "utf8")));
+    for (const id of ["154.11", "154.12"]) {
+      assert.ok(rows.some((name) => name.includes(` / ${id} `)), `missing Gemini case ${id}`);
+    }
+  });
+  test("the unary rejection timeout runs in the CoreWeave Forge partition", () => {
+    const rows = (provider) => partitions[provider].filter((name) => name.includes(" / 154.13 "));
+    assert.equal(rows("coreweave_forge").length, 1);
+    assert.deepEqual(rows("openai"), []);
+  });
+  test("all five Vertex OAuth checks run together only in the Vertex serial pass", () => {
+    const out = join(scratch, "vertex-oauth.json");
+    for (const [provider, pass, expected] of [
+      ["openai", "--only-serial", 0],
+      ["vertex", "--exclude-serial", 0],
+      ["vertex", "--only-serial", 5],
+    ]) {
+      execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--feature", "vertex body lifecycle", "--provider", provider, pass], { stdio: "pipe" });
+      assert.equal(rowNames(JSON.parse(readFileSync(out, "utf8"))).length, expected, `${provider} ${pass}`);
+    }
+  });
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }
