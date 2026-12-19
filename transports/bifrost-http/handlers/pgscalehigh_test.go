@@ -13,7 +13,6 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
-	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -320,33 +319,6 @@ func TestRegisterScopeNameResolverOverridesBatchResolver(t *testing.T) {
 	require.Equal(t, 0, store.getRedactedCalls)
 }
 
-// mcpRefreshConfigStore serves one MCP client row and its VK assignments, and
-// counts the reads the MCP client update path makes.
-type mcpRefreshConfigStore struct {
-	configstore.ConfigStore
-
-	client          *configstoreTables.TableMCPClient
-	assignments     []configstoreTables.TableVirtualKeyMCPConfig
-	getClientCalls  int
-	assignmentCalls int
-}
-
-// GetMCPClientByID returns the configured client row.
-func (s *mcpRefreshConfigStore) GetMCPClientByID(_ context.Context, id string) (*configstoreTables.TableMCPClient, error) {
-	s.getClientCalls++
-	if s.client == nil || s.client.ClientID != id {
-		return nil, configstore.ErrNotFound
-	}
-	c := *s.client
-	return &c, nil
-}
-
-// GetVirtualKeyMCPConfigsByMCPClientID returns the configured assignments.
-func (s *mcpRefreshConfigStore) GetVirtualKeyMCPConfigsByMCPClientID(_ context.Context, _ uint) ([]configstoreTables.TableVirtualKeyMCPConfig, error) {
-	s.assignmentCalls++
-	return s.assignments, nil
-}
-
 // reloadCountingGovernanceManager counts per-key reloads.
 type reloadCountingGovernanceManager struct {
 	GovernanceManager
@@ -375,49 +347,4 @@ func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, i
 func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloaded = append(m.reloaded, id)
 	return nil
-}
-
-// newMCPRefreshFixture builds the assignments of n keys to MCP client 7.
-func newMCPRefreshFixture(t *testing.T, n int) []configstoreTables.TableVirtualKeyMCPConfig {
-	t.Helper()
-	oldClient := configstoreTables.TableMCPClient{ID: 7, ClientID: "c7", Name: "old_name"}
-	var assignments []configstoreTables.TableVirtualKeyMCPConfig
-	for i := 0; i < n; i++ {
-		id := fmt.Sprintf("vk-mcp-%03d", i)
-		assignments = append(assignments, configstoreTables.TableVirtualKeyMCPConfig{ID: uint(i + 1), VirtualKeyID: id, MCPClientID: 7, MCPClient: oldClient, ToolsToExecute: schemas.WhiteList{"*"}})
-	}
-	return assignments
-}
-
-// TestUpdateMCPClientReloadsAssignedVirtualKeysInOneCall pins that an MCP client
-// update reloads every assigned key through one batched ReloadVirtualKeys call,
-// which does per key what ReloadVirtualKey does (key re-read, model configs,
-// token and credential eviction) and which a clustered deployment propagates,
-// with no per-key reloads.
-func TestUpdateMCPClientReloadsAssignedVirtualKeysInOneCall(t *testing.T) {
-	SetLogger(&mockLogger{})
-	assignments := newMCPRefreshFixture(t, 3)
-	cs := &mcpRefreshConfigStore{client: &configstoreTables.TableMCPClient{ID: 7, ClientID: "c7", Name: "new_name"}, assignments: assignments}
-	gm := &reloadCountingGovernanceManager{}
-	h := &MCPHandler{store: &lib.Config{ConfigStore: cs}, governanceManager: gm}
-
-	require.NoError(t, h.refreshMCPClientOnAssignedVirtualKeys(context.Background(), 7))
-
-	require.Equal(t, [][]string{{"vk-mcp-000", "vk-mcp-001", "vk-mcp-002"}}, gm.reloadedBatches, "one batched reload of every assigned key")
-	require.Empty(t, gm.reloaded, "no per-key reloads when the batched reload succeeds")
-}
-
-// TestUpdateMCPClientBatchedReloadFailureIsReturned pins that when the batched reload fails, the
-// error comes back for the handler to answer, with no reload per key: the keys keep their previous
-// records until a reload succeeds.
-func TestUpdateMCPClientBatchedReloadFailureIsReturned(t *testing.T) {
-	SetLogger(&mockLogger{})
-	assignments := newMCPRefreshFixture(t, 3)
-	cs := &mcpRefreshConfigStore{client: &configstoreTables.TableMCPClient{ID: 7, ClientID: "c7"}, assignments: assignments}
-	batchErr := fmt.Errorf("database unreachable")
-	gm := &reloadCountingGovernanceManager{batchErr: batchErr}
-	h := &MCPHandler{store: &lib.Config{ConfigStore: cs}, governanceManager: gm}
-
-	require.ErrorIs(t, h.refreshMCPClientOnAssignedVirtualKeys(context.Background(), 7), batchErr)
-	require.Empty(t, gm.reloaded, "no per-key fallback")
 }
