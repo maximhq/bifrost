@@ -2982,7 +2982,7 @@ func metricLabels(t *testing.T, p *PrometheusPlugin, family string) []map[string
 
 // With the labels on, the guard blanks the key labels of a key the store lacks and leaves the
 // other labels alone. With them off, the lists no longer hold those labels and the provider-key
-// and team labels that sit at their old positions must come through untouched.
+// and complexity labels that sit at their old positions must come through untouched.
 func TestVirtualKeyGuardUsesFinalLabelIndexes(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("labels_enabled=%v", enabled), func(t *testing.T) {
@@ -2998,8 +2998,8 @@ func TestVirtualKeyGuardUsesFinalLabelIndexes(t *testing.T) {
 			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "name-missing")
 			requestCtx.SetValue(schemas.BifrostContextKeySelectedKeyID, "pk-1")
 			requestCtx.SetValue(schemas.BifrostContextKeySelectedKeyName, "provider-key")
-			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "team-1")
-			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, "team-name")
+			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceComplexityTier, "COMPLEX")
+			requestCtx.SetValue(schemas.BifrostContextKeyGovernanceComplexityMechanism, "semantic")
 			response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
 			response.PopulateExtraFields(schemas.ChatCompletionRequest, schemas.OpenAI, "mock", "mock")
 			if _, _, err := p.PostLLMHook(requestCtx, response, nil); err != nil {
@@ -3012,7 +3012,7 @@ func TestVirtualKeyGuardUsesFinalLabelIndexes(t *testing.T) {
 				t.Fatalf("series = %d, want 1", len(series))
 			}
 			got := series[0]
-			for label, want := range map[string]string{"selected_key_id": "pk-1", "selected_key_name": "provider-key", "team_id": "team-1", "team_name": "team-name"} {
+			for label, want := range map[string]string{"selected_key_id": "pk-1", "selected_key_name": "provider-key", "complexity_tier": "COMPLEX", "complexity_mechanism": "semantic"} {
 				if got[label] != want {
 					t.Errorf("%s = %q, want %q", label, got[label], want)
 				}
