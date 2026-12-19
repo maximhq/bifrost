@@ -1981,7 +1981,7 @@ func ResolveMCPOAuthReturnURL(returnURL string, allowlist []string) (string, err
 
 // IsMCPOAuthReturnPath reports whether a return_url is the root-relative form, a page on Bifrost itself.
 func IsMCPOAuthReturnPath(returnURL string) bool {
-	return strings.HasPrefix(returnURL, "/")
+	return strings.HasPrefix(returnURL, "/") && !strings.HasPrefix(returnURL, "//") && !strings.HasPrefix(returnURL, "/\\")
 }
 
 // mcpOAuthReturnPath checks a root-relative return_url: a dashboard path, written without
