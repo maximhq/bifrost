@@ -980,7 +980,8 @@
 			"accessTokenExpiry": "Ablauf des Access Tokens",
 			"discovery": "Erkennung",
 			"discoveryHelp": "Was Bifrost mit diesen Anmeldedaten auf einem Server mit Erkennung pro Aufrufer erkannt hat: seine Tools, Prompts und Ressourcen sowie wann. Noch nicht: Der Aufrufer hat sich seit der Anmeldung nicht verbunden, oder die Erkennung ist fehlgeschlagen; sie läuft bei seiner nächsten Verbindung. Geteilt: Der Server speichert eine Erkennung, die jeder Aufrufer nutzt. Ein Strich: Die Anmeldedaten erfordern zuerst eine Aktion, oder sie sind an eine Sitzung gebunden.",
-			"created": "Erstellt"
+			"created": "Erstellt",
+			"target": "MCP-Server oder Relay"
 		},
 		"discoveryCell": {
 			"shared": "Geteilt",
@@ -1115,8 +1116,12 @@
 			"fallbackThisServer": "dieser MCP-Server",
 			"signInRequiredTitle": "Zum Fortfahren anmelden",
 			"signInRequiredBody": "Für den Abschluss dieser Authentifizierung ist ein angemeldetes Bifrost-Konto erforderlich. Du wirst zur Anmeldung weitergeleitet – danach kommst du direkt hierher zurück, um fortzufahren.",
-			"signInRequiredAction": "Bei Bifrost anmelden"
-		}
+			"signInRequiredAction": "Bei Bifrost anmelden",
+			"relay": "Relay",
+			"relayHeadersSavedBody": "Bifrost hat Ihre Werte für {{name}} gespeichert. Sie können diesen Tab schließen und die ursprüngliche Anfrage wiederholen.",
+			"relaySupplyKeys": "Dieses Relay erfordert, dass Sie eigene API-Schlüssel / Tokens angeben. Die übermittelten Werte werden verschlüsselt gespeichert und nur zur Authentifizierung Ihrer eigenen Anfragen verwendet."
+		},
+		"relayBadge": "Relay"
 	},
 	"oauthGrants": {
 		"title": "OAuth-Freigaben",

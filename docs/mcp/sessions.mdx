@@ -9,7 +9,7 @@ icon: "table"
 
 <Info>The MCP Sessions UI is available in **Bifrost v1.5.0-prerelease2 and above** (initial release), with per-user-headers support added in **v1.5.4**.</Info>
 
-The **MCP Sessions** page is scoped to **per-user MCP authentications** — both **per-user OAuth tokens** and **per-user submitted headers**. Server-level [`headers`](./auth/headers) and [`oauth`](./auth/oauth) clients don't surface here; their credentials live on the MCP client config itself, not as per-caller rows. Per-user clients also hold one client-level **admin discovery credential** (used only to refresh the server's tool list) that deliberately never appears on this page; it is surfaced and repaired from the client sheet instead (see [Per-User OAuth](./auth/per-user-oauth#admin-discovery-credential) and [Per-User Headers](./auth/per-user-headers#admin-discovery-credential)).
+The **MCP Sessions** page is scoped to **per-user MCP authentications** — both **per-user OAuth tokens** and **per-user submitted headers**. It also lists the credentials of [relays with per-user credentials](/relays/per-user-credentials), marked with a **Relay** badge. Server-level [`headers`](./auth/headers) and [`oauth`](./auth/oauth) clients don't surface here; their credentials live on the MCP client config itself, not as per-caller rows. Per-user clients also hold one client-level **admin discovery credential** (used only to refresh the server's tool list) that deliberately never appears on this page; it is surfaced and repaired from the client sheet instead (see [Per-User OAuth](./auth/per-user-oauth#admin-discovery-credential) and [Per-User Headers](./auth/per-user-headers#admin-discovery-credential)).
 
 Each row represents one of:
 
@@ -28,7 +28,7 @@ The table is **scoped to the caller's identity**: a signed-in admin sees rows vi
 
 | Column           | Notes                                                                                                |
 | ---------------- | ---------------------------------------------------------------------------------------------------- |
-| **MCP Client**   | Server name; falls back to client ID if the server was renamed and not yet refreshed                |
+| **MCP server or relay** | Server name, falling back to the client ID if the server was renamed and not yet refreshed; or the relay name with a **Relay** badge |
 | **Type**         | `OAuth` (token row), `Headers` (header credential row), or `Pending` (in-flight flow row)            |
 | **Bound to**    | Identity column: user (with name when available), VK, or session ID                                  |
 | **Status**       | One of the per-surface statuses below                                                                |
@@ -114,7 +114,7 @@ Over the API: `POST /api/mcp/sessions/{id}/refresh`, which answers with the new 
 
 ### Start a sign-in
 
-A signed-in user can start their own sign-in to a per-user server before any tool call asks for one; on Enterprise with SSO, **Home → My access → MCP servers** does this from the dashboard. Over the API:
+A signed-in user can start their own sign-in to a per-user server before any tool call asks for one; on Enterprise with SSO, **Home → My access → MCP servers** does this from the dashboard. The same works for a [per-user relay](/relays/per-user-credentials): send `relay_name` in place of `mcp_client_id`, or use **Home → My access → Relays**. Over the API:
 
 ```bash
 curl -X POST http://localhost:8080/api/mcp/sessions/connect \
@@ -128,10 +128,10 @@ curl -X POST http://localhost:8080/api/mcp/sessions/connect \
 
 | Status | When |
 | ------ | ---- |
-| `400`  | `mcp_client_id` is missing, or `return_url` is not an allowed page |
+| `400`  | Neither `mcp_client_id` nor `relay_name` is sent, or `return_url` is not an allowed page |
 | `403`  | No signed-in user |
-| `404`  | The server does not exist, or the user cannot call it |
-| `409`  | The server is disabled, awaits admin verification, or does not take a caller's own credential (`per_user_oauth` or `per_user_headers`); or, for OAuth, another sign-in replaced this one while it was starting (try again) |
+| `404`  | The server or relay does not exist, or the user cannot call it (for a relay: none of its routes) |
+| `409`  | The server is disabled, awaits admin verification, or does not take a caller's own credential (`per_user_oauth` or `per_user_headers`); or, for OAuth, another sign-in replaced this one while it was starting (try again); or the relay is not `per_user_oauth` or `per_user_headers`, or has no registered OAuth client |
 | `503`  | The OAuth or per-user headers provider is not configured |
 
 The credential lands in this table like any other, bound to the user.

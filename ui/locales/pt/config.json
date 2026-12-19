@@ -1693,8 +1693,19 @@
 				"header": "Cabeçalho personalizado",
 				"query": "Parâmetro de consulta",
 				"basic": "Autenticação Basic",
-				"none": "Sem autenticação"
-			}
+				"none": "Sem autenticação",
+				"perUserOauth": "OAuth por usuário",
+				"perUserHeaders": "Cabeçalhos por usuário"
+			},
+			"perUserOauthInfo": "Cada usuário ou chave virtual entra no upstream uma vez com a própria conta. As chamadas levam o token dele como Authorization: Bearer; uma chamada sem login recebe 401 com um link para entrar.",
+			"perUserHeadersInfo": "Cada usuário ou chave virtual envia uma vez os próprios valores para os cabeçalhos abaixo. As chamadas levam esses valores; uma chamada sem eles recebe 401 com um link para enviá-los.",
+			"oauthClientTitle": "Cliente OAuth",
+			"oauthClientNew": "O Bifrost registra este cliente OAuth ao salvar. Os campos deixados em branco são descobertos a partir da URL base do relay.",
+			"oauthClientRegistered": "Este relay tem um cliente OAuth registrado. Deixe os campos em branco para mantê-lo.",
+			"oauthClientReplaceWarning": "Salvar registra um novo cliente OAuth a partir destes campos. Todos os usuários e chaves virtuais precisarão entrar novamente.",
+			"perUserHeaderKeysLabel": "Nomes de cabeçalho",
+			"perUserHeaderKeysInfo": "Os cabeçalhos que cada usuário ou chave virtual fornece, separados por vírgulas, por exemplo X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Adicionar um nome de cabeçalho, ou mudar para outro tipo de autenticação, pede a todos que já enviaram valores que os enviem novamente."
 		},
 		"endpointConfig": {
 			"tabs": {

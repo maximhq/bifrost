@@ -42,6 +42,11 @@ export interface MCPSessionDiscovery {
 	resource_count: number;
 }
 
+// RelaySummary names the relay a credential or flow row is held for, in place of mcp_client.
+export interface RelaySummary {
+	name: string;
+}
+
 export interface VirtualKeySummary {
 	id: string;
 	name: string;
@@ -68,6 +73,7 @@ export interface MCPSessionRow {
 	user?: UserSummary | null;
 	virtual_key?: VirtualKeySummary | null;
 	mcp_client?: MCPClientSummary | null;
+	relay?: RelaySummary | null;
 	session_id?: string | null;
 	status: MCPSessionStatus;
 	expires_at?: string | null;
@@ -162,6 +168,7 @@ export interface MCPFlowDetail {
 	flow_mode: AuthMode;
 	status: "pending" | "authorized" | "failed" | "expired";
 	mcp_client?: MCPClientSummary | null;
+	relay?: RelaySummary | null;
 	oauth_config_id: string;
 	user_id?: string | null;
 	user?: UserSummary | null;
@@ -182,8 +189,10 @@ export interface MCPFlowStartResponse {
 /** @deprecated Send the dashboard page as a `return_url` path instead. */
 export type MCPSessionConnectOrigin = "home";
 
+// Names exactly one of mcp_client_id and relay_name: the MCP client, or the per-user relay, to connect.
 export interface MCPSessionConnectRequest {
-	mcp_client_id: string;
+	mcp_client_id?: string;
+	relay_name?: string;
 	/** @deprecated Use `return_url`. */
 	origin?: MCPSessionConnectOrigin;
 	// Where the OAuth callback returns to, with status and error appended: a /workspace/ path, or an allowlisted URL.

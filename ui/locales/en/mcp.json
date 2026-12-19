@@ -980,7 +980,8 @@
 			"accessTokenExpiry": "Access token expiry",
 			"discovery": "Discovery",
 			"discoveryHelp": "What Bifrost discovered with this credential on a server with Per-Caller Discovery on: its tools, prompts and resources, and when. Not yet: the caller has not connected since signing in, or discovery failed; it runs on their next connect. Shared: the server keeps one discovery that every caller uses. A dash: the credential needs action first, or it is session-bound.",
-			"created": "Created"
+			"created": "Created",
+			"target": "MCP server or relay"
 		},
 		"discoveryCell": {
 			"shared": "Shared",
@@ -1115,8 +1116,12 @@
 			"fallbackThisServer": "this MCP server",
 			"signInRequiredTitle": "Sign in to continue",
 			"signInRequiredBody": "Completing this authentication needs a signed-in Bifrost account. Taking you to sign in — you'll come straight back here to finish.",
-			"signInRequiredAction": "Sign in to Bifrost"
-		}
+			"signInRequiredAction": "Sign in to Bifrost",
+			"relay": "Relay",
+			"relayHeadersSavedBody": "Bifrost stored your values for {{name}}. You can close this tab and retry the original request.",
+			"relaySupplyKeys": "This relay requires you to supply your own API keys / tokens. The values you submit are stored encrypted and only used to authenticate your own requests."
+		},
+		"relayBadge": "Relay"
 	},
 	"oauthGrants": {
 		"title": "OAuth Grants",

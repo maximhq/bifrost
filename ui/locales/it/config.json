@@ -1693,8 +1693,19 @@
 				"header": "Header personalizzato",
 				"query": "Parametro di query",
 				"basic": "Autenticazione Basic",
-				"none": "Nessuna autenticazione"
-			}
+				"none": "Nessuna autenticazione",
+				"perUserOauth": "OAuth per utente",
+				"perUserHeaders": "Header per utente"
+			},
+			"perUserOauthInfo": "Ogni utente o chiave virtuale accede una volta all'upstream con il proprio account. Le chiamate portano il suo token come Authorization: Bearer; una chiamata senza accesso riceve un 401 con un link per accedere.",
+			"perUserHeadersInfo": "Ogni utente o chiave virtuale invia una volta i propri valori per gli header qui sotto. Le chiamate portano i suoi valori; una chiamata senza valori riceve un 401 con un link per inviarli.",
+			"oauthClientTitle": "Client OAuth",
+			"oauthClientNew": "Bifrost registra questo client OAuth al salvataggio. I campi lasciati vuoti vengono rilevati dall'URL di base del relay.",
+			"oauthClientRegistered": "Questo relay ha un client OAuth registrato. Lascia i campi vuoti per mantenerlo.",
+			"oauthClientReplaceWarning": "Il salvataggio registra un nuovo client OAuth da questi campi. Ogni utente e chiave virtuale dovrà accedere di nuovo.",
+			"perUserHeaderKeysLabel": "Nomi degli header",
+			"perUserHeaderKeysInfo": "Gli header che ogni utente o chiave virtuale fornisce, separati da virgole, ad es. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Aggiungere un nome di header, o passare a un altro tipo di autenticazione, chiede a chi ha già inviato valori di inviarli di nuovo."
 		},
 		"endpointConfig": {
 			"tabs": {

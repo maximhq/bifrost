@@ -2076,6 +2076,13 @@ MCPClientSummary:
         discovery on this client; absent when the client keeps one discovery
         every caller shares.
 
+MCPRelaySummary:
+  type: object
+  description: The relay a session row or flow is held for, in place of mcp_client.
+  properties:
+    name:
+      type: string
+
 MCPVirtualKeySummary:
   type: object
   description: Minimal virtual-key view embedded in session rows.
@@ -2145,6 +2152,10 @@ MCPSessionRow:
     mcp_client:
       $ref: '#/MCPClientSummary'
       nullable: true
+    relay:
+      allOf:
+        - $ref: '#/MCPRelaySummary'
+      description: Set on a row held for a per-user relay, which has no mcp_client.
     session_id:
       type: string
       nullable: true
@@ -2283,12 +2294,14 @@ MCPSessionReauthResponse:
 
 MCPSessionConnectRequest:
   type: object
-  description: Body of POST /api/mcp/sessions/connect.
-  required: [mcp_client_id]
+  description: Body of POST /api/mcp/sessions/connect. Send exactly one of mcp_client_id and relay_name.
   properties:
     mcp_client_id:
       type: string
       description: The MCP server to connect to
+    relay_name:
+      type: string
+      description: The per-user relay to connect to
     origin:
       type: string
       enum: [home]
@@ -2383,6 +2396,10 @@ MCPHeadersFlowDetail:
     mcp_client:
       $ref: '#/MCPClientSummary'
       nullable: true
+    relay:
+      allOf:
+        - $ref: '#/MCPRelaySummary'
+      description: Set on a row held for a per-user relay, which has no mcp_client.
     user_id:
       type: string
       nullable: true

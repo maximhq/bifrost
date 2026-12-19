@@ -248,6 +248,132 @@ test.describe("Relays", () => {
     await expect(page.page.getByTestId("relay-header-name")).toHaveValue("X-Edited-Key");
   });
 
+  test("creates a per-user headers relay that holds no credential, and warns that a new header name asks for values again", async ({
+    relaysPage: page,
+    request,
+  }) => {
+    const name = `e2e-pte-puh-${Date.now()}`;
+    created.push(name);
+    await page.goto();
+    await page.openCreate();
+    await page.page.getByTestId("relay-name").fill(name);
+    await page.page.getByTestId("relay-new-base-url").fill("https://api.example.com");
+    await page.selectAuthType("Per-user headers");
+    await expect(page.page.getByTestId("relay-credential")).toHaveCount(0);
+    await page.page.getByTestId("relay-per-user-header-keys").fill("X-User-Key, X-Tenant");
+    await page.submitCreate(name);
+
+    const relay = await getRelay(request, name);
+    expect(relay.auth.type).toBe("per_user_headers");
+    expect(relay.auth.per_user_header_keys).toEqual(["X-User-Key", "X-Tenant"]);
+    expect(relay.credential?.value).toBeUndefined();
+
+    await page.select(name);
+    await expect(page.page.getByTestId("relay-detail-auth")).toContainText("Per-user headers");
+    await expect(page.page.getByTestId("relay-detail-auth")).toContainText("X-User-Key, X-Tenant");
+    await page.openConfigTab("authentication");
+    await expect(page.page.getByTestId("relay-per-user-header-keys")).toHaveValue("X-User-Key, X-Tenant");
+    await expect(page.page.getByTestId("relay-per-user-header-keys-warning")).toBeVisible();
+    await expect(page.saveButton("authentication")).toBeDisabled();
+  });
+
+  test("refuses a per-user headers relay with no header names or an invalid one", async ({ relaysPage: page }) => {
+    const name = `e2e-pte-puh-bad-${Date.now()}`;
+    await page.goto();
+    await page.openCreate();
+    await page.page.getByTestId("relay-name").fill(name);
+    await page.page.getByTestId("relay-new-base-url").fill("https://api.example.com");
+    await page.selectAuthType("Per-user headers");
+    await page.page.getByTestId("relay-create").click();
+    await expect(page.addSheet).toContainText("Declare at least one header name users must supply");
+    await page.page.getByTestId("relay-per-user-header-keys").fill("X User");
+    await expect(page.addSheet).toContainText("X User is not a valid header name");
+    await expect(page.addSheet).toBeVisible();
+  });
+
+  test("creates a per-user OAuth relay that registers its OAuth client on save, and warns before replacing it", async ({
+    relaysPage: page,
+    request,
+  }) => {
+    const name = `e2e-pte-puo-${Date.now()}`;
+    created.push(name);
+    await page.goto();
+    await page.openCreate();
+    await page.page.getByTestId("relay-name").fill(name);
+    await page.page.getByTestId("relay-new-base-url").fill("https://api.example.com");
+    await page.selectAuthType("Per-user OAuth");
+    await expect(page.page.getByTestId("relay-credential")).toHaveCount(0);
+    await expect(page.page.getByTestId("relay-per-user-oauth-fields")).toBeVisible();
+    // Endpoints given by hand, so the save needs neither discovery nor dynamic registration.
+    await page.page.getByTestId("relay-oauth-client-id").fill("e2e-relay-client");
+    await page.page.getByTestId("relay-oauth-authorize-url").fill("https://auth.example.com/authorize");
+    await page.page.getByTestId("relay-oauth-token-url").fill("https://auth.example.com/token");
+    await page.page.getByTestId("relay-oauth-scopes").fill("read, write");
+    await page.submitCreate(name);
+
+    const relay = await getRelay(request, name);
+    expect(relay.auth.type).toBe("per_user_oauth");
+    expect(relay.auth.oauth_config_id).toBeTruthy();
+    // The OAuth client block is write-only.
+    expect(relay.auth.oauth_config).toBeUndefined();
+    expect(relay.credential?.value).toBeUndefined();
+
+    await page.select(name);
+    await expect(page.page.getByTestId("relay-detail-auth")).toContainText("Per-user OAuth");
+    await page.openConfigTab("authentication");
+    await expect(page.page.getByTestId("relay-oauth-client-id")).toHaveValue("");
+    await expect(page.page.getByTestId("relay-oauth-client-replace-warning")).toHaveCount(0);
+    await expect(page.saveButton("authentication")).toBeDisabled();
+    await page.page.getByTestId("relay-oauth-client-id").fill("e2e-relay-client-2");
+    await expect(page.page.getByTestId("relay-oauth-client-replace-warning")).toBeVisible();
+  });
+
+  test("a key's own header values for a relay are submitted on the link its 401 names, and listed as a relay session", async ({
+    page,
+    request,
+  }) => {
+    const stamp = Date.now();
+    const relayName = `e2e-pte-puh-flow-${stamp}`;
+    created.push(relayName);
+    const relayRes = await request.post(API, {
+      data: {
+        name: relayName,
+        base_url: "https://api.example.com",
+        skip_route_check: true,
+        auth: { type: "per_user_headers", per_user_header_keys: ["X-User-Key"] },
+      },
+    });
+    expect(relayRes.status(), await relayRes.text()).toBe(201);
+    const vkRes = await request.post(VK_API, {
+      data: { name: `e2e-pte-puh-key-${stamp}`, is_active: true, relay_configs: [{ relay_name: relayName, routes: ["*"] }] },
+    });
+    expect(vkRes.ok(), await vkRes.text()).toBeTruthy();
+    const vk = (await vkRes.json()).virtual_key;
+    createdVkIds.push(vk.id);
+
+    // A call without values is refused before anything goes upstream, naming the page to submit them on.
+    const call = await request.post(`/relay/${relayName}/v1/search`, { headers: { "x-bf-vk": vk.value }, data: { q: "x" } });
+    expect(call.status(), await call.text()).toBe(401);
+    const refusal = (await call.json()) as { extra_fields?: { relay_auth_required?: { kind: string; relay_name: string; submit_url: string } } };
+    const required = refusal.extra_fields?.relay_auth_required;
+    expect(required?.kind).toBe("headers");
+    expect(required?.relay_name).toBe(relayName);
+    const submit = new URL(required?.submit_url ?? "");
+
+    await page.goto(`${submit.pathname}${submit.search}${submit.hash}`);
+    await expect(page.getByTestId("mcp-auth-relay-name")).toHaveText(relayName);
+    await expect(page.getByText("This relay requires you to supply your own API keys")).toBeVisible();
+    await page.getByTestId("mcp-headers-submit-input-x-user-key").fill("user-key-1");
+    await page.getByTestId("mcp-headers-submit-submit-btn").click();
+    await expect(page.getByRole("heading", { name: "Headers saved" })).toBeVisible();
+    await expect(page.getByText(`Bifrost stored your values for ${relayName}.`)).toBeVisible();
+
+    await page.goto("/workspace/mcp-sessions");
+    const relayRows = page.locator('[data-testid^="mcp-session-relay-"]').filter({ hasText: relayName });
+    await expect(relayRows.first()).toBeVisible({ timeout: 10000 });
+    await expect(relayRows.first()).toContainText("Relay");
+  });
+
   // ---------------------------------------------------------------------------------------------
   // Routes
   // ---------------------------------------------------------------------------------------------

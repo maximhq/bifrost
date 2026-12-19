@@ -87,8 +87,10 @@ export interface SessionDiscoveryCell {
  * caller's next connect, and one that needs action had it deleted with it.
  */
 export function sessionDiscoveryCell(
-	row: Pick<MCPSessionRow, "kind" | "auth_mode" | "status" | "mcp_client" | "discovery">,
+	row: Pick<MCPSessionRow, "kind" | "auth_mode" | "status" | "mcp_client" | "relay" | "discovery">,
 ): SessionDiscoveryCell {
+	// A relay has no tools to discover.
+	if (row.relay) return { text: "-", muted: true };
 	if (!row.mcp_client?.per_user_discovery) {
 		return { text: i18n.t("sessions.discoveryCell.shared", { ns: "mcp" }), muted: true };
 	}

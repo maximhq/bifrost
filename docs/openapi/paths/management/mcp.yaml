@@ -1165,12 +1165,13 @@ sessions:
 
 session-connect:
   post:
-    summary: Connect your own credential to an MCP server
+    summary: Connect your own credential to an MCP server or relay
     description: |
-      Starts the signed-in user's own sign-in to an MCP server they can reach:
-      the first one, or a fresh one in place of a pending, expired or rejected
-      credential. The credential is keyed to the user, so it serves their calls
-      through their own keys and sign-in.
+      Starts the signed-in user's own sign-in to an MCP server or a per-user
+      relay they can reach: the first one, or a fresh one in place of a pending,
+      expired or rejected credential. The credential is keyed to the user, so it
+      serves their calls through their own keys and sign-in. Send
+      `mcp_client_id` for an MCP server or `relay_name` for a relay.
 
       - **`per_user_oauth`**: starts the user's OAuth flow for the server, or
         reuses their pending one, and returns the provider's authorize URL for
@@ -1186,6 +1187,9 @@ session-connect:
       answers 404, as if it did not exist. Only an enabled server that is not
       awaiting admin verification and takes a caller's own credential
       (`per_user_oauth` or `per_user_headers`) can be connected (409 otherwise).
+      A relay answers 404 when the user may call none of its routes, and 409
+      when it is not `per_user_oauth` or `per_user_headers` or has no
+      registered OAuth client.
     operationId: connectMcpSession
     x-mint:
       content: |
@@ -1214,7 +1218,7 @@ session-connect:
             schema:
               $ref: '../../schemas/management/mcp.yaml#/MCPSessionConnectResponse'
       '400':
-        description: Missing mcp_client_id, malformed body, or an unknown origin
+        description: Neither mcp_client_id nor relay_name, malformed body, or an unknown origin
         content:
           application/json:
             schema:
@@ -1228,7 +1232,7 @@ session-connect:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '404':
-        description: The server does not exist or the user cannot reach it
+        description: The server or relay does not exist or the user cannot reach it
         content:
           application/json:
             schema:

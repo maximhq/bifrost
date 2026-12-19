@@ -980,7 +980,8 @@
 			"accessTokenExpiry": "访问令牌过期",
 			"discovery": "发现",
 			"discoveryHelp": "在启用了按调用方发现的服务器上，Bifrost 使用此凭证发现的内容：其工具、提示词和资源，以及发现时间。尚未：调用方登录后尚未连接，或发现失败；将在其下次连接时运行。共享：服务器保留一份所有调用方共用的发现结果。短横线：凭证需要先处理，或已绑定到会话。",
-			"created": "创建时间"
+			"created": "创建时间",
+			"target": "MCP 服务器或中继"
 		},
 		"discoveryCell": {
 			"shared": "共享",
@@ -1115,8 +1116,12 @@
 			"fallbackThisServer": "此 MCP 服务器",
 			"signInRequiredTitle": "登录后继续",
 			"signInRequiredBody": "完成此身份验证需要登录 Bifrost 账户。正在带你前往登录页，完成后会返回此处继续。",
-			"signInRequiredAction": "登录 Bifrost"
-		}
+			"signInRequiredAction": "登录 Bifrost",
+			"relay": "中继",
+			"relayHeadersSavedBody": "Bifrost 已保存你为 {{name}} 提交的值。你可以关闭此标签页并重试原始请求。",
+			"relaySupplyKeys": "此中继需要你提供自己的 API 密钥 / 令牌。提交的值会加密存储，仅用于验证你自己的请求。"
+		},
+		"relayBadge": "中继"
 	},
 	"oauthGrants": {
 		"title": "OAuth 授权",

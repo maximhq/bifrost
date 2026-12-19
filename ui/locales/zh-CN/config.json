@@ -1691,8 +1691,19 @@
 				"header": "自定义请求头",
 				"query": "查询参数",
 				"basic": "Basic 认证",
-				"none": "无认证"
-			}
+				"none": "无认证",
+				"perUserOauth": "按用户 OAuth",
+				"perUserHeaders": "按用户请求头"
+			},
+			"perUserOauthInfo": "每个用户或虚拟密钥使用自己的账号登录上游一次。调用会以 Authorization: Bearer 携带其令牌；未登录的调用会返回 401 及登录链接。",
+			"perUserHeadersInfo": "每个用户或虚拟密钥为下方的请求头提交一次自己的值。调用会携带这些值；没有值的调用会返回 401 及提交链接。",
+			"oauthClientTitle": "OAuth 客户端",
+			"oauthClientNew": "保存时 Bifrost 会注册此 OAuth 客户端。留空的字段将从中继的基础 URL 自动发现。",
+			"oauthClientRegistered": "此中继已有注册的 OAuth 客户端。保持字段为空即可保留它。",
+			"oauthClientReplaceWarning": "保存后会根据这些字段注册新的 OAuth 客户端。所有用户和虚拟密钥都需要重新登录。",
+			"perUserHeaderKeysLabel": "请求头名称",
+			"perUserHeaderKeysInfo": "每个用户或虚拟密钥需提供的请求头，以逗号分隔，例如 X-API-Key, X-Tenant-ID。",
+			"perUserHeaderKeysChangeWarning": "添加请求头名称或切换到其他认证类型后，已提交值的所有人都需要重新提交。"
 		},
 		"endpointConfig": {
 			"tabs": {

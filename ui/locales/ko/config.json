@@ -1720,8 +1720,19 @@
 				"header": "사용자 지정 헤더",
 				"query": "쿼리 매개변수",
 				"basic": "Basic 인증",
-				"none": "인증 없음"
-			}
+				"none": "인증 없음",
+				"perUserOauth": "사용자별 OAuth",
+				"perUserHeaders": "사용자별 헤더"
+			},
+			"perUserOauthInfo": "각 사용자 또는 가상 키는 자신의 계정으로 업스트림에 한 번 로그인합니다. 호출에는 해당 토큰이 Authorization: Bearer로 포함되며, 로그인하지 않은 호출에는 로그인 링크와 함께 401이 반환됩니다.",
+			"perUserHeadersInfo": "각 사용자 또는 가상 키는 아래 헤더에 대한 자신의 값을 한 번 제출합니다. 호출에는 해당 값이 포함되며, 값이 없는 호출에는 제출 링크와 함께 401이 반환됩니다.",
+			"oauthClientTitle": "OAuth 클라이언트",
+			"oauthClientNew": "저장하면 Bifrost가 이 OAuth 클라이언트를 등록합니다. 비워 둔 필드는 릴레이의 기본 URL에서 검색됩니다.",
+			"oauthClientRegistered": "이 릴레이에는 등록된 OAuth 클라이언트가 있습니다. 유지하려면 필드를 비워 두세요.",
+			"oauthClientReplaceWarning": "저장하면 이 필드로 새 OAuth 클라이언트가 등록됩니다. 모든 사용자와 가상 키가 다시 로그인해야 합니다.",
+			"perUserHeaderKeysLabel": "헤더 이름",
+			"perUserHeaderKeysInfo": "각 사용자 또는 가상 키가 제공하는 헤더(쉼표로 구분). 예: X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "헤더 이름을 추가하거나 다른 인증 유형으로 전환하면 이미 값을 제출한 모든 사람에게 다시 제출하도록 요청합니다."
 		},
 		"endpointConfig": {
 			"tabs": {

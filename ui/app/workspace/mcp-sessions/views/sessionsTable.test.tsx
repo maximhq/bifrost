@@ -13,6 +13,11 @@ vi.mock("@/lib/store", () => ({
 
 vi.mock("@/components/pageTitle", () => ({ default: () => null }));
 
+vi.mock("@enterprise/lib", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@enterprise/lib")>()),
+	useRbac: () => true,
+}));
+
 function renderTable({
 	sessions = [],
 	isFetching = false,
@@ -77,5 +82,23 @@ describe.each(["en", "zh-CN"])("MCP session refresh in %s", (locale) => {
 		expect(html).toContain("Example MCP Server");
 		expect(html).not.toContain('role="status"');
 		expect(html).toContain(locale === "en" ? "Page 1 of 1" : "第 1 页，共 1 页");
+	});
+
+	it("names the relay a relay row is held for, marked as a relay", async () => {
+		await i18n.changeLanguage(locale);
+		const row = {
+			id: "relay-row-1",
+			kind: "token",
+			auth_kind: "oauth",
+			auth_mode: "vk",
+			status: "active",
+			created_at: "2026-09-01T12:00:00Z",
+			virtual_key: { id: "vk-1", name: "ci-key" },
+			relay: { name: "crm-api" },
+		} as MCPSessionRow;
+		const html = renderTable({ sessions: [row] });
+		expect(html).toContain('data-testid="mcp-session-relay-relay-row-1"');
+		expect(html).toContain("crm-api");
+		expect(html).toContain(i18n.t("sessions.relayBadge", { ns: "mcp" }));
 	});
 });
