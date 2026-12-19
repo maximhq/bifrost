@@ -1,6 +1,6 @@
 //go:build !tinygo && !wasm
 
-package starlark
+package codemode
 
 import (
 	"context"
@@ -8,14 +8,13 @@ import (
 	"strings"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
-	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // createListToolFilesTool creates the listToolFiles tool definition for code mode.
 // This tool lists the virtual stub files of the connected MCP servers in the profile's
 // language; the description follows the configured CodeModeBindingLevel.
-func (s *StarlarkCodeMode) createListToolFilesTool(texts codemode.ToolTexts) schemas.ChatTool {
+func (s *Host) createListToolFilesTool(texts ToolTexts) schemas.ChatTool {
 	description := texts.ListToolFiles
 
 	return schemas.ChatTool{
@@ -34,7 +33,7 @@ func (s *StarlarkCodeMode) createListToolFilesTool(texts codemode.ToolTexts) sch
 
 // handleListToolFiles handles the listToolFiles tool call.
 // It builds a tree structure listing all virtual stub files available for code mode clients.
-func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+func (s *Host) handleListToolFiles(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
 	profile := s.engine.Profile()
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
@@ -112,7 +111,7 @@ const (
 
 // buildListToolFilesResponse renders the listing: a commented header in profile's language, then
 // the file tree.
-func buildListToolFilesResponse(profile *codemode.Profile, files []string, bindingLevel schemas.CodeModeBindingLevel, serversWithInstructions []string) string {
+func buildListToolFilesResponse(profile *Profile, files []string, bindingLevel schemas.CodeModeBindingLevel, serversWithInstructions []string) string {
 	tree := buildVFSTree(files)
 	if tree == "" {
 		return ""

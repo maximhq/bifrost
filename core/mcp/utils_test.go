@@ -297,7 +297,7 @@ func TestConvertMCPToolToBifrostSchema_PreservesRootComposition(t *testing.T) {
 
 // TestCanAutoExecuteTool covers the allow-list check that is now the sole enforcement
 // point for whether Code Mode may run a tool without human approval (see the call site
-// in codemode/starlark/executecode.go's callMCPTool). A tool must be on BOTH
+// in codemode/executecode.go's callMCPTool). A tool must be on BOTH
 // ToolsToExecute (executable at all) AND ToolsToAutoExecute (exempt from approval) -
 // missing from either denies auto-execute.
 func TestCanAutoExecuteTool(t *testing.T) {

@@ -1,6 +1,6 @@
 //go:build !tinygo && !wasm
 
-package starlark
+package codemode_test
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"time"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
+	starlarkcm "github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -27,7 +29,7 @@ func TestCreateToolResponseMessageMarksError(t *testing.T) {
 		},
 	}
 
-	failed := createToolResponseMessage(toolCall, "No server found matching 'missing'", true)
+	failed := codemode.CreateToolResponseMessage(toolCall, "No server found matching 'missing'", true)
 	if failed.ChatToolMessage == nil {
 		t.Fatal("expected ChatToolMessage to be attached")
 	}
@@ -35,7 +37,7 @@ func TestCreateToolResponseMessageMarksError(t *testing.T) {
 		t.Fatal("a CodeMode failure must set IsError true")
 	}
 
-	ok := createToolResponseMessage(toolCall, "def read_file(path: str) -> str", false)
+	ok := codemode.CreateToolResponseMessage(toolCall, "def read_file(path: str) -> str", false)
 	if ok.ChatToolMessage == nil {
 		t.Fatal("expected ChatToolMessage to be attached")
 	}
@@ -45,8 +47,8 @@ func TestCreateToolResponseMessageMarksError(t *testing.T) {
 }
 
 func TestHandleExecuteToolCodeBudgetResults(t *testing.T) {
-	mode := NewStarlarkCodeMode(nil, nil)
-	mode.clientManager = &testClientManager{}
+	mode := starlarkcm.NewStarlarkCodeMode(nil, nil)
+	mode.SetClientManagerForTest(&testClientManager{})
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	for _, tc := range []struct {
 		code, message string
@@ -65,7 +67,7 @@ func TestHandleExecuteToolCodeBudgetResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		call := schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("budget"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(args)}}
-		msg, err := mode.handleExecuteToolCode(ctx, call)
+		msg, err := mode.HandleExecuteToolCode(ctx, call)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,11 +88,11 @@ func TestHandleExecuteToolCodeBudgetResults(t *testing.T) {
 // result.Errors, and that is a tool failure: without the marker the provider receives
 // the traceback as an ordinary tool result and the model reads it as a real answer.
 func TestHandleExecuteToolCodeMarksSandboxErrors(t *testing.T) {
-	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{
+	mode := starlarkcm.NewStarlarkCodeMode(&codemcp.CodeModeConfig{
 		BindingLevel:         schemas.CodeModeBindingLevelTool,
 		ToolExecutionTimeout: time.Second,
 	}, nil)
-	mode.clientManager = &testClientManager{}
+	mode.SetClientManagerForTest(&testClientManager{})
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	id := "call_err"
@@ -104,7 +106,7 @@ func TestHandleExecuteToolCodeMarksSandboxErrors(t *testing.T) {
 		},
 	}
 
-	msg, err := mode.handleExecuteToolCode(ctx, toolCall)
+	msg, err := mode.HandleExecuteToolCode(ctx, toolCall)
 	if err != nil {
 		t.Fatalf("handleExecuteToolCode returned a transport error: %v", err)
 	}

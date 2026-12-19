@@ -1,6 +1,6 @@
 //go:build !tinygo && !wasm
 
-package starlark
+package codemode
 
 import (
 	"context"
@@ -13,23 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
-	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
-)
-
-// The execution types are shared by every code mode language; these names keep the ones this
-// package has always exported.
-type (
-	ExecutionResult      = codemode.Result
-	ExecutionError       = codemode.ExecutionError
-	ExecutionErrorType   = codemode.ExecutionErrorType
-	ExecutionEnvironment = codemode.ExecutionEnvironment
-)
-
-const (
-	ExecutionErrorTypeCompile = codemode.ExecutionErrorTypeCompile
-	ExecutionErrorTypeSyntax  = codemode.ExecutionErrorTypeSyntax
-	ExecutionErrorTypeRuntime = codemode.ExecutionErrorTypeRuntime
 )
 
 // Media stays out of script values; only a bounded set rides on the gateway reply.
@@ -180,7 +164,7 @@ func attachedMediaLine(media []mcp.Content) string {
 
 // createExecuteToolCodeTool creates the executeToolCode tool definition for code mode.
 // This tool runs code in the profile's language in a sandbox with access to MCP server tools.
-func (s *StarlarkCodeMode) createExecuteToolCodeTool(texts codemode.ToolTexts) schemas.ChatTool {
+func (s *Host) createExecuteToolCodeTool(texts ToolTexts) schemas.ChatTool {
 	executeToolCodeProps := schemas.NewOrderedMapFromPairs(
 		schemas.KV("code", map[string]interface{}{
 			"type":        "string",
@@ -203,7 +187,7 @@ func (s *StarlarkCodeMode) createExecuteToolCodeTool(texts codemode.ToolTexts) s
 }
 
 // handleExecuteToolCode handles the executeToolCode tool call.
-func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+func (s *Host) handleExecuteToolCode(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
 	toolName := "unknown"
 	if toolCall.Function.Name != nil {
 		toolName = *toolCall.Function.Name
@@ -311,15 +295,15 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 	return message, nil
 }
 
-// executeCode executes Python (Starlark) code in a sandboxed interpreter with MCP tool bindings.
-func (s *StarlarkCodeMode) executeCode(ctx *schemas.BifrostContext, code string) ExecutionResult {
+// executeCode runs code with the engine, with the caller's MCP tools bound.
+func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	limits := s.getLimits()
 	if len(code) > limits.MaxSourceBytes {
-		return codemode.Failure("code exceeds source limit")
+		return Failure("code exceeds source limit")
 	}
 	code = strings.TrimSpace(code)
 	if code == "" {
-		return ExecutionResult{Logs: []string{}, Environment: ExecutionEnvironment{ServerKeys: []string{}}}
+		return Result{Logs: []string{}, Environment: ExecutionEnvironment{ServerKeys: []string{}}}
 	}
 	bindings := map[string][]string{}
 	for clientName, tools := range s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx)) {
@@ -343,7 +327,7 @@ func (s *StarlarkCodeMode) executeCode(ctx *schemas.BifrostContext, code string)
 	if gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool); gateway {
 		media = &mediaCollector{}
 	}
-	result := s.engine.Run(timeoutCtx, codemode.Run{Source: code, Limits: limits, Bindings: bindings, Call: func(callCtx context.Context, call codemode.ToolCall) (interface{}, error) {
+	result := s.engine.Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
 		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, limits, media, func() { failedCalls++ })
 	}})
 	result.FailedToolCalls = failedCalls
@@ -373,7 +357,7 @@ func completionLine(failedCalls int) string {
 // budget. media, when set, collects the result's image/audio blocks for the gateway reply.
 // onToolError is called when the tool answers with an error result that is handed to the
 // script rather than raised.
-func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, call codemode.ToolCall, limits schemas.MCPCodeModeLimits, media *mediaCollector, onToolError func()) (interface{}, error) {
+func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, limits schemas.MCPCodeModeLimits, media *mediaCollector, onToolError func()) (interface{}, error) {
 	clientName, toolName, args, appendLog := call.Server, call.Tool, call.Args, call.Log
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
@@ -657,7 +641,7 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, call codemod
 			}
 			appendLog(fmt.Sprintf("[TOOL] %s.%s returned an error: %s", clientName, logToolName, truncateDiagnostic(message)))
 			onToolError()
-			return codemode.ToolError{Message: message}, nil
+			return ToolError{Message: message}, nil
 		}
 		// A successful result goes to the script, not the model: the model sees only what
 		// the script prints or returns. The payload itself is in the MCP tool log.
@@ -702,7 +686,7 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, call codemod
 // failed with callErr, within what is left of toolCtx. It returns the retried call's response,
 // nil when nothing was recovered, and whether recovery ran out of the call's budget. Kept out
 // of callMCPTool so the retry closure, and what it captures, is only built after a failure.
-func (s *StarlarkCodeMode) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
+func (s *Host) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
 	var retryResponse *mcp.CallToolResult
 	recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
 	recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, toolName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client, retryTool *schemas.ChatTool) error {
@@ -724,7 +708,7 @@ func (s *StarlarkCodeMode) recoverFailedToolCall(toolCtx context.Context, client
 // over the run's value limit is refused, and the rest is charged to the run through charge, which
 // the engine supplies (nil charges nothing). The subsequent conversion accounts for the script's
 // values. MCP transports retain their own wire limits.
-func chargeToolResult(limits schemas.MCPCodeModeLimits, charge codemode.Budget, size int) error {
+func chargeToolResult(limits schemas.MCPCodeModeLimits, charge Budget, size int) error {
 	if size < 0 || size > limits.MaxValueBytes {
 		return fmt.Errorf("code mode tool result exceeds size limit")
 	}
