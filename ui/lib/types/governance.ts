@@ -41,6 +41,7 @@ export interface RateLimit {
 	token_reset_duration?: string; // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
 	token_current_usage: number; // Current token usage
 	token_last_reset: string; // ISO timestamp
+	exclude_cached_read_tokens?: boolean; // Leave prompt cache reads out of the token count
 	// Flexible request limits
 	request_max_limit?: number; // Maximum requests allowed
 	request_reset_duration?: string; // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
@@ -359,6 +360,7 @@ export interface UpdateBudgetRequest {
 export interface CreateRateLimitRequest {
 	token_max_limit?: number; // Maximum tokens allowed
 	token_reset_duration?: string; // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
+	exclude_cached_read_tokens?: boolean; // Leave prompt cache reads out of the token count (default false)
 	request_max_limit?: number; // Maximum requests allowed
 	request_reset_duration?: string; // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
 }
@@ -366,6 +368,7 @@ export interface CreateRateLimitRequest {
 export interface UpdateRateLimitRequest {
 	token_max_limit?: number | null; // Maximum tokens allowed (null to clear)
 	token_reset_duration?: string | null; // e.g., "30s", "5m", "1h", "1d", "1w", "1M" (null to clear)
+	exclude_cached_read_tokens?: boolean; // Leave prompt cache reads out of the token count (omit to keep the stored value)
 	request_max_limit?: number | null; // Maximum requests allowed (null to clear)
 	request_reset_duration?: string | null; // e.g., "30s", "5m", "1h", "1d", "1w", "1M" (null to clear)
 }

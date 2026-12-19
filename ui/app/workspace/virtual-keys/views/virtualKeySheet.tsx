@@ -4,6 +4,7 @@ import { useVirtualKeyUsage } from "@/app/workspace/virtual-keys/hooks/useVirtua
 import { BudgetOverrideDialog } from "@/components/budgetOverrideDialog";
 import { ContentLoggingSelect } from "@/components/contentLoggingSelect";
 import { contentLoggingChoice, contentLoggingValue } from "@/components/contentLoggingSelect.utils";
+import { ExcludeCachedReadTokensToggle } from "@/components/excludeCachedReadTokensToggle";
 import { MCPClientConfigsEditor } from "@/components/mcp/mcpClientConfigsEditor";
 import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
 import { TeamSelector } from "@/components/entitySelectors/teamSelector";
@@ -72,6 +73,7 @@ import { BudgetOverrideRequest, CreateVirtualKeyRequest, UpdateVirtualKeyRequest
 import {
 	type BudgetComparisonEntry,
 	budgetSignature,
+	excludeCachedReadTokensField,
 	formatCurrency,
 	getEffectiveBudgetLimit,
 	hasActiveBudgetOverride,
@@ -139,6 +141,7 @@ const providerConfigSchema = z.object({
 		.object({
 			token_max_limit: z.number().int().nonnegative().optional(),
 			token_reset_duration: z.string().optional(),
+			exclude_cached_read_tokens: z.boolean().optional(),
 			request_max_limit: z.number().int().nonnegative().optional(),
 			request_reset_duration: z.string().optional(),
 		})
@@ -165,6 +168,7 @@ const providerConfigSchema = z.object({
 					.object({
 						token_max_limit: z.number().int().nonnegative().optional(),
 						token_reset_duration: z.string().optional(),
+						exclude_cached_read_tokens: z.boolean().optional(),
 						request_max_limit: z.number().int().nonnegative().optional(),
 						request_reset_duration: z.string().optional(),
 					})
@@ -224,6 +228,7 @@ const formSchema = z
 		// Token limits
 		tokenMaxLimit: z.number().int().nonnegative().optional(),
 		tokenResetDuration: z.string().optional(),
+		excludeCachedReadTokens: z.boolean(),
 		// Request limits
 		requestMaxLimit: z.number().int().nonnegative().optional(),
 		requestResetDuration: z.string().optional(),
@@ -587,6 +592,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 						? {
 								token_max_limit: config.rate_limit.token_max_limit ?? undefined,
 								token_reset_duration: config.rate_limit.token_reset_duration,
+								exclude_cached_read_tokens: config.rate_limit.exclude_cached_read_tokens,
 								request_max_limit: config.rate_limit.request_max_limit ?? undefined,
 								request_reset_duration: config.rate_limit.request_reset_duration,
 							}
@@ -603,6 +609,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 							? {
 									token_max_limit: mb.rate_limit.token_max_limit ?? undefined,
 									token_reset_duration: mb.rate_limit.token_reset_duration,
+									exclude_cached_read_tokens: mb.rate_limit.exclude_cached_read_tokens,
 									request_max_limit: mb.rate_limit.request_max_limit ?? undefined,
 									request_reset_duration: mb.rate_limit.request_reset_duration,
 								}
@@ -652,6 +659,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 			budgetCalendarAligned: virtualKey?.calendar_aligned ?? false,
 			tokenMaxLimit: virtualKey?.rate_limit?.token_max_limit ?? undefined,
 			tokenResetDuration: virtualKey?.rate_limit?.token_reset_duration || "1h",
+			excludeCachedReadTokens: virtualKey?.rate_limit?.exclude_cached_read_tokens ?? false,
 			requestMaxLimit: virtualKey?.rate_limit?.request_max_limit ?? undefined,
 			requestResetDuration: virtualKey?.rate_limit?.request_reset_duration || "1h",
 		},
@@ -904,6 +912,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	const clearVirtualKeyRateLimits = () => {
 		form.setValue("tokenMaxLimit", undefined, { shouldDirty: true });
 		form.setValue("tokenResetDuration", "1h", { shouldDirty: true });
+		form.setValue("excludeCachedReadTokens", false, { shouldDirty: true });
 		form.setValue("requestMaxLimit", undefined, { shouldDirty: true });
 		form.setValue("requestResetDuration", "1h", { shouldDirty: true });
 	};
@@ -912,7 +921,13 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	// values when a limit is set, {} to clear an existing rate limit (removal), or undefined.
 	const normalizeRateLimit = (
 		rl:
-			| { token_max_limit?: number; token_reset_duration?: string; request_max_limit?: number; request_reset_duration?: string }
+			| {
+					token_max_limit?: number;
+					token_reset_duration?: string;
+					exclude_cached_read_tokens?: boolean;
+					request_max_limit?: number;
+					request_reset_duration?: string;
+			  }
 			| undefined,
 		hadExisting: boolean,
 	) => {
@@ -922,6 +937,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 			return {
 				token_max_limit: rl?.token_max_limit ?? null,
 				token_reset_duration: hasToken ? rl?.token_reset_duration || "1h" : null,
+				...excludeCachedReadTokensField(rl?.token_max_limit, rl?.exclude_cached_read_tokens ?? false),
 				request_max_limit: rl?.request_max_limit ?? null,
 				request_reset_duration: hasRequest ? rl?.request_reset_duration || "1h" : null,
 			};
@@ -1285,6 +1301,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					updateData.rate_limit = {
 						token_max_limit: data.tokenMaxLimit ?? null,
 						token_reset_duration: hasTokenMaxLimit ? data.tokenResetDuration || "1h" : null,
+						...excludeCachedReadTokensField(data.tokenMaxLimit, data.excludeCachedReadTokens),
 						request_max_limit: data.requestMaxLimit ?? null,
 						request_reset_duration: hasRequestMaxLimit ? data.requestResetDuration || "1h" : null,
 					};
@@ -1382,6 +1399,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					createData.rate_limit = {
 						token_max_limit: data.tokenMaxLimit,
 						token_reset_duration: hasTokenMaxLimit ? data.tokenResetDuration || "1h" : undefined,
+						...excludeCachedReadTokensField(data.tokenMaxLimit, data.excludeCachedReadTokens),
 						request_max_limit: data.requestMaxLimit,
 						request_reset_duration: hasRequestMaxLimit ? data.requestResetDuration || "1h" : undefined,
 					};
@@ -1640,6 +1658,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 											{/* Provider Configurations */}
 											<ProviderConfigsEditor
 												testIdPrefix="vk"
+												showExcludeCachedReadTokens
 												value={providerConfigs.map((config) => ({
 													providerName: config.provider,
 													allowedModels: config.allowed_models || [],
@@ -1796,6 +1815,14 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 														</FormItem>
 													)}
 												/>
+												{watchedTokenMaxLimit !== undefined && watchedTokenMaxLimit !== null && (
+													<ExcludeCachedReadTokensToggle
+														id="vk-exclude-cached-read-tokens-toggle"
+														checked={form.watch("excludeCachedReadTokens")}
+														onCheckedChange={(checked) => form.setValue("excludeCachedReadTokens", checked, { shouldDirty: true })}
+														data-testid="vk-exclude-cached-read-tokens-toggle"
+													/>
+												)}
 
 												<FormField
 													control={form.control}

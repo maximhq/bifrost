@@ -269,7 +269,9 @@
 		"tokens": "Tokens",
 		"req": "Anfr.",
 		"tokensUsageAria": "Token-Nutzung",
-		"requestUsageAria": "Anfragenutzung"
+		"requestUsageAria": "Anfragenutzung",
+		"excludeCachedReadTokens": "Cache-Lese-Tokens ausschließen",
+		"excludeCachedReadTokensHelp": "Tokens, die der Anbieter aus seinem Prompt-Cache liefert, zählen nicht zum Token-Limit. Cache-Schreib- und Output-Tokens zählen weiterhin, die Kosten bleiben unverändert."
 	},
 	"sidekiq": {
 		"sectionAria": "Hintergrundjobs",
