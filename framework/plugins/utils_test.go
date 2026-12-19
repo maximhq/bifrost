@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,5 +220,95 @@ func TestProxiedPluginDownloadClientHonoursGlobalProxy(t *testing.T) {
 			continue
 		}
 		proxytest.AssertRoute(t, set, tt.want, tt.target, nil)
+	}
+}
+
+// TestPluginURLErrorsCarryNoCredentials pins that no error from downloading a plugin, and no
+// redacted form of its URL, carries the URL's userinfo, query or fragment, which may hold a token.
+func TestPluginURLErrorsCarryNoCredentials(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
+	assert.Equal(t, "https://plugins.example/dir/plugin.star", RedactPluginURL("https://user:hunter2@plugins.example/dir/plugin.star?token=hunter2#hunter2"))
+	assert.Equal(t, "/opt/plugins/plugin.star", RedactPluginURL("/opt/plugins/plugin.star"), "a local path is returned as is")
+	assert.NotContains(t, RedactPluginURL("https://user:hunter2@plugins.example/%zz?token=hunter2"), "hunter2", "a URL that does not parse")
+	assert.Equal(t, "https://plugins.example/dir/plugin.star", RedactPluginURL("HTTPS://user:hunter2@plugins.example/dir/plugin.star?token=hunter2"), "a scheme in upper case")
+	slashed := RedactPluginURL("https://user:hunt/er2@plugins.example/plugin.star")
+	assert.NotContains(t, slashed, "hunt", "a password with a slash, which does not parse")
+	assert.NotContains(t, slashed, "er2", "a password with a slash, which does not parse")
+
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, 64))
+	}))
+	defer big.Close()
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	script := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(loaderTestScript))
+	}))
+	defer script.Close()
+	redirectTo := func(location string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}))
+	}
+	redirecting, relative := redirectTo("http://user:hunter2@%zz/next?token=hunter2"), redirectTo("/%zz?token=hunter2")
+	defer redirecting.Close()
+	defer relative.Close()
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	withToken := func(base string) string {
+		return strings.Replace(base, "http://", "http://user:hunter2@", 1) + "/plugin.star?token=hunter2"
+	}
+	// Each failure keeps the part of its cause that says what went wrong, and none of the URL's
+	// secrets, whichever piece of the URL the cause would quote.
+	for name, tc := range map[string]struct {
+		fetch func() error
+		want  string
+	}{
+		"body over the limit": {func() error { _, err := fetchPlugin(withToken(big.URL), newPlainClient(), 8); return err }, "exceeds 8-byte limit"},
+		"server unreachable":  {func() error { _, err := fetchPlugin(withToken(closed.URL), newPlainClient(), 8); return err }, "connection refused"},
+		"URL does not parse": {func() error {
+			_, err := fetchPlugin("http://user:hunter2@host/%zz?token=hunter2", newPlainClient(), 8)
+			return err
+		}, "invalid plugin URL"},
+		"password with a slash": {func() error {
+			_, err := fetchPlugin("http://user:hunter2/hunter2@host/plugin.star", newPlainClient(), 8)
+			return err
+		}, "invalid plugin URL"},
+		"redirect that does not parse": {func() error {
+			_, err := fetchPlugin(withToken(redirecting.URL), newPlainClient(), 8)
+			return err
+		}, "failed to download plugin"},
+		"relative redirect that does not parse": {func() error {
+			_, err := fetchPlugin(withToken(relative.URL), newPlainClient(), 8)
+			return err
+		}, "failed to download plugin"},
+		"request times out": {func() error {
+			client := newPlainClient()
+			client.Timeout = 50 * time.Millisecond
+			_, err := fetchPlugin(withToken(slow.URL), client, 8)
+			return err
+		}, "Client.Timeout exceeded"},
+		"sha256 mismatch": {func() error {
+			path, pin := withToken(script.URL), strings.Repeat("0", 64)
+			_, err := NewStarlarkPluginLoader(newPlainClient()).Load(StarlarkPluginConfig{Name: "pinned", Path: &path, SHA256: &pin})
+			return err
+		}, "does not match its sha256"},
+		"upper case scheme, sha256 mismatch": {func() error {
+			path, pin := strings.Replace(withToken(script.URL), "http://", "HTTP://", 1), strings.Repeat("0", 64)
+			_, err := NewStarlarkPluginLoader(newPlainClient()).Load(StarlarkPluginConfig{Name: "pinned", Path: &path, SHA256: &pin})
+			return err
+		}, "does not match its sha256"},
+	} {
+		err := tc.fetch()
+		require.Error(t, err, name)
+		assert.ErrorContains(t, err, tc.want, name)
+		assert.NotContains(t, err.Error(), "hunter2", name)
+		assert.NotContains(t, err.Error(), "%zz", name)
 	}
 }
