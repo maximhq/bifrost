@@ -203575,7 +203575,7 @@
     },
     {
       "name": "162. Bedrock passthrough for operations without native routes (bedrock passthrough fixture)",
-      "description": "Local fixture regression, no network traffic leaves the machine. Run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir> (it writes config.json: one Bedrock key with throwaway credentials in us-west-2, every Bedrock service endpoint overridden to the fixture, the fixture CA as network_config.ca_cert_pem, and the pricing datasheet URLs pointed at the fixture so the gateway starts offline), then start an isolated gateway with -app-dir <dir> and HTTPS_PROXY set to a dead port as a tripwire (the Bedrock client honours HTTPS_PROXY, and loopback is exempt, so only an accidental external call would fail), and run with bedrockEndpointFixture=1; every case is skipped otherwise. /bedrock_passthrough forwards exactly three AWS operations Bifrost has no native route for: InvokeAgent and knowledge-base Retrieve (bedrock-agent-runtime, fixture port 8796) and ApplyGuardrail (bedrock-runtime, fixture port 8798). The cases assert the request is SigV4 signed by the gateway for the key region and the bedrock service, that caller credentials and x-bf headers are not forwarded, that the upstream body, status, Content-Type and AWS error headers come back verbatim, and that every other path, a traversal and a non-POST method are refused with a 400 before any request is built. The /bedrock_passthrough/ bodies are carved out of the generic shape check in __skipShape because they are not inference responses. Case 162.14 is a chat completion on the fixture key's alias claude-app-profile, whose model_id is an application inference profile ARN (the fixture answers Converse for such ARNs); with x-bf-prompt-cache-auto-inject on (the fixture config sets prompt_cache.auto_inject false, so no other case changes) the Converse body must carry a cachePoint (#10026).",
+      "description": "Local fixture regression, no network traffic leaves the machine. Run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir> (it writes config.json: one Bedrock key with throwaway credentials in us-west-2, every Bedrock service endpoint overridden to the fixture, the fixture CA as network_config.ca_cert_pem, and the pricing datasheet URLs pointed at the fixture so the gateway starts offline), then start an isolated gateway with -app-dir <dir> and HTTPS_PROXY set to a dead port as a tripwire (the Bedrock client honours HTTPS_PROXY, and loopback is exempt, so only an accidental external call would fail), and run with bedrockEndpointFixture=1; every case is skipped otherwise. /bedrock_passthrough forwards exactly three AWS operations Bifrost has no native route for: InvokeAgent and knowledge-base Retrieve (bedrock-agent-runtime, fixture port 8796) and ApplyGuardrail (bedrock-runtime, fixture port 8798). The cases assert the request is SigV4 signed by the gateway for the key region and the bedrock service, that caller credentials and x-bf headers are not forwarded, that the upstream body, status, Content-Type and AWS error headers come back verbatim, and that every other path, a traversal and a non-POST method are refused with a 400 before any request is built. The /bedrock_passthrough/ bodies are carved out of the generic shape check in __skipShape because they are not inference responses. Case 162.14 is a chat completion on the fixture key's alias claude-app-profile, whose model_id is an application inference profile ARN (the fixture answers Converse for such ARNs); with x-bf-prompt-cache-auto-inject on (the fixture config sets prompt_cache.auto_inject false, so no other case changes) the Converse body must carry a cachePoint (#10026). Case 162.16 creates a batch on the fixture key bedrock-batch-profile, picked with x-bf-api-key, whose arn is an application inference profile prefix and whose alias batch-profile names the bare profile ID; the fixture answers CreateModelInvocationJob and the job read that follows, and the job modelId it received must be the full profile ARN (#8667).",
       "item": [
         {
           "name": "162.1 bedrock passthrough InvokeAgent is signed, forwarded to agent-runtime and the event stream returns untouched (bedrock agents)",
@@ -204508,6 +204508,70 @@
                   "  try { body = JSON.parse(call.body || '{}'); } catch (e) { body = {}; }",
                   "  var wire = JSON.stringify(body);",
                   "  pm.test('auto_inject put a cachePoint on the Converse body', function () { pm.expect(wire, wire.slice(0, 800)).to.include('\"cachePoint\"'); });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "162.16 bedrock batch create through an alias to a bare profile ID on a key with an inference profile ARN sends the full profile ARN as the job modelId (bedrock batch inference profile)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "bedrock-batch-profile"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/batch-profile\",\n  \"input_file_id\": \"s3://fixture-batch/jobs/in.jsonl\",\n  \"output_s3_uri\": \"s3://fixture-batch/jobs/out/\",\n  \"endpoint\": \"/v1/chat/completions\",\n  \"completion_window\": \"24h\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/batches",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "batches"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('bedrockEndpointFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8794/__reset', method: 'POST' }, function () {});",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// #8667: CreateModelInvocationJob rejects a bare application inference profile ID, so the job's modelId must be the key's ARN prefix joined to the alias's profile ID, as the runtime path joins it into its URL.",
+                  "pm.test('the batch is created and names the job ARN', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 400)).to.equal(200); pm.expect(pm.response.json().id, pm.response.text().slice(0, 400)).to.equal('arn:aws:bedrock:us-west-2:000000000000:model-invocation-job/fixturejob01'); });",
+                  "pm.sendRequest({ url: 'http://127.0.0.1:8794/__connects', method: 'GET' }, function (err, res) {",
+                  "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
+                  "  var calls = res.json().data[0].requests.filter(function (q) { return q.method === 'POST'; });",
+                  "  pm.test('exactly one CreateModelInvocationJob reached the control plane', function () { pm.expect(calls.length, JSON.stringify(calls.map(function (c) { return c.port + c.path; }))).to.equal(1); pm.expect(calls[0].port).to.equal(8798); pm.expect(calls[0].path).to.equal('/model-invocation-job'); });",
+                  "  var body = {};",
+                  "  try { body = JSON.parse((calls[0] || {}).body || '{}'); } catch (e) { body = {}; }",
+                  "  pm.test('the job modelId is the full application inference profile ARN, not the bare profile ID', function () { pm.expect(body.modelId, JSON.stringify(body).slice(0, 800)).to.equal('arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/fixtureprof02'); });",
+                  "  pm.test('the job runs as the key batch role', function () { pm.expect(body.roleArn).to.equal('arn:aws:iam::000000000000:role/fixture-batch'); });",
                   "});"
                 ]
               }
