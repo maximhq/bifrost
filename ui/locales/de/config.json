@@ -1722,8 +1722,19 @@
 				"header": "Benutzerdefinierter Header",
 				"query": "Query-Parameter",
 				"basic": "Basic-Authentifizierung",
-				"none": "Keine Authentifizierung"
-			}
+				"none": "Keine Authentifizierung",
+				"perUserOauth": "OAuth pro Benutzer",
+				"perUserHeaders": "Header pro Benutzer"
+			},
+			"perUserOauthInfo": "Jeder Benutzer und jeder virtuelle Schlüssel meldet sich einmal mit dem eigenen Konto beim Upstream an. Aufrufe senden dessen Token als Authorization: Bearer; ein Aufruf ohne Anmeldung wird mit 401 und einem Anmeldelink beantwortet.",
+			"perUserHeadersInfo": "Jeder Benutzer und jeder virtuelle Schlüssel übermittelt einmal eigene Werte für die folgenden Header. Aufrufe senden diese Werte; ein Aufruf ohne Werte wird mit 401 und einem Link zum Übermitteln beantwortet.",
+			"oauthClientTitle": "OAuth-Client",
+			"oauthClientNew": "Bifrost registriert diesen OAuth-Client beim Speichern. Leere Felder werden über die Basis-URL des Relays ermittelt.",
+			"oauthClientRegistered": "Für dieses Relay ist ein OAuth-Client registriert. Lassen Sie die Felder leer, um ihn zu behalten.",
+			"oauthClientReplaceWarning": "Beim Speichern wird aus diesen Feldern ein neuer OAuth-Client registriert. Alle Benutzer und virtuellen Schlüssel müssen sich erneut anmelden.",
+			"perUserHeaderKeysLabel": "Header-Namen",
+			"perUserHeaderKeysInfo": "Die Header, die jeder Benutzer oder virtuelle Schlüssel angibt, durch Kommas getrennt, z. B. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Wenn Sie einen Header-Namen hinzufügen oder zu einem anderen Authentifizierungstyp wechseln, müssen alle, die bereits Werte übermittelt haben, diese erneut übermitteln."
 		},
 		"endpointConfig": {
 			"tabs": {

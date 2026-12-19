@@ -1698,8 +1698,19 @@
 				"header": "Encabezado personalizado",
 				"query": "Parámetro de consulta",
 				"basic": "Autenticación Basic",
-				"none": "Sin autenticación"
-			}
+				"none": "Sin autenticación",
+				"perUserOauth": "OAuth por usuario",
+				"perUserHeaders": "Encabezados por usuario"
+			},
+			"perUserOauthInfo": "Cada usuario o clave virtual inicia sesión una vez en el upstream con su propia cuenta. Las llamadas llevan su token como Authorization: Bearer; una llamada sin inicio de sesión recibe un 401 con un enlace para iniciar sesión.",
+			"perUserHeadersInfo": "Cada usuario o clave virtual envía una vez sus propios valores para los encabezados de abajo. Las llamadas llevan sus valores; una llamada sin ellos recibe un 401 con un enlace para enviarlos.",
+			"oauthClientTitle": "Cliente OAuth",
+			"oauthClientNew": "Bifrost registra este cliente OAuth al guardar. Los campos vacíos se descubren a partir de la URL base del relay.",
+			"oauthClientRegistered": "Este relay tiene un cliente OAuth registrado. Deja los campos vacíos para conservarlo.",
+			"oauthClientReplaceWarning": "Al guardar se registra un nuevo cliente OAuth con estos campos. Todos los usuarios y claves virtuales deberán iniciar sesión de nuevo.",
+			"perUserHeaderKeysLabel": "Nombres de encabezado",
+			"perUserHeaderKeysInfo": "Los encabezados que proporciona cada usuario o clave virtual, separados por comas, p. ej. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Añadir un nombre de encabezado, o cambiar a otro tipo de autenticación, pide a quienes ya enviaron valores que los envíen de nuevo."
 		},
 		"endpointConfig": {
 			"tabs": {

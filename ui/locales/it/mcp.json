@@ -980,7 +980,8 @@
 			"accessTokenExpiry": "Scadenza del token di accesso",
 			"discovery": "Rilevamento",
 			"discoveryHelp": "Ciò che Bifrost ha rilevato con questa credenziale su un server con il rilevamento per chiamante attivo: strumenti, prompt e risorse, e quando. Non ancora: il chiamante non si è connesso da quando ha effettuato l'accesso, oppure il rilevamento non è riuscito; viene eseguito alla sua prossima connessione. Condiviso: il server conserva un rilevamento usato da tutti i chiamanti. Un trattino: la credenziale richiede prima un intervento, oppure è legata a una sessione.",
-			"created": "Creato"
+			"created": "Creato",
+			"target": "Server MCP o relay"
 		},
 		"discoveryCell": {
 			"shared": "Condiviso",
@@ -1115,8 +1116,12 @@
 			"fallbackThisServer": "questo server MCP",
 			"signInRequiredTitle": "Accedi per continuare",
 			"signInRequiredBody": "Per completare questa autenticazione serve un account Bifrost con accesso effettuato. Ti porteremo alla pagina di accesso e tornerai subito qui per finire.",
-			"signInRequiredAction": "Accedi a Bifrost"
-		}
+			"signInRequiredAction": "Accedi a Bifrost",
+			"relay": "Relay",
+			"relayHeadersSavedBody": "Bifrost ha salvato i tuoi valori per {{name}}. Puoi chiudere questa scheda e riprovare la richiesta originale.",
+			"relaySupplyKeys": "Questo relay richiede che tu fornisca le tue chiavi API / token. I valori inviati sono archiviati cifrati e usati solo per autenticare le tue richieste."
+		},
+		"relayBadge": "Relay"
 	},
 	"oauthGrants": {
 		"title": "Concessioni OAuth",

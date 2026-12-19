@@ -1714,8 +1714,19 @@
 				"header": "カスタムヘッダー",
 				"query": "クエリパラメータ",
 				"basic": "Basic 認証",
-				"none": "認証なし"
-			}
+				"none": "認証なし",
+				"perUserOauth": "ユーザーごとの OAuth",
+				"perUserHeaders": "ユーザーごとのヘッダー"
+			},
+			"perUserOauthInfo": "各ユーザーまたは仮想キーは、自分のアカウントでアップストリームに一度サインインします。呼び出しにはそのトークンが Authorization: Bearer として付与され、サインインしていない呼び出しにはサインイン用リンク付きの 401 が返されます。",
+			"perUserHeadersInfo": "各ユーザーまたは仮想キーは、以下のヘッダーに自分の値を一度送信します。呼び出しにはその値が付与され、値がない呼び出しには送信用リンク付きの 401 が返されます。",
+			"oauthClientTitle": "OAuth クライアント",
+			"oauthClientNew": "保存時に Bifrost がこの OAuth クライアントを登録します。空欄の項目はリレーのベース URL から検出されます。",
+			"oauthClientRegistered": "このリレーには登録済みの OAuth クライアントがあります。維持するには項目を空欄のままにしてください。",
+			"oauthClientReplaceWarning": "保存すると、これらの項目から新しい OAuth クライアントが登録されます。すべてのユーザーと仮想キーが再度サインインする必要があります。",
+			"perUserHeaderKeysLabel": "ヘッダー名",
+			"perUserHeaderKeysInfo": "各ユーザーまたは仮想キーが指定するヘッダー(カンマ区切り)。例: X-API-Key, X-Tenant-ID。",
+			"perUserHeaderKeysChangeWarning": "ヘッダー名を追加するか別の認証タイプに切り替えると、すでに値を送信した全員に再送信を求めます。"
 		},
 		"endpointConfig": {
 			"tabs": {

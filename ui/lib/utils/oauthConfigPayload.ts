@@ -1,11 +1,11 @@
-import type { CreateMCPClientRequest, OAuthConfig, SecretVar } from "@/lib/types/mcp";
+import type { OAuthConfig, SecretVar } from "@/lib/types/mcp";
 import { parseArrayFromText } from "@/lib/utils/array";
 
 const emptySecretVar: SecretVar = { value: "", ref: "" };
 
-/** The create request's oauth_config from the form values, with the scopes and resource kept as raw text. */
+/** The oauth_config an MCP client or relay registers its OAuth client from, with the scopes and resource kept as raw text. */
 export function buildOAuthConfigPayload(
-	oauth: CreateMCPClientRequest["oauth_config"],
+	oauth: Partial<OAuthConfig> | undefined,
 	{ serverURL, scopesText, resourceText }: { serverURL?: string; scopesText: string; resourceText: string },
 ): OAuthConfig {
 	// With the metadata document, the document's URL is the client ID and there is no secret.

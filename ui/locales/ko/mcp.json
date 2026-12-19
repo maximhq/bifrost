@@ -980,7 +980,8 @@
 			"accessTokenExpiry": "액세스 토큰 만료",
 			"discovery": "검색",
 			"discoveryHelp": "호출자별 검색이 켜진 서버에서 Bifrost가 이 자격 증명으로 검색한 내용(도구, 프롬프트, 리소스와 검색 시점)이에요. 아직 안 됨: 호출자가 로그인한 후 아직 연결하지 않았거나 검색에 실패했어요. 다음 연결 때 실행돼요. 공유: 서버가 모든 호출자가 사용하는 검색 결과 하나를 보관해요. 대시: 자격 증명에 먼저 조치가 필요하거나 세션에 연결되어 있어요.",
-			"created": "생성됨"
+			"created": "생성됨",
+			"target": "MCP 서버 또는 릴레이"
 		},
 		"discoveryCell": {
 			"shared": "공유",
@@ -1115,8 +1116,12 @@
 			"fallbackThisServer": "이 MCP 서버",
 			"signInRequiredTitle": "계속하려면 로그인하세요.",
 			"signInRequiredBody": "이 인증을 완료하려면 로그인된 Bifrost 계정이 필요합니다. 로그인하라는 메시지가 표시됩니다. 여기로 바로 돌아와서 완료하게 됩니다.",
-			"signInRequiredAction": "비프로스트에 로그인"
-		}
+			"signInRequiredAction": "비프로스트에 로그인",
+			"relay": "릴레이",
+			"relayHeadersSavedBody": "Bifrost가 {{name}}에 대한 값을 저장했습니다. 이 탭을 닫고 원래 요청을 다시 시도할 수 있습니다.",
+			"relaySupplyKeys": "이 릴레이는 사용자 고유의 API 키 / 토큰을 제공해야 합니다. 제출한 값은 암호화되어 저장되며 본인 요청을 인증하는 데만 사용됩니다."
+		},
+		"relayBadge": "릴레이"
 	},
 	"oauthGrants": {
 		"title": "OAuth 보조금",

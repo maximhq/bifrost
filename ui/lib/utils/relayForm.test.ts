@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Relay, RelayRouteConfig } from "@/lib/types/relays";
-import { parseJSONExact, relayAuthSchema, relayFormSchema, relayNetworkFormSchema, relayUsageBaseSchema } from "@/lib/types/schemas";
+import {
+	parseJSONExact,
+	relayAuthSchema,
+	relayFormSchema,
+	relayNetworkFormSchema,
+	relayOAuthFormSchema,
+	relayUsageBaseSchema,
+} from "@/lib/types/schemas";
 import {
 	displayOrder,
 	hasRoundedBodyOverride,
@@ -10,6 +17,7 @@ import {
 	describePricing,
 	emptyNetworkForm,
 	emptyRelayForm,
+	emptyRelayOAuthForm,
 	emptyUsageForm,
 	locateRoute,
 	mergeUsage,
@@ -250,6 +258,74 @@ describe("relay form", () => {
 		expect(relayFormSchema.safeParse(form).success).toBe(false);
 		expect(relayFormSchema.safeParse({ ...form, credential_value: { value: "k" } }).success).toBe(true);
 		expect(relayFormSchema.safeParse({ ...form, auth: { type: "none" } }).success).toBe(true);
+	});
+});
+
+describe("per-user relay auth", () => {
+	const base = { ...emptyRelayForm(), name: "crm", base_url: "https://crm.example.com" };
+
+	it("needs no credential and sends none for either per-user type", () => {
+		for (const type of ["per_user_oauth", "per_user_headers"] as const) {
+			const form = { ...base, auth: { type, per_user_header_keys: "X-User-Key" }, credential_value: { value: "left-over" } };
+			expect(relayFormSchema.safeParse(form).success).toBe(true);
+			expect(toRelayConfig(form).credential).toBeUndefined();
+		}
+	});
+
+	it("registers an OAuth client from empty fields when the relay holds none", () => {
+		const back = toRelayConfig({ ...base, auth: { type: "per_user_oauth" } });
+		expect(back.auth.type).toBe("per_user_oauth");
+		expect(back.auth.oauth_config).toBeDefined();
+		expect(back.auth.oauth_config?.client_id.value).toBe("");
+		expect(back.auth.oauth_config?.scopes).toBeUndefined();
+		expect(back.auth.oauth_config_id).toBeUndefined();
+		expect(back.auth.per_user_header_keys).toBeUndefined();
+	});
+
+	it("keeps a registered OAuth client until a field is filled in, and never sends its id", () => {
+		const relay: Relay = { name: "crm", base_url: "https://crm.example.com", auth: { type: "per_user_oauth", oauth_config_id: "oc-1" } };
+		const form = toRelayForm(relay);
+		expect(form.oauth_config).toEqual(emptyRelayOAuthForm());
+		expect(Object.keys(form.oauth_config).sort()).toEqual(Object.keys(relayOAuthFormSchema.shape).sort());
+		expect(toRelayConfig(form).auth).toEqual({ type: "per_user_oauth" });
+
+		const edited = toRelayConfig({
+			...form,
+			oauth_config: { ...form.oauth_config, client_id: { value: "crm-client" }, scopes_text: "read, write" },
+		});
+		expect(edited.auth.oauth_config_id).toBeUndefined();
+		expect(edited.auth.oauth_config?.client_id.value).toBe("crm-client");
+		expect(edited.auth.oauth_config?.scopes).toEqual(["read", "write"]);
+	});
+
+	it("round-trips the declared header names and drops them from other auth types", () => {
+		const relay: Relay = {
+			name: "crm",
+			base_url: "https://crm.example.com",
+			auth: { type: "per_user_headers", per_user_header_keys: ["X-User-Key", "X-Tenant"] },
+		};
+		const form = toRelayForm(relay);
+		expect(form.auth.per_user_header_keys).toBe("X-User-Key, X-Tenant");
+		expect(toRelayConfig({ ...form, auth: { ...form.auth, per_user_header_keys: "X-User-Key,\nX-Tenant, " } }).auth).toEqual({
+			type: "per_user_headers",
+			per_user_header_keys: ["X-User-Key", "X-Tenant"],
+		});
+		expect(toRelayConfig({ ...form, auth: { ...form.auth, type: "none" } }).auth).toEqual({ type: "none" });
+	});
+
+	it("refuses header names that are missing, invalid, repeated or also an extra header", () => {
+		const headers = (keys: string, extra: string[] = []) =>
+			relayFormSchema.safeParse({
+				...base,
+				auth: { type: "per_user_headers", per_user_header_keys: keys },
+				extra_headers: extra.map((name) => ({ name, value: { value: "v" } })),
+			});
+		const firstMessage = (r: ReturnType<typeof headers>) => (r.success ? "" : r.error.issues[0].message);
+		expect(headers("X-User-Key").success).toBe(true);
+		expect(firstMessage(headers(" , "))).toContain("header name");
+		expect(firstMessage(headers("X User"))).toBe("X User is not a valid header name");
+		expect(headers("X-Key, x-key").success).toBe(false);
+		expect(firstMessage(headers("X-Key", ["x-key"]))).toBe("X-Key is also one of the relay's extra headers");
 	});
 });
 

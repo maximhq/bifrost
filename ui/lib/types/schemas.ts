@@ -2229,6 +2229,30 @@ export function mcpClientDescriptionIssue(value: string): "tooLong" | "notOneLin
 	return null;
 }
 
+// The OAuth client an MCP client or a relay signs in with. Every field is optional: what is left out is
+// discovered from the server, and a missing client ID is registered dynamically.
+export const oauthConfigFormSchema = z.object({
+	client_id: secretVarSchema.optional(),
+	client_secret: secretVarSchema.optional(),
+	authorize_url: z
+		.string()
+		.optional()
+		.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.authorizeUrlMustStartWithHttpOrHttps") }),
+	token_url: z
+		.string()
+		.optional()
+		.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.tokenUrlMustStartWithHttpOrHttps") }),
+	registration_url: z
+		.string()
+		.optional()
+		.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
+			error: () => i18n.t("validation.registrationUrlMustStartWithHttpOrHttps"),
+		}),
+	scopes: z.array(z.string()).optional(),
+	resource: z.string().optional(),
+	use_client_metadata_document: z.boolean().optional(),
+});
+
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
@@ -2329,29 +2353,7 @@ export const mcpClientUpdateSchema = z
 				},
 				{ error: () => i18n.t("validation.wildcardCannotBeCombinedWithSpecificHeaderNames") },
 			),
-		oauth_config: z
-			.object({
-				client_id: secretVarSchema.optional(),
-				client_secret: secretVarSchema.optional(),
-				authorize_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.authorizeUrlMustStartWithHttpOrHttps") }),
-				token_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.tokenUrlMustStartWithHttpOrHttps") }),
-				registration_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
-						error: () => i18n.t("validation.registrationUrlMustStartWithHttpOrHttps"),
-					}),
-				scopes: z.array(z.string()).optional(),
-				resource: z.string().optional(),
-				use_client_metadata_document: z.boolean().optional(),
-			})
-			.optional(),
+		oauth_config: oauthConfigFormSchema.optional(),
 		token_exchange: z
 			.object({
 				audience: z.string().trim().min(1, msg("validation.audienceIsRequired")),
@@ -2798,15 +2800,55 @@ const relayGlob = z
 		msg("validation.relays.malformedPattern"),
 	);
 
+/** The header names a per_user_headers relay declares, from the comma- or line-separated text the form edits. */
+export function relayPerUserHeaderKeys(text: string | undefined): string[] {
+	return (text ?? "")
+		.split(/[,\n]/)
+		.map((key) => key.trim())
+		.filter(Boolean);
+}
+
+// An HTTP header field name (RFC 9110 token), as the gateway checks it.
+const relayHeaderToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+// The OAuth client a per_user_oauth relay registers when it is saved. The scopes are edited as text.
+export const relayOAuthFormSchema = oauthConfigFormSchema.omit({ scopes: true }).extend({ scopes_text: z.string().optional() });
+
 export const relayAuthSchema = z
 	.object({
-		type: z.enum(["bearer", "header", "query", "basic", "aws_sigv4", "none"]),
+		type: z.enum(["bearer", "header", "query", "basic", "aws_sigv4", "none", "per_user_oauth", "per_user_headers"]),
 		header_name: z.string().trim().optional(),
 		query_param: z.string().trim().optional(),
 		value_prefix: z.string().optional(),
 		aws: z.object({ service: z.string().trim().optional() }).optional(),
+		// per_user_oauth: the OAuth client the relay holds (read-only; the client to register is oauth_config).
+		oauth_config_id: z.string().optional(),
+		// per_user_headers: the header names each user or virtual key submits values for, as text.
+		per_user_header_keys: z.string().optional(),
 	})
 	.superRefine((auth, ctx) => {
+		if (auth.type === "per_user_headers") {
+			const keys = relayPerUserHeaderKeys(auth.per_user_header_keys);
+			if (keys.length === 0) {
+				ctx.addIssue({
+					code: "custom",
+					message: i18n.t("validation.declareAtLeastOneHeaderNameUsersMustSupply"),
+					path: ["per_user_header_keys"],
+				});
+			}
+			const invalid = keys.find((key) => !relayHeaderToken.test(key));
+			if (invalid) {
+				ctx.addIssue({
+					code: "custom",
+					message: i18n.t("validation.relays.perUserHeaderInvalid", { name: invalid }),
+					path: ["per_user_header_keys"],
+				});
+			}
+			const lower = keys.map((key) => key.toLowerCase());
+			if (new Set(lower).size !== lower.length) {
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.duplicateHeaderNamesAreNotAllowed"), path: ["per_user_header_keys"] });
+			}
+		}
 		if (auth.type === "header" && !auth.header_name) {
 			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.headerNameRequired"), path: ["header_name"] });
 		}
@@ -3162,6 +3204,8 @@ export const relayFormSchema = z
 			}, msg("validation.relays.baseUrlFormat")),
 		auth: relayAuthSchema,
 		credential_value: _secretVarBase.optional(),
+		// per_user_oauth: the OAuth client to register on save. Write-only, so it starts empty.
+		oauth_config: relayOAuthFormSchema,
 		aws: z
 			.object({
 				access_key: _secretVarBase.optional(),
@@ -3238,7 +3282,17 @@ export const relayFormSchema = z
 		if (type === "aws_sigv4") {
 			if (!isSecretVarSet(form.aws?.region))
 				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.regionSigV4"), path: ["aws", "region"] });
-		} else if (type !== "none" && !isSecretVarSet(form.credential_value)) {
+		} else if (type === "per_user_headers") {
+			const extra = new Set(form.extra_headers.map((pair) => pair.name.trim().toLowerCase()).filter(Boolean));
+			const clash = relayPerUserHeaderKeys(form.auth.per_user_header_keys).find((key) => extra.has(key.toLowerCase()));
+			if (clash) {
+				ctx.addIssue({
+					code: "custom",
+					message: i18n.t("validation.relays.perUserHeaderExtraHeader", { name: clash }),
+					path: ["auth", "per_user_header_keys"],
+				});
+			}
+		} else if (type !== "none" && type !== "per_user_oauth" && !isSecretVarSet(form.credential_value)) {
 			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.credentialRequired"), path: ["credential_value"] });
 		}
 		if ((form.proxy.type === "http" || form.proxy.type === "socks5") && !isSecretVarSet(form.proxy.url)) {
