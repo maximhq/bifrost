@@ -25,12 +25,12 @@ OpenRouter is an **OpenAI-compatible provider routing service** that accesses mo
 | Speech (TTS) | ✅ | ❌ | `/v1/audio/speech` |
 | Transcriptions (STT) | ✅ | ❌ | `/v1/audio/transcriptions` |
 | Decisions | ✅ | - | `/v1/decisions` |
-| Image Generation | ❌ | ❌ | - |
+| Image Generation | ✅ | ❌ | `/v1/images/generations` |
 | Files | ❌ | ❌ | - |
 | Batch | ❌ | ❌ | - |
 
 <Note>
-**Unsupported Operations** (❌): Image Generation, Files, Batch, and streaming Speech/Transcriptions are not supported by the upstream OpenRouter API. These return a `BifrostError` with an error code of `"unsupported_operation"`.
+**Unsupported Operations** (❌): Files, Batch, and streaming Speech/Transcriptions are not supported by the upstream OpenRouter API. Streaming Image Generation and Image Edit are not implemented yet. These return a `BifrostError` with an error code of `"unsupported_operation"`.
 
 **Note**: OpenRouter's Responses API is currently in **beta**.
 </Note>
@@ -292,6 +292,47 @@ Streaming Speech and Transcription are not supported by the upstream OpenRouter 
 
 ---
 
+## Image Generation
+
+OpenRouter serves image models (for example `black-forest-labs/flux-3-1-image`) through its dedicated images endpoint, `POST /api/v1/images`, and Bifrost sends image generation requests there. The body is not OpenAI's `/v1/images/generations`, so it is converted rather than passed through. Text-capable image models (for example `google/gemini-2.5-flash-image`) can still generate images through chat completions.
+
+**Request Conversion**
+
+| Bifrost | OpenRouter | Notes |
+|---------|------------|-------|
+| `model` | `model` | Sent unchanged, for example `black-forest-labs/flux-3-1-image` |
+| `input.prompt` | `prompt` | Required; a missing or blank prompt is a 400 before any call is made |
+| `params.n` | `n` | |
+| `params.size` | `size` | A resolution tier (`"1K"`, `"2K"`, `"4K"`) or explicit pixels (`"1024x1024"`), as OpenRouter documents. Tiers are upper-cased, the `x` in explicit pixels is lower-cased, `"auto"` is not sent, and any other value is passed through for OpenRouter to accept or reject |
+| `params.aspect_ratio` | `aspect_ratio` | |
+| `params.quality` | `quality` | |
+| `params.background` | `background` | |
+| `params.output_format` | `output_format` | |
+| `params.output_compression` | `output_compression` | |
+| `params.response_format` | `response_format` | `b64_json` (OpenRouter's default) or `url` |
+| `params.seed` | `seed` | |
+| `params.user` | `user` | |
+| `params.input_images` | `input_references` | Each entry becomes an `image_url` content part; blank entries are ignored. Each entry must be an http(s) URL, a data URL, or raw base64; entries are validated by Bifrost's shared image-input handling, and anything it cannot accept is rejected with a 400 or by OpenRouter |
+| `params.extra_params` | merged into the body | Only with extra-param passthrough enabled, for fields such as `provider` |
+
+<Note>
+Supported sizes depend on the model, and OpenRouter rejects a size the chosen model does not support.
+</Note>
+
+`moderation`, `style`, `negative_prompt`, `num_inference_steps` and `partial_images` have no field on OpenRouter's images endpoint and are not sent.
+
+**Response Conversion**
+
+- The response `id` is the value of the `X-Generation-Id` response header when OpenRouter sends it, and is empty otherwise.
+- Each `data[]` entry becomes an image with `b64_json` or `url` and its position as `index`. With `response_format: "url"` the link is the signed URL OpenRouter returns, which expires, so download the image rather than keeping the link. OpenRouter returns `b64_json` instead when it cannot issue a URL.
+- `media_type` of the images sets the response `output_format` (`image/png` becomes `png`).
+- `usage.prompt_tokens`, `completion_tokens` and `total_tokens` map to `input_tokens`, `output_tokens` and `total_tokens`. The output image-token breakdown is `completion_tokens_details.image_tokens` when OpenRouter reports a positive count. When it reports `0` or omits it, Bifrost derives the image tokens as completion tokens minus reasoning tokens, floored at zero. How the output is priced then depends on the rates in the model catalog.
+- `usage.cost`, the amount OpenRouter billed in USD, is carried as `usage.cost.total_cost`, and a usable billed cost is used instead of the catalog price. A cost of zero or null is left unset and Bifrost prices the request from the model catalog; when the catalog row is per pixel, a resolution tier such as `"1K"` is estimated as its square (1024x1024), because OpenRouter does not report the pixel dimensions it produced.
+
+Errors use the same parsing as the other OpenRouter operations, which includes the upstream provider's own message from `error.metadata.raw` when OpenRouter sends one.
+
+---
+
 ## Decisions
 
 OpenRouter hosts System One decision models, such as TypeSafe's jev family and Cloudflare's Clef. Call them on [`/v1/decisions`](/quickstart/gateway/decisions) with your OpenRouter key:
@@ -323,7 +364,8 @@ OpenRouter decides which models it serves for decisions. A new decision model wo
 
 | Feature | Reason |
 |---------|--------|
-| Image Generation | Not offered by OpenRouter API |
+| Streaming Image Generation | Not implemented |
+| Image Edit | Not implemented (OpenRouter takes edits as `input_references` on its images endpoint) |
 | Streaming Speech/TTS | Not offered by OpenRouter API |
 | Streaming Transcription/STT | Not offered by OpenRouter API |
 | Batch Operations | Not offered by OpenRouter API |

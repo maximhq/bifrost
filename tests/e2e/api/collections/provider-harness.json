@@ -392402,6 +392402,152 @@
       ]
     },
     {
+      "name": "599. OpenRouter /v1/images/generations through the dedicated images endpoint (#11372 / PR #11373) (openrouter image generation)",
+      "description": "OpenRouter serves image-only models such as FLUX only through POST /api/v1/images, whose body is not OpenAI's: usage is prompt/completion tokens plus a billed cost, images carry a media_type, the generation id is the x-generation-id response header and reference images go in input_references. Bifrost converts /v1/images/generations to that endpoint. These cases pin the b64_json and url responses (image data, generation id, output format from media_type, token usage and the billed cost, the size tier \"1K\" accepted as sent) and that an unusable input image is a 400 before any upstream call. Streaming and /v1/images/edits are not supported on OpenRouter. The tier-size pricing path (a \"1K\" response with no billed cost priced from a per-pixel catalog row) cannot be forced against the live API and is pinned by TestCalculateCost_ImageGeneration_OpenRouterTierSize_PixelOnlyRow_NoBilledCost in framework/modelcatalog/datasheet.",
+      "item": [
+        {
+          "name": "/v1/images/generations - b64_json image, generation id, usage and billed cost - openrouter/black-forest-labs/flux-3-1-image - #11372",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image generated through the images endpoint', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data, 'no images: ' + pm.response.text().slice(0, 500)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(j.data[0].b64_json, 'no inline image data').to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.data[0].index).to.eql(0);",
+                  "  pm.expect(j.id, 'generation id (x-generation-id) missing: ' + pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('openrouter');",
+                  "  pm.expect(j.output_format, 'output format from media_type').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('usage and the OpenRouter billed cost are carried', function () {",
+                  "  var u = pm.response.json().usage;",
+                  "  pm.expect(u, 'usage missing').to.be.an('object');",
+                  "  pm.expect(u.output_tokens, 'usage: ' + JSON.stringify(u)).to.be.above(0);",
+                  "  pm.expect(u.cost && u.cost.total_cost, 'cost: ' + JSON.stringify(u)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"a red panda astronaut, flat illustration\",\n  \"size\": \"1K\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/images/generations - response_format url returns a signed URL - openrouter/black-forest-labs/flux-3-1-image - #11372",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image returned as a URL', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data, 'no images: ' + pm.response.text().slice(0, 500)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(j.data[0].url, 'no url: ' + pm.response.text().slice(0, 500)).to.match(/^https:\\/\\//);",
+                  "  pm.expect(j.id, 'generation id missing').to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('openrouter');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"a red panda astronaut, flat illustration\",\n  \"size\": \"1K\",\n  \"response_format\": \"url\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] /v1/images/generations - an input image with an ftp scheme is rejected before OpenRouter is called - openrouter/black-forest-labs/flux-3-1-image - #11372",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unusable input image is a 400 naming the input image', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.eql(400);",
+                  "  var msg = JSON.stringify(pm.response.json());",
+                  "  pm.expect(msg, 'error does not name the input image: ' + msg).to.include('invalid input image');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/black-forest-labs/flux-3-1-image\",\n  \"prompt\": \"make it a watercolor\",\n  \"size\": \"1K\",\n  \"input_images\": [\n    \"ftp://example.com/a.png\"\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "590. Chat rejected in favour of /v1/responses is replayed through Responses (#7275 / PR #10773) (responses-required-replay)",
       "description": "OpenAI's GPT-5.6 and GPT-6 reasoning models reject a /v1/chat/completions request that carries function tools together with reasoning_effort: 400 \"Function tools with reasoning_effort are not supported for <model> in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\" The compat toggle force_reasoning_only_models_to_responses (folder 168) only routes a model up front when its datasheet row sets supports_reasoning_with_tool_calls: false, and the gpt-6-luna row does not. Core now replays such a rejected chat request through the provider's Responses API, converts the answer or stream back to chat, and serves later chat requests for that provider and model through Responses directly. A request with a chat parameter the Responses API cannot carry (n > 1, stop, seed, logit_bias, penalties, audio, prediction, web_search_options) keeps the provider's error instead of losing that parameter.\n\n590.1 pins the non-streaming replay: 200, converted_request_type responses, Responses-shaped outbound body with the tool and effort low kept, tool call mapped back to chat. Red before the fix (the provider 400 reached the caller). 590.2 is the streaming variant; in a full run 590.1 has already taught the gateway that gpt-6-luna needs Responses, so 590.2 checks the warm path. 590.4 streams on openai/gpt-5.6-luna, which no other row uses, so its first request is rejected and replayed: the streaming replay branch runs even in a full run. Both stream rows require [DONE] to be the last event. 590.3 pins the guard: with seed set, the provider's 400 is returned unchanged. If the datasheet later marks gpt-6-luna for Responses, 590.1 and 590.2 stay green through the compat route.",
       "item": [
