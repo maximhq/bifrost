@@ -102,13 +102,16 @@ type Config struct {
 - **`PricingURL`**: Overrides the default URL (`https://getbifrost.ai/datasheet`) for downloading the pricing sheet.
 - `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer or a negative value uses the 24-hour default. Set it to zero for manual syncs. For positive intervals, the Go APIs `Init` and `UpdateSyncConfig` accept 3600 through 9223372036 seconds. An invalid update leaves the current schedule unchanged.
 
-This configuration is passed during the initialization of the `ModelCatalog`:
+Pass the configuration and a context that lasts for the lifetime of the catalog to `Init`.
 
 ```go
 config := &modelcatalog.Config{
     PricingURL: new("https://my-custom-url.com/pricing.json"),
 }
-modelCatalog, err := modelcatalog.Init(context.Background(), config, configStore, live, logger)
+modelCatalog, err := modelcatalog.Init(ctx, config, configStore, live, logger)
+if err != nil {
+    return err
+}
 ```
 
 `live` is the live store (`framework/livestore`) the catalog keeps its pricing and model data in: create it with `livestore.New()` and load it from the config store's database with `live.LoadAll(ctx, configStore.DB())` before initializing the catalog.
@@ -431,14 +434,18 @@ This is automatically done in Bifrost gateway initialization for all providers t
 
 ### Reloading Configuration
 
-You can reload the pricing configuration at runtime if you need to change the pricing URL or sync interval.
+`UpdateSyncConfig` replaces the catalog's sync configuration. Omitted URLs revert to their defaults. To change just the interval, copy the current configuration so the custom pricing URL and other feed settings stay in effect.
 
 ```go
-newConfig := &modelcatalog.Config{
-    PricingSyncInterval: new(int64(12 * 3600)),
+next := *config
+next.PricingSyncInterval = new(int64(12 * 3600))
+if err := modelCatalog.UpdateSyncConfig(ctx, &next); err != nil {
+    return err
 }
-err := modelCatalog.UpdateSyncConfig(ctx, newConfig)
+config = &next
 ```
+
+A positive interval starts a refresh immediately. If a download fails, the new schedule remains in effect. Setting the interval to zero skips the refresh.
 
 ## Error Handling and Fallbacks
 

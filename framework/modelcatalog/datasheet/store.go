@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"golang.org/x/sync/semaphore"
 )
 
 // Defaults for sync configuration and timeouts. Exposed so the composer can
@@ -75,7 +76,7 @@ type Store struct {
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
-	pricingLoadMu          sync.Mutex                                                    // serialize pricing snapshots through publication
+	pricingLoad            *semaphore.Weighted                                           // one pricing snapshot through publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so
 	// caches built from the previous sheet can be dropped.
@@ -141,6 +142,7 @@ func New(configStore configstore.ConfigStore, live *livestore.Store, logger sche
 	s := &Store{
 		configStore:         configStore,
 		logger:              logger,
+		pricingLoad:         semaphore.NewWeighted(1),
 		url:                 cfg.URL,
 		modelParametersURL:  cfg.ModelParametersURL,
 		syncInterval:        cfg.SyncInterval,

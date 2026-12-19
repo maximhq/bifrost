@@ -299,9 +299,12 @@ func (s *Store) LoadFromDB(ctx context.Context) error {
 	if s.configStore == nil {
 		return nil
 	}
-	// Keep reads in publication order without blocking price lookups on I/O.
-	s.pricingLoadMu.Lock()
-	defer s.pricingLoadMu.Unlock()
+	// Serialize snapshots through publication. A canceled reload can leave
+	// the queue while another caller is still reading its snapshot.
+	if err := s.pricingLoad.Acquire(ctx, 1); err != nil {
+		return fmt.Errorf("waiting to reload pricing: %w", err)
+	}
+	defer s.pricingLoad.Release(1)
 	records, err := s.configStore.GetModelPrices(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load pricing from database: %w", err)

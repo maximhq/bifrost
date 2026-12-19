@@ -227,7 +227,8 @@ func (s *pausedPricingStore) GetModelPrices(ctx context.Context) ([]tables.Table
 	return rows, err
 }
 
-func TestCleanupCancelsActivePricingReload(t *testing.T) {
+func newPausedPricingCatalog(t *testing.T, cfg *Config) (*ModelCatalog, *pausedPricingStore) {
+	t.Helper()
 	logger := bifrost.NewNoOpLogger()
 	cs, err := configstore.NewConfigStore(t.Context(), &configstore.Config{
 		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
@@ -236,20 +237,30 @@ func TestCleanupCancelsActivePricingReload(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cs.Close(context.Background()) })
 	store := &pausedPricingStore{ConfigStore: cs, read: make(chan context.Context, 1), release: make(chan struct{})}
-	defer close(store.release)
 	live := livestoretest.New(t)
 	require.NoError(t, live.LoadAll(t.Context(), cs.DB()))
-	cfg := &Config{PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0))}
 	mc, err := Init(t.Context(), cfg, store, live, logger)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = mc.Cleanup() })
+	t.Cleanup(func() { close(store.release) })
 	store.pause.Store(true)
-	mc.schedulePricingReload()
+	return mc, store
+}
+
+func triggerPendingPricingReload(t *testing.T, mc *ModelCatalog) {
+	t.Helper()
 	mc.syncMu.RLock()
 	timer := mc.pricingReloadTimer
 	mc.syncMu.RUnlock()
 	require.NotNil(t, timer)
 	require.True(t, timer.Reset(0))
+}
+
+func TestCleanupCancelsActivePricingReload(t *testing.T) {
+	cfg := &Config{PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0))}
+	mc, store := newPausedPricingCatalog(t, cfg)
+	mc.schedulePricingReload()
+	triggerPendingPricingReload(t, mc)
 	var readCtx context.Context
 	select {
 	case readCtx = <-store.read:
@@ -266,6 +277,40 @@ func TestCleanupCancelsActivePricingReload(t *testing.T) {
 		require.ErrorIs(t, readCtx.Err(), context.Canceled)
 	case <-time.After(2 * time.Second):
 		t.Fatal("cleanup did not cancel the active pricing read")
+	}
+}
+
+func TestCleanupCancelsQueuedPricingReload(t *testing.T) {
+	cfg := &Config{PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0))}
+	mc, store := newPausedPricingCatalog(t, cfg)
+	// Hold an independent snapshot until after the background retry exits.
+	ctx, cancel := context.WithCancel(t.Context())
+	held := make(chan error, 1)
+	go func() { held <- mc.ReloadPricing(ctx) }()
+	defer func() {
+		cancel()
+		require.ErrorIs(t, <-held, context.Canceled)
+	}()
+	select {
+	case <-store.read:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the independent read did not take its snapshot")
+	}
+	mc.schedulePricingReload()
+	triggerPendingPricingReload(t, mc)
+	require.Eventually(t, func() bool {
+		mc.syncMu.RLock()
+		defer mc.syncMu.RUnlock()
+		return mc.pricingReloadTimer == nil
+	}, 5*time.Second, time.Millisecond, "timer callback did not claim the pending read")
+	done := make(chan error, 1)
+	go func() { done <- mc.Cleanup() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		require.NoError(t, ctx.Err())
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup waited for an unrelated pricing read")
 	}
 }
 
@@ -380,11 +425,7 @@ func TestManualPricingReloadRetriesAfterCommit(t *testing.T) {
 			switch retry {
 			case "timer":
 				// Advance just the pending read. Both feed schedulers are off.
-				mc.syncMu.RLock()
-				timer := mc.pricingReloadTimer
-				mc.syncMu.RUnlock()
-				require.NotNil(t, timer)
-				require.True(t, timer.Reset(0))
+				triggerPendingPricingReload(t, mc)
 				require.Eventually(t, func() bool {
 					return mc.GetPricingEntryForModel("committed-model", "openai") != nil
 				}, 5*time.Second, 10*time.Millisecond)
