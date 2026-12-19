@@ -952,12 +952,10 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 
 			iterations := 0
 			for {
-				// check for context cancellation
-				select {
-				case <-ctx.Done():
+				// Stop on cancellation, but still send what earlier pages collected.
+				if ctx.Err() != nil {
 					bifrost.logger.Warn("context cancelled for provider %s", providerKey)
-					return
-				default:
+					break
 				}
 
 				iterations++
@@ -1006,7 +1004,10 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					providerKeyStatuses = append(providerKeyStatuses, response.KeyStatuses...)
 				}
 
-				if response == nil || len(response.Data) == 0 {
+				// An empty page does not end the listing: plugins (e.g. governance)
+				// filter each page after the provider paginates, so a page whose
+				// models were all filtered out can still carry a NextPageToken.
+				if response == nil {
 					break
 				}
 
@@ -5044,7 +5045,7 @@ func (bifrost *Bifrost) ensureLazyMCPManager() {
 // the Account no longer serves is removed. An edit keeps the client's connection unless it enables
 // the client, flips its session stickiness, changes the protocol version it negotiates, or changes
 // what an OpenAPI client is built from; a change to the headers, TLS settings or credentials a
-// running client dials with is applied by UpdateMCPClientCredentials, which redials it. The
+// running client dials with is applied by ReloadMCPClientCredentials, which redials it. The
 // configuration is checked with mcp.ValidateClientConfig first, the check a write runs before
 // storing it, so a configuration it refuses leaves a running client as it was and its error is
 // returned.
@@ -5134,9 +5135,9 @@ func (bifrost *Bifrost) attachMCPManager(manager *mcp.MCPManager) {
 	}
 }
 
-// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials its
+// ReloadMCPClientCredentials reconnects an existing MCP client with the credentials its
 // configuration in the Account now holds, so change them there first.
-func (bifrost *Bifrost) UpdateMCPClientCredentials(id string) error {
+func (bifrost *Bifrost) ReloadMCPClientCredentials(id string) error {
 	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
@@ -5700,14 +5701,35 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
 	}
 	bifrost.setModelCatalogOnContext(ctx)
+	// Record what the caller asked for before a hook rewrites it. When the transport hands this
+	// context to the inference path next, that path skips the hooks and keeps this route as the
+	// requested one instead of the rewritten provider/model the request now carries.
+	if req != nil {
+		provider, model, _ := req.GetRequestFields()
+		stampRequestedRoute(ctx, schemas.Route{Provider: provider, Model: model})
+	}
 
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
 	pipeline.RunPreRequestHooks(ctx, req)
+	// A transport that hands this context to the inference path next must not route it twice.
+	ctx.MarkPreRequestHooksDone()
 	// This path has no downstream post-hook cleanup, so drain any plugin logs
 	// emitted by PreRequestHook here to avoid them bleeding into a later request
 	// on a reused/long-lived context (e.g. realtime WS connections).
 	flushPluginLogs(ctx)
+}
+
+// turnProcessingRegion returns the processing region of the upstream connection serving a
+// WebSocket or realtime turn. A connection outlives configuration changes and can reach an
+// endpoint the provider is not configured for (chatgpt.com for a Codex turn), so the region its
+// transport recorded when it dialed wins; without one, the provider's current configuration
+// decides.
+func (bifrost *Bifrost) turnProcessingRegion(ctx *schemas.BifrostContext, provider schemas.ModelProvider) schemas.ProcessingRegion {
+	if region, ok := schemas.ProcessingRegionFromContext(ctx); ok {
+		return region
+	}
+	return schemas.ProviderProcessingRegion(bifrost.getProviderByKey(provider))
 }
 
 // RunStreamPreHooks acquires a plugin pipeline, sets up tracing context, runs PreLLMHooks,
@@ -5814,15 +5836,18 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 	}
 
 	wsProvider, wsModel, _ := preReq.GetRequestFields()
+	wsProcessingRegion := bifrost.turnProcessingRegion(ctx, wsProvider)
 	postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, requestStartedAt)
 		// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 		// can read requestType/provider/model from the chunk or error.
 		if result != nil {
 			result.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
+			result.ApplyProcessingRegion(wsProcessingRegion)
 		}
 		if err != nil {
 			err.PopulateExtraFields(req.RequestType, wsProvider, wsModel, wsModel)
+			err.ApplyProcessingRegion(wsProcessingRegion)
 		}
 		resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, preCount)
 		if IsFinalChunk(ctx) {
@@ -5946,6 +5971,7 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 	// since its copied values do not include the context's private log store.
 	drainAndAttachPluginLogs(ctx)
 	provider, model, _ = preReq.GetRequestFields()
+	processingRegion := bifrost.turnProcessingRegion(ctx, provider)
 
 	return &RealtimeTurnHooks{
 		PostHookRunner: func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -5960,9 +5986,11 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 			}
 			if result != nil {
 				result.PopulateExtraFields(requestType, provider, model, resolvedModel)
+				result.ApplyProcessingRegion(processingRegion)
 			}
 			if err != nil {
 				err.PopulateExtraFields(requestType, provider, model, resolvedModel)
+				err.ApplyProcessingRegion(processingRegion)
 			}
 			resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, preCount)
 			drainAndAttachPluginLogs(ctx)
@@ -6347,7 +6375,10 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// An MCP agent loop's later turn continues a request that was already routed: it keeps
 	// turn 1's requested route rather than stamping the rewritten model it now carries.
 	continuation := agentContinuationRoute(ctx)
-	if continuation != nil {
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks) stamped the caller's
+	// route before they rewrote it; keep that one.
+	transportRouted := continuation == nil && ctx.PreRequestHooksDone()
+	if continuation != nil || transportRouted {
 		requested = requestedRouteFromContext(ctx)
 	}
 	// Read now: the first fallback clears a direct key from the context.
@@ -6357,7 +6388,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	if continuation == nil {
+	if continuation == nil && !transportRouted {
 		stampRequestedRoute(ctx, requested)
 	}
 
@@ -6369,14 +6400,17 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		// tryRequest can stamp the response before post-hooks, where logging reads it.
 		ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, time.Now())
 	}
+	var deliveryAbandoned bool
 	// Backstop for the returned body if a post-hook replaced the response.
 	defer func() {
-		ctx.StampUpstreamLatency()
+		if !deliveryAbandoned {
+			ctx.StampUpstreamLatency()
+		}
 		populateLatencyExtraFields(ctx, resp)
 	}()
 
 	if continuation != nil && continuation.Provider != "" && continuation.Model != "" {
-		resp, bifrostErr = bifrost.continueOnServedRoute(ctx, req, continuation)
+		resp, bifrostErr = bifrost.continueOnServedRoute(ctx, req, continuation, &deliveryAbandoned)
 		if bifrostErr == nil {
 			served = &schemas.Route{Provider: continuation.Provider, Model: continuation.Model}
 			servedFallback = continuation.IsFallback
@@ -6428,7 +6462,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	bifrost.logger.Debug("primary provider %s with model %s and %d fallbacks", provider, model, len(fallbacks))
 
-	primaryResult, primaryErr := bifrost.tryRequest(ctx, req)
+	primaryResult, primaryErr := bifrost.tryRequest(ctx, req, &deliveryAbandoned)
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -6465,6 +6499,9 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
+		if checkClientDisconnect(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		bifrost.logger.Debug("trying fallback provider %s with model %s", fallback.Provider, fallback.Model)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
@@ -6496,7 +6533,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		}
 
 		// Try the fallback provider
-		result, fallbackErr := bifrost.tryRequest(ctx, fallbackReq)
+		result, fallbackErr := bifrost.tryRequest(ctx, fallbackReq, &deliveryAbandoned)
 		// Layer on Primary/IsFallback — the per-attempt code populates only
 		// attempt-level RoutingInfo (Provider/Model/Key/ResolvedKeyAlias);
 		// fallback-relative signals belong to the orchestrator scope.
@@ -6549,7 +6586,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 //
 // When turn 1 was served by a fallback, the turn keeps that fallback's index and identity, and
 // gets its own fallback request ID so it is logged as its own attempt rather than over turn 1's.
-func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, servedRoute *schemas.RoutingInfo) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, servedRoute *schemas.RoutingInfo, deliveryAbandoned *bool) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	if !servedRoute.IsFallback {
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	} else {
@@ -6567,7 +6604,7 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	req.SetFallbacks(nil)
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("MCP agent continuation pinned to %s/%s, the route that served the first turn", servedRoute.Provider, servedRoute.Model))
 
-	result, bifrostErr := bifrost.tryRequest(ctx, req)
+	result, bifrostErr := bifrost.tryRequest(ctx, req, deliveryAbandoned)
 	if servedRoute.IsFallback {
 		var primaryProvider schemas.ModelProvider
 		var primaryModel string
@@ -6639,6 +6676,12 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
 	requested := schemas.Route{Provider: provider, Model: model}
+	// A transport that already ran the hooks (Bifrost.RunPreRequestHooks, e.g. the WebSocket
+	// Responses HTTP bridge) stamped the caller's route before they rewrote it; keep that one.
+	transportRouted := ctx.PreRequestHooksDone()
+	if transportRouted {
+		requested = requestedRouteFromContext(ctx)
+	}
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
@@ -6646,7 +6689,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer func() {
 		bifrost.observeSessionOutcome(ctx, requested, served, servedFallback, directKey, bifrostErr)
 	}()
-	stampRequestedRoute(ctx, requested)
+	if !transportRouted {
+		stampRequestedRoute(ctx, requested)
+	}
 
 	ctx.ResetUpstreamLatency()
 	ctx.ResetStreamOverhead()
@@ -6734,6 +6779,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
+		if checkClientDisconnect(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
@@ -6824,7 +6872,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 // tryRequest is a generic function that handles common request processing logic
 // It consolidates queue setup, plugin pipeline execution, enqueue logic, and response handling
-func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, deliveryAbandoned *bool) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	// Each attempt gets its own log row; mark where its window begins.
 	ctx.MarkAttemptStart()
 	provider, model, _ := req.GetRequestFields()
@@ -7059,11 +7107,12 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				return onError(bifrostErrVal)
 			}
 		}
-		// Abandoned: the worker now owns the message. It bills the terminal value
-		// when it arrives and returns the message to the pool, so it must not be
+		// The worker owns the message and final trace timing. It bills the terminal
+		// value when it arrives and returns the message to the pool, so it must not be
 		// touched here (releasing it now would let the next request reuse channels
 		// the worker is still about to write to). provider and model are the
 		// post-hook request's, the target the worker was polling, as on its own errors.
+		*deliveryAbandoned = true
 		bifrostErr := newBifrostCtxDoneError(ctx, "waiting for provider response")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
 		return nil, bifrostErr
@@ -7693,6 +7742,10 @@ func executeRequestWithRetries[T any](
 	lastWasStructuredOutputForceTool := false
 
 	for attempts = 0; attempts <= config.NetworkConfig.MaxRetries+extraAttempts; attempts++ {
+		// A client that left while its call was kept running gets no further paid attempt.
+		if attempts > 0 && clientDisconnected(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts)
 
 		// Reset the trail on the first attempt so a reused caller context
@@ -7906,6 +7959,19 @@ func executeRequestWithRetries[T any](
 				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
 				bifrostError = newBifrostCtxDoneError(ctx, stage)
 				break
+			}
+			// A kept-alive request can lose its client during backoff without
+			// ending its context. Preserve the last failure and its retry count.
+			if checkClientDisconnect(ctx) {
+				ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts-1)
+				break
+			}
+		} else if GetIntFromContext(ctx, schemas.BifrostContextKeyFallbackIndex) > 0 && checkClientDisconnect(ctx) {
+			// A kept-alive primary can lose its client while the fallback is queued.
+			// Completing an in-flight call never authorizes starting another one.
+			return result, &schemas.BifrostError{
+				IsBifrostError: true, StatusCode: new(499), AllowFallbacks: new(false),
+				Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: "Client disconnected before fallback dispatch", Error: context.Canceled},
 			}
 		}
 
@@ -8187,6 +8253,9 @@ func executeRequestWithRetries[T any](
 		}
 
 		errMessage := bifrostError.GetErrorString()
+		if ids := providerUtils.FormatProviderRequestIDs(bifrostError.ExtraFields.ProviderRequestIDs); ids != "" {
+			errMessage += " (" + ids + ")"
+		}
 		if shouldRetry {
 			logger.Debug("attempt failed with a %s error, will retry: %s", class, errMessage)
 		}
@@ -8900,9 +8969,14 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// selection error) still produce a populated RoutingInfo on the error —
 		// otherwise the post-retry populate at line ~6221 would clobber RoutingInfo
 		// to a zero value, leaving new consumers without provider/model context.
+		// The processing region is fixed by the provider's configuration, so every
+		// attempt on this provider carries the same one; a fallback runs on another
+		// provider's worker and reads its own.
+		processingRegion := schemas.ProviderProcessingRegion(provider)
 		attemptRoutingInfo := schemas.RoutingInfo{
-			Provider: provider.GetProviderKey(),
-			Model:    originalModelRequested,
+			Provider:         provider.GetProviderKey(),
+			Model:            originalModelRequested,
+			ProcessingRegion: processingRegion,
 		}
 		// The per-attempt closures overwrite this with BuildRoutingInfo, which already
 		// carries the caller's requested route. The pre-seed only survives when every
@@ -8923,6 +8997,18 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		var heldBackError atomic.Bool
 		// Set once the current attempt's provider goroutine has ended the stream for plugins.
 		var streamEnded atomic.Bool
+
+		// Key rotation can change the billed model. Publish the policy only
+		// after resolving this attempt's alias and raw-body passthrough.
+		var keepOnDisconnect bool
+		setDisconnectPolicy := func() {
+			keepOnDisconnect = completeOnClientDisconnect(req.Context, config, baseProvider, resolvedModel, &req.BifrostRequest)
+			if keepOnDisconnect {
+				req.Context.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+			} else {
+				req.Context.ClearValue(schemas.BifrostContextKeyCompleteOnClientDisconnect)
+			}
+		}
 
 		// Execute request with retries. For streaming, the plugin pipeline,
 		// postHookRunner, and finalizer are allocated per-attempt inside the
@@ -8960,12 +9046,14 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
+				setDisconnectPolicy()
 				applyRawCaptureSignals(req.Context, config)
 				applyProviderProxySignal(req.Context, config)
 				// Snapshot per-attempt so postHookRunner doesn't observe a later retry's
 				// alias while this attempt's provider goroutine is still emitting chunks.
 				attemptResolvedModel := resolvedModel
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
+				attemptRoutingInfo.ProcessingRegion = processingRegion
 				// Layer fallback identity here — the reliable write point. The orchestrator's
 				// post-hand-off ctx write (handleStreamRequest) races the streaming response's
 				// async per-chunk post-hooks, so set IsFallback/Primary on the per-attempt
@@ -9026,7 +9114,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						return nil, err
 					}
 					if err != nil {
-						streamusage.Estimate(ctx, &schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}, attemptResolvedModel, err)
+						input := schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}
+						if !unbilledStreamCancellation(ctx, config, baseProvider, attemptResolvedModel, &input, err) {
+							streamusage.Estimate(ctx, &input, attemptResolvedModel, err)
+						}
+						// The estimate can create billed usage after PopulateRoutingInfo stamped the
+						// region, and a failed request is priced from its usage alone.
+						err.ApplyProcessingRegion(perAttemptRoutingInfo.ProcessingRegion)
 					}
 					resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, len(*bifrost.llmPlugins.Load()))
 					if IsFinalChunk(ctx) {
@@ -9108,9 +9202,11 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
+				setDisconnectPolicy()
 				applyRawCaptureSignals(req.Context, config)
 				applyProviderProxySignal(req.Context, config)
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
+				attemptRoutingInfo.ProcessingRegion = processingRegion
 				if injectedTools != nil {
 					return bifrost.runInjectedTools(provider, config, req, k, injectedTools)
 				}
@@ -9121,6 +9217,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					result, bifrostError = fallback, nil
 				}
 			}
+		}
+
+		// Unary calls and failed stream startups can finish before the first
+		// socket poll. Record a disconnect before terminal post-hooks log them.
+		if keepOnDisconnect && (bifrostError != nil || !IsStreamRequestType(req.RequestType)) {
+			checkClientDisconnect(req.Context)
 		}
 
 		// For streaming with an error, route release through the LAST attempt's
@@ -9302,7 +9404,8 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 	if req == nil || req.Context == nil {
 		return
 	}
-	if IsStreamRequestType(req.RequestType) {
+	streaming := IsStreamRequestType(req.RequestType)
+	if streaming {
 		if bifrostErr != nil && !req.streamPostHooksRan {
 			_, _ = bifrost.runStreamErrorPostHooks(req.Context, bifrostErr)
 		}
@@ -9318,18 +9421,23 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 		drainAndAttachPluginLogs(req.Context)
 	}
 	// Every writer has finished, so complete the trace here: one snapshot, all connectors.
-	bifrost.completeAbandonedTrace(req.Context)
+	bifrost.completeAbandonedTrace(req.Context, streaming)
 }
 
 // Ends the root span and flushes a trace whose completion the transport skipped,
 // mirroring the streaming trace completer.
-func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext) {
+func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext, streaming bool) {
 	tracer, traceID, err := GetTracerFromContext(ctx)
 	if err != nil || tracer == nil {
 		return
 	}
 	// Completing before the transport attaches its plugin logs would drop them.
 	tracer.AwaitTransportHandoff(traceID)
+	// The worker owns final timing after delivery has been abandoned.
+	ctx.StampUpstreamLatency()
+	if streaming {
+		ctx.StampStreamOverhead()
+	}
 	if rootHandle := tracer.GetSpanHandleByID(traceID, nil); rootHandle != nil {
 		tracer.EndSpan(rootHandle, schemas.SpanStatusError, "client disconnected before response")
 	}
@@ -9351,7 +9459,7 @@ func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext) {
 func (bifrost *Bifrost) drainAbandonedStream(ctx *schemas.BifrostContext, stream chan *schemas.BifrostStreamChunk) {
 	if stream == nil {
 		if ctx != nil {
-			bifrost.completeAbandonedTrace(ctx)
+			bifrost.completeAbandonedTrace(ctx, true)
 		}
 		return
 	}
@@ -9359,7 +9467,7 @@ func (bifrost *Bifrost) drainAbandonedStream(ctx *schemas.BifrostContext, stream
 		for range stream { //nolint:revive // draining; the chunks are deliberately discarded
 		}
 		if ctx != nil {
-			bifrost.completeAbandonedTrace(ctx)
+			bifrost.completeAbandonedTrace(ctx, true)
 		}
 	}()
 }
@@ -10622,10 +10730,17 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 // successfully resolved a provider.
 //
 // Per-request semantics: unlike PreLLMHook (which runs again on every fallback), PreRequestHook
-// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out.
+// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out. When a
+// transport already ran the phase on the same context through Bifrost.RunPreRequestHooks (e.g.
+// the WebSocket Responses handler before its HTTP bridge), the next pass consumes that mark and is
+// skipped: the routing decision the transport committed stands, and a rule chain such as
+// A -> B, B -> C cannot advance a second hop.
 func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
 	// If the skip plugin pipeline flag is set, skip the plugin pipeline
 	if skipPluginPipeline, ok := ctx.Value(schemas.BifrostContextKeySkipPluginPipeline).(bool); ok && skipPluginPipeline {
+		return
+	}
+	if ctx.TakePreRequestHooksDone() {
 		return
 	}
 	ctx.BlockRestrictedWrites()

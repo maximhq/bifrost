@@ -41,11 +41,13 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 	if request.Input.IsEmpty() {
 		return nil, providerUtils.InvalidRequestErrorf("OpenAI decisions require an input, and this request has none")
 	}
-	if partType := unsupportedOpenAIPartType(request.Input); partType != "" {
+	input := request.Input
+	var partType string
+	input.Messages, partType = providerUtils.PrepareDecisionMessages(input.Messages, schemas.OpenAI)
+	if partType != "" {
 		return nil, providerUtils.InvalidRequestErrorf("OpenAI decisions read text, JSON, image, output text, and refusal parts, not %q", partType)
 	}
 
-	input := request.Input
 	if input.Structured != nil {
 		text, err := providerUtils.MarshalSorted(input.Structured)
 		if err != nil {
@@ -73,24 +75,6 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 		PromptCacheKey:     request.PromptCacheKey,
 		PromptCacheOptions: request.PromptCacheOptions,
 	}, nil
-}
-
-// unsupportedOpenAIPartType returns the type of the first message part that is
-// neither text, output text, a refusal, JSON, nor an image ("untyped" for a
-// part sent without a type), or "" when there is none. Only a part's type is
-// decoded for another kind, so it cannot be sent on.
-func unsupportedOpenAIPartType(input schemas.DecisionInput) string {
-	for _, message := range input.Messages {
-		for _, part := range message.Content.Parts {
-			switch {
-			case part.Type == "":
-				return "untyped"
-			case !part.IsTextual() && part.Type != schemas.DecisionInputPartTypeImage:
-				return part.Type
-			}
-		}
-	}
-	return ""
 }
 
 // openAIMessageItems returns the items with each message's id and status

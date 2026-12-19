@@ -45,14 +45,15 @@ type TableKey struct {
 	AzureUseVoiceLiveEndpoints *bool `gorm:"column:azure_use_voice_live_endpoints" json:"azure_use_voice_live_endpoints,omitempty"`
 
 	// Vertex config fields (embedded)
-	VertexProjectID               *schemas.SecretVar `gorm:"type:text" json:"vertex_project_id,omitempty"`
-	VertexProjectNumber           *schemas.SecretVar `gorm:"type:text" json:"vertex_project_number,omitempty"`
-	VertexRegion                  *schemas.SecretVar `gorm:"type:text" json:"vertex_region,omitempty"`
-	VertexAuthCredentials         *schemas.SecretVar `gorm:"type:text" json:"vertex_auth_credentials,omitempty"`
-	VertexForceSingleRegion       *bool              `gorm:"column:vertex_force_single_region" json:"vertex_force_single_region,omitempty"`
-	VertexUseSessionRouting       *bool              `gorm:"column:vertex_use_session_routing" json:"vertex_use_session_routing,omitempty"`
-	VertexAWSWorkloadIdentityJSON *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
-	VertexBatchGCSConfigJSON      *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BatchGCSConfig
+	VertexProjectID                 *schemas.SecretVar `gorm:"type:text" json:"vertex_project_id,omitempty"`
+	VertexProjectNumber             *schemas.SecretVar `gorm:"type:text" json:"vertex_project_number,omitempty"`
+	VertexRegion                    *schemas.SecretVar `gorm:"type:text" json:"vertex_region,omitempty"`
+	VertexAuthCredentials           *schemas.SecretVar `gorm:"type:text" json:"vertex_auth_credentials,omitempty"`
+	VertexForceSingleRegion         *bool              `gorm:"column:vertex_force_single_region" json:"vertex_force_single_region,omitempty"`
+	VertexUseSessionRouting         *bool              `gorm:"column:vertex_use_session_routing" json:"vertex_use_session_routing,omitempty"`
+	VertexUseNativeStructuredOutput *bool              `gorm:"column:vertex_use_native_structured_output" json:"vertex_use_native_structured_output,omitempty"`
+	VertexAWSWorkloadIdentityJSON   *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
+	VertexBatchGCSConfigJSON        *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BatchGCSConfig
 
 	// Bedrock config fields (embedded)
 	BedrockAccessKey         *schemas.SecretVar `gorm:"type:text" json:"bedrock_access_key,omitempty"`
@@ -296,6 +297,8 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.VertexForceSingleRegion = &fsr
 		sr := k.VertexKeyConfig.UseSessionRouting
 		k.VertexUseSessionRouting = &sr
+		nso := k.VertexKeyConfig.UseNativeStructuredOutput
+		k.VertexUseNativeStructuredOutput = &nso
 		wif, err := MarshalVertexAWSWorkloadIdentityJSON(k.VertexKeyConfig.AWSWorkloadIdentity)
 		if err != nil {
 			return err
@@ -313,6 +316,7 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.VertexAuthCredentials = nil
 		k.VertexForceSingleRegion = nil
 		k.VertexUseSessionRouting = nil
+		k.VertexUseNativeStructuredOutput = nil
 		k.VertexAWSWorkloadIdentityJSON = nil
 		k.VertexBatchGCSConfigJSON = nil
 	}
@@ -1137,7 +1141,7 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		k.AzureKeyConfig = azureConfig
 	}
 	// Reconstruct Vertex config if fields are present
-	if k.VertexProjectID != nil || k.VertexProjectNumber != nil || k.VertexRegion != nil || k.VertexAuthCredentials != nil || k.VertexForceSingleRegion != nil || k.VertexUseSessionRouting != nil || (k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "") || (k.VertexBatchGCSConfigJSON != nil && *k.VertexBatchGCSConfigJSON != "") {
+	if k.VertexProjectID != nil || k.VertexProjectNumber != nil || k.VertexRegion != nil || k.VertexAuthCredentials != nil || k.VertexForceSingleRegion != nil || k.VertexUseSessionRouting != nil || k.VertexUseNativeStructuredOutput != nil || (k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "") || (k.VertexBatchGCSConfigJSON != nil && *k.VertexBatchGCSConfigJSON != "") {
 		config := &schemas.VertexKeyConfig{}
 
 		if k.VertexProjectID != nil {
@@ -1159,6 +1163,9 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		}
 		if k.VertexUseSessionRouting != nil {
 			config.UseSessionRouting = *k.VertexUseSessionRouting
+		}
+		if k.VertexUseNativeStructuredOutput != nil {
+			config.UseNativeStructuredOutput = *k.VertexUseNativeStructuredOutput
 		}
 		if k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "" {
 			var wif schemas.VertexAWSWorkloadIdentityConfig

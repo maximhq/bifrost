@@ -43,6 +43,10 @@ import (
 // "<baseID>_ts_<signature>".
 const ThoughtSignatureSeparator = "_ts_"
 
+// ThoughtSignatureCallMarker prefixes a reasoning item's encrypted_content that carries one
+// function call's Gemini thoughtSignature, formatted as "<marker><callID>:<base64 signature>".
+const ThoughtSignatureCallMarker = "bfts_"
+
 // anthropicUnsafeToolUseIDCharRegex matches any character outside Anthropic's
 // required tool_use/tool_result id charset (^[a-zA-Z0-9_-]+$).
 var anthropicUnsafeToolUseIDCharRegex = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
@@ -3009,8 +3013,8 @@ func rootErrorMessage(raw interface{}) string {
 
 // HandleProviderAPIError processes error responses from provider APIs.
 // It attempts to unmarshal the error response and returns a BifrostError
-// with the appropriate status code and error information, and the retry hint from the
-// response headers (see ApplyRetryAfter).
+// with the appropriate status code and error information, and the retry hint and the
+// provider's request IDs from the response headers (see ApplyRetryAfter, ApplyProviderRequestIDs).
 // HTML detection only runs if JSON parsing fails to avoid expensive regex operations
 // on responses that are almost certainly valid JSON. errorResp must be a pointer to
 // the target struct for unmarshaling.
@@ -3020,6 +3024,7 @@ func HandleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.Bif
 	}
 	bifrostErr := handleProviderAPIError(resp, errorResp)
 	ApplyRetryAfter(bifrostErr, &resp.Header)
+	ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 
@@ -3657,7 +3662,11 @@ func NewBifrostBadRequestError(message string) *schemas.BifrostError {
 // ErrRequestBodyConversion, which the HTTP layer defaults to 500. That default is right for
 // a genuine conversion bug and wrong for a request that can never succeed as written: the
 // caller cannot fix a 5xx by retrying, and 5xx is what infrastructure alerting pages on.
-type invalidRequestError struct{ msg string }
+type invalidRequestError struct {
+	msg   string
+	code  string // optional error.code, for a rejection that mirrors the upstream's own
+	param string // optional error.param, the request field at fault
+}
 
 func (e *invalidRequestError) Error() string { return e.msg }
 
@@ -3668,6 +3677,13 @@ func InvalidRequestErrorf(format string, args ...any) error {
 	return &invalidRequestError{msg: fmt.Sprintf(format, args...)}
 }
 
+// InvalidParamErrorf is InvalidRequestErrorf with the error.code and error.param the upstream
+// would return for the same request, so a client that branches on them sees no difference
+// between the gateway refusing the request and the provider refusing it.
+func InvalidParamErrorf(code, param, format string, args ...any) error {
+	return &invalidRequestError{msg: fmt.Sprintf(format, args...), code: code, param: param}
+}
+
 // AsBifrostBadRequestError converts a converter error into a 400 when it (or anything it
 // wraps) was built by InvalidRequestErrorf. The BifrostError carries the converter's own
 // message rather than the wrapped chain, because the outer "failed to convert messages:"
@@ -3675,7 +3691,14 @@ func InvalidRequestErrorf(format string, args ...any) error {
 func AsBifrostBadRequestError(err error) (*schemas.BifrostError, bool) {
 	var invalid *invalidRequestError
 	if errors.As(err, &invalid) {
-		return NewBifrostBadRequestError(invalid.msg), true
+		bifrostErr := NewBifrostBadRequestError(invalid.msg)
+		if invalid.code != "" {
+			bifrostErr.Error.Code = &invalid.code
+		}
+		if invalid.param != "" {
+			bifrostErr.Error.Param = invalid.param
+		}
+		return bifrostErr, true
 	}
 	return nil, false
 }
