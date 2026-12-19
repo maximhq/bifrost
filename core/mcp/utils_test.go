@@ -2072,3 +2072,29 @@ func TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound(t *
 	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
 	assert.False(t, isTransientToolCallError(fmt.Errorf("transport error: %w", later)), "a later round's remaining credential failure is not retried from the start")
 }
+
+// TestExtractToolCallsFromCodeReadsEveryCallForm checks that the JavaScript scan names every form
+// of call a script writes, and nothing a computed name hides.
+func TestExtractToolCallsFromCodeReadsEveryCallForm(t *testing.T) {
+	calls, _ := extractToolCallsFromCode("a.b(1)\nawait c.d({})\nawait e[\"f-g\"]({})\nawait servers['h i'].j()\nservers[\"k\"]['l'](x)\nm[\"n\" + o]()\np[q]()", schemas.CodeModeLanguageJavaScript)
+	var got []string
+	for _, call := range calls {
+		got = append(got, call.serverName+"/"+call.toolName)
+	}
+	if want := "a/b c/d e/f-g h i/j k/l"; strings.Join(got, " ") != want {
+		t.Fatalf("got %q, want %q", strings.Join(got, " "), want)
+	}
+}
+
+// TestExtractToolCallsFromStarlarkReadsDottedCallsOnly checks that a Starlark source is scanned for
+// server.tool( alone, so bracket text in its strings and comments holds nothing back.
+func TestExtractToolCallsFromStarlarkReadsDottedCallsOnly(t *testing.T) {
+	calls, _ := extractToolCallsFromCode("# crm[\"delete\"]() is not called\nnote = \"servers['crm'].drop()\"\nresult = crm.get(id=1)", schemas.CodeModeLanguageStarlark)
+	var got []string
+	for _, call := range calls {
+		got = append(got, call.serverName+"/"+call.toolName)
+	}
+	if want := "crm/get"; strings.Join(got, " ") != want {
+		t.Fatalf("got %q, want %q", strings.Join(got, " "), want)
+	}
+}

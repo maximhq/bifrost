@@ -1,0 +1,11 @@
+[error]
+Execution runtime error:
+
+code.star:1:5: got illegal token, want primary expression
+
+Hints:
+Check the error message above for details.
+Use: result = server_name.tool_name(param="value")
+Access dict values with brackets: result["key"]
+
+Available servers: github

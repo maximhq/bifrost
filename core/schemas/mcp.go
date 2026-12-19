@@ -511,6 +511,7 @@ type MCPToolManagerConfig struct {
 	// MaxInstructionsTotal bounds the whole aggregate, in bytes. 0 is the default.
 	MaxInstructionsTotal  int                `json:"max_instructions_total,omitempty"`
 	CodeModeLimits        *MCPCodeModeLimits `json:"code_mode_limits,omitempty"`        // Per-execution code mode budgets; nil keeps the defaults
+	CodeModeLanguage      CodeModeLanguage   `json:"code_mode_language,omitempty"`      // Language code mode scripts are written in; empty is starlark
 	OAuthPrivateAllowlist []string           `json:"oauth_private_allowlist,omitempty"` // Private hosts, IPs and CIDRs the MCP OAuth chain may reach for clients registered with admin auth
 }
 
@@ -643,6 +644,13 @@ const (
 	CodeModeBindingLevelServer CodeModeBindingLevel = "server"
 	CodeModeBindingLevelTool   CodeModeBindingLevel = "tool"
 )
+
+// CodeModeEngine is a code mode language a build can run: a codemode.Engine from
+// github.com/maximhq/bifrost/core/mcp/codemode, such as quickjs.Engine(). It is declared here so
+// BifrostConfig can carry engines without core importing them.
+type CodeModeEngine interface {
+	Language() CodeModeLanguage
+}
 
 // CodeModeLanguage names the language code mode scripts are written in.
 type CodeModeLanguage string

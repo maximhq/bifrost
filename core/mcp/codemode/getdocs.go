@@ -103,6 +103,10 @@ func (s *Host) handleGetToolDocs(ctx context.Context, toolCall schemas.ChatAssis
 		return nil
 	}
 	servers := serverNames(availableToolsPerClient)
+	requestedTool := toolName
+	serverTranslated, toolTranslated := false, false
+	requestedServer, serverTranslated = s.translateStubPath(requestedServer, profile, servers)
+	toolName, toolTranslated = s.translateStubPath(toolName, profile, servers)
 	if resp := match(servers); resp != nil {
 		return resp, nil
 	}
@@ -146,7 +150,11 @@ func (s *Host) handleGetToolDocs(ctx context.Context, toolCall schemas.ChatAssis
 	// Generate detailed documentation in the profile's language
 	docContent := profile.Docs(s.stub(ctx, profile, availableToolsPerClient, matchedClientName, matchedTools, toolNames, true))
 
-	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(docContent, "\n"), profile.FenceLanguage), false), nil
+	reply := fencedText(strings.TrimRight(docContent, "\n"), profile.FenceLanguage)
+	if serverTranslated || toolTranslated {
+		reply = s.translationNote(requestedTool, toolName, profile) + reply
+	}
+	return createToolResponseMessage(toolCall, reply, false), nil
 }
 
 // normalizeDocsArgs lets getToolDocs accept the spellings readToolFile does: server as

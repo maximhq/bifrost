@@ -6,13 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -29,9 +26,6 @@ import (
 	starlarkcm "github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/schemas"
 )
-
-// updateGolden rewrites the golden files from the current output instead of comparing.
-var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/golden from the current output")
 
 type testClientManager struct {
 	perClientCap       int
@@ -210,48 +204,24 @@ func goldenText(t *testing.T) map[string]string {
 	server := goldenCodeMode(schemas.CodeModeBindingLevelServer)
 	tool := goldenCodeMode(schemas.CodeModeBindingLevelTool)
 	return map[string]string{
-		"tools-server.txt":          goldenTools(t, server),
-		"tools-tool.txt":            goldenTools(t, tool),
-		"list-server.txt":           goldenCall(t, server, codemcp.ToolTypeListToolFiles, `{}`),
-		"list-tool.txt":             goldenCall(t, tool, codemcp.ToolTypeListToolFiles, `{}`),
-		"read-server.txt":           goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github.d.ts"}`),
-		"read-tool.txt":             goldenCall(t, tool, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github/create_issue.d.ts"}`),
-		"read-slice.txt":            goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github.d.ts","startLine":1,"endLine":3}`),
-		"read-unknown-server.txt":   goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/gitlab.d.ts"}`),
-		"read-unknown-tool.txt":     goldenCall(t, tool, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github/close_issue.d.ts"}`),
-		"docs.txt":                  goldenCall(t, server, codemcp.ToolTypeGetToolDocs, `{"server":"github","tool":"create_issue"}`),
-		"docs-unknown-tool.txt":     goldenCall(t, server, codemcp.ToolTypeGetToolDocs, `{"server":"github","tool":"close_issue"}`),
-		"execute-no-data.txt":       goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const x = 1"}`),
-		"execute-result.txt":        goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"console.log(\"hi\")\nreturn {a: [1, 2], none: null}"}`),
-		"execute-syntax-error.txt":  goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const x = (\nreturn x"}`),
-		"execute-runtime-error.txt": goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const r = {}\nreturn r.missing.key"}`),
-		"execute-not-defined.txt":   goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"return gitlab.list({})"}`),
-		"execute-await.txt":         goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const r = await github.list_issues({})\nreturn r"}`),
-		"execute-python.txt":        goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"issues = github.list_issues(state=\"open\")\nresult = [i[\"title\"] for i in issues]"}`),
-	}
-}
-
-// TestJavaScriptModelFacingText pins every text the model reads from JavaScript code mode.
-func TestJavaScriptModelFacingText(t *testing.T) {
-	dir := filepath.Join("testdata", "golden")
-	for name, got := range goldenText(t) {
-		path := filepath.Join(dir, name)
-		if *updateGolden {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			continue
-		}
-		want, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if got != string(want) {
-			t.Errorf("%s changed.\n--- want\n%s\n--- got\n%s", name, want, got)
-		}
+		"tools-server.txt":           goldenTools(t, server),
+		"tools-tool.txt":             goldenTools(t, tool),
+		"list-server.txt":            goldenCall(t, server, codemcp.ToolTypeListToolFiles, `{}`),
+		"list-tool.txt":              goldenCall(t, tool, codemcp.ToolTypeListToolFiles, `{}`),
+		"read-server.txt":            goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github.d.ts"}`),
+		"read-tool.txt":              goldenCall(t, tool, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github/create_issue.d.ts"}`),
+		"read-slice.txt":             goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github.d.ts","startLine":1,"endLine":3}`),
+		"read-unknown-server.txt":    goldenCall(t, server, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/gitlab.d.ts"}`),
+		"read-unknown-tool.txt":      goldenCall(t, tool, codemcp.ToolTypeReadToolFile, `{"fileName":"servers/github/close_issue.d.ts"}`),
+		"docs.txt":                   goldenCall(t, server, codemcp.ToolTypeGetToolDocs, `{"server":"github","tool":"create_issue"}`),
+		"docs-unknown-tool.txt":      goldenCall(t, server, codemcp.ToolTypeGetToolDocs, `{"server":"github","tool":"close_issue"}`),
+		"execute-no-data.txt":        goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const x = 1"}`),
+		"execute-result.txt":         goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"console.log(\"hi\")\nreturn {a: [1, 2], none: null}"}`),
+		"execute-syntax-error.txt":   goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const x = (\nreturn x"}`),
+		"execute-runtime-error.txt":  goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const r = {}\nreturn r.missing.key"}`),
+		"execute-not-defined.txt":    goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"return gitlab.list({})"}`),
+		"execute-await.txt":          goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"const r = await github.list_issues({})\nreturn r"}`),
+		"execute-other-language.txt": goldenCall(t, server, codemcp.ToolTypeExecuteToolCode, `{"code":"issues = github.list_issues(state=\"open\")\nresult = [i[\"title\"] for i in issues]"}`),
 	}
 }
 
@@ -259,7 +229,7 @@ func TestJavaScriptModelFacingText(t *testing.T) {
 // like it.
 func TestJavaScriptTextNamesNoOtherLanguage(t *testing.T) {
 	for name, text := range goldenText(t) {
-		if name == "execute-python.txt" {
+		if name == "execute-other-language.txt" {
 			text = strings.ReplaceAll(text, crossLanguageHint, "")
 		}
 		for _, word := range []string{"Starlark", "Python", ".pyi", "python"} {
@@ -268,8 +238,16 @@ func TestJavaScriptTextNamesNoOtherLanguage(t *testing.T) {
 			}
 		}
 	}
-	if text := goldenText(t)["execute-python.txt"]; !strings.Contains(text, crossLanguageHint) {
+	if text := goldenText(t)["execute-other-language.txt"]; !strings.Contains(text, crossLanguageHint) {
 		t.Errorf("Python-looking code gets no cross-language hint:\n%s", text)
+	}
+}
+
+// TestConsoleLogPrints checks that console.log writes its line into the reply of a run that
+// completes: the execute-result reply prints hi before its success line.
+func TestConsoleLogPrints(t *testing.T) {
+	if text := goldenText(t)["execute-result.txt"]; !strings.Contains(text, "Print output:\nhi\n") || !strings.Contains(text, "Execution completed successfully.") {
+		t.Fatalf("console.log(\"hi\") must print hi in a successful reply:\n%s", text)
 	}
 }
 

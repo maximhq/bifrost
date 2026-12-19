@@ -1802,6 +1802,13 @@ func AuthorizeCodeModeToolCall(ctx *schemas.BifrostContext, toolName string, con
 	return nil
 }
 
+// RequestAllowsTool reports whether the request's client and tool filters, as ctx holds them now, let it reach
+// the client's prefixed tool, by the checks GetToolPerClient applies to each tool, for one tool. No filter costs no allocation.
+func RequestAllowsTool(ctx context.Context, clientName, toolName string, logger schemas.Logger) bool {
+	includeClients, _ := ctx.Value(schemas.MCPContextKeyIncludeClients).([]string)
+	return (includeClients == nil || shouldIncludeClient(clientName, includeClients, logger)) && !shouldSkipToolForRequest(ctx, clientName, toolName)
+}
+
 // shouldSkipToolForRequest checks if a tool should be skipped based on the request context.
 // shouldSkipToolForRequest determines if a tool should be skipped based on request context filtering.
 // Context filtering can only NARROW the tools available, NOT expand beyond client configuration.
@@ -2328,33 +2335,41 @@ func validateNormalizedToolName(normalizedName string) error {
 	return nil
 }
 
-// extractToolCallsFromCode extracts tool calls from Python/Starlark code
-// Tool calls are in the format: server_name.tool_name(...)
-func extractToolCallsFromCode(code string) ([]toolCallInfo, error) {
+// starlarkToolCallPatterns match the tool calls a Starlark source names: server.tool(. Starlark
+// binds no other form, so a bracket in a Starlark string or comment never holds a script back.
+var starlarkToolCallPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`([a-zA-Z_$][a-zA-Z0-9_$]*)()\s*\.\s*([a-zA-Z_$][a-zA-Z0-9_$]*)()\s*\(`),
+}
+
+// javaScriptToolCallPatterns match the tool calls a JavaScript source names: server.tool( (optional await),
+// server["tool"](, servers["server"].tool( and servers["server"]["tool"](, either quote. Each match holds the
+// server in group 1 or 2 and the tool in group 3 or 4.
+var javaScriptToolCallPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?:await\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)()\s*\.\s*([a-zA-Z_$][a-zA-Z0-9_$]*)()\s*\(`),
+	regexp.MustCompile(`([a-zA-Z_$][a-zA-Z0-9_$]*)()\s*\[\s*(?:"([^"]+)"|'([^']+)')\s*\]\s*\(`),
+	regexp.MustCompile(`\bservers\s*\[\s*(?:"([^"]+)"|'([^']+)')\s*\]\s*\.\s*([a-zA-Z_$][a-zA-Z0-9_$]*)()\s*\(`),
+	regexp.MustCompile(`\bservers\s*\[\s*(?:"([^"]+)"|'([^']+)')\s*\]\s*\[\s*(?:"([^"]+)"|'([^']+)')\s*\]\s*\(`),
+}
+
+// extractToolCallsFromCode returns the tool calls code names, read with the patterns of its
+// language (starlarkToolCallPatterns, or javaScriptToolCallPatterns for JavaScript). It is a scan,
+// not a parse: a call it cannot see (a computed name) is held to tools_to_auto_execute when it is
+// invoked.
+func extractToolCallsFromCode(code string, language schemas.CodeModeLanguage) ([]toolCallInfo, error) {
+	patterns := starlarkToolCallPatterns
+	if language == schemas.CodeModeLanguageJavaScript {
+		patterns = javaScriptToolCallPatterns
+	}
 	toolCalls := []toolCallInfo{}
-
-	// Regex pattern to match tool calls:
-	// - Optional "await" keyword
-	// - Server name (identifier)
-	// - Dot
-	// - Tool name (identifier)
-	// - Opening parenthesis
-	// This pattern matches: await serverName.toolName( or serverName.toolName(
-	toolCallPattern := regexp.MustCompile(`(?:await\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\.\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(`)
-
-	// Find all matches
-	matches := toolCallPattern.FindAllStringSubmatch(code, -1)
-	for _, match := range matches {
-		if len(match) >= 3 {
-			serverName := match[1]
-			toolName := match[2]
-			toolCalls = append(toolCalls, toolCallInfo{
-				serverName: serverName,
-				toolName:   toolName,
-			})
+	for _, pattern := range patterns {
+		for _, match := range pattern.FindAllStringSubmatch(code, -1) {
+			server, tool := match[1]+match[2], match[3]+match[4]
+			if server == "" || tool == "" {
+				continue
+			}
+			toolCalls = append(toolCalls, toolCallInfo{serverName: server, toolName: tool})
 		}
 	}
-
 	return toolCalls, nil
 }
 

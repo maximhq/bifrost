@@ -145,6 +145,38 @@ func (c *CodeModeConfig) clone() *CodeModeConfig {
 	return &copied
 }
 
+// codeModeBindingsKey keys an unattended executeToolCode call's approved bindings in the context's trusted store,
+// which Value, GetUserValues and parent-context copies never expose; the unexported type keeps plugins out.
+type codeModeBindingsKey struct{}
+
+// pinCodeModeBindings stores a copy of bindings on ctx for the run the agent loop approved.
+func pinCodeModeBindings(ctx *schemas.BifrostContext, bindings map[string][]string) {
+	ctx.SetTrustedValue(codeModeBindingsKey{}, copyBindings(bindings))
+}
+
+// PinnedCodeModeBindings returns a copy of the bindings (server name -> raw tool names) the agent loop approved
+// the unattended JavaScript executeToolCode call on ctx with; a run binds exactly these.
+func PinnedCodeModeBindings(ctx context.Context) (map[string][]string, bool) {
+	bc, ok := ctx.(*schemas.BifrostContext)
+	if !ok || bc == nil {
+		return nil, false
+	}
+	bindings, ok := bc.TrustedValue(codeModeBindingsKey{}).(map[string][]string)
+	if !ok {
+		return nil, false
+	}
+	return copyBindings(bindings), true
+}
+
+// copyBindings returns a copy of bindings that shares nothing with it.
+func copyBindings(bindings map[string][]string) map[string][]string {
+	copied := make(map[string][]string, len(bindings))
+	for server, tools := range bindings {
+		copied[server] = append([]string(nil), tools...)
+	}
+	return copied
+}
+
 // PinnedCodeModeConfig returns a copy of the code mode record the request on ctx pinned, nil
 // when it has not pinned one yet. Changing the copy changes neither the pin nor any record.
 // The pin is kept in the context's trusted store (codemodepin), which Value, GetUserValues and

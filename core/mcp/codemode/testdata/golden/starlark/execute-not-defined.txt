@@ -1,0 +1,11 @@
+[error]
+Execution runtime error:
+
+code.star:1:10: undefined: gitlab
+
+Hints:
+Variable 'gitlab' is not defined.
+Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.
+Access tools using: server_name.tool_name(param="value")
+
+Available servers: github

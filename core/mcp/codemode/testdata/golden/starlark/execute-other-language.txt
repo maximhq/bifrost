@@ -1,0 +1,12 @@
+[error]
+Execution runtime error:
+
+code.star:1:8: got identifier, want newline
+
+Hints:
+This code looks like JavaScript, but executeToolCode runs Starlark (a subset of Python) now: read the .pyi files again and write the code in Starlark.
+Check the error message above for details.
+Use: result = server_name.tool_name(param="value")
+Access dict values with brackets: result["key"]
+
+Available servers: github

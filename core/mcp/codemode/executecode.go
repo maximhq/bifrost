@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -308,17 +309,10 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	if code == "" {
 		return Result{Logs: []string{}, Environment: ExecutionEnvironment{ServerKeys: []string{}}}
 	}
-	bindings := map[string][]string{}
-	for clientName, tools := range s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx)) {
-		client := s.clientManager.GetClientByName(clientName)
-		if client == nil || !client.ExecutionConfig.CodeModeFor(ctx) {
-			continue
-		}
-		for _, tool := range tools {
-			if tool.Function != nil && tool.Function.Name != "" {
-				bindings[clientName] = append(bindings[clientName], tool.Function.Name)
-			}
-		}
+	// An unattended run approved from its bindings runs with exactly those; any other binds the caller's tools now.
+	bindings, pinned := codemcp.PinnedCodeModeBindings(ctx)
+	if !pinned {
+		bindings = codemcp.CodeModeBindings(ctx, s.clientManager, s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx)))
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, config.ToolExecutionTimeout)
 	defer cancel()
@@ -348,6 +342,32 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 		result.WithheldMedia = media.withheld
 	}
 	return result
+}
+
+// dispatchable checks a nested call's tool against its client's policy and the request's filters as ctx holds
+// them now, whatever a hook changed: tools, the server's tools at the call's start, must list it too.
+func (s *Host) dispatchable(ctx *schemas.BifrostContext, server, tool string, tools []schemas.ChatTool) error {
+	client, _ := s.clientManager.GetClientForTool(ctx, tool)
+	if client == nil {
+		return unavailableTool(tool)
+	}
+	if err := codemcp.AuthorizeCodeModeToolCall(ctx, tool, client.ExecutionConfig); err != nil {
+		return &PublicError{Message: err.Error(), Cause: err}
+	}
+	if !listsTool(tools, tool) || !codemcp.RequestAllowsTool(ctx, server, tool, s.logger) {
+		return unavailableTool(tool)
+	}
+	return nil
+}
+
+// listsTool reports whether tools has one named name.
+func listsTool(tools []schemas.ChatTool, name string) bool {
+	return slices.ContainsFunc(tools, func(tool schemas.ChatTool) bool { return tool.Function != nil && tool.Function.Name == name })
+}
+
+// unavailableTool refuses a call to a tool the request's filter does not list.
+func unavailableTool(name string) error {
+	return &PublicError{Message: fmt.Sprintf("tool %q is not available to this request", name)}
 }
 
 // completionLine closes the reply of a run that finished. A nested call that returned an
@@ -412,6 +432,10 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 	// ToolsToExecute. A pre-hook rename is re-checked inside the op closure below.
 	if err := codemcp.AuthorizeCodeModeToolCall(ctx, toolName, client.ExecutionConfig); err != nil {
 		return nil, &PublicError{Message: err.Error(), Cause: err}
+	}
+	// The request's tool filter now, whatever the run bound at its start (a pinned run's approval).
+	if !listsTool(tools, toolName) {
+		return nil, unavailableTool(toolName)
 	}
 
 	// Strip the client name prefix from tool name before calling MCP server
@@ -524,11 +548,6 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 			if toolCallReq.Function.Name != nil && *toolCallReq.Function.Name != "" {
 				effectivePrefixedName = *toolCallReq.Function.Name
 				effectiveToolName = stripClientPrefix(effectivePrefixedName, clientName)
-				// The pre-hook may have rewritten the name: authorize the tool that
-				// CallTool will actually invoke, not only the one the code asked for.
-				if err := codemcp.AuthorizeCodeModeToolCall(nestedCtx, effectivePrefixedName, client.ExecutionConfig); err != nil {
-					return nil, &PublicError{Message: err.Error(), Cause: err}
-				}
 			}
 			if strings.TrimSpace(toolCallReq.Function.Arguments) == "" {
 				effectiveArgs = map[string]interface{}{}
@@ -541,6 +560,10 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 			}
 		}
 
+		// The tool CallTool will run, checked as the pre-hooks left the request (a rename, a narrowed filter).
+		if err := s.dispatchable(nestedCtx, clientName, effectivePrefixedName, tools); err != nil {
+			return nil, err
+		}
 		startTime := time.Now()
 		toolCtx, cancel := context.WithTimeout(nestedCtx, toolExecutionTimeout)
 		defer cancel()
