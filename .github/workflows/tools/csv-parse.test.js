@@ -54,6 +54,47 @@ test('CI dependency tree excludes the unpatched node-forge and braces packages',
   }
 });
 
+test('every override pinned to a version is the only copy of its package in the CI dependency tree', () => {
+  const pkg = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(join(__dirname, 'package-lock.json'), 'utf8'));
+  const pinned = Object.entries(pkg.overrides).filter(([, want]) => typeof want === 'string' && /^\d/.test(want));
+  assert.ok(pinned.length > 0, 'package.json pins at least one override to a version');
+  for (const [name, want] of pinned) {
+    const copies = Object.entries(lock.packages)
+      .filter(([path, entry]) => path.endsWith(`node_modules/${name}`) && !entry.link)
+      .map(([path, entry]) => `${path}@${entry.version}`);
+    assert.deepEqual(copies, [`node_modules/${name}@${want}`],
+      `${name} is pinned to ${want}, so the lockfile must hold that one copy`);
+  }
+});
+
+test('the collection packages read versions with the pinned semver', async () => {
+  const pkg = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8'));
+  const pinned = JSON.parse(readFileSync(join(__dirname, 'node_modules', 'semver', 'package.json'), 'utf8'));
+  assert.equal(pinned.version, pkg.overrides.semver);
+  for (const consumer of ['postman-collection', 'postman-collection-transformer']) {
+    const resolved = createRequire(require.resolve(consumer)).resolve('semver');
+    assert.equal(resolved, require.resolve('semver'), `${consumer} loads the top-level semver`);
+  }
+
+  const { Version } = require('postman-collection');
+  const version = new Version('2.1.0-beta.1');
+  assert.deepEqual([version.major, version.minor, version.patch, version.toString()], [2, 1, 0, '2.1.0-beta.1']);
+
+  const transformer = require('postman-collection-transformer');
+  const v1 = {
+    id: 'c1', name: 'versioned', order: ['r1'],
+    requests: [{ id: 'r1', name: 'get', method: 'GET', url: 'https://example.test/a', collectionId: 'c1' }],
+  };
+  const convert = promisify(transformer.convert.bind(transformer));
+  const v2 = await convert(v1, { inputVersion: '1.0.0', outputVersion: '2.1.0' });
+  assert.match(v2.info.schema, /\/v2\.1\.0\//);
+  assert.equal(v2.item[0].request.method, 'GET');
+  await assert.rejects(convert(v1, { inputVersion: '1.0.0', outputVersion: 'not-a-version' }), {
+    message: 'Output version not specified or invalid: not-a-version',
+  });
+});
+
 test('reporter glob helpers preserve exclusions, brace patterns, and matching options', () => {
   const helpersRequire = createRequire(require.resolve('@budibase/handlebars-helpers'));
   const match = helpersRequire('micromatch');

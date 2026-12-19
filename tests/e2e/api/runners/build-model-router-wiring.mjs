@@ -40,6 +40,7 @@ import {
   writeCollection,
   resolveOutPath,
 } from "./lib/collection-builder.mjs";
+import { lit } from "./lib/mcp-harness.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-model-router-wiring.postman_collection.json");
@@ -58,7 +59,7 @@ const PHRASES = { simple_keywords: ["TIER=SIMPLE"], medium_keywords: ["TIER=MEDI
 
 // A run-scoped name for a scenario's provider, router, key, virtual key, team or customer.
 const nameSeg = (sid, ref) => `${PREFIX}${sid}-${ref}-{{run_id}}`;
-const jsName = (sid, ref) => `'${PREFIX}${sid}-${ref}-' + pm.variables.get('run_id')`;
+const jsName = (sid, ref) => `${lit(`${PREFIX}${sid}-${ref}-`)} + pm.variables.get('run_id')`;
 // The value of the x-mr-case header a scenario's routers read.
 const gateValue = (sid) => `${sid}-{{run_id}}`;
 // The fixture model "upstream-<kind>~<sid>-<tag>".
@@ -130,7 +131,7 @@ const routingInfoLines = [
 ];
 
 // A step's {{...}} placeholders resolved in a script string.
-const resolved = (value) => `pm.variables.replaceIn(${JSON.stringify(value)})`;
+const resolved = (value) => `pm.variables.replaceIn(${lit(value)})`;
 
 // --------------------------------------------------------------------------- //
 // Request bodies
@@ -283,10 +284,10 @@ function expandScenario(sc) {
   const capture = (label, method, path, body, varName, jsExpr) => {
     const name = uniq(label);
     const lines = [
-      `pm.test(${JSON.stringify(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
-      "if (pm.response.code !== 200 && pm.response.code !== 201) { pm.execution.setNextRequest(" + JSON.stringify(cleanupTarget) + "); return; }",
+      `pm.test(${lit(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
+      `if (pm.response.code !== 200 && pm.response.code !== 201) { pm.execution.setNextRequest(${lit(cleanupTarget)}); return; }`,
       "var j = pm.response.json() || {};",
-      `pm.collectionVariables.set(${JSON.stringify(varName)}, ${jsExpr} || '');`,
+      `pm.collectionVariables.set(${lit(varName)}, ${jsExpr} || '');`,
     ];
     items.push(item(nextId("create"), name, request(method, url(path), body), events(null, lines)));
   };
@@ -324,12 +325,12 @@ function expandScenario(sc) {
   // The request id prerequest: a fresh x-request-id per request, kept so its log row can be read.
   const requestIdPrerequest = (varName) => [
     "var rid = 'mr-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e9).toString(36);",
-    `pm.collectionVariables.set(${JSON.stringify(varName)}, rid);`,
+    `pm.collectionVariables.set(${lit(varName)}, rid);`,
   ];
 
   const sendAssertLines = (step) => {
     const e = step.expect || {};
-    const savedValue = (name, field) => `pm.collectionVariables.get(${JSON.stringify(saveVar(sid, name, field))})`;
+    const savedValue = (name, field) => `pm.collectionVariables.get(${lit(saveVar(sid, name, field))})`;
     const status = e.status ?? 200;
     const lines = [
       ...routingInfoLines,
@@ -385,8 +386,8 @@ function expandScenario(sc) {
         lines.push(`if (ri.primary_model !== ${resolved(e.primaryModel)}) { throw new Error('primary_model=' + ri.primary_model); }`);
       }
       if (step.saveAs) {
-        lines.push(`pm.collectionVariables.set(${JSON.stringify(saveVar(sid, step.saveAs, "provider"))}, ri.provider || '');`);
-        lines.push(`pm.collectionVariables.set(${JSON.stringify(saveVar(sid, step.saveAs, "key"))}, ri.key || '');`);
+        lines.push(`pm.collectionVariables.set(${lit(saveVar(sid, step.saveAs, "provider"))}, ri.provider || '');`);
+        lines.push(`pm.collectionVariables.set(${lit(saveVar(sid, step.saveAs, "key"))}, ri.key || '');`);
       }
     } else {
       lines.push("var msg = errorMessageOf();");
@@ -396,7 +397,7 @@ function expandScenario(sc) {
       }
       if (e.errorType) {
         lines.push(`var errType = ''; try { var bj = JSON.parse(pm.response.text()); errType = (bj.error && bj.error.type) || bj.type || ''; } catch (x) {}`);
-        lines.push(`if (errType !== ${JSON.stringify(e.errorType)}) { throw new Error('error type ' + errType + ' expected ${e.errorType}'); }`);
+        lines.push(`if (errType !== ${lit(e.errorType)}) { throw new Error('error type ' + errType + ' expected ' + ${lit(e.errorType)}); }`);
       }
       if (e.errorNot) {
         lines.push(`if (msg.indexOf(${resolved(e.errorNot)}) >= 0) { throw new Error('the error is not the primary provider error: ' + msg); }`);
@@ -423,7 +424,7 @@ function expandScenario(sc) {
           if (a.provider) lines.push(`if (at${i}.provider !== ${jsName(sid, a.provider)}) { throw new Error('fallback_attempts[${i}].provider=' + at${i}.provider); }`);
           if (a.model) lines.push(`if (at${i}.model !== ${resolved(a.model)}) { throw new Error('fallback_attempts[${i}].model=' + at${i}.model); }`);
           if (a.status) lines.push(`if (at${i}.status_code !== ${a.status}) { throw new Error('fallback_attempts[${i}].status_code=' + at${i}.status_code); }`);
-          if (a.type) lines.push(`if (at${i}.type !== ${JSON.stringify(a.type)}) { throw new Error('fallback_attempts[${i}].type=' + at${i}.type); }`);
+          if (a.type) lines.push(`if (at${i}.type !== ${lit(a.type)}) { throw new Error('fallback_attempts[${i}].type=' + at${i}.type); }`);
           if (a.messageSubstr) lines.push(`if (String(at${i}.message || '').indexOf(${resolved(a.messageSubstr)}) < 0) { throw new Error('fallback_attempts[${i}].message=' + at${i}.message); }`);
           lines.push(`if (at${i}.skipped === true) { throw new Error('fallback_attempts[${i}] was skipped rather than tried'); }`);
         });
@@ -497,11 +498,11 @@ function expandScenario(sc) {
         if (step.teamRef) body.team_id = `{{scopeid_${sid}_${step.teamRef}}}`;
         const name = uniq(`create virtual key ${step.ref}`);
         items.push(item(nextId("create-vk"), name, request("POST", url(["api", "governance", "virtual-keys"]), body), events(null, [
-          `pm.test(${JSON.stringify(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
-          `if (pm.response.code !== 200 && pm.response.code !== 201) { pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)}); return; }`,
+          `pm.test(${lit(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
+          `if (pm.response.code !== 200 && pm.response.code !== 201) { pm.execution.setNextRequest(${lit(cleanupTarget)}); return; }`,
           "var vk = (pm.response.json() || {}).virtual_key || {};",
-          `pm.collectionVariables.set('vkval_${sid}_${step.ref}', vk.value || '');`,
-          `pm.collectionVariables.set('scopeid_${sid}_${step.ref}', vk.id || '');`,
+          `pm.collectionVariables.set(${lit(`vkval_${sid}_${step.ref}`)}, vk.value || '');`,
+          `pm.collectionVariables.set(${lit(`scopeid_${sid}_${step.ref}`)}, vk.id || '');`,
         ])));
         break;
       }
@@ -546,13 +547,13 @@ function expandScenario(sc) {
         created.directKeys = true;
         const readName = uniq("read the client config");
         items.push(item(nextId("read-config"), readName, request("GET", url(["api", "config"]), null), events(null, [
-          `pm.test(${JSON.stringify(readName)}, function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });`,
-          `if (pm.response.code !== 200) { pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)}); return; }`,
+          `pm.test(${lit(readName)}, function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });`,
+          `if (pm.response.code !== 200) { pm.execution.setNextRequest(${lit(cleanupTarget)}); return; }`,
           "var cc = (pm.response.json() || {}).client_config || {};",
           "if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
-          `pm.collectionVariables.set('mrdk_restore_${sid}', JSON.stringify({ client_config: cc }));`,
+          `pm.collectionVariables.set(${lit(`mrdk_restore_${sid}`)}, JSON.stringify({ client_config: cc }));`,
           "cc.allow_direct_keys = true;",
-          `pm.collectionVariables.set('mrdk_body_${sid}', JSON.stringify({ client_config: cc }));`,
+          `pm.collectionVariables.set(${lit(`mrdk_body_${sid}`)}, JSON.stringify({ client_config: cc }));`,
         ])));
         const writeName = uniq("allow direct keys");
         items.push(item(nextId("allow-direct-keys"), writeName, { method: "PUT", header: [{ key: "Content-Type", value: "application/json" }], url: url(["api", "config"]), body: { mode: "raw", raw: `{{mrdk_body_${sid}}}` } },
@@ -612,27 +613,27 @@ function expandScenario(sc) {
         const seenVar = `__distseen_${sid}_${counter}`;
         const lines = [
           ...routingInfoLines,
-          `var n = parseInt(pm.collectionVariables.get(${JSON.stringify(countVar)}) || '0', 10) + 1;`,
-          `var seen = JSON.parse(pm.collectionVariables.get(${JSON.stringify(seenVar)}) || '{}');`,
-          "if (pm.response.code !== 200) { pm.collectionVariables.set(" + JSON.stringify(countVar) + ", '0'); pm.collectionVariables.set(" + JSON.stringify(seenVar) + ", '{}');",
-          `  pm.test(${JSON.stringify(name)}, function () { throw new Error('request ' + n + ' status ' + pm.response.code + ' body ' + pm.response.text().slice(0, 400)); });`,
-          `  pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)}); return; }`,
+          `var n = parseInt(pm.collectionVariables.get(${lit(countVar)}) || '0', 10) + 1;`,
+          `var seen = JSON.parse(pm.collectionVariables.get(${lit(seenVar)}) || '{}');`,
+          `if (pm.response.code !== 200) { pm.collectionVariables.set(${lit(countVar)}, '0'); pm.collectionVariables.set(${lit(seenVar)}, '{}');`,
+          `  pm.test(${lit(name)}, function () { throw new Error('request ' + n + ' status ' + pm.response.code + ' body ' + pm.response.text().slice(0, 400)); });`,
+          `  pm.execution.setNextRequest(${lit(cleanupTarget)}); return; }`,
           "var riD = routingInfoOf();",
           `var served = ${step.by === "key" ? "riD.key" : "riD.provider"};`,
-          ...(step.expectModel ? [`if (riD.model !== ${resolved(step.expectModel)}) { pm.test(${JSON.stringify(name)}, function () { throw new Error('request ' + n + ' served model ' + riD.model); }); }`] : []),
+          ...(step.expectModel ? [`if (riD.model !== ${resolved(step.expectModel)}) { pm.test(${lit(name)}, function () { throw new Error('request ' + n + ' served model ' + riD.model); }); }`] : []),
           "seen[served] = (seen[served] || 0) + 1;",
           `if (n < ${step.n}) {`,
-          `  pm.collectionVariables.set(${JSON.stringify(countVar)}, String(n));`,
-          `  pm.collectionVariables.set(${JSON.stringify(seenVar)}, JSON.stringify(seen));`,
+          `  pm.collectionVariables.set(${lit(countVar)}, String(n));`,
+          `  pm.collectionVariables.set(${lit(seenVar)}, JSON.stringify(seen));`,
           "  pm.execution.setNextRequest(pm.info.requestName); return;",
           "}",
-          `pm.collectionVariables.set(${JSON.stringify(countVar)}, '0');`,
-          `pm.collectionVariables.set(${JSON.stringify(seenVar)}, '{}');`,
+          `pm.collectionVariables.set(${lit(countVar)}, '0');`,
+          `pm.collectionVariables.set(${lit(seenVar)}, '{}');`,
           `var all = [${(step.expectAll || []).map((r) => jsName(sid, r)).join(", ")}];`,
           `var only = [${(step.expectOnly || step.expectAll || []).map((r) => jsName(sid, r)).join(", ")}];`,
-          `var shares = ${JSON.stringify(Object.fromEntries(Object.entries(step.share || {})))};`,
-          `var shareNames = {${Object.keys(step.share || {}).map((r) => `${JSON.stringify(r)}: ${jsName(sid, r)}`).join(", ")}};`,
-          `pm.test(${JSON.stringify(name)}, function () {`,
+          `var shares = ${lit(Object.fromEntries(Object.entries(step.share || {})))};`,
+          `var shareNames = {${Object.keys(step.share || {}).map((r) => `${lit(r)}: ${jsName(sid, r)}`).join(", ")}};`,
+          `pm.test(${lit(name)}, function () {`,
           "  all.forEach(function (p) { if (!seen[p]) { throw new Error(p + ' never served: ' + JSON.stringify(seen)); } });",
           "  Object.keys(shares).forEach(function (r) { var got = (seen[shareNames[r]] || 0) / n; if (got < shares[r][0] || got > shares[r][1]) { throw new Error(shareNames[r] + ' served ' + got.toFixed(3) + ' of ' + n + ', outside ' + JSON.stringify(shares[r]) + ': ' + JSON.stringify(seen)); } });",
           "  Object.keys(seen).forEach(function (p) { if (only.indexOf(p) < 0) { throw new Error(p + ' served, outside ' + JSON.stringify(only)); } });",
@@ -655,11 +656,11 @@ function expandScenario(sc) {
         if (step.vkRef) headers.push({ key: "x-bf-vk", value: `{{vkval_${sid}_${step.vkRef}}}` });
         const body = JSON.stringify({ model: step.model, messages: [{ role: "user", content: "hello" }] });
         const lines = [
-          `var NAME = ${JSON.stringify(name)};`,
+          `var NAME = ${lit(name)};`,
           "var BASE = pm.variables.get('base_url');",
           "var TOKEN = pm.variables.get('setup_token');",
-          `var HEADERS = ${JSON.stringify(headers)}.map(function (h) { return { key: h.key, value: pm.variables.replaceIn(h.value) }; });`,
-          `var BODY = pm.variables.replaceIn(${JSON.stringify(body)});`,
+          `var HEADERS = ${lit(headers)}.map(function (h) { return { key: h.key, value: pm.variables.replaceIn(h.value) }; });`,
+          `var BODY = pm.variables.replaceIn(${lit(body)});`,
           `var MODEL = ${resolved(step.model)};`,
           `var PROVIDERS = [${step.providers.map((r) => jsName(sid, r)).join(", ")}];`,
           `var N = ${step.n};`,
@@ -671,7 +672,7 @@ function expandScenario(sc) {
           "  pm.sendRequest({ url: BASE + '/v1/chat/completions', method: 'POST', header: HEADERS.concat([{ key: 'x-request-id', value: id }]), body: { mode: 'raw', raw: BODY } }, function (err, res) {",
           "    if (err || !res || res.code !== 200) {",
           "      pm.test(NAME + ': every turn is answered', function () { throw new Error('turn ' + (i + 1) + ' status ' + (res ? res.code + ' ' + res.text().slice(0, 300) : String(err))); });",
-          `      return pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)});`,
+          `      return pm.execution.setNextRequest(${lit(cleanupTarget)});`,
           "    }",
           "    var ri = {}; try { ri = ((res.json() || {}).extra_fields || {}).routing_info || {}; } catch (e) {}",
           "    turns.push({ code: res ? res.code : 0, provider: ri.provider, key: ri.key, fallback: ri.is_fallback === true, id: id, text: res ? res.text().slice(0, 300) : String(err) });",
@@ -684,7 +685,7 @@ function expandScenario(sc) {
           "    if (!j || !j.id || j.status === 'processing') {",
           "      if (tries < 30) { return setTimeout(function () { logOf(id, tries + 1, cb); }, 300); }",
           "      pm.test(NAME + ': every turn\\'s log is written', function () { throw new Error('the log of request ' + id + ' was not written: ' + (res ? res.code + ' ' + res.text().slice(0, 200) : String(err))); });",
-          `      return pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)});`,
+          `      return pm.execution.setNextRequest(${lit(cleanupTarget)});`,
           "    }",
           "    cb(String(j.routing_engine_logs || ''));",
           "  });",
@@ -770,24 +771,24 @@ function expandScenario(sc) {
           }
         }
         if (e.tier !== undefined) {
-          lines.push(`var wantTier = ${JSON.stringify(e.tier)};`);
+          lines.push(`var wantTier = ${lit(e.tier)};`);
           lines.push("if ((row.complexity_tier || null) !== wantTier) { throw new Error('complexity_tier=' + row.complexity_tier + ' expected ' + wantTier); }");
         }
         if (e.mechanism) {
-          lines.push(`if (row.complexity_mechanism !== ${JSON.stringify(e.mechanism)}) { throw new Error('complexity_mechanism=' + row.complexity_mechanism + ' expected ${e.mechanism}'); }`);
+          lines.push(`if (row.complexity_mechanism !== ${lit(e.mechanism)}) { throw new Error('complexity_mechanism=' + row.complexity_mechanism + ' expected ' + ${lit(e.mechanism)}); }`);
         }
         if (e.provider) {
           lines.push(`var wantProv = ${jsName(sid, e.provider)};`);
           lines.push("if (row.provider !== wantProv) { throw new Error('provider=' + row.provider + ' expected ' + wantProv); }");
         }
-        if (e.status) lines.push(`if (row.status !== ${JSON.stringify(e.status)}) { throw new Error('status=' + row.status + ' expected ${e.status}'); }`);
+        if (e.status) lines.push(`if (row.status !== ${lit(e.status)}) { throw new Error('status=' + row.status + ' expected ' + ${lit(e.status)}); }`);
         if (e.errorSubstr) {
           lines.push("var errText = JSON.stringify(row.error_details || {});");
           lines.push(`if (errText.indexOf(${resolved(e.errorSubstr)}) < 0) { throw new Error('error_details ' + errText + ' lacks the expected message'); }`);
         }
         if (e.engine) {
           lines.push("var engines = row.routing_engines_used || [];");
-          lines.push(`if (engines.indexOf(${JSON.stringify(e.engine)}) < 0) { throw new Error('routing_engines_used=' + JSON.stringify(engines)); }`);
+          lines.push(`if (engines.indexOf(${lit(e.engine)}) < 0) { throw new Error('routing_engines_used=' + JSON.stringify(engines)); }`);
         }
         if (e.noClassifierCall) {
           lines.push("var noCalls = ((row.routing_metadata || {}).calls) || [];");
@@ -795,7 +796,7 @@ function expandScenario(sc) {
         }
         if (e.classifierCall) {
           lines.push("var calls = ((row.routing_metadata || {}).calls) || [];");
-          lines.push(`if (!calls.some(function (c) { return c.model_used === ${JSON.stringify(e.classifierCall)}; })) { throw new Error('routing_metadata.calls=' + JSON.stringify(calls)); }`);
+          lines.push(`if (!calls.some(function (c) { return c.model_used === ${lit(e.classifierCall)}; })) { throw new Error('routing_metadata.calls=' + JSON.stringify(calls)); }`);
         }
         logRead(step, step.label || "the log row records the route", lines);
         break;
@@ -832,7 +833,7 @@ function expandScenario(sc) {
             "var rows = ((pm.response.json() || {}).logs || []).filter(function (l) { return l.fallback_index >= 1 && l.parent_request_id === parentID; });",
             "var served = rows.filter(function (l) { return l.provider === wantProvider && l.status === 'success'; });",
             "if (!served.length) { throw new Error('no fallback row served by ' + wantProvider + ': ' + JSON.stringify(rows.map(function (l) { return [l.provider, l.status, l.fallback_index]; }))); }",
-            `pm.collectionVariables.set('fbid_${sid}', served[0].id);`,
+            `pm.collectionVariables.set(${lit(`fbid_${sid}`)}, served[0].id);`,
           ], cleanupTarget))));
         break;
       }
@@ -844,7 +845,7 @@ function expandScenario(sc) {
         items.push(item(nextId("log-filter"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(0.3), pollTest(name, [
             "if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code + ' ' + pm.response.text()); }",
-            `var wantId = pm.collectionVariables.get(${JSON.stringify(varName)});`,
+            `var wantId = pm.collectionVariables.get(${lit(varName)});`,
             "var rows = (pm.response.json() || {}).logs || [];",
             "var ids = rows.map(function (l) { return l.id; });",
             "if (ids.indexOf(wantId) < 0) { throw new Error('request ' + wantId + ' not listed: ' + JSON.stringify(ids.slice(0, 10))); }",
@@ -872,9 +873,9 @@ function expandScenario(sc) {
   if (created.directKeys) {
     const name = teardown.length === 0 ? cleanupTarget : `cleanup: restore the client config [${sid}]`;
     teardown.push(item(nextId("cleanup"), name, { method: "PUT", header: [{ key: "Content-Type", value: "application/json" }], url: url(["api", "config"]), body: { mode: "raw", raw: `{{mrdk_restore_${sid}}}` } },
-      events([`if (!pm.collectionVariables.get('mrdk_restore_${sid}')) { pm.execution.skipRequest(); }`], [
+      events([`if (!pm.collectionVariables.get(${lit(`mrdk_restore_${sid}`)})) { pm.execution.skipRequest(); }`], [
         // Unlike a delete, a restore that fails leaves the gateway changed, so only 200 passes.
-        `pm.test(${JSON.stringify(name)}, function () {`,
+        `pm.test(${lit(name)}, function () {`,
         "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' ' + pm.response.text().slice(0, 300)).to.eql(200);",
         "});",
       ])));
@@ -1005,7 +1006,7 @@ const SCENARIOS = [
     (h) => {
       const ids = (refs) => `[${refs.map((ref) => jsName("list-order", ref)).join(", ")}]`;
       const assertIds = (want, filtered) => [
-        `var prefix = '${PREFIX}list-order-';`,
+        `var prefix = ${lit(`${PREFIX}list-order-`)};`,
         "var got = ((pm.response.json() || {}).routers || []).map(function (r) { return r.id; })" + (filtered ? ".filter(function (id) { return id.indexOf(prefix) === 0; })" : "") + ";",
         `var want = ${ids(want)};`,
         "if (JSON.stringify(got) !== JSON.stringify(want)) { throw new Error('routers listed ' + JSON.stringify(got) + ', want ' + JSON.stringify(want)); }",
@@ -1178,7 +1179,7 @@ const SCENARIOS = [
       // The router's targets, by model, each with the fallbacks it must carry.
       const targetFallbacks = (models, want) => [
         `const want = JSON.stringify(${want});`,
-        `const models = ${JSON.stringify(models)};`,
+        `const models = ${lit(models)};`,
         "if (router.fallbacks !== undefined) { throw new Error('the router itself carries fallbacks: ' + JSON.stringify(router.fallbacks)); }",
         "const targets = router.targets || [];",
         "if (JSON.stringify(targets.map(function (t) { return t.model; }).sort()) !== JSON.stringify(models.slice().sort())) { throw new Error('targets ' + JSON.stringify(targets) + ', want models ' + JSON.stringify(models)); }",

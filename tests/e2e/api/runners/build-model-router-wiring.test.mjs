@@ -85,6 +85,16 @@ test("every inference request carries the scenario's header unless it is sent to
   }
 });
 
+// A value the generator writes into script source goes through lit, which escapes "<", U+2028 and
+// U+2029. JSON.stringify leaves them raw, so it is used only inside the scripts and for request bodies.
+test("the generator writes every value into script source through lit, never JSON.stringify", () => {
+  const source = readFileSync(GENERATOR, "utf8").split("\n");
+  const offenders = source
+    .map((line, i) => ({ line: i + 1, text: line.trim() }))
+    .filter(({ text }) => /\$\{JSON\.stringify\(|"\s*\+\s*JSON\.stringify\(/.test(text));
+  assert.deepEqual(offenders, [], "use lit for each value spliced into a script");
+});
+
 test("every generated script parses", () => {
   const walk = (items) => items.flatMap((i) => (i.item ? walk(i.item) : (i.event || []).map((e) => ({ name: i.name, listen: e.listen, source: e.script.exec.join("\n") }))));
   for (const script of [...walk(collection.item), ...(collection.event || []).map((e) => ({ name: "collection", listen: e.listen, source: e.script.exec.join("\n") }))]) {
