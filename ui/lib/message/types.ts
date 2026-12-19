@@ -1,3 +1,5 @@
+import type { ResponsesMessage } from "@/lib/types/logs";
+
 export enum MessageType {
 	CompletionRequest = "completion_request",
 	CompletionResult = "completion_result",
@@ -70,6 +72,8 @@ export type CompletionUsage = {
 	prompt_tokens: number;
 	completion_tokens: number;
 	total_tokens: number;
+	reasoning_tokens?: number;
+	cost?: number;
 };
 
 export type CompletionResult = {
@@ -90,6 +94,14 @@ export type MessageError = {
 	message: string;
 };
 
+export type ResponsesOutputItem = ResponsesMessage;
+
+export type SavedResponses = {
+	provider: string;
+	model: string;
+	items: ResponsesOutputItem[];
+};
+
 export type SerializedMessage = {
 	id: string;
 	index: number;
@@ -97,6 +109,7 @@ export type SerializedMessage = {
 	currentType: MessageType;
 	payload?: CompletionRequest | CompletionResult | ToolResult;
 	error?: MessageError;
+	responses?: SavedResponses;
 };
 
 export type APIMessage = {

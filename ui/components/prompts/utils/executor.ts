@@ -1,8 +1,11 @@
 import i18n from "@/lib/i18n";
-import { Message, type CompletionUsage, type ToolCall, type VariableMap, replaceVariablesInMessages } from "@/lib/message";
+import { Message, toFunctionCall, toResponsesInput, type ToolCall, type VariableMap, replaceVariablesInMessages } from "@/lib/message";
 import { getErrorMessage } from "@/lib/store";
 import type { ModelParams } from "@/lib/types/prompts";
-import { getExampleBaseUrl } from "@/lib/utils/port";
+import { getBasePath } from "@/lib/utils/basePath";
+import { reduceResponsesOutput, responseError, toCompletionUsage, type ResponsesResult } from "./responsesOutput";
+import { toResponsesParams } from "./responsesParams";
+import { parseResponsesSSE, reduceResponsesEvent } from "./responsesStream";
 
 export interface ExecutionConfig {
 	provider: string;
@@ -11,14 +14,25 @@ export interface ExecutionConfig {
 	apiKeyId: string;
 	variables?: VariableMap;
 	customHeaders?: Record<string, string>;
+	/** Headers and body fields added by playground features, keyed by the feature that owns them. */
+	requestExtras?: Record<string, RequestExtra>;
 }
 
-/** Origin (plus base path) that playground requests are sent to. */
+/** Request additions one playground feature contributes to every run. */
+export interface RequestExtra {
+	headers?: Record<string, string>;
+	body?: Record<string, unknown>;
+}
+
+/**
+ * Origin (plus base path) that playground requests are sent to: the page's own, like every other
+ * dashboard call. In development the Go server serves /v1 on the address the browser opened.
+ */
 function getBaseUrl() {
-	return getExampleBaseUrl();
+	return `${window.location.origin}${getBasePath()}`;
 }
 
-function buildHeaders(config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders">): Record<string, string> {
+function buildHeaders(config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders" | "requestExtras">): Record<string, string> {
 	const headers: Record<string, string> = { "Content-Type": "application/json" };
 	if (config.apiKeyId && config.apiKeyId !== "__auto__") {
 		if (config.apiKeyId.startsWith("sk-bf-")) {
@@ -27,9 +41,10 @@ function buildHeaders(config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders"
 			headers["x-bf-api-key-id"] = config.apiKeyId;
 		}
 	}
-	if (config.customHeaders) {
-		const reserved = new Set(["content-type", "authorization", "x-bf-api-key-id"]);
-		for (const [name, value] of Object.entries(config.customHeaders)) {
+	const extraHeaders = Object.values(config.requestExtras ?? {}).map((extra) => extra.headers ?? {});
+	const reserved = new Set(["content-type", "authorization", "x-bf-api-key-id"]);
+	for (const source of [config.customHeaders ?? {}, ...extraHeaders]) {
+		for (const [name, value] of Object.entries(source)) {
 			const trimmedName = name.trim();
 			const trimmedValue = value.trim();
 			if (!trimmedName || !trimmedValue) continue;
@@ -46,12 +61,55 @@ function buildHeaders(config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders"
 export interface ExecutionCallbacks {
 	onStreamingStart: (allMessages: Message[], placeholder: Message) => void;
 	onStreamChunk: (content: string) => void;
-	onComplete: (content: string, usage?: CompletionUsage) => void;
-	onToolCallComplete: (content: string, toolCalls: ToolCall[], usage?: CompletionUsage) => void;
+	/** Called with the response as reduced so far, after every stream event. */
+	onStreamUpdate?: (result: ResponsesResult) => void;
+	/** `result` is the full response, including fields the saved message does not keep. */
+	onComplete: (message: Message, result: ResponsesResult) => void;
 	onEmptyResponse: () => void;
 	onError: (error: string) => void;
 	onFinally: () => void;
 }
+
+async function readResponsesStream(
+	response: Response,
+	{ onStreamChunk, onStreamUpdate }: Pick<ExecutionCallbacks, "onStreamChunk" | "onStreamUpdate">,
+): Promise<ResponsesResult> {
+	const reader = response.body?.getReader();
+	if (!reader) throw new Error(i18n.t("promptRepo.noResponseBody", { ns: "config" }));
+
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let result: ResponsesResult = {};
+	let content = "";
+	while (true) {
+		const { done, value } = await reader.read();
+		const { events, rest } = parseResponsesSSE(buffer + decoder.decode(value, { stream: !done }), done);
+		buffer = rest;
+		for (const event of events) {
+			result = reduceResponsesEvent(result, event);
+			if (result.status === "failed" || result.error) return result;
+			onStreamUpdate?.(result);
+			if (event.type === "response.output_text.delta" || event.type === "response.refusal.delta") {
+				content += event.delta ?? "";
+				onStreamChunk(content);
+			}
+		}
+		if (done) return result;
+	}
+}
+
+/** Body for /v1/responses (and endpoints that take the same body), with variables already replaced. */
+export function buildResponsesBody(messages: Message[], config: ExecutionConfig): Record<string, unknown> {
+	const extraBody = Object.values(config.requestExtras ?? {}).map((extra) => extra.body ?? {});
+	return {
+		...toResponsesParams(config.modelParams),
+		...Object.assign({}, ...extraBody),
+		model: `${config.provider}/${config.model}`,
+		input: toResponsesInput(messages, config.provider, config.model),
+	};
+}
+
+export { buildHeaders as buildRequestHeaders, getBaseUrl as getRequestBaseUrl };
 
 export async function executePrompt(
 	currentMessages: Message[],
@@ -74,127 +132,53 @@ export async function executePrompt(
 	const resolvedMessages = config.variables ? replaceVariablesInMessages(allMessages, config.variables) : allMessages;
 
 	try {
-		const headers = buildHeaders(config);
-
-		const { api_key_id: _, ...requestParams } = config.modelParams;
-		const response = await fetch(`${getBaseUrl()}/v1/chat/completions`, {
+		const response = await fetch(`${getBaseUrl()}/v1/responses`, {
 			method: "POST",
-			headers,
+			headers: buildHeaders(config),
 			signal,
-			body: JSON.stringify({
-				model: `${config.provider}/${config.model}`,
-				messages: Message.toAPIMessages(resolvedMessages),
-				...requestParams,
-				stream: requestParams.stream,
-			}),
+			body: JSON.stringify(buildResponsesBody(resolvedMessages, config)),
 		});
 
 		if (!response.ok) {
 			let errorMessage = `HTTP error! status: ${response.status}`;
 			try {
 				const data = await response.json();
-				errorMessage = data.error?.error || data.error?.message || errorMessage;
+				errorMessage = responseError(data.error) || errorMessage;
 			} catch (error) {
 				console.error("Failed to parse error response:", error);
 			}
 			throw new Error(errorMessage);
 		}
 
-		const contentType = response.headers.get("content-type") || "";
-		const isStreamResponse = contentType.includes("text/event-stream");
-
-		if (!isStreamResponse) {
-			const data = await response.json();
-			const content = data.choices?.[0]?.message?.content ?? "";
-			const toolCalls = data.choices?.[0]?.message?.tool_calls as ToolCall[] | undefined;
-			const usage = data.usage as CompletionUsage | undefined;
-			if (toolCalls && toolCalls.length > 0) {
-				callbacks.onToolCallComplete(content, toolCalls, usage);
-			} else if (content) {
-				callbacks.onComplete(content, usage);
-			} else {
-				callbacks.onEmptyResponse();
-			}
-		} else {
-			const reader = response.body?.getReader();
-			if (!reader) throw new Error(i18n.t("promptRepo.noResponseBody", { ns: "config" }));
-
-			const decoder = new TextDecoder();
-			let assistantContent = "";
-			let streamUsage: CompletionUsage | undefined;
-			const toolCallsMap = new Map<number, ToolCall>();
-			let buffer = "";
-
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-
-				buffer += decoder.decode(value, { stream: true });
-				const lines = buffer.split("\n");
-				// Keep the last (potentially incomplete) line in the buffer
-				buffer = lines.pop() ?? "";
-
-				for (const line of lines) {
-					const trimmed = line.trim();
-					if (!trimmed.startsWith("data: ")) continue;
-					const data = trimmed.slice(6);
-					if (data === "[DONE]") continue;
-
-					try {
-						const parsed = JSON.parse(data);
-						const delta = parsed.choices?.[0]?.delta;
-
-						if (parsed.usage) {
-							streamUsage = parsed.usage as CompletionUsage;
-						}
-
-						const content = delta?.content;
-						if (content) {
-							assistantContent += content;
-							callbacks.onStreamChunk(assistantContent);
-						}
-
-						const deltaToolCalls = delta?.tool_calls as Array<{
-							index: number;
-							id?: string;
-							type?: string;
-							function?: { name?: string; arguments?: string };
-						}>;
-						if (deltaToolCalls) {
-							for (const dtc of deltaToolCalls) {
-								const idx = dtc.index;
-								const existing = toolCallsMap.get(idx);
-								if (existing) {
-									if (dtc.function?.arguments) {
-										existing.function.arguments += dtc.function.arguments;
-									}
-								} else {
-									toolCallsMap.set(idx, {
-										type: "function",
-										id: dtc.id ?? "",
-										function: {
-											name: dtc.function?.name ?? "",
-											arguments: dtc.function?.arguments ?? "",
-										},
-									});
-								}
-							}
-						}
-					} catch {
-						// Ignore parse errors
-					}
-				}
-			}
-
-			const toolCalls = Array.from(toolCallsMap.values());
-			if (toolCalls.length > 0) {
-				callbacks.onToolCallComplete(assistantContent, toolCalls, streamUsage);
-			} else if (assistantContent) {
-				callbacks.onComplete(assistantContent, streamUsage);
-			} else {
-				callbacks.onEmptyResponse();
-			}
+		const result: ResponsesResult = response.headers.get("content-type")?.includes("text/event-stream")
+			? await readResponsesStream(response, callbacks)
+			: await response.json();
+		if (result.status === "failed" || result.status === "error" || result.error) {
+			throw new Error(responseError(result.error) || result.message || i18n.t("promptRepo.responseFailed", { ns: "config" }));
 		}
+
+		const { content, toolCalls, items } = reduceResponsesOutput(result.output?.filter(Boolean) ?? []);
+		const incompleteReason = result.status === "incomplete" ? result.incomplete_details?.reason || "incomplete" : undefined;
+		if (!items.length && !incompleteReason) {
+			callbacks.onEmptyResponse();
+			return;
+		}
+
+		const routing = result.extra_fields?.routing_info;
+		callbacks.onComplete(
+			Message.assistantResult({
+				content,
+				toolCalls,
+				usage: toCompletionUsage(result.usage),
+				incompleteReason,
+				responses: {
+					provider: routing?.provider || config.provider,
+					model: routing?.server_side_fallback_model || routing?.model || config.model,
+					items,
+				},
+			}),
+			result,
+		);
 	} catch (err) {
 		if (err instanceof DOMException && err.name === "AbortError") {
 			// User cancelled — no error to display
@@ -220,21 +204,16 @@ export class MCPAuthRequiredError extends Error {
 	}
 }
 
-export async function executeToolCall(toolCall: ToolCall, config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders">): Promise<string> {
+export async function executeToolCall(
+	toolCall: ToolCall,
+	config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders" | "requestExtras">,
+): Promise<string> {
 	const headers = buildHeaders(config);
 
-	const response = await fetch(`${getBaseUrl()}/v1/mcp/tool/execute`, {
+	const response = await fetch(`${getBaseUrl()}/v1/mcp/tool/execute?format=responses`, {
 		method: "POST",
 		headers,
-		body: JSON.stringify({
-			id: toolCall.id,
-			type: toolCall.type,
-			index: 0,
-			function: {
-				name: toolCall.function.name,
-				arguments: toolCall.function.arguments,
-			},
-		}),
+		body: JSON.stringify(toFunctionCall(toolCall)),
 	});
 
 	if (!response.ok) {
@@ -259,5 +238,5 @@ export async function executeToolCall(toolCall: ToolCall, config: Pick<Execution
 	}
 
 	const data = await response.json();
-	return typeof data.content === "string" ? data.content : JSON.stringify(data.content);
+	return typeof data.output === "string" ? data.output : (JSON.stringify(data.output) ?? "");
 }
