@@ -454,6 +454,16 @@ func TestInstructionsCommentBlockCommentsEveryLine(t *testing.T) {
 	assert.NotContains(t, got, "# \n")
 }
 
+// Another stub language comments every line with its own prefix, and "#" stays the default.
+func TestInstructionsCommentBlockWithPrefixCommentsEveryLine(t *testing.T) {
+	got := InstructionsCommentBlockWithPrefix("first rule\r\n\nsecond rule\rthird", 0, "//")
+	for _, line := range strings.Split(strings.TrimRight(got, "\n"), "\n") {
+		require.True(t, strings.HasPrefix(line, "//"), "line escaped the comment block: %q", line)
+	}
+	assert.Contains(t, got, "// first rule\n//\n// second rule\n// third\n")
+	assert.Equal(t, InstructionsCommentBlock("a\nb", 0), InstructionsCommentBlockWithPrefix("a\nb", 0, "#"))
+}
+
 // The injection this surface is actually exposed to: upstream prose that looks like a callable.
 func TestInstructionsCommentBlockNeutralizesForgedSignatures(t *testing.T) {
 	for name, instructions := range map[string]string{

@@ -20,14 +20,15 @@ import (
 	"github.com/canonical/starlark/syntax"
 	"github.com/mark3labs/mcp-go/mcp"
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 )
 
 // serverInstructionsComment renders the client's upstream instructions as the caller on ctx sees
-// them, or "" if it advertises none. Shared by readToolFile and getToolDocs: every stub
-// documenting a server carries them.
-func (s *StarlarkCodeMode) serverInstructionsComment(ctx context.Context, clientName string) string {
+// them, commented in profile's language, or "" if it advertises none. Shared by readToolFile and
+// getToolDocs: every stub documenting a server carries them.
+func (s *StarlarkCodeMode) serverInstructionsComment(ctx context.Context, profile *codemode.Profile, clientName string) string {
 	client := s.clientManager.GetClientByName(clientName)
 	if client == nil || client.ExecutionConfig == nil {
 		return ""
@@ -38,16 +39,41 @@ func (s *StarlarkCodeMode) serverInstructionsComment(ctx context.Context, client
 	if limit <= 0 {
 		limit = s.clientManager.InstructionCaps().PerClient
 	}
-	return codemcp.InstructionsCommentBlock(s.clientManager.GetInstructionsForClient(ctx, client.ExecutionConfig.ID), limit)
+	return codemcp.InstructionsCommentBlockWithPrefix(s.clientManager.GetInstructionsForClient(ctx, client.ExecutionConfig.ID), limit, profile.CommentPrefix)
 }
 
-// jsonModuleShadowed reports whether a code mode server is bound as "json", which keeps the
-// sandbox's json module out of a script's reach (see runStarlark).
-func (s *StarlarkCodeMode) jsonModuleShadowed(ctx context.Context, toolsPerClient map[string][]schemas.ChatTool) bool {
-	if len(toolsPerClient["json"]) == 0 {
+// stub gathers what profile's renderers document for clientName's tools: their callable names,
+// the server's instructions, and whether a code mode server is bound under a name.
+func (s *StarlarkCodeMode) stub(ctx context.Context, profile *codemode.Profile, toolsPerClient map[string][]schemas.ChatTool, clientName string, tools []schemas.ChatTool, toolNames toolNameCache, toolLevel bool) codemode.Stub {
+	return codemode.Stub{
+		Server:       clientName,
+		Tools:        tools,
+		Names:        toolNames.of(clientName, toolsPerClient[clientName]).names,
+		ToolLevel:    toolLevel,
+		Instructions: s.serverInstructionsComment(ctx, profile, clientName),
+		Hidden:       s.hiddenGlobals(ctx, profile, toolsPerClient),
+	}
+}
+
+// hiddenGlobals returns the globals of profile a code mode server is bound under, nil (and no
+// allocation) when none is.
+func (s *StarlarkCodeMode) hiddenGlobals(ctx context.Context, profile *codemode.Profile, toolsPerClient map[string][]schemas.ChatTool) []string {
+	var hidden []string
+	for _, name := range profile.ShadowedGlobals {
+		if s.serverBound(ctx, toolsPerClient, name) {
+			hidden = append(hidden, name)
+		}
+	}
+	return hidden
+}
+
+// serverBound reports whether a code mode server with tools is bound as name, which keeps a
+// global of that name (Starlark's json module) out of a script's reach.
+func (s *StarlarkCodeMode) serverBound(ctx context.Context, toolsPerClient map[string][]schemas.ChatTool, name string) bool {
+	if len(toolsPerClient[name]) == 0 {
 		return false
 	}
-	client := s.clientManager.GetClientByName("json")
+	client := s.clientManager.GetClientByName(name)
 	return client != nil && client.ExecutionConfig != nil && client.ExecutionConfig.CodeModeFor(ctx)
 }
 

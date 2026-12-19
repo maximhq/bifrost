@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -62,6 +63,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 		return nil, fmt.Errorf("tool parameter is required and must be a string")
 	}
 
+	profile := s.engine.Profile()
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
@@ -76,7 +78,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	requestedServer := serverName
 	match := func(servers []string) *schemas.ChatMessage {
 		var toolCandidates []string
-		serverName, toolCandidates = normalizeDocsArgs(requestedServer, toolName, servers)
+		serverName, toolCandidates = normalizeDocsArgs(requestedServer, toolName, servers, profile)
 		clientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
 		if len(candidates) > 1 {
 			errorMsg := fmt.Sprintf("Multiple servers match '%s':\n", serverName)
@@ -142,26 +144,27 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 		return createToolResponseMessage(toolCall, errorMsg, true), nil
 	}
 
-	// Generate detailed documentation using generateTypeDefinitions
-	docContent := generateTypeDefinitions(matchedClientName, matchedTools, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	// Generate detailed documentation in the profile's language
+	docContent := profile.Docs(s.stub(ctx, profile, availableToolsPerClient, matchedClientName, matchedTools, toolNames, true))
 
-	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(docContent, "\n"), "python"), false), nil
+	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(docContent, "\n"), profile.FenceLanguage), false), nil
 }
 
 // normalizeDocsArgs lets getToolDocs accept the spellings readToolFile does: server as
 // "servers/<server>", "<server>.pyi" or a full tool path, and tool as "<tool>.pyi",
-// "servers/<server>/<tool>.pyi" or "<server>.<tool>". servers lists the connected server names.
-// toolCandidates lists the tool names to try in order: a bare name as supplied, with only
-// "()" dropped, so a tool named "report.pyi" keeps its suffix, then the name with its
-// directory and ".pyi" extension dropped, then without a "<server>." prefix, then without
-// a ".py" suffix too. A name with a directory is a stub path, so its ".pyi" is an extension,
-// and its directory must name parsedServer: a path into another server yields no candidates.
-func normalizeDocsArgs(server, tool string, servers []string) (parsedServer string, toolCandidates []string) {
-	parsedServer, _, _ = parseVFSFilePath(server, servers)
+// "servers/<server>/<tool>.pyi" or "<server>.<tool>" (with the profile's extensions; ".pyi"
+// and ".py" for Starlark). servers lists the connected server names. toolCandidates lists
+// the tool names to try in order: a bare name as supplied, with only "()" dropped, so a tool
+// named "report.pyi" keeps its suffix, then the name with its directory and stub extension
+// dropped, then without a "<server>." prefix, then without the source extension too. A name
+// with a directory is a stub path, so its stub extension is an extension, and its directory
+// must name parsedServer: a path into another server yields no candidates.
+func normalizeDocsArgs(server, tool string, servers []string, profile *codemode.Profile) (parsedServer string, toolCandidates []string) {
+	parsedServer, _, _ = parseVFSFilePath(server, servers, profile)
 	if parsedServer == "" {
 		parsedServer = strings.TrimSpace(server)
 	}
-	exactTool, _ := trimVFSPath(tool, nil)
+	exactTool, _ := trimVFSPath(tool, nil, profile)
 	if i := strings.LastIndexByte(exactTool, '/'); i >= 0 && !strings.EqualFold(exactTool[:i], parsedServer) {
 		return parsedServer, nil
 	}
@@ -169,7 +172,7 @@ func normalizeDocsArgs(server, tool string, servers []string) (parsedServer stri
 	toolCandidates = []string{
 		exactTool,
 		stripServerPrefix(exactTool, parsedServer),
-		stripServerPrefix(dropVFSDir(normalizeVFSPath(tool, nil)), parsedServer),
+		stripServerPrefix(dropVFSDir(normalizeVFSPath(tool, nil, profile)), parsedServer),
 	}
 	if literal := strings.TrimSuffix(strings.TrimSpace(tool), "()"); !strings.Contains(literal, "/") {
 		toolCandidates = append([]string{literal, stripServerPrefix(literal, parsedServer)}, toolCandidates...)
