@@ -2872,27 +2872,65 @@ func requireCleanupBlocked(t *testing.T, p *PrometheusPlugin, returned <-chan st
 
 // A subscriber callback the collection captured before Cleanup unsubscribed can still be running
 // when Cleanup starts. Cleanup must wait for it to queue its id, or the deletion would be left
-// pending and the final push would carry the deleted key's series.
+// pending and the final push would carry the deleted key's series. The test holds the delete
+// queue's mutex, so the real callback stops in enqueueVirtualKeyDelete after it registered as
+// in-flight work and counted the deletion. A goroutine blocked on a sync.Mutex is not durably
+// blocked for synctest, so this test polls in real time instead of using a bubble.
 func TestCleanupJoinsCapturedSubscriberCallback(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		_, p, _ := newShutdownBarrierPlugin(t)
-		release := admitObservation(t, p) // the callback's entry, before Cleanup begins
-		returned := startCleanup(t, p)
-		requireCleanupBlocked(t, p, returned)
+	store, p, _ := newShutdownBarrierPlugin(t)
+	var unlock sync.Once
+	release := func() { unlock.Do(p.virtualKeyDeleteMu.Unlock) }
+	p.virtualKeyDeleteMu.Lock()
+	t.Cleanup(release) // a failed assertion must not leave Cleanup waiting on the callback
 
-		p.enqueueVirtualKeyDelete("vk-1") // the callback queues its id after the unsubscribe
-		requireCleanupBlocked(t, p, returned)
-		release()
+	refreshed := make(chan struct{})
+	go func() {
+		defer close(refreshed)
+		if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+			t.Error(err)
+		}
+	}()
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// The callback counts the deletion, then blocks on the mutex the test holds.
+	waitFor("the callback to start", func() bool { return p.virtualKeyDeletions.Load() == 1 })
 
-		select {
-		case <-returned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Cleanup did not return after the callback finished")
+	// Cleanup must not need the mutex before it waits for the callback.
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		if err := p.Cleanup(); err != nil {
+			t.Error(err)
 		}
-		if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
-			t.Fatalf("series after Cleanup = %d, want the deleted key's series drained", got)
-		}
-	})
+	}()
+	waitFor("Cleanup to begin", p.observationsClosed)
+	time.Sleep(100 * time.Millisecond) // lets a Cleanup that ignored the callback move past its wait
+	select {
+	case <-returned:
+		t.Fatal("Cleanup returned before the in-flight callback finished")
+	case <-p.virtualKeyDeleteStop:
+		t.Fatal("Cleanup stopped the delete worker before the in-flight callback finished")
+	default:
+	}
+
+	release() // the callback queues its id
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cleanup did not return after the callback finished")
+	}
+	<-refreshed
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after Cleanup = %d, want the deleted key's series drained", got)
+	}
 }
 
 // An observation accepted before Cleanup, whose settlement queues a deletion because its key was
@@ -3172,10 +3210,8 @@ func TestCleanupDrainsStagedDeletion(t *testing.T) {
 // Cleanup's sweep deletes the series of a key the store lost without a notification the plugin
 // received, before the final push gathers the registry.
 func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		pushed string
-	)
+	// Every push body in arrival order, so the final push can be told apart from the initial one.
+	bodies := make(chan string, 4)
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body io.Reader = r.Body
 		if r.Header.Get("Content-Encoding") == "gzip" {
@@ -3187,9 +3223,7 @@ func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
 			body = zr
 		}
 		data, _ := io.ReadAll(body)
-		mu.Lock()
-		pushed = string(data)
-		mu.Unlock()
+		bodies <- string(data)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer gateway.Close()
@@ -3198,7 +3232,6 @@ func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
 	p, err := Init(&Config{
 		VirtualKeys:             store.Collections.VirtualKeys,
 		VirtualKeyLabelsEnabled: boolPtr(true),
-		PushGateway:             &PushGatewayConfig{Enabled: true, PushGatewayURL: schemas.NewSecretVar(gateway.URL), JobName: "sweep", PushInterval: 3600},
 	}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		t.Fatal(err)
@@ -3207,6 +3240,19 @@ func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
 	for _, id := range []string{"vk-1", "vk-2"} {
 		labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id, "virtual_key_name": "name-" + id})
 		p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
+	}
+	// The push loop starts only now, so its initial push gathers both series; with an hour's
+	// interval, the next body is Cleanup's final push.
+	if err := p.EnablePushGateway(&PushGatewayConfig{Enabled: true, PushGatewayURL: schemas.NewSecretVar(gateway.URL), JobName: "sweep", PushInterval: 3600}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case body := <-bodies:
+		if !strings.Contains(body, `virtual_key_id="vk-1"`) || !strings.Contains(body, `virtual_key_id="vk-2"`) {
+			t.Fatalf("initial push lacks a key's series:\n%s", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("push gateway received no initial payload")
 	}
 	// The plugin has stopped listening, as when a callback copied before Cleanup lands late.
 	p.virtualKeyUnsubscribe()
@@ -3227,8 +3273,13 @@ func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
 		t.Fatalf("series after Cleanup = %d, want the live key's", got)
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	// Cleanup's final push is the only push after the initial one (the interval is an hour).
+	var pushed string
+	select {
+	case pushed = <-bodies:
+	default:
+		t.Fatal("push gateway received no payload from Cleanup's final push")
+	}
 	if strings.Contains(pushed, `virtual_key_id="vk-1"`) {
 		t.Fatal("the final push carried the removed key's series")
 	}
@@ -3265,13 +3316,13 @@ func testPostLLMHookRefusedAfterCleanup(t *testing.T) {
 	if _, _, err := p.PostLLMHook(requestCtx, response, nil); err != nil {
 		t.Fatal(err)
 	}
+	synctest.Wait()
 	if slot.capture.Load() != nil {
 		t.Error("a refused hook published transport overhead labels")
 	}
 	if _, ok := p.pendingOverheadLabels.Load("trace-1"); ok {
 		t.Error("a refused hook stored a breakdown handoff")
 	}
-	synctest.Wait()
 	if got := counterTotal(t, p.registry, "bifrost_upstream_requests_total"); got != 0 {
 		t.Errorf("a refused hook recorded %v requests", got)
 	}
