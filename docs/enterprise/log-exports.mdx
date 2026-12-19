@@ -117,48 +117,6 @@ S3 fields (all values support the `env.<NAME>` indirection to read from environm
 
 A live example is checked in at `examples/configs/withobjectstorages3/config.json`.
 
-### Cloudflare R2
-
-Use `type: "r2"` for Cloudflare R2, not `type: "s3"` with an R2 `endpoint`. The S3 backend sends object tags, which R2 does not support, and optional checksum trailers, which can make R2 reject gzip uploads with `SignatureDoesNotMatch`. The R2 backend leaves out both.
-
-```json
-{
-  "logs_store": {
-    "enabled": true,
-    "type": "sqlite",
-    "config": {
-      "path": "/app/data/logs.db"
-    },
-    "object_storage": {
-      "type": "r2",
-      "bucket": "env.R2_BUCKET",
-      "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
-      "access_key_id": "env.R2_ACCESS_KEY_ID",
-      "secret_access_key": "env.R2_SECRET_ACCESS_KEY",
-      "prefix": "bifrost/logs",
-      "compress": true
-    },
-    "object_storage_exclude_fields": []
-  }
-}
-```
-
-R2 fields (all values support the `env.<NAME>` indirection):
-
-| Field | Required | Notes |
-|---|---|---|
-| `type` | yes | Must be `"r2"`. |
-| `bucket` | yes | R2 bucket name. |
-| `endpoint` | yes | Account-level S3 API URL, `https://<account-id>.r2.cloudflarestorage.com`, or the jurisdiction-specific one. It must be HTTPS with no path: the bucket settings page shows the URL with the bucket name appended, so remove it and set it in `bucket`. |
-| `access_key_id` | yes | R2 API token access key ID. |
-| `secret_access_key` | yes | Pairs with `access_key_id`. |
-| `session_token` | optional | For temporary R2 credentials. |
-| `region` | optional | Defaults to `auto`. |
-| `prefix` | optional | Object key prefix. Defaults to `bifrost`. |
-| `format`, `compression`, `compress` | optional | Same JSON/gzip and Parquet options as S3. |
-
-`role_arn` is not supported. R2 stores no object tags, so use bucket or prefix lifecycle rules rather than tag-based ones. Each object is limited to 1 GiB, stored and uncompressed. See [Cloudflare R2](/deployment-guides/config-json/storage#cloudflare-r2) in the storage guide for more detail.
-
 ### Google Cloud Storage
 
 ```json
@@ -231,6 +189,48 @@ Identity mode supports managed identity, workload identity, or a service princip
 Grant **Storage Blob Data Contributor** on the container, or equivalent read/write/list/delete permissions. Attributes are stored as URL-encoded blob metadata, not index tags: no index-tag permissions are needed. URL-decode values when reading metadata outside Bifrost.
 
 See `examples/configs/withobjectstorageazure/config.json` for a connection-string example.
+
+### Cloudflare R2
+
+Use `type: "r2"` for Cloudflare R2, not `type: "s3"` with an R2 `endpoint`. The S3 backend sends object tags, which R2 does not support, and optional checksum trailers, which can make R2 reject gzip uploads with `SignatureDoesNotMatch`. The R2 backend leaves out both.
+
+```json
+{
+  "logs_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "/app/data/logs.db"
+    },
+    "object_storage": {
+      "type": "r2",
+      "bucket": "env.R2_BUCKET",
+      "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+      "access_key_id": "env.R2_ACCESS_KEY_ID",
+      "secret_access_key": "env.R2_SECRET_ACCESS_KEY",
+      "prefix": "bifrost/logs",
+      "compress": true
+    },
+    "object_storage_exclude_fields": []
+  }
+}
+```
+
+R2 fields (all values support the `env.<NAME>` indirection):
+
+| Field | Required | Notes |
+|---|---|---|
+| `type` | yes | Must be `"r2"`. |
+| `bucket` | yes | R2 bucket name. |
+| `endpoint` | yes | Account-level S3 API URL, `https://<account-id>.r2.cloudflarestorage.com`, or the jurisdiction-specific one. It must be HTTPS with no path: the bucket settings page shows the URL with the bucket name appended, so remove it and set it in `bucket`. |
+| `access_key_id` | yes | R2 API token access key ID. |
+| `secret_access_key` | yes | Pairs with `access_key_id`. |
+| `session_token` | optional | For temporary R2 credentials. |
+| `region` | optional | Defaults to `auto`. |
+| `prefix` | optional | Object key prefix. Defaults to `bifrost`. |
+| `format`, `compression`, `compress` | optional | Same JSON/gzip and Parquet options as S3. |
+
+`role_arn` is not supported. R2 stores no object tags, so use bucket or prefix lifecycle rules rather than tag-based ones. Each object is limited to 1 GiB, stored and uncompressed. See [Cloudflare R2](/deployment-guides/config-json/storage#cloudflare-r2) in the storage guide for more detail.
 
 ### Payload format: JSON or Parquet
 
