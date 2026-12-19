@@ -161598,7 +161598,6 @@
           "id",
           "flow_mode",
           "status",
-          "mcp_client",
           "oauth_config_id",
           "expires_at",
           "created_at",
@@ -161627,6 +161626,20 @@
           },
           "mcp_client": {
             "$ref": "#/components/schemas/MCPClientSummary"
+          },
+          "relay": {
+            "allOf": [
+              {
+                "type": "object",
+                "description": "The relay a session row or flow is held for, in place of mcp_client.",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              }
+            ],
+            "description": "Set on a flow for a per-user relay, which has no mcp_client."
           },
           "oauth_config_id": {
             "type": "string"
