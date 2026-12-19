@@ -1986,6 +1986,8 @@ export const otelConfigSchema = z
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
 		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),
+		included_attributes: z.array(z.string()).default([]),
+		excluded_attributes: z.array(z.string()).default([]),
 		disable_content_logging: z.boolean().default(false),
 		apply_trace_dimensions_to_child_spans: z.boolean().default(false),
 		export_raw_payloads: z.boolean().default(false),

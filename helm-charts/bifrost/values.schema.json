@@ -9007,6 +9007,12 @@
           "description": "Span attribute names to drop before export, matched exactly (e.g. \"gen_ai.request.tools\"). Unknown names are ignored.",
           "default": []
         },
+        "included_attributes": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Export only these span attributes: exact names, or a prefix with a trailing wildcard (e.g. \"gen_ai.request.*\"). Case-sensitive. Model and usage attributes (gen_ai.request.model, gen_ai.response.model, gen_ai.usage.*) are always exported unless excluded_attributes names them, and excluded_attributes wins over this list. Empty exports every attribute.",
+          "default": []
+        },
         "export_raw_payloads": {
           "type": "boolean",
           "description": "Attach the raw provider request and response bodies to exported spans. Requires raw request/response storage on the provider and is ignored when content logging is disabled.",

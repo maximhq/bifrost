@@ -2,6 +2,39 @@ package schemas
 
 import "testing"
 
+// Header patterns and OTel attribute patterns share one syntax and differ only in case
+// sensitivity. MatchHeaderPattern is the case-insensitive form.
+func TestMatchNamePattern(t *testing.T) {
+	for _, tc := range []struct {
+		name, pattern string
+		caseSensitive bool
+		want          bool
+	}{
+		{"x-tenant", "x-tenant", false, true},
+		{"x-tenant", "X-Tenant", false, true},
+		{"x-tenant", " X-* ", false, true},
+		{"x-tenant", "*", false, true},
+		{"x-tenant", "x-tenant-id", false, false},
+		{"x-tenant", "", false, false},
+		{"session.id", "session.id", true, true},
+		{"session.id", " session.* ", true, true},
+		{"session.id", "*", true, true},
+		{"session.id", "Session.ID", true, false},
+		{"session.id", "SESSION.*", true, false},
+		{"session.id", "*.id", true, false},
+		{"session.id", "  ", true, false},
+	} {
+		if got := MatchNamePattern(tc.name, tc.pattern, tc.caseSensitive); got != tc.want {
+			t.Errorf("MatchNamePattern(%q, %q, %v) = %v, want %v", tc.name, tc.pattern, tc.caseSensitive, got, tc.want)
+		}
+		if !tc.caseSensitive {
+			if got := MatchHeaderPattern(tc.name, tc.pattern); got != tc.want {
+				t.Errorf("MatchHeaderPattern(%q, %q) = %v, want %v", tc.name, tc.pattern, got, tc.want)
+			}
+		}
+	}
+}
+
 // TestRedactSensitiveHeaders pins that captured request headers exported to
 // observability backends have credential-bearing values replaced (keys kept),
 // covering the identity-aware-proxy headers IsSensitiveHeader now matches.
