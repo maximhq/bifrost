@@ -4181,6 +4181,7 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 		{"identity", schemas.OpenAI, "/v1/responses", "text/event-stream", "", false, 0},
 		{"gzip", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
 		{"gzip_disconnect", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
+		{"gzip_deadline", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
 		{"gzip_idle", schemas.OpenAI, "/v1/responses", "text/event-stream", `{"type":"response.completed"}`, true, 2 * lib.DefaultSSEHeartbeatInterval},
 		{"anthropic", schemas.Anthropic, "/v1/messages", "text/event-stream", "", true, 0},
 		{"azure_idle_read_error", schemas.Azure, "/openai/v1/responses", "text/event-stream", "", true, 2 * lib.DefaultSSEHeartbeatInterval},
@@ -4189,6 +4190,7 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			disconnect := tc.name == "gzip_disconnect"
+			deadline := tc.name == "gzip_deadline"
 			if disconnect && runtime.GOOS == "windows" {
 				t.Skip("client socket polling requires Unix")
 			}
@@ -4226,12 +4228,17 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 				if encoded {
 					w.Header().Set("Content-Encoding", "gzip")
 				}
-				_, err := w.Write(wire[:len(wire)/2])
+				split := len(wire) / 2
+				if deadline {
+					// Leave the HTTP body open after a complete gzip member.
+					split = len(wire)
+				}
+				_, err := w.Write(wire[:split])
 				if err != nil {
 					t.Error(err)
 				}
 				w.(http.Flusher).Flush()
-				if disconnect {
+				if disconnect || deadline {
 					select {
 					case <-r.Context().Done():
 						close(upstreamCanceled)
@@ -4242,7 +4249,7 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 				if tc.delay > 0 {
 					time.Sleep(tc.delay)
 				}
-				_, err = w.Write(wire[len(wire)/2:])
+				_, err = w.Write(wire[split:])
 				if err != nil {
 					t.Error(err)
 				}
@@ -4258,6 +4265,14 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				if deadline {
+					// Middleware can supply a deadline on the shared request context.
+					parent, stop := schemas.NewBifrostContextWithTimeout(context.Background(), time.Second)
+					ctx.SetUserValue(lib.FastHTTPUserValueBifrostContext, parent)
+					ctx.SetUserValue(lib.FastHTTPUserValueBifrostCancel, stop)
+					// Suppress the 504 to reproduce GateSendChunk choosing ctx.Done().
+					parent.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				}
 				bfCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 				g.handlePassthroughStream(ctx, bfCtx, cancel, tc.provider, &schemas.BifrostPassthroughRequest{
 					Method: "POST", Path: tc.path,
@@ -4288,7 +4303,7 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 				return
 			}
 			body, err := io.ReadAll(response.Body)
-			if tc.provider == schemas.Azure {
+			if tc.provider == schemas.Azure || deadline {
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 			} else {
 				require.NoError(t, err)

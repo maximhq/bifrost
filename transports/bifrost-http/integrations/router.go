@@ -4530,6 +4530,12 @@ func (g *GenericRouter) handlePassthroughStream(
 			}
 		}
 
+		// GateSendChunk can select ctx.Done() instead of sending the timeout error.
+		// A closed channel then looks like a clean end to the encoded body.
+		if !canInspectBody && bifrostCtx.Err() == context.DeadlineExceeded {
+			bodyErr = io.ErrUnexpectedEOF
+		}
+
 		// Headers and earlier events are already on the wire, so a Responses stream that ended,
 		// by an error or by a clean close, without a terminal event can only be reported in the
 		// stream. Without one the client sees a bare close and retries blind.
