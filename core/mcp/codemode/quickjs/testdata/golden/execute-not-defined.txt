@@ -1,0 +1,11 @@
+[error]
+Execution runtime error:
+
+ReferenceError: gitlab is not defined
+    at code.js:1:8
+
+Hints:
+gitlab is not defined. Each executeToolCode call runs in a fresh scope: nothing persists between calls.
+The servers in this run are: github. Call a tool as server.tool({param: value}).
+
+Available servers: github

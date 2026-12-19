@@ -1,0 +1,5 @@
+```typescript
+// Lines 1-3 of 21
+// github server tools
+// Usage: const r = github.tool_name({param: value});
+```

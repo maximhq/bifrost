@@ -1,0 +1,8 @@
+```text
+// Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+// Read the server .d.ts file before executeToolCode to confirm exact tool names and parameters.
+// Servers with their own usage instructions: github. Read their .d.ts before calling their tools.
+
+servers/
+  github.d.ts
+```

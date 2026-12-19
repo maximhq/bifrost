@@ -1,0 +1,10 @@
+[error]
+Execution runtime error:
+
+tool "github-list-issues" is not in tools_to_execute for this client
+
+Hints:
+Check the error message above for details.
+Use: const result = server.tool({param: "value"}); then read result.key.
+
+Available servers: github

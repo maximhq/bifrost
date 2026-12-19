@@ -1,0 +1,11 @@
+```text
+// Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+// Filenames below use the exact canonical tool identifiers available in executeToolCode.
+// Still call readToolFile before executeToolCode to confirm parameters and return shape.
+// Servers with their own usage instructions: github. Read their .d.ts before calling their tools.
+
+servers/
+  github/
+    create_issue.d.ts
+    list_issues.d.ts
+```

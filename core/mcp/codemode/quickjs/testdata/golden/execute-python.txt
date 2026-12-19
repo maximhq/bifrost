@@ -1,0 +1,10 @@
+[error]
+Execution syntax error:
+
+SyntaxError: expected "," but found keyword "for" (code.js:2:22)
+
+Hints:
+This code looks like Python or Starlark, but executeToolCode runs JavaScript now: read the .d.ts files again and write the code in JavaScript.
+The code is the body of a function: statements, then return. Check brackets, braces and quotes.
+
+Available servers: github
