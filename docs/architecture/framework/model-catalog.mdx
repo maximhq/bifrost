@@ -436,16 +436,19 @@ This is automatically done in Bifrost gateway initialization for all providers t
 
 `UpdateSyncConfig` replaces the catalog's sync configuration. Omitted URLs revert to their defaults. To change just the interval, copy the current configuration so the custom pricing URL and other feed settings stay in effect.
 
+The catalog validates the interval before applying changes. An invalid interval leaves the old configuration in place. The 12-hour interval below is valid, so the catalog installs the new schedule before attempting the immediate refresh. Keep the updated configuration even if that refresh fails.
+
 ```go
 next := *config
 next.PricingSyncInterval = new(int64(12 * 3600))
-if err := modelCatalog.UpdateSyncConfig(ctx, &next); err != nil {
-    return err
-}
+refreshErr := modelCatalog.UpdateSyncConfig(ctx, &next)
 config = &next
+if refreshErr != nil {
+    return refreshErr
+}
 ```
 
-A positive interval starts a refresh immediately. If a download fails, the new schedule remains in effect. Setting the interval to zero skips the refresh.
+During an automatic refresh, a failed download can fall back to existing database rows for that feed. If the fallback succeeds, the download failure alone does not cause an error. A download failure without a fallback, a failed database write or a failed reload returns an error and leaves the new schedule active. Setting the interval to zero skips the immediate refresh.
 
 ## Error Handling and Fallbacks
 
