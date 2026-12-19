@@ -323,6 +323,8 @@ export interface RelayLog {
 }
 
 export interface RelayLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	relay_names?: string[];
 	methods?: string[];
 	status?: string[];

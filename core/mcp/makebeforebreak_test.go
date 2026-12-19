@@ -350,6 +350,10 @@ func (f *flipCredStore) AdminConnectionHeaders(_ context.Context, _ *schemas.MCP
 	return nil, fmt.Errorf("not implemented")
 }
 
+func (f *flipCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, f.AdminConnectionHeaders, try)
+}
+
 func TestConnectToMCPClient_MakeBeforeBreak_DialFailure_PostFailureState(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -618,6 +622,7 @@ func TestConnectionChecker_PerformCheck_StaleGenerationWriteDropped(t *testing.T
 
 func TestHandleSSEConnectionLost_StaleGenerationNoOp(t *testing.T) {
 	m := &MCPManager{
+		ctx:            context.Background(),
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		logger:         &MockLogger{},
 		clientMap:      map[string]*clientConn{},
