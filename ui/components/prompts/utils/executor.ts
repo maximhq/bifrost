@@ -45,10 +45,12 @@ function buildHeaders(config: Pick<ExecutionConfig, "apiKeyId" | "customHeaders"
 	const extraHeaders = Object.values(config.requestExtras ?? {}).map((extra) => extra.headers ?? {});
 	const reserved = new Set(["content-type", "authorization", "x-bf-api-key-id"]);
 	for (const source of [config.customHeaders ?? {}, ...extraHeaders]) {
+		// Typed custom headers skip blank values; a feature's headers are sent as given, so an empty value can mean "none".
+		const keepEmpty = source !== config.customHeaders;
 		for (const [name, value] of Object.entries(source)) {
 			const trimmedName = name.trim();
 			const trimmedValue = value.trim();
-			if (!trimmedName || !trimmedValue) continue;
+			if (!trimmedName || (!trimmedValue && !keepEmpty)) continue;
 			if (reserved.has(trimmedName.toLowerCase())) {
 				console.warn(`Ignoring custom header "${trimmedName}" — reserved by the playground.`);
 				continue;

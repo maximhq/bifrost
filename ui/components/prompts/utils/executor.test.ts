@@ -41,6 +41,16 @@ async function run(response: Response) {
 }
 
 describe("request extras", () => {
+	it("keeps an empty MCP tool allowlist while dropping blank custom headers", () => {
+		const headers = buildRequestHeaders({
+			...config,
+			customHeaders: { "X-Blank": "" },
+			requestExtras: { mcpTools: { headers: { "x-bf-mcp-include-tools": "" } } },
+		});
+		expect(headers["x-bf-mcp-include-tools"]).toBe("");
+		expect(headers).not.toHaveProperty("X-Blank");
+	});
+
 	const extras = {
 		cache: { headers: { "x-bf-cache-key": " k1 ", Authorization: "Bearer nope" }, body: { fallbacks: ["a/b"] } },
 		tools: { headers: { "x-bf-mcp-include-clients": "fs" }, body: { max_output_tokens: 99 } },

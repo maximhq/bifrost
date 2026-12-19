@@ -913,6 +913,12 @@
 		"itemCount_other": "{{count}} 件"
 	},
 	"promptRepo": {
+		"mcpTools": {
+			"title": "MCP ツール",
+			"all": "すべてのツール",
+			"ran": "自動実行済み",
+			"summary": "{{selected}} / {{total}}"
+		},
 		"webSearch": {
 			"label": "ウェブ検索",
 			"size": "検索コンテキストのサイズ",

@@ -1,6 +1,8 @@
 import type { CompletionUsage, ResponsesOutputItem, ToolCall } from "@/lib/message";
 import type { CostBreakdown, ResponsesResponseIncompleteDetails, ResponsesResponseUsage } from "@/lib/types/logs";
 
+import { functionOutputs } from "./mcpTools";
+
 type ResponsesUsage = ResponsesResponseUsage & { cost?: CostBreakdown | number };
 type ResponseError = string | { message?: string; error?: string };
 
@@ -38,8 +40,9 @@ export function toCompletionUsage(usage?: ResponsesUsage | null): CompletionUsag
 export function reduceResponsesOutput(items: ResponsesOutputItem[]) {
 	let content = "";
 	const toolCalls: ToolCall[] = [];
+	const outputs = functionOutputs(items);
 	for (const item of items) {
-		if (item.type === "function_call" && item.call_id && item.name) {
+		if (item.type === "function_call" && item.call_id && item.name && !outputs.has(item.call_id)) {
 			toolCalls.push({ type: "function", id: item.call_id, function: { name: item.name, arguments: item.arguments ?? "" } });
 		} else if (item.type === "message" || item.type === "refusal" || (!item.type && item.role === "assistant")) {
 			if (typeof item.content === "string") {

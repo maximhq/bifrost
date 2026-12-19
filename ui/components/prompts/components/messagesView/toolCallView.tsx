@@ -1,3 +1,5 @@
+import { automaticCalls, functionOutputs } from "../../utils/mcpTools";
+import { AutomaticToolCalls } from "./automaticToolCalls";
 import { Button } from "@/components/ui/button";
 import { CodeEditor } from "@/components/ui/codeEditor";
 import { Textarea } from "@/components/ui/textarea";
@@ -39,7 +41,9 @@ export default function ToolCallMessageView({
 }) {
 	const { t } = useTranslation("config");
 	const { t: tCommon } = useTranslation("common");
-	const toolCalls = message.toolCalls ?? [];
+	const items = message.responses?.items ?? [];
+	const outputs = functionOutputs(items);
+	const toolCalls = (message.toolCalls ?? []).filter((call) => !outputs.has(call.id));
 	const [responses, setResponses] = useState<Record<string, string>>({});
 	const [executingIds, setExecutingIds] = useState<Set<string>>(new Set());
 	const [resolvedIds, setResolvedIds] = useState<Set<string>>(new Set());
@@ -282,6 +286,7 @@ export default function ToolCallMessageView({
 			<ReasoningView {...getReasoningParts(message.responses?.items)} />
 			<WebSearchCalls responses={message.responses} />
 			<ToolSearchAnswer responses={message.responses} content={message.content} />
+			<AutomaticToolCalls calls={automaticCalls(items, outputs)} />
 			<IncompleteNotice reason={message.incompleteReason} />
 			<div className="space-y-2.5">
 				{toolCalls.map((tc, i) => {
