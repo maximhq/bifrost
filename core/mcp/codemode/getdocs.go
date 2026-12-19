@@ -103,12 +103,30 @@ func (s *Host) handleGetToolDocs(ctx context.Context, toolCall schemas.ChatAssis
 		return nil
 	}
 	servers := serverNames(availableToolsPerClient)
-	requestedTool := toolName
-	serverTranslated, toolTranslated := false, false
-	requestedServer, serverTranslated = s.translateStubPath(requestedServer, profile, servers)
-	toolName, toolTranslated = s.translateStubPath(toolName, profile, servers)
+	// The names are tried as written first, so a tool whose raw name ends in another language's
+	// stub extension still matches exactly; only when that finds no tool is a stub path of the
+	// other language translated to this one's.
 	if resp := match(servers); resp != nil {
 		return resp, nil
+	}
+	writtenServer, writtenTool := requestedServer, toolName
+	serverTranslated, toolTranslated := false, false
+	if matchedTool == nil {
+		translatedServer, serverOK := s.translateStubPath(requestedServer, profile, servers)
+		translatedTool, toolOK := s.translateStubPath(toolName, profile, servers)
+		if serverOK || toolOK {
+			foundClient := matchedClientName
+			requestedServer, toolName, matchedClientName = translatedServer, translatedTool, ""
+			if resp := match(servers); resp != nil {
+				return resp, nil
+			}
+			if matchedTool != nil {
+				serverTranslated, toolTranslated = serverOK, toolOK
+			} else {
+				// Translating found nothing either: report the miss against the names as written.
+				requestedServer, toolName, matchedClientName = writtenServer, writtenTool, foundClient
+			}
+		}
 	}
 
 	// Handle server not found
@@ -151,8 +169,12 @@ func (s *Host) handleGetToolDocs(ctx context.Context, toolCall schemas.ChatAssis
 	docContent := profile.Docs(s.stub(ctx, profile, availableToolsPerClient, matchedClientName, matchedTools, toolNames, true))
 
 	reply := fencedText(strings.TrimRight(docContent, "\n"), profile.FenceLanguage)
-	if serverTranslated || toolTranslated {
-		reply = s.translationNote(requestedTool, toolName, profile) + reply
+	// Each note names the argument that was translated: the tool's, the server's, or both.
+	if toolTranslated {
+		reply = s.translationNote(writtenTool, toolName, profile) + reply
+	}
+	if serverTranslated {
+		reply = s.translationNote(writtenServer, requestedServer, profile) + reply
 	}
 	return createToolResponseMessage(toolCall, reply, false), nil
 }
