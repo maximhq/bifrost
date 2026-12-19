@@ -19,7 +19,7 @@ func ContentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 }
 
 // LenientContentArrayStreamResponseHandler behaves like ContentArrayStreamResponseHandler,
-// except invalid JSON frames are logged and skipped rather than failing the stream.
+// except invalid JSON or undecodable frames are logged and skipped rather than failing the stream.
 func LenientContentArrayStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
 	return contentArrayStreamResponseHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, true)
 }
@@ -38,7 +38,8 @@ func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 		if sendBackRawRequest && requestBody != nil {
 			rawRequest = compactRawJSON(requestBody)
 		}
-		umErr := sonic.Unmarshal(responseBody, response)
+		var discarded schemas.BifrostChatResponse
+		umErr := sonic.Unmarshal(responseBody, &discarded)
 		if umErr == nil {
 			umErr = fmt.Errorf("invalid JSON in stream response")
 		}
@@ -54,6 +55,21 @@ func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 		return nil, rawResponse, NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
 	}
 	rawRequest, _, bifrostErr = HandleProviderResponse(normalized, response, requestBody, sendBackRawRequest, false)
+	if bifrostErr != nil && skipMalformed {
+		var cause interface{} = bifrostErr
+		if bifrostErr.Error != nil {
+			if bifrostErr.Error.Error != nil {
+				cause = bifrostErr.Error.Error
+			} else if bifrostErr.Error.Message != "" {
+				cause = bifrostErr.Error.Message
+			}
+		}
+		getLogger().Warn("Failed to parse stream response: %v", cause)
+		if response != nil {
+			*response = schemas.BifrostChatResponse{}
+		}
+		return rawRequest, rawResponse, nil
+	}
 	return rawRequest, rawResponse, bifrostErr
 }
 
