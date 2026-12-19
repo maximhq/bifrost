@@ -96,7 +96,7 @@ func (s *Store) createTables(live *livestore.Store) error {
 	if s.familyKeys, err = live.NewTable[string, string](context.Background(), tableFamilyKeys); err != nil {
 		return err
 	}
-	if s.supportedResponseTypes, err = live.NewTable[string, []string](context.Background(), tableResponseTypes); err != nil {
+	if s.supportedResponseTypes, err = live.NewTable[string, responseTypes](context.Background(), tableResponseTypes); err != nil {
 		return err
 	}
 	if s.supportedParams, err = live.NewTable[string, []string](context.Background(), tableParams); err != nil {

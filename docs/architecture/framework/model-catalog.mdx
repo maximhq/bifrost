@@ -48,6 +48,8 @@ After saving prices, the catalog retries a failed read of the base prices using 
 
 A manual sync still attempts both downloads after retrying a pending read. If a feed is unavailable, the node can serve the previously saved prices while the manual sync reports the download failure.
 
+When the model parameters omit text completions, the catalog checks the latest pricing data for a completion row matching the model and its provider. A recovered price takes effect immediately, even if the parameters loaded first.
+
 ### **2. Multi-Modal Cost Calculation**
 
 It supports diverse pricing models across different AI operation types:
@@ -98,7 +100,7 @@ type Config struct {
 ```
 
 - **`PricingURL`**: Overrides the default URL (`https://getbifrost.ai/datasheet`) for downloading the pricing sheet.
-- `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer uses the 24-hour default.
+- `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer or a negative value uses the 24-hour default. Set it to zero for manual syncs. For positive intervals, the Go APIs `Init` and `UpdateSyncConfig` accept 3600 through 9223372036 seconds. An invalid update leaves the current schedule unchanged.
 
 This configuration is passed during the initialization of the `ModelCatalog`:
 

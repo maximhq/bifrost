@@ -14,6 +14,7 @@ import (
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -106,6 +107,11 @@ func TestPricingSyncDisabled(t *testing.T) {
 	mc = start(nil)
 	checkFetches(2)
 	require.Nil(t, mc.syncTicker)
+	cfg.PricingSyncInterval = new(MinimumPricingSyncIntervalSec - 1)
+	require.ErrorContains(t, mc.UpdateSyncConfig(ctx, cfg), "pricing_sync_interval")
+	require.Zero(t, mc.datasheet.SyncInterval())
+	require.Nil(t, mc.syncTicker)
+	checkFetches(2)
 	cfg.PricingSyncInterval = nil
 	require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
 	require.Equal(t, DefaultSyncInterval, mc.datasheet.SyncInterval())
@@ -121,13 +127,26 @@ func TestPricingSyncDisabled(t *testing.T) {
 	checkFetches(3)
 }
 
-func TestInitRejectsPricingIntervalOverflow(t *testing.T) {
-	cfg := &Config{PricingSyncInterval: new(int64(1 << 55))}
-	mc, err := Init(t.Context(), cfg, nil, livestoretest.New(t), bifrost.NewNoOpLogger())
-	if mc != nil {
-		t.Cleanup(func() { _ = mc.Cleanup() })
+func TestPricingSyncIntervalBounds(t *testing.T) {
+	for _, seconds := range []int64{1, MinimumPricingSyncIntervalSec - 1, MaximumPricingSyncIntervalSec + 1, 1 << 55} {
+		cfg := &Config{
+			PricingSyncInterval: &seconds,
+			PricingURL:          new("file:///missing-pricing"), ModelParametersURL: new("file:///missing-parameters"),
+		}
+		mc, err := Init(t.Context(), cfg, nil, livestoretest.New(t), bifrost.NewNoOpLogger())
+		if mc != nil {
+			t.Cleanup(func() { _ = mc.Cleanup() })
+		}
+		require.ErrorContains(t, err, "pricing_sync_interval", "seconds=%d", seconds)
 	}
-	require.ErrorContains(t, err, "pricing_sync_interval")
+	for _, seconds := range []int64{0, MinimumPricingSyncIntervalSec, MaximumPricingSyncIntervalSec} {
+		interval, err := resolvePricingSyncInterval(&Config{PricingSyncInterval: &seconds})
+		require.NoError(t, err)
+		require.Equal(t, time.Duration(seconds)*time.Second, interval)
+	}
+	interval, err := resolvePricingSyncInterval(&Config{PricingSyncInterval: new(int64(-1))})
+	require.NoError(t, err)
+	require.Equal(t, DefaultSyncInterval, interval)
 }
 
 func TestStartupSyncTracksOnlyCompleteUpdates(t *testing.T) {
@@ -190,14 +209,15 @@ func TestStartupSyncTracksOnlyCompleteUpdates(t *testing.T) {
 // pausedPricingStore holds one database snapshot before the read returns.
 type pausedPricingStore struct {
 	configstore.ConfigStore
-	pause         atomic.Bool
-	read, release chan struct{}
+	pause   atomic.Bool
+	read    chan context.Context
+	release chan struct{}
 }
 
 func (s *pausedPricingStore) GetModelPrices(ctx context.Context) ([]tables.TableModelPricing, error) {
 	rows, err := s.ConfigStore.GetModelPrices(ctx)
 	if err == nil && s.pause.Swap(false) {
-		close(s.read)
+		s.read <- ctx
 		select {
 		case <-s.release:
 		case <-ctx.Done():
@@ -205,6 +225,48 @@ func (s *pausedPricingStore) GetModelPrices(ctx context.Context) ([]tables.Table
 		}
 	}
 	return rows, err
+}
+
+func TestCleanupCancelsActivePricingReload(t *testing.T) {
+	logger := bifrost.NewNoOpLogger()
+	cs, err := configstore.NewConfigStore(t.Context(), &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(context.Background()) })
+	store := &pausedPricingStore{ConfigStore: cs, read: make(chan context.Context, 1), release: make(chan struct{})}
+	defer close(store.release)
+	live := livestoretest.New(t)
+	require.NoError(t, live.LoadAll(t.Context(), cs.DB()))
+	cfg := &Config{PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0))}
+	mc, err := Init(t.Context(), cfg, store, live, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mc.Cleanup() })
+	store.pause.Store(true)
+	mc.schedulePricingReload()
+	mc.syncMu.RLock()
+	timer := mc.pricingReloadTimer
+	mc.syncMu.RUnlock()
+	require.NotNil(t, timer)
+	require.True(t, timer.Reset(0))
+	var readCtx context.Context
+	select {
+	case readCtx = <-store.read:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the timer did not start a pricing read")
+	}
+	require.NoError(t, mc.UpdateSyncConfig(t.Context(), cfg))
+	require.NoError(t, readCtx.Err(), "replacing the download schedule must not cancel a local read")
+	done := make(chan error, 1)
+	go func() { done <- mc.Cleanup() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		require.ErrorIs(t, readCtx.Err(), context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not cancel the active pricing read")
+	}
 }
 
 func TestPendingReloadCannotOverwriteForcedPrices(t *testing.T) {
@@ -217,7 +279,7 @@ func TestPendingReloadCannotOverwriteForcedPrices(t *testing.T) {
 	}, bifrost.NewNoOpLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cs.Close(context.Background()) })
-	store := &pausedPricingStore{ConfigStore: cs, read: make(chan struct{}), release: make(chan struct{})}
+	store := &pausedPricingStore{ConfigStore: cs, read: make(chan context.Context, 1), release: make(chan struct{})}
 	price := filepath.Join(dir, "pricing.json")
 	require.NoError(t, os.WriteFile(price, []byte(`{"old":{"provider":"openai","mode":"chat","input_cost_per_token":0.01}}`), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "params.json"), []byte(`{"old":{"max_output_tokens":100}}`), 0o600))
@@ -288,9 +350,9 @@ func TestManualPricingReloadRetriesAfterCommit(t *testing.T) {
 				if fetches.Add(1) > 2 {
 					_, _ = w.Write([]byte(`{}`))
 				} else if r.URL.Path == "/pricing" {
-					_, _ = w.Write([]byte(`{"committed-model":{"provider":"openai","mode":"chat","input_cost_per_token":0.0000025}}`))
+					_, _ = w.Write([]byte(`{"committed-model":{"provider":"openai","mode":"completion","input_cost_per_token":0.0000025}}`))
 				} else {
-					_, _ = w.Write([]byte(`{"committed-model":{"max_output_tokens":16384}}`))
+					_, _ = w.Write([]byte(`{"committed-model":{"provider":"openai","mode":"chat","max_output_tokens":16384}}`))
 				}
 			}))
 			t.Cleanup(srv.Close)
@@ -306,9 +368,11 @@ func TestManualPricingReloadRetriesAfterCommit(t *testing.T) {
 			mc.SetAfterSyncHook(func(context.Context) { hooks.Add(1) })
 			store.fail.Store(true)
 			var partial *PartialSyncError
-			require.ErrorAs(t, mc.ForceReloadPricing(ctx), &partial)
+			require.ErrorAs(t, mc.ForceReloadPricingWithCommit(ctx, func(bool, bool) {}), &partial)
 			require.True(t, partial.ReloadFailed)
 			require.Nil(t, mc.GetPricingEntryForModel("committed-model", "openai"))
+			require.True(t, mc.IsRequestTypeSupported("committed-model", schemas.OpenAI, schemas.ChatCompletionRequest))
+			require.False(t, mc.IsRequestTypeSupported("committed-model", schemas.OpenAI, schemas.TextCompletionRequest))
 			require.EqualValues(t, 2, fetches.Load())
 
 			before := store.reads.Load()
@@ -336,6 +400,7 @@ func TestManualPricingReloadRetriesAfterCommit(t *testing.T) {
 				require.EqualValues(t, 4, fetches.Load())
 			}
 			require.NotNil(t, mc.GetPricingEntryForModel("committed-model", "openai"))
+			require.True(t, mc.IsRequestTypeSupported("committed-model", schemas.OpenAI, schemas.TextCompletionRequest))
 			mc.syncTick(ctx)
 			require.Equal(t, before+1, store.reads.Load())
 			require.EqualValues(t, 1, store.writes.Load())

@@ -71,7 +71,7 @@ type Store struct {
 	baseModelIndex         *livestore.Table[string, string]                              // model → canonical base name
 	modelKeys              *livestore.Table[string, []string]                            // model|provider| → its pricing keys, sorted
 	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
-	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
+	supportedResponseTypes *livestore.Table[string, responseTypes]                       // model → declared types and optional completion pricing key
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
@@ -400,13 +400,19 @@ func (s *Store) DatasheetProviders() []schemas.ModelProvider {
 	return out
 }
 
-// IsRequestTypeSupported checks whether a model declares support for the
-// given request type via the model-parameters datasheet.
+// IsRequestTypeSupported checks declared endpoints and modes. A matching
+// pricing row also establishes text completion support for the model.
 func (s *Store) IsRequestTypeSupported(model string, requestType schemas.RequestType) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	outputs, ok := s.supportedResponseTypes.Get(model)
-	return ok && slices.Contains(outputs, string(requestType))
+	if !ok {
+		return false
+	}
+	if requestType == schemas.TextCompletionRequest && outputs.completionPricingKey != "" {
+		return has(s.pricingData, outputs.completionPricingKey)
+	}
+	return slices.Contains(outputs.declared, string(requestType))
 }
 
 // GetSupportedParameters returns the list of OpenAI-compatible parameter

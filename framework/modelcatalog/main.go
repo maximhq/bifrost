@@ -71,9 +71,11 @@ type ModelCatalog struct {
 	afterSyncHook              func(ctx context.Context)
 	startupNotificationPending bool
 
-	// A failed post-commit read gets its own timer even when both downloads
-	// are disabled. Protected by syncMu.
-	pricingReloadTimer *time.Timer
+	// Post-commit reads live until catalog shutdown, across changes to the
+	// download schedule. Only the timer changes, under syncMu.
+	pricingReloadCtx    context.Context
+	cancelPricingReload context.CancelFunc
+	pricingReloadTimer  *time.Timer
 
 	// Background sync orchestration. The ticker, distributed lock, and gossip
 	// hook live at this level — datasheet.Store has no internal scheduler.
@@ -91,10 +93,14 @@ func resolvePricingSyncInterval(config *Config) (time.Duration, error) {
 	if config == nil || config.PricingSyncInterval == nil || *config.PricingSyncInterval < 0 {
 		return DefaultSyncInterval, nil
 	}
-	if *config.PricingSyncInterval > MaximumPricingSyncIntervalSec {
+	seconds := *config.PricingSyncInterval
+	if seconds != PricingSyncDisabled && seconds < MinimumPricingSyncIntervalSec {
+		return 0, fmt.Errorf("pricing_sync_interval must be 0 or at least %d seconds", MinimumPricingSyncIntervalSec)
+	}
+	if seconds > MaximumPricingSyncIntervalSec {
 		return 0, fmt.Errorf("pricing_sync_interval exceeds %d seconds", MaximumPricingSyncIntervalSec)
 	}
-	return time.Duration(*config.PricingSyncInterval) * time.Second, nil
+	return time.Duration(seconds) * time.Second, nil
 }
 
 // resolveMCPLibrarySyncInterval maps the configured MCP library sync interval
@@ -199,6 +205,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 		mc.applyPricingOverrides()
 	})
 	mc.applyPricingOverrides()
+	mc.pricingReloadCtx, mc.cancelPricingReload = context.WithCancel(ctx)
 	syncCtx, cancel := context.WithCancel(ctx)
 	mc.syncCancel = cancel
 
@@ -630,12 +637,7 @@ func (mc *ModelCatalog) Cleanup() error {
 func (mc *ModelCatalog) schedulePricingReload() {
 	mc.syncMu.Lock()
 	defer mc.syncMu.Unlock()
-	select {
-	case <-mc.done:
-		return
-	default:
-	}
-	if mc.pricingReloadTimer != nil {
+	if mc.pricingReloadTimer != nil || mc.pricingReloadCtx.Err() != nil {
 		return
 	}
 	mc.pricingReloadTimer = time.AfterFunc(syncWorkerTickerPeriod, func() {
@@ -648,7 +650,7 @@ func (mc *ModelCatalog) schedulePricingReload() {
 		mc.wg.Add(1)
 		mc.syncMu.Unlock()
 		defer mc.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), DefaultPricingTimeout)
+		ctx, cancel := context.WithTimeout(mc.pricingReloadCtx, DefaultPricingTimeout)
 		defer cancel()
 		mc.retryPricingReload(ctx)
 	})
@@ -667,13 +669,16 @@ func (mc *ModelCatalog) takePricingReload() bool {
 }
 
 func (mc *ModelCatalog) retryPricingReload(ctx context.Context) {
-	if err := mc.ReloadPricing(ctx); err != nil {
+	if err := mc.ReloadPricing(ctx); err != nil && mc.pricingReloadCtx.Err() == nil {
 		mc.schedulePricingReload()
 		mc.logger.Error("failed to reload committed pricing data: %v", err)
 	}
 }
 
 func (mc *ModelCatalog) stopSyncWorkers() {
+	if mc.cancelPricingReload != nil {
+		mc.cancelPricingReload()
+	}
 	if mc.syncCancel != nil {
 		mc.syncCancel()
 	}
@@ -977,5 +982,6 @@ func newTestCatalog(ds *datasheet.Store) (*ModelCatalog, error) {
 		store.Close()
 		return nil, err
 	}
+	mc.pricingReloadCtx, mc.cancelPricingReload = context.WithCancel(context.Background())
 	return mc, nil
 }
