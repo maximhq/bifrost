@@ -2899,7 +2899,18 @@ func (s *BifrostHTTPServer) RemoveRelay(ctx context.Context, name string) error 
 // store can use it to restrict sweeping to a single instance. nil means
 // always sweep.
 func (s *BifrostHTTPServer) StartOAuth2SweepWorker(ctx context.Context, shouldSweep func() bool) {
-	if s.OAuth2SweepWorker != nil || s.Config == nil || s.Config.ConfigStore == nil {
+	if s.Config == nil {
+		return
+	}
+	if s.Config.SessionSweepWorker != nil {
+		if shouldSweep == nil {
+			s.Config.SessionSweepWorker.SetShouldSweepGate(nil)
+		} else {
+			s.Config.SessionSweepWorker.SetShouldSweepGate(func(context.Context) bool { return shouldSweep() })
+		}
+		s.Config.SessionSweepWorker.Start(ctx)
+	}
+	if s.OAuth2SweepWorker != nil || s.Config.ConfigStore == nil {
 		return
 	}
 	s.OAuth2SweepWorker = newOAuth2SweepWorker(s.Config.ConfigStore, shouldSweep)
