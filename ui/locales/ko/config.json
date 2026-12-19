@@ -913,6 +913,11 @@
 		"itemCount_other": "{{count}}개 항목"
 	},
 	"promptRepo": {
+		"tokenCount": {
+			"estimate": "≈ {{value}} 입력 토큰",
+			"estimate_other": "≈ {{value}} 입력 토큰",
+			"limit": "{{value}} / {{limit}}"
+		},
 		"structuredOutput": {
 			"label": "출력 형식",
 			"text": "텍스트",

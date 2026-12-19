@@ -913,6 +913,11 @@
 		"itemCount_other": "{{count}} 项"
 	},
 	"promptRepo": {
+		"tokenCount": {
+			"estimate": "≈ {{value}} 个输入令牌",
+			"estimate_other": "≈ {{value}} 个输入令牌",
+			"limit": "{{value}} / {{limit}}"
+		},
 		"structuredOutput": {
 			"label": "输出格式",
 			"text": "文本",

@@ -3,10 +3,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Message, type MessageContent } from "@/lib/message";
 import { Paperclip, Play, Plus, Square } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { usePromptContext } from "../context";
 import { fileToAttachment } from "../utils/attachment";
+import { InputTokenCount } from "./inputTokenCount";
 import { AttachmentBadge } from "./messagesView/attachmentViews";
 import MessageRoleSwitcher from "./messagesView/messageRoleSwitcher";
 
@@ -28,49 +29,34 @@ export function NewMessageInputView() {
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const userInputRef = useRef<HTMLTextAreaElement>(null);
 
-	const handleAddMessage = useCallback(() => {
-		if (isStreaming) return;
+	const pendingMessage = useMemo(() => {
 		const input = userInput.trim();
-		const currentAttachments = attachments.length > 0 ? [...attachments] : undefined;
-		if (!input && !currentAttachments) return;
+		if (!input && !attachments.length) return;
+		if (inputRole === "user") return Message.request(input, 0, attachments);
+		if (inputRole === "system") return Message.system(input);
+		return Message.response(input);
+	}, [userInput, attachments, inputRole]);
+
+	const handleAddMessage = useCallback(() => {
+		if (isStreaming || !pendingMessage) return;
 		setUserInput("");
 		setAttachments([]);
-		let msg: Message;
-		if (inputRole === "user") {
-			msg = Message.request(input, 0, currentAttachments);
-		} else if (inputRole === "system") {
-			msg = Message.system(input);
-		} else {
-			msg = Message.response(input);
-		}
-		onUpdateMessages([...messages, msg]);
-	}, [userInput, attachments, isStreaming, inputRole, onUpdateMessages, messages]);
+		onUpdateMessages([...messages, pendingMessage]);
+	}, [pendingMessage, isStreaming, onUpdateMessages, messages]);
 
 	const canRun = !!(provider && model);
 
 	const handleRun = useCallback(async () => {
 		if (isStreaming || !provider || !model) return;
-		const input = userInput.trim();
-		const currentAttachments = attachments.length > 0 ? [...attachments] : undefined;
-		if (input || currentAttachments) {
+		if (pendingMessage) {
 			setUserInput("");
 			setAttachments([]);
-		}
-		let pendingMessage: Message | undefined;
-		if (input || currentAttachments) {
-			if (inputRole === "system") {
-				pendingMessage = Message.system(input);
-			} else if (inputRole === "user") {
-				pendingMessage = Message.request(input, 0, currentAttachments);
-			} else {
-				pendingMessage = Message.response(input);
-			}
 		}
 		await onSendMessage(pendingMessage);
 		setTimeout(() => {
 			userInputRef.current?.focus();
 		}, 100);
-	}, [userInput, attachments, isStreaming, inputRole, onSendMessage, provider, model]);
+	}, [pendingMessage, isStreaming, onSendMessage, provider, model]);
 
 	const handleKeyDown = useCallback(
 		(e: React.KeyboardEvent) => {
@@ -79,7 +65,7 @@ export function NewMessageInputView() {
 				handleRun();
 			}
 		},
-		[handleAddMessage, handleRun],
+		[handleRun],
 	);
 
 	const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -234,10 +220,11 @@ export function NewMessageInputView() {
 					onKeyDown={handleKeyDown}
 					onPaste={handlePaste}
 					data-testid="new-message-textarea"
-					className="text-muted-foreground min-h-[60px] resize-none rounded-none border-0 bg-transparent p-0 pr-16 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
+					className="text-muted-foreground min-h-[32px] resize-none rounded-none border-0 bg-transparent p-0 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
 					disabled={isStreaming}
 				/>
-				<div className="absolute right-0 bottom-0 flex items-center gap-1">
+				<div className="flex flex-wrap items-center justify-end gap-1">
+					<InputTokenCount pending={pendingMessage} />
 					<Button
 						onClick={handleAddMessage}
 						disabled={isStreaming}

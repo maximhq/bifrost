@@ -913,6 +913,11 @@
 		"itemCount_other": "{{count}} 項"
 	},
 	"promptRepo": {
+		"tokenCount": {
+			"estimate": "≈ {{value}} 個輸入權杖",
+			"estimate_other": "≈ {{value}} 個輸入權杖",
+			"limit": "{{value}} / {{limit}}"
+		},
 		"structuredOutput": {
 			"label": "輸出格式",
 			"text": "文字",
