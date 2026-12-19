@@ -1665,6 +1665,14 @@
                   "GET /api/warp/conversations/{id}",
                   "DELETE /api/warp/conversations/{id}"
                 ]
+              },
+              {
+                "group": "Background Jobs",
+                "expanded": false,
+                "pages": [
+                  "GET /api/sidekiq/jobs",
+                  "POST /api/sidekiq/jobs/{id}/cancel"
+                ]
               }
             ]
           },
