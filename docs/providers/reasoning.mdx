@@ -343,7 +343,7 @@ chatReq := &schemas.BifrostChatRequest{
       "reasoning": "Let me analyze this step by step...",
       "reasoning_details": [{
         "index": 0,
-        "type": "text",
+        "type": "reasoning.text",
         "text": "Let me analyze this step by step...",
         "signature": "EqoBCkgIAR..."
       }]
@@ -797,7 +797,7 @@ chatReq := &schemas.BifrostChatRequest{
       "reasoning": "Analyzing the problem...",
       "reasoning_details": [{
         "index": 0,
-        "type": "text",
+        "type": "reasoning.text",
         "text": "Analyzing the problem..."
       }]
     }
@@ -1334,7 +1334,7 @@ All providers return reasoning in a normalized `reasoning_details` array:
       "reasoning_details": [
         {
           "index": 0,
-          "type": "text",
+          "type": "reasoning.text",
           "text": "Step-by-step reasoning content...",
           "signature": "optional_signature_for_verification"
         }
@@ -1344,12 +1344,14 @@ All providers return reasoning in a normalized `reasoning_details` array:
 }
 ```
 
+An assistant turn can send `reasoning_details` back on the next request to replay reasoning: the gateway folds it into `reasoning` from the first non-empty of `reasoning_content`, then `reasoning`, then the first `reasoning.text` detail's `text` (an empty string counts as absent, and details of any other type, such as `reasoning.encrypted` or `reasoning.summary`, are never treated as plaintext).
+
 ### Reasoning Details Fields
 
 | Field | Type | Description | Present In |
 |-------|------|-------------|------------|
 | `index` | `int` | Position in reasoning sequence | All |
-| `type` | `string` | Content type (`text`, `encrypted`, `summary`) | All |
+| `type` | `string` | Content type (`reasoning.text`, `reasoning.encrypted`, `reasoning.summary`) | All |
 | `text` | `string` | Reasoning content | Chat Completions |
 | `summary` | `string` | Reasoning summary | Responses API |
 | `signature` | `string` | Cryptographic signature for verification | Anthropic, Bedrock |
@@ -1408,7 +1410,7 @@ data: {"type": "content_block_stop"}
     "delta": {
       "reasoning_details": [{
         "index": 0,
-        "type": "text",
+        "type": "reasoning.text",
         "text": "Let me analyze..."
       }]
     }
