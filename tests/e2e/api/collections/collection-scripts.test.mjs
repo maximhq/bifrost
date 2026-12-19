@@ -1169,6 +1169,23 @@ function listenScript(item, listen) {
   return event ? event.script.exec.join("\n") : "";
 }
 
+test("routing-wiring: subscription refusals cover both stream modes and check the Anthropic error envelope", () => {
+  const routes = requestsIn("A Claude Code subscription request").filter((item) => item.request.url.raw.endsWith("/anthropic/v1/messages"));
+  assert.deepStrictEqual(routes.map((item) => JSON.parse(item.request.body.raw).stream ?? false), [false, true, false, true]);
+  const [route] = routes;
+  const message = "Provider 'anthropic' is not allowed for virtual key 'catwiring-rtvk-anthropic-subscription-vk-refusal-run7'";
+  function accepts(type, errorType) {
+    const { pm, state } = sandbox({ responseCode: 403, responseBody: JSON.stringify({ type, error: { type: errorType, message } }) });
+    pm.variables.replaceIn = (v) => v.replace("{{run_id}}", "run7");
+    pm.execution.setNextRequest = () => {};
+    new Function("pm", listenScript(route, "test"))(pm);
+    return state.tests[0].passed;
+  }
+  assert.ok(accepts("error", "permission_error"));
+  assert.ok(!accepts("error", "authentication_error"), "accepted the wrong error.type");
+  assert.ok(!accepts("message", "permission_error"), "accepted the wrong envelope type");
+});
+
 // A virtual key update's provider configs are written as object literals inside the one
 // JSON.stringify that builds the body, never built up and changed field by field, so the payload's
 // field order is fixed (the repository's rule for E2E payloads).

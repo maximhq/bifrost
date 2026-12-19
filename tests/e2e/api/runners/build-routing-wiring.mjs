@@ -260,7 +260,10 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
   }
-  if (step.expectErrorType) {
+  if (step.expectErrorType && step.endpoint === "anthropic") {
+    lines.push("if (body.type !== 'error') { throw new Error('expected Anthropic error envelope, got ' + body.type); }");
+    lines.push(`if (!body.error || body.error.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('expected error.type=${step.expectErrorType}, got ' + pm.response.text()); }`);
+  } else if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
   }
   return [...lines, ...routeHeaderLines(step, jsNameOf)];
@@ -534,6 +537,11 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        // headers adds what a particular client sends, such as a CLI's user agent and its own
+        // credential (Claude Code's subscription token on /anthropic).
+        if (step.headers) {
+          headers.push(...step.headers);
+        }
         const body = {
           // bareModel routes without a provider prefix so an upstream routing
           // layer (governance LB) resolves the provider. routeRef targets a
@@ -543,6 +551,7 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        if (step.stream) body.stream = true;
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -802,6 +811,24 @@ function expandScenario(sc) {
 // --------------------------------------------------------------------------- //
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
+
+function subscriptionRefusals(blocked) {
+  return [false, true].map((stream) => ({
+    type: "route",
+    endpoint: "anthropic",
+    model: PROVIDERS.anthropic.model,
+    bareModel: true,
+    stream,
+    headers: [
+      { key: "user-agent", value: "claude-cli/2.9.0 (external, cli)" },
+      { key: "authorization", value: "Bearer sk-ant-oat01-routing-harness-not-a-real-token" },
+    ],
+    expectStatus: 403,
+    expectErrorType: "permission_error",
+    expectErrorSubstr: `${blocked} is not allowed for virtual key 'catwiring-rtvk-anthropic-subscription-vk-refusal-{{run_id}}'`,
+    label: `${stream ? "streaming" : "non-streaming"} subscription request blocked by VK (403): ${blocked}`,
+  }));
+}
 
 const SCENARIOS = [
   {
@@ -1188,6 +1215,19 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "route", endpoint: "anthropic", model: "catwiring-mce04-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["self", "b"], label: "/anthropic resolves the alias to one of the two providers (Messages-shaped 200)" },
       { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}", "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "anthropic-subscription-vk-refusal",
+    title: "A Claude Code subscription request for a model its VK does not permit is refused by the VK",
+    description: "Anthropic is configured without keys. A subscription request on /anthropic with a fresh VK is refused for the provider. After the VK allows only Sonnet, the same Haiku request is refused for the model. Both refusals name the VK and return a 403 permission_error before streaming starts.",
+    steps: [
+      { type: "addProvider", providerKind: "standard", providerType: "anthropic", keys: [] },
+      { type: "createVK", providerConfigs: [] },
+      ...subscriptionRefusals("Provider 'anthropic'"),
+      { type: "updateVK", providerConfigs: [{ providerRef: "self", allowedModels: [PROVIDERS.anthropic.altModel] }], expectStatus: 200, label: "allow only Sonnet on anthropic" },
+      ...subscriptionRefusals(`Model '${PROVIDERS.anthropic.model}'`),
       { type: "cleanup" },
     ],
   },
