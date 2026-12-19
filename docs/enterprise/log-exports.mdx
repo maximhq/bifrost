@@ -97,7 +97,7 @@ The IAM user or role needs the following permissions on your bucket:
 }
 ```
 
-S3 fields (all values support the `env.<NAME>` indirection to read from environment variables):
+S3 fields (`bucket`, `region`, `endpoint`, `role_arn` and the credential fields support the `env.<NAME>` indirection to read from environment variables; `type`, `prefix`, `format`, `compression`, `compress` and `force_path_style` take literal values):
 
 | Field | Required | Notes |
 |---|---|---|
@@ -216,7 +216,7 @@ Use `type: "r2"` for Cloudflare R2, not `type: "s3"` with an R2 `endpoint`. The 
 }
 ```
 
-R2 fields (all values support the `env.<NAME>` indirection):
+R2 fields (`bucket`, `endpoint`, `region` and the credential fields support the `env.<NAME>` indirection; `type`, `prefix`, `format`, `compression` and `compress` take literal values):
 
 | Field | Required | Notes |
 |---|---|---|
