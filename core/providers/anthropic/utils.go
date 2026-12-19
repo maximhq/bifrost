@@ -241,9 +241,9 @@ var (
 // supportsPerMessageOutputConfig reports whether output_config on a messages[] entry
 // (per-message effort, beta mid-conversation-output-config-2026-07-01) may be forwarded.
 // The datasheet's supports_mid_conversation_output_config wins when set: the record is
-// keyed per (provider, model), so a surface that ships the feature (e.g. Vertex) can be
-// enabled without a release. Without a record it falls back to the hardcoded gates:
-// ProviderFeatures.MidConvOutputConfig (Anthropic direct only) and the documented models.
+// keyed per (provider, model), so a model a surface starts serving can be enabled without
+// a release. Without a record it falls back to the hardcoded gates:
+// ProviderFeatures.MidConvOutputConfig and the documented models.
 func supportsPerMessageOutputConfig(caps schemas.ModelCaps) bool {
 	return caps.SupportsMidConvOutputConfig(
 		ProviderFeatures[caps.Provider()].MidConvOutputConfig &&
@@ -310,6 +310,41 @@ func isEffortOnlyRawSystemMessage(msg gjson.Result) bool {
 		return content.String() == ""
 	}
 	return false
+}
+
+// isRawUserTurnWithNewInput reports whether a raw role:"user" message holds anything but
+// tool_result blocks: the new input that starts a pending per-message effort change.
+func isRawUserTurnWithNewInput(msg gjson.Result) bool {
+	content := msg.Get("content")
+	if content.Type == gjson.String {
+		return content.String() != ""
+	}
+	newInput := false
+	content.ForEach(func(_, block gjson.Result) bool {
+		newInput = block.Get("type").String() != string(AnthropicContentBlockTypeToolResult)
+		return !newInput
+	})
+	return newInput
+}
+
+// hoistedPerMessageEffort returns the top-level effort that replaces a per-message effort the
+// target cannot carry, or "" when none is in effect, thinking is disabled or between_tools
+// (where Anthropic rejects a per-message change), or the model takes no top-level effort. The
+// level is snapped onto the model's ladder (Opus 4.6 has no xhigh), since the typed path sets
+// it after stripUnsupportedAnthropicFields has normalized the rest of the request.
+func hoistedPerMessageEffort(effort, thinkingType string, caps schemas.ModelCaps) string {
+	if effort == "" || thinkingType == "disabled" || thinkingType == "between_tools" ||
+		!caps.SupportsNativeEffort(DefaultSupportsNativeEffort(caps.Model())) {
+		return ""
+	}
+	switch effort = MapBifrostEffortToAnthropic(effort); effort {
+	case "low", "medium", "high", "xhigh", "max":
+		if schemas.IsAnthropicModel(caps.Model()) {
+			return caps.NormalizeReasoningEffort(effort, DefaultEffortControl(caps.Model()))
+		}
+		return effort
+	}
+	return ""
 }
 
 // stripUnsupportedAnthropicFields removes request-level and tool-level fields
@@ -766,13 +801,13 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 
 	// messages[].output_config — per-message effort (beta mid-conversation-output-config).
 	// Claude Code sends it on a text-bearing role:"system" message next to the top-level
-	// output_config, and Vertex rejects it with "messages.N.output_config: Extra inputs are
-	// not permitted". Where per-message effort is unsupported it is removed; the message text
-	// and the top-level output_config stay. An effort-only system message (no content) exists
-	// solely to carry the override, so it is dropped whole rather than sent empty.
+	// output_config, and a pair without the feature rejects it with "messages.N.output_config:
+	// Extra inputs are not permitted". Where per-message effort is unsupported it is removed; the message text
+	// stays, and an effort-only system message (no content) is dropped whole rather than sent
+	// empty. The effort in effect for the reply moves to the top-level output_config.effort,
+	// or the reply would run at the request-level value the caller pinned for caching.
 	//
-	// The typed path needs no twin: AnthropicMessage.OutputConfig is only ever set by the
-	// conversion (perMessageOutputConfigFor), which applies the same gate.
+	// The typed path's twin is hoistPerMessageEffort.
 	if !supportsPerMessageOutputConfig(caps) && mayCarryPerMessageOutputConfig(jsonBody) {
 		if msgs := providerUtils.GetJSONField(jsonBody, "messages"); msgs.IsArray() {
 			type hit struct {
@@ -780,11 +815,26 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				dropMessage bool
 			}
 			var hits []hit
+			var effort schemas.PerMessageEffort
 			mi := -1
 			msgs.ForEach(func(_, msg gjson.Result) bool {
 				mi++
 				if msg.Get("output_config").Exists() {
 					hits = append(hits, hit{index: mi, dropMessage: isEffortOnlyRawSystemMessage(msg)})
+				}
+				switch AnthropicMessageRole(msg.Get("role").String()) {
+				case AnthropicMessageRoleSystem:
+					if e := msg.Get("output_config.effort").String(); e != "" {
+						effort.Change(e)
+					}
+				case AnthropicMessageRoleUser:
+					if isRawUserTurnWithNewInput(msg) {
+						effort.UserInput()
+					} else {
+						effort.OtherTurn()
+					}
+				default:
+					effort.OtherTurn()
 				}
 				return true
 			})
@@ -797,6 +847,11 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				}
 				if jsonBody, err = providerUtils.DeleteJSONField(jsonBody, path); err != nil {
 					return nil, fmt.Errorf("strip raw %s: %w", path, err)
+				}
+			}
+			if hoisted := hoistedPerMessageEffort(effort.InEffect(), providerUtils.GetJSONField(jsonBody, "thinking.type").String(), caps); hoisted != "" {
+				if jsonBody, err = providerUtils.SetJSONField(jsonBody, "output_config.effort", hoisted); err != nil {
+					return nil, fmt.Errorf("hoist raw per-message effort: %w", err)
 				}
 			}
 		}
@@ -1512,7 +1567,7 @@ func SupportsNativeSafeguards(ctx *schemas.BifrostContext, provider schemas.Mode
 // enabling a surface later is a catalog change rather than a code change.
 //
 // Claude API direct accepts it on the models that support auto mode: Sonnet 5,
-// Opus 4.7 or later (covering 4.8 and 5), and the Fable family.
+// Opus 4.7 or later (covering 4.8 and 5), Haiku 5.5, and the Fable family.
 //
 // Claude cloud surfaces require dangerous-tool-use-2026-09-03 alongside the
 // field. The shared request builder injects that beta after capability filtering.
@@ -1526,7 +1581,7 @@ func DefaultSupportsSafeguards(provider schemas.ModelProvider, model string) boo
 	default:
 		return false
 	}
-	return IsSonnet5Plus(model) || IsOpus47Plus(model) || IsFableFamily(model)
+	return IsSonnet5Plus(model) || IsOpus47Plus(model) || IsHaiku5Plus(model) || IsFableFamily(model)
 }
 
 // DefaultEagerInputStreaming reports whether Bifrost opts custom tools into
@@ -1761,10 +1816,17 @@ func ThinkingDropBlockRetry(ctx *schemas.BifrostContext) bool {
 // on a thinking mode that takes the binding and a host that takes its beta, and never replaces
 // a caller's own setting. A model that thinks with no thinking object (Fable, Mythos) gets the
 // adaptive default it already ran, since the binding is refused without thinking.type. The
-// first attempt is left as the caller sent it.
+// first attempt is left as the caller sent it, and records whether that retry could change it.
 func applyDropBlockRetry(ctx *schemas.BifrostContext, req *AnthropicMessageRequest, provider schemas.ModelProvider) {
-	if req == nil || (req.Thinking != nil && (req.Thinking.BlockBinding != nil || !thinkingTypeTakesBlockBinding(req.Thinking.Type))) ||
-		!ProviderFeatures[provider].ThinkingBinding || !ThinkingDropBlockRetry(ctx) {
+	if req == nil || !ProviderFeatures[provider].ThinkingBinding {
+		return
+	}
+	noBindingSlot := req.Thinking != nil && !thinkingTypeTakesBlockBinding(req.Thinking.Type)
+	if !ThinkingDropBlockRetry(ctx) {
+		MarkThinkingDropBlockNoop(ctx, noBindingSlot)
+		return
+	}
+	if noBindingSlot || (req.Thinking != nil && req.Thinking.BlockBinding != nil) {
 		return
 	}
 	if req.Thinking == nil {
@@ -1788,10 +1850,50 @@ func applyRawDropBlockRetry(ctx *schemas.BifrostContext, jsonBody []byte, provid
 	return providerUtils.SetJSONField(jsonBody, "thinking.block_binding.prefix_mismatch_behavior", AnthropicPrefixMismatchDropBlock)
 }
 
+// MarkThinkingDropBlockNoop records, on a request's first attempt, whether its thinking config
+// takes no block_binding (disabled, between_tools), so core answers a binding 400 without a
+// drop_block retry that would resend the body unchanged. Only that rare case writes; a mark an
+// earlier attempt left (a fallback with another thinking config) is cleared.
+func MarkThinkingDropBlockNoop(ctx *schemas.BifrostContext, noop bool) {
+	if ctx == nil {
+		return
+	}
+	if noop {
+		ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+	} else if marked, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool); marked {
+		ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockNoop)
+	}
+}
+
+// ThinkingDropBlockRetryNoop reports whether a drop_block retry would resend the request
+// unchanged because the thinking.type it sent takes no binding (disabled, between_tools). A typed
+// builder marks that on the first attempt. A raw passthrough body is judged here, once its
+// binding 400 lands, by replaying the raw strip the builder ran on it: the strip can change the
+// type (disabled is sent as adaptive on a model that rejects it), and replaying it on the error
+// path keeps a full scan of the body off every request.
+func ThinkingDropBlockRetryNoop(ctx *schemas.BifrostContext, rawBody []byte, provider schemas.ModelProvider, model string) bool {
+	if ctx == nil {
+		return false
+	}
+	if noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool); noop {
+		return true
+	}
+	if useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !useRaw || len(rawBody) == 0 {
+		return false
+	}
+	sent, err := StripUnsupportedFieldsFromRawBody(rawBody, provider, schemas.ResolveCanonicalModel(ctx, model))
+	if err != nil {
+		return false
+	}
+	thinking := providerUtils.GetJSONField(sent, "thinking")
+	return thinking.Exists() && !thinkingTypeTakesBlockBinding(thinking.Get("type").String())
+}
+
 // CallerSetThinkingBlockBinding reports whether the caller set thinking.block_binding itself:
-// on a native Anthropic Messages body, in a raw passthrough body, or in a "thinking" extra param.
-func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, extraThinking interface{}) bool {
-	if NativeThinkingBlockBinding(ctx) != nil {
+// as the neutral reasoning.block_binding, on a native Anthropic Messages body, in a raw
+// passthrough body, or in a "thinking" extra param.
+func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, neutral *schemas.ReasoningBlockBinding, extraThinking interface{}) bool {
+	if neutral != nil || NativeThinkingBlockBinding(ctx) != nil {
 		return true
 	}
 	if len(rawBody) > 0 && providerUtils.JSONFieldExists(rawBody, "thinking.block_binding") {
@@ -1897,6 +1999,43 @@ func DefaultSupportsNativeEffort(model string) bool {
 		return strings.Contains(m, "4-6") || strings.Contains(m, "4.6")
 	}
 	return false
+}
+
+// DefaultSupportsNativeStructuredOutput is the name-based fallback for
+// ModelCaps.SupportsNativeStructuredOutput: Claude 4.5 and later, the models Vertex serves
+// output_config.format for.
+//
+// Source: https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/structured-outputs
+func DefaultSupportsNativeStructuredOutput(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "4-5") || strings.Contains(m, "4.5") || strings.Contains(m, "4-6") || strings.Contains(m, "4.6") ||
+		IsOpus47Plus(m) || IsSonnet5Plus(m) || IsHaiku5Plus(m) || IsFableFamily(m)
+}
+
+// useNativeStructuredOutput reports whether an opted-in request can carry its schema as
+// output_config.format: the model supports it and core is not re-sending after a schema rejection.
+// The converters then check the messages they built with nativeStructuredOutputAccepted.
+func useNativeStructuredOutput(ctx *schemas.BifrostContext, caps schemas.ModelCaps, model string) bool {
+	return ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry) != schemas.StructuredOutputForceTool &&
+		caps.SupportsNativeStructuredOutput(DefaultSupportsNativeStructuredOutput(model))
+}
+
+// nativeStructuredOutputAccepted reports whether Claude accepts output_config.format beside the
+// converted messages: it rejects an assistant prefill and a message block that enables citations.
+// A cited document inside a tool result is accepted, so nested blocks are not checked.
+func nativeStructuredOutputAccepted(messages []AnthropicMessage) bool {
+	if n := len(messages); n > 0 && messages[n-1].Role == AnthropicMessageRoleAssistant {
+		return false
+	}
+	for i := range messages {
+		blocks := messages[i].Content.ContentBlocks
+		for j := range blocks {
+			if c := blocks[j].Citations; c != nil && c.Config != nil && c.Config.Enabled != nil && *c.Config.Enabled {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // appendToSystemContent merges newContent into existing.
@@ -2132,20 +2271,32 @@ func midConversationSystemSupported(caps schemas.ModelCaps) bool {
 
 // DefaultSupportsMidConversationOutputConfig reports whether the provider+model pair
 // accepts output_config.effort on a role:"system" message inside messages (per-message
-// effort, beta mid-conversation-output-config-2026-07-01). Claude API direct only: the
-// Bedrock and Vertex converters have no native mid-conversation system role to carry it.
-// Documented on Claude Fable 5.1 / Mythos 5.1, Claude Opus 5 and 5.5, and Claude Sonnet
-// 5.5. Every other model, Claude Fable 5 and Opus 4.8 included, returns 400
-// "output_config.effort requires a model that supports per-turn effort", so callers drop
-// the override fail-soft when this is false instead of forwarding a guaranteed rejection.
+// effort, beta mid-conversation-output-config-2026-07-01), per the docs' availability table:
+// the Claude API, Vertex and Foundry on Claude Fable 5.1 / 5.2, Mythos 5.1 / 5.2, Opus 5 and
+// 5.5, Sonnet 5.5 and Haiku 5.5; Bedrock Mantle on Fable 5.1, Mythos 5.1 and Opus 5.5; Bedrock
+// InvokeModel on Fable 5.1 / 5.2, Mythos 5.2 and Opus 5.5. Other pairs return 400 ("requires a
+// model that supports per-turn effort", or "Extra inputs are not permitted" on Bedrock), so
+// callers drop the override when this is false and run the reply at the effort in effect.
 //
-// Source: https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+// Source: https://platform.claude.com/docs/en/build-with-claude/effort-per-message
 func DefaultSupportsMidConversationOutputConfig(provider schemas.ModelProvider, model string) bool {
-	if provider != schemas.Anthropic {
-		return false
-	}
 	m := strings.ToLower(model)
-	return schemas.IsFable51(m) || IsOpus5Plus(m) || IsSonnet55Plus(m)
+	switch provider {
+	case schemas.Anthropic, schemas.Vertex, schemas.Azure:
+		return schemas.IsFable51(m) || isFableOrMythos52(m) || IsOpus5Plus(m) || IsSonnet55Plus(m) || IsHaiku5Plus(m)
+	case schemas.BedrockMantle:
+		return schemas.IsFable51(m) || schemas.IsOpus55Plus(m)
+	case schemas.Bedrock:
+		return (schemas.IsFable51(m) && !strings.Contains(m, "mythos")) || isFableOrMythos52(m) || schemas.IsOpus55Plus(m)
+	}
+	return false
+}
+
+// isFableOrMythos52 matches Claude Fable 5.2 and Claude Mythos 5.2.
+func isFableOrMythos52(model string) bool {
+	m := strings.ToLower(model)
+	return (strings.Contains(m, "fable") || strings.Contains(m, "mythos")) &&
+		(strings.Contains(m, "5-2") || strings.Contains(m, "5.2"))
 }
 
 // SupportsFastMode reports fast-mode support for a single (provider, model)
@@ -2735,6 +2886,8 @@ func addMissingBetaHeadersToContext(ctx *schemas.BifrostContext, req *AnthropicM
 	headers := []string{}
 	if len(req.Safeguards) > 0 && (!hasProvider || (features.Safeguards && caps.SupportsSafeguards(DefaultSupportsSafeguards(provider, caps.Model())))) {
 		headers = appendUniqueHeader(headers, AnthropicDangerousToolUseBetaHeader)
+		// The body going upstream carries safeguards; the log row records it.
+		ctx.SetValue(schemas.BifrostContextKeySafeguardsSent, true)
 	}
 	hasCachingScope := false
 	besideToolset := false
@@ -3808,6 +3961,24 @@ func convertChatResponseFormatToTool(ctx *schemas.BifrostContext, params *schema
 		Description: schemas.Ptr(description),
 		InputSchema: schemaParams,
 	}
+}
+
+// responsesInputHasCitations reports whether any input file block enables citations.
+func responsesInputHasCitations(input []schemas.ResponsesMessage) bool {
+	for _, message := range input {
+		if message.Content == nil {
+			continue
+		}
+		for _, block := range message.Content.ContentBlocks {
+			if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
+				block.Citations != nil &&
+				block.Citations.Enabled != nil &&
+				*block.Citations.Enabled {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // convertResponsesTextFormatToTool converts a text config to an Anthropic tool for structured output

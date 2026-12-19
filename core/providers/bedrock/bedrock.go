@@ -43,6 +43,7 @@ type BedrockProvider struct {
 	customProviderConfig  *schemas.CustomProviderConfig // Custom provider config
 	sendBackRawRequest    bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse   bool                          // Whether to include raw response in BifrostResponse
+	disableStore          bool                          // Whether to force store=false on OpenAI-compatible requests
 }
 
 // bedrockChatResponsePool provides a pool for Bedrock response objects.
@@ -155,6 +156,7 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		customProviderConfig:  config.CustomProviderConfig,
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
+		disableStore:          config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 	}, nil
 }
 
@@ -162,6 +164,9 @@ func warnOnPrivateDial(transport *http.Transport, providerName schemas.ModelProv
 	dial := transport.DialContext
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dial(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
 		var blocked *providerUtils.DialBlockedError
 		if errors.As(err, &blocked) && blocked.Reason == providerUtils.DialBlockedPrivate {
 			warned.Do(func() {
@@ -1570,6 +1575,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 			}
 		}()
 		var finishReason *string
+		var stopSequence *string // matched sequence from messageStop's additionalModelResponseFields
 		var progress converseStreamProgress
 		dsml := NewDSMLStreamFilter(ctx, request.Model)
 		chunkIndex := 0
@@ -1595,7 +1601,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
 		var heldTextBlocks map[int]struct{} // content block indices of held text
 		sendRaw := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
-		var held heldStreamRaw
+		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatBedrockConverseStreamEvent}
 
 		// sendEvent converts one Converse event and sends it; false means an error was sent.
 		sendEvent := func(ev *BedrockStreamEvent, payload []byte) bool {
@@ -1623,13 +1629,13 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 						response.ExtraFields.RawResponse = string(payload)
 						response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
 					} else {
-						held.attach(&response.ExtraFields, false)
+						held.Attach(&response.ExtraFields, false)
 					}
 				}
 
 				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
 			} else if sendRaw && payload != nil {
-				held.hold(payload)
+				held.Hold(string(payload))
 			}
 			return true
 		}
@@ -1750,6 +1756,9 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 				if streamEvent.StopReason != nil {
 					finishReason = schemas.Ptr(anthropic.ConvertAnthropicFinishReasonToBifrost(anthropic.AnthropicStopReason(*streamEvent.StopReason)))
+					if bedrockStopReasonIsLossy(*streamEvent.StopReason) {
+						stopSequence = bedrockMatchedStopSequence(streamEvent.AdditionalModelResponseFields)
+					}
 
 					// Override finish reason for structured output
 					// When structured output is used, tool_use stop reason should appear as "stop" to the client
@@ -1859,8 +1868,9 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 		// Send final chunk with accumulated usage
 		response := providerUtils.CreateBifrostChatCompletionChunkResponse(id, usage, finishReason, chunkIndex, request.Model, 0)
+		response.Choices[0].StopSequence = stopSequence
 		if sendRaw {
-			held.attach(&response.ExtraFields, true)
+			held.Attach(&response.ExtraFields, true)
 		}
 		// Set raw request if enabled
 		if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
@@ -2088,7 +2098,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 		decoder := eventstream.NewDecoder()
 		payloadBuf := make([]byte, 0, 1024*1024) // 1MB payload buffer
 		sendRaw := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
-		var held heldStreamRaw
+		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatBedrockConverseStreamEvent}
 
 		// sendEvent converts one Converse event and sends it; false means an error was sent.
 		sendEvent := func(ev *BedrockStreamEvent, payload []byte) bool {
@@ -2119,7 +2129,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
 						} else if payload == nil || i < rawIdx {
 							// Only responses ahead of this event's own payload take held events, keeping the record in order.
-							held.attach(&response.ExtraFields, false)
+							held.Attach(&response.ExtraFields, false)
 						}
 					}
 
@@ -2128,7 +2138,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 				}
 			}
 			if !sent && sendRaw && payload != nil {
-				held.hold(payload)
+				held.Hold(string(payload))
 			}
 			return true
 		}
@@ -2165,7 +2175,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 
 						if sendRaw {
 							// The stream's held events (messageStop, metadata, ...) ride on its closing chunks.
-							held.attach(&finalResponse.ExtraFields, i == len(finalResponses)-1)
+							held.Attach(&finalResponse.ExtraFields, i == len(finalResponses)-1)
 						}
 
 						if i == len(finalResponses)-1 {
@@ -4014,11 +4024,7 @@ func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys
 			// Fetch manifest to get record counts (only available after job starts processing)
 			manifest := provider.fetchBatchManifest(ctx, key, region, outputURI)
 			if manifest != nil {
-				result.RequestCounts = schemas.BatchRequestCounts{
-					Total:     manifest.TotalRecordCount,
-					Completed: manifest.ProcessedRecordCount - manifest.ErrorRecordCount,
-					Failed:    manifest.ErrorRecordCount,
-				}
+				result.RequestCounts = toBifrostBatchRequestCounts(bedrockResp.Status, manifest)
 			}
 		}
 
@@ -4316,7 +4322,8 @@ func (provider *BedrockProvider) getModelPathAndRegion(ctx *schemas.BifrostConte
 // search) is counted with that same native Anthropic body under "invokeModel",
 // so the count matches what the model will be billed for and the Converse
 // converter never sees features it cannot express. Everything else keeps the
-// Converse shape.
+// Converse shape. Fields CountTokens refuses but the inference APIs accept are
+// dropped (dropCountTokensRefusedFields).
 func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) ([]byte, error) {
 	countTokensReq := &BedrockCountTokensRequest{}
 	if responsesUsesAnthropicInvokePath(ctx, request) {
@@ -4328,6 +4335,9 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 		if bifrostErr != nil {
 			return nil, fmt.Errorf("build InvokeModel body for count-tokens: %s", bifrostErr.Error.Message)
 		}
+		if body, err = dropCountTokensRefusedFields(body, "output_config"); err != nil {
+			return nil, err
+		}
 		countTokensReq.Input.InvokeModel = &BedrockCountTokensInvokeModelInput{Body: body}
 		return providerUtils.MarshalSorted(countTokensReq)
 	}
@@ -4336,7 +4346,11 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 		return nil, err
 	}
 	countTokensReq.Input.Converse = converseReq
-	return providerUtils.MarshalSorted(countTokensReq)
+	body, err := providerUtils.MarshalSorted(countTokensReq)
+	if err != nil {
+		return nil, err
+	}
+	return dropCountTokensRefusedFields(body, "input.converse.additionalModelRequestFields.output_config")
 }
 
 func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
@@ -4354,8 +4368,14 @@ func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key sc
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
 	}
 
-	// Format the path with proper model identifier
-	path, _ := provider.getModelPathAndRegion(ctx, "count-tokens", request.Model, key)
+	// AWS counts only under a foundation-model id and refuses every inference profile
+	// ("doesn't support counting tokens"), so a cross-region id is counted as the model it
+	// routes to. An ARN hides its model, so it keeps its own path.
+	countModel := request.Model
+	if resolveBedrockARN(ctx, key) == "" {
+		countModel = bedrockFoundationModelID(request.Model)
+	}
+	path, _ := provider.getModelPathAndRegion(ctx, "count-tokens", countModel, key)
 
 	// Send the request
 	responseBody, latency, providerResponseHeaders, bifrostErr := provider.completeRequest(ctx, jsonData, path, key, request.Model)

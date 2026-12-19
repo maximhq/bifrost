@@ -3,6 +3,7 @@ package bedrock
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -312,6 +313,17 @@ func recordBedrockReasoningSignature(state *BedrockResponsesStreamState, outputI
 	}
 }
 
+// sortedReasoningContentIndices appends the stream's reasoning content indices to dst in the order
+// the blocks arrived, so blocks still open close in that order; ranging over the map closed two
+// of them in random order. Callers pass a small stack buffer, so a turn allocates nothing here.
+func sortedReasoningContentIndices(dst []int, indices map[int]bool) []int {
+	for idx := range indices {
+		dst = append(dst, idx)
+	}
+	slices.Sort(dst)
+	return dst
+}
+
 // takeBedrockReasoningSummary builds the completed reasoning item's summary and replay
 // token from what the block accumulated, clearing both.
 //
@@ -475,7 +487,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 			var responses []*schemas.BifrostResponsesStreamResponse
 
 			// Close any open reasoning blocks first (Anthropic sends content_block_stop before starting new blocks)
-			for prevContentIndex := range state.ReasoningContentIndices {
+			for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 				prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 				if !prevExists {
 					continue
@@ -799,7 +811,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 			// If this is a text delta with a new content block index, close any open reasoning blocks
 			if isTextBlock && contentBlockIndex > 0 {
-				for prevContentIndex := range state.ReasoningContentIndices {
+				for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 					if prevContentIndex < contentBlockIndex {
 						prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 						if !prevExists {
@@ -1486,7 +1498,7 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 	}
 
 	// Close any open reasoning items
-	for contentIndex := range state.ReasoningContentIndices {
+	for _, contentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 		outputIndex, exists := state.ContentIndexToOutputIndex[contentIndex]
 		if !exists {
 			continue
@@ -1715,6 +1727,34 @@ func buildBedrockTokenUsage(usage *schemas.ResponsesResponseUsage) *BedrockToken
 	return out
 }
 
+// isTextlessReasoningItem reports a reasoning item with no text (e.g. Gemini's signature-only item), which opens no Converse block.
+func isTextlessReasoningItem(item *schemas.ResponsesMessage) bool {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning {
+		return false
+	}
+	if r := item.ResponsesReasoning; r != nil {
+		if len(r.Summary) > 0 && r.EncryptedContent != nil && *r.EncryptedContent != "" {
+			return false
+		}
+		for _, s := range r.Summary {
+			if s.Text != "" {
+				return false
+			}
+		}
+	}
+	if item.Content != nil {
+		if item.Content.ContentStr != nil && *item.Content.ContentStr != "" {
+			return false
+		}
+		for _, b := range item.Content.ContentBlocks {
+			if b.Text != nil && *b.Text != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ToBedrockConverseStreamResponse converts a Bifrost Responses stream response to Bedrock streaming format
 // Returns a BedrockStreamEvent that represents the streaming event in Bedrock's format
 func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStreamResponse) (*BedrockStreamEvent, error) {
@@ -1915,6 +1955,9 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		// Item done - emit contentBlockStop. Bedrock terminates every content block
 		// with a contentBlockStop event carrying the block's index; consumers that
 		// assemble the message on block boundaries never finalize a block without it.
+		if bifrostResp.ContentIndex == nil && isTextlessReasoningItem(bifrostResp.Item) {
+			return nil, nil
+		}
 		contentBlockIndex := 0
 		if bifrostResp.ContentIndex != nil {
 			contentBlockIndex = *bifrostResp.ContentIndex
@@ -1949,6 +1992,8 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		if bifrostResp.Response != nil {
 			event.Usage = buildBedrockTokenUsage(bifrostResp.Response.Usage)
 		}
+		// metrics is required on the Converse metadata event; final chunk latency is the stream total.
+		event.Metrics = &BedrockConverseMetrics{LatencyMs: bifrostResp.ExtraFields.Latency}
 
 		// Restore guardrail trace from provider extra fields
 		if bifrostResp.Response != nil && bifrostResp.Response.ProviderExtraFields != nil {
@@ -2320,6 +2365,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 								Summary: summary,
 							}
 						}
+						bifrostReq.Params.Reasoning.BlockBinding = converseThinkingBlockBinding(reasoningConfigMap["block_binding"])
 					} else if typeStr == "between_tools" {
 						bifrostReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{
 							Type: schemas.Ptr("between_tools"),
@@ -2518,6 +2564,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	// capModel is the canonical model used only for Anthropic capability gating
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
@@ -2658,7 +2705,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						// Preserve a co-present effort — these models support effort,
 						// and the budget is otherwise dropped.
 						if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
-							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort))
+							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model())))
 						}
 					} else {
 						if tokenBudget < anthropic.MinimumReasoningMaxTokens {
@@ -2746,8 +2793,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
 					} else if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 						if caps.SupportsAdaptiveThinking(anthropic.DefaultSupportsAdaptiveThinking(caps.Model())) {
-							// Opus 4.6+: adaptive thinking + output_config.effort
-							effort := anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort)
+							// Opus 4.6+: adaptive thinking + output_config.effort, snapped onto the model's ladder
+							// (Opus 4.6 has no xhigh) as the Anthropic wire does in stripUnsupportedAnthropicFields.
+							effort := caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model()))
 							thinkingConfig := map[string]any{
 								"type": "adaptive",
 							}
@@ -2803,7 +2851,6 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				}
 			}
 		}
-		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, anthropic.NativeThinkingBlockBinding(ctx))
 		if bifrostReq.Params.Text != nil {
 			if outputConfig := responsesNativeOutputConfig(ctx, caps, bifrostReq.Model, bifrostReq.Params, bedrockReq.Messages); outputConfig != nil {
 				bedrockReq.OutputConfig = outputConfig
@@ -2834,6 +2881,15 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				bedrockReq.ExtraParams = nil
 			}
 		}
+		// After the merge above, which replaces thinking whole when the caller sends one.
+		var blockBinding *schemas.ReasoningBlockBinding
+		if bifrostReq.Params.Reasoning != nil {
+			blockBinding = bifrostReq.Params.Reasoning.BlockBinding
+		}
+		if blockBinding == nil {
+			blockBinding = (*schemas.ReasoningBlockBinding)(anthropic.NativeThinkingBlockBinding(ctx))
+		}
+		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, blockBinding)
 		if bedrockReq.OutputConfig != nil {
 			setNativeStructuredOutputStrict(ctx, bifrostReq.Model, bedrockReq)
 		}
@@ -2896,9 +2952,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				name := *tool.Name
 				toolSpecName := bedrockAliasToolName(ctx, name)
 
-				// Use the tool description if available, otherwise use a generic description
+				// Use the tool description if available, otherwise use a generic description.
+				// Converse rejects an empty one, so "" counts as missing.
 				description := "Function tool"
-				if tool.Description != nil {
+				if tool.Description != nil && *tool.Description != "" {
 					description = *tool.Description
 				}
 
@@ -3030,13 +3087,21 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	// Ensure tool config is present when tool content exists (similar to Chat Completions)
 	ensureResponsesToolConfigForConversation(ctx, bifrostReq, bedrockReq)
 
+	// Bedrock Converse has no typed toolChoice "none", and dropping toolConfig outright
+	// would also drop the tool definitions that replaying earlier toolUse/toolResult
+	// blocks needs. Claude on Converse reads Anthropic's native tool_choice through
+	// additionalModelRequestFields, so carry the explicit "none" there and leave the
+	// typed field unset. A synthetic structured-output tool is a forced choice of its
+	// own, so that path is left alone.
+	if bifrostReq.Params != nil && responsesStructuredOutputTool == nil &&
+		toolChoiceIsNone(bifrostReq.Params.ToolChoice) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+		applyBedrockToolChoiceNone(bedrockReq)
+	}
+
 	// After the history rebuild, so the flag also covers tools rebuilt from it.
 	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
 		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
-		if !none {
+		if !toolChoiceIsNone(bifrostReq.Params.ToolChoice) {
 			applyBedrockParallelToolUse(bedrockReq)
 		}
 	}
@@ -6144,8 +6209,18 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 			// An Anthropic url source from the invoke ingress; the Converse egress fetches it.
 			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = doc.Source.URL
 		} else if doc.Source.Text != nil {
-			// Plain text content
-			fileBlock.ResponsesInputMessageContentBlockFile.FileData = doc.Source.Text
+			// Encode literal text so a leading "data:" is not parsed as a data URL.
+			textMediaType := "text/plain"
+			if doc.Format != "" {
+				textMediaType = fileType
+			}
+			// Encoded into one buffer: the text can be large.
+			prefix := "data:" + textMediaType + ";base64,"
+			buf := make([]byte, len(prefix)+base64.StdEncoding.EncodedLen(len(*doc.Source.Text)))
+			copy(buf, prefix)
+			base64.StdEncoding.Encode(buf[len(prefix):], []byte(*doc.Source.Text))
+			textDataURL := string(buf)
+			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &textDataURL
 		} else if doc.Source.Bytes != nil {
 			// Base64 encoded bytes (PDF)
 			fileDataURL := *doc.Source.Bytes

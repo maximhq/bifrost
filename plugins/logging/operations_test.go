@@ -760,6 +760,7 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 	cost := 0.0123
 	teamID := "team-42"
 	vkID := "vk-7"
+	routerID, routerName := "premium", "Premium tier"
 	entry := &logstore.Log{
 		ID:               "batch-cost:openai:settlement-span",
 		Timestamp:        time.Now().UTC(),
@@ -773,6 +774,8 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		TotalTokens:      150,
 		TeamID:           &teamID,
 		VirtualKeyID:     &vkID,
+		ModelRouterID:    &routerID,
+		ModelRouterName:  &routerName,
 		BatchDebugParsed: &schemas.BifrostBatchDebug{BatchID: "batch_abc123"},
 	}
 	plugin.EmitAggregateLog(context.Background(), entry)
@@ -802,6 +805,14 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		}
 		if got, _ := attrs[schemas.AttrBifrostVirtualKeyID].(string); got != vkID {
 			t.Fatalf("span virtual_key_id = %q, want %q", got, vkID)
+		}
+		if id, name := attrs[schemas.AttrBifrostModelRouterID], attrs[schemas.AttrBifrostModelRouterName]; id != routerID || name != routerName {
+			t.Fatalf("span model router = %v %v, want %q %q", id, name, routerID, routerName)
+		}
+		for key := range attrs {
+			if strings.Contains(key, "routing_rule") {
+				t.Fatalf("span carries %q: a new span names the model router only", key)
+			}
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no settlement span injected to the observability connector")
@@ -1454,6 +1465,21 @@ func TestApplyInternalCallCostsRoutingOwnershipAndBudgetFlag(t *testing.T) {
 // the case where stream accumulation already captured token usage on a failed
 // request but no cost was computed: cost must still be backfilled, and the
 // already-parsed token counters must be left untouched (not double-applied).
+// A failed request's billed usage carries the processing region; the row records
+// it so repricing applies the same regional uplift.
+func TestApplyErrorBillingFromBilledUsage_RecordsInferenceGeo(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o"}
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, InferenceGeo: new(schemas.InferenceGeoUS)}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+
+	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
+		t.Fatalf("expected inference_geo us on the log entry, got %v", entry.InferenceGeo)
+	}
+}
+
 func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t *testing.T) {
 	store := newTestStore(t)
 	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
@@ -2389,6 +2415,10 @@ func (signInCredStore) ForceRefresh(*schemas.BifrostContext, *schemas.MCPClientC
 
 func (signInCredStore) AdminConnectionHeaders(context.Context, *schemas.MCPClientConfig) (http.Header, error) {
 	return http.Header{}, nil
+}
+func (signInCredStore) TryAdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	_, err := try(http.Header{})
+	return err
 }
 
 // noCallerDiscoveries keeps no caller's discovery, so every caller is offered the connect tool.
@@ -3642,7 +3672,7 @@ func TestUpdateLogEntryPreservesResponsesInputContentSummary(t *testing.T) {
 		}},
 	}
 
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, true); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -3688,7 +3718,7 @@ func TestUpdateLogEntryUpdatesContentSummaryForChatOutput(t *testing.T) {
 		},
 	}
 
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, true); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -3731,7 +3761,7 @@ func TestUpdateLogEntrySuppressesChatOutputWhenContentLoggingDisabled(t *testing
 		},
 	}
 
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, false); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, false); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -3751,9 +3781,10 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 	// Simulate fallback/retry scenario where multiple PostLLMHook calls
 	// store entries under the same traceID. All entries must be preserved.
 	plugin := &LoggerPlugin{
-		live:       livestoretest.Loaded(t),
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, 10),
+		live:         livestoretest.Loaded(t),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, 10),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 
 	traceID := "trace-retry-test"
@@ -3820,9 +3851,10 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 func injectAndCollect(t *testing.T, entries []*logstore.Log, upstreamMs, overheadMs float64) map[string]*logstore.Log {
 	t.Helper()
 	plugin := &LoggerPlugin{
-		live:       livestoretest.Loaded(t),
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, len(entries)),
+		live:         livestoretest.Loaded(t),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, len(entries)),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 	traceID := "trace-overhead-order"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -3908,7 +3940,7 @@ func TestInject_OverheadTieBrokenByID(t *testing.T) {
 // upstream, the first row reaches back to the request start, the last row reaches the
 // request end, and upstream spent between the rows (a tool call) lands on neither.
 func TestInject_SequentialAttemptsEachCarryOwnLatency(t *testing.T) {
-	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
 	traceID := "trace-agent-turns"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
@@ -4482,7 +4514,7 @@ func TestUpdateLogEntryPerRequestOverrideEnablesContent(t *testing.T) {
 	}
 
 	// Explicitly pass true — simulates the per-request ctx override enabling content logging
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, true); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -4525,7 +4557,7 @@ func TestUpdateLogEntryPerRequestOverrideDisablesContent(t *testing.T) {
 	}
 
 	// Explicitly pass false — simulates x-bf-disable-content-logging: true on this request
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, false); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, false); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -7452,6 +7484,26 @@ func (a *streamAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *streamAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *streamAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *streamAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *streamAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // failedUsageRecorder keeps the billed usage of every stream failure its post-hook sees.
 type failedUsageRecorder struct {
 	usage chan *schemas.BifrostLLMUsage
@@ -7927,6 +7979,58 @@ func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
 			}
 			if stored := captured.RawResponse != ""; stored != tt.wantStored {
 				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a oneMCPClientAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a oneMCPClientAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a oneMCPClientAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a oneMCPClientAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
+// BenchmarkApplyServedTierToEntry measures the per-request step that copies the served tier onto a
+// log entry, including the processing region fallback: a response with no region, one served from a
+// configured regional endpoint, and one whose provider reported its own region.
+func BenchmarkApplyServedTierToEntry(b *testing.B) {
+	reported := "global"
+	cases := []struct {
+		name   string
+		region schemas.ProcessingRegion
+		geo    *string
+	}{
+		{"no region", schemas.ProcessingRegionNone, nil},
+		{"configured region", schemas.ProcessingRegionUS, nil},
+		{"provider reported region", schemas.ProcessingRegionUS, &reported},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			result := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				InferenceGeo: tc.geo,
+				ExtraFields:  schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, ProcessingRegion: tc.region}},
+			}}
+			usage := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+			entry := &logstore.Log{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				entry.InferenceGeo = nil
+				applyServedTierToEntry(entry, result, usage)
 			}
 		})
 	}

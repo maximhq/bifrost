@@ -112,7 +112,7 @@ func (c ModelCaps) SupportsFastMode(fallback bool) bool {
 // `safeguard_results` response field) on surfaces where the feature is
 // model-gated. Auto mode on Amazon Bedrock, Google Cloud's Agent Platform,
 // Microsoft Foundry, and Claude apps gateway sessions is supported only on
-// Sonnet 5, Opus 4.7 or later, and the Fable models. Anthropic direct uses the
+// Sonnet 5, Opus 4.7 or later, Haiku 5.5, and the Fable models. Anthropic direct uses the
 // same model gate. Payloads are forwarded opaquely after capability filtering.
 //
 // Sources:
@@ -630,6 +630,33 @@ func (c ModelCaps) SupportsImageGenTool(fallback bool) bool {
 func (c ModelCaps) SupportsApplyPatch(fallback bool) bool {
 	if c.record != nil && c.record.SupportsApplyPatch != nil {
 		return *c.record.SupportsApplyPatch
+	}
+	return fallback
+}
+
+// SupportsResponsesAudioInput reports whether the model accepts the flat Responses
+// input_audio block (audio_url data URL or file_id, OpenAI gpt-6.3-astra and later).
+func (c ModelCaps) SupportsResponsesAudioInput(fallback bool) bool {
+	if c.record != nil && c.record.SupportsResponsesAudioInput != nil {
+		return *c.record.SupportsResponsesAudioInput
+	}
+	return fallback
+}
+
+// SupportsVideoRead reports whether the model accepts OpenAI's video_read tool and the
+// input_video_reference content block (gpt-6.3-astra and later).
+func (c ModelCaps) SupportsVideoRead(fallback bool) bool {
+	if c.record != nil && c.record.SupportsVideoRead != nil {
+		return *c.record.SupportsVideoRead
+	}
+	return fallback
+}
+
+// SupportsPersistentReasoning reports whether the model accepts OpenAI's persistent reasoning
+// (reasoning.experimental.persistent) and the clock tool it runs with (gpt-6.3-astra and later).
+func (c ModelCaps) SupportsPersistentReasoning(fallback bool) bool {
+	if c.record != nil && c.record.SupportsPersistentReasoning != nil {
+		return *c.record.SupportsPersistentReasoning
 	}
 	return fallback
 }

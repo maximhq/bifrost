@@ -1245,13 +1245,23 @@ scim_provider_args() {
 }
 for provider in okta entra keycloak zitadel google sailpoint generic; do
   # shellcheck disable=SC2046 # the provider args are split into separate --set flags on purpose
-  check_config "scim: $provider renders minSessionDuration" \
-    'assert cfg["scim_config"]["config"]["minSessionDuration"] == "8h", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
+  check_config "scim: $provider renders minSessionDuration, disableClaimMerge and skipUsersWithoutRole" \
+    'assert cfg["scim_config"]["config"]["minSessionDuration"] == "8h", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")
+assert cfg["scim_config"]["config"]["disableClaimMerge"] is True, "disableClaimMerge changed: %r" % cfg["scim_config"]["config"].get("disableClaimMerge")
+assert cfg["scim_config"]["config"]["skipUsersWithoutRole"] is True, "skipUsersWithoutRole changed: %r" % cfg["scim_config"]["config"].get("skipUsersWithoutRole")' \
     --set bifrost.scim.enabled=true --set bifrost.scim.provider="$provider" \
     --set bifrost.scim.config.clientId=bifrost --set bifrost.scim.config.clientSecret=env.SCIM_CLIENT_SECRET \
     $(scim_provider_args "$provider") \
-    --set bifrost.scim.config.minSessionDuration=8h
+    --set bifrost.scim.config.minSessionDuration=8h \
+    --set bifrost.scim.config.disableClaimMerge=true \
+    --set bifrost.scim.config.skipUsersWithoutRole=true
 done
+expect_render_failure "scim: schema rejects a string disableClaimMerge" "disableClaimMerge" \
+  "${OKTA_SCIM[@]}" \
+  --set-string bifrost.scim.config.disableClaimMerge=true
+expect_render_failure "scim: schema rejects a string skipUsersWithoutRole" "skipUsersWithoutRole" \
+  "${OKTA_SCIM[@]}" \
+  --set-string bifrost.scim.config.skipUsersWithoutRole=true
 check_config "scim: minSessionDuration renders with SCIM disabled" \
   'assert cfg["scim_config"]["enabled"] is False, "scim_config.enabled changed: %r" % cfg["scim_config"].get("enabled")
 assert cfg["scim_config"]["config"]["minSessionDuration"] == "1d", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
@@ -1411,8 +1421,9 @@ check_config "model routers: a router's phrase suggestion settings render under 
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","suggestions":{"enabled":false,"lookback_days":7},"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]}}]'
 expect_render_failure "model routers: schema rejects an unknown tier" "tier" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"HARD","model":"m","weight":1}]}]'
-expect_render_failure "model routers: schema rejects a target that sets neither provider nor model" "provider" \
-  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"SIMPLE","weight":1}]}]'
+check_config "model routers: a target that names neither provider nor model renders, keeping the request's own" \
+  'assert cfg["model_routers"][0]["targets"] == [{"tier": "SIMPLE", "weight": 1, "ttft_timeout_ms": 5000}], "target changed: %r" % cfg["model_routers"][0].get("targets")' \
+  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"SIMPLE","weight":1,"ttft_timeout_ms":5000}]}]'
 expect_render_failure "model routers: schema rejects a target whose only value is a blank provider" "provider" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"targets":[{"tier":"SIMPLE","provider":" ","weight":1}]}]'
 expect_render_failure "model routers: schema rejects a whitespace-only suggestion provider" "provider" \
@@ -1442,9 +1453,14 @@ expect_render_failure "model routers: schema requires semantic for enabled sugge
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"suggestions":{"enabled":true,"provider":"openai","model":"gpt-4.1-mini"}}]'
 expect_render_failure "model routers: schema requires a model for enabled suggestions" "llm" \
   --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"},"suggestions":{"enabled":true}}]'
-# Phrase suggestions are set per model router; the complexity config takes none.
-expect_render_failure "complexity analyzer: schema rejects suggestions, which only model routers make" "suggestions" \
-  --set-json 'bifrost.governance.complexityAnalyzerConfig={"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"suggestions":{"enabled":true,"lookback_days":7}}'
+# Routing and classifier settings live on model routers: the chart refuses the governance keys
+# v3.0.0 removed, as config.json refuses them at boot, and a model router's tier_boundaries.
+expect_render_failure "governance: schema rejects complexityAnalyzerConfig, which model routers carry" "complexityAnalyzerConfig" \
+  --set-json 'bifrost.governance.complexityAnalyzerConfig={"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]}}'
+expect_render_failure "governance: schema rejects routingRules, which model routers replace" "routingRules" \
+  --set-json 'bifrost.governance.routingRules=[{"name":"Route","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}]'
+expect_render_failure "model routers: schema rejects tier_boundaries, which v3.0.0 removed" "tier_boundaries" \
+  --set-json 'bifrost.modelRouters=[{"id":"support","name":"Support","keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]},"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}]'
 
 # 10. ServiceMonitor
 echo ""

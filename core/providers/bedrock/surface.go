@@ -119,6 +119,22 @@ func hasBedrockCrossRegionPrefix(model string) bool {
 	return false
 }
 
+// bedrockFoundationModelID strips a cross-region inference-profile prefix, leaving the
+// foundation-model id the profile routes to ("global.anthropic.claude-sonnet-4-6" becomes
+// "anthropic.claude-sonnet-4-6"). A region prefix is kept; any other id is returned as is.
+func bedrockFoundationModelID(model string) string {
+	region, bare := parseBedrockRegionAndModel(model)
+	for _, prefix := range bedrockCrossRegionPrefixes {
+		if foundation, ok := strings.CutPrefix(bare, prefix+"."); ok {
+			if region != "" {
+				return region + "/" + foundation
+			}
+			return foundation
+		}
+	}
+	return model
+}
+
 // bedrockDatasheetAPIs returns the APIs the datasheet publishes for the model on
 // each endpoint. Rows are provider-scoped, so the mantle row and the runtime row
 // are separate lookups and either may be absent.

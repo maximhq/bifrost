@@ -18,7 +18,8 @@ var NoDeadline time.Time
 // assert the type before indexing: SetValue/ClearValue/GetAndSetValue accept any,
 // and indexing a map with a non-comparable key (slice, map, func) would panic.
 var reservedKeys = map[BifrostContextKey]struct{}{
-	BifrostContextKeyStreamUsageProvisional:      {},
+	BifrostContextKeyStreamUsageProvisional:  {},
+	BifrostContextKeyProcessingRegion:        {},
 	BifrostContextKeyVirtualKey:              {},
 	BifrostContextKeyAPIKeyName:              {},
 	BifrostContextKeyAPIKeyID:                {},
@@ -40,6 +41,8 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyDeferTraceCompletion:    {},
 	BifrostContextKeyAttemptTrail:            {},
 	BifrostContextKeyThinkingDropBlockRetry:  {},
+	BifrostContextKeyThinkingDropBlockNoop:   {},
+	BifrostContextKeySafeguardsSent:          {},
 	BifrostContextKeyStreamGated:             {},
 	BifrostContextKeyStreamAttemptAbort:      {},
 	BifrostContextKeyStreamCommitWatch:       {},
@@ -126,6 +129,7 @@ type BifrostContext struct {
 	done                  chan struct{}
 	doneOnce              sync.Once
 	err                   error
+	clientDisconnectProbe func() bool // HTTP transport only, guarded by errMu and released on cancellation
 	errMu                 sync.RWMutex
 	userValues            map[any]any
 	realtimeTurnKeys      map[any]struct{} // opt-in keys copied from HTTP setup into a realtime or Live session
@@ -133,6 +137,7 @@ type BifrostContext struct {
 	valuesMu              sync.RWMutex
 	blockRestrictedWrites atomic.Bool
 	grant                 atomic.Pointer[Grant] // what the request has been granted; installed by the transport, root contexts only
+	preRequestHooksDone   atomic.Bool           // a transport ran PreRequestHook for this request; set and consumed by core, root contexts only, not inherited
 
 	// Plugin scoping fields
 	pluginScope   *string                        // Non-nil when this is a scoped plugin context
@@ -397,6 +402,7 @@ func (bc *BifrostContext) cancel(err error) {
 	bc.doneOnce.Do(func() {
 		bc.errMu.Lock()
 		bc.err = err
+		bc.clientDisconnectProbe = nil
 		bc.errMu.Unlock()
 		close(bc.done)
 	})
@@ -745,6 +751,40 @@ func (bc *BifrostContext) SetRoutingInfoSnapshot(ri RoutingInfo) {
 // SetFallbackPinnedAPIKeyID pins a fallback's provider key, bypassing the restricted-writes guard (set by core - DO NOT SET THIS MANUALLY).
 func (bc *BifrostContext) SetFallbackPinnedAPIKeyID(keyID string) {
 	bc.setReservedValue(BifrostContextKeyAPIKeyID, keyID)
+}
+
+// MarkPreRequestHooksDone records that a transport ran the PreRequestHook phase for the request
+// this context carries (set by core - DO NOT SET THIS MANUALLY). The next pass of the phase over
+// the same context consumes the mark and is skipped, so a transport that routes a request itself
+// and then hands the context to the inference path (e.g. the WebSocket Responses HTTP bridge)
+// runs the phase once. Later passes, such as the follow-up calls of MCP agent mode, run it again.
+// The mark lives on the root context and is not inherited by contexts derived from it.
+func (bc *BifrostContext) MarkPreRequestHooksDone() {
+	if bc.valueDelegate != nil {
+		bc.valueDelegate.MarkPreRequestHooksDone()
+		return
+	}
+	bc.preRequestHooksDone.Store(true)
+}
+
+// PreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for the
+// request this context carries, without clearing the mark (used by core - DO NOT CALL THIS
+// MANUALLY). See MarkPreRequestHooksDone.
+func (bc *BifrostContext) PreRequestHooksDone() bool {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.PreRequestHooksDone()
+	}
+	return bc.preRequestHooksDone.Load()
+}
+
+// TakePreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for
+// the request this context carries, and clears the mark (used by core - DO NOT CALL THIS
+// MANUALLY). See MarkPreRequestHooksDone.
+func (bc *BifrostContext) TakePreRequestHooksDone() bool {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.TakePreRequestHooksDone()
+	}
+	return bc.preRequestHooksDone.Swap(false)
 }
 
 // ClearValue clears a value from the internal userValues map.
@@ -1131,7 +1171,7 @@ func (bc *BifrostContext) CalculateCostBreakdown(resp *BifrostResponse) *Bifrost
 // AppendRoutingEngineLog appends a routing engine log entry to the context.
 // Parameters:
 //   - ctx: The Bifrost context
-//   - engineName: Name of the routing engine (e.g., "governance", "routing-rule")
+//   - engineName: Name of the routing engine (e.g., "governance", "model-router")
 //   - message: Human-readable log message describing the decision/action
 func (bc *BifrostContext) AppendRoutingEngineLog(engineName string, level LogLevel, message string) {
 	entry := RoutingEngineLogEntry{

@@ -57,6 +57,26 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(string) (*schemas.MC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (baseAccount *BaseAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestJsonParserPluginEndToEnd tests the integration of the JSON parser plugin with Bifrost.
 // It performs the following steps:
 // 1. Initializes the JSON parser plugin with AllRequests usage
@@ -594,5 +614,31 @@ func TestParsePartialJSON(t *testing.T) {
 				t.Errorf("parsePartialJSON(%q) = %q, want %q", tt.input, result, tt.expected)
 			}
 		})
+	}
+}
+
+// The plugin rebuilds chat chunks to repair JSON, so the copy must keep every choice-level field.
+func TestDeepCopyChoiceKeepsStopMetadata(t *testing.T) {
+	plugin, err := Init(PluginConfig{Usage: AllRequests, CleanupInterval: 5 * time.Minute, MaxAge: 30 * time.Minute})
+	if err != nil {
+		t.Fatalf("failed to init plugin: %v", err)
+	}
+	details := &schemas.ResponsesStopDetails{Type: "refusal"}
+	original := schemas.BifrostResponseChoice{
+		FinishReason:             schemas.Ptr("stop"),
+		StopSequence:             schemas.Ptr("5"),
+		StopDetails:              details,
+		ContentFilterResults:     []byte(`{"hate":{"filtered":false}}`),
+		ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{}},
+	}
+	got := plugin.deepCopyBifrostResponseChoice(original)
+	if got.StopSequence == nil || *got.StopSequence != "5" {
+		t.Errorf("stop_sequence = %v, want 5", got.StopSequence)
+	}
+	if got.StopDetails != details {
+		t.Errorf("stop_details = %+v, want %+v", got.StopDetails, details)
+	}
+	if string(got.ContentFilterResults) != string(original.ContentFilterResults) {
+		t.Errorf("content_filter_results = %s, want %s", got.ContentFilterResults, original.ContentFilterResults)
 	}
 }

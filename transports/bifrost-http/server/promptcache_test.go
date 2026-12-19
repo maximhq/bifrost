@@ -16,10 +16,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// TestRefreshPromptsFollowsEachWrite checks that a prompt write refreshes only the prompt it names:
+// TestReloadPromptsFollowsEachWrite checks that a prompt write refreshes only the prompt it names:
 // a refresh brings the prompt and its versions into memory, a version write re-read through its
 // prompt replaces the versions, a removal drops the prompt with its versions, and no IDs is a no-op.
-func TestRefreshPromptsFollowsEachWrite(t *testing.T) {
+func TestReloadPromptsFollowsEachWrite(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
 	ctx := context.Background()
 	config := libtest.Config(t, nil, nil)
@@ -28,11 +28,11 @@ func TestRefreshPromptsFollowsEachWrite(t *testing.T) {
 
 	require.NoError(t, config.ConfigStore.CreatePrompt(ctx, &configstoreTables.TablePrompt{ID: "p1", Name: "Support"}))
 	require.NoError(t, config.ConfigStore.CreatePrompt(ctx, &configstoreTables.TablePrompt{ID: "p2", Name: "Other"}))
-	require.NoError(t, server.RefreshPrompts(ctx, nil, false))
+	require.NoError(t, server.ReloadPrompts(ctx, nil))
 	_, held := prompts.Get("p1")
 	require.False(t, held, "no IDs refreshes nothing")
 
-	require.NoError(t, server.RefreshPrompts(ctx, []string{"p1"}, false))
+	require.NoError(t, server.ReloadPrompts(ctx, []string{"p1"}))
 	_, held = prompts.Get("p1")
 	require.True(t, held)
 	_, held = prompts.Get("p2")
@@ -40,23 +40,23 @@ func TestRefreshPromptsFollowsEachWrite(t *testing.T) {
 
 	version := &configstoreTables.TablePromptVersion{PromptID: "p1", Messages: []configstoreTables.TablePromptVersionMessage{{Message: []byte(`{"role":"system","content":"hi"}`)}}}
 	require.NoError(t, config.ConfigStore.CreatePromptVersion(ctx, version))
-	require.NoError(t, server.RefreshPrompts(ctx, []string{"p1"}, false))
+	require.NoError(t, server.ReloadPrompts(ctx, []string{"p1"}))
 	latest, held := versions.GetBy(registry.PromptVersionLatest, "p1")
 	require.True(t, held, "a version write is read through its prompt")
 	require.Len(t, latest.Messages, 1)
 
 	require.NoError(t, config.ConfigStore.DeletePrompt(ctx, "p1"))
-	require.NoError(t, server.RefreshPrompts(ctx, []string{"p1"}, true))
+	require.NoError(t, server.RemovePrompt(ctx, "p1"))
 	_, held = prompts.Get("p1")
 	require.False(t, held, "a removed prompt is dropped")
 	_, held = versions.GetBy(registry.PromptVersionLatest, "p1")
 	require.False(t, held, "its versions go with it")
 }
 
-// TestRefreshPromptsServesWhatIsStoredWhateverTheCallerSees checks that a refresh run on an
+// TestReloadPromptsServesWhatIsStoredWhateverTheCallerSees checks that a refresh run on an
 // editor's request serves the saved prompt, not only what the editor's data access lets them see:
 // the refresh is the gateway's, so a scoped editor's save must not hide the prompt from it.
-func TestRefreshPromptsServesWhatIsStoredWhateverTheCallerSees(t *testing.T) {
+func TestReloadPromptsServesWhatIsStoredWhateverTheCallerSees(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
 	ctx := context.Background()
 	config := libtest.Config(t, nil, nil)
@@ -70,7 +70,7 @@ func TestRefreshPromptsServesWhatIsStoredWhateverTheCallerSees(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, visible, "the caller sees no prompt")
 
-	require.NoError(t, server.RefreshPrompts(callerCtx, []string{"p1"}, false))
+	require.NoError(t, server.ReloadPrompts(callerCtx, []string{"p1"}))
 	_, ok := config.LiveStore.Collections.Prompts.Get("p1")
 	require.True(t, ok, "the refresh serves the prompt the caller cannot see")
 	latest, ok := config.LiveStore.Collections.PromptVersions.GetBy(registry.PromptVersionLatest, "p1")
@@ -95,7 +95,7 @@ func TestAPromptKeepsALatestVersionWhenItsLatestIsDeleted(t *testing.T) {
 		rows[i] = &configstoreTables.TablePromptVersion{PromptID: "p1", Messages: []configstoreTables.TablePromptVersionMessage{{Message: []byte(`{"role":"system","content":"hi"}`)}}}
 		require.NoError(t, config.ConfigStore.CreatePromptVersion(ctx, rows[i]))
 	}
-	require.NoError(t, server.RefreshPrompts(ctx, []string{"p1"}, false))
+	require.NoError(t, server.ReloadPrompts(ctx, []string{"p1"}))
 
 	reads := 0
 	require.NoError(t, config.ConfigStore.DB().Callback().Query().Before("gorm:query").Register("test:latest_version_held", func(*gorm.DB) {
@@ -113,7 +113,7 @@ func TestAPromptKeepsALatestVersionWhenItsLatestIsDeleted(t *testing.T) {
 		// A deadline shorter than the write retry's wait, so a failed read is not retried.
 		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		return server.RefreshPrompts(ctx, []string{"p1"}, false)
+		return server.ReloadPrompts(ctx, []string{"p1"})
 	}
 
 	require.NoError(t, remove(rows[2], 0))

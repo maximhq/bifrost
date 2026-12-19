@@ -3077,6 +3077,24 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 		assert.JSONEq(t, `{"stop_sequence":"three"}`, string(result.AdditionalModelResponseFields))
 	})
 
+	t.Run("ChatCompletions_StopSequenceOnChoice", func(t *testing.T) {
+		chatResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostChatResponse(ctx, "anthropic.claude-haiku-4-5")
+		require.NoError(t, err)
+		require.Len(t, chatResp.Choices, 1)
+		choice := chatResp.Choices[0]
+		require.NotNil(t, choice.FinishReason)
+		assert.Equal(t, "stop", *choice.FinishReason)
+		require.NotNil(t, choice.StopSequence, "/v1/chat/completions must report the matched sequence like /v1/responses does")
+		assert.Equal(t, "three", *choice.StopSequence)
+		require.NotNil(t, choice.ChatNonStreamResponseChoice)
+		require.NotNil(t, choice.StopString, "deprecated stop mirrors stop_sequence")
+		assert.Equal(t, "three", *choice.StopString)
+
+		endTurn, err := converseStopSequenceResponse("end_turn", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostChatResponse(ctx, "anthropic.claude-haiku-4-5")
+		require.NoError(t, err)
+		assert.Nil(t, endTurn.Choices[0].StopSequence, "a natural end reports no matched sequence")
+	})
+
 	t.Run("BedrockUpstream_StopSequenceWithoutFields", func(t *testing.T) {
 		bifrostResp, err := converseStopSequenceResponse("stop_sequence", nil).ToBifrostResponsesResponse(ctx)
 		require.NoError(t, err)
@@ -5023,6 +5041,36 @@ func BenchmarkConverseReasoningEffort(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// TestToBedrockResponsesRequest_PerMessageEffortRunsTheReplyAtThatLevel is the /anthropic ->
+// Bedrock Converse regression: Pi pins the top level to "low" for caching and puts the active
+// level in a trailing effort-only system message. Converse has no per-message form, so the
+// level in effect has to reach additionalModelRequestFields.output_config.effort.
+func TestToBedrockResponsesRequest_PerMessageEffortRunsTheReplyAtThatLevel(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"global.anthropic.claude-opus-5-5", "xhigh"},
+		// Opus 4.6 has no xhigh: the level snaps onto its ladder (ties round up) instead of a 400.
+		{"global.anthropic.claude-opus-4-6-v1", "max"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			body := `{"model":"` + tc.model + `","max_tokens":16384,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},` +
+				`"messages":[{"role":"user","content":"Review this diff for subtle concurrency bugs."},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}]}`
+			var in anthropic.AnthropicMessageRequest
+			require.NoError(t, json.Unmarshal([]byte(body), &in))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := in.ToBifrostResponsesRequest(ctx)
+			req.Provider = schemas.Bedrock
+
+			out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+			require.NoError(t, err)
+			fields, err := json.Marshal(out.AdditionalModelRequestFields)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, gjson.GetBytes(fields, "output_config.effort").String(), "additionalModelRequestFields: %s", fields)
+			assert.Len(t, out.Messages, 1, "the effort-only system message must not reach Converse")
+			assert.Equal(t, "low", *req.Params.Reasoning.Effort, "caller's request was modified")
 		})
 	}
 }

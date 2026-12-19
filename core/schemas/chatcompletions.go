@@ -368,6 +368,8 @@ type ChatReasoning struct {
 	Type      *string `json:"type,omitempty"`       // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
 	Mode      *string `json:"mode,omitempty"`       // OpenAI reasoning.mode: "standard" | "pro" (Responses API only; routes OpenAI/Azure chat through Responses)
 	Summary   *string `json:"summary,omitempty"`    // OpenAI reasoning.summary: "auto" | "concise" | "detailed" (sent when chat is served by the Responses API)
+
+	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
 }
 
 // ChatPrediction represents predicted output content for the model to reference (OpenAI only).
@@ -1938,10 +1940,12 @@ type ChatAudioMessageAudio struct {
 // IMPORTANT: Only one of TextCompletionResponseChoice, NonStreamResponseChoice or StreamResponseChoice
 // should be non-nil at a time.
 type BifrostResponseChoice struct {
-	Index                int              `json:"index"`
-	FinishReason         *string          `json:"finish_reason"`
-	LogProbs             *BifrostLogProbs `json:"logprobs"`
-	ContentFilterResults json.RawMessage  `json:"content_filter_results,omitempty"` // Azure content-filter annotations for this choice, passed through untouched
+	Index                int                   `json:"index"`
+	FinishReason         *string               `json:"finish_reason"`
+	LogProbs             *BifrostLogProbs      `json:"logprobs"`
+	ContentFilterResults json.RawMessage       `json:"content_filter_results,omitempty"` // Azure content-filter annotations for this choice, passed through untouched
+	StopSequence         *string               `json:"stop_sequence,omitempty"`          // Matched custom stop sequence; finish_reason is "stop"
+	StopDetails          *ResponsesStopDetails `json:"stop_details,omitempty"`           // Refusal detail when the provider reports one (Anthropic stop_details)
 
 	*TextCompletionResponseChoice
 	*ChatNonStreamResponseChoice
@@ -1969,6 +1973,7 @@ const (
 	BifrostServiceTierPriority    BifrostServiceTier = "priority"
 	BifrostServiceTierUltrafast   BifrostServiceTier = "ultrafast"
 	BifrostServiceTierProvisioned BifrostServiceTier = "provisioned"
+	BifrostServiceTierDeferred    BifrostServiceTier = "deferred"
 	// BifrostServiceTierFast is OpenAI Fast mode, the Priority tier renamed on
 	// 2026-07-30. OpenAI accepts "priority" and "fast" interchangeably and bills
 	// both at the same rates, so the two values share the priority pricing columns.
@@ -2010,7 +2015,7 @@ type TextCompletionResponseChoice struct {
 // ChatNonStreamResponseChoice represents a choice in the non-stream response
 type ChatNonStreamResponseChoice struct {
 	Message    *ChatMessage `json:"message"`
-	StopString *string      `json:"stop,omitempty"`
+	StopString *string      `json:"stop,omitempty"` // Deprecated: use BifrostResponseChoice.StopSequence; removed in the next release
 }
 
 // ChatStreamResponseChoice represents a choice in the stream response
