@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -33,8 +34,15 @@ func ConvertSizeToAspectRatioAndResolution(size string) (aspectRatio, imageSize 
 		imageSize = "4K"
 	}
 
+	// No real image is that large, and the bound keeps the integer comparison below from overflowing.
+	if width > maxAspectRatioDimension || height > maxAspectRatioDimension {
+		return "", imageSize
+	}
+
 	// Compare in integers so a size exactly at the tolerance is not lost to float rounding:
 	// |w/h ÷ num/den - 1| <= pct/100  ⇔  100*|w*den - h*num| <= pct*h*num.
+	// With both sides at most maxAspectRatioDimension and num, den at most 16, every product
+	// stays below 2^43, far inside int64.
 	w, h := int64(width), int64(height)
 	for _, supported := range sizeAspectRatios {
 		diff := w*supported.den - h*supported.num
@@ -67,3 +75,7 @@ var sizeAspectRatios = []struct {
 // 16:9. The nearest unsupported ratios (5:4, 4:5, 3:2, 2:3) are more than 6% away from any
 // supported one, so they still map to none.
 const aspectRatioTolerancePercent = 3
+
+// maxAspectRatioDimension is the largest width or height that is matched to an aspect ratio.
+// Larger sizes get no aspect ratio (they already get no image size tier).
+const maxAspectRatioDimension = math.MaxInt32

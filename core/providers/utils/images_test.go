@@ -32,6 +32,13 @@ func TestConvertSizeToAspectRatioAndResolution(t *testing.T) {
 		{size: "1280x1024", wantAspectRatio: "", wantImageSize: "2K"},
 		{size: "1024x1280", wantAspectRatio: "", wantImageSize: "2K"},
 		{size: "8192x8192", wantAspectRatio: "1:1", wantImageSize: ""},
+		// Sizes too large to be real images get no aspect ratio instead of overflowing the
+		// integer comparison (100000000000000000x1 used to wrap around and match 1:1).
+		{size: "2147483647x2147483647", wantAspectRatio: "1:1", wantImageSize: ""},
+		{size: "2147483648x2147483648", wantAspectRatio: "", wantImageSize: ""},
+		{size: "100000000000000000x1", wantAspectRatio: "", wantImageSize: ""},
+		{size: "1x100000000000000000", wantAspectRatio: "", wantImageSize: ""},
+		{size: "9223372036854775807x9223372036854775807", wantAspectRatio: "", wantImageSize: ""},
 		{size: "auto"},
 		{size: "1024"},
 		{size: "0x1024"},
@@ -45,5 +52,15 @@ func TestConvertSizeToAspectRatioAndResolution(t *testing.T) {
 					tc.size, aspectRatio, imageSize, tc.wantAspectRatio, tc.wantImageSize)
 			}
 		})
+	}
+}
+
+// BenchmarkConvertSizeToAspectRatioAndResolution covers the sizes the Gemini, Imagen and Replicate
+// converters see on the request path: an exact ratio, a near ratio and a size with no ratio.
+func BenchmarkConvertSizeToAspectRatioAndResolution(b *testing.B) {
+	sizes := []string{"1024x1024", "1792x1024", "1536x1024"}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		ConvertSizeToAspectRatioAndResolution(sizes[i%len(sizes)])
 	}
 }
