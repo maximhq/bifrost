@@ -161,6 +161,9 @@ jobs:
       - name: Check the AKS one-click deploy script
         run: bash ./deploy/aks/deploy.test.sh
 
+      - name: Check every image ships the license notices
+        run: bash ./.github/workflows/scripts/license-notices.test.sh
+
   # Release script tests that need pinned tools and a local registry:2. A job of
   # its own, so they run even when a step of check-egress-allowlist fails.
   release-script-tests:
