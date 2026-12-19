@@ -815,8 +815,10 @@ func TestVerifyClient_KeepsTheSignerRefusal(t *testing.T) {
 		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-10")},
 	}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &recordingLogger{}, nil)
+	began := time.Now()
 	_, err := m.VerifyClient(context.Background(), config)
 	require.Error(t, err)
+	assert.Less(t, time.Since(began), 10*time.Second, "the refusal fails the check at once, not at the endpoint timeout")
 	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the check's error carries the signer's refusal")
 	assert.True(t, strings.HasPrefix(err.Error(), "failed to verify MCP connection: "), "the text is the check's own: %v", err)
 }
@@ -2558,6 +2560,27 @@ func TestUpdateClient_OpenAPI_RejectsInvalidReplacementConfig(t *testing.T) {
 	m.mu.RUnlock()
 }
 
+// TestUpdateClient_RejectsUnknownInheritableSetting: a record with an unknown server_type_on_slug or
+// last_user_credential is refused and the running client keeps the record it was built from.
+func TestUpdateClient_RejectsUnknownInheritableSetting(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
+	config := newOpenAPITestConfig("petstore", "listPets")
+	require.NoError(t, addClient(context.Background(), m, config))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	require.ErrorContains(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ServerTypeOnSlug = "on" }), `invalid server_type_on_slug "on"`)
+	require.ErrorContains(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.ServerTypeOnSlug = schemas.MCPServerTypeOnSlugInherit
+		c.LastUserCredential = "on"
+	}), `invalid last_user_credential "on"`)
+
+	m.mu.RLock()
+	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, m.clientMap[config.ID].dialed.ServerTypeOnSlug)
+	assert.Equal(t, schemas.MCPLastUserCredentialInherit, m.clientMap[config.ID].dialed.LastUserCredential)
+	m.mu.RUnlock()
+}
+
 // TestUpdateClient_OpenAPI_ConfigMutatedInPlaceStillRebuilds: the manager
 // compares a new record against the record its entry was built from, and
 // never writes into either, so each edited openapi_config stored as a changed
@@ -3654,6 +3677,34 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUpdateClient_LastUserCredential: an edit replaces the running client's
+// setting, inherit included, and enabling it is refused off per_user_oauth.
+func TestUpdateClient_LastUserCredential(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { m.checkerManager.StopAll() })
+
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserOauth)
+	config.LastUserCredential = schemas.MCPLastUserCredentialEnabled
+	putClient(m, &schemas.MCPClientState{ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
+	lastUserCredential := func(id string) schemas.MCPLastUserCredential {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.clientMap[id].dialed.LastUserCredential
+	}
+
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = mode }))
+		assert.Equal(t, mode, lastUserCredential(config.ID))
+	}
+
+	headers := newVerifiedClientConfig("headersclient", schemas.MCPAuthTypeHeaders)
+	putClient(m, &schemas.MCPClientState{ExecutionConfig: headers, State: schemas.MCPConnectionStateHealthy})
+	err := editClient(m, headers.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = schemas.MCPLastUserCredentialEnabled })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "last_user_credential can only be enabled for the per_user_oauth auth type")
+	require.NoError(t, editClient(m, headers.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = schemas.MCPLastUserCredentialDisabled }), "disabling it is accepted on any auth type")
 }
 
 // TestGetClients_ListsAClientTheAccountDroppedWithItsRecord: a caller may drop a client from its

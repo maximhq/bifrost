@@ -5150,3 +5150,62 @@ func BenchmarkToBedrockInvokeAnthropicResponse(b *testing.B) {
 		_ = toBedrockInvokeAnthropicResponse(resp, model)
 	}
 }
+
+// The invoke route answers in Anthropic shape, so a matched stop sequence must come back as
+// stop_reason "stop_sequence" with the string, not end_turn with a null sequence.
+func TestInvokeEgressCarriesStopSequence(t *testing.T) {
+	t.Run("non-stream", func(t *testing.T) {
+		resp := &schemas.BifrostResponsesResponse{
+			Model:        "anthropic.claude-haiku-4-5",
+			StopReason:   schemas.Ptr("stop"),
+			StopSequence: schemas.Ptr("5"),
+			Output: []schemas.ResponsesMessage{{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("1 2 3 4 ")},
+				}},
+			}},
+		}
+		result := toBedrockInvokeAnthropicResponse(resp, resp.Model)
+		assert.Equal(t, "stop_sequence", result.StopReason)
+		require.NotNil(t, result.StopSequence)
+		assert.Equal(t, "5", *result.StopSequence)
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		idx := 0
+		events := []*BedrockStreamEvent{
+			{Role: schemas.Ptr("assistant")},
+			{ContentBlockIndex: &idx, Delta: &BedrockContentBlockDelta{Text: schemas.Ptr("1 2 3 4 ")}},
+			{ContentBlockIndex: &idx, ContentBlockStop: true},
+			{StopReason: schemas.Ptr("stop_sequence"), AdditionalModelResponseFields: json.RawMessage(`{"stop_sequence":"5"}`)},
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		state := NewBedrockResponsesStreamState()
+		var stream []*schemas.BifrostResponsesStreamResponse
+		for i, event := range events {
+			out, bifrostErr, _ := event.ToBifrostResponsesStream(i, state)
+			require.Nil(t, bifrostErr)
+			stream = append(stream, out...)
+		}
+		stream = append(stream, FinalizeBedrockStream(state, len(events),
+			&schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, nil)...)
+
+		var delta []byte
+		for _, resp := range stream {
+			_, out, err := ToBedrockInvokeMessagesStreamResponse(ctx, resp)
+			require.NoError(t, err)
+			if event, ok := out.(*BedrockStreamEvent); ok && event != nil {
+				for _, raw := range event.InvokeModelRawChunks {
+					if gjson.GetBytes(raw, "type").String() == "message_delta" {
+						delta = raw
+					}
+				}
+			}
+		}
+		require.NotNil(t, delta, "expected a message_delta")
+		assert.Equal(t, "stop_sequence", gjson.GetBytes(delta, "delta.stop_reason").String(), string(delta))
+		assert.Equal(t, "5", gjson.GetBytes(delta, "delta.stop_sequence").String(), string(delta))
+	})
+}

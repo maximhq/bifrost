@@ -118,6 +118,12 @@ reviews:
         - Store.Collections holds config-store collections only; flag methods added to it that merge records or hide state.
         - Store.Views holds tables derived from collections that several packages read, rebuilt by a subscriber once per
           publish; a table only one component uses stays with that component.
+        - A table, state table or cache whose values repeat a part across keys (a grant set, a discovery) interns that
+          part with Interns(pool, part) instead of copying it into each entry. The part is a pointer field, its type has
+          a PoolKey method beside its struct that returns a 16-byte collision-resistant key taken from a SHA-256 content
+          hash covering every field it is shared by (stored on the value when it is built, as a sealed grant set's ID, or
+          read from a digest its rows carry), and a reflection test pins that hash (live-store skill, "Interning"). Flag
+          a new store that copies such a part per entry, and a pool key whose hash leaves a field out.
         - Settings (client with the MCP settings, framework, global proxy, auth) are live-store records read through
           their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig, AuthSettings), or, in a plugin, framework package or handler given the live store, from
           its singleton (live.Singletons.ClientSettings.Get()). Flag a new plain settings field on lib.Config, a settings

@@ -58,6 +58,9 @@ func TestSafeguardsRequestBuilders(t *testing.T) {
 						if !slices.Contains(betas, beta) {
 							t.Errorf("missing required beta: %v", betas)
 						}
+						if sent, _ := ctx.Value(schemas.BifrostContextKeySafeguardsSent).(bool); !sent {
+							t.Error("safeguards went upstream but the context does not record it")
+						}
 						if provider == schemas.Bedrock {
 							if !strings.Contains(providerUtils.GetJSONField(out, "anthropic_beta").Raw, beta) {
 								t.Errorf("missing body beta: %s", out)
@@ -67,6 +70,41 @@ func TestSafeguardsRequestBuilders(t *testing.T) {
 						}
 					})
 				}
+			}
+		}
+	}
+}
+
+// TestSafeguardsSentFlagNotSetWhenStripped checks a model outside the auto-mode set gets no
+// safeguards on the wire and the context records none went upstream.
+func TestSafeguardsSentFlagNotSetWhenStripped(t *testing.T) {
+	const model = "claude-haiku-4-5"
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex, schemas.Azure} {
+		for _, raw := range []bool{false, true} {
+			for _, chat := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/raw=%v/chat=%v", provider, raw, chat), func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+					extra := map[string]interface{}{"safeguards": json.RawMessage(`[{"type":"dangerous_tool_use"}]`)}
+					body := []byte(`{"model":"` + model + `","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"safeguards":[{"type":"dangerous_tool_use"}]}`)
+					cfg := AnthropicRequestBuildConfig{Provider: provider, Model: model}
+					var out []byte
+					var err *schemas.BifrostError
+					if chat {
+						out, err = BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model, RawRequestBody: body, Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}, Params: &schemas.ChatParameters{ExtraParams: extra}}, cfg)
+					} else {
+						out, err = BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: model, RawRequestBody: body, Input: makeSimpleInput("hi"), Params: &schemas.ResponsesParameters{ExtraParams: extra}}, cfg)
+					}
+					if err != nil {
+						t.Fatalf("build: %v", err)
+					}
+					if providerUtils.JSONFieldExists(out, "safeguards") {
+						t.Fatalf("safeguards must be stripped for %s: %s", model, out)
+					}
+					if ctx.Value(schemas.BifrostContextKeySafeguardsSent) != nil {
+						t.Error("context records safeguards sent, but the body carries none")
+					}
+				})
 			}
 		}
 	}

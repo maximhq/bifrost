@@ -412,3 +412,50 @@ func BenchmarkHandleAnthropicResponsesStreamRawCapture(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkStructuredOutputRequestBody measures building a structured-output request body on the
+// synthetic-tool path (Vertex default), the Vertex native opt-in, and Anthropic direct.
+func BenchmarkStructuredOutputRequestBody(b *testing.B) {
+	rf := makeSOResponseFormat("my_schema")
+	chat := &schemas.BifrostChatRequest{
+		Model:  "claude-sonnet-5-5",
+		Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Hello")}}},
+		Params: &schemas.ChatParameters{ResponseFormat: &rf},
+	}
+	responses := &schemas.BifrostResponsesRequest{
+		Model:  "claude-sonnet-5-5",
+		Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("Hello")}}},
+		Params: &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+	}
+	for _, bc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		native   bool
+	}{
+		{"vertex tool", schemas.Vertex, false},
+		{"vertex native", schemas.Vertex, true},
+		{"anthropic", schemas.Anthropic, false},
+	} {
+		cfg := AnthropicRequestBuildConfig{Provider: bc.provider, Model: "claude-sonnet-5-5", NativeStructuredOutput: bc.native}
+		b.Run("chat/"+bc.name, func(b *testing.B) {
+			req := *chat
+			req.Provider = bc.provider
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, bifrostErr := BuildAnthropicChatRequestBody(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &req, cfg); bifrostErr != nil {
+					b.Fatal(bifrostErr.GetErrorString())
+				}
+			}
+		})
+		b.Run("responses/"+bc.name, func(b *testing.B) {
+			req := *responses
+			req.Provider = bc.provider
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, bifrostErr := BuildAnthropicResponsesRequestBody(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &req, cfg); bifrostErr != nil {
+					b.Fatal(bifrostErr.GetErrorString())
+				}
+			}
+		})
+	}
+}
