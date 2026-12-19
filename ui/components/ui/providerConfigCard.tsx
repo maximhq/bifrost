@@ -1,4 +1,5 @@
 import { AsyncMultiSelect } from "@/components/ui/asyncMultiselect";
+import { ExcludeCachedReadTokensToggle } from "@/components/excludeCachedReadTokensToggle";
 import { ModelAccessSelector, summarizeGrantModelAccess } from "@/components/modelAccess";
 import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
@@ -27,6 +28,7 @@ export interface ProviderConfigBudgetLine {
 export interface ProviderConfigRateLimit {
 	token_max_limit?: number;
 	token_reset_duration?: string;
+	exclude_cached_read_tokens?: boolean;
 	request_max_limit?: number;
 	request_reset_duration?: string;
 }
@@ -65,6 +67,11 @@ interface ProviderConfigCardBaseProps {
 	providerKeys: ProviderKeyInfo[] | null;
 	/** Renders the per-model budgets tree when `showModelBudgets` is enabled. */
 	showModelBudgets?: boolean;
+	/**
+	 * Renders the "Exclude cache read tokens" switch under each token limit. Off by default: an editor
+	 * turns it on once its own storage shape carries `exclude_cached_read_tokens`.
+	 */
+	showExcludeCachedReadTokens?: boolean;
 	/** Read-only global provider cap shown on the Provider budget row (Access Profile). */
 	globalProviderCap?: { max_limit: number; reset_duration?: string };
 	/** Prefix for data-testids, e.g. "ap" or "vk". */
@@ -155,6 +162,7 @@ export function ProviderConfigCard({
 	iconProvider,
 	providerKeys,
 	showModelBudgets = false,
+	showExcludeCachedReadTokens = false,
 	globalProviderCap,
 	testIdPrefix = "provider",
 	index,
@@ -441,6 +449,22 @@ export function ProviderConfigCard({
 														}}
 														options={resetDurationOptions}
 													/>
+													{showExcludeCachedReadTokens && mb.rate_limit?.token_max_limit != null && (
+														<ExcludeCachedReadTokensToggle
+															id={`${tid}-modelExcludeCachedReadTokens-${index}-${mbIndex}`}
+															data-testid={`${tid}-modelExcludeCachedReadTokens-${index}-${mbIndex}`}
+															checked={mb.rate_limit.exclude_cached_read_tokens ?? false}
+															onCheckedChange={(checked) => {
+																update({
+																	modelBudgets: modelBudgets.map((m, i) =>
+																		i === mbIndex
+																			? { ...m, rate_limit: { ...(m.rate_limit || {}), exclude_cached_read_tokens: checked } }
+																			: m,
+																	),
+																});
+															}}
+														/>
+													)}
 													<NumberAndSelect
 														id={`${tid}-modelRequestLimit-${index}-${mbIndex}`}
 														dataTestId={`${tid}-modelRequestLimit-${index}-${mbIndex}`}
@@ -692,6 +716,17 @@ export function ProviderConfigCard({
 								}}
 								options={resetDurationOptions}
 							/>
+							{showExcludeCachedReadTokens && value.rateLimit?.token_max_limit != null && (
+								<ExcludeCachedReadTokensToggle
+									id={`${tid}-providerExcludeCachedReadTokens-${index}`}
+									data-testid={`${tid}-providerExcludeCachedReadTokens-${index}`}
+									checked={value.rateLimit.exclude_cached_read_tokens ?? false}
+									onCheckedChange={(checked) => {
+										const current = value.rateLimit || {};
+										update({ rateLimit: { ...current, exclude_cached_read_tokens: checked } });
+									}}
+								/>
+							)}
 							<NumberAndSelect
 								id={`${tid}-providerRequestLimit-${index}`}
 								dataTestId={`${tid}-providerRequestLimit-${index}`}

@@ -14,6 +14,7 @@ import {
 import {
 	actionDisabledReason,
 	budgetSignature,
+	excludeCachedReadTokensField,
 	getBudgetOverrideValidUntil,
 	getEffectiveBudgetLimit,
 	hasActiveBudgetOverride,
@@ -281,5 +282,20 @@ describe("multi-unit override expiry", () => {
 	it.each(["7d", "2w", "3M", "2Q", "2Y"])("uses rolling expiry for %s despite calendar alignment", (duration) => {
 		const budget = { max_limit: 100, last_reset: "2026-03-10T12:30:00Z", reset_duration: duration };
 		expect(getBudgetOverrideValidUntil(budget, 2, true)).toEqual(getBudgetOverrideValidUntil(budget, 2, false));
+	});
+});
+
+// Every rate limit editor builds the flag through this helper, so a token limit carries the toggle's
+// value either way and a rate limit without one never sends a flag it cannot show.
+describe("excludeCachedReadTokensField", () => {
+	it("sends the toggle's value, true or false, with a token limit", () => {
+		expect(excludeCachedReadTokensField(1000, true)).toEqual({ exclude_cached_read_tokens: true });
+		expect(excludeCachedReadTokensField(1000, false)).toEqual({ exclude_cached_read_tokens: false });
+	});
+
+	it("leaves the flag out when no token limit is set, so an update keeps the stored value", () => {
+		expect(excludeCachedReadTokensField(undefined, true)).toEqual({});
+		expect(excludeCachedReadTokensField(null, true)).toEqual({});
+		expect(excludeCachedReadTokensField(undefined, false)).toEqual({});
 	});
 });

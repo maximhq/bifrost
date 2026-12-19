@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/alertDialog";
 import { CopyableId } from "@/components/copyableId";
 import { ContentLoggingSelect } from "@/components/contentLoggingSelect";
+import { ExcludeCachedReadTokensToggle } from "@/components/excludeCachedReadTokensToggle";
 import { type ContentLoggingChoice, contentLoggingChoice, contentLoggingValue } from "@/components/contentLoggingSelect.utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -28,7 +29,7 @@ import QuarterStartSelect from "@/components/ui/quarterStartSelect";
 import { budgetResetDurationOptions, resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { getErrorMessage, useCreateTeamMutation, useUpdateTeamMutation } from "@/lib/store";
 import { CreateTeamRequest, Team, UpdateTeamRequest } from "@/lib/types/governance";
-import { budgetSignature, formatCurrency } from "@/lib/utils/governance";
+import { budgetSignature, excludeCachedReadTokensField, formatCurrency } from "@/lib/utils/governance";
 import { Validator } from "@/lib/utils/validation";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { formatDistanceToNow } from "date-fns";
@@ -67,6 +68,7 @@ interface TeamFormData {
 	// Rate Limit
 	tokenMaxLimit: number | undefined;
 	tokenResetDuration: string;
+	excludeCachedReadTokens: boolean;
 	requestMaxLimit: number | undefined;
 	requestResetDuration: string;
 	// Team-wide: applies to all team budgets and the team rate limit
@@ -90,6 +92,7 @@ const createInitialState = (team?: Team | null): Omit<TeamFormData, "isDirty"> =
 		// Rate Limit
 		tokenMaxLimit: team?.rate_limit?.token_max_limit ?? undefined,
 		tokenResetDuration: team?.rate_limit?.token_reset_duration || "1h",
+		excludeCachedReadTokens: team?.rate_limit?.exclude_cached_read_tokens ?? false,
 		requestMaxLimit: team?.rate_limit?.request_max_limit ?? undefined,
 		requestResetDuration: team?.rate_limit?.request_reset_duration || "1h",
 		calendarAligned: team?.calendar_aligned ?? false,
@@ -216,6 +219,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 			budgets: formData.budgets,
 			tokenMaxLimit: formData.tokenMaxLimit,
 			tokenResetDuration: formData.tokenResetDuration,
+			excludeCachedReadTokens: formData.excludeCachedReadTokens,
 			requestMaxLimit: formData.requestMaxLimit,
 			requestResetDuration: formData.requestResetDuration,
 			calendarAligned: formData.calendarAligned,
@@ -231,6 +235,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 		formData.budgets,
 		formData.tokenMaxLimit,
 		formData.tokenResetDuration,
+		formData.excludeCachedReadTokens,
 		formData.requestMaxLimit,
 		formData.requestResetDuration,
 		formData.calendarAligned,
@@ -358,6 +363,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 					updateData.rate_limit = {
 						token_max_limit: tokenMaxLimitNum,
 						token_reset_duration: tokenMaxLimitNum !== undefined && tokenMaxLimitNum !== null ? formData.tokenResetDuration : undefined,
+						...excludeCachedReadTokensField(tokenMaxLimitNum, formData.excludeCachedReadTokens),
 						request_max_limit: requestMaxLimitNum,
 						request_reset_duration:
 							requestMaxLimitNum !== undefined && requestMaxLimitNum !== null ? formData.requestResetDuration : undefined,
@@ -387,6 +393,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 					createData.rate_limit = {
 						token_max_limit: tokenMaxLimitNum,
 						token_reset_duration: tokenMaxLimitNum !== undefined && tokenMaxLimitNum !== null ? formData.tokenResetDuration : undefined,
+						...excludeCachedReadTokensField(tokenMaxLimitNum, formData.excludeCachedReadTokens),
 						request_max_limit: requestMaxLimitNum,
 						request_reset_duration:
 							requestMaxLimitNum !== undefined && requestMaxLimitNum !== null ? formData.requestResetDuration : undefined,
@@ -535,6 +542,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 						{/* Rate Limit Configuration - Token Limits */}
 						<NumberAndSelect
 							id="tokenMaxLimit"
+							dataTestId="team-token-max-limit-input"
 							label={t("sheet.maximumTokens")}
 							value={formData.tokenMaxLimit}
 							selectValue={formData.tokenResetDuration}
@@ -542,6 +550,14 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 							onChangeSelect={(value) => updateField("tokenResetDuration", value)}
 							options={resetDurationOptions}
 						/>
+						{tokenMaxLimitNum !== undefined && tokenMaxLimitNum !== null && (
+							<ExcludeCachedReadTokensToggle
+								id="team-exclude-cached-read-tokens-toggle"
+								checked={formData.excludeCachedReadTokens}
+								onCheckedChange={(checked) => updateField("excludeCachedReadTokens", checked)}
+								data-testid="team-exclude-cached-read-tokens-toggle"
+							/>
+						)}
 
 						{/* Rate Limit Configuration - Request Limits */}
 						<NumberAndSelect

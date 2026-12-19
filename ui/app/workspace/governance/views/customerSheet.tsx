@@ -11,6 +11,7 @@ import {
 	AlertDialogTitle,
 } from "@/components/ui/alertDialog";
 import { CopyableId } from "@/components/copyableId";
+import { ExcludeCachedReadTokensToggle } from "@/components/excludeCachedReadTokensToggle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -27,6 +28,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { getErrorMessage, useCreateCustomerMutation, useUpdateCustomerMutation } from "@/lib/store";
 import { CreateBudgetRequest, CreateCustomerRequest, Customer, UpdateCustomerRequest } from "@/lib/types/governance";
+import { excludeCachedReadTokensField } from "@/lib/utils/governance";
 import { Validator } from "@/lib/utils/validation";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { deepEqual } from "@/lib/utils/deepEqual";
@@ -46,6 +48,7 @@ interface CustomerFormData {
 	budgets: BudgetLineEntry[];
 	tokenMaxLimit: number | undefined;
 	tokenResetDuration: string;
+	excludeCachedReadTokens: boolean;
 	requestMaxLimit: number | undefined;
 	requestResetDuration: string;
 	calendarAligned: boolean;
@@ -63,6 +66,7 @@ const createInitialState = (customer?: Customer | null): Omit<CustomerFormData, 
 		})),
 		tokenMaxLimit: customer?.rate_limit?.token_max_limit ?? undefined,
 		tokenResetDuration: customer?.rate_limit?.token_reset_duration || "1h",
+		excludeCachedReadTokens: customer?.rate_limit?.exclude_cached_read_tokens ?? false,
 		requestMaxLimit: customer?.rate_limit?.request_max_limit ?? undefined,
 		requestResetDuration: customer?.rate_limit?.request_reset_duration || "1h",
 		calendarAligned: customer?.calendar_aligned ?? false,
@@ -129,6 +133,7 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 			budgets: formData.budgets,
 			tokenMaxLimit: formData.tokenMaxLimit,
 			tokenResetDuration: formData.tokenResetDuration,
+			excludeCachedReadTokens: formData.excludeCachedReadTokens,
 			requestMaxLimit: formData.requestMaxLimit,
 			requestResetDuration: formData.requestResetDuration,
 			calendarAligned: formData.calendarAligned,
@@ -142,6 +147,7 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 		formData.budgets,
 		formData.tokenMaxLimit,
 		formData.tokenResetDuration,
+		formData.excludeCachedReadTokens,
 		formData.requestMaxLimit,
 		formData.requestResetDuration,
 		formData.calendarAligned,
@@ -281,6 +287,7 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 					updateData.rate_limit = {
 						token_max_limit: tokenMaxLimitNum,
 						token_reset_duration: tokenMaxLimitNum !== undefined && tokenMaxLimitNum !== null ? formData.tokenResetDuration : undefined,
+						...excludeCachedReadTokensField(tokenMaxLimitNum, formData.excludeCachedReadTokens),
 						request_max_limit: requestMaxLimitNum,
 						request_reset_duration:
 							requestMaxLimitNum !== undefined && requestMaxLimitNum !== null ? formData.requestResetDuration : undefined,
@@ -304,6 +311,7 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 					createData.rate_limit = {
 						token_max_limit: tokenMaxLimitNum,
 						token_reset_duration: tokenMaxLimitNum !== undefined && tokenMaxLimitNum !== null ? formData.tokenResetDuration : undefined,
+						...excludeCachedReadTokensField(tokenMaxLimitNum, formData.excludeCachedReadTokens),
 						request_max_limit: requestMaxLimitNum,
 						request_reset_duration:
 							requestMaxLimitNum !== undefined && requestMaxLimitNum !== null ? formData.requestResetDuration : undefined,
@@ -389,6 +397,14 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 										onChangeSelect={(value) => updateField("tokenResetDuration", value)}
 										options={resetDurationOptions}
 									/>
+									{tokenMaxLimitNum !== undefined && tokenMaxLimitNum !== null && (
+										<ExcludeCachedReadTokensToggle
+											id="customer-exclude-cached-read-tokens-toggle"
+											checked={formData.excludeCachedReadTokens}
+											onCheckedChange={(checked) => updateField("excludeCachedReadTokens", checked)}
+											data-testid="customer-exclude-cached-read-tokens-toggle"
+										/>
+									)}
 
 									<NumberAndSelect
 										id="requestMaxLimit"
