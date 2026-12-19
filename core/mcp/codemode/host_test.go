@@ -1601,6 +1601,49 @@ func TestGetToolDocsAcceptsCommonPathSpellings(t *testing.T) {
 	})
 }
 
+// A tool whose raw name ends in the other language's stub extension is found by that exact name,
+// in both languages: the name is tried as written before a stub path is translated.
+func TestGetToolDocsKeepsARawNameEndingInAStubExtension(t *testing.T) {
+	forEachLanguage(t, func(t *testing.T, l lang) {
+		for _, raw := range []string{"report.pyi", "report.d.ts"} {
+			mode := newVFSPathCodeMode(l, schemas.CodeModeBindingLevelServer)
+			manager := mode.ClientManagerForTest().(*testClientManager)
+			manager.tools["codey"] = append(manager.tools["codey"], schemas.ChatTool{
+				Function: &schemas.ChatToolFunction{Name: raw, Description: schemas.Ptr("Does the raw " + raw)},
+			})
+			msg, err := mode.HandleGetToolDocs(context.Background(), vfsToolCall(t, map[string]string{"server": "codey", "tool": raw}))
+			content, isError := vfsToolResponse(t, msg, err)
+			if isError || !strings.Contains(content, "Does the raw "+raw+"\n") || strings.Contains(content, "stub path of another") {
+				t.Fatalf("getToolDocs(codey, %q): want the raw tool's docs, untranslated, got (isError=%v):\n%s", raw, isError, content)
+			}
+		}
+	})
+}
+
+// A translation note names the argument that was translated. A server spelled with the other
+// language's stub extension resolves as written, so its docs carry no note naming the tool; a
+// tool spelled that way is noted under its own name.
+func TestGetToolDocsNotesTheArgumentItTranslated(t *testing.T) {
+	forEachLanguage(t, func(t *testing.T, l lang) {
+		other := ".d.ts"
+		if l.js() {
+			other = ".pyi"
+		}
+		mode := newVFSPathCodeMode(l, schemas.CodeModeBindingLevelServer)
+		msg, err := mode.HandleGetToolDocs(context.Background(), vfsToolCall(t, map[string]string{"server": "codey" + other, "tool": "report"}))
+		content, isError := vfsToolResponse(t, msg, err)
+		if isError || !strings.Contains(content, "Documentation for codey.report tool") || strings.Contains(content, "stub path of another") {
+			t.Fatalf("getToolDocs(codey%s, report): want codey.report's docs with no note, got (isError=%v):\n%s", other, isError, content)
+		}
+		msg, err = mode.HandleGetToolDocs(context.Background(), vfsToolCall(t, map[string]string{"server": "codey", "tool": "report" + other}))
+		content, isError = vfsToolResponse(t, msg, err)
+		want := "report" + other + " is a stub path of another code mode language; code mode runs " + string(l.name) + " now, so this is report" + l.ext + "."
+		if isError || !strings.HasPrefix(content, want) {
+			t.Fatalf("getToolDocs(codey, report%s): want the note %q, got (isError=%v):\n%s", other, want, isError, content)
+		}
+	})
+}
+
 // A discovered tool may be named like a path, so getToolDocs tries the supplied name before
 // stripping an extension from it. pyiTool adds a tool named "report.pyi" next to "report".
 func TestGetToolDocsPrefersTheExactToolName(t *testing.T) {
