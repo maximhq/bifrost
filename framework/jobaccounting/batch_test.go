@@ -2656,3 +2656,94 @@ func TestUsageReportCarriesCachedReadTokens(t *testing.T) {
 		t.Fatalf("no read detail: got tokens %d reads %d, want 50 and 0", bare.TokensUsed, bare.CachedReadTokens)
 	}
 }
+
+// A job recorded under a key alias is settled under the alias's stored target
+// when the caller names no model: the persisted row supplies both.
+func TestAccountBatchResults_KeyAliasJobSettlesUnderStoredTarget(t *testing.T) {
+	store := newFakeAccountingStore()
+	target := "gemini-2.0-flash"
+	jobID := cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.Gemini), "batch_alias")
+	require.NoError(t, store.UpsertProviderJob(context.Background(), &cstables.TableProviderJob{
+		ID:               jobID,
+		Kind:             cstables.ProviderJobKindBatch,
+		Provider:         string(schemas.Gemini),
+		JobID:            "batch_alias",
+		Model:            "fast",
+		TargetModel:      &target,
+		AccountingStatus: cstables.ProviderJobAccountingStatusPending,
+	}))
+	reporter := &fakeUsageReporter{}
+
+	summary, err := AccountBatchResults(context.Background(), store, store, fakePricing{}, JobRequest{
+		Provider:      schemas.Gemini,
+		ProviderJobID: "batch_alias",
+		UsageReporter: reporter,
+		ClaimedBy:     "test-node",
+		Now:           time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC),
+		Payload: BatchPayload{
+			Results: []schemas.BatchResultItem{geminiResult(300, 150), geminiResult(100, 50)},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, summary)
+	assert.True(t, summary.Accounted)
+	assert.InDelta(t, 400*0.00001+200*0.00002, summary.Cost, 1e-12)
+
+	logEntry := store.logs[AccountingLogID(ProviderJobKindBatch, schemas.Gemini, "batch_alias")]
+	require.NotNil(t, logEntry)
+	assert.Equal(t, target, logEntry.Model)
+	breakdowns := logEntry.BatchDebugParsed.Accounting.ModelBreakdowns
+	assert.Len(t, breakdowns, 1)
+	assert.Contains(t, breakdowns, target)
+	require.Len(t, reporter.reports, 1)
+	require.Len(t, reporter.reports[0].ModelUsage, 1)
+	assert.Equal(t, target, reporter.reports[0].ModelUsage[0].Model)
+}
+
+// A job created without a key alias keeps settling under its own model when its
+// results are fetched through an alias: the store keeps the row's model, and the
+// inline settlement must use it as the sweeper does.
+func TestAccountBatchResults_AliasedResultsOfJobCreatedWithoutAliasSettleUnderItsModel(t *testing.T) {
+	store := newFakeAccountingStore()
+	model := "gemini-2.0-flash"
+	jobID := cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.Gemini), "batch_direct")
+	require.NoError(t, store.UpsertProviderJob(context.Background(), &cstables.TableProviderJob{
+		ID:               jobID,
+		Kind:             cstables.ProviderJobKindBatch,
+		Provider:         string(schemas.Gemini),
+		JobID:            "batch_direct",
+		Model:            model,
+		AccountingStatus: cstables.ProviderJobAccountingStatusPending,
+	}))
+	reporter := &fakeUsageReporter{}
+
+	target := "gemini-2.5-flash"
+	summary, err := AccountBatchResults(context.Background(), store, store, fakePricing{}, JobRequest{
+		Provider:      schemas.Gemini,
+		ProviderJobID: "batch_direct",
+		Job: &cstables.TableProviderJob{
+			ID:          jobID,
+			Kind:        cstables.ProviderJobKindBatch,
+			Provider:    string(schemas.Gemini),
+			JobID:       "batch_direct",
+			Model:       "fast",
+			TargetModel: &target,
+		},
+		UsageReporter: reporter,
+		ClaimedBy:     "test-node",
+		Now:           time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC),
+		Payload: BatchPayload{
+			Results: []schemas.BatchResultItem{geminiResult(300, 150)},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, summary)
+	assert.True(t, summary.Accounted)
+
+	logEntry := store.logs[AccountingLogID(ProviderJobKindBatch, schemas.Gemini, "batch_direct")]
+	require.NotNil(t, logEntry)
+	assert.Equal(t, model, logEntry.Model)
+	require.Len(t, reporter.reports, 1)
+	require.Len(t, reporter.reports[0].ModelUsage, 1)
+	assert.Equal(t, model, reporter.reports[0].ModelUsage[0].Model)
+}
