@@ -1869,6 +1869,9 @@ false
 {{- if .Values.bifrost.mcp.toolManagerConfig.codeModeBindingLevel }}
 {{- $_ := set $tmConfig "code_mode_binding_level" .Values.bifrost.mcp.toolManagerConfig.codeModeBindingLevel }}
 {{- end }}
+{{- if .Values.bifrost.mcp.toolManagerConfig.codeModeLanguage }}
+{{- $_ := set $tmConfig "code_mode_language" .Values.bifrost.mcp.toolManagerConfig.codeModeLanguage }}
+{{- end }}
 {{- if hasKey .Values.bifrost.mcp.toolManagerConfig "disableAutoToolInject" }}
 {{- $_ := set $tmConfig "disable_auto_tool_inject" .Values.bifrost.mcp.toolManagerConfig.disableAutoToolInject }}
 {{- end }}

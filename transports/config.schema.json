@@ -473,7 +473,7 @@
             "javascript"
           ],
           "default": "starlark",
-          "description": "Language code mode scripts are written in, as stored and served by the config API. In config.json prefer mcp.tool_manager_config.code_mode_language, which takes precedence when both are set."
+          "description": "Language code mode scripts are written in, as stored and served by the config API. In config.json prefer mcp.tool_manager_config.code_mode_language, which takes precedence when both are set. A build without the engine of the configured language logs a warning at boot and runs Starlark; a settings write that selects it is saved but not applied (500 saved_not_applied), and the running server keeps its language."
         },
         "mcp_code_mode_limits": {
           "$ref": "#/$defs/mcp_code_mode_limits",
@@ -11910,7 +11910,7 @@
             "javascript"
           ],
           "default": "starlark",
-          "description": "Language code mode scripts are written in: starlark (a subset of Python, the default) or javascript (run by an embedded QuickJS engine). Applies without a restart; requests already running keep the language they started with."
+          "description": "Language code mode scripts are written in: starlark (a subset of Python, the default) or javascript (run by an embedded QuickJS engine). Applies without a restart; requests already running keep the language they started with. JavaScript runs inside the gateway process with the engine as its only isolation: an engine fault can crash the process or stall it for every request it serves, and max_memory_bytes bounds one script, not all the scripts running at once. A build without the engine of the configured language logs a warning at boot and runs Starlark; a settings write that selects it is saved but not applied (500 saved_not_applied), and the running server keeps its language."
         },
         "code_mode_limits": {
           "$ref": "#/$defs/mcp_code_mode_limits"
@@ -11938,13 +11938,13 @@
         "max_steps": {
           "type": "integer",
           "minimum": 0,
-          "description": "Maximum interpreter computation steps per execution, including work inside builtins. 0 uses the default of 1000000.",
+          "description": "Maximum computation per execution, including work inside builtins. 0 uses the default of 1000000. Starlark counts interpreter steps. JavaScript has no step counter and counts one microsecond of computation per step. On Linux that is the CPU time of the thread running the script, which leaves out time spent waiting on tools or for a CPU; elsewhere wall time with three times the allowance, which leaves out time spent waiting on tools but not time spent waiting for a CPU, so a busy host spends it sooner. 1000000 is about one second of computation.",
           "default": 0
         },
         "max_memory_bytes": {
           "type": "integer",
           "minimum": 0,
-          "description": "Estimated allocation budget per execution in bytes, enforced by the interpreter and value converters before allocating. 0 uses the default of 67108864 (64 MiB).",
+          "description": "Estimated allocation budget per execution in bytes, enforced by the interpreter and value converters before allocating. 0 uses the default of 67108864 (64 MiB). Under JavaScript it is the engine's memory limit: it bounds what one script can reach in the engine, not the gateway process, and executions running at once are not bounded together.",
           "default": 0
         },
         "max_log_bytes": {

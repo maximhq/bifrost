@@ -884,6 +884,7 @@ bifrost:
       toolExecutionTimeout: 60
       maxAgentDepth: 5
       codeModeBindingLevel: "server"
+      codeModeLanguage: "javascript"
 VALS
 
 render_config "$TMPDIR/values-mcp.yaml"
@@ -940,6 +941,7 @@ assert_field_value 'mcp client[0] tool_pricing.search' '.mcp.client_configs.[0].
 
 # Gap 6c: Tool manager codeModeBindingLevel
 assert_field_value 'mcp tool_manager_config.code_mode_binding_level' '.mcp.tool_manager_config.code_mode_binding_level' '"server"'
+assert_field_value 'mcp tool_manager_config.code_mode_language' '.mcp.tool_manager_config.code_mode_language' '"javascript"'
 
 ###############################################################################
 # 8. Cluster, SCIM, Load Balancer, Guardrails, Audit Logs

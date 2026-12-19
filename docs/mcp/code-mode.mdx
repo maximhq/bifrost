@@ -714,6 +714,70 @@ mcpConfig := &schemas.MCPConfig{
 
 ---
 
+## Code Mode Language
+
+Code mode scripts are written in **Starlark** by default, a subset of Python. Set the code mode language to **JavaScript** and the four tools describe, document and run JavaScript instead: stubs become TypeScript declarations (`servers/<server>.d.ts`), and `executeToolCode` runs the code in an embedded QuickJS engine. The setting applies without a restart. A request that is already running keeps the language it started with; the next request uses the new one. Every Bifrost gateway build includes the JavaScript engine. A Go SDK build that leaves an engine out logs a warning at boot and runs Starlark when its configuration names that language, and a settings write that selects it is saved but not applied (500 `saved_not_applied`): the running gateway keeps its language.
+
+<Tabs>
+<Tab title="API">
+
+`PUT /api/config` takes the whole client config, so read it, change only the language, and write it back:
+
+```bash
+curl -s http://localhost:8080/api/config \
+  | jq '{client_config: (.client_config | .mcp_code_mode_language = "javascript")}' \
+  | curl -X PUT http://localhost:8080/api/config \
+      -H "Content-Type: application/json" \
+      --data-binary @-
+```
+
+Values: `"starlark"` (default) or `"javascript"`. Omitting the field keeps the stored value; any other value answers 400.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "mcp": {
+    "tool_manager_config": {
+      "code_mode_language": "javascript"
+    }
+  }
+}
+```
+
+`client.mcp_code_mode_language` holds the same setting; `mcp.tool_manager_config.code_mode_language` wins when both are set.
+
+</Tab>
+</Tabs>
+
+### The JavaScript contract
+
+- The code is the body of an async function in strict mode. `return value` gives the result. `return null`, `false` and `0` are results; a script that returns nothing and logs nothing fails with "produced no data", as in Starlark.
+- Each code mode server is a global object, and each tool is called with **one plain object**: `const issues = github.list_issues({state: "open"})`. A tool without parameters can also be called with no argument, `github.list_repos()`, which sends `{}`. A server whose name is not a valid identifier, or is a reserved word, is reached as `servers["my-server"]`.
+- `await` is allowed and optional on a tool call: `const issues = await github.list_issues({})` and `github.list_issues({})` do the same. Calls run one at a time, so `Promise.all` over tool calls works but runs them in order. There are no timers or other outside events: the only jobs are the promise reactions the script creates, and they run under the same limits as the script before the run ends. A script that awaits a promise nothing can settle fails with "the script awaited something that never settles". `import` is not available, and a script that uses it is refused before it runs, with a hint.
+- A tool that reports an error throws an `Error` whose message says why. Catch it with `try`/`catch` to carry on; it counts once in the failed calls the reply reports. A call the gateway cannot complete (a lost connection, the tool's own timeout, a call refused in an unattended run) ends the run, as it ends a Starlark run, and so do a limit, the run's timeout and a cancellation: none of them can be caught, and neither `catch` nor `finally` runs.
+- Values cross between the script and the gateway as JSON: functions and `undefined` are dropped, dates become strings, and a `BigInt` becomes its decimal string (`2n ** 70n` arrives as `"1180591620717411303424"`), as a Starlark integer beyond 64 bits does. A `BigInt` over 4096 bits is refused, as Starlark refuses such an integer. A `toJSON` method is honored, as `JSON.stringify` does, but a tool call made while a value is being converted (from a getter, a `toJSON` or a `Proxy` trap) ends the run.
+- `console.log` and `print` output is returned, as in Starlark.
+
+### Limits under JavaScript
+
+| Limit | Starlark | JavaScript |
+|-------|----------|------------|
+| `max_source_bytes`, `max_tool_calls`, `max_log_bytes`, `max_value_bytes`, `max_nesting_depth` | Applies | Applies |
+| `max_steps` | Interpreter steps | One microsecond of computation per step, never counting time spent waiting on tools: on Linux the script thread's CPU time, which also leaves out waiting for a CPU; elsewhere wall time with three times the allowance, which a busy host spends sooner |
+| `max_memory_bytes` | Interpreter allocation budget | The engine's memory limit for one script; it does not bound the gateway process, and executions running at once are not bounded together |
+
+### Approval in agent mode
+
+Unattended JavaScript is approved as Starlark is: from the tools the script names. The scan reads `server.tool(...)`, `server["tool"](...)`, `servers["server"].tool(...)` and `servers["server"]["tool"](...)`; the script runs without approval when each tool it names is in `tools_to_auto_execute`, and a script that names no tool runs. A call the scan cannot see, through a name the script computes, is checked when it is invoked: in an unattended run a tool outside `tools_to_auto_execute` is refused there, and the refusal ends the run even inside `try`/`catch`, as a Starlark run ends. An unattended run binds the tools the approval read, so a tool discovered after the decision is not available to it. Code the application runs after a person approves it, through `/v1/mcp/tool/execute`, binds the caller's tools when it runs. Either way each nested call is held to `tools_to_execute` and to the request's tool filter when it is made.
+
+### Risk of running JavaScript in-process
+
+JavaScript runs inside the gateway process, in a fresh engine for each execution, with every global outside a reviewed allowlist removed, code generation (`eval`, the `Function` constructors) turned off, and every crossing with the gateway made as JSON text. The engine is still the only isolation: an engine bug that crashes or corrupts the Go runtime, or an engine operation that cannot be interrupted, affects every request the gateway serves, and the memory of many scripts running at once is not bounded together. Enable JavaScript when you accept that trade-off; Starlark stays the default.
+
+---
+
 ## Auto-Execution with Code Mode
 
 Code Mode tools can be auto-executed in [Agent Mode](./agent-mode), but with **additional validation**:

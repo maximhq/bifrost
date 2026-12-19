@@ -293,6 +293,7 @@ test_template "mcp: toolSyncInterval + codeModeBindingLevel (Gap 6)" \
   --set bifrost.mcp.enabled=true \
   --set bifrost.mcp.toolSyncInterval=10m \
   --set bifrost.mcp.toolManagerConfig.codeModeBindingLevel=server \
+  --set bifrost.mcp.toolManagerConfig.codeModeLanguage=javascript \
   --set 'bifrost.mcp.clientConfigs[0].name=test' \
   --set 'bifrost.mcp.clientConfigs[0].connectionType=http' \
   --set 'bifrost.mcp.clientConfigs[0].httpConfig.url=http://localhost:3000' \

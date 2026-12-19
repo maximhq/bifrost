@@ -3699,6 +3699,7 @@ func TestSchemaClientMCPFields(t *testing.T) {
 		"mcp_agent_depth",
 		"mcp_tool_execution_timeout",
 		"mcp_code_mode_binding_level",
+		"mcp_code_mode_language",
 		"mcp_tool_sync_interval",
 		"mcp_disable_auto_tool_inject",
 		"mcp_enable_temp_token_auth",
@@ -3720,6 +3721,7 @@ func TestSchemaClientMCPFields(t *testing.T) {
 				"mcp_agent_depth": 5,
 				"mcp_tool_execution_timeout": 60,
 				"mcp_code_mode_binding_level": "server",
+				"mcp_code_mode_language": "javascript",
 				"mcp_tool_sync_interval": 10,
 				"mcp_disable_auto_tool_inject": false,
 				"mcp_enable_temp_token_auth": true
@@ -4048,6 +4050,36 @@ func TestSchemaMCPToolManagerCodeMode(t *testing.T) {
 		}
 		if root.MCP.ToolManagerConfig.ToolExecutionTimeout.D() != 30*time.Second {
 			t.Errorf("tool_execution_timeout should be 30 seconds, got: %v", root.MCP.ToolManagerConfig.ToolExecutionTimeout.D())
+		}
+	})
+
+	t.Run("code_mode_language accepts starlark and javascript only, in both locations", func(t *testing.T) {
+		compiled := compileSchema(t)
+		for _, tc := range []struct {
+			language string
+			valid    bool
+		}{{"starlark", true}, {"javascript", true}, {"python", false}, {"JavaScript", false}, {"", false}} {
+			for _, config := range []string{
+				`{"mcp": {"client_configs": [], "tool_manager_config": {"code_mode_language": "` + tc.language + `"}}}`,
+				`{"client": {"mcp_code_mode_language": "` + tc.language + `"}}`,
+			} {
+				err := validateConfig(t, compiled, config)
+				if tc.valid && err != nil {
+					t.Errorf("%s should be valid, got: %v", config, err)
+				}
+				if !tc.valid && err == nil {
+					t.Errorf("%s should be refused", config)
+				}
+			}
+		}
+		var root struct {
+			MCP schemas.MCPConfig `json:"mcp"`
+		}
+		if err := json.Unmarshal([]byte(`{"mcp": {"tool_manager_config": {"code_mode_language": "javascript"}}}`), &root); err != nil {
+			t.Fatal(err)
+		}
+		if root.MCP.ToolManagerConfig == nil || root.MCP.ToolManagerConfig.CodeModeLanguage != schemas.CodeModeLanguageJavaScript {
+			t.Errorf("code_mode_language must decode into MCPToolManagerConfig, got %+v", root.MCP.ToolManagerConfig)
 		}
 	})
 }
