@@ -379072,11 +379072,11 @@
       ]
     },
     {
-      "name": "453. Prometheus series follow virtual key deletion (virtual key metric lifecycle) (#10710) [SERIAL]",
+      "name": "474. Prometheus series follow virtual key deletion (virtual key metric lifecycle) (#10710) [SERIAL]",
       "description": "Send a Chat request under a temporary virtual key, wait for that key's metric series to appear, delete the key and assert, polling briefly because the series are removed in the background, that /metrics no longer contains the key ID. The case turns virtual_key_labels_enabled on for its run and restores the stored telemetry row afterwards.",
       "item": [
         {
-          "name": "453.1 OpenAI gpt-4o-mini virtual key metric lifecycle - #10710",
+          "name": "474.1 OpenAI gpt-4o-mini virtual key metric lifecycle - #10710",
           "event": [
             {
               "listen": "test",
