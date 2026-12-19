@@ -545,9 +545,9 @@ func ModifyExpectationsForProvider(expectations ResponseExpectations, provider s
 		expectations.ShouldHaveLatency = true
 
 	case schemas.TheGrid:
-		// The Grid returns usage, a created timestamp and a model field. Note
-		// the model names the supplier that actually served the request, not
-		// the instrument that was asked for.
+		// The Grid AI returns usage, a created timestamp and a model field. The
+		// model names the supplier model that served the request, not the
+		// instrument that was asked for, and it can differ between calls.
 		expectations.ShouldHaveUsageStats = true
 		expectations.ShouldHaveTimestamps = true
 		expectations.ShouldHaveModel = true

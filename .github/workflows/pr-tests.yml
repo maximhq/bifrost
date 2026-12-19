@@ -96,6 +96,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.perplexity.ai:443
             api.replicate.com:443
             api.x.ai:443

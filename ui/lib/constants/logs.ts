@@ -190,7 +190,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	"opencode-zen": "OpenCode Zen",
 	groq: "Groq",
 	parasail: "Parasail",
-	thegrid: "The Grid",
+	thegrid: "The Grid AI",
 	elevenlabs: "Elevenlabs",
 	perplexity: "Perplexity",
 	sgl: "SGLang",
