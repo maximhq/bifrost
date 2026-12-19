@@ -13,8 +13,8 @@ func TestToOpenAIEmbeddingRequestErrorsDoNotNameOpenAI(t *testing.T) {
 	text := "hello"
 	dims := 8
 	cases := map[string][]schemas.EmbeddingInputItem{
-		"image input": {
-			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("https://example.com/a.png")}}}},
+		"audio input": {
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeAudio, Audio: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("https://example.com/a.mp3")}}}},
 		},
 		"mixed text and tokens": {
 			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &text}, {Type: schemas.EmbeddingContentPartTypeTokens, Tokens: []int{1, 2}}}},
@@ -60,4 +60,91 @@ func TestToOpenAIEmbeddingRequestSendsOnlyOpenAIParams(t *testing.T) {
 	body, err := schemas.MarshalSorted(req)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"model":"mistral-embed","input":"hello","encoding_format":"float","dimensions":8}`, string(body))
+}
+
+// Image parts go out in the content-array shape multimodal OpenAI-compatible
+// embedding servers (llama-server) accept, fused per input item.
+func TestToOpenAIEmbeddingRequestImageParts(t *testing.T) {
+	req, err := openai.ToOpenAIEmbeddingRequest(&schemas.BifrostEmbeddingRequest{
+		Provider: schemas.OpenAI,
+		Model:    "embeddinggemma-2",
+		Input: []schemas.EmbeddingInputItem{
+			{Content: schemas.EmbeddingContent{
+				{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("a red test square")},
+				{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{Data: schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")}},
+			}},
+			{Content: schemas.EmbeddingContent{
+				{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("https://example.com/cat.png")}},
+			}},
+			{Content: schemas.EmbeddingContent{
+				{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("text only item")},
+			}},
+		},
+	}, schemas.OpenAI)
+	require.NoError(t, err)
+
+	body, err := schemas.MarshalSorted(req)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"model":"embeddinggemma-2","input":[
+		{"content":[{"type":"text","text":"a red test square"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]},
+		{"content":[{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]},
+		{"content":[{"type":"text","text":"text only item"}]}
+	]}`, string(body))
+}
+
+// Bare base64 image data with a MIME type becomes a data URI.
+func TestToOpenAIEmbeddingRequestImageBareBase64(t *testing.T) {
+	req, err := openai.ToOpenAIEmbeddingRequest(&schemas.BifrostEmbeddingRequest{
+		Provider: schemas.OpenAI,
+		Model:    "embeddinggemma-2",
+		Input: []schemas.EmbeddingInputItem{
+			{Content: schemas.EmbeddingContent{
+				{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{Data: schemas.Ptr("aGVsbG8="), MIMEType: schemas.Ptr("image/png")}},
+			}},
+		},
+	}, schemas.OpenAI)
+	require.NoError(t, err)
+
+	body, err := schemas.MarshalSorted(req)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"model":"embeddinggemma-2","input":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]}`, string(body))
+}
+
+func TestToOpenAIEmbeddingRequestImageErrors(t *testing.T) {
+	cases := map[string][]schemas.EmbeddingInputItem{
+		"image with both data and url": {
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{Data: schemas.Ptr("aGVsbG8="), URL: schemas.Ptr("https://example.com/a.png")}}}},
+		},
+		"image without payload": {
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage}}},
+		},
+		"tokens mixed with image": {
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeTokens, Tokens: []int{1, 2}}}},
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("https://example.com/a.png")}}}},
+		},
+	}
+	for name, input := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := openai.ToOpenAIEmbeddingRequest(&schemas.BifrostEmbeddingRequest{
+				Provider: schemas.OpenAI,
+				Model:    "embeddinggemma-2",
+				Input:    input,
+			}, schemas.OpenAI)
+			require.Error(t, err)
+		})
+	}
+}
+
+// The content-array shape also parses back into Bifrost image parts.
+func TestOpenAIEmbeddingRequestContentItemsRoundTrip(t *testing.T) {
+	var req openai.OpenAIEmbeddingRequest
+	require.NoError(t, schemas.Unmarshal([]byte(`{"model":"embeddinggemma-2","input":[{"content":[{"type":"text","text":"a red test square"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`), &req))
+
+	bifrostReq := req.ToBifrostEmbeddingRequest(nil)
+	require.Len(t, bifrostReq.Input, 1)
+	require.Len(t, bifrostReq.Input[0].Content, 2)
+	require.Equal(t, schemas.EmbeddingContentPartTypeText, bifrostReq.Input[0].Content[0].Type)
+	require.Equal(t, "a red test square", *bifrostReq.Input[0].Content[0].Text)
+	require.Equal(t, schemas.EmbeddingContentPartTypeImage, bifrostReq.Input[0].Content[1].Type)
+	require.Equal(t, "data:image/png;base64,iVBORw0KGgo=", *bifrostReq.Input[0].Content[1].Image.URL)
 }
