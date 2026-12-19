@@ -184,7 +184,7 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 	written := configstore.RedactedKey(key)
 	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
 
-	if err := h.manager.OnKeyAdded(ctx, provider, key); err != nil {
+	if err := h.manager.ReloadProviderKey(ctx, provider, key); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Warn("Failed to create key for provider %s: %v", provider, err)
 			SendReloadFailure(ctx, "Provider key created")
@@ -338,7 +338,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	written := configstore.RedactedKey(mergedKey)
 	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
 
-	if err := h.manager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
+	if err := h.manager.ReloadProviderKey(ctx, provider, mergedKey); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Warn("Failed to update key %s for provider %s: %v", keyID, provider, err)
 			SendReloadFailure(ctx, "Provider key updated")
@@ -404,7 +404,7 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
 	// The key's removal runs whatever the re-read of the keys that granted it returns, so the catalog
 	// follows it either way.
-	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
+	if err := h.manager.RemoveProviderKey(ctx, provider, keyID); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Error("Key %s of provider %s deleted but memory did not follow: %v", keyID, provider, err)
 			SendReloadFailure(ctx, "Provider key deleted")
@@ -639,30 +639,31 @@ func decodeKeyUpdate(body []byte, oldRawKey schemas.Key) (schemas.Key, error) {
 		return schemas.Key{}, err
 	}
 	for field, keep := range map[string]func(){
-		"value":                     func() { updateKey.Value = oldRawKey.Value },
-		"models":                    func() { updateKey.Models = oldRawKey.Models },
-		"blacklisted_models":        func() { updateKey.BlacklistedModels = oldRawKey.BlacklistedModels },
-		"weight":                    func() { updateKey.Weight = oldRawKey.Weight },
-		"aliases":                   func() { updateKey.Aliases = oldRawKey.Aliases },
-		"azure_key_config":          func() { updateKey.AzureKeyConfig = oldRawKey.AzureKeyConfig },
-		"vertex_key_config":         func() { updateKey.VertexKeyConfig = oldRawKey.VertexKeyConfig },
-		"bedrock_key_config":        func() { updateKey.BedrockKeyConfig = oldRawKey.BedrockKeyConfig },
-		"bedrock_mantle_key_config": func() { updateKey.BedrockMantleKeyConfig = oldRawKey.BedrockMantleKeyConfig },
-		"sagemaker_key_config":      func() { updateKey.SageMakerKeyConfig = oldRawKey.SageMakerKeyConfig },
-		"vllm_key_config":           func() { updateKey.VLLMKeyConfig = oldRawKey.VLLMKeyConfig },
-		"replicate_key_config":      func() { updateKey.ReplicateKeyConfig = oldRawKey.ReplicateKeyConfig },
-		"ollama_key_config":         func() { updateKey.OllamaKeyConfig = oldRawKey.OllamaKeyConfig },
-		"sgl_key_config":            func() { updateKey.SGLKeyConfig = oldRawKey.SGLKeyConfig },
-		"databricks_key_config":     func() { updateKey.DatabricksKeyConfig = oldRawKey.DatabricksKeyConfig },
-		"cloudflare_key_config":     func() { updateKey.CloudflareKeyConfig = oldRawKey.CloudflareKeyConfig },
-		"anthropic_key_config":      func() { updateKey.AnthropicKeyConfig = oldRawKey.AnthropicKeyConfig },
-		"oauth_key_config":          func() { updateKey.OAuthKeyConfig = oldRawKey.OAuthKeyConfig },
-		"enabled":                   func() { updateKey.Enabled = oldRawKey.Enabled },
-		"use_for_batch_api":         func() { updateKey.UseForBatchAPI = oldRawKey.UseForBatchAPI },
-		"use_anthropic_endpoints":   func() { updateKey.UseAnthropicEndpoints = oldRawKey.UseAnthropicEndpoints },
-		"use_openai_endpoints":      func() { updateKey.UseOpenAIEndpoints = oldRawKey.UseOpenAIEndpoints },
-		"service_tier":              func() { updateKey.ServiceTier = oldRawKey.ServiceTier },
-		"description":               func() { updateKey.Description = oldRawKey.Description },
+		"value":                      func() { updateKey.Value = oldRawKey.Value },
+		"models":                     func() { updateKey.Models = oldRawKey.Models },
+		"blacklisted_models":         func() { updateKey.BlacklistedModels = oldRawKey.BlacklistedModels },
+		"weight":                     func() { updateKey.Weight = oldRawKey.Weight },
+		"aliases":                    func() { updateKey.Aliases = oldRawKey.Aliases },
+		"azure_key_config":           func() { updateKey.AzureKeyConfig = oldRawKey.AzureKeyConfig },
+		"vertex_key_config":          func() { updateKey.VertexKeyConfig = oldRawKey.VertexKeyConfig },
+		"bedrock_key_config":         func() { updateKey.BedrockKeyConfig = oldRawKey.BedrockKeyConfig },
+		"bedrock_mantle_key_config":  func() { updateKey.BedrockMantleKeyConfig = oldRawKey.BedrockMantleKeyConfig },
+		"sagemaker_key_config":       func() { updateKey.SageMakerKeyConfig = oldRawKey.SageMakerKeyConfig },
+		"vllm_key_config":            func() { updateKey.VLLMKeyConfig = oldRawKey.VLLMKeyConfig },
+		"replicate_key_config":       func() { updateKey.ReplicateKeyConfig = oldRawKey.ReplicateKeyConfig },
+		"ollama_key_config":          func() { updateKey.OllamaKeyConfig = oldRawKey.OllamaKeyConfig },
+		"sgl_key_config":             func() { updateKey.SGLKeyConfig = oldRawKey.SGLKeyConfig },
+		"databricks_key_config":      func() { updateKey.DatabricksKeyConfig = oldRawKey.DatabricksKeyConfig },
+		"cloudflare_key_config":      func() { updateKey.CloudflareKeyConfig = oldRawKey.CloudflareKeyConfig },
+		"coreweave_forge_key_config": func() { updateKey.CoreWeaveForgeKeyConfig = oldRawKey.CoreWeaveForgeKeyConfig },
+		"anthropic_key_config":       func() { updateKey.AnthropicKeyConfig = oldRawKey.AnthropicKeyConfig },
+		"oauth_key_config":           func() { updateKey.OAuthKeyConfig = oldRawKey.OAuthKeyConfig },
+		"enabled":                    func() { updateKey.Enabled = oldRawKey.Enabled },
+		"use_for_batch_api":          func() { updateKey.UseForBatchAPI = oldRawKey.UseForBatchAPI },
+		"use_anthropic_endpoints":    func() { updateKey.UseAnthropicEndpoints = oldRawKey.UseAnthropicEndpoints },
+		"use_openai_endpoints":       func() { updateKey.UseOpenAIEndpoints = oldRawKey.UseOpenAIEndpoints },
+		"service_tier":               func() { updateKey.ServiceTier = oldRawKey.ServiceTier },
+		"description":                func() { updateKey.Description = oldRawKey.Description },
 	} {
 		if !gjson.GetBytes(body, field).Exists() {
 			keep()

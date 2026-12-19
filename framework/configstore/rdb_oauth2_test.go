@@ -1264,3 +1264,96 @@ func assertTextColumn(t *testing.T, db *gorm.DB, model any, column string) {
 	}
 	t.Errorf("%s column not found", column)
 }
+
+// TestGetLastSignedInOauthUserTokens_OrdersBySignIn pins the row a client with
+// last_user_credential on borrows: callers' active rows only, latest sign-in
+// first, where a refresh (which moves updated_at) does not count as one.
+func TestGetLastSignedInOauthUserTokens_OrdersBySignIn(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableMCPOauthToken{}))
+	ctx := context.Background()
+
+	create := func(id, mode, identity, client string) {
+		token := &tables.TableMCPOauthToken{ID: id, AuthMode: mode, MCPClientID: client, AccessToken: id + "-access", TokenType: "Bearer", Status: "active"}
+		switch mode {
+		case "vk":
+			token.VirtualKeyID = &identity
+		case "user":
+			token.UserID = &identity
+		case "session":
+			token.SessionID = identity
+		}
+		require.NoError(t, s.CreateOauthToken(ctx, token))
+		require.NotNil(t, token.SignedInAt, "a completed consent must stamp signed_in_at")
+		time.Sleep(5 * time.Millisecond)
+	}
+	create("first", "vk", "vk-1", "client-1")
+	create("second", "user", "user-1", "client-1")
+	create("third", "session", "sess-1", "client-1")
+	create("admin", "admin", "", "client-1")
+	create("other-client", "vk", "vk-1", "client-2")
+
+	// A refresh of the first row moves updated_at, not signed_in_at.
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "first").Update("scopes", `["read"]`).Error)
+	// A dead sign-in is not a candidate.
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "third").Update("status", "needs_reauth").Error)
+
+	rows, err := s.GetLastSignedInOauthUserTokens(ctx, "client-1", 5)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "second", rows[0].ID)
+	assert.Equal(t, "first", rows[1].ID)
+
+	// Signing in again on the first binding makes it the last sign-in.
+	identity := "vk-1"
+	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-again", AuthMode: "vk", VirtualKeyID: &identity, MCPClientID: "client-1", AccessToken: "again", TokenType: "Bearer", Status: "active"}))
+	rows, err = s.GetLastSignedInOauthUserTokens(ctx, "client-1", 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "first", rows[0].ID, "the upsert reuses the binding's row")
+
+	// The stand-in record: one row per client, moved and cleared by SetOauthStandInToken.
+	standIn := func(clients ...string) map[string]string {
+		rows, err := s.GetOauthStandInTokensByMCPClientIDs(ctx, clients)
+		require.NoError(t, err)
+		ids := map[string]string{}
+		for client, row := range rows {
+			require.NotNil(t, row.StoodInAt)
+			ids[client] = row.ID
+		}
+		return ids
+	}
+	assert.Empty(t, standIn("client-1", "client-2"), "no row stands in until one is recorded")
+	var updatedBefore time.Time
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "second").Pluck("updated_at", &updatedBefore).Error)
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-1", "second", time.Now()))
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "other-client", time.Now()))
+	assert.Equal(t, map[string]string{"client-1": "second", "client-2": "other-client"}, standIn("client-1", "client-2", "client-3"))
+	var updatedAfter time.Time
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "second").Pluck("updated_at", &updatedAfter).Error)
+	assert.True(t, updatedBefore.Equal(updatedAfter), "recording a stand-in is not an edit of the credential")
+
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-1", "first", time.Now()))
+	assert.Equal(t, map[string]string{"client-1": "first"}, standIn("client-1"), "the record moves; the previous row is cleared")
+	standIns, err := s.GetOauthStandInTokensByMCPClientIDs(ctx, []string{"client-1"})
+	require.NoError(t, err)
+	require.NotNil(t, standIns["client-1"].VirtualKeyID)
+	assert.Equal(t, "vk-1", *standIns["client-1"].VirtualKeyID, "the row carries the identity to display")
+
+	// Signing in again on the binding that stands in keeps the record.
+	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-once-more", AuthMode: "vk", VirtualKeyID: &identity, MCPClientID: "client-1", AccessToken: "once-more", TokenType: "Bearer", Status: "active"}))
+	assert.Equal(t, map[string]string{"client-1": "first"}, standIn("client-1"))
+
+	// A stand-in whose sign-in is no longer active is not reported.
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "first").Update("status", "needs_reauth").Error)
+	assert.Empty(t, standIn("client-1"))
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "", time.Now()))
+	assert.Empty(t, standIn("client-2"), "an empty token ID clears the record")
+
+	// Installing an admin credential ends the stand-in: a later failure must not name the old one.
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "other-client", time.Now()))
+	require.Equal(t, map[string]string{"client-2": "other-client"}, standIn("client-2"))
+	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{ID: "staged", AuthMode: "shared", OauthConfigID: "cfg-2", AccessToken: "fresh", TokenType: "Bearer", Status: "active"}).Error)
+	require.NoError(t, s.PromoteSharedOauthTokenToAdmin(ctx, "cfg-2", "client-2"))
+	assert.Empty(t, standIn("client-2"))
+}

@@ -146,6 +146,50 @@ func TestModelRouterConfigSplitModeKeepsDashboardEdits(t *testing.T) {
 	assert.Equal(t, "text-embedding-3-large", router.Semantic.EmbeddingModel)
 }
 
+func TestModelRouterConfigMigratedPriorityKeepsDashboardEdits(t *testing.T) {
+	initTestLogger()
+	entry := func(priority int, model, migration string) string {
+		return routerJSON("existing", "Existing", migration+globalRoutingJSON(true, "", priority)+","+
+			targetsJSON(tierTargetJSON("SIMPLE", "openai", model, 1)), "s", "m", "c")
+	}
+	const hint = `"migration":{"previous_priority":0},`
+	for _, mode := range modelRouterBootModes {
+		t.Run(mode.name, func(t *testing.T) {
+			store := &modelRouterWriteCounter{ConfigStore: createTestSQLiteConfigStore(t, t.TempDir())}
+			bootModelRouters(t, store, mode.prefix, entry(0, "file", ""))
+			r := storedModelRouter(t, store, "existing")
+			oldHash := r.ConfigHash
+			r.Name = "Dashboard"
+			require.NoError(t, store.UpdateModelRouter(t.Context(), &r))
+			r.Targets[0].Model = schemas.Ptr("dashboard")
+			require.NoError(t, store.SetModelRouterTargets(t.Context(), r.ID, r.Targets))
+			r.Routing.Enabled = false
+			r.Routing.Priority = 11 // the database upgrade moved it after a rule at 10
+			require.NoError(t, store.SetModelRouterRouting(t.Context(), r.ID, *r.Routing))
+
+			bootModelRouters(t, store, mode.prefix, entry(11, "file", hint))
+			got := storedModelRouter(t, store, r.ID)
+			assert.NotEqual(t, oldHash, got.ConfigHash)
+			assert.Equal(t, 11, got.Routing.Priority)
+			assert.Equal(t, mode.sourceOfTruth, got.Routing.Enabled)
+			if mode.sourceOfTruth {
+				assert.Equal(t, "Existing", got.Name)
+				assert.Equal(t, "file", *got.Targets[0].Model)
+			} else {
+				assert.Equal(t, "Dashboard", got.Name)
+				assert.Equal(t, "dashboard", *got.Targets[0].Model)
+			}
+			store.writes = nil
+			bootModelRouters(t, store, mode.prefix, entry(11, "file", hint))
+			assert.Empty(t, store.writes)
+			bootModelRouters(t, store, mode.prefix, entry(11, "edited", hint))
+			got = storedModelRouter(t, store, r.ID)
+			assert.True(t, got.Routing.Enabled)
+			assert.Equal(t, "edited", *got.Targets[0].Model)
+		})
+	}
+}
+
 // TestModelRouterConfigSourceOfTruth pins config.json as the source of truth:
 // dashboard drift is reverted, undeclared routers are deleted, and an invalid
 // entry does not delete the router it was meant to configure.
@@ -1384,6 +1428,59 @@ func TestModelRouterConfigFileToLiveRouting(t *testing.T) {
 
 	got = route("gpt-4o", complexText)
 	assert.Equal(t, routedTo{provider: "openai", model: "gpt-4o"}, got, "a request no router names is left as it was")
+}
+
+// A single chained rule can become a conditional and a classifier. The
+// second piece must not consume the last pass after the first piece fires.
+func TestModelRouterConfigSplitChainInEmptyStore(t *testing.T) {
+	initTestLogger()
+	dir := createTempDir(t)
+	createConfigFile(t, dir, makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
+		"openai": makeProviderConfigWithNetwork("test-key", "sk-test", "https://api.openai.com"),
+	}, dir))
+	path := filepath.Join(dir, "config.json")
+	file, err := os.ReadFile(path)
+	require.NoError(t, err)
+	file, err = sjson.SetBytes(file, "client.routing_chain_max_depth", 2)
+	require.NoError(t, err)
+	file, err = sjson.SetRawBytes(file, "model_routers", []byte(`[
+		{"id":"r","name":"r","mode":"conditional","migration":{"chain_group":"r"},
+		 "routing":{"priority":0,"chain":true,"cel_expression":"model == 'input'"},
+		 "targets":[{"model":"middle","weight":1}]},
+		{"id":"r-2","name":"r (2)","classifier":"decision","migration":{"chain_group":"r"},
+		 "keywords":{"simple_keywords":["s"],"medium_keywords":["m"],"complex_keywords":["c"]},
+		 "routing":{"priority":1,"enabled":true,"chain":true,"empty_target":"next_router"},
+		 "targets":[{"tier":"SIMPLE","model":"middle","weight":1}]},
+		{"id":"finish","name":"finish","mode":"conditional",
+		 "routing":{"priority":2,"cel_expression":"model == 'middle'"},
+		 "targets":[{"model":"done","weight":1}]}
+	]`))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, file, 0o600))
+	ctx := t.Context()
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	for _, id := range []string{"r", "r-2"} {
+		r := storedModelRouter(t, config.ConfigStore, id)
+		require.NotNil(t, r.Meta)
+		assert.Empty(t, r.Meta.RoutingRuleIDs)
+		assert.False(t, r.MigratedFromRoutingRules)
+	}
+	plugin, err := routing.Init(ctx, nil, &testLogger{}, config.ConfigStore, config.LiveStore, routing.NewMockGovernance())
+	require.NoError(t, err)
+	defer plugin.Cleanup()
+	plugin.SetDecisionRequestExecutor(tierByTextDecision(map[string]string{"hello": "SIMPLE"}))
+	for _, model := range []string{"input", "other"} {
+		reqCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI, Model: model,
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}},
+		}}
+		require.NoError(t, plugin.PreRequestHook(reqCtx, req))
+		assert.Equal(t, "done", req.ChatRequest.Model, model)
+		assert.Equal(t, "finish", reqCtx.Value(schemas.BifrostContextKeyModelRouterID), model)
+	}
 }
 
 // TestModelRouterConfigIdempotentBoot pins that booting twice from the same
