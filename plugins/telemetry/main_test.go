@@ -3116,19 +3116,47 @@ func TestCleanupRecheckKeyWhenNotificationIsSuppressed(t *testing.T) {
 	})
 }
 
-// A notification the plugin received is counted and its queued id drained by Cleanup. The key
-// stays in the store and the id is staged without waking the worker, so the sweep, which only
-// deletes keys the store lacks, cannot be what removes the series.
+// A removal the store delivers while the plugin is subscribed is counted, and an observation that
+// recreates the key's series afterwards is queued again when it settles. The flush before release
+// shows the settlement's delete removed the series, not Cleanup's sweep.
 func TestCleanupDrainsDeliveredNotification(t *testing.T) {
+	store, p, labels := newShutdownBarrierPlugin(t)
+	release := admitObservation(t, p)
+	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
+	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.virtualKeyDeletions.Load(); got != 1 {
+		t.Fatalf("deletion count = %d, want the delivered notification counted", got)
+	}
+	p.flushVirtualKeyDeletes()
+	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // recreates the series after the delete
+	p.settleVirtualKeyMetrics(pending)
+	p.flushVirtualKeyDeletes()
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series before Cleanup = %d, want the settlement's delete to have removed it", got)
+	}
+	release()
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
+		t.Fatalf("series after Cleanup = %d, want 0", got)
+	}
+}
+
+// An id still queued when Cleanup starts is drained by it. The key stays in the store and the id is
+// staged without waking the worker, so the sweep, which only deletes keys the store lacks, cannot
+// be what removes the series.
+func TestCleanupDrainsStagedDeletion(t *testing.T) {
 	_, p, labels := newShutdownBarrierPlugin(t)
 	release := admitObservation(t, p)
 	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // the observation's write
 	p.settleVirtualKeyMetrics(pending)
 	p.virtualKeyDeleteMu.Lock()
-	p.virtualKeyDeletePending["vk-1"] = struct{}{} // the subscriber's enqueue, without the wake
+	p.virtualKeyDeletePending["vk-1"] = struct{}{} // an enqueue the worker has not been woken for
 	p.virtualKeyDeleteMu.Unlock()
-	p.virtualKeyDeletions.Add(1)
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
 		t.Fatalf("series before Cleanup = %d, want the key's series still present", got)
 	}
