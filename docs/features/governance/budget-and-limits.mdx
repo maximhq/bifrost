@@ -147,6 +147,20 @@ Provider configs within a virtual key can have independent rate limits, enabling
 - **Provider Isolation**: Rate limit violations on one provider don't affect others
 - **Granular Control**: Fine-tune limits based on provider capabilities and costs
 
+### Cached read tokens
+
+By default, a token limit counts every token in a request, including the tokens the provider served from its prompt cache. Set `exclude_cached_read_tokens` to `true` on a rate limit to leave those cache reads out: Bifrost then charges the request's total tokens minus its cached read tokens. Cache writes, uncached input tokens and output tokens always count.
+
+```json
+"rate_limit": {
+  "token_max_limit": 1000000,
+  "token_reset_duration": "1h",
+  "exclude_cached_read_tokens": true
+}
+```
+
+The setting defaults to `false` and only changes how tokens are counted. Request limits and budgets are unaffected. An update that omits `exclude_cached_read_tokens` keeps the stored value, and sending `false` turns it off again.
+
 ## Reset Durations
 
 Budgets and rate limits support flexible reset durations:
@@ -551,6 +565,7 @@ curl -X PUT "https://your-bifrost-instance.com/api/governance/virtual-keys/{vk_i
 | `budgets[].reset_duration` | string | Reset period (e.g., "1h", "1d", "1M") |
 | `rate_limit.token_max_limit` | integer | Maximum tokens per period |
 | `rate_limit.request_max_limit` | integer | Maximum requests per period |
+| `rate_limit.exclude_cached_read_tokens` | boolean | When true, prompt cache reads do not count toward `token_max_limit` (default `false`). See [Cached read tokens](#cached-read-tokens) |
 
 Virtual Key and provider-config budgets use the `budgets` array in both requests and responses. The pre-v1.5.0 singular `budget` and `budget_id` fields are not part of these request schemas. See [Create virtual key](/api-reference/governance/create-virtual-key) and [Update virtual key](/api-reference/governance/update-virtual-key) for the complete schema.
 
