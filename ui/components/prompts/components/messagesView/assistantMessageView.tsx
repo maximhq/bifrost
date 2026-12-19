@@ -4,13 +4,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getLocale } from "@/lib/i18n";
 import { Message, MessageRole, type ResponsesOutputItem, SerializedMessage } from "@/lib/message";
-import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
+import { ChartNoAxesColumnIcon, PencilIcon, XIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import { getReasoningParts } from "../../utils/reasoning";
 import { ReasoningView } from "./reasoningView";
 import { citationPlugin, webCitations } from "../../utils/webSearch";
 import { CitationSources, WebSearchCalls } from "./webSearchView";
+import { RequestInspector } from "../requestInspector";
 import IncompleteNotice from "./incompleteNotice";
 import MessageRoleSwitcher from "./messageRoleSwitcher";
 import { usePromptContext } from "../../context";
@@ -104,7 +105,7 @@ export function AssistantMessageView({
 					{usage && (
 						<Tooltip>
 							<TooltipTrigger className="hover:bg-muted focus:bg-muted rounded-sm p-1 focus:opacity-100">
-								<InfoIcon className="text-muted-foreground hover:text-foreground size-3 shrink-0 cursor-pointer opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100" />
+								<ChartNoAxesColumnIcon className="text-muted-foreground hover:text-foreground size-3 shrink-0 cursor-pointer opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100" />
 							</TooltipTrigger>
 							<TooltipContent side="bottom">
 								<div className="flex flex-col gap-0.5 text-xs tabular-nums">
@@ -133,6 +134,7 @@ export function AssistantMessageView({
 							</TooltipContent>
 						</Tooltip>
 					)}
+					<RequestInspector messageId={message.id} />
 					{!disabled && !isStreaming && (
 						<button
 							type="button"

@@ -1,7 +1,7 @@
 import type { ResponsesOutputItem } from "@/lib/message";
 import type { ResponsesResult } from "./responsesOutput";
 
-interface ResponsesEvent {
+export interface ResponsesEvent {
 	type: string;
 	response?: ResponsesResult;
 	extra_fields?: ResponsesResult["extra_fields"];

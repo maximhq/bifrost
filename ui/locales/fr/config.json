@@ -914,6 +914,24 @@
 		"itemCount_other": "{{count}} éléments"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "Inspecteur de requêtes",
+			"capture": "Capturer la requête et la réponse brutes",
+			"captureDisabled": "Activez « {{setting}} » dans Configuration → Journalisation pour capturer les requêtes et réponses brutes.",
+			"openLogs": "Ouvrir dans les journaux",
+			"requested": "Fournisseur et modèle demandés",
+			"used": "Fournisseur et modèle utilisés",
+			"fallback": "Recours à une solution de repli",
+			"key": "Clé utilisée",
+			"cacheHit": "Réponse en cache",
+			"droppedTools": "Outils non pris en charge ignorés",
+			"browser": "Durée dans le navigateur",
+			"gateway": "Latence de la passerelle",
+			"error": "Réponse d’erreur",
+			"body": "Corps de la requête du playground",
+			"rawRequest": "Requête brute au fournisseur",
+			"rawResponse": "Réponse brute du fournisseur"
+		},
 		"gatewayControls": {
 			"title": "Passerelle",
 			"fallbacks": "Modèles de secours",

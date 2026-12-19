@@ -25,6 +25,7 @@ import { ReasoningControls } from "../components/reasoningControls";
 import { WebSearchSettings } from "../components/webSearchSettings";
 import { McpToolsSection } from "../components/mcpToolsSection";
 import { GatewayControls } from "../components/gatewayControls";
+import { InspectorSettings } from "../components/inspectorSettings";
 import { VariablesTableView } from "../components/variablesTableView";
 import { usePromptContext } from "../context";
 
@@ -263,6 +264,8 @@ export function SettingsPanel() {
 										<VariablesTableView variables={variables} onChange={setVariables} />
 									</>
 								)}
+
+								<InspectorSettings />
 
 								{requiredHeaders.length > 0 && (
 									<>

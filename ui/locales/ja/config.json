@@ -913,6 +913,24 @@
 		"itemCount_other": "{{count}} 件"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "リクエストの詳細",
+			"capture": "生のリクエストとレスポンスを記録",
+			"captureDisabled": "生のリクエストとレスポンスを取得するには、設定 → ログで「{{setting}}」を有効にしてください。",
+			"openLogs": "ログで開く",
+			"requested": "指定したプロバイダーとモデル",
+			"used": "使用したプロバイダーとモデル",
+			"fallback": "フォールバックの使用",
+			"key": "使用したキー",
+			"cacheHit": "キャッシュヒット",
+			"droppedTools": "除外された未対応のツール",
+			"browser": "ブラウザーでの所要時間",
+			"gateway": "ゲートウェイのレイテンシ",
+			"error": "エラーレスポンス",
+			"body": "プレイグラウンドのリクエスト本文",
+			"rawRequest": "プロバイダーへの生のリクエスト",
+			"rawResponse": "プロバイダーからの生のレスポンス"
+		},
 		"gatewayControls": {
 			"title": "ゲートウェイ",
 			"fallbacks": "フォールバック",

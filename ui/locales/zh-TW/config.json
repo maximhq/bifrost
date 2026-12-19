@@ -913,6 +913,24 @@
 		"itemCount_other": "{{count}} 項"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "請求檢查器",
+			"capture": "擷取原始請求和回應",
+			"captureDisabled": "在 設定 → 日誌 中開啟「{{setting}}」以擷取原始請求與回應。",
+			"openLogs": "在記錄中開啟",
+			"requested": "請求的提供者和模型",
+			"used": "實際使用的提供者和模型",
+			"fallback": "是否使用備援",
+			"key": "使用的金鑰",
+			"cacheHit": "快取命中",
+			"droppedTools": "已移除的不支援工具",
+			"browser": "瀏覽器耗時",
+			"gateway": "閘道延遲",
+			"error": "錯誤回應",
+			"body": "測試區請求本文",
+			"rawRequest": "傳送給提供者的原始請求",
+			"rawResponse": "提供者傳回的原始回應"
+		},
 		"gatewayControls": {
 			"title": "閘道",
 			"fallbacks": "備援模型",

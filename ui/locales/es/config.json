@@ -914,6 +914,24 @@
 		"itemCount_other": "{{count}} elementos"
 	},
 	"promptRepo": {
+		"inspector": {
+			"title": "Inspector de solicitudes",
+			"capture": "Capturar solicitud y respuesta sin procesar",
+			"captureDisabled": "Activa \"{{setting}}\" en Configuración → Registro para capturar solicitudes y respuestas sin procesar.",
+			"openLogs": "Abrir en registros",
+			"requested": "Proveedor y modelo solicitados",
+			"used": "Proveedor y modelo utilizados",
+			"fallback": "Se usó una alternativa",
+			"key": "Clave utilizada",
+			"cacheHit": "Acierto de caché",
+			"droppedTools": "Herramientas no compatibles descartadas",
+			"browser": "Tiempo en el navegador",
+			"gateway": "Latencia de la puerta de enlace",
+			"error": "Respuesta de error",
+			"body": "Cuerpo de la solicitud del playground",
+			"rawRequest": "Solicitud sin procesar al proveedor",
+			"rawResponse": "Respuesta sin procesar del proveedor"
+		},
 		"gatewayControls": {
 			"title": "Puerta de enlace",
 			"fallbacks": "Modelos alternativos",
