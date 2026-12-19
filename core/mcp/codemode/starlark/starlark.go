@@ -14,6 +14,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -30,6 +31,9 @@ type StarlarkCodeMode struct {
 	fetchNewRequestIDFunc func(ctx *schemas.BifrostContext) string
 	credStore             schemas.MCPCredentialStore
 	recoverToolCall       func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
+
+	// engine runs the scripts
+	engine codemode.Engine
 
 	// Logger for this instance
 	logger schemas.Logger
@@ -67,6 +71,7 @@ func NewStarlarkCodeMode(config *mcp.CodeModeConfig, logger schemas.Logger) *Sta
 	}
 
 	s := &StarlarkCodeMode{
+		engine: Engine(),
 		logger: logger,
 	}
 
