@@ -14827,6 +14827,30 @@ const PUD93 = folder("PUD-93 x-bf-mcp-tool-names server on a per-user discovery 
   ...["a", "c", "f"].map((l) => pudVKDelete("PUD-93", "pud93", l)),
 ]);
 
+// PUD-94: PUD-93's listing and call steps on a per_user_oauth client. Each caller's discovery comes from its own OAuth
+// sign-in, so server lists each caller only its own tools by their server-given names, and each call runs as that
+// caller's identity. PUD-93 already pins the cross-caller error, which does not depend on the auth type.
+const PUD94_SLUG = "/mcp/pud94";
+const PUD94 = folder("PUD-94 x-bf-mcp-tool-names server on a per-user OAuth discovery slug", `Setup: ${ODOOR_TEXT("pud94")}; carol sees only echo_tool; VK-A signed in as alice, VK-C as carol, VK-F without a token; pud94's counters reset after the sign-ins. tools/list and tools/call on /mcp/pud94 with x-bf-mcp-tool-names server.`, [
+  ...puConfig("PUD-94", false),
+  ...odoor("PUD-94", "pud94"),
+  overlay("PUD-94", "pud94", "carol", ["echo_tool"]),
+  pudVK("PUD-94", "pud94", "a"), pudVK("PUD-94", "pud94", "c"), pudVK("PUD-94", "pud94", "f"),
+  ...signInO("PUD-94", "pud94", "a", "alice"),
+  ...signInO("PUD-94", "pud94", "c", "carol"),
+  resetCounters("PUD-94", "pud94"),
+  gwRpc("PUD-94", "control: VK-A on /mcp/pud94 with no header lists its own prefixed names", "tools/list", null, [vkOf("pud94", "a")], [gwNames(["pud94-add_tool", "pud94-echo_tool"])], PUD94_SLUG),
+  gwRpc("PUD-94", "VK-A on /mcp/pud94 with server lists its own tools by their server-given names", "tools/list", null, [vkOf("pud94", "a"), toolNames("server")], [gwNames(["add_tool", "echo_tool"])], PUD94_SLUG),
+  gwRpc("PUD-94", "VK-C on /mcp/pud94 with server lists only its own echo_tool", "tools/list", null, [vkOf("pud94", "c"), toolNames("server")], [gwNames(["echo_tool"])], PUD94_SLUG),
+  gwRpc("PUD-94", "VK-F on /mcp/pud94 with server is still offered pud94-connect, a name of Bifrost's", "tools/list", null, [vkOf("pud94", "f"), toolNames("server")], [gwNames(["pud94-connect"])], PUD94_SLUG),
+  gwRpc("PUD-94", "VK-A calls add_tool on /mcp/pud94 with server", "tools/call", { name: "add_tool", arguments: { text: "hi" } }, [vkOf("pud94", "a"), toolNames("server")], [gwTextIs("add_tool:{\"text\":\"hi\"}")], PUD94_SLUG),
+  gwRpc("PUD-94", "VK-C calls echo_tool on /mcp/pud94 with server", "tools/call", { name: "echo_tool", arguments: { text: "hi" } }, [vkOf("pud94", "c"), toolNames("server")], [gwTextIs("echo_tool:{\"text\":\"hi\"}")], PUD94_SLUG),
+  mockGet("PUD-94", "pud94", "each call reached the upstream as its own caller's identity only", [identityCallsAre({ alice: 1, carol: 1 }), noIdentity("admin")]),
+  deleteClient("PUD-94", "pud94-u"),
+  ...["a", "c", "f"].map((l) => pudVKDelete("PUD-94", "pud94", l)),
+  restoreConfig("PUD-94"),
+]);
+
 // set37_c is declared in the runner's config.json; it dials fleet server set37, which only this test creates, so until
 // then it has no tools and no catalogue or pointer names it. The test narrows to it with include-clients, so a client
 // another test left behind cannot change what it reads, and deletes it at the end.
@@ -15961,7 +15985,7 @@ const collection = {
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
-    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, PUD93, GO37]),
+    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, PUD93, PUD94, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
