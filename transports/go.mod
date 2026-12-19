@@ -16,25 +16,24 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.20.4
 	github.com/mark3labs/mcp-go v1.5.0
-	github.com/maximhq/bifrost/core v1.20.0
-	github.com/maximhq/bifrost/framework v1.17.0
-	github.com/maximhq/bifrost/plugins/compat v0.5.11
-	github.com/maximhq/bifrost/plugins/governance v1.12.7
-	github.com/maximhq/bifrost/plugins/logging v1.13.3
-	github.com/maximhq/bifrost/plugins/maxim v1.7.22
-	github.com/maximhq/bifrost/plugins/modelcatalogresolver v1.1.22
-	github.com/maximhq/bifrost/plugins/otel v1.7.1
-	github.com/maximhq/bifrost/plugins/prompts v1.1.22
-	github.com/maximhq/bifrost/plugins/routing v1.4.4
-	github.com/maximhq/bifrost/plugins/semanticcache v1.7.12
-	github.com/maximhq/bifrost/plugins/telemetry v1.9.12
+	github.com/maximhq/bifrost/core v1.21.0
+	github.com/maximhq/bifrost/framework v1.18.0
+	github.com/maximhq/bifrost/plugins/compat v0.5.12
+	github.com/maximhq/bifrost/plugins/governance v1.12.8
+	github.com/maximhq/bifrost/plugins/logging v1.13.4
+	github.com/maximhq/bifrost/plugins/maxim v1.7.23
+	github.com/maximhq/bifrost/plugins/modelcatalogresolver v1.1.23
+	github.com/maximhq/bifrost/plugins/otel v1.7.2
+	github.com/maximhq/bifrost/plugins/prompts v1.1.23
+	github.com/maximhq/bifrost/plugins/routing v1.4.5
+	github.com/maximhq/bifrost/plugins/semanticcache v1.7.13
+	github.com/maximhq/bifrost/plugins/telemetry v1.9.13
 	github.com/pion/ice/v4 v4.4.4
 	github.com/pion/logging v0.2.4
 	github.com/pion/rtcp v1.2.18
 	github.com/pion/transport/v5 v5.1.1
 	github.com/pion/webrtc/v4 v4.2.22
 	github.com/prometheus/client_golang v1.23.3-0.20251103151724-a5ae20370e5e
-	github.com/prometheus/client_model v0.6.2
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.18.0
@@ -160,7 +159,7 @@ require (
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-sqlite3 v1.14.32 // indirect
-	github.com/maximhq/bifrost/plugins/mocker v1.6.22 // indirect
+	github.com/maximhq/bifrost/plugins/mocker v1.6.23 // indirect
 	github.com/maximhq/maxim-go v0.2.1 // indirect
 	github.com/molecule-man/go-brrr v1.0.1 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
@@ -189,6 +188,7 @@ require (
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
+	github.com/prometheus/client_model v0.6.2 // indirect
 	github.com/prometheus/common v0.69.0 // indirect
 	github.com/prometheus/procfs v0.21.1 // indirect
 	github.com/qdrant/go-client v1.16.2 // indirect
@@ -243,4 +243,4 @@ require (
 	gorm.io/driver/postgres v1.6.0 // indirect
 )
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336

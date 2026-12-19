@@ -99,6 +99,10 @@ func (provider *BedrockProvider) runtimeResponses(
 	}
 
 	// bedrock-runtime is not project-scoped, so no project header is sent here.
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIResponsesRequest(
 		ctx,
 		provider.mantleClient,
@@ -140,6 +144,10 @@ func (provider *BedrockProvider) runtimeResponsesStream(
 		}
 	}
 
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx, provider.mantleStreamingClient, url, request,
 		openai.BearerAuthHeader(key), extraHeaders,
@@ -177,6 +185,10 @@ func (provider *BedrockProvider) runtimeChatCompletions(
 		signer = func(body []byte) (map[string]string, *schemas.BifrostError) {
 			return signOpenAIV4Headers(ctx, body, url, "application/json", key, region, extraHeaders, bedrockSigningService)
 		}
+	}
+
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 
 	return openai.HandleOpenAIChatCompletionRequest(
@@ -218,6 +230,10 @@ func (provider *BedrockProvider) runtimeChatCompletionsStream(
 		signer = func(body []byte) (map[string]string, *schemas.BifrostError) {
 			return signOpenAIV4Headers(ctx, body, url, "text/event-stream", key, region, extraHeaders, bedrockSigningService)
 		}
+	}
+
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 
 	return openai.HandleOpenAIChatCompletionStreaming(

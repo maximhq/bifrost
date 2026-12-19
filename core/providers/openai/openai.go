@@ -36,6 +36,25 @@ type OpenAIProvider struct {
 	disableStore         bool                          // Whether to force store=false on outgoing requests
 	authHTTPClient       *http.Client                  // Client for oauth_key_config token exchanges, routed through proxy_config
 	tokens               *tokencache.Cache[string]     // Tokens minted from oauth_key_config, one slot per credential
+	processingRegion     schemas.ProcessingRegion      // Processing region the base URL serves from; none for the global endpoint
+}
+
+// regionalProcessingHosts maps OpenAI's data residency endpoints to the processing
+// region they serve requests from. A request sent to one of them bills the model's
+// regional processing uplift.
+var regionalProcessingHosts = map[string]schemas.ProcessingRegion{
+	"us.api.openai.com": schemas.ProcessingRegionUS,
+	"eu.api.openai.com": schemas.ProcessingRegionEU,
+}
+
+// processingRegionFromBaseURL returns the processing region baseURL's host serves
+// requests from, or none when it is not one of OpenAI's data residency endpoints.
+func processingRegionFromBaseURL(baseURL string) schemas.ProcessingRegion {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return schemas.ProcessingRegionNone
+	}
+	return regionalProcessingHosts[strings.ToLower(parsed.Hostname())]
 }
 
 // NewOpenAIProvider creates a new OpenAI provider instance.
@@ -82,7 +101,14 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 		disableStore:         config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 		authHTTPClient:       providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
 		tokens:               tokencache.New[string](tokencache.Options{}),
+		processingRegion:     processingRegionFromBaseURL(config.NetworkConfig.BaseURL),
 	}
+}
+
+// ProcessingRegion returns the processing region the provider's base URL sends
+// requests to, so pricing can apply the model's regional processing uplift.
+func (provider *OpenAIProvider) ProcessingRegion() schemas.ProcessingRegion {
+	return provider.processingRegion
 }
 
 // resolveKey returns key unchanged when it carries a value or no oauth_key_config, otherwise a
@@ -1592,6 +1618,9 @@ func HandleOpenAIChatCompletionStreaming(
 		lastChunkTime := startTime
 
 		var choiceZeroFinishReason *string // the synthetic final chunk is choice 0, so it carries only choice 0's reason
+		// Choice 0's stop metadata from its finish frame, which is usually not forwarded, so the final chunk carries it.
+		var stopSequence *string
+		var stopDetails *schemas.ResponsesStopDetails
 		var choicesFinished streamChoiceFinishTracker
 		var messageID string
 		var modelName string
@@ -1966,6 +1995,7 @@ func HandleOpenAIChatCompletionStreaming(
 						eventFinished = true
 						if choice.Index == 0 {
 							choiceZeroFinishReason = choice.FinishReason
+							stopSequence, stopDetails = choice.StopSequence, choice.StopDetails
 							choiceZeroFinishedInEvent = true
 						}
 					}
@@ -2071,6 +2101,9 @@ func HandleOpenAIChatCompletionStreaming(
 				finalFinishReason = nil
 			}
 			response := providerUtils.CreateBifrostChatCompletionChunkResponse(messageID, usage, finalFinishReason, chunkIndex, modelName, created)
+			if finalFinishReason != nil {
+				response.Choices[0].StopSequence, response.Choices[0].StopDetails = stopSequence, stopDetails
+			}
 			if postResponseConverter != nil {
 				response = postResponseConverter(response)
 			}
@@ -2206,6 +2239,9 @@ func HandleOpenAIResponsesRequest(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			return ToOpenAIResponsesRequest(ctx, request), nil
 		})
 	if bifrostErr != nil {
@@ -2293,6 +2329,15 @@ func HandleOpenAIResponsesRequest(
 
 	response.ExtraFields.Latency = latency.Milliseconds()
 	response.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+	// Report the tools the converter dropped for this target (x-bifrost-dropped-unsupported-tools).
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string); ok && len(dropped) > 0 {
+		response.ExtraFields.DroppedUnsupportedTools = dropped
+	}
+	// And the parameters it dropped (x-bifrost-dropped-compat-params); the compat plugin, when
+	// enabled, reports the same list, since it appends to this context key too.
+	if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok && len(dropped) > 0 {
+		response.ExtraFields.DroppedCompatPluginParams = dropped
+	}
 
 	// Set raw request if enabled
 	if sendBackRawRequest {
@@ -2388,6 +2433,9 @@ func HandleOpenAIResponsesStreaming(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			reqBody := ToOpenAIResponsesRequest(ctx, request)
 			if reqBody != nil {
 				reqBody.Stream = schemas.Ptr(true)
@@ -2639,6 +2687,11 @@ func HandleOpenAIResponsesStreaming(
 					providerUtils.ParseAndSetRawRequest(&response.ExtraFields, jsonBody)
 				}
 				response.ExtraFields.Latency = time.Since(startTime).Milliseconds()
+				// Report the tools and parameters the converter dropped, as the unary response does.
+				response.ExtraFields.DroppedUnsupportedTools, _ = ctx.Value(schemas.BifrostContextKeyDroppedUnsupportedTools).([]string)
+				if dropped, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok && len(dropped) > 0 {
+					response.ExtraFields.DroppedCompatPluginParams = dropped
+				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, &response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				return
@@ -5592,6 +5645,9 @@ func HandleOpenAICountTokensRequest(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			return ToOpenAIResponsesRequest(ctx, request), nil
 		})
 	if bifrostErr != nil {
