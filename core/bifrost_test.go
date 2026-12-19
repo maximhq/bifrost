@@ -3,6 +3,7 @@ package bifrost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -12680,5 +12681,1083 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+// kindsPlugin has every LLM and MCP hook method and declares the kinds it is given.
+type kindsPlugin struct {
+	name     string
+	kinds    []schemas.PluginType
+	cleanups *atomic.Int32
+}
+
+func (p *kindsPlugin) GetName() string { return p.name }
+func (p *kindsPlugin) Cleanup() error {
+	p.cleanups.Add(1)
+	return nil
+}
+func (p *kindsPlugin) DeclaresPluginType(t schemas.PluginType) bool {
+	return slices.Contains(p.kinds, t)
+}
+func (p *kindsPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *kindsPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *kindsPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+func (p *kindsPlugin) PreMCPHook(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *kindsPlugin) PostMCPHook(_ *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, err *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestReloadPluginLeavesPipelinesTheNewInstanceDeclines(t *testing.T) {
+	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	bifrost.llmPlugins.Store(&[]schemas.LLMPlugin{})
+	bifrost.mcpPlugins.Store(&[]schemas.MCPPlugin{})
+	bifrost.a2aPlugins.Store(&[]schemas.A2APlugin{})
+	bifrost.relayPlugins.Store(&[]schemas.RelayPlugin{})
+	names := func(plugins []schemas.LLMPlugin) []string {
+		out := []string{}
+		for _, p := range plugins {
+			out = append(out, p.GetName())
+		}
+		return out
+	}
+
+	var oldCleanups, newCleanups atomic.Int32
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+	if err := bifrost.ReloadPlugin(old, both); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	if got := names(*bifrost.llmPlugins.Load()); !slices.Equal(got, []string{"scripted"}) {
+		t.Fatalf("LLM pipeline after first load = %v", got)
+	}
+
+	// The edited instance keeps only its MCP hooks.
+	mcpOnly := []schemas.PluginType{schemas.PluginTypeMCP}
+	replacement := &kindsPlugin{name: "scripted", kinds: mcpOnly, cleanups: &newCleanups}
+	if err := bifrost.ReloadPlugin(replacement, mcpOnly); err != nil {
+		t.Fatalf("ReloadPlugin(replacement): %v", err)
+	}
+	if got := names(*bifrost.llmPlugins.Load()); len(got) != 0 {
+		t.Fatalf("the replaced instance is still in the LLM pipeline: %v", got)
+	}
+	mcp := *bifrost.mcpPlugins.Load()
+	if len(mcp) != 1 || mcp[0] != schemas.MCPPlugin(replacement) {
+		t.Fatalf("MCP pipeline = %v, want only the replacement", mcp)
+	}
+	if oldCleanups.Load() == 0 {
+		t.Error("the replaced instance was never cleaned up")
+	}
+	if newCleanups.Load() != 0 {
+		t.Error("the live instance was cleaned up")
+	}
+
+	// Asking for a kind the plugin declines is refused rather than registering a no-op.
+	if err := bifrost.ReloadPlugin(replacement, both); err == nil {
+		t.Error("ReloadPlugin registered a plugin for a kind it declines")
+	}
+}
+
+// everyHookPlugin has the hook methods of every plugin kind and declares the kinds it is given.
+type everyHookPlugin struct{ httpKindsPlugin }
+
+func (p everyHookPlugin) PreMCPConnectionHook(_ *schemas.BifrostContext, req *schemas.BifrostMCPConnectRequest) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	return req, nil, nil
+}
+func (p everyHookPlugin) PostMCPConnectionHook(_ *schemas.BifrostContext, resp *schemas.BifrostMCPConnectResponse, err *schemas.BifrostError) (*schemas.BifrostMCPConnectResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+func (p everyHookPlugin) Inject(context.Context, *schemas.Trace) error { return nil }
+
+// TestReloadPluginRefusesEveryKindTheNewInstanceDeclines pins that a reload asking for a kind the
+// new instance declines is refused by its declaration, for each kind that has no core pipeline:
+// the instance has that kind's hook methods and declares every other kind asked for.
+func TestReloadPluginRefusesEveryKindTheNewInstanceDeclines(t *testing.T) {
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	outside := []schemas.PluginType{schemas.PluginTypeHTTP, schemas.PluginTypeObservability, schemas.PluginTypeMCPConnection}
+	var fixture schemas.BasePlugin = everyHookPlugin{}
+	_, isHTTP := fixture.(schemas.HTTPTransportPlugin)
+	_, isObservability := fixture.(schemas.ObservabilityPlugin)
+	_, isConnection := fixture.(schemas.MCPConnectionPlugin)
+	if !isHTTP || !isObservability || !isConnection {
+		t.Fatalf("the fixture must have every kind's hook methods: http=%v observability=%v mcp_connection=%v", isHTTP, isObservability, isConnection)
+	}
+	for _, kind := range outside {
+		bifrost := newReloadTestBifrost()
+		var oldCleanups, newCleanups atomic.Int32
+		old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+		if err := bifrost.ReloadPlugin(old, both); err != nil {
+			t.Fatalf("ReloadPlugin(old): %v", err)
+		}
+		// The replacement has this kind's hook methods and declines only this kind.
+		declared := append(slices.Clone(both), slices.DeleteFunc(slices.Clone(outside), func(k schemas.PluginType) bool { return k == kind })...)
+		replacement := everyHookPlugin{httpKindsPlugin{&kindsPlugin{name: "scripted", kinds: declared, cleanups: &newCleanups}}}
+		err := bifrost.ReloadPlugin(replacement, append(slices.Clone(both), kind))
+		if want := fmt.Sprintf("is not a %s plugin", kind); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: ReloadPlugin returned %v, want a refusal saying the instance %s", kind, err, want)
+		}
+		llm, mcp := *bifrost.llmPlugins.Load(), *bifrost.mcpPlugins.Load()
+		if len(llm) != 1 || llm[0] != schemas.LLMPlugin(old) || len(mcp) != 1 || mcp[0] != schemas.MCPPlugin(old) {
+			t.Errorf("%s: pipelines changed after a refused reload: LLM=%v MCP=%v", kind, llm, mcp)
+		}
+		if a, b := oldCleanups.Load(), newCleanups.Load(); a != 0 || b != 0 {
+			t.Errorf("%s: the old instance, still registered, was cleaned up %d times and the refused one %d, want 0 and 0", kind, a, b)
+		}
+	}
+}
+
+func TestReloadPluginRefusesAKindItDoesNotKnow(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	var oldCleanups, newCleanups atomic.Int32
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+	if err := bifrost.ReloadPlugin(old, both); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	replacement := &kindsPlugin{name: "scripted", kinds: both, cleanups: &newCleanups}
+	err := bifrost.ReloadPlugin(replacement, []schemas.PluginType{schemas.PluginType("llmm")})
+	if err == nil || !strings.Contains(err.Error(), `unknown plugin type "llmm"`) {
+		t.Errorf("ReloadPlugin with an unknown kind returned %v, want an unknown plugin type error", err)
+	}
+	llm, mcp := *bifrost.llmPlugins.Load(), *bifrost.mcpPlugins.Load()
+	if len(llm) != 1 || llm[0] != schemas.LLMPlugin(old) || len(mcp) != 1 || mcp[0] != schemas.MCPPlugin(old) {
+		t.Errorf("pipelines changed after a refused reload: LLM=%v MCP=%v", llm, mcp)
+	}
+	if got := oldCleanups.Load(); got != 0 {
+		t.Errorf("the old instance, still registered, was cleaned up %d times", got)
+	}
+}
+
+// installCheckPlugin records a Cleanup call made while its instance is still in the LLM pipeline.
+type installCheckPlugin struct {
+	kindsPlugin
+	bifrost    *Bifrost
+	violations *atomic.Int32
+}
+
+func (p *installCheckPlugin) Cleanup() error {
+	if list := p.bifrost.llmPlugins.Load(); list != nil && slices.ContainsFunc(*list, func(q schemas.LLMPlugin) bool { return q == schemas.LLMPlugin(p) }) {
+		p.violations.Add(1)
+	}
+	return p.kindsPlugin.Cleanup()
+}
+
+func TestOverlappingReloadsNeverCleanUpAnInstalledInstance(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	llm := []schemas.PluginType{schemas.PluginTypeLLM}
+	var cleanups, violations atomic.Int32
+	a := &installCheckPlugin{kindsPlugin: kindsPlugin{name: "scripted", kinds: llm, cleanups: &cleanups}, bifrost: bifrost, violations: &violations}
+	b := &installCheckPlugin{kindsPlugin: kindsPlugin{name: "scripted", kinds: llm, cleanups: &cleanups}, bifrost: bifrost, violations: &violations}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, p := range []*installCheckPlugin{a, b} {
+		wg.Add(1)
+		go func(p *installCheckPlugin) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 20000; i++ {
+				// A reload of an instance whose cleanup is still running is refused, not queued.
+				if err := bifrost.ReloadPlugin(p, llm); err != nil && !errors.Is(err, ErrPluginCleaningUp) {
+					t.Errorf("ReloadPlugin: %v", err)
+					return
+				}
+			}
+		}(p)
+	}
+	close(start)
+	wg.Wait()
+	if got := violations.Load(); got != 0 {
+		t.Errorf("Cleanup ran %d times on an instance a concurrent reload had installed", got)
+	}
+}
+
+func TestReloadPluginInstallsTheNewInstanceOnlyInTheRequestedKinds(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	var oldCleanups, newCleanups atomic.Int32
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+	if err := bifrost.ReloadPlugin(old, both); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	// The replacement still declares MCP, but the caller asks only for LLM.
+	replacement := &kindsPlugin{name: "scripted", kinds: both, cleanups: &newCleanups}
+	if err := bifrost.ReloadPlugin(replacement, []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+		t.Fatalf("ReloadPlugin(replacement): %v", err)
+	}
+	if llm := *bifrost.llmPlugins.Load(); len(llm) != 1 || llm[0] != schemas.LLMPlugin(replacement) {
+		t.Errorf("LLM pipeline = %v, want only the replacement", llm)
+	}
+	if mcp := *bifrost.mcpPlugins.Load(); len(mcp) != 0 {
+		t.Errorf("MCP pipeline = %v, want empty: the replaced instance leaves it and the replacement was not asked to join", mcp)
+	}
+	if got := oldCleanups.Load(); got != 1 {
+		t.Errorf("the replaced instance was cleaned up %d times, want 1", got)
+	}
+}
+
+func TestInitLeavesPluginsOutOfKindsTheyDecline(t *testing.T) {
+	var cleanups atomic.Int32
+	mcpOnly := &kindsPlugin{name: "scripted", kinds: []schemas.PluginType{schemas.PluginTypeMCP}, cleanups: &cleanups}
+	llmOnly := &kindsPlugin{name: "other", kinds: []schemas.PluginType{schemas.PluginTypeLLM}, cleanups: &cleanups}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account:    NewMockAccount(),
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{mcpOnly, llmOnly},
+		MCPPlugins: []schemas.MCPPlugin{mcpOnly, llmOnly},
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer client.Shutdown()
+	if llm := *client.llmPlugins.Load(); len(llm) != 1 || llm[0] != schemas.LLMPlugin(llmOnly) {
+		t.Errorf("LLM pipeline = %v, want only the plugin that declares LLM", llm)
+	}
+	if mcp := *client.mcpPlugins.Load(); len(mcp) != 1 || mcp[0] != schemas.MCPPlugin(mcpOnly) {
+		t.Errorf("MCP pipeline = %v, want only the plugin that declares MCP", mcp)
+	}
+}
+
+// newReloadTestBifrost returns a Bifrost with empty pipelines of every kind.
+func newReloadTestBifrost() *Bifrost {
+	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	bifrost.llmPlugins.Store(&[]schemas.LLMPlugin{})
+	bifrost.mcpPlugins.Store(&[]schemas.MCPPlugin{})
+	bifrost.a2aPlugins.Store(&[]schemas.A2APlugin{})
+	bifrost.relayPlugins.Store(&[]schemas.RelayPlugin{})
+	return bifrost
+}
+
+func TestReloadPluginChangesNothingWhenTheNewInstanceDeclinesARequestedKind(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	var oldCleanups, newCleanups atomic.Int32
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+	if err := bifrost.ReloadPlugin(old, both); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+
+	// The new instance declares only LLM hooks but is asked to fill both pipelines.
+	llmOnly := &kindsPlugin{name: "scripted", kinds: []schemas.PluginType{schemas.PluginTypeLLM}, cleanups: &newCleanups}
+	if err := bifrost.ReloadPlugin(llmOnly, both); err == nil {
+		t.Fatal("ReloadPlugin accepted a kind the new instance declines")
+	}
+	llm := *bifrost.llmPlugins.Load()
+	if len(llm) != 1 || llm[0] != schemas.LLMPlugin(old) {
+		t.Errorf("LLM pipeline = %v, want only the old instance", llm)
+	}
+	mcp := *bifrost.mcpPlugins.Load()
+	if len(mcp) != 1 || mcp[0] != schemas.MCPPlugin(old) {
+		t.Errorf("MCP pipeline = %v, want only the old instance", mcp)
+	}
+	if got := oldCleanups.Load(); got != 0 {
+		t.Errorf("the old instance, still in every pipeline, was cleaned up %d times", got)
+	}
+	if got := newCleanups.Load(); got != 0 {
+		t.Errorf("the refused instance was cleaned up %d times", got)
+	}
+}
+
+func TestReloadPluginCleansUpTheReplacedInstanceOnce(t *testing.T) {
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	cases := []struct {
+		name     string
+		newKinds []schemas.PluginType
+	}{
+		{"same kinds", both},
+		{"drops a kind", []schemas.PluginType{schemas.PluginTypeMCP}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bifrost := newReloadTestBifrost()
+			var oldCleanups, newCleanups atomic.Int32
+			old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+			if err := bifrost.ReloadPlugin(old, both); err != nil {
+				t.Fatalf("ReloadPlugin(old): %v", err)
+			}
+			replacement := &kindsPlugin{name: "scripted", kinds: tc.newKinds, cleanups: &newCleanups}
+			if err := bifrost.ReloadPlugin(replacement, tc.newKinds); err != nil {
+				t.Fatalf("ReloadPlugin(replacement): %v", err)
+			}
+			if got := oldCleanups.Load(); got != 1 {
+				t.Errorf("the replaced instance was cleaned up %d times, want 1", got)
+			}
+			if got := newCleanups.Load(); got != 0 {
+				t.Errorf("the live instance was cleaned up %d times", got)
+			}
+		})
+	}
+}
+
+// valueKindsPlugin implements its hooks on a value receiver and holds a map, so two values of
+// it cannot be compared with ==.
+type valueKindsPlugin struct {
+	name     string
+	labels   map[string]string
+	cleanups *atomic.Int32
+}
+
+func (p valueKindsPlugin) GetName() string { return p.name }
+func (p valueKindsPlugin) Cleanup() error {
+	p.cleanups.Add(1)
+	return nil
+}
+func (p valueKindsPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p valueKindsPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p valueKindsPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestReloadPluginReplacesAValuePluginWithoutComparingIt(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	var oldCleanups, newCleanups atomic.Int32
+	llm := []schemas.PluginType{schemas.PluginTypeLLM}
+	old := valueKindsPlugin{name: "valued", labels: map[string]string{"v": "1"}, cleanups: &oldCleanups}
+	if err := bifrost.ReloadPlugin(old, llm); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	replacement := valueKindsPlugin{name: "valued", labels: map[string]string{"v": "2"}, cleanups: &newCleanups}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("ReloadPlugin panicked replacing a value plugin: %v", r)
+			}
+		}()
+		if err := bifrost.ReloadPlugin(replacement, llm); err != nil {
+			t.Fatalf("ReloadPlugin(replacement): %v", err)
+		}
+	}()
+	if got := oldCleanups.Load(); got != 1 {
+		t.Errorf("the replaced value plugin was cleaned up %d times, want 1", got)
+	}
+	if got := newCleanups.Load(); got != 0 {
+		t.Errorf("the live value plugin was cleaned up %d times", got)
+	}
+}
+
+func TestOverlappingReloadsOfOnePluginLeaveItRegistered(t *testing.T) {
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	llmOnly := []schemas.PluginType{schemas.PluginTypeLLM}
+	mcpOnly := []schemas.PluginType{schemas.PluginTypeMCP}
+	var cleanups atomic.Int32
+	for i := 0; i < 2000; i++ {
+		bifrost := newReloadTestBifrost()
+		if err := bifrost.ReloadPlugin(&kindsPlugin{name: "scripted", kinds: both, cleanups: &cleanups}, both); err != nil {
+			t.Fatalf("ReloadPlugin(initial): %v", err)
+		}
+		a := &kindsPlugin{name: "scripted", kinds: llmOnly, cleanups: &cleanups}
+		b := &kindsPlugin{name: "scripted", kinds: mcpOnly, cleanups: &cleanups}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		var errA, errB error
+		go func() { defer wg.Done(); <-start; errA = bifrost.ReloadPlugin(a, llmOnly) }()
+		go func() { defer wg.Done(); <-start; errB = bifrost.ReloadPlugin(b, mcpOnly) }()
+		close(start)
+		wg.Wait()
+		if errA != nil || errB != nil {
+			t.Fatalf("iteration %d: overlapping reloads failed: %v, %v", i, errA, errB)
+		}
+		// Whichever reload ran last decides the kinds: its replacement fills its own pipeline
+		// and the other pipeline is empty.
+		llm, mcp := *bifrost.llmPlugins.Load(), *bifrost.mcpPlugins.Load()
+		onlyA := len(llm) == 1 && llm[0] == schemas.LLMPlugin(a) && len(mcp) == 0
+		onlyB := len(mcp) == 1 && mcp[0] == schemas.MCPPlugin(b) && len(llm) == 0
+		if !onlyA && !onlyB {
+			t.Fatalf("iteration %d: after overlapping reloads LLM=%v MCP=%v, want only a in LLM or only b in MCP", i, llm, mcp)
+		}
+	}
+}
+
+// reentrantPlugin removes another plugin from its own Cleanup, as a plugin holding the client can.
+type reentrantPlugin struct {
+	kindsPlugin
+	bifrost *Bifrost
+}
+
+func (p *reentrantPlugin) Cleanup() error {
+	if err := p.bifrost.RemovePlugin("other", []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+		return err
+	}
+	return p.kindsPlugin.Cleanup()
+}
+
+func TestPluginCleanupCanReloadOrRemoveOtherPlugins(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	llm := []schemas.PluginType{schemas.PluginTypeLLM}
+	var cleanups atomic.Int32
+	old := &reentrantPlugin{kindsPlugin: kindsPlugin{name: "scripted", kinds: llm, cleanups: &cleanups}, bifrost: bifrost}
+	if err := bifrost.ReloadPlugin(old, llm); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	if err := bifrost.ReloadPlugin(&kindsPlugin{name: "other", kinds: llm, cleanups: &cleanups}, llm); err != nil {
+		t.Fatalf("ReloadPlugin(other): %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- bifrost.ReloadPlugin(&kindsPlugin{name: "scripted", kinds: llm, cleanups: &cleanups}, llm)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ReloadPlugin(replacement): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a Cleanup that removes another plugin deadlocked the reload")
+	}
+	if got := cleanups.Load(); got != 2 {
+		t.Errorf("cleanups = %d, want 2: the replaced instance and the plugin its Cleanup removed", got)
+	}
+}
+
+// blockingCleanupPlugin holds its Cleanup open until release is closed.
+type blockingCleanupPlugin struct {
+	kindsPlugin
+	started, release chan struct{}
+}
+
+func (p *blockingCleanupPlugin) Cleanup() error {
+	close(p.started)
+	<-p.release
+	return p.kindsPlugin.Cleanup()
+}
+
+func TestReloadPluginRefusesAnInstanceWhoseCleanupIsRunning(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	llm := []schemas.PluginType{schemas.PluginTypeLLM}
+	var cleanups atomic.Int32
+	old := &blockingCleanupPlugin{kindsPlugin: kindsPlugin{name: "scripted", kinds: llm, cleanups: &cleanups}, started: make(chan struct{}), release: make(chan struct{})}
+	if err := bifrost.ReloadPlugin(old, llm); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	replaced := make(chan error, 1)
+	go func() {
+		replaced <- bifrost.ReloadPlugin(&kindsPlugin{name: "scripted", kinds: llm, cleanups: &cleanups}, llm)
+	}()
+	<-old.started
+	again := make(chan error, 1)
+	go func() { again <- bifrost.ReloadPlugin(old, llm) }()
+	select {
+	case err := <-again:
+		if !errors.Is(err, ErrPluginCleaningUp) {
+			t.Errorf("reinstalling an instance mid-cleanup returned %v, want ErrPluginCleaningUp", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("reinstalling an instance mid-cleanup waited for its cleanup instead of being refused")
+	}
+	close(old.release)
+	if err := <-replaced; err != nil {
+		t.Fatalf("ReloadPlugin(replacement): %v", err)
+	}
+	if llmList := *bifrost.llmPlugins.Load(); len(llmList) != 1 || llmList[0] == schemas.LLMPlugin(old) {
+		t.Errorf("LLM pipeline = %v, want the replacement, not the cleaned-up instance", llmList)
+	}
+	if err := bifrost.ReloadPlugin(old, llm); err != nil {
+		t.Errorf("once its cleanup returned, the instance can be installed again: %v", err)
+	}
+}
+
+// valuePlugin has value receivers and holds a map, so its values cannot be compared with ==.
+type valuePlugin struct {
+	name     string
+	kinds    []schemas.PluginType
+	cleanups *atomic.Int32
+	state    map[string]int
+}
+
+func newValuePlugin(cleanups *atomic.Int32) valuePlugin {
+	return valuePlugin{name: "scripted", kinds: []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}, cleanups: cleanups, state: map[string]int{}}
+}
+func (p valuePlugin) GetName() string { return p.name }
+func (p valuePlugin) Cleanup() error {
+	p.cleanups.Add(1)
+	return nil
+}
+func (p valuePlugin) DeclaresPluginType(t schemas.PluginType) bool {
+	return slices.Contains(p.kinds, t)
+}
+func (p valuePlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p valuePlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p valuePlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+func (p valuePlugin) PreMCPHook(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p valuePlugin) PostMCPHook(_ *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, err *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestReloadPluginCleansAValuePluginOnlyWhenItLeavesEveryPipeline(t *testing.T) {
+	llm, mcp := []schemas.PluginType{schemas.PluginTypeLLM}, []schemas.PluginType{schemas.PluginTypeMCP}
+	t.Run("moving the same value to another kind", func(t *testing.T) {
+		bifrost := newReloadTestBifrost()
+		var cleanups atomic.Int32
+		v := newValuePlugin(&cleanups)
+		if err := bifrost.ReloadPlugin(v, mcp); err != nil {
+			t.Fatalf("ReloadPlugin(v, mcp): %v", err)
+		}
+		if err := bifrost.ReloadPlugin(v, llm); err != nil {
+			t.Fatalf("ReloadPlugin(v, llm): %v", err)
+		}
+		if got := cleanups.Load(); got != 0 {
+			t.Errorf("the value still serving LLM was cleaned up %d times", got)
+		}
+	})
+	t.Run("replacing it with a distinct value of the same type", func(t *testing.T) {
+		bifrost := newReloadTestBifrost()
+		var oldCleanups, newCleanups atomic.Int32
+		v := newValuePlugin(&oldCleanups)
+		if err := bifrost.ReloadPlugin(v, append(llm, mcp...)); err != nil {
+			t.Fatalf("ReloadPlugin(v): %v", err)
+		}
+		if err := bifrost.ReloadPlugin(newValuePlugin(&newCleanups), mcp); err != nil {
+			t.Fatalf("ReloadPlugin(w): %v", err)
+		}
+		if got := oldCleanups.Load(); got != 1 {
+			t.Errorf("the replaced value left both pipelines and was cleaned up %d times, want 1", got)
+		}
+		if got := newCleanups.Load(); got != 0 {
+			t.Errorf("the live replacement was cleaned up %d times", got)
+		}
+	})
+}
+
+// connectionPlugin has MCP connection hooks, which run through the MCP pipeline.
+type connectionPlugin struct{ kindsPlugin }
+
+func (p *connectionPlugin) PreMCPConnectionHook(_ *schemas.BifrostContext, req *schemas.BifrostMCPConnectRequest) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *connectionPlugin) PostMCPConnectionHook(_ *schemas.BifrostContext, resp *schemas.BifrostMCPConnectResponse, err *schemas.BifrostError) (*schemas.BifrostMCPConnectResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestReloadPluginRefusesMCPConnectionHooksWithoutTheMCPPipeline(t *testing.T) {
+	bifrost := newReloadTestBifrost()
+	var oldCleanups, newCleanups atomic.Int32
+	kinds := []schemas.PluginType{schemas.PluginTypeMCP, schemas.PluginTypeMCPConnection}
+	old := &connectionPlugin{kindsPlugin{name: "scripted", kinds: kinds, cleanups: &oldCleanups}}
+	if err := bifrost.ReloadPlugin(old, kinds); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	replacement := &connectionPlugin{kindsPlugin{name: "scripted", kinds: kinds, cleanups: &newCleanups}}
+	err := bifrost.ReloadPlugin(replacement, []schemas.PluginType{schemas.PluginTypeMCPConnection})
+	if err == nil || !strings.Contains(err.Error(), "mcp_connection hooks run in the mcp pipeline") {
+		t.Errorf("ReloadPlugin with mcp_connection alone returned %v, want a refusal naming the mcp pipeline", err)
+	}
+	if mcpList := *bifrost.mcpPlugins.Load(); len(mcpList) != 1 || mcpList[0] != schemas.MCPPlugin(old) {
+		t.Errorf("MCP pipeline = %v, want the old instance kept", mcpList)
+	}
+	if got := oldCleanups.Load(); got != 0 {
+		t.Errorf("the old instance, still registered, was cleaned up %d times", got)
+	}
+}
+
+// pipelinesPlugin is a kindsPlugin that can also join the A2A and Relay pipelines.
+type pipelinesPlugin struct{ *kindsPlugin }
+
+func (p pipelinesPlugin) PreA2AHook(_ *schemas.BifrostContext, req *schemas.BifrostA2ARequest) (*schemas.BifrostA2ARequest, *schemas.A2APluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p pipelinesPlugin) PostA2AHook(_ *schemas.BifrostContext, resp *schemas.BifrostA2AResponse, err *schemas.BifrostError) (*schemas.BifrostA2AResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+func (p pipelinesPlugin) PreRelayHook(_ *schemas.BifrostContext, req *schemas.BifrostRelayRequest) (*schemas.BifrostRelayRequest, *schemas.RelayPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p pipelinesPlugin) PostRelayHook(_ *schemas.BifrostContext, resp *schemas.BifrostRelayResponse, err *schemas.BifrostError) (*schemas.BifrostRelayResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+// TestShutdownSkipsAnUnadmittedPluginAlreadyCleanedUp pins that a configured plugin Init admitted
+// to no pipeline, which later joined one and was removed from it, is not cleaned up again at
+// shutdown.
+func TestShutdownSkipsAnUnadmittedPluginAlreadyCleanedUp(t *testing.T) {
+	var cleanups atomic.Int32
+	mcpOnly := []schemas.PluginType{schemas.PluginTypeMCP}
+	plugin := &kindsPlugin{name: "late", kinds: mcpOnly, cleanups: &cleanups}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account:    NewMockAccount(),
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := client.ReloadPlugin(plugin, mcpOnly); err != nil {
+		t.Fatalf("ReloadPlugin: %v", err)
+	}
+	if err := client.RemovePlugin("late", mcpOnly); err != nil {
+		t.Fatalf("RemovePlugin: %v", err)
+	}
+	if got := cleanups.Load(); got != 1 {
+		t.Fatalf("a plugin removed from its only pipeline was cleaned up %d times, want 1", got)
+	}
+	client.Shutdown()
+	if got := cleanups.Load(); got != 1 {
+		t.Errorf("a plugin cleaned up when it was removed was cleaned up %d times after shutdown, want 1", got)
+	}
+}
+
+// TestShutdownCleansAPluginLeftOnlyInTheA2AOrRelayPipeline pins that an instance removed from the
+// LLM pipeline while another pipeline still holds it is cleaned up once, at shutdown.
+func TestShutdownCleansAPluginLeftOnlyInTheA2AOrRelayPipeline(t *testing.T) {
+	for _, kind := range []schemas.PluginType{schemas.PluginTypeA2A, schemas.PluginTypeRelay} {
+		t.Run(string(kind), func(t *testing.T) {
+			var cleanups atomic.Int32
+			kinds := []schemas.PluginType{schemas.PluginTypeLLM, kind}
+			plugin := pipelinesPlugin{&kindsPlugin{name: "shared", kinds: kinds, cleanups: &cleanups}}
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()})
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			if err := client.ReloadPlugin(plugin, kinds); err != nil {
+				t.Fatalf("ReloadPlugin: %v", err)
+			}
+			if err := client.RemovePlugin("shared", []schemas.PluginType{schemas.PluginTypeLLM}); err != nil {
+				t.Fatalf("RemovePlugin: %v", err)
+			}
+			if got := cleanups.Load(); got != 0 {
+				t.Fatalf("an instance another pipeline still holds was cleaned up %d times, want 0", got)
+			}
+			client.Shutdown()
+			if got := cleanups.Load(); got != 1 {
+				t.Errorf("an instance left in the %s pipeline was cleaned up %d times at shutdown, want 1", kind, got)
+			}
+		})
+	}
+}
+
+func TestShutdownCleansEveryConfiguredPluginOnce(t *testing.T) {
+	var declinedCleanups, bothCleanups atomic.Int32
+	declined := &kindsPlugin{name: "http-only", kinds: []schemas.PluginType{schemas.PluginTypeHTTP}, cleanups: &declinedCleanups}
+	both := &kindsPlugin{name: "both", kinds: []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}, cleanups: &bothCleanups}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account:    NewMockAccount(),
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{declined, both},
+		MCPPlugins: []schemas.MCPPlugin{declined, both},
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if llmList := *client.llmPlugins.Load(); len(llmList) != 1 || llmList[0] != schemas.LLMPlugin(both) {
+		t.Errorf("LLM pipeline = %v, want only the plugin that declares LLM", llmList)
+	}
+	client.Shutdown()
+	if got := declinedCleanups.Load(); got != 1 {
+		t.Errorf("a configured plugin admitted to no pipeline was cleaned up %d times at shutdown, want 1", got)
+	}
+	if got := bothCleanups.Load(); got != 1 {
+		t.Errorf("a plugin in both the LLM and MCP pipelines was cleaned up %d times at shutdown, want 1", got)
+	}
+}
+
+// configuredIn returns a config that names plugin in the configured list of one pipeline kind.
+func configuredIn(t *testing.T, kind schemas.PluginType, plugin pipelinesPlugin) schemas.BifrostConfig {
+	t.Helper()
+	config := schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()}
+	switch kind {
+	case schemas.PluginTypeLLM:
+		config.LLMPlugins = []schemas.LLMPlugin{plugin}
+	case schemas.PluginTypeMCP:
+		config.MCPPlugins = []schemas.MCPPlugin{plugin}
+	case schemas.PluginTypeA2A:
+		config.A2APlugins = []schemas.A2APlugin{plugin}
+	case schemas.PluginTypeRelay:
+		config.RelayPlugins = []schemas.RelayPlugin{plugin}
+	default:
+		t.Fatalf("no configured list for pipeline kind %q: add its case here", kind)
+	}
+	return config
+}
+
+// TestAConfiguredPluginAdmittedToNoPipelineIsCleanedUpOnce pins, for every pipeline kind, that a
+// plugin configured in that kind's list which declines the kind is cleaned up once: at shutdown,
+// or as soon as it is removed or replaced by name, and then not again at shutdown.
+func TestAConfiguredPluginAdmittedToNoPipelineIsCleanedUpOnce(t *testing.T) {
+	httpOnly := []schemas.PluginType{schemas.PluginTypeHTTP}
+	for _, kind := range pipelinePluginTypes {
+		t.Run(string(kind)+"/shutdown", func(t *testing.T) {
+			var cleanups atomic.Int32
+			client, err := Init(context.Background(), configuredIn(t, kind, pipelinesPlugin{&kindsPlugin{name: "declined", kinds: httpOnly, cleanups: &cleanups}}))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			client.Shutdown()
+			if got := cleanups.Load(); got != 1 {
+				t.Errorf("cleaned up %d times at shutdown, want 1", got)
+			}
+		})
+		t.Run(string(kind)+"/removed", func(t *testing.T) {
+			var cleanups atomic.Int32
+			client, err := Init(context.Background(), configuredIn(t, kind, pipelinesPlugin{&kindsPlugin{name: "declined", kinds: httpOnly, cleanups: &cleanups}}))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			if err := client.RemovePlugin("declined", []schemas.PluginType{kind}); err != nil {
+				t.Fatalf("RemovePlugin: %v", err)
+			}
+			if got := cleanups.Load(); got != 1 {
+				t.Errorf("cleaned up %d times when removed, want 1", got)
+			}
+			client.Shutdown()
+			if got := cleanups.Load(); got != 1 {
+				t.Errorf("cleaned up %d times after shutdown, want 1", got)
+			}
+		})
+		t.Run(string(kind)+"/replaced", func(t *testing.T) {
+			var bootCleanups, newCleanups atomic.Int32
+			client, err := Init(context.Background(), configuredIn(t, kind, pipelinesPlugin{&kindsPlugin{name: "declined", kinds: httpOnly, cleanups: &bootCleanups}}))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			kinds := []schemas.PluginType{kind}
+			if err := client.ReloadPlugin(pipelinesPlugin{&kindsPlugin{name: "declined", kinds: kinds, cleanups: &newCleanups}}, kinds); err != nil {
+				t.Fatalf("ReloadPlugin: %v", err)
+			}
+			if got := bootCleanups.Load(); got != 1 {
+				t.Errorf("the boot instance was cleaned up %d times when replaced, want 1", got)
+			}
+			client.Shutdown()
+			if boot, replacement := bootCleanups.Load(), newCleanups.Load(); boot != 1 || replacement != 1 {
+				t.Errorf("after shutdown the boot instance was cleaned up %d times and its replacement %d, want 1 and 1", boot, replacement)
+			}
+		})
+	}
+}
+
+// reloadingPlugin installs a new plugin from its own Cleanup and records what the reload returned.
+type reloadingPlugin struct {
+	kindsPlugin
+	bifrost   *Bifrost
+	installed *kindsPlugin
+	reloadErr error
+}
+
+func (p *reloadingPlugin) Cleanup() error {
+	p.reloadErr = p.bifrost.ReloadPlugin(p.installed, p.installed.kinds)
+	return p.kindsPlugin.Cleanup()
+}
+
+// TestShutdownCleansEachPluginOnceWhateverACleanupDoes pins that shutdown owns the cleanup of
+// every plugin it holds before any Cleanup runs: a Cleanup that removes another plugin does not
+// clean it a second time, a Cleanup that installs a plugin is refused, and a second shutdown
+// cleans nothing.
+func TestShutdownCleansEachPluginOnceWhateverACleanupDoes(t *testing.T) {
+	llm := []schemas.PluginType{schemas.PluginTypeLLM}
+	t.Run("a cleanup removes another plugin", func(t *testing.T) {
+		var first, other atomic.Int32
+		remover := &reentrantPlugin{kindsPlugin: kindsPlugin{name: "scripted", kinds: llm, cleanups: &first}}
+		client, err := Init(context.Background(), schemas.BifrostConfig{
+			Account:    NewMockAccount(),
+			Logger:     NewNoOpLogger(),
+			LLMPlugins: []schemas.LLMPlugin{remover, &kindsPlugin{name: "other", kinds: llm, cleanups: &other}},
+		})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		remover.bifrost = client
+		client.Shutdown()
+		if a, b := first.Load(), other.Load(); a != 1 || b != 1 {
+			t.Errorf("cleanups = %d for the plugin whose Cleanup removes another and %d for that other, want 1 and 1", a, b)
+		}
+	})
+	t.Run("a cleanup installs a plugin", func(t *testing.T) {
+		var first, late atomic.Int32
+		installer := &reloadingPlugin{
+			kindsPlugin: kindsPlugin{name: "scripted", kinds: llm, cleanups: &first},
+			installed:   &kindsPlugin{name: "late", kinds: llm, cleanups: &late},
+		}
+		client, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{installer}})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		installer.bifrost = client
+		client.Shutdown()
+		if !errors.Is(installer.reloadErr, ErrPluginsShutDown) {
+			t.Errorf("a reload during shutdown returned %v, want ErrPluginsShutDown", installer.reloadErr)
+		}
+		if list := *client.llmPlugins.Load(); len(list) != 0 {
+			t.Errorf("LLM pipeline after shutdown = %v, want it empty", list)
+		}
+		if a, b := first.Load(), late.Load(); a != 1 || b != 0 {
+			t.Errorf("cleanups = %d for the configured plugin and %d for the refused one, want 1 and 0", a, b)
+		}
+	})
+	t.Run("shutdown runs twice", func(t *testing.T) {
+		var cleanups atomic.Int32
+		client, err := Init(context.Background(), schemas.BifrostConfig{
+			Account:    NewMockAccount(),
+			Logger:     NewNoOpLogger(),
+			LLMPlugins: []schemas.LLMPlugin{&kindsPlugin{name: "once", kinds: llm, cleanups: &cleanups}},
+		})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		client.Shutdown()
+		client.Shutdown()
+		if got := cleanups.Load(); got != 1 {
+			t.Errorf("cleaned up %d times over two shutdowns, want 1", got)
+		}
+	})
+}
+
+// httpKindsPlugin is a kindsPlugin that also has the HTTP transport hooks.
+type httpKindsPlugin struct{ *kindsPlugin }
+
+func (p httpKindsPlugin) HTTPTransportPreAuthHook(*schemas.BifrostContext, *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+func (p httpKindsPlugin) HTTPTransportPreHook(*schemas.BifrostContext, *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+func (p httpKindsPlugin) HTTPTransportPostHook(*schemas.BifrostContext, *schemas.HTTPRequest, *schemas.HTTPResponse) error {
+	return nil
+}
+func (p httpKindsPlugin) HTTPTransportResponseHeadersHook(*schemas.BifrostContext, *schemas.HTTPRequest, *schemas.HTTPResponseMetadata) error {
+	return nil
+}
+func (p httpKindsPlugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	return chunk, nil
+}
+
+// TestAPluginReloadedIntoNoPipelineIsCleanedUpOnce pins who cleans an instance a reload leaves in
+// no pipeline. An installed instance reloaded with no kind has nothing else serving it, so the
+// client cleans it once: at shutdown, or as soon as it is removed or replaced by name. An
+// instance no pipeline ever held, or one reloaded with only kinds that run outside the client's
+// pipelines, is cleaned by whoever serves it, and the client never does.
+func TestAPluginReloadedIntoNoPipelineIsCleanedUpOnce(t *testing.T) {
+	llm := []schemas.PluginType{schemas.PluginTypeLLM}
+	start := func(t *testing.T, plugin schemas.BasePlugin) *Bifrost {
+		t.Helper()
+		client, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if err := client.ReloadPlugin(plugin, llm); err != nil {
+			t.Fatalf("ReloadPlugin: %v", err)
+		}
+		return client
+	}
+	t.Run("the installed instance, then shutdown", func(t *testing.T) {
+		var cleanups atomic.Int32
+		plugin := &kindsPlugin{name: "p", kinds: llm, cleanups: &cleanups}
+		client := start(t, plugin)
+		if err := client.ReloadPlugin(plugin, nil); err != nil {
+			t.Fatalf("ReloadPlugin with no kinds: %v", err)
+		}
+		if list := *client.llmPlugins.Load(); len(list) != 0 {
+			t.Fatalf("LLM pipeline = %v, want it empty", list)
+		}
+		client.Shutdown()
+		if got := cleanups.Load(); got != 1 {
+			t.Errorf("cleaned up %d times at shutdown, want 1", got)
+		}
+	})
+	t.Run("the installed instance, then removed", func(t *testing.T) {
+		var cleanups atomic.Int32
+		plugin := &kindsPlugin{name: "p", kinds: llm, cleanups: &cleanups}
+		client := start(t, plugin)
+		if err := client.ReloadPlugin(plugin, nil); err != nil {
+			t.Fatalf("ReloadPlugin with no kinds: %v", err)
+		}
+		if err := client.RemovePlugin("p", llm); err != nil {
+			t.Fatalf("RemovePlugin: %v", err)
+		}
+		if got := cleanups.Load(); got != 1 {
+			t.Errorf("cleaned up %d times when removed, want 1", got)
+		}
+		client.Shutdown()
+		if got := cleanups.Load(); got != 1 {
+			t.Errorf("cleaned up %d times after shutdown, want 1", got)
+		}
+	})
+	t.Run("the installed instance, then installed again", func(t *testing.T) {
+		var cleanups atomic.Int32
+		plugin := &kindsPlugin{name: "p", kinds: llm, cleanups: &cleanups}
+		client := start(t, plugin)
+		if err := client.ReloadPlugin(plugin, nil); err != nil {
+			t.Fatalf("ReloadPlugin with no kinds: %v", err)
+		}
+		if err := client.ReloadPlugin(plugin, llm); err != nil {
+			t.Fatalf("ReloadPlugin back into the LLM pipeline: %v", err)
+		}
+		if got := cleanups.Load(); got != 0 {
+			t.Fatalf("an instance back in a pipeline was cleaned up %d times, want 0", got)
+		}
+		client.Shutdown()
+		if got := cleanups.Load(); got != 1 {
+			t.Errorf("cleaned up %d times at shutdown, want 1", got)
+		}
+	})
+	t.Run("a new instance no pipeline ever held", func(t *testing.T) {
+		var oldCleanups, newCleanups atomic.Int32
+		client := start(t, &kindsPlugin{name: "p", kinds: llm, cleanups: &oldCleanups})
+		if err := client.ReloadPlugin(&kindsPlugin{name: "p", kinds: llm, cleanups: &newCleanups}, nil); err != nil {
+			t.Fatalf("ReloadPlugin with no kinds: %v", err)
+		}
+		if a, b := oldCleanups.Load(), newCleanups.Load(); a != 1 || b != 0 {
+			t.Fatalf("after the reload the replaced instance was cleaned up %d times and the new one %d, want 1 and 0", a, b)
+		}
+		client.Shutdown()
+		if a, b := oldCleanups.Load(), newCleanups.Load(); a != 1 || b != 0 {
+			t.Errorf("after shutdown the replaced instance was cleaned up %d times and the new one, which no pipeline ever held, %d, want 1 and 0", a, b)
+		}
+	})
+	t.Run("only a kind served outside the pipelines", func(t *testing.T) {
+		var cleanups atomic.Int32
+		httpOnly := []schemas.PluginType{schemas.PluginTypeHTTP}
+		plugin := httpKindsPlugin{&kindsPlugin{name: "p", kinds: []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeHTTP}, cleanups: &cleanups}}
+		client := start(t, plugin)
+		if err := client.ReloadPlugin(plugin, httpOnly); err != nil {
+			t.Fatalf("ReloadPlugin with only the HTTP kind: %v", err)
+		}
+		client.Shutdown()
+		if got := cleanups.Load(); got != 0 {
+			t.Errorf("an instance its HTTP owner still serves was cleaned up %d times by the client, want 0", got)
+		}
+	})
+}
+
+// TestAConfiguredPluginInNoPipelineStopsBeingTheClientsOnceSomethingServesIt pins that a plugin
+// Init admitted to no pipeline is the client's to clean up only while nothing serves it: a reload
+// that names a kind served outside the pipelines hands its cleanup to that kind's owner, also
+// after a pipeline held it in between, and one that leaves it with no kind keeps it the client's.
+func TestAConfiguredPluginInNoPipelineStopsBeingTheClientsOnceSomethingServesIt(t *testing.T) {
+	mcp := []schemas.PluginType{schemas.PluginTypeMCP}
+	httpOnly := []schemas.PluginType{schemas.PluginTypeHTTP}
+	for _, tc := range []struct {
+		name    string
+		reloads [][]schemas.PluginType
+		want    int32
+	}{
+		{"never reloaded", nil, 1},
+		{"reloaded with no kind", [][]schemas.PluginType{nil}, 1},
+		{"reloaded into a pipeline", [][]schemas.PluginType{mcp}, 1},
+		{"reloaded into a pipeline, then with no kind", [][]schemas.PluginType{mcp, nil}, 1},
+		{"reloaded with only a kind served outside the pipelines", [][]schemas.PluginType{httpOnly}, 0},
+		{"reloaded into a pipeline, then with only a kind served outside", [][]schemas.PluginType{mcp, httpOnly}, 0},
+		{"reloaded with a kind served outside, then with no kind", [][]schemas.PluginType{httpOnly, nil}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cleanups atomic.Int32
+			plugin := httpKindsPlugin{&kindsPlugin{name: "p", kinds: []schemas.PluginType{schemas.PluginTypeMCP, schemas.PluginTypeHTTP}, cleanups: &cleanups}}
+			// Configured as an LLM plugin, a kind it declines, so no pipeline admits it.
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{plugin}})
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			for _, kinds := range tc.reloads {
+				if err := client.ReloadPlugin(plugin, kinds); err != nil {
+					t.Fatalf("ReloadPlugin(%v): %v", kinds, err)
+				}
+			}
+			if got := cleanups.Load(); got != 0 {
+				t.Fatalf("cleaned up %d times before shutdown, want 0", got)
+			}
+			client.Shutdown()
+			if got := cleanups.Load(); got != tc.want {
+				t.Errorf("cleaned up %d times by the client at shutdown, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// everyPipelinePlugin has the hook methods of every kind the client keeps a pipeline for.
+type everyPipelinePlugin struct{ *kindsPlugin }
+
+func (p everyPipelinePlugin) PreA2AHook(_ *schemas.BifrostContext, req *schemas.BifrostA2ARequest) (*schemas.BifrostA2ARequest, *schemas.A2APluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p everyPipelinePlugin) PostA2AHook(_ *schemas.BifrostContext, resp *schemas.BifrostA2AResponse, err *schemas.BifrostError) (*schemas.BifrostA2AResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+func (p everyPipelinePlugin) PreRelayHook(_ *schemas.BifrostContext, req *schemas.BifrostRelayRequest) (*schemas.BifrostRelayRequest, *schemas.RelayPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p everyPipelinePlugin) PostRelayHook(_ *schemas.BifrostContext, resp *schemas.BifrostRelayResponse, err *schemas.BifrostError) (*schemas.BifrostRelayResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestEveryInstanceOfANameThatLeavesAPipelineIsCleanedUpOnce(t *testing.T) {
+	// seed puts two distinct instances of one name in one kind's pipeline, as a configured list
+	// naming both does.
+	seed := map[schemas.PluginType]func(b *Bifrost, first, second everyPipelinePlugin){
+		schemas.PluginTypeLLM: func(b *Bifrost, first, second everyPipelinePlugin) {
+			b.llmPlugins.Store(&[]schemas.LLMPlugin{first, second})
+		},
+		schemas.PluginTypeMCP: func(b *Bifrost, first, second everyPipelinePlugin) {
+			b.mcpPlugins.Store(&[]schemas.MCPPlugin{first, second})
+		},
+		schemas.PluginTypeA2A: func(b *Bifrost, first, second everyPipelinePlugin) {
+			b.a2aPlugins.Store(&[]schemas.A2APlugin{first, second})
+		},
+		schemas.PluginTypeRelay: func(b *Bifrost, first, second everyPipelinePlugin) {
+			b.relayPlugins.Store(&[]schemas.RelayPlugin{first, second})
+		},
+	}
+	for _, kind := range pipelinePluginTypes {
+		if seed[kind] == nil {
+			t.Errorf("no case for the %s pipeline", kind)
+		}
+	}
+	leave := map[string]func(b *Bifrost, kind schemas.PluginType) error{
+		"removed": func(b *Bifrost, kind schemas.PluginType) error {
+			return b.RemovePlugin("scripted", []schemas.PluginType{kind})
+		},
+		"reloaded without the kind": func(b *Bifrost, kind schemas.PluginType) error {
+			other := schemas.PluginTypeLLM
+			if kind == other {
+				other = schemas.PluginTypeMCP
+			}
+			var cleanups atomic.Int32
+			next := everyPipelinePlugin{&kindsPlugin{name: "scripted", kinds: []schemas.PluginType{other}, cleanups: &cleanups}}
+			return b.ReloadPlugin(next, []schemas.PluginType{other})
+		},
+	}
+	for kind, put := range seed {
+		for how, run := range leave {
+			t.Run(string(kind)+" "+how, func(t *testing.T) {
+				bifrost := newReloadTestBifrost()
+				var firstCleanups, secondCleanups atomic.Int32
+				first := everyPipelinePlugin{&kindsPlugin{name: "scripted", kinds: pipelinePluginTypes, cleanups: &firstCleanups}}
+				second := everyPipelinePlugin{&kindsPlugin{name: "scripted", kinds: pipelinePluginTypes, cleanups: &secondCleanups}}
+				put(bifrost, first, second)
+				if err := run(bifrost, kind); err != nil {
+					t.Fatalf("%s: %v", how, err)
+				}
+				if bifrost.pluginInstalled(first) || bifrost.pluginInstalled(second) {
+					t.Fatal("an instance of the name is still in a pipeline")
+				}
+				if got := firstCleanups.Load(); got != 1 {
+					t.Errorf("the first instance was cleaned up %d times, want 1", got)
+				}
+				if got := secondCleanups.Load(); got != 1 {
+					t.Errorf("the second instance was cleaned up %d times, want 1", got)
+				}
+				// Shutdown finds nothing left to clean.
+				for _, p := range bifrost.claimPluginsForShutdown() {
+					if schemas.SamePluginInstance(p, first) || schemas.SamePluginInstance(p, second) {
+						t.Error("shutdown still holds an instance that already left its pipeline")
+					}
+				}
+			})
+		}
 	}
 }
