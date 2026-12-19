@@ -236,16 +236,11 @@ export interface ClientApp {
 	icon?: string;
 }
 
-// userAgentAppMatchers maps User-Agent substrings to a client app. The DB stores
-// the raw User-Agent verbatim and this is the single place the UI maps it to an
-// app for the logs table, the "App" filter, and metrics breakdowns.
-//
-// Matching is case-insensitive substring matching against the lowercased UA, and
-// is evaluated top-to-bottom: list more specific identifiers first (e.g. a Roo
-// fork "kilo" before "roo", "roo" before its "cline" ancestor). Versions change
-// every release, so never match on an exact string. Identifiers are best-effort
-// and meant to be extended as new clients appear.
-const userAgentAppMatchers: { identifiers: string[]; app: ClientApp }[] = [
+// Identifiers resolve stored app keys and normally match substrings in raw User-Agents.
+// A versioned prefix requires the product name and slash at the start of the header.
+// List more specific identifiers before their ancestors (e.g. "kilo" before "roo").
+const userAgentAppMatchers: { identifiers: string[]; versionedPrefix?: boolean; app: ClientApp }[] = [
+	{ identifiers: ["zed"], versionedPrefix: true, app: { name: "Zed", icon: withBasePath("/images/zed.svg") } },
 	{ identifiers: ["bifrost-warp"], app: { name: "Warp", icon: withBasePath("/images/warp.svg") } },
 	{ identifiers: ["chatgpt-web"], app: { name: "ChatGPT Web", icon: withBasePath("/images/openai.png") } },
 	{ identifiers: ["claude-chat-web", "claude-web"], app: { name: "Claude Chat Web", icon: withBasePath("/images/claude-desktop.png") } },
@@ -289,12 +284,12 @@ export const mapAppToClientApp = (app?: string | null): ClientApp => {
 // Returns { name: "Unknown" } for an empty/absent UA and { name: "Other" } for a
 // UA that matches no known client (so it can still be grouped and filtered).
 export const mapUserAgentToApp = (userAgent?: string | null): ClientApp => {
-	if (!userAgent || userAgent.trim() === "") {
+	const ua = userAgent?.trim().toLowerCase();
+	if (!ua) {
 		return { name: "Unknown" };
 	}
-	const ua = userAgent.toLowerCase();
 	for (const matcher of userAgentAppMatchers) {
-		if (matcher.identifiers.some((id) => ua.includes(id))) {
+		if (matcher.identifiers.some((id) => (matcher.versionedPrefix ? ua.startsWith(`${id}/`) : ua.includes(id)))) {
 			return matcher.app;
 		}
 	}
