@@ -1,5 +1,5 @@
 import type { RelayLogFilters, RelayLogPagination } from "@/lib/types/relays";
-import { getPeriodTimezone } from "@/lib/utils/timeRange";
+import { chartTimezone } from "@/lib/utils/bucketTime";
 
 /** Filters sent as repeated query params, one value each. */
 export const RELAY_LOG_MULTI_FILTER_KEYS = [
@@ -55,12 +55,12 @@ export function buildRelayLogQuery(filters: RelayLogFilters, pagination?: RelayL
 		// The server resolves the period, as it does for the LLM logs, so every poll is a fresh
 		// rolling window and the day periods follow the browser's timezone.
 		params.set("period", filters.period);
-		const timezone = getPeriodTimezone(filters.period);
-		if (timezone) params.set("timezone", timezone);
 	} else if (filters.start_time && filters.end_time) {
 		params.set("start_time", filters.start_time);
 		params.set("end_time", filters.end_time);
 	}
+	// Calendar periods start, and histogram days split, at midnight in the zone the charts label.
+	params.set("timezone", filters.timezone || chartTimezone());
 	return params.toString();
 }
 

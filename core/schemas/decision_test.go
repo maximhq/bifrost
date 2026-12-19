@@ -210,9 +210,8 @@ func TestDecisionInputMessagesKeepOpenAIFields(t *testing.T) {
 
 // TestDecisionInputFileParts pins the input_file part: its bytes read from
 // base64 data into the same field an asset's do, its url and mime_type are
-// kept and written back, and url and mime_type sent on any other part are
-// dropped as they were before input_file existed, so providers that forward
-// parts as they are never see them. A bad data value fails with its reason.
+// kept and written back. Images can also carry a MIME type. A bad data
+// value fails with its reason.
 func TestDecisionInputFileParts(t *testing.T) {
 	body := `[{"role":"user","content":[
 		{"type":"input_text","text":"Inspect the evidence.","url":"https://example.com/x","mime_type":"text/plain"},
@@ -226,7 +225,7 @@ func TestDecisionInputFileParts(t *testing.T) {
 	parts := input.Messages[0].Content.Parts
 	assert.Nil(t, parts[0].URL, "url belongs to input_file only")
 	assert.Nil(t, parts[0].MimeType)
-	assert.Nil(t, parts[1].MimeType)
+	assert.Equal(t, new("image/png"), parts[1].MimeType)
 	assert.Equal(t, "%PDF-1.7\n", string(parts[2].Data.File), "data is base64 on the wire")
 	assert.Equal(t, "application/pdf", *parts[2].MimeType)
 	assert.Equal(t, "https://example.com/call.mp3", *parts[3].URL)
@@ -242,6 +241,29 @@ func TestDecisionInputFileParts(t *testing.T) {
 	var bad DecisionInput
 	err = Unmarshal([]byte(`[{"role":"user","content":[{"type":"input_file","data":"data:application/pdf;base64,JVBERg==","mime_type":"application/pdf"}]}]`), &bad)
 	assert.ErrorContains(t, err, "not a data URL", "the reason reaches the caller")
+}
+
+func TestDecisionMediaProcessing(t *testing.T) {
+	var input DecisionInput
+	require.NoError(t, Unmarshal([]byte(`[{"role":"user","content":[
+		{"type":"input_text","text":"check","processing":{"type":"static"},"channels":2,"video_name":"clip"},
+		{"type":"input_file","mime_type":"video/mp4","url":"https://example.org/clip","processing":"agentic"},
+		{"type":"input_file","mime_type":"application/pdf","url":"https://example.org/form","processing":{"page_options":{"start_page":1}}}
+	]}]`), &input))
+	parts := input.Messages[0].Content.Parts
+	require.Len(t, parts, 3)
+	assert.Nil(t, parts[0].Processing)
+	assert.Nil(t, parts[0].Channels)
+	assert.Nil(t, parts[0].VideoName)
+	require.NotNil(t, parts[1].Processing)
+	assert.Equal(t, "agentic", parts[1].Processing.Type)
+	require.NotNil(t, parts[2].Processing)
+	assert.Equal(t, &DecisionPageOptions{StartPage: new(1)}, parts[2].Processing.PageOptions)
+	raw, err := Marshal(input)
+	require.NoError(t, err)
+	var roundtrip DecisionInput
+	require.NoError(t, Unmarshal(raw, &roundtrip))
+	assert.Equal(t, input, roundtrip)
 }
 
 // TestDecisionInputPartValidateFile pins the input_file rules every provider

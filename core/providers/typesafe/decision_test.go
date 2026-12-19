@@ -85,6 +85,24 @@ func answerValue(answer schemas.DecisionAnswer) interface{} {
 	return nil
 }
 
+func TestTypesafeDecisionOmitsAnnotations(t *testing.T) {
+	req := decisionRequest(t, "ok", map[string]TypesafeQuestion{"q": {Type: TypesafeQuestionTypeNoul, Instructions: "Is this an invoice?"}})
+	if err := schemas.Unmarshal([]byte(`[{"role":"user","content":[{"type":"input_text","text":"ok","annotations":[{"type":"url_citation","url":"https://example.org"}]}]}]`), &req.Input); err != nil {
+		t.Fatal(err)
+	}
+	native, err := ToTypesafeDecisionRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := schemas.Marshal(native.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "annotations") || !strings.Contains(string(raw), `"text":"ok"`) {
+		t.Fatalf("unexpected state: %s", raw)
+	}
+}
+
 func TestToTypesafeDecisionRequestMixedKinds(t *testing.T) {
 	req := decisionRequest(t, "the user asked for a refund", map[string]TypesafeQuestion{
 		"is_angry": {
@@ -2388,6 +2406,27 @@ func TestTypesafeMultipartBodyPartNames(t *testing.T) {
 		file, err := reader.NextPart()
 		if err != nil || file.FormName() != name {
 			t.Errorf("part name = %q (%v), want %q", file.FormName(), err, name)
+		}
+	}
+}
+
+// BenchmarkToTypesafeDecisionRequestText measures the common path without media options.
+func BenchmarkToTypesafeDecisionRequestText(b *testing.B) {
+	req := &schemas.BifrostDecisionRequest{
+		Questions: []schemas.DecisionQuestion{{Name: schemas.Ptr("q"), Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Is this a refund?")}},
+	}
+	for range 32 {
+		req.Input.Messages = append(req.Input.Messages, schemas.DecisionInputMessage{
+			Role: "user",
+			Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+				{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Refund requested")},
+			}},
+		})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ToTypesafeDecisionRequest(req); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
