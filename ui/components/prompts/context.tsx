@@ -4,6 +4,7 @@ import {
 	Message,
 	MessageRole,
 	MessageType,
+	type ResponsesOutputItem,
 	type SerializedMessage,
 	type ToolCall,
 	type VariableMap,
@@ -45,6 +46,7 @@ interface PromptContextValue {
 	promptsError: unknown;
 	isLoadingPlayground: boolean;
 	isStreaming: boolean;
+	streamingItems: ResponsesOutputItem[] | null;
 
 	// URL state
 	selectedPromptId: string | null;
@@ -180,7 +182,8 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 	const [model, setModel] = useState("");
 	const [modelParams, setModelParams] = useState<ModelParams>({ stream: true });
 	const [apiKeyId, setApiKeyId] = useState("__auto__");
-	const [isStreaming, setIsStreaming] = useState(false);
+	// Keep unfinished output out of the saved message and follow-up requests if the run is stopped.
+	const [streamingItems, setStreamingItems] = useState<ResponsesOutputItem[] | null>(null);
 	const activeRunRef = useRef<symbol | null>(null);
 	const abortRef = useRef<AbortController | null>(null);
 	const [variables, setVariables] = useState<VariableMap>({});
@@ -499,7 +502,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			abortRef.current = abortController;
 			const isActive = () => activeRunRef.current === runToken;
 
-			setIsStreaming(true);
+			setStreamingItems([]);
 			await executePrompt(
 				messages,
 				pendingMessage,
@@ -508,6 +511,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 					onStreamingStart: (allMessages, placeholder) => {
 						if (!isActive()) return;
 						setMessages([...allMessages, placeholder]);
+					},
+					onStreamUpdate: ({ output }) => {
+						if (isActive() && output) setStreamingItems(output);
 					},
 					onStreamChunk: (content) => {
 						if (!isActive()) return;
@@ -537,7 +543,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 					},
 					onFinally: () => {
 						if (!isActive()) return;
-						setIsStreaming(false);
+						setStreamingItems(null);
 					},
 				},
 				abortController.signal,
@@ -569,7 +575,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			setMessages(newMessages);
 
 			// Execute with the updated messages
-			setIsStreaming(true);
+			setStreamingItems([]);
 			await executePrompt(
 				newMessages,
 				undefined,
@@ -578,6 +584,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 					onStreamingStart: (allMessages, placeholder) => {
 						if (!isActive()) return;
 						setMessages([...allMessages, placeholder]);
+					},
+					onStreamUpdate: ({ output }) => {
+						if (isActive() && output) setStreamingItems(output);
 					},
 					onStreamChunk: (content) => {
 						if (!isActive()) return;
@@ -607,7 +616,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 					},
 					onFinally: () => {
 						if (!isActive()) return;
-						setIsStreaming(false);
+						setStreamingItems(null);
 					},
 				},
 				abortController.signal,
@@ -660,7 +669,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 			}
 			setMessages(newMessages);
 
-			setIsStreaming(true);
+			setStreamingItems([]);
 			await executePrompt(
 				newMessages,
 				undefined,
@@ -669,6 +678,9 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 					onStreamingStart: (allMessages, placeholder) => {
 						if (!isActive()) return;
 						setMessages([...allMessages, placeholder]);
+					},
+					onStreamUpdate: ({ output }) => {
+						if (isActive() && output) setStreamingItems(output);
 					},
 					onStreamChunk: (content) => {
 						if (!isActive()) return;
@@ -698,7 +710,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 					},
 					onFinally: () => {
 						if (!isActive()) return;
-						setIsStreaming(false);
+						setStreamingItems(null);
 					},
 				},
 				abortController.signal,
@@ -758,7 +770,7 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 		abortRef.current?.abort();
 		abortRef.current = null;
 		activeRunRef.current = null;
-		setIsStreaming(false);
+		setStreamingItems(null);
 	}, []);
 
 	const fetchToolResult = useCallback(
@@ -780,7 +792,8 @@ export function PromptProvider({ children }: { children: ReactNode }) {
 		foldersError,
 		promptsError,
 		isLoadingPlayground,
-		isStreaming,
+		isStreaming: streamingItems !== null,
+		streamingItems,
 		selectedPromptId,
 		selectedSessionId,
 		selectedVersionId,

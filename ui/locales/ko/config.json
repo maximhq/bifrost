@@ -913,6 +913,23 @@
 		"itemCount_other": "{{count}}개 항목"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "추론",
+			"encrypted": "제공자가 암호화된 추론만 반환하여 표시할 텍스트가 없습니다.",
+			"effort": "추론 강도",
+			"summary": "요약",
+			"default": "기본값",
+			"none": "없음",
+			"minimal": "최소",
+			"low": "낮음",
+			"medium": "중간",
+			"high": "높음",
+			"xhigh": "매우 높음",
+			"max": "최대",
+			"auto": "자동",
+			"concise": "간결하게",
+			"detailed": "자세히"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} 입력 토큰",
 			"estimate_other": "≈ {{value}} 입력 토큰",

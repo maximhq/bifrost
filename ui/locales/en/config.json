@@ -914,6 +914,23 @@
 		"itemCount_other": "{{count}} items"
 	},
 	"promptRepo": {
+		"reasoning": {
+			"title": "Reasoning",
+			"encrypted": "The provider returned encrypted reasoning without readable text.",
+			"effort": "Effort",
+			"summary": "Summary",
+			"default": "Default",
+			"none": "None",
+			"minimal": "Minimal",
+			"low": "Low",
+			"medium": "Medium",
+			"high": "High",
+			"xhigh": "Extra high",
+			"max": "Maximum",
+			"auto": "Automatic",
+			"concise": "Concise",
+			"detailed": "Detailed"
+		},
 		"tokenCount": {
 			"estimate": "≈ {{value}} input token",
 			"estimate_other": "≈ {{value}} input tokens",

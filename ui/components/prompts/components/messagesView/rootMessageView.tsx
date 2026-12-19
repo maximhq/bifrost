@@ -19,6 +19,7 @@ export function MessagesView() {
 		setMessages: onUpdateMessages,
 		setVariables,
 		isStreaming,
+		streamingItems,
 		supportsVision,
 		handleSubmitToolResult,
 		handleExecuteToolCall,
@@ -132,6 +133,7 @@ export function MessagesView() {
 								message={msg}
 								disabled={isStreaming}
 								isStreaming={isStreamingMsg}
+								streamingItems={isStreamingMsg ? streamingItems : null}
 								onChange={(s) => handleMessageChange(index, s)}
 								onRemove={canRemove ? () => handleRemoveMessage(index) : undefined}
 							/>
@@ -167,6 +169,7 @@ export function MessagesView() {
 								message={msg}
 								disabled={isStreaming}
 								isStreaming={isStreamingMsg}
+								streamingItems={isStreamingMsg ? streamingItems : null}
 								onChange={(s) => handleMessageChange(index, s)}
 								onRemove={canRemove ? () => handleRemoveMessage(index) : undefined}
 							/>
