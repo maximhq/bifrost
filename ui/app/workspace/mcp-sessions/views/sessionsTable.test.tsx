@@ -13,6 +13,11 @@ vi.mock("@/lib/store", () => ({
 
 vi.mock("@/components/pageTitle", () => ({ default: () => null }));
 
+vi.mock("@enterprise/lib", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@enterprise/lib")>()),
+	useRbac: () => true,
+}));
+
 function renderTable({
 	sessions = [],
 	isFetching = false,
