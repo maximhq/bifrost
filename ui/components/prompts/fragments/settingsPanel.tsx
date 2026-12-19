@@ -20,6 +20,7 @@ import { PromptDeploymentsAccordionItem } from "@enterprise/components/prompt-de
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ApiKeySelectorView } from "../components/apiKeySelectorView";
+import { OutputFormat } from "../components/outputFormat";
 import { VariablesTableView } from "../components/variablesTableView";
 import { usePromptContext } from "../context";
 
@@ -289,7 +290,13 @@ export function SettingsPanel() {
 									<>
 										<Separator />
 										<div className="flex flex-col gap-4">
-											<ModelParameters model={model} config={modelParams} onChange={handleModelParamsChange} hideFields={["promptTools"]} />
+											<OutputFormat />
+											<ModelParameters
+												model={model}
+												config={modelParams}
+												onChange={handleModelParamsChange}
+												hideFields={["promptTools", "response_format"]}
+											/>
 										</div>
 									</>
 								)}

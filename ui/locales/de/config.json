@@ -914,6 +914,17 @@
 		"itemCount_other": "{{count}} Elemente"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "Ausgabeformat",
+			"text": "Text",
+			"json_object": "JSON-Objekt",
+			"json_schema": "JSON-Schema",
+			"strict": "Strikt",
+			"invalidName": "Verwenden Sie 1–64 Zeichen aus A–Z, a–z, 0–9, _ oder -.",
+			"invalidJson": "Geben Sie gültiges JSON ein.",
+			"invalidRoot": "Die Schemawurzel muss ein Objekt sein.",
+			"warning": "Die Antwort ist kein gültiges JSON."
+		},
 		"loadFailed": "Prompt-Repository konnte nicht geladen werden",
 		"noPromptSelected": "Kein Prompt ausgewählt",
 		"selectOrCreate": "Wähle einen Prompt aus der Seitenleiste oder",

@@ -913,6 +913,17 @@
 		"itemCount_other": "{{count}} 件"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "出力形式",
+			"text": "テキスト",
+			"json_object": "JSON オブジェクト",
+			"json_schema": "JSON スキーマ",
+			"strict": "厳密モード",
+			"invalidName": "A–Z、a–z、0–9、_、- を使って 1～64 文字で入力してください。",
+			"invalidJson": "有効な JSON を入力してください。",
+			"invalidRoot": "スキーマのルートはオブジェクトである必要があります。",
+			"warning": "応答が有効な JSON ではありません。"
+		},
 		"loadFailed": "プロンプトリポジトリの読み込みに失敗しました",
 		"noPromptSelected": "プロンプトが選択されていません",
 		"selectOrCreate": "サイドバーからプロンプトを選ぶか",

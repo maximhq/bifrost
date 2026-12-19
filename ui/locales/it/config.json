@@ -914,6 +914,17 @@
 		"itemCount_other": "{{count}} elementi"
 	},
 	"promptRepo": {
+		"structuredOutput": {
+			"label": "Formato di output",
+			"text": "Testo",
+			"json_object": "Oggetto JSON",
+			"json_schema": "Schema JSON",
+			"strict": "Rigoroso",
+			"invalidName": "Usa da 1 a 64 caratteri tra A–Z, a–z, 0–9, _ o -.",
+			"invalidJson": "Inserisci JSON valido.",
+			"invalidRoot": "La radice dello schema deve essere un oggetto.",
+			"warning": "La risposta non è JSON valido."
+		},
 		"loadFailed": "Impossibile caricare il repository dei prompt",
 		"noPromptSelected": "Nessun prompt selezionato",
 		"selectOrCreate": "Seleziona un prompt dalla barra laterale o",

@@ -19,9 +19,12 @@ export function toResponsesParams(params: ModelParams): Record<string, unknown> 
 	body.store = false;
 	const maxTokens = max_completion_tokens ?? max_tokens;
 	if (maxTokens != null) body.max_output_tokens = maxTokens;
-	if (response_format || verbosity != null) {
+	const schemaName = response_format?.json_schema?.name;
+	const hasFormat =
+		response_format && (response_format.type !== "json_schema" || (typeof schemaName === "string" && schemaName.trim().length > 0));
+	if (hasFormat || verbosity != null) {
 		body.text = { ...body.text };
-		if (response_format) {
+		if (hasFormat) {
 			body.text.format =
 				response_format.type === "json_schema" ? { ...response_format.json_schema, type: "json_schema" } : { type: response_format.type };
 		}
