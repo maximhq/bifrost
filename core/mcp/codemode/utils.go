@@ -194,11 +194,11 @@ func structuredMediaPlaceholders(result *mcp.CallToolResult, valueLimit int) ([]
 			continue
 		}
 		if len(names) >= valueLimit/128 || len(kind) > valueLimit-size {
-			return nil, fmt.Errorf("code mode tool result exceeds size limit")
+			return nil, ErrToolResultLimit
 		}
 		name := schemas.MediaPlaceholder(kind, len(data))
 		if len(name) > valueLimit-size {
-			return nil, fmt.Errorf("code mode tool result exceeds size limit")
+			return nil, ErrToolResultLimit
 		}
 		size += len(name)
 		names = append(names, name)
@@ -232,12 +232,12 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 			return "", err
 		}
 		if len(encoded) > valueLimit {
-			return "", fmt.Errorf("code mode tool result exceeds size limit")
+			return "", ErrToolResultLimit
 		}
 		return string(encoded), nil
 	}
 	if len(toolResponse.Content) > valueLimit/128 {
-		return "", fmt.Errorf("code mode tool result exceeds size limit")
+		return "", ErrToolResultLimit
 	}
 	blocks := make([]string, 0, len(toolResponse.Content))
 	size := 0
@@ -252,7 +252,7 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 		case mcp.ImageContent, mcp.AudioContent:
 			kind, data := mediaKind(contentBlock)
 			if len(kind) > valueLimit-size {
-				return "", fmt.Errorf("code mode tool result exceeds size limit")
+				return "", ErrToolResultLimit
 			}
 			parts = []string{schemas.MediaPlaceholder(kind, len(data))}
 		case mcp.EmbeddedResource:
@@ -268,17 +268,17 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 			}
 			for _, value := range []string{content.Type, content.URI, content.Name, content.Description, content.MIMEType} {
 				if !check(value) {
-					return "", fmt.Errorf("code mode tool result exceeds size limit")
+					return "", ErrToolResultLimit
 				}
 			}
 			if content.Annotations != nil {
 				if len(content.Annotations.Audience) > remaining/32 {
-					return "", fmt.Errorf("code mode tool result exceeds size limit")
+					return "", ErrToolResultLimit
 				}
 				remaining -= len(content.Annotations.Audience) * 32
 				for _, role := range content.Annotations.Audience {
 					if !check(string(role)) {
-						return "", fmt.Errorf("code mode tool result exceeds size limit")
+						return "", ErrToolResultLimit
 					}
 				}
 			}
@@ -295,7 +295,7 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 		}
 		for _, part := range parts {
 			if len(part) > valueLimit-size {
-				return "", fmt.Errorf("code mode tool result exceeds size limit")
+				return "", ErrToolResultLimit
 			}
 			size += len(part)
 		}

@@ -34,6 +34,48 @@
 			throw new Error("bootstrap: global " + String(left[i]) + " survived");
 		}
 	}
+	// Captured now, before any script code runs: install is called after the script's wrapper
+	// program ran, when Object, JSON and every prototype may have been replaced. It calls only
+	// these bindings, and builds descriptors and objects with no prototype, so nothing a script
+	// put on a prototype is read.
+	const defineProperty = Object.defineProperty;
+	const freeze = Object.freeze;
+	const create = Object.create;
+	const parse = JSON.parse;
+	const constant = function (value) {
+		const descriptor = create(null);
+		descriptor.value = value;
+		descriptor.writable = false;
+		descriptor.enumerable = true;
+		descriptor.configurable = false;
+		return descriptor;
+	};
+	const tool = function (callTool, id) {
+		return freeze(function (argument) {
+			return callTool(id, argument, arguments.length);
+		});
+	};
+	// install binds the servers. plan is JSON text: a list of
+	// {n: server name, g: whether it is also a global, t: [[callable name, tool id], ...]}.
+	const install = function (callTool, planText) {
+		const plan = parse(planText);
+		const servers = create(null);
+		for (let i = 0; i < plan.length; i++) {
+			const entry = plan[i];
+			const server = create(null);
+			const tools = entry.t;
+			for (let j = 0; j < tools.length; j++) {
+				defineProperty(server, tools[j][0], constant(tool(callTool, tools[j][1])));
+			}
+			freeze(server);
+			defineProperty(servers, entry.n, constant(server));
+			if (entry.g) {
+				defineProperty(g, entry.n, constant(server));
+			}
+		}
+		defineProperty(g, "servers", constant(freeze(servers)));
+	};
+
 	// toJSONText is JSON.stringify in one pass with a replacer that writes a BigInt as its decimal
 	// string, as a Starlark integer beyond int64 is. A BigInt over 4096 bits is refused, as
 	// Starlark refuses it, by throwing bigLimit, which the gateway recognizes by identity and
@@ -73,6 +115,7 @@
 		};
 	})();
 	const intrinsics = Object.create(null);
+	intrinsics.install = install;
 	intrinsics.stringify = toJSONText;
 	intrinsics.bigLimit = bigLimit;
 	intrinsics.slice = slice;

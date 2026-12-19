@@ -29,6 +29,10 @@ const (
 	fixedLocale   = "en-US"               // Date and number formatting never follow the host
 )
 
+// pinnedAllowlist is the bootstrap's allowlist, in its order. The bootstrap reports the list it
+// enforced, and a runtime whose list differs is refused, so the two cannot drift apart.
+const pinnedAllowlist = "undefined,NaN,Infinity,globalThis,Object,Function,Array,String,Number,Boolean,Symbol,BigInt,Error,EvalError,RangeError,ReferenceError,SyntaxError,TypeError,URIError,AggregateError,Math,JSON,Date,RegExp,Map,Set,WeakMap,WeakSet,Proxy,Reflect,Promise,Iterator,parseInt,parseFloat,isNaN,isFinite,encodeURI,encodeURIComponent,decodeURI,decodeURIComponent,ArrayBuffer,DataView,Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float16Array,Float32Array,Float64Array,BigInt64Array,BigUint64Array"
+
 //go:embed bifrost-internal.js
 var bootstrapSource string
 
@@ -47,6 +51,7 @@ type intrinsics struct {
 	excerpt   qjs.Value // (value, limit) => a string conversion of value cut to limit code units
 	protoOf   qjs.Value // Object.getPrototypeOf
 	objProto  qjs.Value // Object.prototype
+	install   qjs.Value // binds the servers (see bifrost-internal.js)
 	allowed   string    // the allowlist the bootstrap enforced, comma separated
 }
 
@@ -113,14 +118,20 @@ func bootstrap(ctx context.Context, rt *qjs.Runtime) (captures intrinsics, err e
 	if captures.objProto, err = captured.Get("objectPrototype"); err != nil {
 		return captures, err
 	}
+	if captures.install, err = captured.Get("install"); err != nil {
+		return captures, err
+	}
 	allowed, err := captured.Get("allowed")
 	if err != nil {
 		return captures, err
 	}
 	captures.allowed = allowed.String()
+	if captures.allowed != pinnedAllowlist {
+		return captures, fmt.Errorf("bootstrap enforced another allowlist: %q", captures.allowed)
+	}
 	// The captures must be the real JSON functions: a round trip proves both work.
 	if !captures.stringify.IsFunction() || !captures.parse.IsFunction() || !captures.protoOf.IsFunction() || !captures.objProto.IsObject() ||
-		!captures.bigLimit.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() {
+		!captures.bigLimit.IsObject() || !captures.slice.IsFunction() || !captures.unitAt.IsFunction() || !captures.install.IsFunction() {
 		return captures, errors.New("bootstrap captured no JSON functions")
 	}
 	parsed, err := captures.parse.CallContext(ctx, `{"a":[1,"x",null]}`)

@@ -332,7 +332,9 @@ func (s *Host) executeCode(ctx *schemas.BifrostContext, code string) Result {
 	result := s.engineFor(config).Run(timeoutCtx, Run{Source: code, Limits: limits, Bindings: bindings, Logger: s.logger, Call: func(callCtx context.Context, call ToolCall) (interface{}, error) {
 		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), call, config, media, func() { failedCalls++ })
 	}})
-	result.FailedToolCalls = failedCalls
+	// An engine whose script can catch a failed call counts the failures it raised; the
+	// host counts the error results it handed over.
+	result.FailedToolCalls += failedCalls
 	if media != nil {
 		result.Media = media.blocks
 		result.DroppedMedia = media.dropped
@@ -664,7 +666,7 @@ func (s *Host) callMCPTool(ctx *schemas.BifrostContext, call ToolCall, config *c
 			for _, block := range message.Output.ResponsesFunctionToolCallOutputBlocks {
 				if block.Text != nil {
 					if len(*block.Text) >= limits.MaxValueBytes-size {
-						return nil, fmt.Errorf("code mode tool result exceeds size limit")
+						return nil, ErrToolResultLimit
 					}
 					size += len(*block.Text) + 1
 				}
@@ -714,7 +716,7 @@ func (s *Host) recoverFailedToolCall(toolCtx context.Context, client *schemas.MC
 // values. MCP transports retain their own wire limits.
 func chargeToolResult(limits schemas.MCPCodeModeLimits, charge Budget, size int) error {
 	if size < 0 || size > limits.MaxValueBytes {
-		return fmt.Errorf("code mode tool result exceeds size limit")
+		return ErrToolResultLimit
 	}
 	if charge != nil {
 		return charge.Charge(size)

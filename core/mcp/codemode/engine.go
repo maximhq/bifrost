@@ -6,6 +6,7 @@ package codemode
 
 import (
 	"context"
+	"errors"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -67,6 +68,14 @@ type JSONTextEngine interface {
 // into the script.
 type ToolCaller func(ctx context.Context, call ToolCall) (interface{}, error)
 
+// ErrToolResultLimit is a nested call's result over max_value_bytes: a budget breach, not a failed call.
+var ErrToolResultLimit = errors.New("code mode tool result exceeds size limit")
+
+// IsToolResultLimit reports whether err is ErrToolResultLimit, also after a plugin pipeline carried it as text.
+func IsToolResultLimit(err error) bool {
+	return err != nil && (errors.Is(err, ErrToolResultLimit) || err.Error() == ErrToolResultLimit.Error())
+}
+
 // ToolError is a nested call that answered with an error result. Engines hand it to the
 // script as a value it can inspect rather than raising it.
 type ToolError struct {
@@ -80,7 +89,7 @@ type Result struct {
 	Logs            []string             `json:"logs"`
 	Errors          *ExecutionError      `json:"errors,omitempty"`
 	Environment     ExecutionEnvironment `json:"environment"`
-	FailedToolCalls int                  `json:"failed_tool_calls,omitempty"` // nested calls that returned an error result
+	FailedToolCalls int                  `json:"failed_tool_calls,omitempty"` // nested calls that failed: the engine's count of the ones it raised plus the host's of error results
 	Media           []mcp.Content        `json:"-"`                           // image/audio blocks from nested results
 	DroppedMedia    int                  `json:"-"`                           // media blocks over the forwarding bounds
 	WithheldMedia   int                  `json:"-"`                           // media blocks the script's view of a result could not name
