@@ -2670,9 +2670,9 @@ func (s *BifrostHTTPServer) stopPlugin(ctx context.Context, displayName string, 
 		if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
 			logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
 		}
-		// The relay sweeper holds the governance reporter, so it restarts without the removed plugin.
+		// Re-wire accounting sweepers so the relay sweeper restarts and the logging plugin's batch reporter is cleared.
 		if s.Ctx != nil && name == s.getGovernancePluginName() {
-			s.startEndpointJobSweeper(s.endpointUsageReporter())
+			s.WireBatchAccountingSweeper()
 		}
 		// Routing's captured request vectors have no owner without it. After the client removal,
 		// whose Cleanup has drained the capture writer, so no queued write recreates a namespace once
