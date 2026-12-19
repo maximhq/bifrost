@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -640,16 +641,34 @@ func TestStarlarkEngineReportsWhetherAResultWasSet(t *testing.T) {
 	}
 }
 
+// warnLogger keeps warn lines.
+type warnLogger struct {
+	schemas.Logger
+	lines []string
+}
+
+// Warn records one warn line.
+func (l *warnLogger) Warn(format string, args ...any) {
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
 // TestStarlarkEngineContainsToolCallerPanics pins the engine's contract that a run never panics
 // into its caller: a tool caller that panics ends the run as the internal error, and a caller
 // that returns still gives the script its value.
 func TestStarlarkEngineContainsToolCallerPanics(t *testing.T) {
 	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
 	bindings := map[string][]string{"srv": {"srv-get"}}
-	run := Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings,
+	logger := &warnLogger{}
+	run := Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings, Logger: logger,
 		Call: func(context.Context, codemode.ToolCall) (interface{}, error) { panic("injected panic") }})
 	if run.HasResult || run.Errors == nil || run.Errors.Message != "code mode internal error" {
 		t.Fatalf("a panicking caller must end the run as the internal error, got %+v", run)
+	}
+	if len(logger.lines) != 1 || !strings.Contains(logger.lines[0], "injected panic") || !strings.Contains(logger.lines[0], "goroutine") {
+		t.Fatalf("the recovered panic must be logged once at warn with its stack, got %q", logger.lines)
+	}
+	if strings.Contains(run.Errors.Message, "injected") || len(run.Logs) != 0 {
+		t.Fatalf("nothing of the panic may reach the script or the reply, got %+v", run)
 	}
 	run = Engine().Run(context.Background(), codemode.Run{Source: "result = srv.get()", Limits: limits, Bindings: bindings,
 		Call: func(context.Context, codemode.ToolCall) (interface{}, error) { return "ok", nil }})
