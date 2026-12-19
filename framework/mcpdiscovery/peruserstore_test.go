@@ -563,6 +563,28 @@ func TestAChangedBindingDropsTheCopiesOfTheContentItLeft(t *testing.T) {
 	assert.Contains(t, store.GetDiscovery(vkContext("vk-1"), notesClient()).Tools, "notes-create_page")
 }
 
+// TestEvictDiscoveriesByMCPClient_LeavesTheClientAsMemoryHoldsIt checks that a client-level eviction
+// reads the client's bindings and not the client: an edit of the client this process has not followed
+// is left to the reload that also applies it to the client's connection.
+func TestEvictDiscoveriesByMCPClient_LeavesTheClientAsMemoryHoldsIt(t *testing.T) {
+	db := newTestDB(t)
+	local, writer := db.process(t), db.process(t)
+	require.NoError(t, writer.DeleteDiscovery(userContext("alice"), notesClient()))
+	require.NoError(t, writer.SetDiscovery(userContext("bob"), notesClient(), notesDiscovery("search")))
+	local.EvictDiscovery(schemas.MCPAuthModeUser, "bob", "client-notes")
+	before, ok := local.live.Collections.MCPClients.Get("client-notes")
+	require.True(t, ok)
+	require.NoError(t, db.store.DB().Model(&tables.TableMCPClient{}).Where("client_id = ?", "client-notes").Update("disabled", true).Error)
+	require.NoError(t, writer.DeleteDiscovery(userContext("bob"), notesClient()))
+
+	local.EvictDiscoveriesByMCPClient("client-notes")
+
+	after, ok := local.live.Collections.MCPClients.Get("client-notes")
+	require.True(t, ok)
+	assert.Same(t, before, after, "the client's record is not read again")
+	assert.Nil(t, local.GetDiscovery(userContext("bob"), notesClient()), "its bindings are")
+}
+
 func TestSetOnDiscoveryWritten_FiresForWritesAndDeletesOnly(t *testing.T) {
 	store := newTestDB(t).process(t)
 	var mu sync.Mutex

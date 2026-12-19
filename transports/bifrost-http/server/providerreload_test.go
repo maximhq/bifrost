@@ -3,17 +3,22 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -265,4 +270,85 @@ func TestProviderUpdateReadsTheProviderOnceAfterItsWrite(t *testing.T) {
 	rec, ok := server.Config.LiveStore.Collections.Providers.Get(string(reloadTestProvider))
 	require.True(t, ok)
 	require.Equal(t, 2, rec.Config.ConcurrencyAndBufferSize.Concurrency, "memory holds the update")
+}
+
+// TestAStatusUpdateServesAnEditItsNodeMissed checks that writing a model discovery status, which
+// re-reads the whole row, also rebuilds a provider whose settings changed in the row and were never
+// followed here: from then on the record shows the edit as followed, so nothing later would. A
+// status that changed alone rebuilds nothing, so it asks the upstream for no models.
+func TestAStatusUpdateServesAnEditItsNodeMissed(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	const provider = schemas.ModelProvider("status-local")
+	key := schemas.Key{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}
+
+	for _, tc := range []struct {
+		name    string
+		keyless bool
+		missed  func(t *testing.T, store configstore.ConfigStore, config configstore.ProviderConfig, url string)
+		rebuilt bool
+	}{
+		{name: "status alone, keyless", keyless: true},
+		{name: "status alone, keyed"},
+		{name: "a missed base URL", keyless: true, rebuilt: true, missed: func(t *testing.T, store configstore.ConfigStore, config configstore.ProviderConfig, url string) {
+			config.NetworkConfig = &schemas.NetworkConfig{BaseURL: url, AllowPrivateNetwork: true}
+			require.NoError(t, store.UpdateProvider(context.Background(), provider, config))
+		}},
+		{name: "a missed key edit", rebuilt: true, missed: func(t *testing.T, store configstore.ConfigStore, _ configstore.ProviderConfig, _ string) {
+			edited := key
+			edited.Models = schemas.WhiteList{"gpt-4o"}
+			require.NoError(t, store.UpdateProviderKey(context.Background(), provider, key.ID, edited))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits [2]atomic.Int64 // chat requests and model lists answered by the old and the new upstream
+			var lists atomic.Int64
+			upstream := func(i int) string {
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet {
+						lists.Add(1)
+						fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}`)
+						return
+					}
+					hits[i].Add(1)
+					fmt.Fprint(w, `{"id":"1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+				}))
+				t.Cleanup(ts.Close)
+				return ts.URL
+			}
+			before, after := upstream(0), upstream(1)
+			config := configstore.ProviderConfig{
+				NetworkConfig:        &schemas.NetworkConfig{BaseURL: before, AllowPrivateNetwork: true},
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: tc.keyless},
+			}
+			keys := map[schemas.ModelProvider][]schemas.Key{}
+			status := schemas.KeyStatus{Provider: provider, Status: schemas.KeyStatusListModelsFailed}
+			if !tc.keyless {
+				keys[provider] = []schemas.Key{key}
+				status.KeyID = key.ID
+			}
+			cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: config}, keys)
+			server := &BifrostHTTPServer{Config: cfg, Client: newProviderClient(t, cfg)}
+			t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+			if tc.missed != nil {
+				tc.missed(t, cfg.ConfigStore, config, after)
+			}
+
+			server.updateKeyStatus(context.Background(), []schemas.KeyStatus{status})
+
+			require.Equal(t, tc.rebuilt, lists.Load() > 0, "a rebuilt provider lists its models again")
+			_, bifrostErr := server.Client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostChatRequest{
+				Provider: provider, Model: "gpt-4o",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			})
+			require.Nil(t, bifrostErr)
+			serving := 0
+			if tc.rebuilt && tc.keyless {
+				serving = 1
+			}
+			require.EqualValues(t, 1, hits[serving].Load(), "the upstream the row names answers")
+		})
+	}
 }
