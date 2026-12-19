@@ -404,7 +404,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			// path, so the client socket is watched here too; the branch above, where a
 			// cancel func already exists, means a watcher is already running.
 			bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(existing)
-			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 		}
@@ -424,7 +424,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(parent)
 		// Cancel the request when the client closes its socket while the handler
 		// is still waiting on core; fasthttp offers no per-request Done (#7035).
-		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 	}

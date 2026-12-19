@@ -2,7 +2,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ResponsesMessage } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { applyRedactionMapping, applyRedactionMappingToValue } from "@/lib/utils/redaction";
-import { extractResponsesItemPayload, summarizeResponsesToolCall } from "@/lib/utils/responsesItems";
+import { extractResponsesItemPayload, responsesAudioSrc, summarizeResponsesToolCall } from "@/lib/utils/responsesItems";
 import type { ParseKeys } from "i18next";
 import { ChevronDown } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -457,6 +457,20 @@ export function ResponsesItemRow({
 							className="mt-2 max-w-full rounded border"
 						/>
 					))}
+			{Array.isArray(msg.content) &&
+				msg.content.map((b, i) => {
+					const src = b ? responsesAudioSrc(b) : undefined;
+					return src ? (
+						<audio
+							key={`audio-${i}`}
+							controls
+							src={src}
+							aria-label={t("logs.detail.attachment")}
+							className="mt-2 w-full"
+							data-testid="responses-item-audio-player"
+						/>
+					) : null;
+				})}
 			{children}
 		</MessageRow>
 	);
