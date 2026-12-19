@@ -29501,6 +29501,18 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 		})
 	}
 
+	for returnURL, want := range map[string]bool{
+		"/workspace/home":         true,
+		"/":                       true,
+		"//evil.test/workspace/":  false, // scheme-relative: another host
+		"/\\evil.test/workspace/": false, // a browser reads the backslash as a slash
+		"https://app.example.com": false,
+		"workspace/home":          false,
+		"":                        false,
+	} {
+		require.Equal(t, want, IsMCPOAuthReturnPath(returnURL), "IsMCPOAuthReturnPath(%q)", returnURL)
+	}
+
 	got, err := ResolveMCPOAuthReturnURL("", nil)
 	require.NoError(t, err, "no return_url keeps the Bifrost page")
 	require.Empty(t, got)
