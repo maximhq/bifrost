@@ -160,6 +160,25 @@ func TestHostCodeModeConfigIsACopy(t *testing.T) {
 	}
 }
 
+// TestPublicCallErrorPassesOnlyTheRunsOwnEnd checks the host's rule for an error that wraps a
+// context's end: while the run's context is live it is a failed call shown only by name, and once
+// that context has ended it is the context's own error, with none of the error's other text.
+func TestPublicCallErrorPassesOnlyTheRunsOwnEnd(t *testing.T) {
+	host := codemode.New(&codemcp.CodeModeConfig{}, nil, starlarkcm.Engine())
+	private := fmt.Errorf("read 10.0.0.7 (/home/ops/secret/x.go:3): %w", context.DeadlineExceeded)
+	live := host.PublicCallErrorForTest(context.Background(), "srv", "srv-do", private)
+	if live == nil || live.Error() != "tool call failed for srv.do" {
+		t.Fatalf("a wrapped deadline while the run is live: %v, want only the failed call", live)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, err := range []error{private, fmt.Errorf("10.0.0.7: %w", context.Canceled)} {
+		if got := host.PublicCallErrorForTest(ended, "srv", "srv-do", err); got != context.Canceled {
+			t.Errorf("%v after the run ended: %#v, want context.Canceled itself", err, got)
+		}
+	}
+}
+
 func TestHandleListToolFilesUsesCanonicalToolIdentifiers(t *testing.T) {
 	mode := starlarkcm.NewStarlarkCodeMode(&codemcp.CodeModeConfig{
 		BindingLevel:         schemas.CodeModeBindingLevelTool,

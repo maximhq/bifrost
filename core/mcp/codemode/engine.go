@@ -103,6 +103,21 @@ func (e *PublicError) Error() string { return e.Message }
 // Unwrap returns the cause.
 func (e *PublicError) Unwrap() error { return e.Cause }
 
+// HostError is a nested call the host could not complete, as every engine receives it: Error is
+// the public reason a model may see, the same in every language (an upstream failure's public
+// reason, or only that the call failed), and Unwrap gives the cause, whose own text goes to the
+// debug log only.
+type HostError struct {
+	Message string
+	Cause   error
+}
+
+// Error returns the public reason.
+func (e *HostError) Error() string { return e.Message }
+
+// Unwrap returns the cause.
+func (e *HostError) Unwrap() error { return e.Cause }
+
 // ToolReportedError is a result whose text reports a failure ("Error: ...") without the protocol's
 // error flag: the tool ran and said it failed, in the words its message holds.
 type ToolReportedError struct {

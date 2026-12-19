@@ -24,6 +24,11 @@ var (
 	ChargeToolResult                  = chargeToolResult
 )
 
+// PublicCallErrorForTest runs the host's rule for what an engine receives of a failed call.
+func (s *Host) PublicCallErrorForTest(ctx context.Context, server, tool string, err error) error {
+	return s.publicCallError(ctx, ToolCall{Server: server, Tool: tool}, err)
+}
+
 // ClientManagerForTest returns the client manager the host reads tools and clients from.
 func (s *Host) ClientManagerForTest() codemcp.ClientManager { return s.clientManager }
 
