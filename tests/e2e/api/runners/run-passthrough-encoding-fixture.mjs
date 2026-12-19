@@ -13,7 +13,7 @@ const profile = path.resolve(appDir);
 fs.mkdirSync(profile);
 const chat = { model: "gzip-fixture", choices: [{ message: { role: "assistant", content: "gzip fixture" }, finish_reason: "stop" }], usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } };
 const terminal = 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}\n\n';
-const models = ["gzip-fixture", "identity-fixture", "gzip-error-fixture"];
+const models = ["gzip-fixture", "identity-fixture", "gzip-error-fixture", "gzip-short-fixture"];
 const streams = new Map([
   ["/v1/messages", { key: "x-api-key", data: 'event: message_stop\ndata: {"type":"message_stop"}\n\n' }],
   ["/openai/v1/responses", { key: "api-key", data: terminal }],
@@ -43,6 +43,13 @@ const server = http.createServer(async (req, res) => {
     : models.includes(body.model) && req.headers.authorization === "Bearer fixture-only";
   if (!valid) {
     res.writeHead(400).end("expected fixture model and dummy key");
+    return;
+  }
+  if (body.model === "gzip-short-fixture") {
+    // End one byte short after a complete gzip member and no terminal event.
+    const wire = gzipSync('event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n');
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Encoding": "gzip", "Content-Length": wire.length + 1 });
+    res.write(wire, () => res.socket.end());
     return;
   }
   if (body.model === "gzip-error-fixture") {

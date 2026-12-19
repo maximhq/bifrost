@@ -4443,6 +4443,7 @@ func (g *GenericRouter) handlePassthroughStream(
 	}
 
 	go func() {
+		var bodyErr error
 		defer func() {
 			if heartbeatDone != nil {
 				// Must run before reader.Done(): closing eventCh while the heartbeat
@@ -4452,7 +4453,7 @@ func (g *GenericRouter) handlePassthroughStream(
 			if traceCompleter != nil {
 				lib.RunRecovered("passthrough stream trace completer", func() { traceCompleter(nil) })
 			}
-			reader.Done()
+			reader.DoneWithError(bodyErr)
 			cancel()
 		}()
 
@@ -4463,7 +4464,9 @@ func (g *GenericRouter) handlePassthroughStream(
 		// Runs before the teardown above. Raw passthrough bytes are not always SSE, so a
 		// terminal frame is written only on a Responses relay that has not ended yet.
 		defer lib.RecoverStreamProducer(cancel, stream, func() {
-			if frames != nil && !frames.sawTerminal {
+			if !canInspectBody {
+				bodyErr = io.ErrUnexpectedEOF
+			} else if frames != nil && !frames.sawTerminal {
 				if frame := frames.failedFrame(lib.StreamProducerPanicError()); frame != nil {
 					reader.Send(frame)
 				}
@@ -4490,6 +4493,12 @@ func (g *GenericRouter) handlePassthroughStream(
 				continue
 			}
 			if chunk.BifrostError != nil {
+				// An encoded stream cannot carry a plaintext failure frame.
+				// Abort the HTTP body even if the last gzip member was complete.
+				if !canInspectBody {
+					bodyErr = io.ErrUnexpectedEOF
+					return
+				}
 				streamErr = chunk.BifrostError
 				break
 			}

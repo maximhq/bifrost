@@ -381668,6 +381668,37 @@
             },
             "url": "{{baseUrl}}/elevenlabs_passthrough/v1/text-to-speech/fixture/stream/with-timestamps"
           }
+        },
+        {
+          "name": "[PREVIEW] OpenAI passthrough-encoding short Responses stream after gzip member (gzip-short-fixture) - #9764",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough-encoding: HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "pm.test('passthrough-encoding: encoding matches bytes', function () { pm.expect(pm.response.headers.get('Content-Encoding') || '', pm.response.text()).to.eql(\"gzip\"); });",
+                  "// Newman decodes the complete gzip member. TestPassthroughGzipWireBody checks the HTTP read error.",
+                  "pm.test('passthrough-encoding: no synthetic failure frame', function () { pm.expect(pm.response.text()).to.eql(\"event: response.in_progress\\ndata: {\\\"type\\\":\\\"response.in_progress\\\"}\\n\\n\"); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gzip-short-fixture\",\n  \"stream\": true,\n  \"input\": \"hello\"\n}"
+            },
+            "url": "{{baseUrl}}/openai_passthrough/v1/responses"
+          }
         }
       ]
     }

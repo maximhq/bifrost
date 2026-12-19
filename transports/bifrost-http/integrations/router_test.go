@@ -4180,6 +4180,7 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 	}{
 		{"identity", schemas.OpenAI, "/v1/responses", "text/event-stream", "", false, 0},
 		{"gzip", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
+		{"gzip_disconnect", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
 		{"gzip_idle", schemas.OpenAI, "/v1/responses", "text/event-stream", `{"type":"response.completed"}`, true, 2 * lib.DefaultSSEHeartbeatInterval},
 		{"anthropic", schemas.Anthropic, "/v1/messages", "text/event-stream", "", true, 0},
 		{"azure_idle_read_error", schemas.Azure, "/openai/v1/responses", "text/event-stream", "", true, 2 * lib.DefaultSSEHeartbeatInterval},
@@ -4187,6 +4188,11 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 		{"elevenlabs", schemas.Elevenlabs, "/v1/text-to-speech/voice/stream", "audio/mpeg", "", true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			disconnect := tc.name == "gzip_disconnect"
+			if disconnect && runtime.GOOS == "windows" {
+				t.Skip("client socket polling requires Unix")
+			}
+			upstreamCanceled := make(chan struct{})
 			encoded := tc.encoded
 			wire := plain
 			if encoded {
@@ -4207,6 +4213,11 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 				wire = compressed.Bytes()
 			}
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// net/http watches for a disconnect after consuming the request body.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
 				w.Header().Set("Content-Type", tc.contentType)
 				if tc.provider == schemas.Azure {
 					// The connection closes one byte short, after the downstream headers commit.
@@ -4220,6 +4231,14 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 					t.Error(err)
 				}
 				w.(http.Flusher).Flush()
+				if disconnect {
+					select {
+					case <-r.Context().Done():
+						close(upstreamCanceled)
+					case <-time.After(5 * time.Second):
+					}
+					return
+				}
 				if tc.delay > 0 {
 					time.Sleep(tc.delay)
 				}
@@ -4239,7 +4258,7 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-				bfCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				bfCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 				g.handlePassthroughStream(ctx, bfCtx, cancel, tc.provider, &schemas.BifrostPassthroughRequest{
 					Method: "POST", Path: tc.path,
 					Body:        []byte(`{"model":"test-model","input":[],"stream":true}`),
@@ -4255,8 +4274,25 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 			response, err := httpClient.Get("http://" + listener.Addr().String() + "/probe")
 			require.NoError(t, err)
 			defer response.Body.Close()
+			if disconnect {
+				first := make([]byte, len(wire)/2)
+				_, err := io.ReadFull(response.Body, first)
+				require.NoError(t, err)
+				require.Equal(t, wire[:len(first)], first)
+				require.NoError(t, response.Body.Close())
+				select {
+				case <-upstreamCanceled:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upstream still active after downstream disconnect")
+				}
+				return
+			}
 			body, err := io.ReadAll(response.Body)
-			require.NoError(t, err)
+			if tc.provider == schemas.Azure {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, 200, response.StatusCode)
 			wantEncoding := ""
 			if encoded {
