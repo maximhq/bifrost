@@ -914,6 +914,27 @@
 		"itemCount_other": "{{count}} itens"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "Gateway",
+			"fallbacks": "Modelos alternativos",
+			"up": "Mover para cima",
+			"down": "Mover para baixo",
+			"remove": "Remover",
+			"hint": "Os cabeçalhos de cache só se aplicam com o plugin de cache semântico ativo.",
+			"off": "Ative o plugin de cache semântico para usar estas configurações.",
+			"key": "Chave de cache",
+			"ttl": "TTL (segundos ou duração, ex. 5m)",
+			"invalidTTL": "Insira segundos inteiros positivos ou uma duração como 1h30m.",
+			"type": "Tipo de cache",
+			"direct": "Direto",
+			"semantic": "Semântico",
+			"noStore": "Não armazenar a resposta",
+			"headers": "Cabeçalhos personalizados",
+			"name": "Nome do cabeçalho",
+			"reserved": "O playground ignora este cabeçalho reservado.",
+			"duplicate": "Este cabeçalho já é gerenciado em outro lugar.",
+			"invalid": "Nome ou valor de cabeçalho inválido."
+		},
 		"mcpTools": {
 			"title": "Ferramentas MCP",
 			"all": "Todas as ferramentas",

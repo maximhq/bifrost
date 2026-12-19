@@ -24,6 +24,7 @@ import { OutputFormat } from "../components/outputFormat";
 import { ReasoningControls } from "../components/reasoningControls";
 import { WebSearchSettings } from "../components/webSearchSettings";
 import { McpToolsSection } from "../components/mcpToolsSection";
+import { GatewayControls } from "../components/gatewayControls";
 import { VariablesTableView } from "../components/variablesTableView";
 import { usePromptContext } from "../context";
 
@@ -161,7 +162,7 @@ export function SettingsPanel() {
 
 	const hasModel = Boolean(model);
 
-	type SettingsSection = "parameters" | "deployments" | "mcpTools";
+	type SettingsSection = "parameters" | "mcpTools" | "gateway" | "deployments";
 	const [openSection, setOpenSection] = useState<SettingsSection | undefined>("parameters");
 
 	if (isInitialLoading) {
@@ -189,7 +190,7 @@ export function SettingsPanel() {
 					collapsible
 					value={openSection ?? ""}
 					onValueChange={(v) => {
-						if (v === "parameters" || v === "deployments" || v === "mcpTools") {
+						if (v === "parameters" || v === "mcpTools" || v === "gateway" || v === "deployments") {
 							setOpenSection(v);
 						} else {
 							setOpenSection(undefined);
@@ -309,7 +310,12 @@ export function SettingsPanel() {
 						</AccordionContent>
 					</AccordionItem>
 					<McpToolsSection key={selectedPromptId} />
-					{selectedPromptId && <PromptDeploymentsAccordionItem activeSection={openSection === "mcpTools" ? undefined : openSection} />}
+					<GatewayControls key={selectedPromptId} open={openSection === "gateway"} filter={isUsableProvider} />
+					{selectedPromptId && (
+						<PromptDeploymentsAccordionItem
+							activeSection={openSection === "parameters" || openSection === "deployments" ? openSection : undefined}
+						/>
+					)}
 				</Accordion>
 			</div>
 		</div>

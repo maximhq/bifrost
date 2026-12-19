@@ -914,6 +914,27 @@
 		"itemCount_other": "{{count}} elementos"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "Puerta de enlace",
+			"fallbacks": "Modelos alternativos",
+			"up": "Subir",
+			"down": "Bajar",
+			"remove": "Eliminar",
+			"hint": "Las cabeceras de caché solo se aplican si el complemento de caché semántica está activo.",
+			"off": "Activa el complemento de caché semántica para usar estos ajustes.",
+			"key": "Clave de caché",
+			"ttl": "TTL (segundos o duración, p. ej., 5m)",
+			"invalidTTL": "Introduce segundos enteros positivos o una duración como 1h30m.",
+			"type": "Tipo de caché",
+			"direct": "Directa",
+			"semantic": "Semántica",
+			"noStore": "No almacenar la respuesta",
+			"headers": "Cabeceras personalizadas",
+			"name": "Nombre de cabecera",
+			"reserved": "El entorno de pruebas ignora esta cabecera reservada.",
+			"duplicate": "Esta cabecera ya se gestiona en otro lugar.",
+			"invalid": "Nombre o valor de cabecera no válido."
+		},
 		"mcpTools": {
 			"title": "Herramientas MCP",
 			"all": "Todas las herramientas",

@@ -914,6 +914,27 @@
 		"itemCount_other": "{{count}} éléments"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "Passerelle",
+			"fallbacks": "Modèles de secours",
+			"up": "Monter",
+			"down": "Descendre",
+			"remove": "Supprimer",
+			"hint": "Les en-têtes de cache nécessitent le plugin de cache sémantique actif.",
+			"off": "Activez le plugin de cache sémantique pour utiliser ces réglages.",
+			"key": "Clé de cache",
+			"ttl": "TTL (secondes ou durée, par ex. 5m)",
+			"invalidTTL": "Saisissez un nombre entier positif de secondes ou une durée comme 1h30m.",
+			"type": "Type de cache",
+			"direct": "Direct",
+			"semantic": "Sémantique",
+			"noStore": "Ne pas stocker la réponse",
+			"headers": "En-têtes personnalisés",
+			"name": "Nom de l’en-tête",
+			"reserved": "Le bac à sable ignore cet en-tête réservé.",
+			"duplicate": "Cet en-tête est déjà géré ailleurs.",
+			"invalid": "Nom ou valeur d’en-tête incorrect."
+		},
 		"mcpTools": {
 			"title": "Outils MCP",
 			"all": "Tous les outils",

@@ -913,6 +913,27 @@
 		"itemCount_other": "{{count}} 项"
 	},
 	"promptRepo": {
+		"gatewayControls": {
+			"title": "网关",
+			"fallbacks": "备用模型",
+			"up": "上移",
+			"down": "下移",
+			"remove": "移除",
+			"hint": "缓存请求头仅在启用语义缓存插件时生效。",
+			"off": "请启用语义缓存插件以使用这些设置。",
+			"key": "缓存键",
+			"ttl": "TTL（秒数或时长，如 5m）",
+			"invalidTTL": "请输入正整数秒数或类似 1h30m 的时长。",
+			"type": "缓存类型",
+			"direct": "直接",
+			"semantic": "语义",
+			"noStore": "不存储响应",
+			"headers": "自定义请求头",
+			"name": "请求头名称",
+			"reserved": "试验场会忽略此保留请求头。",
+			"duplicate": "此请求头已在其他位置管理。",
+			"invalid": "请求头名称或值无效。"
+		},
 		"mcpTools": {
 			"title": "MCP 工具",
 			"all": "所有工具",
