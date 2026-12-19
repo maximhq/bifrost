@@ -777,6 +777,34 @@ The code execution environment is carefully sandboxed using Starlark, a Python-l
   </Accordion>
 </AccordionGroup>
 
+### **Code Mode Engines**
+
+Code mode runs each script through an **engine**, one per language. Starlark is built in; JavaScript is the QuickJS engine (`core/mcp/codemode/quickjs`), which the gateway registers through `BifrostConfig.CodeModeEngines` and a Go SDK user adds the same way. The code mode configuration (binding level, language, limits, tool execution timeout) is one record, applied as a whole by `UpdateCodeModeConfig`; a request pins the record it started with, so a change applies from the next request on.
+
+```text
+ gateway process
++---------------------------------------------------------------------------------+
+|  transports/bifrost-http                 core/mcp/codemode                       |
+|  +----------------------+  record   +----------------------------------------+  |
+|  | config API / reload  |---------->| Host (engines by language)             |  |
+|  | CodeModeEngines:     |  Update   |   +-------------+   +----------------+ |  |
+|  |   quickjs.Engine()   |  CodeMode |   | starlark    |   | quickjs        | |  |
+|  +----------------------+  Config   |   | (built in)  |   | [new]          | |  |
+|                                     |   +------+------+   +-------+--------+ |  |
+|  LLM -> executeToolCode(code) ----->|  stubs: .pyi       stubs: .d.ts       |  |
+|                                     |          |                  |          |  |
+|                                     |   . . . .|. . . . sandbox . |. . . .  |  |
+|                                     |          v                  v          |  |
+|                                     |   tool bindings (JSON text in and out) |  |
+|                                     +-------------------+--------------------+  |
+|                                                         | call, with filters    |
+|                                                         v                       |
+|                                       MCP tool manager -> MCP servers           |
++---------------------------------------------------------------------------------+
+```
+
+The JavaScript sandbox gives each execution a fresh engine with every global outside a reviewed allowlist removed and code generation turned off. Values cross the sandbox only as JSON text, a tool call made while a value is being converted ends the run, and a limit, the timeout or a cancellation ends it without running `catch` or `finally`. The engine runs inside the gateway process, so the engine is the only isolation; see [Risk of running JavaScript in-process](/mcp/code-mode#risk-of-running-javascript-in-process).
+
 ### **Code Mode Security Model**
 
 ```mermaid

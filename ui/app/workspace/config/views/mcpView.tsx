@@ -117,6 +117,9 @@ export default function MCPView() {
 		}
 	}, [config, bifrostConfig]);
 
+	// The file example follows the saved language: the stub files the model reads use it.
+	const stubExtension = config?.mcp_code_mode_language === "javascript" ? ".d.ts" : ".pyi";
+
 	const hasChanges = useMemo(() => {
 		if (!config) return false;
 		const clientURLChanged = !secretVarEquals(localConfig.mcp_external_client_url, config.mcp_external_client_url);
@@ -125,6 +128,7 @@ export default function MCPView() {
 			localConfig.mcp_agent_depth !== config.mcp_agent_depth ||
 			localConfig.mcp_tool_execution_timeout !== config.mcp_tool_execution_timeout ||
 			localConfig.mcp_code_mode_binding_level !== (config.mcp_code_mode_binding_level || "server") ||
+			(localConfig.mcp_code_mode_language || "starlark") !== (config.mcp_code_mode_language || "starlark") ||
 			localConfig.mcp_tool_sync_interval !== (config.mcp_tool_sync_interval ?? 10) ||
 			(localConfig.mcp_max_protocol_version || "auto") !== (config.mcp_max_protocol_version || "auto") ||
 			(localConfig.mcp_server_max_protocol_version || "auto") !== (config.mcp_server_max_protocol_version || "auto") ||
@@ -174,6 +178,12 @@ export default function MCPView() {
 				...prev,
 				mcp_code_mode_binding_level: value,
 			}));
+		}
+	}, []);
+
+	const handleCodeModeLanguageChange = useCallback((value: string) => {
+		if (value === "starlark" || value === "javascript") {
+			setLocalConfig((prev) => ({ ...prev, mcp_code_mode_language: value }));
 		}
 	}, []);
 
@@ -628,6 +638,34 @@ export default function MCPView() {
 						<AccordionContent className="space-y-6 pt-2">
 							<div className="space-y-4">
 								<div className="space-y-0.5">
+									<label htmlFor="mcp-code-mode-language" className="text-sm font-medium">
+										{t("mcpSettings.codeModeLanguage")}
+									</label>
+									<p className="text-muted-foreground text-sm">{t("mcpSettings.codeModeLanguageHelp")}</p>
+								</div>
+								<Select
+									value={localConfig.mcp_code_mode_language || "starlark"}
+									onValueChange={handleCodeModeLanguageChange}
+									disabled={!hasSettingsUpdateAccess}
+								>
+									<SelectTrigger id="mcp-code-mode-language" data-testid="mcp-code-mode-language" className="w-56">
+										<SelectValue placeholder={t("mcpSettings.selectCodeModeLanguage")} />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="starlark" data-testid="mcp-code-mode-language-starlark">
+											{/* i18n-ignore: a language name */}
+											Starlark
+										</SelectItem>
+										<SelectItem value="javascript" data-testid="mcp-code-mode-language-javascript">
+											{/* i18n-ignore: language and engine names */}
+											JavaScript (QuickJS)
+										</SelectItem>
+									</SelectContent>
+								</Select>
+							</div>
+
+							<div className="space-y-4">
+								<div className="space-y-0.5">
 									<label htmlFor="mcp-binding-level" className="text-sm font-medium">
 										{t("mcpSettings.codeModeBinding")}
 									</label>
@@ -651,26 +689,38 @@ export default function MCPView() {
 										<div className="bg-muted border-border rounded-sm border p-4">
 											<div className="text-foreground space-y-1 font-mono text-xs">
 												<div>servers/</div>
-												<div className="pl-3">├─ calculator.py</div>
-												<div className="pl-3">├─ youtube.py</div>
-												<div className="pl-3">└─ weather.py</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-3">{`├─ calculator${stubExtension}`}</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-3">{`├─ youtube${stubExtension}`}</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-3">{`└─ weather${stubExtension}`}</div>
 											</div>
-											<p className="text-muted-foreground mt-3 text-xs">{t("mcpSettings.allToolsPerServerInASinglePyFile")}</p>
+											<p className="text-muted-foreground mt-3 text-xs">
+												{t("mcpSettings.allToolsPerServerInASingleStubFile", { extension: stubExtension })}
+											</p>
 										</div>
 									) : (
 										<div className="bg-muted border-border rounded-sm border p-4">
 											<div className="text-foreground space-y-1 font-mono text-xs">
 												<div>servers/</div>
 												<div className="pl-3">├─ calculator/</div>
-												<div className="pl-6">├─ add.py</div>
-												<div className="pl-6">└─ subtract.py</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-6">{`├─ add${stubExtension}`}</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-6">{`└─ subtract${stubExtension}`}</div>
 												<div className="pl-3">├─ youtube/</div>
-												<div className="pl-6">├─ GET_CHANNELS.py</div>
-												<div className="pl-6">└─ SEARCH_VIDEOS.py</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-6">{`├─ GET_CHANNELS${stubExtension}`}</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-6">{`└─ SEARCH_VIDEOS${stubExtension}`}</div>
 												<div className="pl-3">└─ weather/</div>
-												<div className="pl-6">└─ get_forecast.py</div>
+												{/* i18n-ignore: a sample file name */}
+												<div className="pl-6">{`└─ get_forecast${stubExtension}`}</div>
 											</div>
-											<p className="text-muted-foreground mt-3 text-xs">{t("mcpSettings.individualPyFileForEachTool")}</p>
+											<p className="text-muted-foreground mt-3 text-xs">
+												{t("mcpSettings.individualStubFileForEachTool", { extension: stubExtension })}
+											</p>
 										</div>
 									)}
 								</div>

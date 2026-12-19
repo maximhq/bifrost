@@ -9,6 +9,8 @@ export class MCPSettingsPage extends BasePage {
   readonly toolTimeoutInput: Locator
   readonly codeModeTrigger: Locator
   readonly codeModeLimits: Locator
+  readonly codeModeBindingLevelSelect: Locator
+  readonly codeModeLanguageSelect: Locator
   readonly oauthPrivateAllowlistInput: Locator
   readonly advancedTrigger: Locator
   readonly allowedRedirectUrisInput: Locator
@@ -37,6 +39,9 @@ export class MCPSettingsPage extends BasePage {
     this.toolTimeoutInput = page.getByTestId('mcp-tool-timeout-input').or(page.locator('#mcp-tool-execution-timeout'))
     this.codeModeTrigger = page.getByTestId('mcp-settings-code-mode-trigger')
     this.codeModeLimits = page.getByTestId('mcp-code-mode-limits')
+    this.codeModeBindingLevelSelect = page.getByTestId('mcp-binding-level')
+    // Inside Code Mode Settings: the language code mode scripts are written in (Starlark or JavaScript).
+    this.codeModeLanguageSelect = page.getByTestId('mcp-code-mode-language')
     this.oauthPrivateAllowlistInput = page.getByTestId('mcp-oauth-private-allowlist-input')
     this.advancedTrigger = page.getByTestId('mcp-settings-advanced-trigger')
     this.allowedRedirectUrisInput = page.getByTestId('oauth2-allowed-redirect-uris-input')
@@ -78,6 +83,23 @@ export class MCPSettingsPage extends BasePage {
   /** Input for one code mode limit, keyed by its config field (e.g. 'max_tool_calls'). */
   codeModeLimitInput(field: string): Locator {
     return this.page.getByTestId(`mcp-code-mode-${field.replace(/_/g, '-')}-input`)
+  }
+
+  /** Picks the code mode language ('starlark' or 'javascript'); Code Mode Settings must be open. */
+  async selectCodeModeLanguage(value: 'starlark' | 'javascript'): Promise<void> {
+    await this.codeModeLanguageSelect.click()
+    await this.page.getByTestId(`mcp-code-mode-language-${value}`).click()
+  }
+
+  /** Picks the code mode binding level ('server' or 'tool'); Code Mode Settings must be open. */
+  async selectCodeModeBindingLevel(value: 'server' | 'tool'): Promise<void> {
+    await this.codeModeBindingLevelSelect.click()
+    await this.page.getByRole('option', { name: value === 'server' ? 'Server-Level' : 'Tool-Level' }).click()
+  }
+
+  /** A file name in the code mode file example under the binding level select (e.g. 'calculator.pyi'). */
+  codeModeExampleFile(name: string): Locator {
+    return this.mcpSettingsView.getByText(name)
   }
 
   /** Picks a global max protocol version ('auto' or a version) from the select. */

@@ -33,6 +33,7 @@ export const DefaultCoreConfig: CoreConfig = {
 	mcp_agent_depth: 10,
 	mcp_tool_execution_timeout: 180,
 	mcp_code_mode_binding_level: "server",
+	mcp_code_mode_language: "starlark",
 	mcp_tool_sync_interval: 10,
 	mcp_disable_auto_tool_inject: false,
 	mcp_max_instructions_per_client: 0,

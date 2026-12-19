@@ -112,6 +112,201 @@ test.describe('MCP Settings', () => {
     })
   })
 
+  test.describe('Code Mode Language', () => {
+    // Every test here rewrites the shared mcp_code_mode_language and binding level, so they must not interleave.
+    test.describe.configure({ mode: 'serial' })
+    const BAD_LANGUAGE = "mcp_code_mode_language must be 'starlark' or 'javascript'"
+    let originalLanguage: unknown
+    let originalBinding: unknown
+
+    test.beforeEach(async ({ mcpSettingsPage, request }) => {
+      const clientConfig = (await coreConfigApi.get(request)).client_config
+      originalLanguage = clientConfig.mcp_code_mode_language
+      originalBinding = clientConfig.mcp_code_mode_binding_level
+      // Each test starts from the defaults, whatever a reused server stores, and the page shows them.
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_language: 'starlark', mcp_code_mode_binding_level: 'server' })
+      await mcpSettingsPage.goto()
+    })
+
+    test.afterEach(async ({ request }) => {
+      try {
+        await coreConfigApi.updateClientConfig(request, {
+          mcp_code_mode_language: originalLanguage ?? 'starlark',
+          mcp_code_mode_binding_level: originalBinding ?? 'server',
+        })
+      } catch (error) {
+        console.error('Failed to restore the code mode language and binding level:', error)
+      }
+    })
+
+    test('should default the code mode language to Starlark', async ({ mcpSettingsPage, request }) => {
+      expect((await coreConfigApi.get(request)).client_config.mcp_code_mode_language).toBe('starlark')
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeLanguageSelect).toBeVisible()
+      await expect(mcpSettingsPage.codeModeLanguageSelect).toContainText('Starlark')
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.pyi')).toBeVisible()
+      await expect(mcpSettingsPage.saveBtn).toBeDisabled()
+    })
+
+    test('should save JavaScript and keep it after reload', async ({ mcpSettingsPage, request }) => {
+      await mcpSettingsPage.openCodeModeSettings()
+      await mcpSettingsPage.selectCodeModeLanguage('javascript')
+      await expect(mcpSettingsPage.codeModeLanguageSelect).toContainText('JavaScript')
+      // The example follows the saved language, not the unsaved selection.
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.pyi')).toBeVisible()
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.d.ts')).toHaveCount(0)
+      await expect(mcpSettingsPage.saveBtn).toBeEnabled()
+      await mcpSettingsPage.saveBtn.click()
+      await mcpSettingsPage.waitForSuccessToast()
+      expect((await coreConfigApi.get(request)).client_config.mcp_code_mode_language).toBe('javascript')
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.d.ts')).toBeVisible()
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.pyi')).toHaveCount(0)
+
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeLanguageSelect).toContainText('JavaScript')
+      await expect(mcpSettingsPage.saveBtn).toBeDisabled()
+    })
+
+    test('should switch back to Starlark and save', async ({ mcpSettingsPage, request }) => {
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_language: 'javascript' })
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeLanguageSelect).toContainText('JavaScript')
+
+      await mcpSettingsPage.selectCodeModeLanguage('starlark')
+      await mcpSettingsPage.saveBtn.click()
+      await mcpSettingsPage.waitForSuccessToast()
+      expect((await coreConfigApi.get(request)).client_config.mcp_code_mode_language).toBe('starlark')
+    })
+
+    test('should keep the stored language when the save fails', async ({ mcpSettingsPage, page, request }) => {
+      await mcpSettingsPage.openCodeModeSettings()
+      await page.route('**/api/config*', async (route) => {
+        if (route.request().method() !== 'PUT') {
+          await route.fallback()
+          return
+        }
+        await route.fulfill({ status: 400, json: { is_bifrost_error: true, status_code: 400, error: { message: BAD_LANGUAGE } } })
+      })
+      await mcpSettingsPage.selectCodeModeLanguage('javascript')
+      await mcpSettingsPage.saveBtn.click()
+      // The toast capitalizes the first letter of the server's message.
+      await expect(mcpSettingsPage.getToast('error')).toContainText(new RegExp(BAD_LANGUAGE, 'i'))
+      await page.unroute('**/api/config*')
+
+      expect((await coreConfigApi.get(request)).client_config.mcp_code_mode_language).toBe('starlark')
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeLanguageSelect).toContainText('Starlark')
+    })
+
+    test('should show the file example of the saved language at each binding level', async ({ mcpSettingsPage, request }) => {
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_language: 'javascript', mcp_code_mode_binding_level: 'server' })
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.d.ts')).toBeVisible()
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.pyi')).toHaveCount(0)
+
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_binding_level: 'tool' })
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeExampleFile('add.d.ts')).toBeVisible()
+      await expect(mcpSettingsPage.codeModeExampleFile('add.pyi')).toHaveCount(0)
+
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_language: 'starlark' })
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeExampleFile('add.pyi')).toBeVisible()
+      await expect(mcpSettingsPage.codeModeExampleFile('add.d.ts')).toHaveCount(0)
+    })
+
+    test('should keep the language when the binding level is saved', async ({ mcpSettingsPage, request }) => {
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_language: 'javascript', mcp_code_mode_binding_level: 'server' })
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await mcpSettingsPage.selectCodeModeBindingLevel('tool')
+      await mcpSettingsPage.saveBtn.click()
+      await mcpSettingsPage.waitForSuccessToast()
+      const saved = (await coreConfigApi.get(request)).client_config
+      expect(saved.mcp_code_mode_binding_level).toBe('tool')
+      expect(saved.mcp_code_mode_language).toBe('javascript')
+    })
+
+    // Regression: the binding level flow, with Starlark's .pyi file names.
+    test('should save the tool binding level and show per-tool files after reload', async ({ mcpSettingsPage, request }) => {
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_binding_level: 'server' })
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeExampleFile('calculator.pyi')).toBeVisible()
+
+      await mcpSettingsPage.selectCodeModeBindingLevel('tool')
+      await expect(mcpSettingsPage.codeModeExampleFile('add.pyi')).toBeVisible()
+      await mcpSettingsPage.saveBtn.click()
+      await mcpSettingsPage.waitForSuccessToast()
+      expect((await coreConfigApi.get(request)).client_config.mcp_code_mode_binding_level).toBe('tool')
+
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeBindingLevelSelect).toContainText('Tool-Level')
+      await expect(mcpSettingsPage.codeModeExampleFile('add.pyi')).toBeVisible()
+      await expect(mcpSettingsPage.saveBtn).toBeDisabled()
+    })
+  })
+
+  test.describe('Saved Config Without Code Mode Language', () => {
+    // These tests rewrite the shared mcp_code_mode_binding_level, so they must not interleave.
+    test.describe.configure({ mode: 'serial' })
+    let originalBinding: unknown
+
+    test.beforeEach(async ({ request }) => {
+      originalBinding = (await coreConfigApi.get(request)).client_config.mcp_code_mode_binding_level
+      await coreConfigApi.updateClientConfig(request, { mcp_code_mode_binding_level: 'server' })
+    })
+
+    test.afterEach(async ({ request }) => {
+      try {
+        await coreConfigApi.updateClientConfig(request, { mcp_code_mode_binding_level: originalBinding ?? 'server' })
+      } catch (error) {
+        console.error('Failed to restore the code mode binding level:', error)
+      }
+    })
+
+    // A client config saved before mcp_code_mode_language existed comes back without it: the page
+    // loads it with nothing to save, and a save of another field sends no language but Starlark.
+    test('should load and save a client config that has no code mode language', async ({ mcpSettingsPage, page, request }) => {
+      await page.route('**/api/config*', async (route) => {
+        if (route.request().method() !== 'GET') {
+          await route.fallback()
+          return
+        }
+        const response = await route.fetch()
+        const body = await response.json()
+        delete body.client_config.mcp_code_mode_language
+        await route.fulfill({ response, json: body })
+      })
+      const sentLanguages: unknown[] = []
+      page.on('request', (req) => {
+        if (req.method() === 'PUT' && new URL(req.url()).pathname.endsWith('/api/config')) {
+          sentLanguages.push(req.postDataJSON()?.client_config?.mcp_code_mode_language)
+        }
+      })
+
+      await mcpSettingsPage.goto()
+      await mcpSettingsPage.openCodeModeSettings()
+      await expect(mcpSettingsPage.codeModeBindingLevelSelect).toContainText('Server-Level')
+      await expect(mcpSettingsPage.saveBtn).toBeDisabled()
+
+      await mcpSettingsPage.selectCodeModeBindingLevel('tool')
+      await expect(mcpSettingsPage.saveBtn).toBeEnabled()
+      await mcpSettingsPage.saveBtn.click()
+      await mcpSettingsPage.waitForSuccessToast()
+      expect(sentLanguages).toHaveLength(1)
+      expect([undefined, 'starlark']).toContain(sentLanguages[0])
+      expect((await coreConfigApi.get(request)).client_config.mcp_code_mode_binding_level).toBe('tool')
+    })
+  })
+
   test.describe('OAuth Private Network Allowlist', () => {
     // Every test here rewrites the shared mcp_oauth_private_allowlist, so they must not interleave.
     test.describe.configure({ mode: 'serial' })
