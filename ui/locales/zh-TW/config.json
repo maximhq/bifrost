@@ -1728,8 +1728,19 @@
 				"header": "自訂標頭",
 				"query": "查詢參數",
 				"basic": "Basic 驗證",
-				"none": "無驗證"
-			}
+				"none": "無驗證",
+				"perUserOauth": "按使用者 OAuth",
+				"perUserHeaders": "按使用者標頭"
+			},
+			"perUserOauthInfo": "每個使用者或虛擬金鑰以自己的帳號登入上游一次。呼叫會以 Authorization: Bearer 帶上其權杖；未登入的呼叫會傳回 401 及登入連結。",
+			"perUserHeadersInfo": "每個使用者或虛擬金鑰為下方的標頭提交一次自己的值。呼叫會帶上這些值；沒有值的呼叫會傳回 401 及提交連結。",
+			"oauthClientTitle": "OAuth 用戶端",
+			"oauthClientNew": "儲存時 Bifrost 會註冊此 OAuth 用戶端。留空的欄位會從中繼的基礎 URL 自動探索。",
+			"oauthClientRegistered": "此中繼已有註冊的 OAuth 用戶端。保持欄位空白即可保留。",
+			"oauthClientReplaceWarning": "儲存後會依這些欄位註冊新的 OAuth 用戶端。所有使用者和虛擬金鑰都必須重新登入。",
+			"perUserHeaderKeysLabel": "標頭名稱",
+			"perUserHeaderKeysInfo": "每個使用者或虛擬金鑰需提供的標頭，以逗號分隔，例如 X-API-Key, X-Tenant-ID。",
+			"perUserHeaderKeysChangeWarning": "新增標頭名稱或切換到其他驗證類型後，已提交值的所有人都必須重新提交。"
 		},
 		"endpointConfig": {
 			"tabs": {

@@ -1701,8 +1701,19 @@
 				"header": "Custom header",
 				"query": "Query parameter",
 				"basic": "Basic auth",
-				"none": "No authentication"
-			}
+				"none": "No authentication",
+				"perUserOauth": "Per-user OAuth",
+				"perUserHeaders": "Per-user headers"
+			},
+			"perUserOauthInfo": "Each user or virtual key signs in to the upstream once with their own account. Calls carry their token as Authorization: Bearer; a call with no sign-in is answered 401 with a link to sign in.",
+			"perUserHeadersInfo": "Each user or virtual key submits their own values for the headers below once. Calls carry their values; a call with none is answered 401 with a link to submit them.",
+			"oauthClientTitle": "OAuth client",
+			"oauthClientNew": "Bifrost registers this OAuth client when you save. Fields left empty are discovered from the relay's base URL.",
+			"oauthClientRegistered": "This relay has a registered OAuth client. Leave the fields empty to keep it.",
+			"oauthClientReplaceWarning": "Saving registers a new OAuth client from these fields. Every user and virtual key has to sign in again.",
+			"perUserHeaderKeysLabel": "Header names",
+			"perUserHeaderKeysInfo": "The headers each user or virtual key supplies, comma-separated, e.g. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Adding a header name, or switching to another auth type, asks everyone who already submitted values to submit them again."
 		},
 		"endpointConfig": {
 			"tabs": {

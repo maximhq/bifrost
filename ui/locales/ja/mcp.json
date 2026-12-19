@@ -980,7 +980,8 @@
 			"accessTokenExpiry": "アクセストークンの有効期限",
 			"discovery": "検出",
 			"discoveryHelp": "呼び出し元ごとの検出が有効なサーバーで、この認証情報を使って Bifrost が検出した内容（ツール、プロンプト、リソースと検出日時）です。まだ: 呼び出し元がサインイン後にまだ接続していないか、検出に失敗しました。次回の接続時に実行されます。共有: サーバーはすべての呼び出し元が使用する 1 つの検出結果を保持します。ダッシュ: 認証情報に先に対応が必要か、セッションに紐付いています。",
-			"created": "作成された"
+			"created": "作成された",
+			"target": "MCP サーバーまたはリレー"
 		},
 		"discoveryCell": {
 			"shared": "共有",
@@ -1115,8 +1116,12 @@
 			"fallbackThisServer": "この MCP サーバー",
 			"signInRequiredTitle": "サインインして続行",
 			"signInRequiredBody": "この認証を完了するには、Bifrost アカウントでのサインインが必要です。サインイン画面に移動します。サインイン後、ここに戻って続きを完了できます。",
-			"signInRequiredAction": "Bifrost にサインイン"
-		}
+			"signInRequiredAction": "Bifrost にサインイン",
+			"relay": "リレー",
+			"relayHeadersSavedBody": "Bifrost は {{name}} の値を保存しました。このタブを閉じて、元のリクエストを再試行できます。",
+			"relaySupplyKeys": "このリレーでは、ご自身の API キー / トークンを指定する必要があります。送信した値は暗号化して保存され、ご自身のリクエストの認証にのみ使用されます。"
+		},
+		"relayBadge": "リレー"
 	},
 	"oauthGrants": {
 		"title": "OAuth グラント",

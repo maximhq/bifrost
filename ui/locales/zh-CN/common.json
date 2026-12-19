@@ -609,7 +609,9 @@
 			"credentialRequired": "此认证类型需要凭据",
 			"proxyUrlRequired": "代理 URL 为必填项",
 			"rootedPathSearch": "请输入以 / 开头的路径，例如 /v1/search",
-			"statusRange": "状态码必须在 100 到 599 之间"
+			"statusRange": "状态码必须在 100 到 599 之间",
+			"perUserHeaderInvalid": "{{name}} 不是有效的请求头名称",
+			"perUserHeaderExtraHeader": "{{name}} 也是该中继的额外请求头之一"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "http/socks5 需要填写代理 URL",
 		"usernameAndPasswordMustBothBeProvided": "用户名和密码必须同时填写",

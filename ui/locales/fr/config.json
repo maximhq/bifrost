@@ -1722,8 +1722,19 @@
 				"header": "En-tête personnalisé",
 				"query": "Paramètre de requête",
 				"basic": "Authentification Basic",
-				"none": "Aucune authentification"
-			}
+				"none": "Aucune authentification",
+				"perUserOauth": "OAuth par utilisateur",
+				"perUserHeaders": "En-têtes par utilisateur"
+			},
+			"perUserOauthInfo": "Chaque utilisateur ou clé virtuelle se connecte une fois à l'upstream avec son propre compte. Les appels portent son jeton en Authorization: Bearer ; un appel sans connexion reçoit une réponse 401 avec un lien de connexion.",
+			"perUserHeadersInfo": "Chaque utilisateur ou clé virtuelle soumet une fois ses propres valeurs pour les en-têtes ci-dessous. Les appels portent ses valeurs ; un appel sans valeurs reçoit une réponse 401 avec un lien pour les soumettre.",
+			"oauthClientTitle": "Client OAuth",
+			"oauthClientNew": "Bifrost enregistre ce client OAuth à l'enregistrement. Les champs laissés vides sont découverts à partir de l'URL de base du relay.",
+			"oauthClientRegistered": "Ce relay a un client OAuth enregistré. Laissez les champs vides pour le conserver.",
+			"oauthClientReplaceWarning": "L'enregistrement crée un nouveau client OAuth à partir de ces champs. Chaque utilisateur et clé virtuelle devra se reconnecter.",
+			"perUserHeaderKeysLabel": "Noms d'en-tête",
+			"perUserHeaderKeysInfo": "Les en-têtes que fournit chaque utilisateur ou clé virtuelle, séparés par des virgules, par ex. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Ajouter un nom d'en-tête, ou passer à un autre type d'authentification, demande à tous ceux qui ont déjà soumis des valeurs de les soumettre à nouveau."
 		},
 		"endpointConfig": {
 			"tabs": {

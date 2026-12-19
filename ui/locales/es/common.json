@@ -609,7 +609,9 @@
 			"credentialRequired": "Se requiere la credencial para este tipo de autenticación",
 			"proxyUrlRequired": "La URL del proxy es obligatoria",
 			"rootedPathSearch": "Introduce una ruta absoluta como /v1/search",
-			"statusRange": "El estado debe estar entre 100 y 599"
+			"statusRange": "El estado debe estar entre 100 y 599",
+			"perUserHeaderInvalid": "{{name}} no es un nombre de encabezado válido",
+			"perUserHeaderExtraHeader": "{{name}} también es uno de los encabezados adicionales del relay"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "La URL del proxy es obligatoria para http/socks5",
 		"usernameAndPasswordMustBothBeProvided": "Debe indicar tanto el nombre de usuario como la contraseña",

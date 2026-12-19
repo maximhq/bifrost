@@ -609,7 +609,9 @@
 			"credentialRequired": "この認証タイプには認証情報が必要です",
 			"proxyUrlRequired": "プロキシ URL は必須です",
 			"rootedPathSearch": "/v1/search のようなルートパスを入力してください",
-			"statusRange": "ステータスは 100〜599 の範囲で指定してください"
+			"statusRange": "ステータスは 100〜599 の範囲で指定してください",
+			"perUserHeaderInvalid": "{{name}} は有効なヘッダー名ではありません",
+			"perUserHeaderExtraHeader": "{{name}} はリレーの追加ヘッダーにも含まれています"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "http/socks5 にはプロキシ URL が必要です",
 		"usernameAndPasswordMustBothBeProvided": "ユーザー名とパスワードは両方とも入力してください",
