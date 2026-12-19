@@ -1,3 +1,4 @@
+import { timezoneShortName } from "@/lib/utils/bucketTime";
 import { formatFullTimestamp, formatTimestamp } from "@/app/workspace/dashboard/utils/chartUtils";
 import { MetricSegment, MetricStripCard, MetricTooltipBody, MetricTooltipRow, MetricTrailing, MetricUnit } from "@/components/metricStrip";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -65,7 +66,8 @@ function formatSpan(point: SparkPoint, bucketSizeSeconds?: number): string {
 	// Daily buckets carry no meaningful time of day, so they drop it.
 	const daily = (bucketSizeSeconds ?? 0) >= 86400;
 	const at = (timestamp: string) => (daily ? formatTimestamp(timestamp, bucketSizeSeconds ?? 0) : formatFullTimestamp(timestamp));
-	return point.buckets === 1 ? at(point.timestamp) : `${at(point.timestamp)} - ${at(point.endTimestamp)}`;
+	const span = point.buckets === 1 ? at(point.timestamp) : `${at(point.timestamp)} - ${at(point.endTimestamp)}`;
+	return `${span} (${timezoneShortName(new Date(point.timestamp))})`;
 }
 
 /**

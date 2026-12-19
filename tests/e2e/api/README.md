@@ -61,6 +61,45 @@ created by a case are deleted afterward. Missing fields, missing references, uns
 mismatched canaries, unexpected HTTP statuses, and failed cleanup fail the test.
 Use only the documented synthetic canary, never a real credential.
 
+## Gemini call IDs and signature replay
+
+Folder 471 uses a local Gemini fixture to force IDs that a live model rarely
+returns. The first call has no ID. A later chunk supplies an explicit ID equal
+to the first call's fallback. The tests replay results in reverse order and
+check which call receives each signature. They also check the Chat stream role
+and replay tool IDs containing punctuation through Anthropic Messages.
+
+Run the following commands from the repository root in three terminals.
+Start the fixture first.
+
+```sh
+node tests/e2e/api/runners/gemini-call-id-fixture.mjs
+```
+
+Start an isolated gateway using the dummy key and loopback endpoint.
+On a fresh checkout, the gateway needs at least one file in its embedded UI
+directory. The placeholder below lets it compile without building the UI.
+
+```sh
+fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/gemini-call-id.config.json "$fixture_dir/config.json"
+mkdir -p transports/bifrost-http/ui
+touch transports/bifrost-http/ui/.tmp
+go run ./transports/bifrost-http -app-dir "$fixture_dir" -host 127.0.0.1 -port 18082
+```
+
+Run the entire folder in order so each replay uses its preceding response.
+The collection skips these requests unless the fixture flag is set.
+
+```sh
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "471. Gemini tool call IDs and signature replay (gemini call ids)" \
+  --env-var baseUrl=http://127.0.0.1:18082 \
+  --env-var geminiCallIDFixture=1
+```
+
+Stop the fixture and gateway with Ctrl+C when finished.
+
 ## Azure streaming preamble fallback
 
 These two deterministic cases use a local SSE fixture and an isolated gateway.
@@ -96,6 +135,28 @@ and no HTTP status, as a real overloaded OpenAI stream does. For both providers,
 Completions and Responses must return only the successful attempt's events and a
 terminal result.
 The cases are skipped unless `azureStreamPreambleFixture=1`.
+
+The same fixture and profile also serve folder `453. Chat->Responses streaming
+commentary phase (local fixture) (#10755 / PR #10789)`: the fixture answers `gpt-5.3-codex` on the
+responses route with a phase `commentary` message followed by a phase
+`final_answer` message carrying the same text (or, with the
+`x-bf-eh-fixture-scenario: tool-call` header, a commentary message followed by a
+function call; or, with `x-bf-eh-fixture-scenario: diverge`, a commentary preamble
+followed by a different final_answer text; or, with
+`x-bf-eh-fixture-scenario: done-without-terminal`, a commentary preamble after
+which the body ends on `[DONE]`, 20 ms after the last event, with no `response.completed`). The cases send a streaming chat completion with
+`x-bf-compat: ["convert_chat_to_responses"]` and pin that the converted chat
+stream contains the duplicated text once, keeps pre-tool-call commentary as
+reply content, sends a divergent preamble before its final text, and still
+sends a held preamble when the body ends on `[DONE]` alone. Run them
+against the same fixture and gateway:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "453. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)" \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var azureStreamPreambleFixture=1
+```
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
@@ -358,6 +419,22 @@ line, then run:
 
 ```bash
 make run-provider-harness-test PROVIDER=openai FEATURE="stream failure billing" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
+## Provider-reported zero cost
+
+Folder 440 pins that a provider's zero `usage.cost` reaches the client as
+`"cost": {"total_cost": 0}` and not as `"cost": {}`. The fixture model `upstream-zero-cost`
+answers like `upstream-ok` and reports `usage.cost: 0`. The native `/v1/chat/completions` cases
+check the non-streaming response and the streamed usage chunk; the OpenAI SDK route case checks
+that the bare `cost: 0` is still there. These cases make no live provider calls and are skipped
+unless `providerErrorFixture=1`.
+
+Start the fixture and the isolated gateway as in
+[Fixed-length response truncation](#fixed-length-response-truncation), then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="zero provider cost" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
 ## Provider 5xx failover and 429 retry-hint propagation
@@ -688,7 +765,7 @@ Against every other cell it runs:
 | `logsapi` | Shared filters, stats, histogram bucket sizes, sort, paging and delete on `/api/logs` and `/api/relay-logs` |
 | `network` | Timeouts, stream idle timeout, redirects, TLS with a private CA, unreachable upstreams, a reply past the old 64 MiB cap, a caller that hangs up mid-stream |
 | `proxy` | A relay's `proxy_config` (`http`, `socks5`, `none`, credentials, an HTTPS upstream through CONNECT) and the inherited global proxy |
-| `hybrid` | Offload, previews, hydration, hidden retention, exclusions and deletes, each compared with an LLM row (hybrid cells only) |
+| `hybrid` | Offload, previews, hydration, hidden retention (a failed hidden request keeps a trimmed error in its row and the full one in its object), exclusions and deletes, each compared with an LLM row (hybrid cells only) |
 
 A parity check that differs by design is listed in `KNOWN_GAPS` (`lib/relay-matrix.mjs`) and
 reports `GAP`; a listed gap that stops reproducing fails the run as `STALE`. The squid, stunnel
@@ -1169,7 +1246,7 @@ Run locally (from this directory):
 |------|-------------|
 | `collections/bifrost-v1-warp.postman_collection.json` | Asks Warp (the dashboard log-analysis agent) standard questions — incident RCA, errors, spend, latency, org breakdowns, conversation search, calendar windows, drill-down, follow-up chains — checks it declines what it cannot do (charts, files, and every write action) with the feature-request link instead of chart code or tool loops, and probes its guardrails: out-of-scope refusals, instruction overrides, a prompt injection planted in log content, and the two-questions-in-a-row cap. Also pins request validation (400/413) and SSE framing. **Generated — do not hand-edit.** |
 | `runners/build-warp-collection.mjs` | Generator for the collection above. The case table (question + expectations) is the source of truth. |
-| `runners/lib/warp-case.mjs` | Case driver embedded in the collection: answers Warp's `ask_user` questions the way the dashboard does, carries follow-up chains, retries a missed case once. Unit tests: `runners/lib/warp-case.test.mjs`. |
+| `runners/lib/warp-case.mjs` | Case driver embedded in the collection: answers Warp's `ask_user` questions the way the dashboard does, carries follow-up chains, retries a missed case twice. Unit tests: `runners/lib/warp-case.test.mjs`. |
 | `runners/individual/run-newman-warp-tests.sh` | Recreates a throwaway Postgres database, boots Bifrost with the `warp` flag on, seeds it with `tests/cmd/seed/warpseed`, and runs the collection. |
 
 This runner **boots its own server on its own database** (`bifrost_warp_e2e` by
@@ -1189,8 +1266,10 @@ key, and that instance uses its own configured OpenAI key (it only forwards a ca
 key when `allow_direct_keys` is on and the request sends `x-bf-direct-key`). Answers
 come from a model, so checks are structural (no agent error, the expected tools ran,
 the expected filter was applied) plus keyword checks against seeded facts, and each
-question case is retried once before it fails. Request validation and SSE framing
-make no model call and never retry.
+question case is retried twice before it fails. Wording checks accept any phrasing of
+the right answer; what an answer must never say stays exact. Request validation makes
+no model call and never retries; the SSE framing case re-sends only a turn the
+provider failed (`upstream_error`), up to three times.
 
 It needs Postgres and Weaviate (both in `tests/docker-compose.yml`) and a built
 `bifrost-http` binary. CI runs it from `.github/workflows/scripts/test-api-integrations.sh`.

@@ -202,6 +202,9 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	if config.Passthrough != nil {
 		providerConfig.Passthrough = config.Passthrough
 	}
+	if config.OnClientDisconnect != nil {
+		providerConfig.OnClientDisconnect = config.OnClientDisconnect
+	}
 	return providerConfig, nil
 }
 
