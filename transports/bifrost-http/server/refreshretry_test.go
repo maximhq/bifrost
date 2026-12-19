@@ -81,7 +81,7 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			reads := &readFailures{}
 			reads.install(t, store.DB())
 			reads.left.Store(tc.failures)
-			err = server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, false)
+			err = server.RemoveVirtualMCPAssignment(ctx, "vk-1", def.ID)
 			reads.left.Store(0)
 			if tc.failures > 0 {
 				require.NoError(t, err, "the retry reads the key")

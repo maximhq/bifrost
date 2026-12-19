@@ -1,0 +1,56 @@
+# Crossings allowed between handlers and managers, store interfaces allowed in core, and manager
+# methods named for no memory step or taking a bool, checked by
+# TestRepositoryKeepsHandlersAndManagersApart, and rollbacks a handler makes after its manager failed,
+# checked by TestRepositoryHandlersRollBackNothingAfterACommit. One entry per line, tab-separated:
+# kind, package, name, "group: reason". A manager write's and a rollback's name is Type.Method
+# followed by "via" and the write it reaches; a core store's package is its directory from the
+# repository root; a manager name's is Interface.Method, and a flag's adds the parameter in brackets.
+# Groups: peer (applying another node's change: no handler runs), boot (config.json loaders, which run
+# before handlers exist), collectionless (a kind with no live-store collection, re-read by its manager),
+# state (node-owned state or a background job, not configuration), cacheaside (a store that owns its
+# table and its cache), telemetry (request-path telemetry), queued (a crossing to move: the database
+# work goes to the handler and the memory work to the manager, and a rollback goes once the runtime
+# it waits on keeps its previous build), read (a manager method that reads and changes nothing),
+# action (an operation the request asks for, not memory following a write), runtime (a binding the
+# runtime serves a request through), usage (a usage write applied to memory after its owner's
+# reload, not a record), input (a bool that is a value the method checks, not a choice of step).
+
+managerwrite	server	BifrostHTTPServer.ReloadProviderKey via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForAllKeys via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForKey via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.ReloadFrameworkConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
+corestore	core	SessionAffinityStore	state: the routes and keys session affinity keeps between requests
+corestore	core/schemas	AgentPushStore	state: the push configs and deliveries the agent runtime owns
+corestore	core/schemas	MCPCredentialStore	state: the per-call MCP credentials the runtime resolves
+corestore	core/schemas	MCPDiscoveryStore	state: the MCP tool discoveries the runtime makes
+
+managerflag	handlers	PluginManager.ValidatePlugin(enabled)	input: the enabled value the plugin config is checked with
+managerverb	handlers	AgentManager.AcceptAgentPushCallback	runtime: the agent runtime takes a push callback
+managerverb	handlers	AgentManager.AgentCardHandler	runtime: the handler the agent runtime serves cards through
+managerverb	handlers	AgentManager.AgentProtocolHandler	runtime: the handler the agent runtime serves its protocol through
+managerverb	handlers	AgentManager.AgentRESTHandler	runtime: the handler the agent runtime serves REST through
+managerverb	handlers	AgentManager.AgentRequestHandler	runtime: the handler the agent runtime serves requests through
+managerverb	handlers	AgentManager.DeleteAgentPushConfig	runtime: the agent push store is the runtime's own
+managerverb	handlers	ComplexitySuggestionManager.CancelComplexitySuggestionRun	action: cancels a suggestion run
+managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionImpact	read: a suggestion's impact
+managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionRouter	read: the router suggestions run against
+managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionStore	read: the store suggestion runs keep
+managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionTexts	read: the texts a suggestion run scores
+managerverb	handlers	ComplexitySuggestionManager.RoutingPluginLoaded	read: whether the routing plugin runs
+managerverb	handlers	ComplexitySuggestionManager.StartComplexitySuggestionRun	action: starts a suggestion run
+managerverb	handlers	ConfigManager.ForceReloadPricing	action: syncs pricing from its source
+managerverb	handlers	GovernanceManager.AdoptCalendarAlignmentInMemory	usage: moves open windows onto the calendar grid after the owner's reload
+managerverb	handlers	GovernanceManager.ModelConfigIndexKey	read: the key a model config is indexed under
+managerverb	handlers	GovernanceManager.ResetBudgetUsageInMemory	usage: clears budget usage after the owner's reload
+managerverb	handlers	MCPManager.CloseAndMarkNeedsReauth	action: ends a client's session until it signs in again
+managerverb	handlers	MCPManager.ReconnectMCPClient	action: reconnects a client on request
+managerverb	handlers	MCPManager.RefreshMCPClientTools	action: lists a client's tools again on request
+managerverb	handlers	MCPManager.SetClientDiscovery	state: the discovery a verify found, runtime state
+managerverb	handlers	PluginManager.ExpandPluginConfigForAPI	read: a plugin config as the API shows it
+managerverb	handlers	PluginManager.NormalizePluginConfig	read: a plugin config in its stored form
+managerverb	handlers	ProviderManager.RefreshLiveModelsForAllKeys	action: lists every key's models again on request
+managerverb	handlers	ProviderManager.RefreshLiveModelsForKey	action: lists a key's models again on request
+managerverb	handlers	RelayManager.ServeRelay	runtime: the relay runtime serves a request
+managerverb	handlers	RoutingManager.DeleteComplexityGeneration	action: deletes a stored classifier generation
+managerverb	handlers	RoutingManager.RetryModelRouterWarmup	action: retries a router's warmup on request
