@@ -34,9 +34,52 @@
 			throw new Error("bootstrap: global " + String(left[i]) + " survived");
 		}
 	}
+	// toJSONText is JSON.stringify in one pass with a replacer that writes a BigInt as its decimal
+	// string, as a Starlark integer beyond int64 is. A BigInt over 4096 bits is refused, as
+	// Starlark refuses it, by throwing bigLimit, which the gateway recognizes by identity and
+	// treats as a size limit the script cannot catch.
+	const bigLimit = Object.freeze(new TypeError("a BigInt over 4096 bits exceeds the code mode integer size limit"));
+	const toJSONText = (function () {
+		const plain = JSON.stringify;
+		const bigToString = BigInt.prototype.toString;
+		const call = Reflect.apply;
+		const bound = 1n << 4096n;
+		const replacer = function (key, value) {
+			if (typeof value !== "bigint") {
+				return value;
+			}
+			if (value >= bound || value <= -bound) {
+				throw bigLimit;
+			}
+			return call(bigToString, value, []);
+		};
+		return function (value) {
+			return plain(value, replacer);
+		};
+	})();
+	// slice and unitAt let the gateway copy a long string in bounded pieces.
+	const slice = (function () {
+		const sliceOf = String.prototype.slice;
+		const call = Reflect.apply;
+		return function (text, from, to) {
+			return call(sliceOf, text, [from, to]);
+		};
+	})();
+	const unitAt = (function () {
+		const charCodeAt = String.prototype.charCodeAt;
+		const call = Reflect.apply;
+		return function (text, index) {
+			return call(charCodeAt, text, [index]);
+		};
+	})();
 	const intrinsics = Object.create(null);
-	intrinsics.stringify = JSON.stringify;
+	intrinsics.stringify = toJSONText;
+	intrinsics.bigLimit = bigLimit;
+	intrinsics.slice = slice;
+	intrinsics.unitAt = unitAt;
 	intrinsics.parse = JSON.parse;
+	intrinsics.getPrototypeOf = Object.getPrototypeOf;
+	intrinsics.objectPrototype = Object.prototype;
 	intrinsics.allowed = allowed.join(",");
 	{
 		// excerpt converts a value to a string as the language does (a Symbol throws) and keeps at most
