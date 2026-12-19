@@ -9,7 +9,7 @@ Some APIs do not answer with the result. They start a **job**, hand back its id,
 Priced as ordinary calls, such an API is charged on every status check, and the price of the work (the pages) is only known at the end. An **async job** on a route fixes both:
 
 1. The call that starts the job is charged as usual, with the route's fee.
-2. Bifrost reads the job id from the reply and checks the job itself, with the relay's credential, until it reports a final status.
+2. Bifrost reads the job id from the reply and checks the job itself, with the relay's credential, until it reports a final status. On a relay with [per-user credentials](./per-user-credentials#async-jobs), the check uses the credential of the user or virtual key that started the job.
 3. When the job succeeds, Bifrost prices that final reply (for example, pages times a price per page) and charges it **once** to the budgets the start call was charged to.
 4. The caller's own status checks cost nothing: Bifrost recognizes a call that matches the job's status check and relays it free, whatever route it reaches.
 

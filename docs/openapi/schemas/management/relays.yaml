@@ -7,12 +7,15 @@ RelayAuthConfig:
   properties:
     type:
       type: string
-      enum: [bearer, header, query, basic, aws_sigv4, none]
+      enum: [bearer, header, query, basic, aws_sigv4, none, per_user_oauth, per_user_headers]
       default: bearer
       description: >
         `bearer` sends `Authorization: Bearer <value>`; `header` sends `<header_name>: <value_prefix><value>`;
         `query` appends `?<query_param>=<value>`; `basic` sends `Authorization: Basic base64(<value>)` where the
         value is `user:password`; `aws_sigv4` signs the request with `credential.aws`; `none` injects nothing.
+        `per_user_oauth` sends the OAuth token of the user or virtual key making the call as
+        `Authorization: Bearer <token>`; `per_user_headers` sends the values the user or virtual key submitted
+        for the headers in `per_user_header_keys`. The two per-user types take no `credential`.
     header_name:
       type: string
       description: Required for `header`. The header that carries the key.
@@ -24,6 +27,27 @@ RelayAuthConfig:
       description: For `header`. Literal prefix placed before the key value.
     aws:
       $ref: '#/RelayAWSAuthConfig'
+    oauth_config:
+      allOf:
+        - $ref: './oauth.yaml#/OAuthConfigRequest'
+      description: >
+        For `per_user_oauth`. The OAuth client the relay signs users and virtual keys in with. Bifrost
+        registers it when the relay is saved, using discovery and dynamic client registration for any
+        field left out (`server_url` defaults to `base_url`). Write-only: never returned. Required on
+        create; on update, leave it out to keep the registered client, or send it to register a new one,
+        which marks every stored token for sign-in again.
+    oauth_config_id:
+      type: string
+      readOnly: true
+      description: For `per_user_oauth`. The registered OAuth client. Set by Bifrost; a value sent is ignored.
+    per_user_header_keys:
+      type: array
+      items:
+        type: string
+      description: >
+        Required for `per_user_headers`. The header names each user or virtual key submits values for.
+        A name may not repeat or also be an `extra_headers` key. Adding a name marks every stored value
+        set as needing an update.
   required:
     - type
 
@@ -42,7 +66,7 @@ RelayCredential:
   type: object
   description: >
     The one secret the relay signs in with. `value` is used by every auth type except `aws_sigv4`,
-    which reads `aws`. Omit for `auth.type: none`. In responses every secret is redacted; an update
+    which reads `aws`. Omit for `auth.type` `none`, `per_user_oauth` and `per_user_headers`. In responses every secret is redacted; an update
     that sends a redacted placeholder back keeps the stored value.
   properties:
     value:
