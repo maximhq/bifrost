@@ -824,8 +824,8 @@ fmt.Printf("Reasoning: %s\n", message.Reasoning)
 
 // Access detailed reasoning blocks
 for i, details := range message.ReasoningDetails {
-  if details.Type == "text" {
-    fmt.Printf("Thinking block %d:\n%s\n", i, details.Text)
+  if details.Type == schemas.BifrostReasoningDetailsTypeText && details.Text != nil {
+    fmt.Printf("Thinking block %d:\n%s\n", i, *details.Text)
   }
 }
 
