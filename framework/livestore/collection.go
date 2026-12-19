@@ -420,8 +420,8 @@ func (c *Collection[T]) Range(fn func(*T) bool) {
 }
 
 // Load is Get that reads the database on a miss and publishes what it finds, with its ChildOf
-// children, as Refresh does. It covers a row written to the database before a refresh brought it
-// in. A miss is never answered by a read that started before the call: calls made while a read of
+// children, as Refresh does, calling the store's hooks (Hook) as Refresh does too. It covers a row
+// written to the database before a refresh brought it in. A miss is never answered by a read that started before the call: calls made while a read of
 // the ID runs wait for it and share one follow-up read, so a burst costs at most two refreshes of
 // the ID, and a row written while the first read ran is found. A call whose ctx ends while it
 // waits returns the context's error. Reads of one ID run under its record lock, so an older read
@@ -468,6 +468,37 @@ func (c *Collection[T]) Load(ctx context.Context, id string) (*T, bool, error) {
 		c.negative.Put(id, struct{}{})
 	}
 	return v, ok, nil
+}
+
+// ReadFromDB reads the rows of ids from the database with the collection's loader and returns the
+// records a load would build from them, keyed by ID; an ID whose row is gone is absent. It
+// publishes nothing, notifies no subscriber and calls no hook, so memory keeps what it held. It
+// reads as a refresh reads a row by ID, in the collection's batches (ReadInBatches) and with the
+// IDs a record names shared (ShareIDs), but follows no children and takes no record lock. An
+// interned part (Interns) is the loader's own copy, which a publish would swap for the pool's
+// shared copy of equal content: a record compares equal (reflect.DeepEqual) to the one memory would
+// hold, while its interned parts are other pointers. It fails with ErrNotLoaded before LoadAll or
+// LoadRecords and with ErrNoDatabase on a store loaded from records.
+func (c *Collection[T]) ReadFromDB(ctx context.Context, ids ...string) (map[string]*T, error) {
+	s := c.store
+	if !s.loaded.Load() {
+		return nil, ErrNotLoaded
+	}
+	if s.db == nil {
+		return nil, ErrNoDatabase
+	}
+	out := make(map[string]*T, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	found, err := c.loadByID(ctx, s.db, dedupe(ids))
+	if err != nil {
+		return nil, fmt.Errorf("livestore: read %s: %w", c.kind, err)
+	}
+	for id, v := range found {
+		out[id] = v.(*T)
+	}
+	return out, nil
 }
 
 // Subscribe runs fn after each Refresh that changed this kind, with only the records that
