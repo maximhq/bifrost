@@ -3,7 +3,8 @@
 //
 //   POST /v1/chat/completions   an OpenAI-compatible chat reply "reply-<marker>", where <marker> is
 //                               whatever follows "prompt-" in the last user message; model
-//                               "echo-fail" answers 500 instead
+//                               "echo-fail" answers 500 instead, with an OpenAI error that names
+//                               a param (the part a content-hidden log row must drop)
 //   *    /relay-echo/...        {"echo": <request body>, "reply": "reply-<marker>", "path", "query"}
 //                               with the marker taken from the body's "prompt" field
 //
@@ -48,7 +49,7 @@ export function createEchoUpstream() {
 		}
 		if (model === ECHO_FAIL_MODEL) {
 			res.writeHead(500, { "content-type": "application/json" });
-			res.end(JSON.stringify({ error: { message: "echo upstream failure", type: "server_error" } }));
+			res.end(JSON.stringify({ error: { message: "echo upstream failure", type: "server_error", code: "echo_failure", param: "messages" } }));
 			return;
 		}
 		const echoed = prompt.startsWith("prompt-") ? prompt.slice("prompt-".length) : "none";
