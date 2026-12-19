@@ -4871,6 +4871,142 @@ const AUTH59 = folder("AUTH-59 Re-registering a per-user OAuth client signs ever
   restoreConfig("AUTH-59"),
 ]);
 
+// The return_url tests name a page on https://app.example.com; nothing is ever fetched from it, only the callback's Location is read.
+const RETURN_URL = "https://app.example.com/mcp/done?tenant=acme";
+const returnsTo = (query) => A.custom(`Location is https://app.example.com/mcp/done?${query}`, [`pm.expect(pm.response.headers.get('Location'), 'Location').to.equal(${lit("https://app.example.com/mcp/done?" + query)});`]);
+// RETURN_CONFIG is the config every AUTH-78 update keeps: the mock's authorization server stays reachable on loopback.
+const RETURN_CONFIG = ["cc.mcp_oauth_private_allowlist = ['127.0.0.1'];", "cc.mcp_enable_temp_token_auth = false;"];
+const returnAllowlist = (id, entries, extra = []) => putConfig(id, `setup: mcp_oauth_return_url_allowlist ${lit(entries)}${extra.length ? " with /api/config whitelisted" : ""}`, [...RETURN_CONFIG, `cc.mcp_oauth_return_url_allowlist = ${lit(entries)};`, ...extra], [A.status(200)]);
+// bypassedAllowlist sends the config with no credential on the whitelisted /api/config, so the request is admitted with auth bypassed.
+const bypassedAllowlist = (id, title, entries, asserts) => request(id, title, "PUT", "/api/config", {
+  raw: "{{config_body}}", noAuth: true, noCookies: true, asserts,
+  pre: ["var cc = JSON.parse(pm.collectionVariables.get('client_config'));", ...RETURN_CONFIG, "cc.whitelisted_routes = ['/api/config'];", `cc.mcp_oauth_return_url_allowlist = ${lit(entries)};`, "pm.variables.set('config_body', JSON.stringify({ client_config: cc }));"],
+});
+const reauthorizeTo = (id, title, c, p, returnURL, asserts = [A.status(200)]) => request(id, title, "POST", `/api/mcp/client/${c}/reauthorize`, { ...(returnURL ? { body: { return_url: returnURL } } : {}), asserts, extraTests: [`pm.collectionVariables.set('${p}_au', (pm.response.json() || {}).authorize_url || '');`] });
+const REFUSED_RETURN = [A.status(400), A.msgContains("mcp_oauth_return_url_allowlist")];
+const RETURN_ORIGINS = ["https://app.example.com", "http://localhost:3999", "https://APP2.example.com:443"];
+const locationIs = (url) => A.custom(`Location is ${url}`, [`pm.expect(pm.response.headers.get('Location'), 'Location').to.equal(${lit(url)});`]);
+const notReturned = A.custom("Location is not on the return_url's origin", ["pm.expect(pm.response.headers.get('Location') || '', 'Location').to.not.include('app.example.com');"]);
+const allowlistIs = (id, title, entries) => request(id, title, "GET", "/api/config", { asserts: [A.status(200), A.custom(`mcp_oauth_return_url_allowlist is ${lit(entries)}`, [`pm.expect(pm.response.json().client_config.mcp_oauth_return_url_allowlist || [], 'body: ' + pm.response.text()).to.eql(${lit(entries)});`])] });
+// returnRound reauthorizes client c with returnURL and takes the sign-in through consent, the callback and complete.
+const returnRound = (id, label, c, p, returnURL, location) => [
+  reauthorizeTo(id, `reauthorize with ${label}`, c, p, returnURL),
+  consentAs(id, `consent for ${label}`, p, "id2"),
+  followCallback(id, `${label} returns to ${location}`, p, [A.status(302), locationIs(location)]),
+  completeOAuth(id, `complete the reauthorization with ${label}`, p, [A.status(200)]),
+];
+// tamperedCallback follows <p>_cb with one of its query parameters replaced.
+const tamperedCallback = (id, title, p, param, value, asserts) => request(id, title, "GET", "", {
+  base: `{{${p}_bad}}`, noAuth: true, noRedirect: true, noCookies: true, asserts,
+  pre: [`pm.variables.set('${p}_bad', pm.collectionVariables.get('${p}_cb').replace(/([?&]${param}=)[^&]*/, '$1${value}'));`],
+});
+
+const AUTH78 = folder("AUTH-78 The OAuth callback returns to the caller's return_url", `Setup: dashboard auth on, admin credentials; ${PU_TEXT(false)}; fleet server auth78 as an OAuth protected resource with a shared OAuth client on it; ${PU_SERVER_TEXT("auth78u")}, verified as admin, where auth78u-sess1 completed as alice. mcp_oauth_return_url_allowlist starts empty and is then ${lit(RETURN_ORIGINS)}. Each sign-in is started with or without return_url ${RETURN_URL}, and the Location of Bifrost's callback is read.`, [
+  readConfig("AUTH-78"),
+  returnAllowlist("AUTH-78", []),
+  ...asServer("AUTH-78", "auth78"),
+  request("AUTH-78", "create with a return_url while no origin is allowed is refused", "POST", "/api/mcp/client", { body: oauthBody("auth78-o", "auth78", "auth78", { return_url: RETURN_URL }), asserts: REFUSED_RETURN }),
+  putConfig("AUTH-78", "an allowlist entry with a path is refused", ["cc.mcp_oauth_return_url_allowlist = ['https://app.example.com/mcp'];"], REFUSED_RETURN),
+  putConfig("AUTH-78", "a plain http allowlist entry off localhost is refused", ["cc.mcp_oauth_return_url_allowlist = ['http://app.example.com'];"], REFUSED_RETURN),
+  ...[["a wildcard host", "https://*.example.com"], ["userinfo", "https://user:[EMAIL-1]"], ["a query", "https://app.example.com?x=1"], ["a fragment", "https://app.example.com#frag"], ["no scheme", "app.example.com"], ["a non-http scheme", "javascript://app.example.com"], ["an empty string", ""]].map(([label, entry]) =>
+    putConfig("AUTH-78", `an allowlist entry with ${label} is refused`, [`cc.mcp_oauth_return_url_allowlist = [${lit(entry)}];`], REFUSED_RETURN)),
+  allowlistIs("AUTH-78", "the refused updates left the allowlist empty", []),
+  returnAllowlist("AUTH-78", RETURN_ORIGINS),
+  putConfig("AUTH-78", "an update without mcp_oauth_return_url_allowlist is accepted", [...RETURN_CONFIG, "delete cc.mcp_oauth_return_url_allowlist;"], [A.status(200)]),
+  allowlistIs("AUTH-78", "an update without the key keeps the allowlist", RETURN_ORIGINS),
+  returnAllowlist("AUTH-78", RETURN_ORIGINS, ["cc.whitelisted_routes = ['/api/config'];"]),
+  bypassedAllowlist("AUTH-78", "an update with no credential that resends the allowlist is accepted", RETURN_ORIGINS, [A.status(200)]),
+  bypassedAllowlist("AUTH-78", "an update with no credential that adds an origin is refused", [...RETURN_ORIGINS, "https://evil.test"], [A.status(403), A.msgContains("mcp_oauth_return_url_allowlist requires an authenticated admin session")]),
+  bypassedAllowlist("AUTH-78", "an update with no credential that clears the allowlist is refused", [], [A.status(403), A.msgContains("mcp_oauth_return_url_allowlist requires an authenticated admin session")]),
+  allowlistIs("AUTH-78", "the refused updates with no credential left the allowlist as it was", RETURN_ORIGINS),
+  returnAllowlist("AUTH-78", RETURN_ORIGINS),
+  request("AUTH-78", "create with a return_url on another origin is refused", "POST", "/api/mcp/client", { body: oauthBody("auth78-o", "auth78", "auth78", { return_url: "https://app.example.com.evil.test/done" }), asserts: REFUSED_RETURN }),
+  ...[
+    ["the allowed origin as userinfo", "https://[EMAIL-2]/done", "return_url must be an absolute http(s) URL"],
+    ["an http downgrade of an allowed origin", "http://app.example.com/done", "return_url must use https unless the host is localhost"],
+    ["another port on an allowed host", "https://app.example.com:8443/done", "mcp_oauth_return_url_allowlist"],
+    ["localhost on a port not listed", "http://localhost:4000/done", "mcp_oauth_return_url_allowlist"],
+    ["a protocol-relative URL", "//app.example.com/done", "return_url must be an absolute http(s) URL"],
+    ["a javascript: URL", "javascript:alert(1)", "return_url must be an absolute http(s) URL"],
+    ["a fragment", "https://app.example.com/done#x", "return_url must not carry userinfo or a fragment"],
+    ["a backslash before the host", "https://app.example.com\\@evil.test/done", "return_url must be an absolute http(s) URL"],
+    ["more than 2048 characters", "https://app.example.com/" + "a".repeat(2100), "return_url must be at most 2048 characters"],
+  ].map(([label, url, message]) => request("AUTH-78", `create with a return_url that is ${label} is refused`, "POST", "/api/mcp/client", { body: oauthBody("auth78-o", "auth78", "auth78", { return_url: url }), asserts: [A.status(400), A.msgContains(message)] })),
+  request("AUTH-78", "the refused creates made no client", "GET", "/api/mcp/client/auth78-o", { asserts: [A.status(404)] }),
+  createOAuth("AUTH-78", "create with the return_url", oauthBody("auth78-o", "auth78", "auth78", { return_url: RETURN_URL }), "auth78"),
+  consentAs("AUTH-78", "consent for the new client as id1", "auth78", "id1"),
+  followCallback("AUTH-78", "the create callback returns to the return_url with status=success", "auth78", [A.status(302), returnsTo("status=success&tenant=acme")]),
+  followCallback("AUTH-78", "the same callback followed again does not return to the return_url", "auth78", [A.status(302), notReturned]),
+  completeOAuth("AUTH-78", "complete the new client", "auth78", [A.status(200)]),
+  reauthorizeTo("AUTH-78", "reauthorize with a return_url on another origin is refused", "auth78-o", "auth78x", "https://evil.test/done", REFUSED_RETURN),
+  ...[["off the dashboard", "/api/mcp/clients"], ["that walks out of the dashboard", "/workspace/../api/mcp/clients"], ["with a backslash", "/workspace/\\evil.test"], ["with two leading slashes", "//evil.test/workspace/"]].map(([label, path]) =>
+    reauthorizeTo("AUTH-78", `reauthorize with a return_url path ${label} is refused`, "auth78-o", "auth78x", path, [A.status(400), A.msgContains("return_url must be an absolute http(s) URL")])),
+  reauthorizeTo("AUTH-78", "reauthorize with a dashboard path as the return_url", "auth78-o", "auth78", "/workspace/mcp-registry?from=sign-in"),
+  consentAs("AUTH-78", "consent for the dashboard path as id2", "auth78", "id2"),
+  followCallback("AUTH-78", "the callback returns to the dashboard path with status=success", "auth78", [A.status(302), locationEnds("/workspace/mcp-registry?from=sign-in&status=success"), notReturned]),
+  completeOAuth("AUTH-78", "complete the reauthorization with the dashboard path", "auth78", [A.status(200)]),
+  reauthorizeTo("AUTH-78", "reauthorize with the return_url", "auth78-o", "auth78", RETURN_URL),
+  consentAs("AUTH-78", "consent for the reauthorization as id2", "auth78", "id2"),
+  followCallback("AUTH-78", "the reauthorize callback returns to the return_url with status=success", "auth78", [A.status(302), returnsTo("status=success&tenant=acme")]),
+  completeOAuth("AUTH-78", "complete the reauthorization", "auth78", [A.status(200)]),
+  request("AUTH-78", "reauthorize with a malformed body is refused", "POST", "/api/mcp/client/auth78-o/reauthorize", { raw: "{not json", asserts: [A.status(400), A.msgContains("Invalid request body")] }),
+  ...returnRound("AUTH-78", "a return_url without a query", "auth78-o", "auth78", "https://app.example.com/done", "https://app.example.com/done?status=success"),
+  ...returnRound("AUTH-78", "a bare origin as return_url", "auth78-o", "auth78", "https://app.example.com", "https://app.example.com/?status=success"),
+  ...returnRound("AUTH-78", "a return_url carrying its own status and error", "auth78-o", "auth78", "https://app.example.com/done?status=hacked&error=x&keep=1", "https://app.example.com/done?keep=1&status=success"),
+  ...returnRound("AUTH-78", "a return_url with an encoded query value", "auth78-o", "auth78", "https://app.example.com/done?next=%2Fa%3Fb%3D1%26c%3D2", "https://app.example.com/done?next=%2Fa%3Fb%3D1%26c%3D2&status=success"),
+  ...returnRound("AUTH-78", "a return_url naming port 443", "auth78-o", "auth78", "https://app.example.com:443/done", "https://app.example.com:443/done?status=success"),
+  ...returnRound("AUTH-78", "a return_url whose host differs in case from its allowlist entry", "auth78-o", "auth78", "https://app2.example.com/done", "https://app2.example.com/done?status=success"),
+  ...returnRound("AUTH-78", "an http localhost return_url", "auth78-o", "auth78", "http://localhost:3999/cb", "http://localhost:3999/cb?status=success"),
+  reauthorizeTo("AUTH-78", "reauthorize with the return_url, to be started again", "auth78-o", "auth78", RETURN_URL),
+  reauthorizeTo("AUTH-78", "start the reauthorization again without a return_url", "auth78-o", "auth78", null),
+  consentAs("AUTH-78", "consent for the reauthorization started again", "auth78", "id2"),
+  followCallback("AUTH-78", "a sign-in started again without a return_url keeps the Bifrost page", "auth78", callbackSuccess()),
+  completeOAuth("AUTH-78", "complete the reauthorization started again", "auth78", [A.status(200)]),
+  request("AUTH-78", "reregister with a return_url on another origin is refused", "POST", "/api/mcp/client/auth78-o/reregister", { body: { return_url: "https://evil.test/done" }, asserts: REFUSED_RETURN }),
+  request("AUTH-78", "reregister with the return_url", "POST", "/api/mcp/client/auth78-o/reregister", { body: { return_url: RETURN_URL }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('auth78_au', pm.response.json().authorize_url);"] }),
+  consentAs("AUTH-78", "consent on the new registration as id2", "auth78", "id2"),
+  followCallback("AUTH-78", "the reregister callback returns to the return_url with status=success", "auth78", [A.status(302), returnsTo("status=success&tenant=acme")]),
+  completeOAuth("AUTH-78", "complete the reregistration", "auth78", [A.status(200)]),
+  request("AUTH-78", "initiate-verification with a return_url on another origin is refused", "POST", "/api/mcp/client/auth78-o/initiate-verification", { body: { return_url: "https://evil.test/done" }, asserts: REFUSED_RETURN }),
+  reauthorizeTo("AUTH-78", "reauthorize without a return_url", "auth78-o", "auth78", null),
+  consentAs("AUTH-78", "consent for the reauthorization without a return_url", "auth78", "id2"),
+  followCallback("AUTH-78", "without a return_url the callback keeps the Bifrost page", "auth78", callbackSuccess()),
+  completeOAuth("AUTH-78", "complete the reauthorization without a return_url", "auth78", [A.status(200)]),
+  reauthorizeTo("AUTH-78", "reauthorize with the return_url, before its origin is removed", "auth78-o", "auth78", RETURN_URL),
+  returnAllowlist("AUTH-78", []),
+  consentAs("AUTH-78", "consent after the origin was removed from the allowlist", "auth78", "id2"),
+  followCallback("AUTH-78", "an origin removed before the callback keeps the Bifrost page", "auth78", callbackSuccess()),
+  completeOAuth("AUTH-78", "complete the reauthorization whose origin was removed", "auth78", [A.status(200)]),
+  returnAllowlist("AUTH-78", RETURN_ORIGINS),
+  ...puConnect("AUTH-78", "auth78u"),
+  execTool("AUTH-78", "setup: execute as auth78u-sess1 opens a flow", "auth78u-echo_tool", [A.status(400), keepFlow("auth78u_f")], { session: "auth78u-sess1" }),
+  ...puFinish("AUTH-78", "auth78u_f", "alice", "the flow"),
+  saveSession("AUTH-78", "setup: find auth78u-sess1's token entry", "auth78u-u", sessionPred("auth78u-sess1"), "auth78u_t"),
+  request("AUTH-78", "connect with a return_url on another origin is refused", "POST", "/api/mcp/sessions/connect", { body: { mcp_client_id: "auth78u-u", return_url: "https://evil.test/done" }, asserts: REFUSED_RETURN }),
+  request("AUTH-78", "connect with a return_url path off the dashboard is refused", "POST", "/api/mcp/sessions/connect", { body: { mcp_client_id: "auth78u-u", return_url: "/api/mcp/clients" }, asserts: [A.status(400), A.msgContains("return_url must be an absolute http(s) URL")] }),
+  request("AUTH-78", "connect with a dashboard path gets as far as needing a signed-in user", "POST", "/api/mcp/sessions/connect", { body: { mcp_client_id: "auth78u-u", return_url: "/workspace/home?tab=access" }, asserts: [A.status(403), A.msgEquals("Connecting to an MCP server needs a signed-in user.")] }),
+  request("AUTH-78", "connect with the return_url gets as far as needing a signed-in user", "POST", "/api/mcp/sessions/connect", { body: { mcp_client_id: "auth78u-u", return_url: RETURN_URL }, asserts: [A.status(403), A.msgEquals("Connecting to an MCP server needs a signed-in user.")] }),
+  request("AUTH-78", "reauth the session with a return_url on another origin is refused", "POST", "/api/mcp/sessions/{{auth78u_t}}/reauth", { body: { return_url: "https://evil.test/done" }, asserts: REFUSED_RETURN }),
+  request("AUTH-78", "reauth the session with the return_url", "POST", "/api/mcp/sessions/{{auth78u_t}}/reauth", { body: { return_url: RETURN_URL }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('auth78u_rf', pm.response.json().session_id);"] }),
+  flowStart("AUTH-78", "start the session's new flow", "auth78u_rf"),
+  consentAs("AUTH-78", "consent for the session's new flow as alice", "auth78u_rf", "alice"),
+  followCallback("AUTH-78", "the per-user callback returns to the return_url with status=success", "auth78u_rf", [A.status(302), returnsTo("status=success&tenant=acme")]),
+  execTool("AUTH-78", "auth78u-sess1 still executes after signing in again", "auth78u-echo_tool", [A.status(200)], { session: "auth78u-sess1" }),
+  request("AUTH-78", "reauth the session with no body is accepted", "POST", "/api/mcp/sessions/{{auth78u_t}}/reauth", { asserts: [A.status(200)] }),
+  reauthorizeTo("AUTH-78", "reauthorize the shared client with the return_url, for a tampered callback", "auth78-o", "auth78", RETURN_URL),
+  consentAs("AUTH-78", "consent for the reauthorization whose callback is tampered with", "auth78", "id2"),
+  tamperedCallback("AUTH-78", "a callback with an unknown state does not return to the return_url", "auth78", "state", "not-a-real-state", [A.status(302), notReturned]),
+  tamperedCallback("AUTH-78", "a callback with a code the authorization server refuses returns to the return_url with status=failed", "auth78", "code", "bogus-code", [A.status(302), returnsTo("error=OAuth+authentication+failed.&status=failed&tenant=acme")]),
+  reauthorizeTo("AUTH-78", "reauthorize the shared client with the return_url, to be denied", "auth78-o", "auth78", RETURN_URL),
+  mockAuth("AUTH-78", "auth78", "setup: auth78's authorization server denies", { oauth: { deny: true } }),
+  consentAs("AUTH-78", "the authorization server redirects with error=access_denied", "auth78", null, [A.status(302), A.custom("Location carries error=access_denied", ["pm.expect(pm.response.headers.get('Location'), 'Location').to.include('error=access_denied');"])]),
+  followCallback("AUTH-78", "a denied sign-in returns to the return_url with status=failed and the error", "auth78", [A.status(302), returnsTo("error=Authentication+was+denied+or+failed.+Please+try+again.&status=failed&tenant=acme")]),
+  deleteClient("AUTH-78", "auth78-o"),
+  deleteClient("AUTH-78", "auth78u-u"),
+  returnAllowlist("AUTH-78", []),
+  restoreConfig("AUTH-78"),
+]);
+
 const AUTH60 = folder("AUTH-60 Reauthorizing a per-user OAuth client keeps its callers signed in", `Setup: ${PU_TEXT(false)}; ${PU_SERVER_TEXT("auth60")}, verified as admin; auth60-sess1 completes as alice and makes one call. Then the admin reauthorizes the client.`, [
   ...puConfig("AUTH-60", false),
   ...puConnect("AUTH-60", "auth60"),
@@ -4903,6 +5039,89 @@ const AUTH61 = folder("AUTH-61 A per-user OAuth client whose admin credential is
   request("AUTH-61", "refresh-tools works again", "POST", "/api/mcp/client/auth61-u/refresh-tools", { asserts: [A.status(200), A.jsonEquals("tool_count", 2)] }),
   deleteClient("AUTH-61", "auth61-u"),
   restoreConfig("AUTH-61"),
+]);
+
+// standIn asserts the caller sign-in the client list names as refreshing the tool list: mode ("session"), or null for
+// none. A session sign-in carries no name, so beforeVar tells two apart: the one named signed in before the second
+// held in that variable (signed_in_at is whole seconds).
+const standIn = (mode, beforeVar) => A.custom(mode ? `last_user_credential_in_use names a ${mode} sign-in with a used_at${beforeVar ? ", the earlier one" : ""}` : "no last_user_credential_in_use", [
+  "var u = pm.response.json().clients[0].last_user_credential_in_use;",
+  ...(mode ? ["pm.expect(u, 'body: ' + pm.response.text()).to.be.an('object');", `pm.expect(u.auth_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`, "pm.expect(u.used_at, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;"] : ["pm.expect(u, 'body: ' + pm.response.text()).to.not.exist;"]),
+  ...(beforeVar ? [`pm.expect(Date.parse(u.signed_in_at), 'body: ' + pm.response.text()).to.be.below(Number(pm.collectionVariables.get(${lit(beforeVar)})));`] : []),
+]);
+// lastUserConfig is puConfig(id, false) with mcp_last_user_credential on.
+const lastUserConfig = (id) => [readConfig(id), putConfig(id, `setup: ${PU_TEXT(false)}, mcp_last_user_credential true`, ["cc.mcp_oauth_private_allowlist = ['127.0.0.1'];", "cc.mcp_enable_temp_token_auth = false;", "cc.mcp_last_user_credential = true;"], [A.status(200)])];
+// AFTER_ADMIN_EXPIRY delays a request 4s, past the 3s admin access token these folders issue.
+const AFTER_ADMIN_EXPIRY = { pre: ["setTimeout(function () {}, 4000);"] };
+const setLastUserCredential = (id, clientId, v, why = "") => request(id, `set last_user_credential ${v}${why}`, "PUT", `/api/mcp/client/${clientId}`, { body: { last_user_credential: v }, asserts: [A.status(200)] });
+const refreshTools = (id, clientId, title, asserts, opts = {}) => request(id, title, "POST", `/api/mcp/client/${clientId}/refresh-tools`, { ...opts, asserts });
+
+const AUTH79 = folder("AUTH-79 A caller's sign-in refreshes a per-user OAuth client's tools while its admin credential is dead", `Setup: ${PU_TEXT(false)}, mcp_last_user_credential true; ${PU_SERVER_TEXT("auth79", " whose authorization server issues 3s access tokens")}, verified as admin, last_user_credential left at inherit; auth79-sess1 completes as alice and makes one call. Then the authorization server revokes the admin's grant, and a refresh-tools that follows a revoke waits 4s first so it finds the admin token expired. After the admin reauthorizes, the grant is revoked once more with the setting disabled, so the stored stand-in record can be read.`, [
+  ...lastUserConfig("AUTH-79"),
+  ...puConnect("AUTH-79", "auth79", { access_ttl: "3s" }),
+  ...puSignIns("AUTH-79", "auth79", [["1", "alice"]]),
+  mockPost("AUTH-79", "auth79", "oauth/revoke", "setup: revoke the admin's grant", { identity: "admin" }),
+  refreshTools("AUTH-79", "auth79-u", "refresh-tools, 4s later, discovers with alice's sign-in", [A.status(200), A.jsonEquals("tool_count", 2)], AFTER_ADMIN_EXPIRY),
+  getClient("AUTH-79", "auth79-u", "the admin credential needs reauth, and the list names alice's session as the one in use", [credStatus("needs_reauth"), standIn("session")]),
+  mockGet("AUTH-79", "auth79", "the admin's refresh was refused and alice's was granted", [A.custom("a refused refresh_token request and a 200 one for alice", [
+    "var r = pm.response.json().oauth.log.filter(function (e) { return e.grant_type === 'refresh_token'; });",
+    "pm.expect(r.filter(function (e) { return e.status === 400 && e.error === 'invalid_grant'; }).length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+    "pm.expect(r.filter(function (e) { return e.status === 200 && e.identity === 'alice'; }).length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+    "pm.expect(r.filter(function (e) { return e.status === 200 && e.identity === 'admin'; }).length, 'log: ' + JSON.stringify(r)).to.equal(0);",
+  ])]),
+  execTool("AUTH-79", "execute as auth79-sess1 still runs as alice", "auth79-echo_tool", [A.status(200)], { session: "auth79-sess1" }),
+  setLastUserCredential("AUTH-79", "auth79-u", "disabled"),
+  getClient("AUTH-79", "auth79-u", "disabled for this client overrides the global setting: needs_reauth, nobody named", [clientState("needs_reauth"), credStatus("needs_reauth"), standIn(null)]),
+  refreshTools("AUTH-79", "auth79-u", "refresh-tools is refused while disabled", [A.status(500), A.msgContains("Failed to refresh MCP client tools")]),
+  setLastUserCredential("AUTH-79", "auth79-u", "inherit"),
+  request("AUTH-79", "an update to last_user_credential \"on\" is refused", "PUT", "/api/mcp/client/auth79-u", { body: { last_user_credential: "on" }, asserts: [A.status(400), A.msgEquals("invalid last_user_credential \"on\": must be one of \"inherit\", \"enabled\", \"disabled\"")] }),
+  request("AUTH-79", "a create with last_user_credential \"on\" is refused", "POST", "/api/mcp/client", { body: clientBody({ name: "auth79_bad", last_user_credential: "on" }), asserts: [A.status(400), A.msgEquals("invalid last_user_credential \"on\": must be one of \"inherit\", \"enabled\", \"disabled\"")] }),
+  keepAuthorize("AUTH-79", "reauthorize", "auth79-u", "reauthorize", "auth79"),
+  consentAs("AUTH-79", "consent as admin", "auth79", "admin"),
+  followCallback("AUTH-79", "follow the callback", "auth79", callbackSuccess()),
+  completeOAuth("AUTH-79", "complete", "auth79", [A.status(200)]),
+  getClient("AUTH-79", "auth79-u", "the admin credential is active again and nobody stands in for it", [clientState("healthy"), credStatus("active"), standIn(null)]),
+  refreshTools("AUTH-79", "auth79-u", "refresh-tools runs on the admin credential", [A.status(200), A.jsonEquals("tool_count", 2)]),
+  // The list reads the stand-in record only while the admin credential needs reauth, so the admin's grant is
+  // revoked again with the setting disabled (nothing is recorded), and the record is read once it is enabled.
+  setLastUserCredential("AUTH-79", "auth79-u", "disabled", " before the admin's grant is revoked again"),
+  mockPost("AUTH-79", "auth79", "oauth/revoke", "setup: revoke the admin's new grant", { identity: "admin" }),
+  refreshTools("AUTH-79", "auth79-u", "refresh-tools, 4s later, fails without using a caller's sign-in", [A.status(500), A.msgContains("Failed to refresh MCP client tools")], AFTER_ADMIN_EXPIRY),
+  setLastUserCredential("AUTH-79", "auth79-u", "enabled", " to read the stored record"),
+  getClient("AUTH-79", "auth79-u", "reinstalling the admin credential cleared the record: alice's earlier stand-in is not named", [clientState("needs_reauth"), credStatus("needs_reauth"), standIn(null)]),
+  deleteClient("AUTH-79", "auth79-u"),
+  restoreConfig("AUTH-79"),
+]);
+const AUTH80 = folder("AUTH-80 A stand-in sign-in the MCP server rejects is followed by the one before it", `Setup: ${PU_TEXT(false)}, mcp_last_user_credential true; ${PU_SERVER_TEXT("auth80", " whose authorization server issues 3s access tokens")}, verified as admin; the authorization server then issues 1h access tokens, and auth80-sess1 completes as alice, then auth80-sess2 as bob, each making one call. The authorization server revokes the admin's grant and bob's, so 4s later the admin token has expired and cannot be renewed, while bob's token, the most recent sign-in, is unexpired in Bifrost but refused by the server. refresh-tools must move on to alice's sign-in. With alice's grant revoked too, no sign-in is left.`, [
+  ...lastUserConfig("AUTH-80"),
+  ...puConnect("AUTH-80", "auth80", { access_ttl: "3s" }),
+  mockAuth("AUTH-80", "auth80", "setup: auth80's authorization server issues 1h access tokens from here on", { oauth: {} }),
+  ...puSignIns("AUTH-80", "auth80", [["1", "alice"]]),
+  request("AUTH-80", "setup: 1.1s after alice signed in, record the second bob will sign in after", "GET", "/control/auth80", { base: CHAOS, noAuth: true, asserts: [A.status(200)], pre: ["setTimeout(function () {}, 1100);"], extraTests: ["pm.collectionVariables.set('auth80_split', String(Math.floor(Date.now() / 1000) * 1000));"] }),
+  ...puSignIns("AUTH-80", "auth80", [["2", "bob"]]),
+  mockPost("AUTH-80", "auth80", "oauth/revoke", "setup: revoke the admin's grant", { identity: "admin" }),
+  mockPost("AUTH-80", "auth80", "oauth/revoke", "setup: revoke bob's grant", { identity: "bob" }),
+  mockGet("AUTH-80", "auth80", "setup: record bob's refresh token and how many requests auth80 has turned away", [], [
+    "var o = pm.response.json().oauth;",
+    "pm.collectionVariables.set('auth80_rej', String(o.counters.rejected));",
+    "pm.collectionVariables.set('auth80_bob_rt', (o.grants.filter(function (g) { return g.identity === 'bob'; })[0] || {}).refresh_token || '');",
+  ]),
+  refreshTools("AUTH-80", "auth80-u", "refresh-tools, 4s later, discovers with alice's sign-in after bob's is refused", [A.status(200), A.jsonEquals("tool_count", 2)], AFTER_ADMIN_EXPIRY),
+  getClient("AUTH-80", "auth80-u", "the admin credential needs reauth, and a caller's session is named as the one in use", [credStatus("needs_reauth"), standIn("session", "auth80_split")]),
+  mockGet("AUTH-80", "auth80", "the server turned bob's token away, and Bifrost never tried to renew it", [A.custom("a request was turned away, and no refresh_token request presents bob's refresh token", [
+    "var o = pm.response.json().oauth;",
+    "pm.expect(o.counters.rejected - Number(pm.collectionVariables.get('auth80_rej')), 'counters: ' + JSON.stringify(o.counters)).to.be.at.least(1);",
+    "var bob = pm.collectionVariables.get('auth80_bob_rt');",
+    "pm.expect(bob, 'bob has a refresh token on record').to.be.a('string').and.not.empty;",
+    "var r = o.log.filter(function (e) { return e.grant_type === 'refresh_token'; });",
+    "pm.expect(r.filter(function (e) { return e.refresh_token === bob; }).length, 'log: ' + JSON.stringify(r)).to.equal(0);",
+  ])]),
+  execTool("AUTH-80", "execute as auth80-sess1 still runs as alice", "auth80-echo_tool", [A.status(200)], { session: "auth80-sess1" }),
+  mockPost("AUTH-80", "auth80", "oauth/revoke", "setup: revoke alice's grant", { identity: "alice" }),
+  refreshTools("AUTH-80", "auth80-u", "refresh-tools fails once every sign-in is refused", [A.status(500), A.msgContains("Failed to refresh MCP client tools")]),
+  getClient("AUTH-80", "auth80-u", "with no sign-in left, nobody is named as standing in", [credStatus("needs_reauth"), standIn(null)]),
+  deleteClient("AUTH-80", "auth80-u"),
+  restoreConfig("AUTH-80"),
 ]);
 
 const AUTH62 = folder("AUTH-62 Per-call OAuth client: grant revoked, then reauthorized", `Setup: ${ALLOWLIST_TEXT}; fleet server auth62 (echo_tool, add_tool) as an OAuth protected resource with dynamic registration; an OAuth client on it, per call, connected as id1, which makes one call; then the authorization server revokes the grant, so the next refresh gets invalid_grant.`, [
@@ -8468,6 +8687,7 @@ const EP62 = folder("EP-62 Modern OAuth", `Setup: ${FLEET}; the full-access VK (
 const EP63 = folder("EP-63 Modern transport rules and read errors", `Setup: ${FLEET}; no server offers resources or prompts; requests on protocol ${MODERN}.`, [
   ...fleetSetup("EP-63"),
   modernRpc("EP-63", "resources/read without Mcp-Name", "resources/read", { uri: "file:///nope" }, [A.status(400), rpcError(-32020, 'header mismatch: Mcp-Name: missing required header for method "resources/read"')]),
+  rpc("EP-63", "tools/list naming the version only in the body", modernMsg("tools/list"), { headers: [MCP_ACCEPT, { key: "Mcp-Method", value: "tools/list" }], asserts: [A.status(200), toolNamesInList(ALL_TOOLS)] }),
   rpc("EP-63", "an Mcp-Method that disagrees with the body", modernMsg("tools/list"), { headers: modernHeaders("tools/call", "alpha-echo"), asserts: [A.status(400), rpcError(-32020)] }),
   rpc("EP-63", "protocol version 2099-01-01", modernMsg("tools/list", {}, "2099-01-01"), { headers: modernHeaders("tools/list", undefined, [], "2099-01-01"), asserts: [A.status(400), rpcError(-32022)] }),
   request("EP-63", `GET /mcp on ${MODERN}`, "GET", "/mcp", { noAuth: true, headers: [{ key: "Accept", value: "text/event-stream" }, { key: "MCP-Protocol-Version", value: MODERN }], asserts: [A.status(405)] }),
@@ -14079,14 +14299,14 @@ const SET33 = folder("SET-33 server_type_on_slug is stored, read back and valida
   getClient("SET-33", "set-33-a", "a client that never set it reads back as inherit", [clientField("config.server_type_on_slug", "inherit")]),
   request("SET-33", "set server_type_on_slug disabled", "PUT", "/api/mcp/client/set-33-a", { body: { server_type_on_slug: "disabled" }, asserts: [A.status(200)] }),
   getClient("SET-33", "set-33-a", "disabled reads back", [clientField("config.server_type_on_slug", "disabled")]),
-  request("SET-33", "an update to \"on\" is refused", "PUT", "/api/mcp/client/set-33-a", { body: { server_type_on_slug: "on" }, asserts: [A.status(400), A.msgContains("server_type_on_slug")] }),
+  request("SET-33", "an update to \"on\" is refused", "PUT", "/api/mcp/client/set-33-a", { body: { server_type_on_slug: "on" }, asserts: [A.status(400), A.msgEquals("invalid server_type_on_slug \"on\": must be one of \"inherit\", \"enabled\", \"disabled\"")] }),
   request("SET-33", "an update that omits server_type_on_slug", "PUT", "/api/mcp/client/set-33-a", { body: { tools_to_auto_execute: ["echo_tool"] }, asserts: [A.status(200)] }),
   getClient("SET-33", "set-33-a", "neither update changed it", [clientField("config.server_type_on_slug", "disabled")]),
   request("SET-33", "set server_type_on_slug inherit", "PUT", "/api/mcp/client/set-33-a", { body: { server_type_on_slug: "inherit" }, asserts: [A.status(200)] }),
   getClient("SET-33", "set-33-a", "inherit clears the override", [clientField("config.server_type_on_slug", "inherit")]),
   request("SET-33", "a create with \"on\" is refused", "POST", "/api/mcp/client", {
     body: httpClient("set-33-bad", "alpha_bad", "alpha", { tools_to_execute: ["*"], server_type_on_slug: "on" }),
-    asserts: [A.status(400), A.msgEquals("Invalid request payload")],
+    asserts: [A.status(400), A.msgEquals("invalid server_type_on_slug \"on\": must be one of \"inherit\", \"enabled\", \"disabled\"")],
   }),
   createClient("SET-33", httpClient("set-33-b", "alpha_b", "alpha", { tools_to_execute: ["*"], server_type_on_slug: "enabled" }), "create client alpha_b with server_type_on_slug enabled"),
   getClient("SET-33", "set-33-b", "enabled reads back", [clientField("config.server_type_on_slug", "enabled")]),
@@ -15659,7 +15879,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
