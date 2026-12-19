@@ -1,10 +1,10 @@
 ---
 title: "Log Exports"
-description: "Offload Bifrost request and response payloads to S3, GCS, or Azure Blob Storage while keeping searchable metadata in the logs database."
+description: "Offload Bifrost request and response payloads to S3, GCS, Cloudflare R2, or Azure Blob Storage while keeping searchable metadata in the logs database."
 icon: "download"
 ---
 
-Bifrost's log store can be paired with an **object storage** backend (S3, GCS, or Azure Blob Storage) so that large request/response payloads are streamed to durable object storage while the logs database (SQLite, Postgres, or ClickHouse) keeps only searchable metadata, indexes, and pointers. This keeps the database small and fast, makes payloads cheap to retain for long periods, and lets you query archived traffic from your own data lake.
+Bifrost's log store can be paired with an **object storage** backend (S3, GCS, Cloudflare R2, or Azure Blob Storage) so that large request/response payloads are streamed to durable object storage while the logs database (SQLite, Postgres, or ClickHouse) keeps only searchable metadata, indexes, and pointers. This keeps the database small and fast, makes payloads cheap to retain for long periods, and lets you query archived traffic from your own data lake.
 
 ## How it works
 
@@ -15,7 +15,7 @@ logs_store
 ├── enabled
 ├── type            (sqlite | postgres | clickhouse)
 ├── config          (SQLite path, or Postgres / ClickHouse connection)
-├── object_storage              ← S3, GCS, or Azure payload offload (optional)
+├── object_storage              ← S3, GCS, R2, or Azure payload offload (optional)
 ├── object_storage_peers        ← other regions' buckets this node reads from (optional)
 ├── object_storage_exclude_fields
 └── object_storage_exclude_request_types
@@ -39,7 +39,7 @@ Error details stay in the database with three limits:
 - **Logs written by earlier versions** with object storage on hold their error details only in object storage. They are not backfilled, so they stay out of the error breakdowns. Opening one of those logs still shows its error details.
 </Note>
 
-Logs support **S3**, **GCS**, and **Azure Blob Storage**. Azure also supports skills files. Azure audit-log archival has not been verified. Local filesystem and data warehouse destinations are not supported.
+Logs support **S3**, **GCS**, **Cloudflare R2**, and **Azure Blob Storage**. Azure also supports skills files. Azure audit-log archival has not been verified. Local filesystem and data warehouse destinations are not supported.
 
 ## Configuration via `config.json`
 
@@ -108,7 +108,7 @@ S3 fields (all values support the `env.<NAME>` indirection to read from environm
 | `secret_access_key` | conditional | Pairs with `access_key_id`. |
 | `session_token` | optional | For temporary STS credentials. |
 | `role_arn` | optional | Assume this role instead of using static keys. |
-| `endpoint` | optional | Override for S3-compatible stores (MinIO, Cloudflare R2, Wasabi). |
+| `endpoint` | optional | Override for S3-compatible stores (MinIO, Wasabi). For Cloudflare R2, use `type: "r2"` instead; see [Cloudflare R2](/deployment-guides/config-json/storage#cloudflare-r2). |
 | `force_path_style` | optional | Set `true` for most S3-compatible endpoints. |
 | `prefix` | optional | Object key prefix. Defaults to `bifrost`. |
 | `compress` | optional | Legacy gzip switch, same as `"compression": "gzip"`. Defaults to `false`. |
