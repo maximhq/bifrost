@@ -20,7 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { resetDurationLabels } from "@/lib/constants/governance";
+import { resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { getErrorMessage, useDeleteCustomerMutation } from "@/lib/store";
 import { Customer } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
@@ -36,11 +36,12 @@ import { toast } from "sonner";
 import { CustomersEmptyState } from "./customersEmptyState";
 import CustomerSheet from "./customerSheet";
 import { useActionParam } from "@/hooks/useActionParam";
-import { getLocale } from "@/lib/i18n";
+import i18n, { getLocale } from "@/lib/i18n";
 
-// Helper to format reset duration for display
-const formatResetDuration = (duration: string) => {
-	return resetDurationLabels[duration] || duration;
+// Reset label, with the "(calendar)" suffix when the owner of the limits is calendar-aligned.
+const formatResetDuration = (duration: string, calendarAligned?: boolean) => {
+	const label = resetDurationLabels[duration] || duration;
+	return calendarAligned && supportsCalendarAlignment(duration) ? i18n.t("calendarAlignedLabel", { ns: "common", label }) : label;
 };
 
 const ACTIONS_COLUMN_CLASS = `sticky right-0 z-10 w-[56px] min-w-[56px] text-right ${PIN_SHADOW_RIGHT}`;
@@ -328,6 +329,7 @@ export default function CustomersTable({
 											// row shows the profile's.
 											const profile = profileLimits[customer.id];
 											const rateLimit = profile ? profile.rateLimit : customer.rate_limit;
+											const calendarAligned = profile ? profile.calendarAligned : customer.calendar_aligned;
 
 											// Budget calculations (most-exhausted budget drives the row highlight)
 											const budgets = profile ? profile.budgets : (customer.budgets ?? []);
@@ -408,7 +410,7 @@ export default function CustomersTable({
 																					<div className="flex items-center justify-between gap-4">
 																						<span className="text-sm font-medium">{formatCurrency(limit)}</span>
 																						<span className="text-muted-foreground text-xs">
-																							{formatResetDuration(budget.reset_duration)}
+																							{formatResetDuration(budget.reset_duration, calendarAligned)}
 																						</span>
 																					</div>
 																					<Progress
@@ -430,7 +432,7 @@ export default function CustomersTable({
 																					{formatCurrency(budget.current_usage)} / {formatCurrency(limit)}
 																				</p>
 																				<p className="text-primary-foreground/80 text-xs">
-																					{t("usage.resets", { period: formatResetDuration(budget.reset_duration) })}
+																					{t("usage.resets", { period: formatResetDuration(budget.reset_duration, calendarAligned) })}
 																				</p>
 																			</TooltipContent>
 																		</Tooltip>
@@ -453,7 +455,7 @@ export default function CustomersTable({
 																						{t("usage.tokens", { value: rateLimit.token_max_limit.toLocaleString(getLocale()) })}
 																					</span>
 																					<span className="text-muted-foreground">
-																						{formatResetDuration(rateLimit.token_reset_duration || "1h")}
+																						{formatResetDuration(rateLimit.token_reset_duration || "1h", calendarAligned)}
 																					</span>
 																				</div>
 																				<Progress
@@ -478,7 +480,9 @@ export default function CustomersTable({
 																				})}
 																			</p>
 																			<p className="text-primary-foreground/80 text-xs">
-																				{t("usage.resets", { period: formatResetDuration(rateLimit.token_reset_duration || "1h") })}
+																				{t("usage.resets", {
+																					period: formatResetDuration(rateLimit.token_reset_duration || "1h", calendarAligned),
+																				})}
 																			</p>
 																		</TooltipContent>
 																	</Tooltip>
@@ -492,7 +496,7 @@ export default function CustomersTable({
 																						{t("usage.req", { value: rateLimit.request_max_limit.toLocaleString(getLocale()) })}
 																					</span>
 																					<span className="text-muted-foreground">
-																						{formatResetDuration(rateLimit.request_reset_duration || "1h")}
+																						{formatResetDuration(rateLimit.request_reset_duration || "1h", calendarAligned)}
 																					</span>
 																				</div>
 																				<Progress
@@ -517,7 +521,9 @@ export default function CustomersTable({
 																				})}
 																			</p>
 																			<p className="text-primary-foreground/80 text-xs">
-																				{t("usage.resets", { period: formatResetDuration(rateLimit.request_reset_duration || "1h") })}
+																				{t("usage.resets", {
+																					period: formatResetDuration(rateLimit.request_reset_duration || "1h", calendarAligned),
+																				})}
 																			</p>
 																		</TooltipContent>
 																	</Tooltip>
