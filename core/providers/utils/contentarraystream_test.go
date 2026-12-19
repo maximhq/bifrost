@@ -45,6 +45,32 @@ func TestContentArrayStreamResponseHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("returns unmarshal error and preserves raw response on malformed frame", func(t *testing.T) {
+		body := []byte(`{`)
+		var resp schemas.BifrostChatResponse
+		_, rawResponse, bifrostErr := ContentArrayStreamResponseHandler(body, &resp, nil, false, true)
+		if bifrostErr == nil {
+			t.Fatal("expected unmarshal error for malformed frame, got nil")
+		}
+		if !bifrostErr.IsBifrostError || bifrostErr.Error == nil || bifrostErr.Error.Message != schemas.ErrProviderResponseUnmarshal {
+			t.Fatalf("expected %q error, got %+v", schemas.ErrProviderResponseUnmarshal, bifrostErr)
+		}
+		if rawStr, ok := rawResponse.(string); !ok || rawStr != "{" {
+			t.Fatalf("expected rawResponse %q, got %#v", "{", rawResponse)
+		}
+	})
+
+	t.Run("rejects thinking block after text block", func(t *testing.T) {
+		body := []byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"ALFA"},{"type":"thinking","thinking":[{"type":"text","text":"step 1"}]}]}}]}`)
+		var resp schemas.BifrostChatResponse
+		_, _, bifrostErr := ContentArrayStreamResponseHandler(body, &resp, nil, false, false)
+		if bifrostErr == nil {
+			t.Fatal("expected error for thinking block after text block, got nil")
+		}
+	})
+}
+
+func TestLenientContentArrayStreamResponseHandler(t *testing.T) {
 	t.Run("passes malformed frame through between valid deltas", func(t *testing.T) {
 		frames := [][]byte{
 			[]byte(`{"choices":[{"index":0,"delta":{"content":"first"}}]}`),
@@ -55,7 +81,7 @@ func TestContentArrayStreamResponseHandler(t *testing.T) {
 		var got []string
 		for i, frame := range frames {
 			var resp schemas.BifrostChatResponse
-			_, _, bifrostErr := ContentArrayStreamResponseHandler(frame, &resp, nil, false, false)
+			_, _, bifrostErr := LenientContentArrayStreamResponseHandler(frame, &resp, nil, false, false)
 			if bifrostErr != nil {
 				t.Fatalf("frame %d unexpected error: %v", i, bifrostErr)
 			}
@@ -66,15 +92,6 @@ func TestContentArrayStreamResponseHandler(t *testing.T) {
 
 		if len(got) != 2 || got[0] != "first" || got[1] != "second" {
 			t.Fatalf("expected deltas [first second], got %v", got)
-		}
-	})
-
-	t.Run("rejects thinking block after text block", func(t *testing.T) {
-		body := []byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"ALFA"},{"type":"thinking","thinking":[{"type":"text","text":"step 1"}]}]}}]}`)
-		var resp schemas.BifrostChatResponse
-		_, _, bifrostErr := ContentArrayStreamResponseHandler(body, &resp, nil, false, false)
-		if bifrostErr == nil {
-			t.Fatal("expected error for thinking block after text block, got nil")
 		}
 	})
 }

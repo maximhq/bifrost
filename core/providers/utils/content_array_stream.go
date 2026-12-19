@@ -13,7 +13,18 @@ import (
 
 // ContentArrayStreamResponseHandler normalizes text and thinking arrays while keeping original
 // provider bytes available for raw-response diagnostics, including parse failures.
+// Invalid JSON frames return a terminal provider-unmarshal error.
 func ContentArrayStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
+	return contentArrayStreamResponseHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, false)
+}
+
+// LenientContentArrayStreamResponseHandler behaves like ContentArrayStreamResponseHandler,
+// except invalid JSON frames are logged and skipped rather than failing the stream.
+func LenientContentArrayStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
+	return contentArrayStreamResponseHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, true)
+}
+
+func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool, skipMalformed bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
 	if sendBackRawResponse {
 		var raw bytes.Buffer
 		if err := schemas.Compact(&raw, responseBody); err != nil {
@@ -27,7 +38,15 @@ func ContentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 		if sendBackRawRequest && requestBody != nil {
 			rawRequest = compactRawJSON(requestBody)
 		}
-		return rawRequest, rawResponse, nil
+		umErr := sonic.Unmarshal(responseBody, response)
+		if umErr == nil {
+			umErr = fmt.Errorf("invalid JSON in stream response")
+		}
+		if skipMalformed {
+			getLogger().Warn("Failed to parse stream response: %v", umErr)
+			return rawRequest, rawResponse, nil
+		}
+		return rawRequest, rawResponse, NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr)
 	}
 
 	normalized, err := normalizeContentArrayStreamContent(responseBody)
