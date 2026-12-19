@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -14,6 +15,10 @@ import (
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
+	"net"
+	"sync"
+	"sync/atomic"
 )
 
 // An upstream that dies mid-SSE closes its connection on a chunk boundary, which
@@ -152,6 +157,55 @@ func chatChunk(content string, finishReason *string) string {
 		`"choices":[{"index":0,"delta":` + delta + `,"finish_reason":` + finish + `}]}` + "\n\n"
 }
 
+func TestChatStreamContentLengthTruncationAfterFinishReason(t *testing.T) {
+	for _, extraBytes := range []int{0, 100} {
+		t.Run(fmt.Sprintf("missing_%d_bytes", extraBytes), func(t *testing.T) {
+			body := chatChunk("hello", nil) + chatChunk("", schemas.Ptr("stop"))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Content-Length", fmt.Sprint(len(body)+extraBytes))
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Errorf("write body: %v", err)
+				}
+				w.(http.Flusher).Flush()
+				if extraBytes > 0 {
+					panic(http.ErrAbortHandler)
+				}
+			}))
+			defer server.Close()
+
+			provider := newStreamTestProvider(server.URL)
+			stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+			if bifrostErr != nil {
+				t.Fatalf("stream setup failed: %v", bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			sawContent, sawError := false, false
+			for _, chunk := range chunks {
+				if chunk.BifrostError != nil {
+					sawError = true
+					if extraBytes == 0 || chunk.BifrostError.Error == nil || !strings.Contains(chunk.BifrostError.Error.Message, io.ErrUnexpectedEOF.Error()) {
+						t.Errorf("unexpected stream error: %+v", chunk.BifrostError)
+					}
+				}
+				if chunk.BifrostChatResponse != nil {
+					for _, choice := range chunk.BifrostChatResponse.Choices {
+						if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil && *choice.Delta.Content == "hello" {
+							sawContent = true
+						}
+					}
+				}
+			}
+			if !sawContent {
+				t.Error("content received before the EOF was not forwarded")
+			}
+			if sawError != (extraBytes > 0) {
+				t.Errorf("stream error present = %v with %d missing bytes: finish_reason cannot prove HTTP body completeness", sawError, extraBytes)
+			}
+		})
+	}
+}
+
 // ModelScope-style OpenAI-compatible upstreams put a full `message` object next
 // to `delta` in every streaming chunk. BifrostResponseChoice embeds both the
 // stream and non-stream choice shapes, so a plain unmarshal allocated
@@ -209,6 +263,48 @@ func TestChatStreamDropsUpstreamMessageObject(t *testing.T) {
 	}
 	if !sawContent {
 		t.Error("the content delta itself must still be forwarded")
+	}
+}
+
+// Deltas that carry only extra_content must reach the client, including after finish_reason.
+func TestChatStreamForwardsExtraContentOnlyDeltas(t *testing.T) {
+	extraChunk := func(extra string) string {
+		return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model",` +
+			`"choices":[{"index":0,"delta":{"extra_content":` + extra + `}}]}` + "\n\n"
+	}
+	midStream := `{"spans":[[0,5,[1,2,3,4]]]}`
+	afterFinish := `{"spans":[[0,5]]}`
+	stop := "stop"
+	server := completeSSEServer(t, chatChunk("hello", nil)+extraChunk(midStream)+chatChunk("", &stop)+extraChunk(afterFinish)+"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	chunks := collectChunks(t, stream)
+	var extras []string
+	for i, chunk := range chunks {
+		if chunk.BifrostError != nil {
+			t.Fatalf("chunk %d unexpectedly carried an error: %+v", i, chunk.BifrostError)
+		}
+		if chunk.BifrostChatResponse == nil {
+			continue
+		}
+		for _, choice := range chunk.BifrostChatResponse.Choices {
+			if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && len(choice.Delta.ExtraContent) > 0 {
+				extras = append(extras, string(choice.Delta.ExtraContent))
+			}
+		}
+	}
+	if want := []string{midStream, afterFinish}; !slices.Equal(extras, want) {
+		t.Errorf("forwarded extra_content = %q, want %q", extras, want)
+	}
+	final := chunks[len(chunks)-1].BifrostChatResponse
+	if final == nil || len(final.Choices) == 0 || final.Choices[0].FinishReason == nil || *final.Choices[0].FinishReason != stop {
+		t.Errorf("expected the last chunk to carry finish_reason %q, got %+v", stop, final)
 	}
 }
 
@@ -959,6 +1055,99 @@ func TestTextCompletionStreamTruncated(t *testing.T) {
 	}
 }
 
+// A terminal error may arrive without EOF. Processing it longer than the idle
+// window must not leave deferred response cleanup draining a parked body forever.
+func TestResponsesStreamTerminalErrorClosesParkedBody(t *testing.T) {
+	for _, operation := range []string{"create", "retrieve"} {
+		for _, event := range []string{
+			`{"type":"error","message":"terminal failure","code":"server_error"}`,
+			`{"type":"response.failed","response":{"error":{"message":"terminal failure","code":"server_error"}}}`,
+		} {
+			t.Run(operation+"/"+event, func(t *testing.T) {
+				release := make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: %s\n\n", event)
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+				}))
+				defer server.Close()
+				defer close(release) // also unblock the upstream if the regression returns
+				ctx := newStreamTestContext()
+				ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 100*time.Millisecond)
+				hook := func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					time.Sleep(300 * time.Millisecond)
+					return resp, err
+				}
+				provider := newStreamTestProvider(server.URL)
+				var stream chan *schemas.BifrostStreamChunk
+				var setupErr *schemas.BifrostError
+				if operation == "retrieve" {
+					stream, setupErr = provider.ResponsesRetrieveStream(ctx, hook, nil, testKey(), &schemas.BifrostResponsesRetrieveRequest{
+						Provider: schemas.OpenAI, ResponseID: "resp_repro",
+					})
+				} else {
+					stream, setupErr = provider.ResponsesStream(ctx, hook, nil, testKey(), &schemas.BifrostResponsesRequest{
+						Provider: schemas.OpenAI, Model: "repro-model",
+						Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+					})
+				}
+				if setupErr != nil {
+					t.Fatalf("stream setup: %v", setupErr)
+				}
+				timer := time.NewTimer(5 * time.Second)
+				defer timer.Stop()
+				errorCount := 0
+				for {
+					select {
+					case chunk, ok := <-stream:
+						if !ok {
+							if errorCount != 1 {
+								t.Fatalf("got %d terminal errors, want 1", errorCount)
+							}
+							return
+						}
+						if chunk.BifrostError != nil {
+							errorCount++
+							if chunk.BifrostError.Error == nil || chunk.BifrostError.Error.Message != "terminal failure" {
+								t.Errorf("provider error was replaced: %+v", chunk.BifrostError)
+							}
+						}
+					case <-timer.C:
+						t.Fatal("terminal error stream did not close while upstream body remained open")
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkResponsesStreamTerminalError(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"error\",\"message\":\"terminal failure\"}\n\n")
+	}))
+	defer server.Close()
+	provider := newStreamTestProvider(server.URL)
+	key := testKey()
+	request := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "repro-model",
+		Input: []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		stream, err := provider.ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, key, request)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for range stream {
+		}
+	}
+}
+
 // The Responses loop returns as soon as a terminal event arrives, so a stream
 // that ends without one previously closed the channel silently — indistinguishable
 // to the client from a stream that simply stopped emitting events.
@@ -1660,6 +1849,34 @@ func TestChatStreamForwardsAnnotationOnlyDelta(t *testing.T) {
 	t.Error("the annotation-only chunk was never forwarded; streamed citations are lost")
 }
 
+// OpenRouter streams a generated image as its own delta.images frame.
+func TestChatStreamForwardsImageOnlyDelta(t *testing.T) {
+	const imageURL = "data:image/png;base64,iVBORw0KGgo="
+	rawImageFrame := `{"id":"gen-repro","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[{"index":0,"delta":{"images":[{"type":"image_url","image_url":{"url":"` + imageURL + `"}}]},"finish_reason":null}],"usage":null}`
+	body := "data: " + rawImageFrame + "\n\n" +
+		"data: " + rawFinishOnlyFrame + "\n\n" +
+		"data: [DONE]\n\n"
+	server := completeSSEServer(t, body)
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	for _, delta := range collectChatDeltas(collectChunks(t, stream)) {
+		encoded, err := schemas.Marshal(delta)
+		if err != nil {
+			t.Fatalf("encode delta: %v", err)
+		}
+		if strings.Contains(string(encoded), `"images":[{"type":"image_url","image_url":{"url":"`+imageURL+`"}}]`) {
+			return
+		}
+	}
+	t.Error("the image-only chunk was never forwarded; the generated image is lost")
+}
+
 // The fallback ingress owes the same contract as the direct chat path: every frame
 // the provider sent, exactly once, in order. It broke that contract in BOTH
 // directions.
@@ -1751,6 +1968,61 @@ func TestResponsesFallbackRawResponseKeepsEveryFrameExactlyOnce(t *testing.T) {
 	}
 }
 
+// TestResponsesFallbackRawRidesWithItsText verifies a chat frame carrying text is attached to the Responses delta that
+// streams that text, never to an earlier lifecycle event of its expansion, and follows a change to that delta.
+func TestResponsesFallbackRawRidesWithItsText(t *testing.T) {
+	server := completeSSEServer(t, fullShapeSSEBody())
+	defer server.Close()
+
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig:       schemas.NetworkConfig{BaseURL: server.URL},
+		SendBackRawResponse: true,
+		CustomProviderConfig: &schemas.CustomProviderConfig{
+			AllowedRequests: &schemas.AllowedRequests{ChatCompletionStream: true, ResponsesStream: false},
+		},
+	}, testNoopLogger{})
+	request := &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}},
+	}
+	stream, bifrostErr := provider.ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	var carrier *schemas.BifrostResponsesStreamResponse
+	for _, chunk := range collectChunks(t, stream) {
+		event := chunk.BifrostResponsesStreamResponse
+		if event == nil {
+			continue
+		}
+		if raw, _ := event.ExtraFields.RawResponse.(string); strings.Contains(raw, rawContentFrame) {
+			carrier = event
+		}
+	}
+	if carrier == nil {
+		t.Fatal("no event carried the content frame")
+	}
+	if carrier.Type != schemas.ResponsesStreamResponseTypeOutputTextDelta || carrier.Delta == nil || *carrier.Delta != "hello" {
+		t.Fatalf("content frame rides on %s (delta %v), want the output_text.delta streaming its text", carrier.Type, carrier.Delta)
+	}
+
+	redacted := *carrier
+	redacted.Delta = schemas.Ptr("[REDACTED]")
+	synced, err := schemas.SyncRawResponseText(carrier.ExtraFields.RawResponse, carrier.ExtraFields.RawResponseFormat, carrier, &redacted)
+	if err != nil {
+		t.Fatalf("raw payload did not follow the delta: %v", err)
+	}
+	if strings.Contains(synced.(string), `"content":"hello"`) || !strings.Contains(synced.(string), `"content":"[REDACTED]"`) {
+		t.Fatalf("raw payload after sync = %s", synced)
+	}
+}
+
 // Raw capture queues every frame that produces no client chunk, and nothing drains
 // that queue until a chunk is actually forwarded. An upstream that streams only
 // such frames therefore grows it for the life of the connection - and because every
@@ -1821,5 +2093,1163 @@ func TestChatStreamRawCaptureIsBoundedByBytes(t *testing.T) {
 	const limit = (1 << 20) + (8 << 10)
 	if capturedBytes > limit {
 		t.Errorf("captured raw response is %d bytes, above the %d byte ceiling; an upstream streaming non-forwarding frames can grow this without bound", capturedBytes, limit)
+	}
+}
+
+// Responses stream events in the OpenAI wire shape, ending with a completed response.
+const (
+	rawResponsesCreatedEvent   = `{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}`
+	rawResponsesItemAdded      = `{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}}`
+	rawResponsesTextDelta      = `{"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}`
+	rawResponsesTextDone       = `{"type":"response.output_text.done","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"text":"hello"}`
+	rawResponsesCompletedEvent = `{"type":"response.completed","sequence_number":4,"response":{"id":"resp_1","object":"response","status":"completed","output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}]}}`
+)
+
+// TestStreamRawResponseDeclaresOpenAIFormat verifies every chunk that carries a raw payload also declares the
+// OpenAI wire shape of that payload, so plugins can keep it consistent when they change normalized text.
+func TestStreamRawResponseDeclaresOpenAIFormat(t *testing.T) {
+	assertDeclared := func(t *testing.T, chunks []*schemas.BifrostStreamChunk, want schemas.RawResponseFormat) {
+		t.Helper()
+		withRaw := 0
+		for _, chunk := range chunks {
+			var extra *schemas.BifrostResponseExtraFields
+			switch {
+			case chunk.BifrostChatResponse != nil:
+				extra = &chunk.BifrostChatResponse.ExtraFields
+			case chunk.BifrostTextCompletionResponse != nil:
+				extra = &chunk.BifrostTextCompletionResponse.ExtraFields
+			case chunk.BifrostResponsesStreamResponse != nil:
+				extra = &chunk.BifrostResponsesStreamResponse.ExtraFields
+			default:
+				continue
+			}
+			if extra.RawResponse == nil {
+				continue
+			}
+			withRaw++
+			if extra.RawResponseFormat != want {
+				t.Errorf("chunk %d carries raw %v with format %q, want %q", extra.ChunkIndex, extra.RawResponse, extra.RawResponseFormat, want)
+			}
+		}
+		if withRaw == 0 {
+			t.Fatal("no chunk carried a raw response; the assertion would be vacuous")
+		}
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		server := completeSSEServer(t, fullShapeSSEBody())
+		defer server.Close()
+		stream, bifrostErr := rawCaptureStreamProvider(server.URL).ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		assertDeclared(t, collectChunks(t, stream), schemas.RawResponseFormatOpenAIChatCompletionChunk)
+	})
+
+	t.Run("text completion", func(t *testing.T) {
+		server := completeSSEServer(t, `data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"m","choices":[{"index":0,"text":"hello","finish_reason":null}]}`+"\n\n"+"data: [DONE]\n\n")
+		defer server.Close()
+		request := &schemas.BifrostTextCompletionRequest{Provider: schemas.OpenAI, Model: "m", Input: &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")}}
+		stream, bifrostErr := rawCaptureStreamProvider(server.URL).TextCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		assertDeclared(t, collectChunks(t, stream), schemas.RawResponseFormatOpenAITextCompletionChunk)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		body := ""
+		for _, event := range []string{rawResponsesCreatedEvent, rawResponsesItemAdded, rawResponsesTextDelta, rawResponsesTextDone, rawResponsesCompletedEvent} {
+			body += "data: " + event + "\n\n"
+		}
+		server := completeSSEServer(t, body)
+		defer server.Close()
+		request := &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "m",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+		}
+		stream, bifrostErr := rawCaptureStreamProvider(server.URL).ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		assertDeclared(t, collectChunks(t, stream), schemas.RawResponseFormatOpenAIResponsesStreamEvent)
+	})
+}
+
+// TestChatStreamRawResponseFollowsNormalizedTextChanges runs the raw synchronizer over the chunks this handler
+// really produces (role, content, and the finish+usage bundle on the terminal chunk). It mirrors what a plugin
+// that holds text back does: the content chunk's text is emptied and released on the terminal chunk, and the
+// reconstructed raw response must carry the text exactly once, in the finish frame.
+func TestChatStreamRawResponseFollowsNormalizedTextChanges(t *testing.T) {
+	server := completeSSEServer(t, fullShapeSSEBody())
+	defer server.Close()
+	stream, bifrostErr := rawCaptureStreamProvider(server.URL).ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+
+	var contentChunk, terminalChunk *schemas.BifrostChatResponse
+	for _, chunk := range chunks {
+		response := chunk.BifrostChatResponse
+		if response == nil || len(response.Choices) == 0 || response.Choices[0].ChatStreamResponseChoice == nil {
+			continue
+		}
+		if delta := response.Choices[0].Delta; delta != nil && delta.Content != nil && *delta.Content == "hello" {
+			contentChunk = response
+		}
+		if response.Choices[0].FinishReason != nil {
+			terminalChunk = response
+		}
+	}
+	if contentChunk == nil || terminalChunk == nil {
+		t.Fatalf("expected a content chunk and a terminal chunk, got content=%v terminal=%v", contentChunk != nil, terminalChunk != nil)
+	}
+
+	sync := func(before *schemas.BifrostChatResponse, mutate func(*schemas.BifrostChatResponse)) {
+		t.Helper()
+		after := *before
+		after.Choices = []schemas.BifrostResponseChoice{before.Choices[0]}
+		streamChoice := *before.Choices[0].ChatStreamResponseChoice
+		delta := schemas.ChatStreamResponseChoiceDelta{}
+		if before.Choices[0].Delta != nil {
+			delta = *before.Choices[0].Delta
+		}
+		streamChoice.Delta = &delta
+		after.Choices[0].ChatStreamResponseChoice = &streamChoice
+		mutate(&after)
+		synced, err := schemas.SyncRawResponseText(before.ExtraFields.RawResponse, before.ExtraFields.RawResponseFormat, before, &after)
+		if err != nil {
+			t.Fatalf("raw synchronization failed: %v", err)
+		}
+		before.ExtraFields.RawResponse = synced
+	}
+	sync(contentChunk, func(after *schemas.BifrostChatResponse) { after.Choices[0].Delta.Content = schemas.Ptr("") })
+	sync(terminalChunk, func(after *schemas.BifrostChatResponse) { after.Choices[0].Delta.Content = schemas.Ptr("hello") })
+
+	raw := reconstructRawResponse(t, chunks)
+	if strings.Count(raw, `"content":"hello"`) != 1 {
+		t.Fatalf("expected the text exactly once in the raw response, got:\n%s", raw)
+	}
+	if !strings.Contains(raw, `"delta":{"content":"hello"},"finish_reason":"stop"`) {
+		t.Errorf("expected the text in the finish frame, got:\n%s", raw)
+	}
+	if !strings.Contains(raw, rawUsageOnlyFrame) || !strings.Contains(raw, rawRoleOnlyFrame) {
+		t.Errorf("frames the synchronizer did not need to touch must stay byte-identical, got:\n%s", raw)
+	}
+}
+
+// panicOnResponsePostHook panics on every chunk that carries a response, the way a
+// buggy converter or plugin hook on the provider goroutine does, and passes errors.
+func panicOnResponsePostHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	if resp != nil {
+		var chunk *schemas.BifrostChatResponse
+		_ = chunk.ID // nil dereference: a runtime.Error panic
+	}
+	return resp, err
+}
+
+// TestStreamPanicOnProviderGoroutineEndsWithErrorChunk pins that a panic on the
+// provider's streaming goroutine is recovered there: nothing above that goroutine can
+// catch it, so without its own recover it ends the process. The client must get one
+// terminal error chunk and then a closed stream, never a silently truncated one.
+func TestStreamPanicOnProviderGoroutineEndsWithErrorChunk(t *testing.T) {
+	stop := "stop"
+	cases := map[string]struct {
+		body string
+		open func(p *OpenAIProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError)
+	}{
+		"chat": {
+			body: chatChunk("hello", nil) + chatChunk("", &stop) + "data: [DONE]\n\n",
+			open: func(p *OpenAIProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				return p.ChatCompletionStream(newStreamTestContext(), panicOnResponsePostHook, nil, testKey(), basicChatRequest())
+			},
+		},
+		"responses": {
+			body: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n" +
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"r1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"output\":[]}}\n\n",
+			open: func(p *OpenAIProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				return p.ResponsesStream(newStreamTestContext(), panicOnResponsePostHook, nil, testKey(), &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "repro-model",
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+					}},
+				})
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := completeSSEServer(t, tc.body)
+			defer server.Close()
+
+			stream, bifrostErr := tc.open(newStreamTestProvider(server.URL))
+			if bifrostErr != nil {
+				t.Fatalf("stream setup failed: %v", bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			if len(chunks) != 1 {
+				t.Fatalf("got %d chunks, want exactly the terminal error chunk", len(chunks))
+			}
+			got := chunks[0].BifrostError
+			if got == nil || got.Error == nil {
+				t.Fatalf("terminal chunk carries no error: %+v", chunks[0])
+			}
+			if got.Error.Message != providerUtils.ErrStreamPanicMessage {
+				t.Errorf("error message = %q, want %q", got.Error.Message, providerUtils.ErrStreamPanicMessage)
+			}
+			if got.StatusCode == nil || *got.StatusCode != 500 {
+				t.Errorf("status = %v, want 500", got.StatusCode)
+			}
+		})
+	}
+}
+
+// openAIConnCounter tracks dialed and closed upstream TCP sockets, matching
+// the connCounter / countedConn pattern in core/providers/utils/streampoison_test.go.
+type openAIConnCounter struct {
+	mu     sync.Mutex
+	dialed int
+	closed int
+}
+
+func (c *openAIConnCounter) open() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dialed - c.closed
+}
+
+func (c *openAIConnCounter) totalDialed() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dialed
+}
+
+type openAICountedConn struct {
+	net.Conn
+	counter *openAIConnCounter
+	once    sync.Once
+}
+
+func (c *openAICountedConn) Close() error {
+	c.once.Do(func() {
+		c.counter.mu.Lock()
+		c.counter.closed++
+		c.counter.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func newOpenAITestStreamingClient(maxConnsPerHost int) (*fasthttp.Client, *openAIConnCounter) {
+	base := &fasthttp.Client{
+		ReadTimeout:         30 * time.Second,
+		WriteTimeout:        30 * time.Second,
+		MaxConnsPerHost:     maxConnsPerHost,
+		MaxIdleConnDuration: 30 * time.Second,
+		MaxConnWaitTimeout:  30 * time.Second,
+		MaxConnDuration:     300 * time.Second,
+		ConnPoolStrategy:    fasthttp.FIFO,
+	}
+	base = providerUtils.ConfigureDialer(base, true)
+
+	counter := &openAIConnCounter{}
+	inner := base.Dial
+	base.Dial = func(addr string) (net.Conn, error) {
+		conn, err := inner(addr)
+		if err != nil {
+			return nil, err
+		}
+		counter.mu.Lock()
+		counter.dialed++
+		counter.mu.Unlock()
+		return &openAICountedConn{Conn: conn, counter: counter}, nil
+	}
+	return providerUtils.BuildStreamingClient(base), counter
+}
+
+// TestOpenAIStreamingSequentialConnectionReuse verifies that sequential chunked
+// SSE streams ending with "data: [DONE]\n\n" drain the trailing 0-length chunk
+// terminator and reuse a single pooled keep-alive connection across both
+// HandleOpenAIChatCompletionStreaming and HandleOpenAITextCompletionStreaming.
+func TestOpenAIStreamingSequentialConnectionReuse(t *testing.T) {
+	const iterations = 15
+
+	t.Run("HandleOpenAIChatCompletionStreaming", func(t *testing.T) {
+		var reqCount atomic.Int32
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("ResponseWriter does not implement http.Flusher")
+				return
+			}
+			flusher.Flush()
+
+			stop := "stop"
+			frames := []string{
+				chatChunk(fmt.Sprintf("turn-%d", n), nil),
+				chatChunk("", &stop),
+				chatUsageOnlyChunk,
+				"data: [DONE]\n\n",
+			}
+			for _, f := range frames {
+				if _, err := io.WriteString(w, f); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+			// Delay returning briefly after flushing [DONE] so the terminating 0-length
+			// chunk lands in a separate socket read after ReadDataLine stops on [DONE].
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Millisecond):
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(release) })
+
+		client, counter := newOpenAITestStreamingClient(8)
+		auth := BearerAuthHeader(testKey())
+
+		for i := 1; i <= iterations; i++ {
+			ctx := newStreamTestContext()
+			stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+				ctx, client, srv.URL, basicChatRequest(), auth, nil, 30,
+				false, false, schemas.OpenAI, passthroughPostHook,
+				nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			var got strings.Builder
+			sawUsage := false
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk %d error: %+v", i, idx, c.BifrostError)
+				}
+				if c.BifrostChatResponse == nil {
+					continue
+				}
+				for _, choice := range c.BifrostChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						got.WriteString(*choice.Delta.Content)
+					}
+				}
+				if c.BifrostChatResponse.Usage != nil && c.BifrostChatResponse.Usage.TotalTokens == 1100 {
+					sawUsage = true
+				}
+			}
+			want := fmt.Sprintf("turn-%d", i)
+			if got.String() != want {
+				t.Fatalf("iteration %d content = %q, want %q", i, got.String(), want)
+			}
+			if !sawUsage {
+				t.Fatalf("iteration %d missing expected usage chunk", i)
+			}
+		}
+
+		if got := reqCount.Load(); got != iterations {
+			t.Fatalf("server received %d requests, want %d", got, iterations)
+		}
+		if got := counter.totalDialed(); got != 1 {
+			t.Fatalf("totalDialed = %d across %d sequential chat streams, want 1", got, iterations)
+		}
+		if got := counter.open(); got != 1 {
+			t.Fatalf("open pooled connections = %d, want 1", got)
+		}
+	})
+
+	t.Run("HandleOpenAITextCompletionStreaming", func(t *testing.T) {
+		var reqCount atomic.Int32
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("ResponseWriter does not implement http.Flusher")
+				return
+			}
+			flusher.Flush()
+
+			frames := []string{
+				fmt.Sprintf(`data: {"id":"cmpl-%d","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"turn-%d","finish_reason":null}]}`+"\n\n", n, n),
+				fmt.Sprintf(`data: {"id":"cmpl-%d","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"","finish_reason":"stop"}]}`+"\n\n", n),
+				fmt.Sprintf(`data: {"id":"cmpl-%d","object":"text_completion","created":1,"model":"repro-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`+"\n\n", n),
+				"data: [DONE]\n\n",
+			}
+			for _, f := range frames {
+				if _, err := io.WriteString(w, f); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+			// Delay returning briefly after flushing [DONE] so the terminating 0-length
+			// chunk lands in a separate socket read after ReadDataLine stops on [DONE],
+			// ensuring this subtest fails on base rather than riding a coalesced read.
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Millisecond):
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(release) })
+
+		client, counter := newOpenAITestStreamingClient(8)
+		auth := BearerAuthHeader(testKey())
+		req := &schemas.BifrostTextCompletionRequest{
+			Provider: schemas.OpenAI,
+			Model:    "repro-model",
+			Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+		}
+
+		for i := 1; i <= iterations; i++ {
+			ctx := newStreamTestContext()
+			stream, bifrostErr := HandleOpenAITextCompletionStreaming(
+				ctx, client, srv.URL, req, auth, nil, 30,
+				false, false, schemas.OpenAI, nil, passthroughPostHook,
+				nil, nil, testNoopLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			var got strings.Builder
+			sawUsage := false
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk %d error: %+v", i, idx, c.BifrostError)
+				}
+				resp := c.BifrostTextCompletionResponse
+				if resp == nil {
+					continue
+				}
+				for _, choice := range resp.Choices {
+					if choice.TextCompletionResponseChoice != nil && choice.Text != nil {
+						got.WriteString(*choice.Text)
+					}
+				}
+				if resp.Usage != nil && resp.Usage.TotalTokens == 15 {
+					sawUsage = true
+				}
+			}
+			want := fmt.Sprintf("turn-%d", i)
+			if got.String() != want {
+				t.Fatalf("iteration %d text = %q, want %q", i, got.String(), want)
+			}
+			if !sawUsage {
+				t.Fatalf("iteration %d missing expected usage chunk", i)
+			}
+		}
+
+		if got := reqCount.Load(); got != iterations {
+			t.Fatalf("server received %d requests, want %d", got, iterations)
+		}
+		if got := counter.totalDialed(); got != 1 {
+			t.Fatalf("totalDialed = %d across %d sequential text streams, want 1", got, iterations)
+		}
+		if got := counter.open(); got != 1 {
+			t.Fatalf("open pooled connections = %d, want 1", got)
+		}
+	})
+
+	t.Run("LargeResponseThresholdClosesConnection", func(t *testing.T) {
+		const thresholdStreams = 20
+		var connCloseSeen atomic.Int32
+		stop := "stop"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.EqualFold(r.Header.Get("Connection"), "close") {
+				connCloseSeen.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, chatChunk("hello", nil)+chatChunk("", &stop)+chatUsageOnlyChunk+"data: [DONE]\n\n")
+			flusher.Flush()
+		}))
+		t.Cleanup(srv.Close)
+
+		client, counter := newOpenAITestStreamingClient(32)
+		auth := BearerAuthHeader(testKey())
+
+		for i := 1; i <= thresholdStreams; i++ {
+			ctx := newStreamTestContext()
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(1024))
+			stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+				ctx, client, srv.URL, basicChatRequest(), auth, nil, 30,
+				false, false, schemas.OpenAI, passthroughPostHook,
+				nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			for c := range stream {
+				if c != nil && c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk error: %+v", i, c.BifrostError)
+				}
+			}
+		}
+
+		if got := connCloseSeen.Load(); got != thresholdStreams {
+			t.Fatalf("server observed Connection: close on %d requests, want %d", got, thresholdStreams)
+		}
+		if got := counter.totalDialed(); got != thresholdStreams {
+			t.Fatalf("totalDialed = %d, want %d", got, thresholdStreams)
+		}
+		if got := counter.open(); got != 0 {
+			t.Fatalf("open connections = %d after large-response streams, want 0 (leaked into per-request client pools)", got)
+		}
+	})
+}
+
+// TestOpenAIStreamingTrueEOFWithoutDoneMarker verifies that when an SSE body
+// hits true EOF without "data: [DONE]", BifrostContextKeyStreamBodyExhausted
+// prevents ReleaseStreamingResponse from blocking on an already-exhausted
+// keep-alive stream, while preserving completion (when finish_reason arrived)
+// and truncation detection (when neither finish_reason nor [DONE] arrived).
+func TestOpenAIStreamingTrueEOFWithoutDoneMarker(t *testing.T) {
+	t.Run("ChatCompletion_TrueEOFWithFinishReasonCompletesAndReusesConn", func(t *testing.T) {
+		stop := "stop"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, chatChunk("hello", nil)+chatChunk("", &stop))
+			flusher.Flush()
+		}))
+		t.Cleanup(srv.Close)
+
+		client, counter := newOpenAITestStreamingClient(4)
+		for i := range 3 {
+			ctx := newStreamTestContext()
+			stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+				ctx, client, srv.URL, basicChatRequest(), nil, nil, 30,
+				false, false, schemas.OpenAI, passthroughPostHook,
+				nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("attempt %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("attempt %d chunk %d unexpected error: %+v", i, idx, c.BifrostError)
+				}
+			}
+			final := chunks[len(chunks)-1].BifrostChatResponse
+			if final == nil || len(final.Choices) == 0 || final.Choices[0].FinishReason == nil || *final.Choices[0].FinishReason != stop {
+				t.Fatalf("attempt %d missing finish_reason=%q on terminal chunk: %+v", i, stop, final)
+			}
+		}
+		if got := counter.totalDialed(); got != 1 {
+			t.Fatalf("totalDialed = %d on true-EOF keep-alive chat streams, want 1", got)
+		}
+	})
+
+	t.Run("ChatCompletion_TrueEOFWithoutTerminalMarkerReportsTruncation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, chatChunk("partial", nil))
+			flusher.Flush()
+		}))
+		t.Cleanup(srv.Close)
+
+		client, _ := newOpenAITestStreamingClient(4)
+		ctx := newStreamTestContext()
+		stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+			ctx, client, srv.URL, basicChatRequest(), nil, nil, 30,
+			false, false, schemas.OpenAI, passthroughPostHook,
+			nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			t.Fatalf("setup failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if len(chunks) != 2 {
+			t.Fatalf("got %d chunks, want content chunk + truncation error", len(chunks))
+		}
+		assertTruncationError(t, chunks[1].BifrostError)
+	})
+
+	t.Run("TextCompletion_TrueEOFWithFinishReasonCompletesAndReusesConn", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w,
+				`data: {"id":"cmpl-eof","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"hello","finish_reason":null}]}`+"\n\n"+
+					`data: {"id":"cmpl-eof","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"","finish_reason":"stop"}]}`+"\n\n")
+			flusher.Flush()
+		}))
+		t.Cleanup(srv.Close)
+
+		client, counter := newOpenAITestStreamingClient(4)
+		req := &schemas.BifrostTextCompletionRequest{
+			Provider: schemas.OpenAI,
+			Model:    "repro-model",
+			Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+		}
+		for i := range 3 {
+			ctx := newStreamTestContext()
+			stream, bifrostErr := HandleOpenAITextCompletionStreaming(
+				ctx, client, srv.URL, req, nil, nil, 30,
+				false, false, schemas.OpenAI, nil, passthroughPostHook,
+				nil, nil, testNoopLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("attempt %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("attempt %d chunk %d unexpected error: %+v", i, idx, c.BifrostError)
+				}
+			}
+			final := chunks[len(chunks)-1].BifrostTextCompletionResponse
+			if final == nil || len(final.Choices) == 0 || final.Choices[0].FinishReason == nil || *final.Choices[0].FinishReason != "stop" {
+				t.Fatalf("attempt %d missing finish_reason=stop on terminal chunk: %+v", i, final)
+			}
+		}
+		if got := counter.totalDialed(); got != 1 {
+			t.Fatalf("totalDialed = %d on true-EOF keep-alive chat streams, want 1", got)
+		}
+	})
+
+	t.Run("TextCompletion_TrueEOFWithoutTerminalMarkerReportsTruncation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, `data: {"id":"cmpl-trunc","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"partial","finish_reason":null}]}`+"\n\n")
+			flusher.Flush()
+		}))
+		t.Cleanup(srv.Close)
+
+		client, _ := newOpenAITestStreamingClient(4)
+		req := &schemas.BifrostTextCompletionRequest{
+			Provider: schemas.OpenAI,
+			Model:    "repro-model",
+			Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+		}
+		ctx := newStreamTestContext()
+		stream, bifrostErr := HandleOpenAITextCompletionStreaming(
+			ctx, client, srv.URL, req, nil, nil, 30,
+			false, false, schemas.OpenAI, nil, passthroughPostHook,
+			nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			t.Fatalf("setup failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if len(chunks) != 2 {
+			t.Fatalf("got %d chunks, want content chunk + truncation error", len(chunks))
+		}
+		assertTruncationError(t, chunks[1].BifrostError)
+	})
+}
+
+// TestOpenAIStreamingDoneWithOpenBodyDoesNotHang verifies that when an upstream
+// sends "data: [DONE]" and holds the HTTP body open without sending the final
+// 0-length chunk, both HandleOpenAIChatCompletionStreaming and
+// HandleOpenAITextCompletionStreaming close their output channel within the
+// bounded release drain, discard the half-open socket rather than pooling it,
+// and remain usable for subsequent streams.
+func TestOpenAIStreamingDoneWithOpenBodyDoesNotHang(t *testing.T) {
+	t.Run("ChatCompletion_SilentOpenBodyAfterDone", func(t *testing.T) {
+		var holdOpen atomic.Bool
+		holdOpen.Store(true)
+		release := make(chan struct{})
+		stop := "stop"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, chatChunk("hello", nil)+chatChunk("", &stop)+chatUsageOnlyChunk+"data: [DONE]\n\n")
+			flusher.Flush()
+			if holdOpen.Load() {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(release) })
+
+		client, counter := newOpenAITestStreamingClient(4)
+		start := time.Now()
+		stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+			newStreamTestContext(), client, srv.URL, basicChatRequest(), nil, nil, 30,
+			false, false, schemas.OpenAI, passthroughPostHook,
+			nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			t.Fatalf("setup failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("stream took %v to close after [DONE] on open body; expected bounded drain", elapsed)
+		}
+		for i, c := range chunks {
+			if c.BifrostError != nil {
+				t.Fatalf("chunk %d unexpected error: %+v", i, c.BifrostError)
+			}
+		}
+		if got := counter.open(); got != 0 {
+			t.Fatalf("open connections = %d, want 0 (unterminated socket must be discarded)", got)
+		}
+
+		// Next clean request dials fresh and pools normally.
+		holdOpen.Store(false)
+		stream2, bifrostErr := HandleOpenAIChatCompletionStreaming(
+			newStreamTestContext(), client, srv.URL, basicChatRequest(), nil, nil, 30,
+			false, false, schemas.OpenAI, passthroughPostHook,
+			nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			t.Fatalf("follow-up setup failed: %v", bifrostErr)
+		}
+		for _, c := range collectChunks(t, stream2) {
+			if c.BifrostError != nil {
+				t.Fatalf("follow-up unexpected error: %+v", c.BifrostError)
+			}
+		}
+		if got := counter.open(); got != 1 {
+			t.Fatalf("open connections after clean stream = %d, want 1", got)
+		}
+	})
+
+	t.Run("TextCompletion_SilentOpenBodyAfterDone", func(t *testing.T) {
+		release := make(chan struct{})
+		body := `data: {"id":"cmpl-open","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"hello","finish_reason":"stop"}]}` + "\n\n" +
+			`data: {"id":"cmpl-open","object":"text_completion","created":1,"model":"repro-model","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n\n" +
+			"data: [DONE]\n\n"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, body)
+			flusher.Flush()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(release) })
+
+		client, counter := newOpenAITestStreamingClient(4)
+		req := &schemas.BifrostTextCompletionRequest{
+			Provider: schemas.OpenAI,
+			Model:    "repro-model",
+			Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+		}
+		start := time.Now()
+		stream, bifrostErr := HandleOpenAITextCompletionStreaming(
+			newStreamTestContext(), client, srv.URL, req, nil, nil, 30,
+			false, false, schemas.OpenAI, nil, passthroughPostHook,
+			nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			t.Fatalf("setup failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("stream took %v to close after [DONE] on open body; expected bounded drain", elapsed)
+		}
+		for i, c := range chunks {
+			if c.BifrostError != nil {
+				t.Fatalf("chunk %d unexpected error: %+v", i, c.BifrostError)
+			}
+		}
+		if got := counter.open(); got != 0 {
+			t.Fatalf("open connections = %d, want 0 (unterminated socket must be discarded)", got)
+		}
+	})
+}
+
+// streamFinishReasonsByChoice collects every finish_reason the client receives, keyed by
+// choice index, in arrival order.
+func streamFinishReasonsByChoice(t *testing.T, chunks []*schemas.BifrostStreamChunk) map[int][]string {
+	t.Helper()
+	reasons := map[int][]string{}
+	for i, chunk := range chunks {
+		if chunk.BifrostError != nil {
+			t.Fatalf("chunk %d unexpectedly carried an error: %+v", i, chunk.BifrostError)
+		}
+		var choices []schemas.BifrostResponseChoice
+		switch {
+		case chunk.BifrostChatResponse != nil:
+			choices = chunk.BifrostChatResponse.Choices
+		case chunk.BifrostTextCompletionResponse != nil:
+			choices = chunk.BifrostTextCompletionResponse.Choices
+		}
+		for _, choice := range choices {
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				reasons[choice.Index] = append(reasons[choice.Index], *choice.FinishReason)
+			}
+		}
+	}
+	return reasons
+}
+
+// With n>1 OpenAI ends each choice in its own finish-only frame. Each choice must keep
+// its own finish_reason on its own index: choice 0 ending on stop and choice 1 later
+// ending on length must not collapse into one "length" on choice 0.
+func TestChatStreamMultipleChoicesKeepTheirOwnFinishReasons(t *testing.T) {
+	frame := func(index int, delta, finish string) string {
+		return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model",` +
+			fmt.Sprintf(`"choices":[{"index":%d,"delta":%s,"finish_reason":%s}]}`, index, delta, finish) + "\n\n"
+	}
+	server := completeSSEServer(t, frame(0, `{"role":"assistant","content":"a"}`, "null")+
+		frame(1, `{"role":"assistant","content":"b"}`, "null")+
+		frame(0, `{}`, `"stop"`)+
+		frame(1, `{}`, `"length"`)+
+		`data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`+"\n\n"+
+		"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	got := streamFinishReasonsByChoice(t, collectChunks(t, stream))
+	want := map[int][]string{0: {"stop"}, 1: {"length"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// The text completion mirror of the chat case above.
+func TestTextCompletionStreamMultipleChoicesKeepTheirOwnFinishReasons(t *testing.T) {
+	frame := func(index int, text, finish string) string {
+		return `data: {"id":"cmpl-repro","object":"text_completion","created":1,"model":"repro-model",` +
+			fmt.Sprintf(`"choices":[{"index":%d,"text":%q,"finish_reason":%s}]}`, index, text, finish) + "\n\n"
+	}
+	server := completeSSEServer(t, frame(0, "a", "null")+
+		frame(1, "b", "null")+
+		frame(0, "", `"stop"`)+
+		frame(1, "", `"length"`)+
+		"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	request := &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+	}
+	stream, bifrostErr := provider.TextCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	got := streamFinishReasonsByChoice(t, collectChunks(t, stream))
+	want := map[int][]string{0: {"stop"}, 1: {"length"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// streamContentByChoice concatenates the content the client receives for each choice index.
+func streamContentByChoice(chunks []*schemas.BifrostStreamChunk) map[int]string {
+	content := map[int]string{}
+	for _, chunk := range chunks {
+		if chunk.BifrostChatResponse != nil {
+			for _, choice := range chunk.BifrostChatResponse.Choices {
+				if choice.ChatStreamResponseChoice != nil && choice.ChatStreamResponseChoice.Delta != nil && choice.ChatStreamResponseChoice.Delta.Content != nil {
+					content[choice.Index] += *choice.ChatStreamResponseChoice.Delta.Content
+				}
+			}
+		}
+		if chunk.BifrostTextCompletionResponse != nil {
+			for _, choice := range chunk.BifrostTextCompletionResponse.Choices {
+				if choice.TextCompletionResponseChoice != nil && choice.TextCompletionResponseChoice.Text != nil {
+					content[choice.Index] += *choice.TextCompletionResponseChoice.Text
+				}
+			}
+		}
+	}
+	return content
+}
+
+// An event may bundle several choices. A finish-only choice 0 next to a content-bearing
+// choice 1 must not get the event dropped: choice 1's content and choice 0's finish
+// reason both have to reach the client, each on its own index, exactly once.
+func TestChatStreamBundledFinishOnlyChoiceZeroKeepsChoiceOneContent(t *testing.T) {
+	event := func(choices string) string {
+		return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[` + choices + `]}` + "\n\n"
+	}
+	server := completeSSEServer(t, event(`{"index":0,"delta":{"role":"assistant","content":"a"},"finish_reason":null}`)+
+		event(`{"index":1,"delta":{"role":"assistant","content":"b"},"finish_reason":null}`)+
+		event(`{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{"content":"c"},"finish_reason":null}`)+
+		event(`{"index":1,"delta":{},"finish_reason":"length"}`)+
+		"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	chunks := collectChunks(t, stream)
+	if got, want := streamContentByChoice(chunks), map[int]string{0: "a", 1: "bc"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("content by choice = %v, want %v", got, want)
+	}
+	if got, want := streamFinishReasonsByChoice(t, chunks), map[int][]string{0: {"stop"}, 1: {"length"}}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// The text completion mirror of the chat case above.
+func TestTextCompletionStreamBundledFinishOnlyChoiceZeroKeepsChoiceOneContent(t *testing.T) {
+	event := func(choices string) string {
+		return `data: {"id":"cmpl-repro","object":"text_completion","created":1,"model":"repro-model","choices":[` + choices + `]}` + "\n\n"
+	}
+	server := completeSSEServer(t, event(`{"index":0,"text":"a","finish_reason":null}`)+
+		event(`{"index":1,"text":"b","finish_reason":null}`)+
+		event(`{"index":0,"finish_reason":"stop"},{"index":1,"text":"c","finish_reason":null}`)+
+		event(`{"index":1,"text":"","finish_reason":"length"}`)+
+		"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	request := &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+	}
+	stream, bifrostErr := provider.TextCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	chunks := collectChunks(t, stream)
+	if got, want := streamContentByChoice(chunks), map[int]string{0: "a", 1: "bc"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("content by choice = %v, want %v", got, want)
+	}
+	if got, want := streamFinishReasonsByChoice(t, chunks), map[int][]string{0: {"stop"}, 1: {"length"}}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// n2ChatStreamBody is an n=2 chat stream where choice 1 finishes in an event bundled with choice 0's
+// content, while choice 0 keeps generating afterwards. between is written right after that event.
+func n2ChatStreamBody(between string) string {
+	event := func(choices string) string {
+		return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[` + choices + `]}` + "\n\n"
+	}
+	return event(`{"index":0,"delta":{"role":"assistant","content":"a"},"finish_reason":null},{"index":1,"delta":{"role":"assistant","content":"x"},"finish_reason":null}`) +
+		event(`{"index":0,"delta":{"content":"b"},"finish_reason":null},{"index":1,"delta":{},"finish_reason":"length"}`) +
+		between +
+		event(`{"index":0,"delta":{"content":"c"},"finish_reason":null}`) +
+		event(`{"index":0,"delta":{},"finish_reason":"stop"}`)
+}
+
+func n2ChatRequest() *schemas.BifrostChatRequest {
+	request := basicChatRequest()
+	request.Params = &schemas.ChatParameters{N: schemas.Ptr(2)}
+	return request
+}
+
+func assertN2ChatStreamComplete(t *testing.T, chunks []*schemas.BifrostStreamChunk) {
+	t.Helper()
+	if got, want := streamContentByChoice(chunks), map[int]string{0: "abc", 1: "x"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("content by choice = %v, want %v (a choice was cut off when another finished)", got, want)
+	}
+	if got, want := streamFinishReasonsByChoice(t, chunks), map[int][]string{0: {"stop"}, 1: {"length"}}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// An upstream without a [DONE] marker ends on finish_reason, but with n>1 only once every
+// requested choice has finished: choice 1 finishing must not cut choice 0 off.
+func TestChatStreamWithoutDoneMarkerWaitsForEveryChoice(t *testing.T) {
+	server := completeSSEServer(t, n2ChatStreamBody(""))
+	defer server.Close()
+
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(ctx, passthroughPostHook, nil, testKey(), n2ChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	assertN2ChatStreamComplete(t, collectChunks(t, stream))
+}
+
+// Heartbeat comments after one choice finished must not end an n>1 stream whose other
+// choices are still generating; the post-finish comment rule applies once all are done.
+func TestChatStreamHeartbeatBetweenChoiceFinishesKeepsStreaming(t *testing.T) {
+	server := completeSSEServer(t, n2ChatStreamBody(": ping\n\n: ping\n\n")+"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), n2ChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	assertN2ChatStreamComplete(t, collectChunks(t, stream))
+}
+
+// The text completion mirror of TestChatStreamWithoutDoneMarkerWaitsForEveryChoice.
+func TestTextCompletionStreamWithoutDoneMarkerWaitsForEveryChoice(t *testing.T) {
+	event := func(choices string) string {
+		return `data: {"id":"cmpl-repro","object":"text_completion","created":1,"model":"repro-model","choices":[` + choices + `]}` + "\n\n"
+	}
+	server := completeSSEServer(t, event(`{"index":0,"text":"a","finish_reason":null},{"index":1,"text":"x","finish_reason":null}`)+
+		event(`{"index":0,"text":"b","finish_reason":null},{"index":1,"text":"","finish_reason":"length"}`)+
+		event(`{"index":0,"text":"c","finish_reason":null}`)+
+		event(`{"index":0,"text":"","finish_reason":"stop"}`))
+	defer server.Close()
+
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)
+	provider := newStreamTestProvider(server.URL)
+	request := &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+		Params:   &schemas.TextCompletionParameters{N: schemas.Ptr(2)},
+	}
+	stream, bifrostErr := provider.TextCompletionStream(ctx, passthroughPostHook, nil, testKey(), request)
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+	if got, want := streamContentByChoice(chunks), map[int]string{0: "abc", 1: "x"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("content by choice = %v, want %v (a choice was cut off when another finished)", got, want)
+	}
+	if got, want := streamFinishReasonsByChoice(t, chunks), map[int][]string{0: {"stop"}, 1: {"length"}}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// A provider can drop or cap n (Perplexity's request has no n field), so an n=2 request may get
+// a single-choice stream. An upstream without [DONE] that then parks must still end on that one
+// choice's finish_reason, not wait for a choice that never comes until the idle timeout.
+func TestChatStreamWithoutDoneMarkerEndsWhenUpstreamIgnoresN(t *testing.T) {
+	stop := "stop"
+	server := heartbeatSSEServer(t, chatChunk("hello", nil)+chatChunk("", &stop))
+	defer server.Close()
+
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(ctx, passthroughPostHook, nil, testKey(), n2ChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	started := time.Now()
+	chunks := collectChunks(t, stream)
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("stream took %v to end; it should end on the only choice's finish_reason", elapsed)
+	}
+	if got, want := streamFinishReasonsByChoice(t, chunks), map[int][]string{0: {"stop"}}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("finish reasons by choice = %v, want %v", got, want)
+	}
+}
+
+// One finished choice does not make an n>1 stream complete: an upstream that dies while
+// another choice is still generating is truncated, not a clean completion.
+func TestChatStreamTruncatedWhileAnotherChoiceIsGeneratingIsAnError(t *testing.T) {
+	event := func(choices string) string {
+		return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[` + choices + `]}` + "\n\n"
+	}
+	server := truncatingSSEServer(t, event(`{"index":0,"delta":{"role":"assistant","content":"a"},"finish_reason":null}`)+
+		event(`{"index":1,"delta":{"role":"assistant","content":"x"},"finish_reason":null}`)+
+		event(`{"index":1,"delta":{},"finish_reason":"length"}`))
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), n2ChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+	if len(chunks) == 0 {
+		t.Fatal("expected chunks before the truncation error")
+	}
+	assertTruncationError(t, chunks[len(chunks)-1].BifrostError)
+}
+
+// The text completion mirror of the chat truncation case above.
+func TestTextCompletionStreamTruncatedWhileAnotherChoiceIsGeneratingIsAnError(t *testing.T) {
+	event := func(choices string) string {
+		return `data: {"id":"cmpl-repro","object":"text_completion","created":1,"model":"repro-model","choices":[` + choices + `]}` + "\n\n"
+	}
+	server := truncatingSSEServer(t, event(`{"index":0,"text":"a","finish_reason":null}`)+
+		event(`{"index":1,"text":"x","finish_reason":null}`)+
+		event(`{"index":1,"text":"","finish_reason":"length"}`))
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	request := &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+		Params:   &schemas.TextCompletionParameters{N: schemas.Ptr(2)},
+	}
+	stream, bifrostErr := provider.TextCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+	if len(chunks) == 0 {
+		t.Fatal("expected chunks before the truncation error")
+	}
+	assertTruncationError(t, chunks[len(chunks)-1].BifrostError)
+}
+
+// With n>1 and an upstream reporting usage on every frame, usage seen after only one choice
+// finished is still preliminary: wait_for_usage must hold for the trailing total (#7143).
+func TestChatStreamWaitForUsageWaitsForEveryChoiceBeforeTrailingUsage(t *testing.T) {
+	event := func(choices, usage string) string {
+		return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model","choices":[` + choices + `]` + usage + `}` + "\n\n"
+	}
+	interim := `,"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}`
+	server := completeSSEServer(t, event(`{"index":0,"delta":{"role":"assistant","content":"a"},"finish_reason":null},{"index":1,"delta":{"role":"assistant","content":"x"},"finish_reason":null}`, "")+
+		event(`{"index":1,"delta":{},"finish_reason":"length"}`, "")+
+		event(`{"index":0,"delta":{"content":"b"},"finish_reason":null}`, interim)+
+		event(`{"index":0,"delta":{},"finish_reason":"stop"}`, "")+
+		event(``, `,"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100}`))
+	defer server.Close()
+
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)
+	ctx.SetValue(schemas.BifrostContextKeyWaitForUsage, true)
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(ctx, passthroughPostHook, nil, testKey(), n2ChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+	final := chunks[len(chunks)-1]
+	if final.BifrostChatResponse == nil || final.BifrostChatResponse.Usage == nil {
+		t.Fatalf("expected the final chunk to carry usage, got %+v", final)
+	}
+	if got := final.BifrostChatResponse.Usage.TotalTokens; got != 1100 {
+		t.Errorf("total_tokens = %d, want the trailing 1100 (usage after only one choice finished ended the wait)", got)
 	}
 }

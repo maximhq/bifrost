@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	"github.com/tidwall/gjson"
@@ -40,18 +43,25 @@ import (
 // =============================================================================
 
 type BifrostResponsesRequest struct {
-	Provider       ModelProvider        `json:"provider"`
-	Model          string               `json:"model"`
-	Input          []ResponsesMessage   `json:"input,omitempty"`
-	Params         *ResponsesParameters `json:"params,omitempty"`
-	Fallbacks      []Fallback           `json:"fallbacks,omitempty"`
-	RawRequestBody []byte               `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	GatewaySafeguardLog    func(func(map[string]string)) `json:"-"` // Transport completion callback for the generation log.
+	GatewaySafeguardReview bool                          `json:"-"` // Strip native fields only on unsupported attempts when gateway review is configured.
+	Provider               ModelProvider                 `json:"provider"`
+	Model                  string                        `json:"model"`
+	Input                  []ResponsesMessage            `json:"input,omitempty"`
+	Params                 *ResponsesParameters          `json:"params,omitempty"`
+	Fallbacks              []Fallback                    `json:"fallbacks,omitempty"`
+	RawRequestBody         []byte                        `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
 
 	// NamespaceToolAliases maps each flattened tool name back to the namespace and
 	// function the caller sent. Core dispatch sets it on the prepared copy when the
 	// target wire does not support namespace tools, and the response path reads it to
 	// restore function_call items. Never serialized; the shared request never has it.
 	NamespaceToolAliases map[string]NamespaceToolAlias `json:"-"`
+	// PlaintextToolArgs is set with NamespaceToolAliases when the wire cannot encrypt tool arguments.
+	PlaintextToolArgs bool `json:"-"`
+
+	// CustomToolNames holds custom tools sent as function tools, for restoring their calls.
+	CustomToolNames map[string]struct{} `json:"-"`
 
 	// Removed at Messages ingress, before Input is shared. Shallow fallback copies
 	// retain this private metadata; only Anthropic attempts restore it.
@@ -74,8 +84,9 @@ type BifrostResponsesRetrieveRequest struct {
 	StartingAfter      *int          `json:"starting_after,omitempty"`
 	IncludeObfuscation *bool         `json:"include_obfuscation,omitempty"`
 	// Stream replays the stored response as an SSE stream (OpenAI GET /v1/responses/{id}?stream=true).
-	Stream         *bool  `json:"stream,omitempty"`
-	RawRequestBody []byte `json:"-"`
+	Stream         *bool   `json:"stream,omitempty"`
+	LastEventID    *string `json:"last_event_id,omitempty"` // Gemini Interactions: resume a replayed stream after this event
+	RawRequestBody []byte  `json:"-"`
 }
 
 // GetRawRequestBody implements raw body passthrough when enabled on context.
@@ -229,6 +240,7 @@ type BifrostResponsesResponse struct {
 	ID     *string `json:"id,omitempty"` // used for internal conversions
 	Object string  `json:"object"`       // "response"
 
+	AccessPrograms       *AccessPrograms                     `json:"access_programs,omitempty"` // OpenAI trusted-access program that served the request (Daybreak)
 	Background           *bool                               `json:"background,omitempty"`
 	Conversation         *ResponsesResponseConversation      `json:"conversation,omitempty"`
 	CreatedAt            int                                 `json:"created_at"`   // Unix timestamp when Response was created
@@ -273,8 +285,10 @@ type BifrostResponsesResponse struct {
 	Truncation           *string                             `json:"truncation,omitempty"`
 	Usage                *ResponsesResponseUsage             `json:"usage"`
 	ToolUsage            *ToolUsage                          `json:"tool_usage,omitempty"` // Top-level like OpenAI; Usage.ToolUsage mirrors it for pricing and logging
-	ExtraFields          BifrostResponseExtraFields          `json:"extra_fields"`
+	ExtraFields          BifrostResponseExtraFields          `json:"extra_fields,omitzero"`
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
+	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
+	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
 
 	// Perplexity-specific fields
 	SearchResults []SearchResult `json:"search_results,omitempty"`
@@ -288,6 +302,17 @@ type BifrostResponsesResponse struct {
 // divergence point. A nil *CacheDiagnostics means no divergence / not requested.
 type CacheDiagnostics struct {
 	CacheMissReason *CacheMissReason `json:"cache_miss_reason"`
+}
+
+// InputTransformation is one entry of Anthropic's input_transformations
+// (thinking-binding-controls-2026-08-01): a thinking block the API dropped, or let
+// through, instead of rejecting the request. Path is the block's place as sent.
+// BifrostResponsesResponse carries it for the Anthropic egress only: WithDefaults
+// does not copy it, so OpenAI-shaped surfaces never see it.
+type InputTransformation struct {
+	Type   string `json:"type"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // CacheMissReason identifies the first cache-prefix divergence point. The
@@ -323,10 +348,13 @@ func (r *BifrostResponsesResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MarshalJSON sends tool_usage top-level only, as OpenAI's Responses API does. r is a copy, so
-// clearing usage's copy leaves the caller's response intact.
+// MarshalJSON sends tool_usage top-level only, as OpenAI's Responses API does, and output as
+// [] when nil (a required array clients iterate). r is a copy, so the caller's response is intact.
 func (r BifrostResponsesResponse) MarshalJSON() ([]byte, error) {
 	type alias BifrostResponsesResponse
+	if r.Output == nil {
+		r.Output = []ResponsesMessage{}
+	}
 	if r.Usage != nil && r.Usage.ToolUsage != nil {
 		if r.ToolUsage == nil {
 			r.ToolUsage = r.Usage.ToolUsage
@@ -335,6 +363,7 @@ func (r BifrostResponsesResponse) MarshalJSON() ([]byte, error) {
 		usage.ToolUsage = nil
 		r.Usage = &usage
 	}
+	r.ToolUsage = r.ToolUsage.withoutDerivedFields()
 	return Marshal(alias(r))
 }
 
@@ -388,6 +417,7 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 	result.PromptCacheRetention = resp.PromptCacheRetention
 	result.PromptCacheOptions = resp.PromptCacheOptions
 	result.SafetyIdentifier = resp.SafetyIdentifier
+	result.AccessPrograms = resp.AccessPrograms
 	result.MaxToolCalls = resp.MaxToolCalls
 	result.Instructions = resp.Instructions
 	result.Error = resp.Error
@@ -441,7 +471,7 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 
 	if resp.ServiceTier != nil {
 		switch *resp.ServiceTier {
-		case BifrostServiceTierAuto, BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority, BifrostServiceTierFast, BifrostServiceTierUltrafast:
+		case BifrostServiceTierAuto, BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority, BifrostServiceTierFast, BifrostServiceTierUltrafast, BifrostServiceTierDeferred:
 			result.ServiceTier = resp.ServiceTier
 		default:
 			result.ServiceTier = new(BifrostServiceTierAuto)
@@ -491,9 +521,11 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 		}
 	}
 
-	// Usage - ensure token details exist
-	result.Usage = resp.Usage
-	if result.Usage != nil {
+	// Usage - ensure token details exist. Shaped on a copy: governance prices the caller's
+	// response concurrently, and its iterations carry the advisor passes.
+	if resp.Usage != nil {
+		usage := *resp.Usage
+		result.Usage = &usage
 		result.Usage.Iterations = nil
 		result.Usage.Type = nil
 		if result.Usage.InputTokensDetails == nil {
@@ -516,22 +548,86 @@ func orDefault[T any](src *T, defaultVal T) *T {
 }
 
 // PromptCacheOptions is the request-wide prompt-caching configuration OpenAI
-// added with the gpt-5.6 family (echoed back on the response). Mode is
-// "implicit" or "explicit"; TTL is the minimum breakpoint lifetime (currently
-// "30m"). Values are passed through untouched.
+// added with the gpt-5.6 family (echoed back on the response). Values are
+// passed through untouched.
 type PromptCacheOptions struct {
-	Mode *string `json:"mode,omitempty"`
-	TTL  *string `json:"ttl,omitempty"`
+	Mode                 *string `json:"mode,omitempty"`                   // "implicit" | "explicit"
+	TTL                  *string `json:"ttl,omitempty"`                    // "30m" | "12h"
+	Prewarm              *bool   `json:"prewarm,omitempty"`                // Write the cache without generating output
+	ComparisonResponseID *string `json:"comparison_response_id,omitempty"` // Response to diff against for cache diagnostics
+}
+
+type ResponsesBackgroundOptions struct {
+	CompletionWindow *string `json:"completion_window,omitempty"` // "soonest" | "2h" | "8h"
+	ContinuationID   *string `json:"continuation_id,omitempty"`   // Caller-chosen ID that prioritizes related runs
+}
+
+// AccessPrograms selects the OpenAI trusted-access programs a Responses request
+// runs under (developers.openai.com/api/docs/guides/daybreak). Cyber is
+// "standard", "daybreak_blue" or "daybreak_red"; values are passed through
+// untouched so OpenAI stays the validator. On a response it records the program
+// that served the request, and is absent when OpenAI fell back implicitly.
+type AccessPrograms struct {
+	Cyber   *string                    `json:"cyber,omitempty"`
+	Unknown map[string]json.RawMessage `json:"-"` // members not modelled here, forwarded as sent
+}
+
+// UnmarshalJSON keeps every member it does not model, and a cyber that is not a
+// string, verbatim in Unknown. Dropping them would turn a misspelled member such
+// as {"cyebr":"daybreak_red"} into {}, which OpenAI serves under the model's
+// default program with no error; forwarded, OpenAI rejects it with a 400.
+func (a *AccessPrograms) UnmarshalJSON(data []byte) error {
+	var members map[string]json.RawMessage
+	if err := Unmarshal(data, &members); err != nil {
+		return err
+	}
+	*a = AccessPrograms{}
+	for name, raw := range members {
+		if name == "cyber" {
+			var cyber string
+			if err := Unmarshal(raw, &cyber); err == nil && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				a.Cyber = &cyber
+				continue
+			}
+		}
+		if a.Unknown == nil {
+			a.Unknown = make(map[string]json.RawMessage, len(members))
+		}
+		a.Unknown[name] = raw
+	}
+	return nil
+}
+
+// MarshalJSON writes Cyber and the preserved Unknown members, keys sorted so the
+// body stays byte-stable. Without Unknown members it is the plain struct encoding.
+func (a AccessPrograms) MarshalJSON() ([]byte, error) {
+	if len(a.Unknown) == 0 {
+		type alias AccessPrograms
+		return Marshal(alias(a))
+	}
+	members := make(map[string]json.RawMessage, len(a.Unknown)+1)
+	maps.Copy(members, a.Unknown)
+	if a.Cyber != nil {
+		cyber, err := Marshal(*a.Cyber)
+		if err != nil {
+			return nil, err
+		}
+		members["cyber"] = cyber
+	}
+	return MarshalSorted(members)
 }
 
 // PromptCacheBreakpoint marks the end of a cacheable prompt prefix on a content
 // block (OpenAI gpt-5.6+). Only "explicit" is valid for Mode.
 type PromptCacheBreakpoint struct {
 	Mode *string `json:"mode,omitempty"`
+	TTL  *string `json:"ttl,omitempty"` // "30m" or "12h"; defaults to prompt_cache_options.ttl
 }
 
 type ResponsesParameters struct {
+	AccessPrograms       *AccessPrograms                `json:"access_programs,omitempty"` // OpenAI-only trusted-access program (Daybreak)
 	Background           *bool                          `json:"background,omitempty"`
+	BackgroundOptions    *ResponsesBackgroundOptions    `json:"background_options,omitempty"` // Completion window and continuation ID for background runs (OpenAI)
 	Conversation         *ResponsesResponseConversation `json:"conversation,omitempty"`
 	Include              []string                       `json:"include,omitempty"` // Supported values: "web_search_call.action.sources", "code_interpreter_call.outputs", "computer_call_output.output.image_url", "file_search_call.results", "message.input_image.image_url", "message.output_text.logprobs", "reasoning.encrypted_content"
 	Instructions         *string                        `json:"instructions,omitempty"`
@@ -1277,6 +1373,30 @@ type ResponsesParametersReasoning struct {
 	Summary         *string `json:"summary"`                    // "auto" | "concise" | "detailed"
 	MaxTokens       *int    `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
 	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
+
+	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
+
+	Experimental *ResponsesReasoningExperimental `json:"experimental,omitempty"` // OpenAI reasoning.experimental (persistent reasoning)
+}
+
+// ResponsesReasoningExperimental is OpenAI's reasoning.experimental object. Persistent asks the
+// model to keep working toward the goal across tool calls until the deadline (gpt-6.3-astra,
+// beta, Responses API only); OpenAI requires reasoning.effort to be left unset with it.
+type ResponsesReasoningExperimental struct {
+	Persistent *ResponsesReasoningPersistent `json:"persistent,omitempty"`
+}
+
+// ResponsesReasoningPersistent configures persistent reasoning. "24h" is the only deadline OpenAI
+// accepts today; the value is forwarded as sent.
+type ResponsesReasoningPersistent struct {
+	Deadline *string `json:"deadline,omitempty"`
+}
+
+// ReasoningBlockBinding is Anthropic's thinking.block_binding: what the host does with a replayed
+// thinking block bound to a different conversation. Anthropic-family hosts with the
+// thinking-binding-controls beta receive it with thinking on; every other provider ignores it.
+type ReasoningBlockBinding struct {
+	PrefixMismatchBehavior *string `json:"prefix_mismatch_behavior,omitempty"` // "error" | "drop_block"
 }
 
 type ResponsesResponseConversationStruct struct {
@@ -1311,6 +1431,9 @@ const (
 const (
 	ResponsesResponseIncompleteReasonMaxOutputTokens = "max_output_tokens"
 	ResponsesResponseIncompleteReasonContentFilter   = "content_filter"
+	// ResponsesResponseIncompleteReasonReasoningDeadlineExceeded: a persistent-reasoning run
+	// (reasoning.experimental.persistent) reached its deadline before finishing.
+	ResponsesResponseIncompleteReasonReasoningDeadlineExceeded = "reasoning_deadline_exceeded"
 )
 
 // ResponsesStopDetails carries Anthropic's stop_details for a "refusal" stop_reason.
@@ -1329,7 +1452,31 @@ type ResponsesStopDetails struct {
 	FallbackHasPrefillClaim *bool `json:"fallback_has_prefill_claim,omitempty"`
 }
 
+// AvatarUsage is billable time a realtime avatar ran, at one price tier.
+type AvatarUsage struct {
+	Seconds float64    `json:"seconds"`
+	Tier    AvatarTier `json:"tier,omitempty"` // Standard when empty
+}
+
+// DeepCopy returns a separate AvatarUsage with the same values, or nil for a nil receiver.
+func (a *AvatarUsage) DeepCopy() *AvatarUsage {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
+// AvatarTier names the rate an avatar's time bills at.
+type AvatarTier string
+
+const (
+	AvatarTierStandard AvatarTier = "standard"
+	AvatarTierCustom   AvatarTier = "custom"
+)
+
 type ResponsesResponseUsage struct {
+	Estimation          *TokenUsageEstimation          `json:"estimation,omitempty"`
 	Type                *string                        `json:"type,omitempty"`          // type field is sent by anthropic
 	Model               *string                        `json:"model,omitempty"`         // model that produced this (iteration) attempt; sent on iterations[] for Anthropic server-side fallback
 	InputTokens         int                            `json:"input_tokens"`            // Number of input tokens (prompt tokens + cached tokens)
@@ -1342,12 +1489,29 @@ type ResponsesResponseUsage struct {
 	Iterations          []ResponsesResponseUsage       `json:"iterations,omitempty"`    // iterations field is sent by anthropic
 	ToolUsage           *ToolUsage                     `json:"tool_usage,omitempty"`    // Server-side tool call counts; moved to the response's top-level tool_usage on the wire
 
+	Avatar *AvatarUsage `json:"avatar,omitempty"` // Billable realtime avatar time
+
 	// xAI-specific usage fields
 	NumSourcesUsed             *int                                 `json:"num_sources_used,omitempty"`
 	NumServerSideToolsUsed     *int                                 `json:"num_server_side_tools_used,omitempty"`
 	CostInUsdTicks             *int64                               `json:"cost_in_usd_ticks,omitempty"`
 	ServerSideToolUsageDetails *ResponsesServerSideToolUsageDetails `json:"server_side_tool_usage_details,omitempty"`
 	ContextDetails             *ResponsesContextDetails             `json:"context_details,omitempty"`
+
+	InputTokensExplicitZero  bool `json:"-"` // Preserve reported zeros when converting back to Chat.
+	OutputTokensExplicitZero bool `json:"-"`
+}
+
+// PreserveTokenCountZeros retains presence for Responses-to-Chat conversion without
+// changing the Responses wire format or keeping the provider response buffer.
+func (u *ResponsesResponseUsage) PreserveTokenCountZeros(data []byte, inputPath, outputPath string) {
+	if u == nil {
+		return
+	}
+	counts := BifrostLLMUsage{PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens}
+	counts.PreserveTokenCountZeros(data, inputPath, outputPath)
+	u.InputTokensExplicitZero = counts.PromptTokensExplicitZero
+	u.OutputTokensExplicitZero = counts.CompletionTokensExplicitZero
 }
 
 // NormalizeProviderCost mirrors BifrostLLMUsage.NormalizeProviderCost for the responses path.
@@ -1383,19 +1547,33 @@ type ResponsesResponseInputTokens struct {
 	CachedReadTokens        int                          `json:"cached_read_tokens"`
 	CachedWriteTokens       int                          `json:"cached_write_tokens"`
 	CachedWriteTokenDetails *ChatCachedWriteTokenDetails `json:"cached_write_token_details,omitempty"`
+
+	// Parts of AudioTokens that Azure Voice Live handled with Azure Speech, which it bills at their own rates.
+	StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
+	CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
+}
+
+// openAICacheWriteTokensDetails is OpenAI's per-lifetime cache write split.
+type openAICacheWriteTokensDetails struct {
+	TTL30mTokens int `json:"ttl_30m_tokens"`
+	TTL12hTokens int `json:"ttl_12h_tokens"`
 }
 
 // UnmarshalJSON maps OpenAI's cached_tokens into CachedReadTokens for compatibility.
 func (d *ResponsesResponseInputTokens) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		TextTokens              int                          `json:"text_tokens"`
-		AudioTokens             int                          `json:"audio_tokens"`
-		ImageTokens             int                          `json:"image_tokens"`
-		CachedReadTokens        int                          `json:"cached_read_tokens"`
-		CachedWriteTokens       int                          `json:"cached_write_tokens"`
-		CachedWriteTokenDetails *ChatCachedWriteTokenDetails `json:"cached_write_token_details"`
-		CachedTokens            *int                         `json:"cached_tokens"`
-		CacheWriteTokens        *int                         `json:"cache_write_tokens"`
+		TextTokens              int                            `json:"text_tokens"`
+		AudioTokens             int                            `json:"audio_tokens"`
+		ImageTokens             int                            `json:"image_tokens"`
+		CachedReadTokens        int                            `json:"cached_read_tokens"`
+		CachedWriteTokens       int                            `json:"cached_write_tokens"`
+		CachedWriteTokenDetails *ChatCachedWriteTokenDetails   `json:"cached_write_token_details"`
+		CachedTokens            *int                           `json:"cached_tokens"`
+		CacheWriteTokens        *int                           `json:"cache_write_tokens"`
+		CacheWriteTokensDetails *openAICacheWriteTokensDetails `json:"cache_write_tokens_details"`
+
+		StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens"`
+		CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens"`
 	}
 	if err := Unmarshal(data, &raw); err != nil {
 		return err
@@ -1406,6 +1584,8 @@ func (d *ResponsesResponseInputTokens) UnmarshalJSON(data []byte) error {
 	d.CachedReadTokens = raw.CachedReadTokens
 	d.CachedWriteTokens = raw.CachedWriteTokens
 	d.CachedWriteTokenDetails = raw.CachedWriteTokenDetails
+	d.StandardSpeechAudioTokens = raw.StandardSpeechAudioTokens
+	d.CustomSpeechAudioTokens = raw.CustomSpeechAudioTokens
 	// OpenAI spec providers send just cached_tokens, not separate read and write tokens and we handle them as read tokens in pricing calculations.
 	if raw.CachedTokens != nil && raw.CachedReadTokens == 0 && raw.CachedWriteTokens == 0 {
 		d.CachedReadTokens = *raw.CachedTokens
@@ -1414,6 +1594,15 @@ func (d *ResponsesResponseInputTokens) UnmarshalJSON(data []byte) error {
 	if raw.CacheWriteTokens != nil && d.CachedWriteTokens == 0 {
 		d.CachedWriteTokens = *raw.CacheWriteTokens
 	}
+	// OpenAI gpt-5.6+ splits writes by lifetime; fill Bifrost's buckets unless already set.
+	if s := raw.CacheWriteTokensDetails; s != nil && (s.TTL30mTokens > 0 || s.TTL12hTokens > 0) {
+		if d.CachedWriteTokenDetails == nil {
+			d.CachedWriteTokenDetails = &ChatCachedWriteTokenDetails{}
+		}
+		if wd := d.CachedWriteTokenDetails; wd.CachedWriteTokens30m == 0 && wd.CachedWriteTokens12h == 0 {
+			wd.CachedWriteTokens30m, wd.CachedWriteTokens12h = s.TTL30mTokens, s.TTL12hTokens
+		}
+	}
 	return nil
 }
 
@@ -1421,6 +1610,10 @@ func (d *ResponsesResponseInputTokens) UnmarshalJSON(data []byte) error {
 // Cache writes are reported separately via cached_write_tokens and are excluded from cached_tokens so that
 // OpenAI-spec consumers do not price cache writes as cache reads.
 func (d ResponsesResponseInputTokens) MarshalJSON() ([]byte, error) {
+	var split *openAICacheWriteTokensDetails // only OpenAI lifetimes; Anthropic 5m/1h are never relabelled
+	if wd := d.CachedWriteTokenDetails; wd != nil && (wd.CachedWriteTokens30m > 0 || wd.CachedWriteTokens12h > 0) {
+		split = &openAICacheWriteTokensDetails{TTL30mTokens: wd.CachedWriteTokens30m, TTL12hTokens: wd.CachedWriteTokens12h}
+	}
 	type raw struct {
 		TextTokens              int                          `json:"text_tokens,omitempty"`
 		AudioTokens             int                          `json:"audio_tokens,omitempty"`
@@ -1431,7 +1624,11 @@ func (d ResponsesResponseInputTokens) MarshalJSON() ([]byte, error) {
 		CachedTokens            int                          `json:"cached_tokens"`
 		// OpenAI's field name for cache writes (mirrors cached_tokens for reads) so the
 		// OpenAI SDK — which reads cache_write_tokens, not cached_write_tokens — finds it.
-		CacheWriteTokens int `json:"cache_write_tokens"`
+		CacheWriteTokens        int                            `json:"cache_write_tokens"`
+		CacheWriteTokensDetails *openAICacheWriteTokensDetails `json:"cache_write_tokens_details,omitempty"`
+
+		StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
+		CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
 	}
 	return MarshalSorted(raw{
 		TextTokens:              d.TextTokens,
@@ -1442,6 +1639,10 @@ func (d ResponsesResponseInputTokens) MarshalJSON() ([]byte, error) {
 		CachedWriteTokenDetails: d.CachedWriteTokenDetails,
 		CachedTokens:            d.CachedReadTokens,
 		CacheWriteTokens:        d.CachedWriteTokens,
+		CacheWriteTokensDetails: split,
+
+		StandardSpeechAudioTokens: d.StandardSpeechAudioTokens,
+		CustomSpeechAudioTokens:   d.CustomSpeechAudioTokens,
 	})
 }
 
@@ -1455,6 +1656,10 @@ type ResponsesResponseOutputTokens struct {
 	CitationTokens           *int `json:"citation_tokens,omitempty"`
 	// Deprecated: use ResponsesResponseUsage.ToolUsage.WebSearch. Populated, will be removed in 3.0.0.
 	NumSearchQueries *int `json:"num_search_queries,omitempty"`
+
+	// Parts of AudioTokens that Azure Voice Live handled with Azure Speech, which it bills at their own rates.
+	StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
+	CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
 }
 
 // =============================================================================
@@ -1493,7 +1698,25 @@ const (
 	ResponsesMessageTypeRefusal              ResponsesMessageType = "refusal"
 	ResponsesMessageTypeCompaction           ResponsesMessageType = "compaction"
 	ResponsesMessageTypeAdditionalTools      ResponsesMessageType = "additional_tools"
-	ResponsesMessageTypeAdvisorCall          ResponsesMessageType = "advisor_call" // Anthropic advisor server tool (server_tool_use + advisor_tool_result)
+	ResponsesMessageTypeAdvisorCall          ResponsesMessageType = "advisor_call"         // Anthropic advisor server tool (server_tool_use + advisor_tool_result)
+	ResponsesMessageTypeConfigurationUpdate  ResponsesMessageType = "configuration_update" // OpenAI mid-conversation reasoning effort change
+	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
+)
+
+// OpenAI's persistent-reasoning items (gpt-6.3-astra), carried verbatim (see isPersistentReasoningItem).
+const (
+	ResponsesMessageTypeReasoningDeadline   ResponsesMessageType = "reasoning_deadline"    // deadline set, renewed or started: deadline, reason
+	ResponsesMessageTypeCurrentTimeReminder ResponsesMessageType = "current_time_reminder" // current_time
+	ResponsesMessageTypeClockCall           ResponsesMessageType = "clock_call"
+	ResponsesMessageTypeClockCallOutput     ResponsesMessageType = "clock_call_output"
+)
+
+// OpenAI's video_read items (gpt-6.3-astra), carried verbatim (see isVideoReadItem).
+const (
+	ResponsesMessageTypeVideoReadCall           ResponsesMessageType = "video_read_call"
+	ResponsesMessageTypeVideoReadCallOutput     ResponsesMessageType = "video_read_call_output"     // client-mode result: frames and audio as data URLs
+	ResponsesMessageTypeVideoMetadataCall       ResponsesMessageType = "video_metadata_call"        // carries the video's file_id (server) or video_id (client)
+	ResponsesMessageTypeVideoMetadataCallOutput ResponsesMessageType = "video_metadata_call_output" // duration, size, fps, has_audio
 )
 
 // ResponsesMessage is a union type that can contain different types of input items
@@ -1557,6 +1780,8 @@ type ResponsesMessage struct {
 	// decode promotes them into the embedded mcp_list_tools fields and strips
 	// required fields. Rather than fail to deserialize the whole input array
 	// or drop/mangle these items, we round-trip the original bytes unchanged.
+	// OpenAI's `configuration_update` item is preserved the same way: its
+	// `reasoning` object has no typed field and OpenAI requires it.
 	// Set by UnmarshalJSON, emitted by MarshalJSON; nil for every other type.
 	rawPreserved []byte
 }
@@ -1566,7 +1791,29 @@ type ResponsesMessage struct {
 func isRawPreservedItem(t string) bool {
 	return t == string(ResponsesMessageTypeToolSearchCall) ||
 		t == string(ResponsesMessageTypeToolSearchOutput) ||
-		t == string(ResponsesMessageTypeAdditionalTools)
+		t == string(ResponsesMessageTypeAdditionalTools) ||
+		t == string(ResponsesMessageTypeConfigurationUpdate) ||
+		isVideoReadItem(t) ||
+		isPersistentReasoningItem(t)
+}
+
+// isPersistentReasoningItem reports whether t is one of the items OpenAI emits around a
+// persistent-reasoning run. The server runs the clock itself, so Bifrost only replays them.
+func isPersistentReasoningItem(t string) bool {
+	return t == string(ResponsesMessageTypeReasoningDeadline) ||
+		t == string(ResponsesMessageTypeCurrentTimeReminder) ||
+		t == string(ResponsesMessageTypeClockCall) ||
+		t == string(ResponsesMessageTypeClockCallOutput)
+}
+
+// isVideoReadItem reports whether t is one of OpenAI's video_read items. They are carried
+// verbatim: Bifrost only routes them, and a client-mode output holds every sampled frame and
+// the audio track as data URLs that nothing in the gateway needs to decode.
+func isVideoReadItem(t string) bool {
+	return t == string(ResponsesMessageTypeVideoReadCall) ||
+		t == string(ResponsesMessageTypeVideoReadCallOutput) ||
+		t == string(ResponsesMessageTypeVideoMetadataCall) ||
+		t == string(ResponsesMessageTypeVideoMetadataCallOutput)
 }
 
 // UnmarshalJSON preserves codex tool_search/additional_tools items verbatim
@@ -1589,6 +1836,38 @@ func (m *ResponsesMessage) UnmarshalJSON(data []byte) error {
 	if t := gjson.GetBytes(data, "type").String(); isRawPreservedItem(t) {
 		mt := ResponsesMessageType(t)
 		m.Type = &mt
+		// Surface the identity fields too, so converters can pair a tool_search_call with
+		// its output and give the Anthropic blocks they rebuild a stable id.
+		if id := gjson.GetBytes(data, "id"); id.Type == gjson.String && id.String() != "" {
+			m.ID = Ptr(id.String())
+		}
+		if status := gjson.GetBytes(data, "status"); status.Type == gjson.String && status.String() != "" {
+			m.Status = Ptr(status.String())
+		}
+		if callID := gjson.GetBytes(data, "call_id"); callID.Type == gjson.String && callID.String() != "" {
+			m.ResponsesToolMessage = &ResponsesToolMessage{CallID: Ptr(callID.String())}
+		}
+		// Anthropic tool_search_call replays carry the search variant and discovered tools; OpenAI items carry neither.
+		if t == string(ResponsesMessageTypeToolSearchCall) {
+			if name := gjson.GetBytes(data, "name"); name.Type == gjson.String && name.String() != "" {
+				if m.ResponsesToolMessage == nil {
+					m.ResponsesToolMessage = &ResponsesToolMessage{}
+				}
+				m.Name = new(name.String())
+			}
+			var toolReferences []string
+			for _, ref := range gjson.GetBytes(data, "tool_references").Array() {
+				if ref.Type == gjson.String && ref.String() != "" {
+					toolReferences = append(toolReferences, ref.String())
+				}
+			}
+			if len(toolReferences) > 0 {
+				if m.ResponsesToolMessage == nil {
+					m.ResponsesToolMessage = &ResponsesToolMessage{}
+				}
+				m.ResponsesToolSearchCall = &ResponsesToolSearchCall{ToolReferences: toolReferences}
+			}
+		}
 		// Also surface `arguments` (a JSON object for tool_search_call) so downstream
 		// consumers that read Arguments keep working; MarshalJSON still re-emits the
 		// preserved bytes verbatim, so this is additive and does not affect round-trip.
@@ -1608,6 +1887,12 @@ func (m *ResponsesMessage) UnmarshalJSON(data []byte) error {
 		if t == string(ResponsesMessageTypeToolSearchOutput) {
 			if tools := gjson.GetBytes(data, "tools"); tools.IsArray() {
 				m.ToolSearchOutputTools = json.RawMessage(tools.Raw)
+			}
+		}
+		// A Gemini tool search item carries the signature Google needs back on replay.
+		if t == string(ResponsesMessageTypeToolSearchCall) || t == string(ResponsesMessageTypeToolSearchOutput) {
+			if ec := gjson.GetBytes(data, "encrypted_content"); ec.Type == gjson.String && ec.String() != "" {
+				m.ResponsesReasoning = &ResponsesReasoning{EncryptedContent: Ptr(ec.String())}
 			}
 		}
 		// additional_tools carries the codex tool declarations; same rationale.
@@ -1752,6 +2037,9 @@ func (m ResponsesMessage) MarshalJSON() ([]byte, error) {
 		aux := &struct {
 			Arguments json.RawMessage `json:"arguments,omitempty"`
 			Tools     json.RawMessage `json:"tools,omitempty"`
+			Summary   json.RawMessage `json:"summary,omitempty"` // shadows the reasoning summary a signature-only ResponsesReasoning would emit as null
+			Error     json.RawMessage `json:"error,omitempty"`   // shadows the in-memory failure text; tool_search_output has no error field
+			Output    json.RawMessage `json:"output,omitempty"`  // shadows the in-memory no-match message; it has no output field either
 			*Alias
 		}{
 			Alias: (*Alias)(&m),
@@ -1767,9 +2055,20 @@ func (m ResponsesMessage) MarshalJSON() ([]byte, error) {
 
 	aux := &struct {
 		Arguments json.RawMessage `json:"arguments,omitempty"`
+		Summary   json.RawMessage `json:"summary,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(&m),
+	}
+
+	// summary is a reasoning-item field; OpenAI rejects an empty one on any other item type.
+	if m.ResponsesReasoning != nil &&
+		(len(m.ResponsesReasoning.Summary) > 0 || m.Type == nil || *m.Type == ResponsesMessageTypeReasoning) {
+		encoded, err := Marshal(m.ResponsesReasoning.Summary)
+		if err != nil {
+			return nil, err
+		}
+		aux.Summary = encoded
 	}
 
 	if m.ResponsesToolMessage != nil && m.Arguments != nil {
@@ -1792,7 +2091,8 @@ func (m ResponsesMessage) MarshalJSON() ([]byte, error) {
 // mid-conversation-output-config-2026-07-01): a role:"system" item with empty content and
 // an effort changes the effort level from that point on without invalidating the cached
 // prefix. Effort uses the same vocabulary as ResponsesParametersReasoning.Effort. Only
-// providers with a native equivalent forward it; the rest drop the item fail-soft.
+// providers with a native equivalent forward it; the rest drop the item and run the reply at
+// the effort in effect (PerMessageEffortInEffect) instead of the request-level one.
 type ResponsesMessageOutputConfig struct {
 	Effort *string `json:"effort,omitempty"` // "low" | "medium" | "high" | "xhigh" | "max"
 }
@@ -1814,6 +2114,118 @@ func (m *ResponsesMessage) IsEffortOnlySystemItem() bool {
 		return false
 	}
 	return len(m.Content.ContentBlocks) == 0
+}
+
+// PerMessageEffort applies Anthropic's per-message effort rules to messages walked in order:
+// a change directly after a user turn with new input sets the level for the reply to that
+// turn, and anywhere else it waits for the next such turn. A turn of only tool results is not
+// new input. The zero value has no per-message effort in effect.
+// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
+type PerMessageEffort struct {
+	inEffect, pending string
+	afterUserInput    bool
+}
+
+// Change records a system message carrying output_config.effort.
+func (p *PerMessageEffort) Change(effort string) {
+	if p.afterUserInput {
+		p.inEffect, p.pending = effort, ""
+		return
+	}
+	p.pending = effort
+}
+
+// UserInput records a user turn with new input.
+func (p *PerMessageEffort) UserInput() {
+	if p.pending != "" {
+		p.inEffect, p.pending = p.pending, ""
+	}
+	p.afterUserInput = true
+}
+
+// OtherTurn records an assistant turn or a user turn of only tool results.
+func (p *PerMessageEffort) OtherTurn() { p.afterUserInput = false }
+
+// InEffect returns the per-message effort that governs the reply, or "" when none does.
+func (p *PerMessageEffort) InEffect() string { return p.inEffect }
+
+// HasPerMessageOutputConfig reports whether any item carries OutputConfig. It is the cheap check
+// that keeps requests without per-message effort out of the full walk.
+func HasPerMessageOutputConfig(input []ResponsesMessage) bool {
+	for i := range input {
+		if input[i].OutputConfig != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// PerMessageEffortInEffect returns the per-message effort (ResponsesMessage.OutputConfig) that
+// governs the reply to input, or "" when the request-level effort applies.
+func PerMessageEffortInEffect(input []ResponsesMessage) string {
+	var p PerMessageEffort
+	for i := range input {
+		m := &input[i]
+		if m.Role == nil || (m.Type != nil && *m.Type != ResponsesMessageTypeMessage) {
+			p.OtherTurn()
+			continue
+		}
+		switch *m.Role {
+		case ResponsesInputMessageRoleSystem, ResponsesInputMessageRoleDeveloper:
+			if m.OutputConfig != nil && m.OutputConfig.Effort != nil && *m.OutputConfig.Effort != "" {
+				p.Change(*m.OutputConfig.Effort)
+			}
+		case ResponsesInputMessageRoleUser:
+			if m.Content != nil && ((m.Content.ContentStr != nil && *m.Content.ContentStr != "") || len(m.Content.ContentBlocks) > 0) {
+				p.UserInput()
+			} else {
+				p.OtherTurn()
+			}
+		default:
+			p.OtherTurn()
+		}
+	}
+	return p.InEffect()
+}
+
+// HoistPerMessageEffort returns r prepared for a wire without per-message effort: effort-only
+// system items are dropped, other items lose OutputConfig, and the effort in effect for the reply
+// replaces Params.Reasoning.Effort, except with reasoning off or between_tools, where Anthropic
+// rejects a per-message change. r is returned as is when no item carries OutputConfig.
+func (r *BifrostResponsesRequest) HoistPerMessageEffort() *BifrostResponsesRequest {
+	if r == nil || !HasPerMessageOutputConfig(r.Input) {
+		return r
+	}
+	cp := *r
+	cp.Input = make([]ResponsesMessage, 0, len(r.Input))
+	for _, m := range r.Input {
+		if m.OutputConfig != nil {
+			if m.IsEffortOnlySystemItem() {
+				continue
+			}
+			m.OutputConfig = nil
+		}
+		cp.Input = append(cp.Input, m)
+	}
+	effort := PerMessageEffortInEffect(r.Input)
+	if effort == "" || effort == "none" {
+		return &cp
+	}
+	var params ResponsesParameters
+	if r.Params != nil {
+		params = *r.Params
+	}
+	var reasoning ResponsesParametersReasoning
+	if params.Reasoning != nil {
+		reasoning = *params.Reasoning
+		if (reasoning.Effort != nil && *reasoning.Effort == "none") || (reasoning.Type != nil && *reasoning.Type == "between_tools") {
+			return &cp
+		}
+	}
+	reasoning.Effort = &effort
+	params.Reasoning = &reasoning
+	cp.Params = &params
+	return &cp
 }
 
 type ResponsesMessageRoleType string
@@ -1895,12 +2307,17 @@ func (rc *ResponsesMessageContent) UnmarshalJSON(data []byte) error {
 
 type ResponsesMessageContentBlockType string
 
+// ResponsesInputMessageContentBlockTypeVideoReference is OpenAI's input_video_reference: a video
+// for the video_read tool, by file_id (server execution) or video_id (client execution).
+const ResponsesInputMessageContentBlockTypeVideoReference ResponsesMessageContentBlockType = "input_video_reference"
+
 const (
-	ResponsesInputMessageContentBlockTypeText      ResponsesMessageContentBlockType = "input_text"
-	ResponsesInputMessageContentBlockTypeImage     ResponsesMessageContentBlockType = "input_image"
-	ResponsesInputMessageContentBlockTypeFile      ResponsesMessageContentBlockType = "input_file"
-	ResponsesInputMessageContentBlockTypeAudio     ResponsesMessageContentBlockType = "input_audio"
-	ResponsesInputMessageContentBlockTypeContainer ResponsesMessageContentBlockType = "input_container" // Anthropic-only: file staged into the code-execution container input dir
+	ResponsesInputMessageContentBlockTypeText          ResponsesMessageContentBlockType = "input_text"
+	ResponsesInputMessageContentBlockTypeImage         ResponsesMessageContentBlockType = "input_image"
+	ResponsesInputMessageContentBlockTypeFile          ResponsesMessageContentBlockType = "input_file"
+	ResponsesInputMessageContentBlockTypeAudio         ResponsesMessageContentBlockType = "input_audio"
+	ResponsesInputMessageContentBlockTypeContainer     ResponsesMessageContentBlockType = "input_container" // Anthropic-only: file staged into the code-execution container input dir
+	ResponsesInputMessageContentBlockTypeToolReference ResponsesMessageContentBlockType = "tool_reference"  // Anthropic-only: deferred tool loaded by a client tool_result (custom tool search)
 
 	ResponsesOutputMessageContentTypeText      ResponsesMessageContentBlockType = "output_text"
 	ResponsesOutputMessageContentTypeRefusal   ResponsesMessageContentBlockType = "refusal"
@@ -1918,6 +2335,32 @@ const (
 	// ResponsesOutputMessageContentTypeFallback marks a server-side fallback handoff
 	// boundary in the output (Anthropic server-side-fallback-2026-06-01).
 	ResponsesOutputMessageContentTypeFallback ResponsesMessageContentBlockType = "fallback"
+
+	// Mid-conversation tool changes (Anthropic beta mid-conversation-tool-changes /
+	// inline-tools): blocks on a role:"system" input item that add or withdraw one tool
+	// from that point onward without touching the tools array. The block's ToolChange
+	// names or defines the tool.
+	ResponsesInputMessageContentBlockTypeToolAddition ResponsesMessageContentBlockType = "tool_addition"
+	ResponsesInputMessageContentBlockTypeToolRemoval  ResponsesMessageContentBlockType = "tool_removal"
+)
+
+// ResponsesToolChangeTarget is the `tool` of a tool_addition / tool_removal block: a
+// discriminated union on Type. tool_reference names a tools[] entry (Name);
+// mcp_tool_reference names one MCP tool (ServerName, Name); mcp_toolset_reference names a
+// whole MCP server (ServerName); tool_definition carries the tool itself (Definition), the
+// same object a tools[] entry holds. A tool_removal is always a reference.
+type ResponsesToolChangeTarget struct {
+	Type       string         `json:"type"`
+	Name       *string        `json:"name,omitempty"`
+	ServerName *string        `json:"server_name,omitempty"`
+	Definition *ResponsesTool `json:"definition,omitempty"`
+}
+
+const (
+	ResponsesToolChangeTargetTypeToolReference       = "tool_reference"
+	ResponsesToolChangeTargetTypeMCPToolReference    = "mcp_tool_reference"
+	ResponsesToolChangeTargetTypeMCPToolsetReference = "mcp_toolset_reference"
+	ResponsesToolChangeTargetTypeToolDefinition      = "tool_definition"
 )
 
 // ResponsesMessageContentBlock represents different types of content (text, image, file, audio)
@@ -1927,6 +2370,7 @@ type ResponsesMessageContentBlock struct {
 	FileID    *string                          `json:"file_id,omitempty"` // Reference to uploaded file
 	Text      *string                          `json:"text,omitempty"`
 	Signature *string                          `json:"signature,omitempty"` // Signature of the content (for reasoning)
+	ToolName  *string                          `json:"tool_name,omitempty"` // Deferred tool named by a tool_reference block
 	// EncryptedContent is required on reasoning content blocks during history replay.
 	// OpenAI returns it alongside summary_text blocks; it must be echoed back verbatim.
 	EncryptedContent *string `json:"encrypted_content,omitempty"`
@@ -1934,12 +2378,22 @@ type ResponsesMessageContentBlock struct {
 	*ResponsesInputMessageContentBlockImage
 	*ResponsesInputMessageContentBlockFile
 	Audio *ResponsesInputMessageContentBlockAudio `json:"input_audio,omitempty"`
+	// AudioURL and AudioFormat are the flat input_audio shape (OpenAI gpt-6.3-astra): a data URL,
+	// or file_id, instead of the nested input_audio object. AudioFormat is set for raw PCM only.
+	AudioURL    *string                    `json:"audio_url,omitempty"`
+	AudioFormat *ResponsesInputAudioFormat `json:"format,omitempty"`
+	// VideoID and Execution belong to input_video_reference: a server-run video_read takes the
+	// video by FileID, a client-run one by the caller's own VideoID.
+	VideoID   *string `json:"video_id,omitempty"`
+	Execution *string `json:"execution,omitempty"`
 
 	*ResponsesOutputMessageContentText            // Normal text output from the model
 	*ResponsesOutputMessageContentRefusal         // Model refusal to answer
 	*ResponsesOutputMessageContentRenderedContent // Rendered content from search entry point
 	*ResponsesOutputMessageContentCompaction      // Compaction content from the model
 	*ResponsesOutputMessageContentFallback        // Server-side fallback handoff boundary (from/to model)
+
+	ToolChange *ResponsesToolChangeTarget `json:"tool,omitempty"` // tool_addition / tool_removal: the tool named or defined
 
 	// Not in OpenAI's schemas, but sent by a few providers (Anthropic, Bedrock are some of them)
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
@@ -1951,6 +2405,9 @@ type ResponsesMessageContentBlock struct {
 	// and file URIs too, which arrive as file blocks. Providers that have no equivalent
 	// simply never read it, so it drops itself on a cross-provider fallback.
 	MediaResolution *MediaResolution `json:"media_resolution,omitempty"`
+
+	// VideoMetadata carries Gemini's per-part Part.videoMetadata (clip range, frame rate) for a video block.
+	VideoMetadata *VideoMetadata `json:"video_metadata,omitempty"`
 
 	// PromptCacheBreakpoint marks an explicit prompt-cache breakpoint on this block (OpenAI gpt-5.6+).
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
@@ -1971,6 +2428,9 @@ type GuardContent struct {
 
 type ResponsesOutputMessageContentCompaction struct {
 	Summary string `json:"summary,omitempty"` // The compaction summary text
+	// ToolChanges is the server-recorded net tool set of the compacted range: tool_addition /
+	// tool_removal blocks (type + tool), replayed unchanged. Absent when the server did not compute it.
+	ToolChanges []ResponsesMessageContentBlock `json:"tool_changes,omitempty"`
 }
 
 // ResponsesOutputMessageContentFallback carries the model boundary of a server-side
@@ -1998,21 +2458,80 @@ type MediaResolution struct {
 	Level     string `json:"level,omitempty"`
 	NumTokens *int32 `json:"num_tokens,omitempty"`
 }
+
+// VideoMetadata clips or resamples an input video block (Gemini). Offsets are protobuf Duration
+// strings such as "60s" or "2.5s", forwarded verbatim; fps is in (0, 24].
+type VideoMetadata struct {
+	FPS         *float64 `json:"fps,omitempty"`
+	StartOffset *string  `json:"start_offset,omitempty"`
+	EndOffset   *string  `json:"end_offset,omitempty"`
+}
 type ResponsesInputMessageContentBlockImage struct {
 	ImageURL *string `json:"image_url,omitempty"`
 	Detail   *string `json:"detail,omitempty"` // "low" | "high" | "auto"
 }
 
 type ResponsesInputMessageContentBlockFile struct {
-	FileData *string `json:"file_data,omitempty"` // Base64 encoded file data or plain text
-	FileURL  *string `json:"file_url,omitempty"`  // Direct URL to file
-	Filename *string `json:"filename,omitempty"`  // Name of the file
-	FileType *string `json:"file_type,omitempty"` // MIME type (e.g., "application/pdf", "text/plain")
+	FileContent json.RawMessage `json:"file_content,omitempty"` // Custom document content: a string or array of text blocks, preserving citation boundaries
+	FileData    *string         `json:"file_data,omitempty"`    // Base64 encoded file data or plain text
+	FileURL     *string         `json:"file_url,omitempty"`     // Direct URL to file
+	Filename    *string         `json:"filename,omitempty"`     // Name of the file
+	FileType    *string         `json:"file_type,omitempty"`    // MIME type (e.g., "application/pdf", "text/plain")
 }
 
 type ResponsesInputMessageContentBlockAudio struct {
 	Format string `json:"format"` // "mp3" or "wav"
 	Data   string `json:"data"`   // base64 encoded audio data
+}
+
+// ResponsesInputAudioFormat describes raw PCM sent as a flat input_audio block's audio_url
+// ("audio/pcm", mono signed 16-bit little-endian at SampleRate Hz, 8000-48000).
+type ResponsesInputAudioFormat struct {
+	Type       string `json:"type"`
+	SampleRate *int   `json:"sample_rate,omitempty"`
+}
+
+// HasFlatAudio reports whether an input_audio block uses the flat shape (audio_url, format,
+// or a bare file_id) rather than the nested input_audio object.
+func (b *ResponsesMessageContentBlock) HasFlatAudio() bool {
+	if b.Type != ResponsesInputMessageContentBlockTypeAudio {
+		return false
+	}
+	return b.AudioURL != nil || b.AudioFormat != nil || (b.Audio == nil && b.FileID != nil)
+}
+
+// InlineAudio returns the block's audio as base64 data plus a short format ("wav", "mp3",
+// "pcm", ...), from either the nested input_audio object or a base64 audio_url data URL.
+// ok is true whenever the nested object is present (its data is returned as is), and false for
+// a file_id-only block, an audio_url that is not a base64 audio data URL, and raw PCM (a format
+// object or an audio/pcm data URL): the first two carry no bytes a provider without file
+// references can take, and PCM bytes mean nothing without the sample rate an inline form drops.
+func (b *ResponsesMessageContentBlock) InlineAudio() (data, format string, ok bool) {
+	if b.Audio != nil {
+		return b.Audio.Data, b.Audio.Format, true
+	}
+	if b.AudioURL == nil || b.AudioFormat != nil {
+		return "", "", false
+	}
+	mediaType, isBase64, payload, parsed := ParseDataURL(*b.AudioURL)
+	if !parsed || !isBase64 || payload == "" || !strings.HasPrefix(mediaType, "audio/") || mediaType == "audio/pcm" {
+		return "", "", false
+	}
+	return payload, audioFormatFromMediaType(mediaType), true
+}
+
+// audioFormatFromMediaType maps an audio media type to the short format name the nested
+// input_audio shape and chat input_audio use: audio/mpeg is "mp3" and the wav aliases are
+// "wav"; any other subtype is returned as is.
+func audioFormatFromMediaType(mediaType string) string {
+	switch sub := strings.TrimPrefix(mediaType, "audio/"); sub {
+	case "mpeg", "mp3":
+		return "mp3"
+	case "wav", "x-wav", "wave", "vnd.wave":
+		return "wav"
+	default:
+		return sub
+	}
 }
 
 // =============================================================================
@@ -2025,16 +2544,17 @@ type ResponsesOutputMessageContentText struct {
 }
 
 type ResponsesOutputMessageContentTextAnnotation struct {
-	Type        string  `json:"type"`                  // "file_citation" | "url_citation" | "container_file_citation" | "file_path"
-	Index       *int    `json:"index,omitempty"`       // Common index field (FileCitation, FilePath)
-	FileID      *string `json:"file_id,omitempty"`     // Common file ID field (FileCitation, ContainerFileCitation, FilePath)
-	Text        *string `json:"text,omitempty"`        // Text of the citation
-	StartIndex  *int    `json:"start_index,omitempty"` // Common start index field (URLCitation, ContainerFileCitation)
-	EndIndex    *int    `json:"end_index,omitempty"`   // Common end index field (URLCitation, ContainerFileCitation)
-	Filename    *string `json:"filename,omitempty"`
-	Title       *string `json:"title,omitempty"`
-	URL         *string `json:"url,omitempty"`
-	ContainerID *string `json:"container_id,omitempty"`
+	SourceContent []string `json:"source_content,omitempty"` // Bedrock citation source fragments, retained for native round trips
+	Type          string   `json:"type"`                     // "file_citation" | "url_citation" | "container_file_citation" | "file_path"
+	Index         *int     `json:"index,omitempty"`          // Common index field (FileCitation, FilePath)
+	FileID        *string  `json:"file_id,omitempty"`        // Common file ID field (FileCitation, ContainerFileCitation, FilePath)
+	Text          *string  `json:"text,omitempty"`           // Text of the citation
+	StartIndex    *int     `json:"start_index,omitempty"`    // Common start index field (URLCitation, ContainerFileCitation)
+	EndIndex      *int     `json:"end_index,omitempty"`      // Common end index field (URLCitation, ContainerFileCitation)
+	Filename      *string  `json:"filename,omitempty"`
+	Title         *string  `json:"title,omitempty"`
+	URL           *string  `json:"url,omitempty"`
+	ContainerID   *string  `json:"container_id,omitempty"`
 
 	// Anthropic specific fields
 	StartCharIndex  *int    `json:"start_char_index,omitempty"`
@@ -2068,6 +2588,8 @@ type ResponsesToolMessage struct {
 	Output    *ResponsesToolMessageOutputStruct `json:"output,omitempty"`
 	Action    *ResponsesToolMessageActionStruct `json:"action,omitempty"`
 	Error     *ResponsesToolMessageError        `json:"error,omitempty"`
+	// EncryptedFunctionArgs is OpenAI's encrypted-arguments list; Codex reads [] as "none encrypted".
+	EncryptedFunctionArgs *[]string `json:"encrypted_function_args,omitempty"`
 	// Caller is the neutral form of Anthropic's "caller" union on server-tool blocks
 	Caller *ResponsesToolCaller `json:"tool_caller,omitempty"`
 	// ToolsetName is the client toolset a member call belongs to ("computer" for
@@ -2076,15 +2598,15 @@ type ResponsesToolMessage struct {
 	ToolsetName *string `json:"toolset_name,omitempty"`
 	// ItemCaller and CreatedBy are shared by the shell and apply_patch items; they sit
 	// here because duplicate json keys across embedded structs are silently dropped.
-	ItemCaller *ResponsesShellCaller `json:"caller,omitempty"`
-	CreatedBy  *string               `json:"created_by,omitempty"`
+	ItemCaller  *ResponsesShellCaller `json:"caller,omitempty"`
+	CreatedBy   *string               `json:"created_by,omitempty"`
+	ServerLabel *string               `json:"server_label,omitempty"` // shared by the mcp_* items; hoisted for the same reason
 
 	// Tool calls and outputs
 	*ResponsesFileSearchToolCall
 	*ResponsesComputerToolCall
 	*ResponsesComputerToolCallOutput
 	*ResponsesCodeInterpreterToolCall
-	*ResponsesMCPToolCall
 	*ResponsesCustomToolCall
 	*ResponsesImageGenerationCall
 
@@ -2129,6 +2651,340 @@ type ResponsesAdvisorCall struct {
 // tool_references); the model then emits a normal tool_use to call one of them.
 type ResponsesToolSearchCall struct {
 	ToolReferences []string `json:"tool_references,omitempty"` // names of discovered (deferred) tools
+}
+
+// ToolSearchExecutionClient marks a tool_search tool or item the caller runs itself.
+const ToolSearchExecutionClient = "client"
+
+// IsVerbatimItem reports whether m was decoded from an item Bifrost round-trips byte
+// for byte (an OpenAI tool_search_call, tool_search_output or additional_tools item).
+func (m *ResponsesMessage) IsVerbatimItem() bool {
+	return len(m.rawPreserved) > 0
+}
+
+// WithoutEncryptedContent returns m without its encrypted_content, in the decoded field and in the
+// bytes a verbatim item is re-emitted from, and whether either held one. m is not modified.
+func (m ResponsesMessage) WithoutEncryptedContent() (ResponsesMessage, bool) {
+	changed := false
+	if m.ResponsesReasoning != nil && m.ResponsesReasoning.EncryptedContent != nil {
+		reasoning := *m.ResponsesReasoning
+		reasoning.EncryptedContent = nil
+		m.ResponsesReasoning = &reasoning
+		changed = true
+	}
+	if len(m.rawPreserved) > 0 && gjson.GetBytes(m.rawPreserved, "encrypted_content").Exists() {
+		if stripped, err := sjson.DeleteBytes(append([]byte(nil), m.rawPreserved...), "encrypted_content"); err == nil {
+			m.rawPreserved = stripped
+			changed = true
+		}
+	}
+	return m, changed
+}
+
+// WithoutReasoningExperimental returns a configuration_update item with the experimental block
+// removed from every reasoning object it holds, for a model that does not take persistent
+// reasoning. changed reports whether there was one; keep is false when no reasoning setting is
+// left, since OpenAI requires the item's reasoning object and the item then has nothing to say.
+// Every key is walked, so a repeated reasoning or experimental key cannot keep its block. Other
+// bytes are copied as they are, m is not modified, and any other item is returned as is.
+func (m ResponsesMessage) WithoutReasoningExperimental() (out ResponsesMessage, changed, keep bool) {
+	if m.Type == nil || *m.Type != ResponsesMessageTypeConfigurationUpdate || len(m.rawPreserved) == 0 {
+		return m, false, true
+	}
+	// Keys are compared decoded, so an escaped spelling of either key is caught too. The first
+	// pass only looks, over a zero-copy view, so an item without the block is not copied.
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(m.rawPreserved), len(m.rawPreserved)))
+	if !root.IsObject() {
+		return m, false, true
+	}
+	found := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.String() == "reasoning" && value.IsObject() {
+			value.ForEach(func(k, _ gjson.Result) bool {
+				found = k.String() == "experimental"
+				return !found
+			})
+		}
+		return !found
+	})
+	if !found {
+		return m, false, true
+	}
+	var b strings.Builder
+	b.Grow(len(m.rawPreserved))
+	b.WriteByte('{')
+	fields, reasoningLeft := 0, false
+	write := func(key, value string) {
+		if fields > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(key)
+		b.WriteByte(':')
+		b.WriteString(value)
+		fields++
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.String() != "reasoning" || !value.IsObject() {
+			write(key.Raw, value.Raw)
+			return true
+		}
+		var inner strings.Builder
+		inner.WriteByte('{')
+		kept := 0
+		value.ForEach(func(k, v gjson.Result) bool {
+			if k.String() == "experimental" {
+				changed = true
+				return true
+			}
+			if kept > 0 {
+				inner.WriteByte(',')
+			}
+			inner.WriteString(k.Raw)
+			inner.WriteByte(':')
+			inner.WriteString(v.Raw)
+			kept++
+			return true
+		})
+		if kept > 0 {
+			inner.WriteByte('}')
+			write(key.Raw, inner.String())
+			reasoningLeft = true
+		}
+		return true
+	})
+	if !changed {
+		return m, false, true
+	}
+	b.WriteByte('}')
+	m.rawPreserved = []byte(b.String())
+	return m, true, reasoningLeft
+}
+
+// WithoutVideoReadMedia returns m with the frame and audio data URLs of a video_read_call_output
+// replaced by "<image omitted: N bytes>" / "<audio omitted: N bytes>", and whether any were. The
+// item is otherwise byte for byte the same, so its timestamps, call_id and status stay readable.
+// Repeated keys are redacted too. The stripped item is built in one pass over the original, whatever the number of frames. m is
+// not modified. Any other item is returned as is with false, without copying.
+func (m ResponsesMessage) WithoutVideoReadMedia() (ResponsesMessage, bool) {
+	if m.Type == nil || *m.Type != ResponsesMessageTypeVideoReadCallOutput || len(m.rawPreserved) == 0 {
+		return m, false
+	}
+	raw := m.rawPreserved
+	type mediaSpan struct {
+		start, end int    // the quoted JSON string in raw
+		kind       string // "image" or "audio"
+		size       int    // length of the decoded URL
+	}
+	var spans []mediaSpan
+	add := func(value gjson.Result, index int, kind string) {
+		if value.Type != gjson.String || value.String() == "" || index <= 0 ||
+			index+len(value.Raw) > len(raw) || string(raw[index:index+len(value.Raw)]) != value.Raw {
+			return
+		}
+		spans = append(spans, mediaSpan{start: index, end: index + len(value.Raw), kind: kind, size: len(value.String())})
+	}
+	// raw is only read, so a zero-copy view keeps gjson from copying the item; every offset is
+	// checked against raw before it is used. Every key is walked rather than looked up, so a
+	// repeated output, frames, audio, image_url or audio_url key cannot keep its media.
+	view := unsafe.String(unsafe.SliceData(raw), len(raw))
+	eachKey := func(object gjson.Result, name string, visit func(gjson.Result)) {
+		object.ForEach(func(key, value gjson.Result) bool {
+			if key.String() == name {
+				visit(value)
+			}
+			return true
+		})
+	}
+	eachKey(gjson.Parse(view), "output", func(output gjson.Result) {
+		eachKey(output, "frames", func(frames gjson.Result) {
+			frames.ForEach(func(_, frame gjson.Result) bool {
+				eachKey(frame, "image_url", func(url gjson.Result) { add(url, url.Index, "image") })
+				return true
+			})
+		})
+		eachKey(output, "audio", func(audio gjson.Result) {
+			eachKey(audio, "audio_url", func(url gjson.Result) { add(url, url.Index, "audio") })
+		})
+	})
+	if len(spans) == 0 {
+		return m, false
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+
+	stripped := make([]byte, 0, len(raw))
+	prev := 0
+	for _, span := range spans {
+		stripped = append(stripped, raw[prev:span.start]...)
+		stripped = fmt.Appendf(stripped, `"<%s omitted: %d bytes>"`, span.kind, span.size)
+		prev = span.end
+	}
+	m.rawPreserved = append(stripped, raw[prev:]...)
+	return m, true
+}
+
+// WithoutPreservedBytes returns m without the bytes it was decoded from, so it is re-emitted, and can be
+// rebuilt, from its decoded fields. m is not modified.
+func (m ResponsesMessage) WithoutPreservedBytes() ResponsesMessage {
+	m.rawPreserved = nil
+	return m
+}
+
+// SignedToolSearchCalls returns the call ids of the hosted tool searches in input of which an item carries a
+// signature, so a converter treats a call and its output alike when only one does. It does not allocate when
+// there are none.
+func SignedToolSearchCalls(input []ResponsesMessage) map[string]struct{} {
+	var signed map[string]struct{}
+	for i := range input {
+		m := &input[i]
+		if m.Type == nil || (*m.Type != ResponsesMessageTypeToolSearchCall && *m.Type != ResponsesMessageTypeToolSearchOutput) ||
+			m.ResponsesReasoning == nil || m.ResponsesReasoning.EncryptedContent == nil ||
+			m.ResponsesToolMessage == nil || m.CallID == nil || m.IsClientToolSearchItem() {
+			continue
+		}
+		if signed == nil {
+			signed = make(map[string]struct{})
+		}
+		signed[*m.CallID] = struct{}{}
+	}
+	return signed
+}
+
+// IsClientToolSearchItem reports whether m is a tool_search_call or tool_search_output
+// the caller executes itself (execution "client").
+func (m *ResponsesMessage) IsClientToolSearchItem() bool {
+	return m.ResponsesToolMessage != nil && m.Execution != nil && *m.Execution == ToolSearchExecutionClient
+}
+
+// IsClientToolSearch reports whether t is a tool_search the caller runs itself.
+func (t *ResponsesTool) IsClientToolSearch() bool {
+	return t.Type == ResponsesToolTypeToolSearch && t.ResponsesToolToolSearch != nil &&
+		t.ResponsesToolToolSearch.Execution != nil && *t.ResponsesToolToolSearch.Execution == ToolSearchExecutionClient
+}
+
+// ForEachInlineToolDefinition calls fn with every tool a tool_addition block in input
+// defines by value, stopping when fn returns false. Compaction tool_changes are not
+// visited: the provider writes them, and they go back unchanged.
+func ForEachInlineToolDefinition(input []ResponsesMessage, fn func(def *ResponsesTool) bool) {
+	for i := range input {
+		if input[i].Content == nil {
+			continue
+		}
+		for j := range input[i].Content.ContentBlocks {
+			block := &input[i].Content.ContentBlocks[j]
+			if block.Type == ResponsesInputMessageContentBlockTypeToolAddition && block.ToolChange != nil &&
+				block.ToolChange.Definition != nil && !fn(block.ToolChange.Definition) {
+				return
+			}
+		}
+	}
+}
+
+// ToolSearchOutputToolNames returns the names of the tools a tool_search_output
+// loaded, flattening namespaces into their member tools.
+func (m *ResponsesMessage) ToolSearchOutputToolNames() []string {
+	if len(m.ToolSearchOutputTools) == 0 {
+		return nil
+	}
+	var names []string
+	for _, tool := range gjson.ParseBytes(m.ToolSearchOutputTools).Array() {
+		if tool.Get("type").String() == string(ResponsesToolTypeNamespace) {
+			for _, member := range tool.Get("tools").Array() {
+				if name := member.Get("name").String(); name != "" {
+					names = append(names, name)
+				}
+			}
+			continue
+		}
+		if name := tool.Get("name").String(); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// DefersLoading reports whether tool holds a tool back until it is searched for: a
+// namespace when any member is deferred (IsDeferredNamespaceMember), any other tool
+// when its own defer_loading is true.
+func DefersLoading(tool *ResponsesTool) bool {
+	if tool.Type != ResponsesToolTypeNamespace || tool.ResponsesToolNamespace == nil {
+		return tool.DeferLoading != nil && *tool.DeferLoading
+	}
+	for i := range tool.ResponsesToolNamespace.Tools {
+		if IsDeferredNamespaceMember(tool, &tool.ResponsesToolNamespace.Tools[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDeferredNamespaceMember reports whether a namespace member is deferred: its own
+// defer_loading when set, otherwise the namespace's.
+func IsDeferredNamespaceMember(namespace, member *ResponsesTool) bool {
+	if member.DeferLoading != nil {
+		return *member.DeferLoading
+	}
+	return namespace.DeferLoading != nil && *namespace.DeferLoading
+}
+
+// defaultToolNamespace is the namespace whose members are top-level functions under
+// another spelling (providerUtils.DefaultToolNamespace, which schemas cannot import).
+const defaultToolNamespace = "functions"
+
+// clientToolSearchNames are the function names clients give their own tool search
+// (Claude Code registers ToolSearch; the Anthropic docs example uses tool_search).
+var clientToolSearchNames = []string{"tool_search", "ToolSearch"}
+
+// ClientToolSearchFunctionName returns the name of the function tool the caller runs
+// as its own tool search, or "" when there is none. It only looks when some tool is
+// deferred (DefersLoading). A non-deferred function named tool_search or ToolSearch
+// qualifies, as does a function whose earlier result in input carried tool_reference
+// blocks; a member of the default "functions" namespace counts as a function.
+func ClientToolSearchFunctionName(tools []ResponsesTool, input []ResponsesMessage) string {
+	if !slices.ContainsFunc(tools, func(t ResponsesTool) bool { return DefersLoading(&t) }) {
+		return ""
+	}
+	isFunction := func(t *ResponsesTool, name string) bool {
+		return t.Type == ResponsesToolTypeFunction && t.Name != nil && *t.Name == name
+	}
+	isEagerFunction := func(name string) bool {
+		for i := range tools {
+			t := &tools[i]
+			if isFunction(t, name) && !DefersLoading(t) {
+				return true
+			}
+			if t.Type == ResponsesToolTypeNamespace && t.Name != nil && *t.Name == defaultToolNamespace && t.ResponsesToolNamespace != nil &&
+				slices.ContainsFunc(t.ResponsesToolNamespace.Tools, func(m ResponsesTool) bool {
+					return isFunction(&m, name) && !IsDeferredNamespaceMember(t, &m)
+				}) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range clientToolSearchNames {
+		if isEagerFunction(name) {
+			return name
+		}
+	}
+	for i := range input {
+		output := &input[i]
+		if output.Type == nil || *output.Type != ResponsesMessageTypeFunctionCallOutput ||
+			output.ResponsesToolMessage == nil || output.CallID == nil || output.Output == nil ||
+			!slices.ContainsFunc(output.Output.ResponsesFunctionToolCallOutputBlocks, func(b ResponsesMessageContentBlock) bool {
+				return b.Type == ResponsesInputMessageContentBlockTypeToolReference
+			}) {
+			continue
+		}
+		for j := range input[:i] {
+			call := &input[j]
+			if call.Type != nil && *call.Type == ResponsesMessageTypeFunctionCall &&
+				call.ResponsesToolMessage != nil && call.CallID != nil && *call.CallID == *output.CallID &&
+				call.Name != nil && isEagerFunction(*call.Name) {
+				return *call.Name
+			}
+		}
+	}
+	return ""
 }
 
 // ResponsesWebFetchCall carries the Anthropic web_fetch_tool_result payload
@@ -2231,6 +3087,8 @@ type ResponsesCodeExecutionCall struct {
 	// ContainerExpiresAt is the sandbox container expiry; its id lives on the
 	// neutral ResponsesCodeInterpreterToolCall.ContainerID.
 	ContainerExpiresAt *string `json:"code_execution_container_expires_at,omitempty"`
+
+	ResultOnly bool `json:"code_execution_result_only,omitempty"` // Late result of a deferred call: no server_tool_use on replay.
 
 	// Caller links this call to the agentic caller that produced it (programmatic
 	// tool calling). Nil for direct top-level calls.
@@ -2935,9 +3793,9 @@ func isShellCallOutputArray(data []byte) bool {
 // -----------------------------------------------------------------------------
 
 // ResponsesMCPListTools represents a list of MCP tools
+// (its server_label lives on ResponsesToolMessage.ServerLabel).
 type ResponsesMCPListTools struct {
-	ServerLabel string             `json:"server_label"`
-	Tools       []ResponsesMCPTool `json:"tools"`
+	Tools []ResponsesMCPTool `json:"tools"`
 }
 
 // ResponsesMCPTool represents an MCP tool
@@ -2962,11 +3820,6 @@ type ResponsesMCPApprovalResponse struct {
 	ApprovalRequestID string  `json:"approval_request_id"`
 	Approve           bool    `json:"approve"`
 	Reason            *string `json:"reason,omitempty"`
-}
-
-// ResponsesMCPToolCall represents a MCP tool call
-type ResponsesMCPToolCall struct {
-	ServerLabel string `json:"server_label"` // The label of the MCP server running the tool
 }
 
 // -----------------------------------------------------------------------------
@@ -3161,6 +4014,8 @@ const (
 	ResponsesToolTypeNamespace               ResponsesToolType = "namespace"
 	ResponsesToolTypeXSearch                 ResponsesToolType = "x_search"
 	ResponsesToolTypeAdvisor                 ResponsesToolType = "advisor"
+	ResponsesToolTypeVideoRead               ResponsesToolType = "video_read"
+	ResponsesToolTypeClock                   ResponsesToolType = "clock" // OpenAI persistent reasoning's server-run clock; no config
 )
 
 // ResponsesToolTypeOpenRouterPrefix is the namespace prefix for OpenRouter server
@@ -3272,6 +4127,7 @@ type ResponsesTool struct {
 	AllowedCallers      []string               `json:"allowed_callers,omitempty"`       // Which callers can invoke this tool; see ResponsesToolCaller* for the two vendor vocabularies
 	InputExamples       []ChatToolInputExample `json:"input_examples,omitempty"`        // Anthropic tool-examples-2025-10-29: example inputs for the tool
 	EagerInputStreaming *bool                  `json:"eager_input_streaming,omitempty"` // Anthropic fine-grained-tool-streaming-2025-05-14
+	MaxCharacters       *int                   `json:"max_characters,omitempty"`        // Anthropic text_editor_20250728+: view size limit
 
 	*ResponsesToolFunction
 	*ResponsesToolFileSearch
@@ -3289,6 +4145,7 @@ type ResponsesTool struct {
 	*ResponsesToolNamespace
 	*ResponsesToolXSearch
 	*ResponsesToolAdvisor
+	*ResponsesToolVideoRead
 }
 
 // mergeJSONFields merges all top-level fields from src into dst using sjson,
@@ -3372,6 +4229,11 @@ func (t ResponsesTool) MarshalJSON() ([]byte, error) {
 			return nil, err
 		}
 	}
+	if t.MaxCharacters != nil {
+		if data, err = sjson.SetBytes(data, "max_characters", *t.MaxCharacters); err != nil {
+			return nil, err
+		}
+	}
 
 	// Marshal the type-specific embedded struct and merge its fields
 	var typeBytes []byte
@@ -3440,6 +4302,10 @@ func (t ResponsesTool) MarshalJSON() ([]byte, error) {
 		if t.ResponsesToolAdvisor != nil {
 			typeBytes, err = MarshalSorted(t.ResponsesToolAdvisor)
 		}
+	case ResponsesToolTypeVideoRead:
+		if t.ResponsesToolVideoRead != nil {
+			typeBytes, err = MarshalSorted(t.ResponsesToolVideoRead)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -3481,6 +4347,7 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 		"eager_input_streaming", // 7
 		"function",              // 8 — Chat Completions wrapper, lifted below
 		"async",                 // 9
+		"max_characters",        // 10
 	)
 
 	// Extract type field
@@ -3531,6 +4398,9 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 	}
 	if v := fields[7]; v.IsBool() {
 		t.EagerInputStreaming = new(v.Bool())
+	}
+	if v := fields[10]; v.Type == gjson.Number {
+		t.MaxCharacters = new(int(v.Int()))
 	}
 
 	// Anthropic's tool-search meta-tool identifies its variant (regex vs bm25)
@@ -3689,6 +4559,13 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		t.ResponsesToolAdvisor = &advisorTool
+
+	case ResponsesToolTypeVideoRead:
+		var videoReadTool ResponsesToolVideoRead
+		if err := Unmarshal(data, &videoReadTool); err != nil {
+			return err
+		}
+		t.ResponsesToolVideoRead = &videoReadTool
 	}
 
 	return nil
@@ -3867,7 +4744,8 @@ type ResponsesToolWebSearch struct {
 	UserLocation       *ResponsesToolWebSearchUserLocation `json:"user_location,omitempty"`        // The approximate location of the user
 
 	// Anthropic only
-	MaxUses *int `json:"max_uses,omitempty"` // Maximum number of uses for the search
+	MaxUses *int    `json:"max_uses,omitempty"`           // Maximum number of uses for the search
+	Version *string `json:"web_search_version,omitempty"` // Preserve an explicit Anthropic tool version
 }
 
 // ResponsesToolWebSearchFilters represents filters for web search
@@ -3963,6 +4841,17 @@ type ResponsesToolMCP struct {
 	ServerDescription *string                                      `json:"server_description,omitempty"` // Optional server description
 	ServerURL         *string                                      `json:"server_url,omitempty"`         // The URL for the MCP server
 	TunnelID          *string                                      `json:"tunnel_id,omitempty"`          // Secure MCP Tunnel ID used instead of server_url
+
+	// Anthropic mcp_toolset configuration carried verbatim (default_config / configs). Not an OpenAI field.
+	DefaultConfig *ResponsesToolMCPToolConfig            `json:"default_config,omitempty"`
+	ToolConfigs   map[string]*ResponsesToolMCPToolConfig `json:"tool_configs,omitempty"`
+}
+
+// ResponsesToolMCPToolConfig is one Anthropic mcp_toolset tool config: the default for every
+// tool on the server, or the override for one named tool.
+type ResponsesToolMCPToolConfig struct {
+	Enabled      *bool `json:"enabled,omitempty"`
+	DeferLoading *bool `json:"defer_loading,omitempty"`
 }
 
 // ResponsesToolMCPAllowedTools - List of allowed tool names or a filter object
@@ -4190,6 +5079,13 @@ type ResponsesToolWebSearchPreview struct {
 	UserLocation      *ResponsesToolWebSearchUserLocation `json:"user_location,omitempty"`       // The user's location
 }
 
+// ResponsesToolVideoRead is OpenAI's video_read tool (gpt-6.3-astra). With Execution "server"
+// OpenAI reads the video named by an input_video_reference file_id; with "client" the model
+// emits video_read_call items and the caller answers with video_read_call_output.
+type ResponsesToolVideoRead struct {
+	Execution *string `json:"execution,omitempty"` // "server" | "client"
+}
+
 // ResponsesToolToolSearch represents a Responses API tool_search tool.
 type ResponsesToolToolSearch struct {
 	Execution  *string                 `json:"execution,omitempty"`
@@ -4198,6 +5094,7 @@ type ResponsesToolToolSearch struct {
 
 // ResponsesToolWebFetch represents a web fetch tool
 type ResponsesToolWebFetch struct {
+	Version           *string                        `json:"web_fetch_version,omitempty"` // Preserve an explicit Anthropic tool version
 	MaxUses           *int                           `json:"max_uses,omitempty"`
 	Filters           *ResponsesToolWebSearchFilters `json:"filters,omitempty"`
 	MaxContentTokens  *int                           `json:"max_content_tokens,omitempty"`
@@ -4268,6 +5165,9 @@ const (
 	ResponsesStreamResponseTypeProviderRawEvent ResponsesStreamResponseType = "response.provider_raw_event"
 	// SafeguardsUpdate carries an Anthropic classifier event, omitted on OpenAI surfaces.
 	ResponsesStreamResponseTypeSafeguardsUpdate ResponsesStreamResponseType = "response.safeguards_update"
+	// InteractionEvent carries a Gemini Interactions event with no Responses form to the native /genai
+	// route, omitted on OpenAI surfaces.
+	ResponsesStreamResponseTypeInteractionEvent ResponsesStreamResponseType = "response.interaction_event"
 
 	ResponsesStreamResponseTypeCreated    ResponsesStreamResponseType = "response.created"
 	ResponsesStreamResponseTypeInProgress ResponsesStreamResponseType = "response.in_progress"
@@ -4307,6 +5207,8 @@ const (
 	ResponsesStreamResponseTypeReasoningSummaryPartDone  ResponsesStreamResponseType = "response.reasoning_summary_part.done"
 	ResponsesStreamResponseTypeReasoningSummaryTextDelta ResponsesStreamResponseType = "response.reasoning_summary_text.delta"
 	ResponsesStreamResponseTypeReasoningSummaryTextDone  ResponsesStreamResponseType = "response.reasoning_summary_text.done"
+	ResponsesStreamResponseTypeReasoningTextDelta        ResponsesStreamResponseType = "response.reasoning_text.delta"
+	ResponsesStreamResponseTypeReasoningTextDone         ResponsesStreamResponseType = "response.reasoning_text.done"
 
 	ResponsesStreamResponseTypeImageGenerationCallCompleted    ResponsesStreamResponseType = "response.image_generation_call.completed"
 	ResponsesStreamResponseTypeImageGenerationCallGenerating   ResponsesStreamResponseType = "response.image_generation_call.generating"
@@ -4406,6 +5308,8 @@ type BifrostResponsesStreamResponse struct {
 	Message *string                 `json:"message,omitempty"`
 	Param   *string                 `json:"param,omitempty"`
 
+	EventID *string `json:"event_id,omitempty"` // Gemini Interactions: the cursor last_event_id resumes after
+
 	ExtraFields BifrostResponseExtraFields `json:"extra_fields"`
 
 	// SafeguardResults carries the Claude Code auto-mode classifier verdicts found
@@ -4413,7 +5317,8 @@ type BifrostResponsesStreamResponse struct {
 	// gateway compatibility guide), so the provider-native egress can restore them
 	// on the re-rendered frame. Deliberately NOT copied by WithDefaults: OpenAI-shaped
 	// surfaces never see it.
-	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	SafeguardResults         json.RawMessage `json:"safeguard_results,omitempty"`
+	BedrockContentBlockIndex *int            `json:"-"` // Native Converse index, distinct from the item-local content_index
 
 	// Perplexity-specific fields
 	SearchResults []SearchResult `json:"search_results,omitempty"`
@@ -4431,8 +5336,13 @@ type ResponsesShellCallOutputDelta struct {
 // MarshalJSON omits event-scoped fields that are nil so strict Responses
 // clients do not see explicit nulls on unrelated event types. Some event types
 // still intentionally emit empty arrays after WithDefaults populates them.
+// resp is a copy, so defaults set here never reach the caller's event.
 func (resp BifrostResponsesStreamResponse) MarshalJSON() ([]byte, error) {
 	type alias BifrostResponsesStreamResponse
+	// Anthropic/Bedrock carry the thinking signature on a text-less delta; delta is required on the wire.
+	if resp.Type == ResponsesStreamResponseTypeReasoningSummaryTextDelta && resp.Delta == nil {
+		resp.Delta = new("")
+	}
 	encoded, err := Marshal(alias(resp))
 	if err != nil {
 		return nil, err
@@ -4482,13 +5392,14 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	}
 
 	// Filter out non-OpenAI response types
-	if resp.Type == ResponsesStreamResponseTypePing || resp.Type == ResponsesStreamResponseTypeProviderRawEvent || resp.Type == ResponsesStreamResponseTypeSafeguardsUpdate {
+	if resp.Type == ResponsesStreamResponseTypePing || resp.Type == ResponsesStreamResponseTypeProviderRawEvent || resp.Type == ResponsesStreamResponseTypeSafeguardsUpdate || resp.Type == ResponsesStreamResponseTypeInteractionEvent {
 		return nil
 	}
 
 	result := &BifrostResponsesStreamResponse{
 		Type:           resp.Type,
 		SequenceNumber: resp.SequenceNumber,
+		EventID:        resp.EventID,
 	}
 
 	// Copy nested response (applies defaults)
@@ -4539,6 +5450,7 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	result.Message = resp.Message
 	result.Param = resp.Param
 	result.LogProbs = resp.LogProbs
+	result.ExtraFields = resp.ExtraFields
 
 	// Apply event-specific defaults
 	switch resp.Type {

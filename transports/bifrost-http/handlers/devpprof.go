@@ -17,7 +17,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/google/pprof/profile"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -156,11 +156,12 @@ func getOrCreateCollector() *MetricsCollector {
 	return globalCollector
 }
 
-// NewDevPprofHandler creates a new dev pprof handler
-func NewDevPprofHandler() *DevPprofHandler {
+// NewDevPprofHandler creates a new dev pprof handler. Nothing is required, so the error is always
+// nil.
+func NewDevPprofHandler() (*DevPprofHandler, error) {
 	return &DevPprofHandler{
 		collector: getOrCreateCollector(),
-	}
+	}, nil
 }
 
 // Start begins the background metrics collection

@@ -59,6 +59,8 @@
           "console.log('='.repeat(80) + '\\n');",
           "",
           "var code = pm.response.code;",
+          "// Session auth or the OSS setup token. Only a request with neither is an auth bypass.",
+          "var genuineAuth = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token'));",
           "var pass = (code >= 200 && code <= 299);",
           "if (!pass && code >= 400 && code < 500) {",
           "  try {",
@@ -76,8 +78,14 @@
           "}",
           "",
           "// Handle expected 404 for \"Before Create\" scenarios",
-          "var beforeCreateRequests = ['Get Customer (Before Create)', 'Get Team (Before Create)', 'Get Virtual Key (Before Create)', 'Get Routing Rule (Before Create)', 'Get Model Config (Before Create)', 'Get Plugin (Before Create)'];",
+          "var beforeCreateRequests = ['Get Customer (Before Create)', 'Get Team (Before Create)', 'Get Virtual Key (Before Create)', 'Get Model Router (Before Create)', 'Get Model Config (Before Create)', 'Get Plugin (Before Create)'];",
           "if (beforeCreateRequests.indexOf(requestName) !== -1 && code === 404) {",
+          "  pass = true;",
+          "}",
+          "",
+          "// Handle expected 404 for a read of a resource the folder deleted",
+          "var afterDeleteRequests = ['Get Model Router (After Delete)'];",
+          "if (afterDeleteRequests.indexOf(requestName) !== -1 && code === 404) {",
           "  pass = true;",
           "}",
           "",
@@ -106,7 +114,7 @@
           "    }",
           "  } catch (e) {}",
           "}",
-          "if (pluginRequests.indexOf(requestName) !== -1 && code === 403 && !pm.variables.get('admin_auth_header')) {",
+          "if (pluginRequests.indexOf(requestName) !== -1 && code === 403 && !genuineAuth) {",
           "  try {",
           "    var authBody = pm.response.json();",
           "    var authMsg = (authBody && authBody.error && authBody.error.message) ? authBody.error.message : '';",
@@ -120,17 +128,18 @@
           "// Writes that choose where Bifrost dials out (a provider base URL, the global",
           "// proxy URL, an MCP client target on a loopback, private or unresolvable host,",
           "// a test delivery to a private-network webhook) need an authenticated admin",
-          "// session. In the unauthenticated pass the server answers 403 and the request's",
-          "// own test asserts that; with admin_auth_header set the same 403 is a failure.",
+          "// session. Without a session or setup token the server answers 403 and the request's",
+          "// own test asserts that; with either credential the same 403 is a failure.",
           "var adminSessionGatedRequests = {",
           "  'Add Provider': /requires an authenticated admin session/i,",
           "  'Update Proxy Config': /requires an authenticated admin session/i,",
+          "  'Update Proxy Config (SOCKS5)': /requires an authenticated admin session/i,",
           "  'Add MCP Client': /unauthenticated callers cannot register MCP clients/i,",
           "  'Add MCP Client (unresolvable host)': /could not resolve MCP target host/i,",
           "  'Create MCP Client (vMCP setup)': /unauthenticated callers cannot register MCP clients/i,",
           "  'Test Webhook Endpoint': /unauthenticated callers cannot test webhook endpoints/i",
           "};",
-          "if (adminSessionGatedRequests[requestName] && code === 403 && !pm.variables.get('admin_auth_header')) {",
+          "if (adminSessionGatedRequests[requestName] && code === 403 && !genuineAuth) {",
           "  try {",
           "    var gatedBody = pm.response.json();",
           "    var gatedMsg = (gatedBody && gatedBody.error && gatedBody.error.message) ? gatedBody.error.message : '';",
@@ -142,10 +151,14 @@
           "// MCP registration input the server checks before either auth gate: an unknown",
           "// connection_type is a 400 in both passes. An unresolvable target that an admin",
           "// may register still cannot be connected, which the server reports as a 500.",
+          "// group_by only accepts model or model_provider.",
+          "if (requestName === 'Get Logs Rankings (invalid group_by)' && code === 400) {",
+          "  pass = true;",
+          "}",
           "if (requestName === 'Add MCP Client (unsupported connection_type)' && code === 400) {",
           "  pass = true;",
           "}",
-          "if (requestName === 'Add MCP Client (unresolvable host)' && code === 500 && pm.variables.get('admin_auth_header')) {",
+          "if (requestName === 'Add MCP Client (unresolvable host)' && code === 500 && genuineAuth) {",
           "  try {",
           "    var connectBody = pm.response.json();",
           "    var connectMsg = (connectBody && connectBody.error && connectBody.error.message) ? connectBody.error.message : '';",
@@ -188,7 +201,7 @@
           "  };",
           "  // The proxy URL is only writable from an admin session: in the unauthenticated",
           "  // pass the stored value is whatever the deployment had (empty on a fresh database).",
-          "  if (!pm.variables.get('admin_auth_header')) nullable['Get Proxy Config'] = { url: true };",
+          "  if (!genuineAuth) nullable['Get Proxy Config'] = { url: true };",
           "  return nullable[name] || {};",
           "}",
           "function expectKeysWithValues(value, keys) {",
@@ -291,6 +304,7 @@
           "      \"send_back_raw_request\",",
           "      \"send_back_raw_response\",",
           "      \"store_raw_request_response\",",
+          "      \"ignore_provider_cost\",",
           "      \"custom_provider_config\",",
           "      \"provider_status\",",
           "      \"status\",",
@@ -310,6 +324,7 @@
           "      \"send_back_raw_request\",",
           "      \"send_back_raw_response\",",
           "      \"store_raw_request_response\",",
+          "      \"ignore_provider_cost\",",
           "      \"custom_provider_config\",",
           "      \"provider_status\",",
           "      \"status\",",
@@ -329,6 +344,7 @@
           "      \"send_back_raw_request\",",
           "      \"send_back_raw_response\",",
           "      \"store_raw_request_response\",",
+          "      \"ignore_provider_cost\",",
           "      \"custom_provider_config\",",
           "      \"provider_status\",",
           "      \"status\",",
@@ -348,6 +364,7 @@
           "      \"send_back_raw_request\",",
           "      \"send_back_raw_response\",",
           "      \"store_raw_request_response\",",
+          "      \"ignore_provider_cost\",",
           "      \"custom_provider_config\",",
           "      \"provider_status\",",
           "      \"status\",",
@@ -619,57 +636,6 @@
           "    \"nullable\": {}",
           "  },",
           "  \"Delete Virtual Key\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"message\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"List Routing Rules\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"rules\",",
-          "      \"count\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Get Routing Rule (Before Create)\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Create Routing Rule\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"message\",",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Get Routing Rule (After Create)\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Update Routing Rule\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"message\",",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Delete Routing Rule\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
           "      \"message\"",
@@ -1182,6 +1148,7 @@
           "      \"send_back_raw_request\",",
           "      \"send_back_raw_response\",",
           "      \"store_raw_request_response\",",
+          "      \"ignore_provider_cost\",",
           "      \"custom_provider_config\",",
           "      \"provider_status\",",
           "      \"status\",",
@@ -1543,7 +1510,7 @@
           "  'Get Logs Histogram Cost By Provider': ['buckets', 'bucket_size_seconds', 'providers'],",
           "  'Get Logs Histogram Tokens By Provider': ['buckets', 'bucket_size_seconds', 'providers'],",
           "  'Get Logs Histogram Latency By Provider': ['buckets', 'bucket_size_seconds', 'providers'],",
-          "  'Get Logs Filter Data': ['models', 'aliases', 'selected_keys', 'virtual_keys', 'routing_rules'],",
+          "  'Get Logs Filter Data': ['models', 'aliases', 'selected_keys', 'virtual_keys', 'model_routers'],",
           "  'Get Dropped Requests': ['dropped_requests'],",
           "  'Recalculate Log Costs': ['id', 'status', 'total', 'processed', 'updated', 'skipped', 'updated_at'],",
           "  'Delete Logs': ['message'],",
@@ -1562,11 +1529,12 @@
           "  'Get Virtual Key (After Create)': ['virtual_key'],",
           "  'Update Virtual Key': ['virtual_key', 'message'],",
           "  'Delete Virtual Key': ['message'],",
-          "  'List Routing Rules': ['rules', 'count', 'limit', 'offset', 'total_count'],",
-          "  'Create Routing Rule': ['rule', 'message'],",
-          "  'Get Routing Rule (After Create)': ['rule'],",
-          "  'Update Routing Rule': ['rule', 'message'],",
-          "  'Delete Routing Rule': ['message'],",
+          "  'List Model Routers': ['routers', 'count'],",
+          "  'Create Model Router': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Get Model Router (After Create)': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Update Model Router Routing': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Update Model Router Targets': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Delete Model Router': ['message'],",
           "  'List Model Configs': ['model_configs', 'count', 'limit', 'offset', 'total_count'],",
           "  'Create Model Config': ['model_config', 'message'],",
           "  'Get Model Config (After Create)': ['model_config'],",
@@ -1601,6 +1569,7 @@
           "  'Get Logs Tokens by Dimension Histogram (Coverage Probe)': ['buckets', 'bucket_size_seconds', 'dimension', 'dimension_values'],",
           "  'Get Logs Latency by Dimension Histogram (Coverage Probe)': ['buckets', 'bucket_size_seconds', 'dimension', 'dimension_values'],",
           "  'Get Logs Rankings (Coverage Probe)': ['rankings'],",
+          "  'Get Logs Rankings (group_by=model)': ['rankings'],",
           "  'Get Logs Rankings by Dimension (Coverage Probe)': ['rankings'],",
           "  'Get Log Session (Coverage Probe)': ['session_id', 'logs', 'pagination', 'count', 'returned_count', 'has_more'],",
           "  'Get Log Session Summary (Coverage Probe)': ['session_id', 'count', 'total_cost', 'total_tokens', 'duration_ms'],",
@@ -1715,13 +1684,20 @@
           "  assertNonEmptyString(body.team.id, 'team.id');",
           "  pm.expect(body.team.name).to.equal(expectedName);",
           "}",
-          "function assertRoutingRule(body, expectedName) {",
-          "  pm.expect(body.rule).to.be.an('object');",
-          "  assertNonEmptyString(String(body.rule.id), 'rule.id');",
-          "  pm.expect(body.rule.name).to.equal(expectedName);",
-          "  pm.expect(body.rule.enabled).to.equal(true);",
-          "  pm.expect(body.rule.cel_expression).to.equal('true');",
-          "  assertNonEmptyArray(body.rule.targets, 'rule.targets');",
+          "// A conditional model router as the folder creates it: its routing is narrowed to a",
+          "// header no other request sends, so it never takes a request while it exists.",
+          "function assertModelRouter(body, expected) {",
+          "  assertNonEmptyString(String(body.id), 'id');",
+          "  pm.expect(body.id).to.equal(pm.collectionVariables.get('router_id'));",
+          "  pm.expect(body.name).to.equal(pm.collectionVariables.get('router_expected_name'));",
+          "  pm.expect(body.mode).to.equal('conditional');",
+          "  pm.expect(body.routing).to.be.an('object');",
+          "  pm.expect(body.routing.enabled, 'routing.enabled').to.equal(expected.enabled);",
+          "  pm.expect(body.routing.scope, 'routing.scope').to.equal('global');",
+          "  pm.expect(body.routing.priority, 'routing.priority').to.equal(Number(pm.collectionVariables.get('router_priority')) + expected.priorityOffset);",
+          "  pm.expect(body.routing.cel_expression, 'routing.cel_expression').to.equal('\"x-e2e-api-management\" in headers && headers[\"x-e2e-api-management\"] == \"model-router\"');",
+          "  pm.expect((body.targets || []).map(function (t) { return [t.provider || '', t.model || '', t.weight]; }), 'targets').to.deep.equal(expected.targets);",
+          "  pm.expect(body.fallbacks, 'fallbacks').to.deep.equal(['openai/gpt-4o-mini']);",
           "}",
           "function assertModelConfig(body, expectedModel) {",
           "  pm.expect(body.model_config).to.be.an('object');",
@@ -1800,14 +1776,19 @@
           "    case 'Delete Virtual Key':",
           "      assertMessageContains(body, 'deleted');",
           "      break;",
-          "    case 'Create Routing Rule':",
-          "    case 'Get Routing Rule (After Create)':",
-          "      assertRoutingRule(body, 'TestRoutingRule');",
+          "    case 'Create Model Router':",
+          "    case 'Get Model Router (After Create)':",
+          "      assertModelRouter(body, { enabled: true, priorityOffset: 0, targets: [['openai', '', 1]] });",
           "      break;",
-          "    case 'Update Routing Rule':",
-          "      assertRoutingRule(body, 'UpdatedRoutingRule');",
+          "    case 'Update Model Router Routing':",
+          "      assertModelRouter(body, { enabled: false, priorityOffset: 1, targets: [['openai', '', 1]] });",
           "      break;",
-          "    case 'Delete Routing Rule':",
+          "    case 'Update Model Router Targets':",
+          "    case 'Get Model Router (After Update)':",
+          "      // Leaving fallbacks out of a targets update keeps them; assertModelRouter checks they are still there.",
+          "      assertModelRouter(body, { enabled: false, priorityOffset: 1, targets: [['openai', 'gpt-4o-mini', 0.7], ['openai', 'gpt-4o', 0.3]] });",
+          "      break;",
+          "    case 'Delete Model Router':",
           "      assertMessageContains(body, 'deleted');",
           "      break;",
           "    case 'Create Model Config':",
@@ -1857,7 +1838,7 @@
           "    case 'Get Proxy Config':",
           "      // Only the authenticated pass stored the fixed URL; the unauthenticated",
           "      // attempt is refused, which the request's own test asserts.",
-          "      if (pm.variables.get('admin_auth_header')) assertProxyConfig(body);",
+          "      if (genuineAuth) assertProxyConfig(body);",
           "      break;",
           "    case 'Update Proxy Config':",
           "      assertMessageContains(body, 'updated');",
@@ -1916,8 +1897,23 @@
       "type": "string"
     },
     {
-      "key": "rule_id",
-      "value": "test_rule_123",
+      "key": "router_id",
+      "value": "test_router_123",
+      "type": "string"
+    },
+    {
+      "key": "router_expected_name",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "router_priority",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "router_priority_next",
+      "value": "",
       "type": "string"
     },
     {
@@ -1962,11 +1958,6 @@
     },
     {
       "key": "skill_upload_blob_id",
-      "value": "",
-      "type": "string"
-    },
-    {
-      "key": "complexity_config_json",
       "value": "",
       "type": "string"
     },
@@ -2335,7 +2326,7 @@
                   "// server only accepts it from an authenticated admin session. Unauthenticated",
                   "// (dashboard auth disabled or unconfigured) the create is refused with 403.",
                   "pm.collectionVariables.unset('provider_created');",
-                  "var authed = !!pm.variables.get('admin_auth_header');",
+                  "var authed = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')); // the OSS setup token is a credential check, not an auth bypass",
                   "if (!authed) {",
                   "  pm.test('Unauthenticated provider create with a base URL is refused (403)', function () {",
                   "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(403);",
@@ -4083,28 +4074,35 @@
       "description": "A virtual key with allow_all_providers grants every provider, including ones it holds no provider_config for; the configs it does hold are overrides rather than the whole grant. The listing routes used to answer from the provider_config rows alone, so such a key saw only the providers it happened to override and every other provider vanished from /api/models*, /v1/models and the VK model pickers, while inference on them kept working.",
       "item": [
         {
-          "name": "Baseline - catalog sizes with no VK",
+          "name": "Baseline - anthropic catalog size with no VK",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Baseline listing returns 200', function () { pm.response.to.have.status(200); });",
+                  "pm.test('Baseline anthropic listing returns 200', function () { pm.response.to.have.status(200); });",
                   "// Parse defensively: an SPA fallback, a 401/403 or any non-JSON body makes an unguarded",
                   "// pm.response.json() throw a script error, which aborts the run instead of failing a",
                   "// named assertion and strands every request after this one.",
                   "var body = null;",
                   "try { body = pm.response.json(); } catch (e) { body = null; }",
                   "var models = (body && body.models) || [];",
-                  "var counts = {};",
-                  "models.forEach(function (m) { if (m && m.provider) counts[m.provider] = (counts[m.provider] || 0) + 1; });",
-                  "pm.collectionVariables.set('vkall_base_anthropic', String(counts.anthropic || 0));",
-                  "pm.collectionVariables.set('vkall_base_openai', String(counts.openai || 0));",
-                  "// The scenario needs a provider to leave unnamed and one to override; without both",
-                  "// configured there is nothing to tell apart and the assertions below would pass vacuously.",
-                  "pm.test('anthropic is configured on this server', function () { pm.expect(counts.anthropic || 0).to.be.above(0); });",
-                  "pm.test('openai is configured on this server', function () { pm.expect(counts.openai || 0).to.be.above(1); });"
+                  "var total = Number(body && body.total);",
+                  "// Count from a provider-filtered listing, never from one page of the whole catalog: an",
+                  "// unfiltered page is capped and unsorted, so a provider's rows can land past the cap and",
+                  "// the count reads short once the catalog outgrows it.",
+                  "pm.test('anthropic listing is one complete page', function () {",
+                  "  pm.expect(models.length, 'total ' + total).to.eql(total);",
+                  "});",
+                  "pm.test('the listing holds only anthropic', function () {",
+                  "  var others = models.filter(function (m) { return !m || m.provider !== 'anthropic'; }).length;",
+                  "  pm.expect(others).to.eql(0);",
+                  "});",
+                  "pm.collectionVariables.set('vkall_base_anthropic', String(models.length));",
+                  "// The scenario needs a provider to leave unnamed; without it configured there is nothing",
+                  "// to tell apart and the assertions below would pass vacuously.",
+                  "pm.test('anthropic is configured on this server', function () { pm.expect(models.length).to.be.above(0); });"
                 ]
               }
             }
@@ -4113,7 +4111,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models/details?limit=5000",
+              "raw": "{{base_url}}/api/models/details?provider=anthropic&limit=5000",
               "host": [
                 "{{base_url}}"
               ],
@@ -4123,6 +4121,69 @@
                 "details"
               ],
               "query": [
+                {
+                  "key": "provider",
+                  "value": "anthropic"
+                },
+                {
+                  "key": "limit",
+                  "value": "5000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Baseline - openai catalog size with no VK",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Baseline openai listing returns 200', function () { pm.response.to.have.status(200); });",
+                  "// Parse defensively: an SPA fallback, a 401/403 or any non-JSON body makes an unguarded",
+                  "// pm.response.json() throw a script error, which aborts the run instead of failing a",
+                  "// named assertion and strands every request after this one.",
+                  "var body = null;",
+                  "try { body = pm.response.json(); } catch (e) { body = null; }",
+                  "var models = (body && body.models) || [];",
+                  "var total = Number(body && body.total);",
+                  "// Count from a provider-filtered listing, never from one page of the whole catalog: an",
+                  "// unfiltered page is capped and unsorted, so a provider's rows can land past the cap and",
+                  "// the count reads short once the catalog outgrows it.",
+                  "pm.test('openai listing is one complete page', function () {",
+                  "  pm.expect(models.length, 'total ' + total).to.eql(total);",
+                  "});",
+                  "pm.test('the listing holds only openai', function () {",
+                  "  var others = models.filter(function (m) { return !m || m.provider !== 'openai'; }).length;",
+                  "  pm.expect(others).to.eql(0);",
+                  "});",
+                  "pm.collectionVariables.set('vkall_base_openai', String(models.length));",
+                  "// The VK narrows openai to one model, so it needs more than one to show the narrowing.",
+                  "pm.test('openai is configured on this server', function () { pm.expect(models.length).to.be.above(1); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=openai&limit=5000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                },
                 {
                   "key": "limit",
                   "value": "5000"
@@ -4199,7 +4260,7 @@
           }
         },
         {
-          "name": "/api/models/details - unnamed provider is granted in full, overridden one stays narrowed",
+          "name": "/api/models/details - unnamed provider is granted in full",
           "event": [
             {
               "listen": "test",
@@ -4213,22 +4274,25 @@
                   "var body = null;",
                   "try { body = pm.response.json(); } catch (e) { body = null; }",
                   "var models = (body && body.models) || [];",
-                  "var counts = {};",
-                  "models.forEach(function (m) { if (m && m.provider) counts[m.provider] = (counts[m.provider] || 0) + 1; });",
+                  "var total = Number(body && body.total);",
+                  "// Count from a provider-filtered listing, never from one page of the whole catalog: an",
+                  "// unfiltered page is capped and unsorted, so a provider's rows can land past the cap and",
+                  "// the count reads short once the catalog outgrows it.",
+                  "pm.test('anthropic listing is one complete page', function () {",
+                  "  pm.expect(models.length, 'total ' + total).to.eql(total);",
+                  "});",
+                  "pm.test('the listing holds only anthropic', function () {",
+                  "  var others = models.filter(function (m) { return !m || m.provider !== 'anthropic'; }).length;",
+                  "  pm.expect(others).to.eql(0);",
+                  "});",
                   "var baseAnthropic = Number(pm.collectionVariables.get('vkall_base_anthropic'));",
-                  "var baseOpenai = Number(pm.collectionVariables.get('vkall_base_openai'));",
                   "// The regression: anthropic has no provider_config, so it is granted by the flag alone.",
                   "// Answering from the configs alone dropped it entirely.",
                   "pm.test('anthropic is listed though the VK names no config for it', function () {",
-                  "  pm.expect(counts.anthropic || 0).to.be.above(0);",
+                  "  pm.expect(models.length).to.be.above(0);",
                   "});",
                   "pm.test('anthropic is granted in full, not narrowed', function () {",
-                  "  pm.expect(counts.anthropic).to.eql(baseAnthropic);",
-                  "});",
-                  "// And the other half: a config the VK does hold still narrows its provider, so the fix",
-                  "// widens nothing it should not.",
-                  "pm.test('openai stays narrowed by its own config', function () {",
-                  "  pm.expect(counts.openai || 0).to.be.below(baseOpenai);",
+                  "  pm.expect(models.length).to.eql(baseAnthropic);",
                   "});"
                 ]
               }
@@ -4243,7 +4307,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/models/details?limit=5000",
+              "raw": "{{base_url}}/api/models/details?provider=anthropic&limit=5000",
               "host": [
                 "{{base_url}}"
               ],
@@ -4253,6 +4317,80 @@
                 "details"
               ],
               "query": [
+                {
+                  "key": "provider",
+                  "value": "anthropic"
+                },
+                {
+                  "key": "limit",
+                  "value": "5000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "/api/models/details - overridden provider stays narrowed",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GET /api/models/details with VK returns 200', function () { pm.response.to.have.status(200); });",
+                  "// Parse defensively: an SPA fallback, a 401/403 or any non-JSON body makes an unguarded",
+                  "// pm.response.json() throw a script error, which aborts the run instead of failing a",
+                  "// named assertion and strands every request after this one.",
+                  "var body = null;",
+                  "try { body = pm.response.json(); } catch (e) { body = null; }",
+                  "var models = (body && body.models) || [];",
+                  "var total = Number(body && body.total);",
+                  "// Count from a provider-filtered listing, never from one page of the whole catalog: an",
+                  "// unfiltered page is capped and unsorted, so a provider's rows can land past the cap and",
+                  "// the count reads short once the catalog outgrows it.",
+                  "pm.test('openai listing is one complete page', function () {",
+                  "  pm.expect(models.length, 'total ' + total).to.eql(total);",
+                  "});",
+                  "pm.test('the listing holds only openai', function () {",
+                  "  var others = models.filter(function (m) { return !m || m.provider !== 'openai'; }).length;",
+                  "  pm.expect(others).to.eql(0);",
+                  "});",
+                  "var baseOpenai = Number(pm.collectionVariables.get('vkall_base_openai'));",
+                  "// The other half: a config the VK does hold still narrows its provider, so granting the",
+                  "// unnamed ones in full widens nothing it should not.",
+                  "pm.test('openai is listed through its own config', function () {",
+                  "  pm.expect(models.length).to.be.above(0);",
+                  "});",
+                  "pm.test('openai stays narrowed by its own config', function () {",
+                  "  pm.expect(models.length).to.be.below(baseOpenai);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkall_value}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=openai&limit=5000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                },
                 {
                   "key": "limit",
                   "value": "5000"
@@ -5630,61 +5768,90 @@
       ]
     },
     {
-      "name": "Governance - Routing Rules",
+      "name": "Routing - Model Routers",
       "item": [
         {
-          "name": "List Routing Rules",
+          "name": "List Model Routers",
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/rules",
+              "raw": "{{base_url}}/api/routing/model-routers",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules"
+                "model-routers"
               ]
             }
           }
         },
         {
-          "name": "Get Routing Rule (Before Create)",
+          "name": "Get Model Router (Before Create)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A router's name and priority are unique within its scope. Stamp the id, name and",
+                  "// priorities once per run, before any request uses them: a router left behind by an",
+                  "// aborted earlier run cannot answer the create with a 409, this read looks up the id the",
+                  "// create sends, and the checks know the id before the create answers.",
+                  "var stamp = Date.now();",
+                  "var priority = 800000 + (stamp % 90000);",
+                  "pm.collectionVariables.set('router_id', 'e2e-model-router-' + stamp);",
+                  "pm.collectionVariables.set('router_expected_name', 'TestModelRouter-' + stamp);",
+                  "pm.collectionVariables.set('router_priority', String(priority));",
+                  "pm.collectionVariables.set('router_priority_next', String(priority + 1));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('No model router has the id the create sends', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}"
               ]
             }
           }
         },
         {
-          "name": "Create Routing Rule",
+          "name": "Create Model Router",
           "event": [
             {
               "listen": "test",
               "script": {
+                "type": "text/javascript",
                 "exec": [
-                  "var code = pm.response.code;",
-                  "if (code === 200 || code === 201) {",
-                  "  var jsonData = pm.response.json();",
-                  "  if (jsonData && jsonData.rule && jsonData.rule.id) {",
-                  "    pm.collectionVariables.set('rule_id', jsonData.rule.id);",
-                  "  }",
+                  "if (pm.response.code === 200 || pm.response.code === 201) {",
+                  "  pm.test('The created model router has the id the create sent', function () {",
+                  "    pm.expect(pm.response.json().id).to.equal(pm.collectionVariables.get('router_id'));",
+                  "  });",
                   "}"
-                ],
-                "type": "text/javascript"
+                ]
               }
             }
           ],
@@ -5698,42 +5865,42 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"TestRoutingRule\",\"description\":\"E2E test rule\",\"enabled\":true,\"cel_expression\":\"true\",\"targets\":[{\"provider\":\"openai\",\"weight\":1}],\"scope\":\"global\",\"priority\":0}"
+              "raw": "{\"id\":\"{{router_id}}\",\"name\":\"{{router_expected_name}}\",\"description\":\"E2E test router\",\"mode\":\"conditional\",\"targets\":[{\"provider\":\"openai\",\"weight\":1}],\"fallbacks\":[\"openai/gpt-4o-mini\"],\"routing\":{\"enabled\":true,\"scope\":\"global\",\"cel_expression\":\"\\\"x-e2e-api-management\\\" in headers && headers[\\\"x-e2e-api-management\\\"] == \\\"model-router\\\"\",\"priority\":{{router_priority}}}}"
             },
             "url": {
-              "raw": "{{base_url}}/api/routing/rules",
+              "raw": "{{base_url}}/api/routing/model-routers",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules"
+                "model-routers"
               ]
             }
           }
         },
         {
-          "name": "Get Routing Rule (After Create)",
+          "name": "Get Model Router (After Create)",
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}"
               ]
             }
           }
         },
         {
-          "name": "Update Routing Rule",
+          "name": "Update Model Router Routing",
           "request": {
             "method": "PUT",
             "header": [
@@ -5744,37 +5911,118 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"UpdatedRoutingRule\",\"description\":\"Updated E2E test rule\",\"enabled\":true,\"cel_expression\":\"true\",\"targets\":[{\"provider\":\"openai\",\"weight\":1}],\"scope\":\"global\",\"priority\":0}"
+              "raw": "{\"enabled\":false,\"priority\":{{router_priority_next}}}"
             },
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}/routing",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}",
+                "routing"
               ]
             }
           }
         },
         {
-          "name": "Delete Routing Rule",
+          "name": "Update Model Router Targets",
           "request": {
-            "method": "DELETE",
-            "header": [],
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"targets\":[{\"provider\":\"openai\",\"model\":\"gpt-4o-mini\",\"weight\":0.7},{\"provider\":\"openai\",\"model\":\"gpt-4o\",\"weight\":0.3}]}"
+            },
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}/targets",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}",
+                "targets"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Model Router (After Update)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "{{router_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Delete Model Router",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "{{router_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Model Router (After Delete)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('A deleted model router is gone', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "{{router_id}}"
               ]
             }
           }
@@ -6040,153 +6288,6 @@
       ]
     },
     {
-      "name": "Governance - Complexity Analyzer",
-      "item": [
-        {
-          "name": "Get Complexity Analyzer Config",
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/routing/complexity-analyzer-config",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "routing",
-                "complexity-analyzer-config"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "exec": [
-                  "pm.test('Config exposes boundaries and keywords', function () {",
-                  "  var body = pm.response.json();",
-                  "  pm.expect(body).to.have.property('tier_boundaries');",
-                  "  pm.expect(body).to.have.property('keywords');",
-                  "});",
-                  "pm.collectionVariables.set('complexity_config_json', pm.response.text());"
-                ],
-                "type": "text/javascript"
-              }
-            }
-          ]
-        },
-        {
-          "name": "Update Complexity Analyzer Config",
-          "request": {
-            "method": "PUT",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/api/routing/complexity-analyzer-config",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "routing",
-                "complexity-analyzer-config"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{}"
-            }
-          },
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "exec": [
-                  "// Get above only stores the body on a 2xx JSON response. An SPA fallback,",
-                  "// a 401/403 in the unauthenticated pass, or any error leaves this empty, so",
-                  "// parse defensively and skip rather than throwing a Newman script error.",
-                  "var stored = pm.collectionVariables.get('complexity_config_json');",
-                  "var current = null;",
-                  "try { current = stored ? JSON.parse(stored) : null; } catch (e) { current = null; }",
-                  "if (!current || !current.keywords) {",
-                  "  if (typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
-                  "  return;",
-                  "}",
-                  "current.keywords.simple_keywords = (current.keywords.simple_keywords || []).concat(['e2eprobe']);",
-                  "pm.request.body.raw = JSON.stringify(current);"
-                ],
-                "type": "text/javascript"
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "exec": [
-                  "pm.test('Update echoes the normalized config', function () {",
-                  "  pm.expect(pm.response.json().keywords.simple_keywords).to.include('e2eprobe');",
-                  "});"
-                ],
-                "type": "text/javascript"
-              }
-            }
-          ]
-        },
-        {
-          "name": "Reset Complexity Analyzer Config",
-          "request": {
-            "method": "POST",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/routing/complexity-analyzer-config/reset",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "routing",
-                "complexity-analyzer-config",
-                "reset"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "exec": [
-                  "pm.test('Reset drops the e2e keyword', function () {",
-                  "  pm.expect(pm.response.json().keywords.simple_keywords).to.not.include('e2eprobe');",
-                  "});"
-                ],
-                "type": "text/javascript"
-              }
-            }
-          ]
-        }
-      ],
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "// Unknown /api/* paths fall through to the SPA and answer 200 text/html, which",
-              "// would satisfy the collection-level 2xx gate while asserting nothing. Fail",
-              "// loudly instead, so a route that is not registered cannot pass as covered.",
-              "pm.test(\"Route is registered (not the SPA fallback)\", function () {",
-              "  pm.expect(pm.response.headers.get(\"Content-Type\") || \"\").to.not.include(\"text/html\");",
-              "});"
-            ]
-          }
-        }
-      ]
-    },
-    {
       "name": "MCP Clients",
       "item": [
         {
@@ -6243,7 +6344,7 @@
                   "// loopback, private-network or link-local target needs an authenticated admin",
                   "// session; unauthenticated the server refuses before any connection is made.",
                   "pm.collectionVariables.unset('mcp_client_registered');",
-                  "var authed = !!pm.variables.get('admin_auth_header');",
+                  "var authed = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')); // the OSS setup token is a credential check, not an auth bypass",
                   "if (!authed) {",
                   "  pm.test('Unauthenticated loopback MCP client registration is refused (403)', function () {",
                   "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(403);",
@@ -6430,7 +6531,7 @@
                   "// A target the resolver cannot classify is refused unauthenticated (fail",
                   "// closed). An admin may register it, but the connect attempt fails and the",
                   "// server reports that as a 500 without storing the client.",
-                  "var authed = !!pm.variables.get('admin_auth_header');",
+                  "var authed = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')); // the OSS setup token is a credential check, not an auth bypass",
                   "if (!authed) {",
                   "  pm.test('Unauthenticated registration of an unresolvable target is refused (403)', function () {",
                   "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(403);",
@@ -6531,7 +6632,7 @@
                   "// Same gate as MCP Clients / Add MCP Client: a loopback target needs an",
                   "// authenticated admin session. The dependents below skip when this is refused.",
                   "pm.collectionVariables.unset('vmcp_client_registered');",
-                  "var authed = !!pm.variables.get('admin_auth_header');",
+                  "var authed = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')); // the OSS setup token is a credential check, not an auth bypass",
                   "var b = null; try { b = pm.response.json(); } catch (e) { b = null; }",
                   "if (!authed) {",
                   "  pm.test('Unauthenticated loopback MCP client registration is refused (403)', function () {",
@@ -7518,6 +7619,53 @@
           }
         },
         {
+          "name": "Get MCP Logs Stats (Compare To Previous)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('MCP stats count finished calls and compare against the previous period', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  ['total_executions', 'success_count', 'error_count', 'cancelled_count', 'success_rate', 'average_latency', 'total_cost'].forEach(function (field) {",
+                  "    pm.expect(body[field], field).to.be.a('number');",
+                  "    pm.expect(body.previous && body.previous[field], 'previous.' + field).to.be.a('number');",
+                  "  });",
+                  "  pm.expect(body.has_previous_period, 'has_previous_period').to.equal(true);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/mcp-logs/stats?period=24h&compare_to_previous=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "mcp-logs",
+                "stats"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "24h"
+                },
+                {
+                  "key": "compare_to_previous",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
           "name": "Get MCP Logs Filter Data",
           "request": {
             "method": "GET",
@@ -7531,6 +7679,52 @@
                 "api",
                 "mcp-logs",
                 "filterdata"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get MCP Logs Filter Data (Scope Dimensions)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('MCP filter data lists users, teams, customers, business units and projects as id/name pairs', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(Object.keys(body).sort(), pm.response.text()).to.eql(['business_units', 'customers', 'projects', 'teams', 'users']);",
+                  "  ['users', 'teams', 'customers', 'business_units', 'projects'].forEach(function (dimension) {",
+                  "    pm.expect(body[dimension], dimension).to.be.an('array');",
+                  "    body[dimension].forEach(function (option) {",
+                  "      pm.expect(option.id, dimension + ' id').to.be.a('string').and.not.empty;",
+                  "      pm.expect(option.name, dimension + ' name').to.be.a('string');",
+                  "    });",
+                  "  });",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/mcp-logs/filterdata?dimensions=users,teams,customers,business_units,projects",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "mcp-logs",
+                "filterdata"
+              ],
+              "query": [
+                {
+                  "key": "dimensions",
+                  "value": "users,teams,customers,business_units,projects"
+                }
               ]
             }
           }
@@ -8642,7 +8836,7 @@
                   "// needs an authenticated admin session; unauthenticated the server refuses.",
                   "// Authenticated, the receiver (127.0.0.1:39199) is deliberately not listening,",
                   "// so the delivery result is reported rather than the request failing.",
-                  "var authed = !!pm.variables.get('admin_auth_header');",
+                  "var authed = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')); // the OSS setup token is a credential check, not an auth bypass",
                   "if (!authed) {",
                   "  pm.test('Unauthenticated test of a private-network endpoint is refused (403)', function () {",
                   "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(403);",
@@ -8919,6 +9113,58 @@
       "name": "Proxy",
       "item": [
         {
+          "name": "Get Proxy Config (snapshot)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Clear any snapshot a previous run left, so a failed GET here can never be mistaken for one.",
+                  "pm.collectionVariables.set('proxy_original_config', '');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The proxy config as it was before this folder ran, so the folder's last write can put",
+                  "// it back. Every write below is skipped unless this captured a real proxy config: a 200",
+                  "// that is not one (an HTML page from a fallback route, say) is not a snapshot.",
+                  "var snapshot = null;",
+                  "try { snapshot = pm.response.json(); } catch (e) { snapshot = null; }",
+                  "var valid = pm.response.code === 200 && snapshot !== null && typeof snapshot === 'object' && typeof snapshot.enabled === 'boolean';",
+                  "pm.test('the original proxy config is captured', function () {",
+                  "  pm.expect(valid, 'status ' + pm.response.code + ', body: ' + pm.response.text()).to.equal(true);",
+                  "});",
+                  "// GET masks a password in the proxy URL, and once a write below replaced the URL that",
+                  "// password could not be put back: no snapshot, so the folder changes nothing.",
+                  "var masked = valid && typeof snapshot.url === 'string' && snapshot.url.indexOf('<redacted>') !== -1;",
+                  "if (valid && !masked) {",
+                  "  pm.collectionVariables.set('proxy_original_config', pm.response.text());",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/proxy-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "proxy-config"
+              ]
+            }
+          }
+        },
+        {
           "name": "Update Proxy Config",
           "request": {
             "method": "PUT",
@@ -8949,13 +9195,18 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "// Every proxy write needs the snapshot \"Get Proxy Config (snapshot)\" took: without it the",
+                  "// folder could not put the original config back, so it changes nothing.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}",
                   "// The global proxy URL is only writable from an admin session, and the server",
                   "// resolves it (a loopback or private host is allowed, as a self-hosted proxy",
                   "// is the documented setup; a name that does not resolve is a 400). The",
                   "// unauthenticated pass attempts a loopback URL with a port stamped per run,",
                   "// so the refusal is provable even on a database where an earlier authenticated",
                   "// pass already stored the fixed URL (an unchanged URL is not a change to refuse).",
-                  "var attempted = pm.variables.get('admin_auth_header')",
+                  "var attempted = (pm.variables.get('admin_auth_header') || pm.variables.get('setup_token'))",
                   "  ? 'http://127.0.0.1:38080'",
                   "  : 'http://127.0.0.1:' + (20000 + (Date.now() % 10000));",
                   "pm.collectionVariables.set('proxy_attempted_url', attempted);",
@@ -8963,6 +9214,7 @@
                   "  enabled: true,",
                   "  type: 'http',",
                   "  url: attempted,",
+                  "  password: '<redacted>', // keep whatever password is stored: the restore cannot read it back",
                   "  timeout: 30,",
                   "  enable_for_inference: true,",
                   "  enable_for_api: true,",
@@ -8976,7 +9228,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var authed = !!pm.variables.get('admin_auth_header');",
+                  "var authed = !!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')); // the OSS setup token is a credential check, not an auth bypass",
                   "if (!authed) {",
                   "  pm.test('Unauthenticated proxy URL change is refused (403)', function () {",
                   "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(403);",
@@ -9011,6 +9263,19 @@
           },
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the snapshot \"Get Proxy Config (snapshot)\" took, the folder makes no writes, so",
+                  "// there is nothing here to check.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -9021,7 +9286,7 @@
                   "var attempted = pm.collectionVariables.get('proxy_attempted_url');",
                   "var body = null;",
                   "try { body = pm.response.json(); } catch (e) { body = null; }",
-                  "if (!pm.variables.get('admin_auth_header')) {",
+                  "if (!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token'))) {",
                   "  pm.test('Refused proxy URL was not stored', function () {",
                   "    pm.expect(attempted, 'attempted url captured by Update Proxy Config').to.be.a('string').and.not.empty;",
                   "    pm.expect(body && body.url, 'body: ' + pm.response.text()).to.not.equal(attempted);",
@@ -9035,6 +9300,326 @@
               }
             }
           ]
+        },
+        {
+          "name": "Teardown - Disable Proxy Config",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"enabled\": false, \"type\": \"http\", \"url\": \"http://127.0.0.1:38080\", \"password\": \"<redacted>\", \"timeout\": 30, \"enable_for_inference\": false, \"enable_for_api\": false, \"enable_for_scim\": false}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/proxy-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "proxy-config"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the snapshot \"Get Proxy Config (snapshot)\" took, the folder makes no writes, so",
+                  "// there is nothing here to check.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "// Only the authenticated pass stored a proxy (the unauthenticated update is refused",
+                  "// with 403), and only an admin session may change it back.",
+                  "if (!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')) && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The stored proxy points at a port nothing listens on; left enabled, every later",
+                  "// provider call in this pass fails to dial it.",
+                  "pm.test('Proxy is disabled again (200)', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update Proxy Config (SOCKS5)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Every proxy write needs the snapshot \"Get Proxy Config (snapshot)\" took: without it the",
+                  "// folder could not put the original config back, so it changes nothing.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "// The unauthenticated pass sends a URL with a port stamped per run, so the probe is",
+                  "// always a URL change the server must refuse, even when the stored proxy already is the",
+                  "// authenticated pass's socks5://10.0.0.5:1080 (say, a run interrupted before its restore).",
+                  "var attempted = (pm.variables.get('admin_auth_header') || pm.variables.get('setup_token'))",
+                  "  ? 'socks5://10.0.0.5:1080'",
+                  "  : 'socks5://10.0.0.5:' + (20000 + (Date.now() % 10000));",
+                  "pm.collectionVariables.set('proxy_socks5_attempted_url', attempted); // the raw body names it"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The proxy host must resolve (a private address is fine), so it is an IP literal.",
+                  "// Changing the global proxy needs an admin session: the unauthenticated pass is refused.",
+                  "if (pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')) {",
+                  "  pm.test('a SOCKS5 global proxy is accepted', function () {",
+                  "    pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  });",
+                  "} else {",
+                  "  pm.test('an unauthenticated SOCKS5 proxy change is refused (403)', function () {",
+                  "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(403);",
+                  "    pm.expect(pm.response.json().error.message, 'error message').to.match(/requires an authenticated admin session/i);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"enabled\": true, \"type\": \"socks5\", \"url\": \"{{proxy_socks5_attempted_url}}\", \"username\": \"svc\", \"password\": \"<redacted>\", \"ca_cert_pem\": \"-----BEGIN CERTIFICATE-----\\nMIIBlTCCATugAwIBAgIUbGjUzQp5Cyax7LN2Pk5HXqmvxxowCgYIKoZIzj0EAwIw\\nHzEdMBsGA1UEAwwUQmlmcm9zdCBlMmUgcHJveHkgQ0EwIBcNMjYwOTI1MjA1MTM1\\nWhgPMjEyNjA5MDEyMDUxMzVaMB8xHTAbBgNVBAMMFEJpZnJvc3QgZTJlIHByb3h5\\nIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoN2he3VoQpkehwQg0MFLl7sc\\nWaEnbFmv1ps6To7X0hHPHTvELafUlj6sKR6kgw1CLZqRONt/MLK9rtHOjeXlfaNT\\nMFEwHQYDVR0OBBYEFHXZc0tqe8vlKYEyWIcH52zLz3rMMB8GA1UdIwQYMBaAFHXZ\\nc0tqe8vlKYEyWIcH52zLz3rMMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwID\\nSAAwRQIhAPBn1uidgntBnNBkd6VYRctRVQm615YEOnW7x8rRCA6+AiBoMQ264gOR\\n5i5DCRm8z6miAjBfXCcHKdVUUaxGxQi0fA==\\n-----END CERTIFICATE-----\\n\", \"timeout\": 30, \"enable_for_inference\": true, \"enable_for_api\": true, \"enable_for_scim\": false}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/proxy-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "proxy-config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Proxy Config (SOCKS5 persisted)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the snapshot \"Get Proxy Config (snapshot)\" took, the folder makes no writes, so",
+                  "// there is nothing here to check.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Proxy config is readable (200)', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "if (pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')) {",
+                  "  pm.test('the SOCKS5 global proxy is stored as sent', function () {",
+                  "    pm.expect(body.type, pm.response.text()).to.equal('socks5');",
+                  "    pm.expect(body.url).to.equal('socks5://10.0.0.5:1080');",
+                  "    pm.expect(body.username).to.equal('svc');",
+                  "    pm.expect(body.enable_for_inference).to.equal(true);",
+                  "    pm.expect(body.enable_for_api).to.equal(true);",
+                  "    pm.expect(body.ca_cert_pem || '', 'the proxy CA must be stored and returned').to.contain('BEGIN CERTIFICATE');",
+                  "  });",
+                  "} else {",
+                  "  pm.test('the refused SOCKS5 proxy was not stored', function () {",
+                  "    pm.expect(body.url, pm.response.text()).to.not.equal(pm.collectionVariables.get('proxy_socks5_attempted_url'));",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/proxy-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "proxy-config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Update Proxy Config (restore original)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Only the authenticated pass changes the proxy, so only it restores. The unauthenticated",
+                  "// pass sends nothing here: a restore would be another unauthenticated write, and the",
+                  "// last request still checks the stored config equals the captured one.",
+                  "if (!(pm.variables.get('admin_auth_header') || pm.variables.get('setup_token')) && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "// Every proxy write needs the snapshot \"Get Proxy Config (snapshot)\" took: without it the",
+                  "// folder could not put the original config back, so it changes nothing.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "// Put back the config the snapshot captured, field by field in a fixed order. The password",
+                  "// cannot be read back: the snapshot holds \"<redacted>\" when one is set, which the server",
+                  "// takes as \"keep the stored password\". Every write in this folder sends that marker, so the",
+                  "// stored password is never replaced and the restore keeps it.",
+                  "var original = null;",
+                  "try { original = JSON.parse(pm.collectionVariables.get('proxy_original_config')); } catch (e) { original = null; }",
+                  "if (!original && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest(); // never restore from anything but the captured config",
+                  "}",
+                  "if (original) {",
+                  "  pm.request.body.raw = JSON.stringify({",
+                  "    enabled: original.enabled,",
+                  "    type: original.type || 'http',",
+                  "    url: original.url,",
+                  "    username: original.username,",
+                  "    password: original.password,",
+                  "    no_proxy: original.no_proxy,",
+                  "    timeout: original.timeout,",
+                  "    skip_tls_verify: original.skip_tls_verify,",
+                  "    enable_for_scim: original.enable_for_scim,",
+                  "    enable_for_inference: original.enable_for_inference,",
+                  "    enable_for_api: original.enable_for_api,",
+                  "    ca_cert_pem: original.ca_cert_pem",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the original proxy config is restored (200)', function () {",
+                  "  pm.expect(pm.collectionVariables.get('proxy_original_config'), 'original config captured by Update Proxy Config').to.be.a('string').and.not.empty;",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/proxy-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "proxy-config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Proxy Config (restored)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the snapshot \"Get Proxy Config (snapshot)\" took, the folder makes no writes, so",
+                  "// there is nothing here to check.",
+                  "if (!pm.collectionVariables.get('proxy_original_config') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var original = JSON.parse(pm.collectionVariables.get('proxy_original_config') || '{}');",
+                  "var body = pm.response.json();",
+                  "pm.test('the stored proxy config matches the one the folder started with', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  ['enabled', 'type', 'url', 'username', 'password', 'no_proxy', 'timeout', 'skip_tls_verify', 'enable_for_inference', 'enable_for_api', 'enable_for_scim'].forEach(function (k) {",
+                  "    var want = original[k] === undefined ? null : original[k];",
+                  "    var got = body[k] === undefined ? null : body[k];",
+                  "    if (k === 'type' && want === null) { want = 'http'; }",
+                  "    pm.expect(got, k + ': ' + pm.response.text()).to.eql(want);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/proxy-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "proxy-config"
+              ]
+            }
+          }
         }
       ]
     },
@@ -9624,6 +10209,86 @@
           }
         },
         {
+          "name": "Get Logs Rankings (group_by=model)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+                  "pm.test('Rows are merged across providers', function () {",
+                  "  var rankings = pm.response.json().rankings || [];",
+                  "  var seen = {};",
+                  "  rankings.forEach(function (r) {",
+                  "    pm.expect(r.provider, 'provider on ' + r.model).to.equal('');",
+                  "    pm.expect(r.providers, 'providers on ' + r.model).to.be.an('array').that.is.not.empty;",
+                  "    pm.expect(seen[r.model], 'duplicate row for ' + r.model).to.equal(undefined);",
+                  "    seen[r.model] = true;",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/rankings?group_by=model",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "rankings"
+              ],
+              "query": [
+                {
+                  "key": "group_by",
+                  "value": "model"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Logs Rankings (invalid group_by)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/rankings?group_by=provider",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "rankings"
+              ],
+              "query": [
+                {
+                  "key": "group_by",
+                  "value": "provider"
+                }
+              ]
+            }
+          }
+        },
+        {
           "name": "Get Logs Rankings by Dimension (Coverage Probe)",
           "request": {
             "method": "GET",
@@ -9738,6 +10403,94 @@
                 "mcp-logs",
                 "histogram",
                 "cost"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get MCP Latency Histogram",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('MCP latency histogram returns percentile buckets', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.bucket_size_seconds, 'bucket_size_seconds').to.be.a('number').and.above(0);",
+                  "  pm.expect(body.buckets, 'buckets').to.be.an('array').that.is.not.empty;",
+                  "  body.buckets.forEach(function (bucket) {",
+                  "    ['avg_latency', 'p90_latency', 'p95_latency', 'p99_latency', 'total_requests'].forEach(function (field) {",
+                  "      pm.expect(bucket[field], field).to.be.a('number');",
+                  "    });",
+                  "  });",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/mcp-logs/histogram/latency?period=24h",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "mcp-logs",
+                "histogram",
+                "latency"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "24h"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get MCP Histogram (Cancelled Counts)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('MCP histogram buckets count cancelled calls', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.buckets, 'buckets').to.be.an('array').that.is.not.empty;",
+                  "  body.buckets.forEach(function (bucket) {",
+                  "    pm.expect(bucket.cancelled, 'cancelled').to.be.a('number');",
+                  "  });",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/mcp-logs/histogram?period=24h",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "mcp-logs",
+                "histogram"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "24h"
+                }
               ]
             }
           }
@@ -10820,8 +11573,13 @@
               "key.name = key.id;",
               "var keyPath = providerPath + '/keys/' + key.id;",
               "var canary = 'synthetic-secretvar-harness-canary-0123456789';",
-              "var ref = 'env.BIFROST_SECRET_REDACTION_CANARY';",
-              "var masked = canary.slice(0, 4) + new Array(25).join('*') + canary.slice(-4);",
+              "// Key server URLs must resolve to an http(s) URL, so they get a URL canary that embeds",
+              "// the base canary. The leak checks below cover both.",
+              "var canaries = {",
+              "  'env.BIFROST_SECRET_REDACTION_CANARY': canary,",
+              "  'env.BIFROST_SECRET_REDACTION_URL_CANARY': 'http://127.0.0.1/' + canary",
+              "};",
+              "function maskOf(v) { return v.slice(0, 4) + new Array(25).join('*') + v.slice(-4); }",
               "var headers = {'Content-Type': 'application/json'};",
               "var auth = pm.variables.get('admin_auth_header');",
               "if (auth) { headers.Authorization = auth; }",
@@ -10833,7 +11591,7 @@
               "var keyCreated = false;",
               "var secretPaths = [];",
               "function collectRefs(value, path) {",
-              "  if (value === ref) { secretPaths.push(path); }",
+              "  if (canaries[value]) { secretPaths.push({path: path, ref: value}); }",
               "  else if (value && typeof value === 'object') {",
               "    Object.keys(value).forEach(function (name) {",
               "      collectRefs(value[name], path ? path + '.' + name : name);",
@@ -10869,13 +11627,14 @@
               "    pm.expect(result.id).to.equal(key.id);",
               "    pm.expect(result.enabled).to.equal(false);",
               "    pm.expect(res.text(), 'resolved canary leaked').not.to.include(canary);",
-              "    secretPaths.forEach(function (path) {",
+              "    secretPaths.forEach(function (entry) {",
+              "      var path = entry.path;",
               "      var field = atPath(result, path);",
               "      pm.expect(field, path + ' missing').to.be.an('object');",
-              "      pm.expect(field.ref, path + ' reference').to.equal(ref);",
+              "      pm.expect(field.ref, path + ' reference').to.equal(entry.ref);",
               "      pm.expect(field.type, path + ' source').to.equal('env');",
               "      // Checking the exact mask also rejects unresolved/mismatched server canaries.",
-              "      pm.expect(field.value, path + ' unmasked or canary unset/mismatched').to.equal(masked);",
+              "      pm.expect(field.value, path + ' unmasked or canary unset/mismatched').to.equal(maskOf(canaries[entry.ref]));",
               "    });",
               "    pm.expect(result.aliases.literal.region.value).to.equal('us-east-1');",
               "    pm.expect(result.aliases.literal.project_id.value).to.equal('literal-project');",
@@ -11272,7 +12031,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"ollama\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"ollama_key_config\": {\n      \"url\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n    }\n  }\n}));"
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"ollama\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"ollama_key_config\": {\n      \"url\": \"env.BIFROST_SECRET_REDACTION_URL_CANARY\"\n    }\n  }\n}));"
                 ]
               }
             }
@@ -11356,7 +12115,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"openai\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"openai\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"oauth_key_config\": {\n      \"grant_type\": \"client_credentials\",\n      \"token_url\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"client_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"client_secret\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"private_key\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n    }\n  }\n}));"
                 ]
               }
             }
@@ -11440,7 +12199,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"sgl\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"sgl_key_config\": {\n      \"url\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n    }\n  }\n}));"
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"sgl\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"sgl_key_config\": {\n      \"url\": \"env.BIFROST_SECRET_REDACTION_URL_CANARY\"\n    }\n  }\n}));"
                 ]
               }
             }
@@ -11664,7 +12423,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"vllm\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"vllm_key_config\": {\n      \"url\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"model_name\": \"secretvar-test-model\"\n    }\n  }\n}));"
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"vllm\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"vllm_key_config\": {\n      \"url\": \"env.BIFROST_SECRET_REDACTION_URL_CANARY\",\n      \"model_name\": \"secretvar-test-model\"\n    }\n  }\n}));"
                 ]
               }
             }
@@ -11832,7 +12591,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"github-copilot\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"github_copilot_key_config\": {\n      \"app_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"installation_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"repository_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"private_key\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"github_domain\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n    }\n  }\n}));"
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"github-copilot\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
                 ]
               }
             }
@@ -11889,6 +12648,258 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"typesafe\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "cloudflare - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"cloudflare\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"cloudflare_key_config\": {\n      \"account_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "sagemaker - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"sagemaker\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    },\n    \"sagemaker_key_config\": {\n      \"access_key\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"secret_key\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"session_token\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"role_arn\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"external_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"session_name\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n      \"endpoints\": {\n        \"runtime\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "minimax - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"minimax\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "byteplus - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"byteplus\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "baseten - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"baseten\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"deployment_url\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "kimchi - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"kimchi\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "machgen - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"machgen\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "soniox - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"soniox\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "coreweave_forge - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"coreweave_forge\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
                 ]
               }
             }
