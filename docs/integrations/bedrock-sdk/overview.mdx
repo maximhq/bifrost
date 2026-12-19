@@ -220,6 +220,7 @@ The Bedrock integration currently supports:
 - **Streaming** via `converse_stream` and `invoke_model_with_response_stream`
 - **Tools** via `toolConfig`, `toolUse`, and `toolResult` inside Converse requests  
 - **Image and multimodal** responses where supported by the underlying Bedrock model  
+- **Model discovery** via `ListInferenceProfiles` (`GET /bedrock/inference-profiles`), `GetInferenceProfile` (`GET /bedrock/inference-profiles/{inferenceProfileId}`), `ListFoundationModels` (`GET /bedrock/foundation-models`) and `GetFoundationModel` (`GET /bedrock/foundation-models/{modelId}`), the read-only control-plane calls SDK clients such as Claude Code in Bedrock mode make on the same base URL. They are forwarded to AWS as sent and come back in AWS's own shape; with a virtual key, a Get is checked against its model allowlist and a List is trimmed to the models it allows. See [Bedrock Passthrough](../passthrough#bedrock-passthrough).
 - All Bifrost core features that apply to these flows (governance, load balancing, semantic cache, observability, etc.)
 
 ---

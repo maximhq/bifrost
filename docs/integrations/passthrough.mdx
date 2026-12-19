@@ -23,7 +23,7 @@ When you use passthrough endpoints, the request still flows through Bifrost core
 - `/genai_passthrough`
   Default provider: `gemini` (with automatic Vertex detection for clients configured to use Vertex)
 - `/bedrock_passthrough`
-  Default provider: `bedrock` (restricted to three operations, see [Bedrock Passthrough](#bedrock-passthrough))
+  Default provider: `bedrock` (restricted to three runtime operations and four read-only control-plane lookups, see [Bedrock Passthrough](#bedrock-passthrough))
 - `/sagemaker_passthrough`
   Default provider: `sagemaker` (restricted to endpoint invocations, see [SageMaker Passthrough](#sagemaker-passthrough))
 
@@ -64,7 +64,7 @@ A provider's `passthrough` policy sets which routes its passthrough endpoint for
   - Gemini routes are classified under the API version of the provider's base URL (`v1beta` by default), the version Bifrost sends the request to, whatever version the caller puts in the path.
 - Bifrost refuses any other route a virtual key calls with `403` and the code `passthrough_route_not_allowed`. Governance runs first and can refuse some of these routes earlier with its own error, for example a file list. This covers files, uploads, fine-tuning, batches, vector stores, assistants, cached contents, voices, organization and account routes, and any route Bifrost cannot classify. A request that carries a method override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) is refused the same way, so the provider runs the operation Bifrost checked. So is a request that names its own upstream host. The error names the route, or what to remove from the request when the route itself is allowed.
 
-The two Codex routes (`POST /backend-api/codex/responses` and `GET /backend-api/codex/models` on chatgpt.com), sent on the caller's own ChatGPT sign-in token over HTTP or the Codex WebSocket, use no Bifrost key, so neither the default nor a policy changes them. Every other request with a virtual key gets the default, whatever credential it carries: a Claude Code OAuth token still reaches Messages and token counting, but not management routes. Bedrock and SageMaker forward only runtime operations and are not changed either. A custom provider forwards nothing until you give it a policy.
+The two Codex routes (`POST /backend-api/codex/responses` and `GET /backend-api/codex/models` on chatgpt.com), sent on the caller's own ChatGPT sign-in token over HTTP or the Codex WebSocket, use no Bifrost key, so neither the default nor a policy changes them. Every other request with a virtual key gets the default, whatever credential it carries: a Claude Code OAuth token still reaches Messages and token counting, but not management routes. Bedrock forwards only the operations listed under [Bedrock Passthrough](#bedrock-passthrough) (its runtime operations and the read-only control-plane lookups), and SageMaker only endpoint invocations; neither is changed either. A custom provider forwards nothing until you give it a policy.
 
 ### Allow Other Routes
 
@@ -135,10 +135,18 @@ An allowed route still passes governance's object ownership checks: a virtual ke
   | InvokeAgent | `POST /agents/{agentId}/agentAliases/{agentAliasId}/sessions/{sessionId}/text` | `bedrock-agent-runtime` |
   | Retrieve (knowledge base) | `POST /knowledgebases/{knowledgeBaseId}/retrieve` | `bedrock-agent-runtime` |
   | ApplyGuardrail | `POST /guardrail/{guardrailId}/version/{version}/apply` | `bedrock-runtime` |
+  | ListInferenceProfiles | `GET /inference-profiles` | `bedrock` |
+  | GetInferenceProfile | `GET /inference-profiles/{inferenceProfileId}` | `bedrock` |
+  | ListFoundationModels | `GET /foundation-models` | `bedrock` |
+  | GetFoundationModel | `GET /foundation-models/{modelId}` | `bedrock` |
 
-- Identifiers follow the character sets AWS documents for each parameter: agent, alias, knowledge-base and guardrail ids are alphanumeric, a session id may also contain `.`, `_`, `:` and `-` (but never consists only of dots), and a guardrail version is `DRAFT` or a number from 1 to 8 digits. An ARN is not accepted in place of an id.
-- The host comes from the key's `region` (or its `endpoints` overrides). Credentials in the incoming request are never forwarded. `InvokeAgent` and `Retrieve` are always signed with the key's AWS credentials (SigV4, service `bedrock`), because AWS does not accept Bedrock API keys for Agents Runtime operations: a key that holds only an API key is refused with a `400` for those two operations, so select a key that has an access key and secret key or a role (for example with `x-bf-api-key`). `ApplyGuardrail` sends the key's Bedrock API key as a bearer token when it has one, and is SigV4-signed otherwise.
-- The AWS status and body come back unchanged, together with the response headers Bifrost forwards, including `Content-Type` and `X-Amzn-*` such as `X-Amzn-Errortype` and `X-Amzn-Requestid`. Transport-level headers (for example `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, `Connection` and `Date`) and credential-bearing ones (`Set-Cookie`, anything that looks like an API key or secret, and `X-Amzn-Oidc-*`) are removed, so an upstream `ResourceNotFoundException` still reaches the caller with its exception type. `InvokeAgent` is forwarded to the client as AWS produces it, so a long agent run is not buffered and is not bound by the gateway's whole-response timeout (only a stalled connection ends it, via the stream idle timeout). `Retrieve` and `ApplyGuardrail` are returned as a single response.
+  The host is `<service>.<region>.amazonaws.com`, so the control-plane lookups go to `bedrock.<region>.amazonaws.com`. They are also served under `/bedrock` (for example `GET /bedrock/inference-profiles`), the base URL AWS SDK clients such as Claude Code in Bedrock mode use to discover models.
+
+- Identifiers follow the character sets AWS documents for each parameter: agent, alias, knowledge-base and guardrail ids are alphanumeric, a session id may also contain `.`, `_`, `:` and `-` (but never consists only of dots), and a guardrail version is `DRAFT` or a number from 1 to 8 digits. An inference profile or foundation model id is one path segment, such as `us.anthropic.claude-sonnet-4-5-20250929-v1:0`. An ARN is not accepted in place of an id.
+- The host comes from the key's `region` (or its `endpoints` overrides). Credentials in the incoming request are never forwarded. `InvokeAgent` and `Retrieve` are always signed with the key's AWS credentials (SigV4, service `bedrock`), because AWS does not accept Bedrock API keys for Agents Runtime operations: a key that holds only an API key is refused with a `400` for those two operations, so select a key that has an access key and secret key or a role (for example with `x-bf-api-key`). `ApplyGuardrail` and the control-plane lookups send the key's Bedrock API key as a bearer token when it has one, and are SigV4-signed otherwise. The control-plane lookups take no body: one sent anyway is not read and not forwarded, and the query string (for example `type`, `maxResults`, `nextToken` or `byProvider`) is forwarded as sent.
+- The AWS status and body come back unchanged, together with the response headers Bifrost forwards, including `Content-Type` and `X-Amzn-*` such as `X-Amzn-Errortype` and `X-Amzn-Requestid`. Transport-level headers (for example `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, `Connection` and `Date`) and credential-bearing ones (`Set-Cookie`, anything that looks like an API key or secret, and `X-Amzn-Oidc-*`) are removed, so an upstream `ResourceNotFoundException` still reaches the caller with its exception type. `InvokeAgent` is forwarded to the client as AWS produces it, so a long agent run is not buffered and is not bound by the gateway's whole-response timeout (only a stalled connection ends it, via the stream idle timeout). `Retrieve`, `ApplyGuardrail` and the control-plane lookups are returned as a single response.
+- **Virtual keys on the control-plane lookups.** A Get uses its id as the request's model, so the virtual key's model allowlist and key restriction apply to it as to an invocation; a refused id answers `403` before anything reaches AWS. The id is checked as written: a key alias of an allowed model does not let a virtual key look up the profile the alias points to. A List names no model, so it skips the model check, and its response is trimmed to the entries the virtual key allows (by `inferenceProfileId` or `modelId`, or by their ARN), and to those a key the request may use would serve, as for a Get; `nextToken` is kept. A request with a [direct API key](../providers/request-options#direct-api-key) uses no configured key, so only the virtual key's allowlist trims its listing.
+- **Paginating a listing.** A List names no model, so with Bedrock keys in more than one AWS account or region, the call for the next page (`nextToken`) can be served by a different key than the first page. Pin a key with `x-bf-api-key` (or `x-bf-api-key-id`) while you paginate.
 
 ### SageMaker Passthrough
 
@@ -358,6 +366,12 @@ curl -X POST "http://localhost:8080/bedrock_passthrough/knowledgebases/KB1234567
 curl -X POST "http://localhost:8080/bedrock_passthrough/guardrail/gr1a2b3c4d5e/version/DRAFT/apply" \
   -H "Content-Type: application/json" \
   -d '{"source":"INPUT","content":[{"text":{"text":"hello"}}]}'
+```
+
+```bash
+# List the system-defined inference profiles your virtual key allows
+curl "http://localhost:8080/bedrock_passthrough/inference-profiles?type=SYSTEM_DEFINED" \
+  -H "x-bf-vk: <virtual-key>"
 ```
 
 ### SageMaker Passthrough
