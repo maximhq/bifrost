@@ -120,6 +120,7 @@ func TestValidateObjectStoragePeers(t *testing.T) {
 		{"multibyte peer id at the limit", Config{ObjectStorage: local, ObjectStoragePeers: []*objectstore.Config{{ID: strings.Repeat("é", 64), Type: objectstore.StoreTypeS3, Bucket: bucket}}}, ""},
 		{"multibyte local id over the limit", Config{ObjectStorage: &objectstore.Config{ID: strings.Repeat("é", 65)}}, "object_storage.id is longer than 64"},
 		{"multibyte peer id over the limit", Config{ObjectStorage: local, ObjectStoragePeers: []*objectstore.Config{{ID: strings.Repeat("é", 65), Type: objectstore.StoreTypeS3, Bucket: bucket}}}, "object_storage_peers[0].id is longer than 64"},
+		{"r2 peer", Config{ObjectStorage: local, ObjectStoragePeers: []*objectstore.Config{{ID: "eu", Type: objectstore.StoreTypeR2, Bucket: bucket, Endpoint: schemas.NewSecretVar("https://acct.r2.cloudflarestorage.com")}}}, ""},
 		{"peer with an unknown backend", Config{ObjectStorage: local, ObjectStoragePeers: []*objectstore.Config{{ID: "eu", Type: "nope"}}}, `object_storage_peers[0]: unsupported type "nope"`},
 		{"peer without a bucket", Config{ObjectStorage: local, ObjectStoragePeers: []*objectstore.Config{{ID: "eu", Type: objectstore.StoreTypeS3}}}, "object_storage_peers[0]: bucket is required"},
 		{"peer with a format its backend cannot hold", Config{ObjectStorage: local, ObjectStoragePeers: []*objectstore.Config{{ID: "eu", Type: objectstore.StoreTypeGCS, Format: objectstore.FormatParquet, Bucket: bucket}}}, "object_storage_peers[0]: objectstore: parquet format is not supported for gcs"},
@@ -226,6 +227,7 @@ func TestConfigValidateRoutes(t *testing.T) {
 		{Name: "b-2", Match: ObjectStorageRouteMatch{StatusCodes: []int{429}}, ObjectStorage: bucket()},
 		{Name: "gcs", Match: match, ObjectStorage: &objectstore.Config{Type: objectstore.StoreTypeGCS, Bucket: *schemas.NewSecretVar("b")}},
 		{Name: "azure", Match: match, ObjectStorage: &objectstore.Config{Type: objectstore.StoreTypeAzure, Bucket: *schemas.NewSecretVar("b"), Endpoint: schemas.NewSecretVar("https://acct.blob.core.windows.net")}},
+		{Name: "r2", Match: match, ObjectStorage: &objectstore.Config{Type: objectstore.StoreTypeR2, Bucket: *schemas.NewSecretVar("b"), Endpoint: schemas.NewSecretVar("https://acct.r2.cloudflarestorage.com")}},
 	}}).ValidateRoutes())
 }
 
