@@ -74,7 +74,7 @@ define EXPOSE_ENV
 	fi
 endef
 
-.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-cached-read-rate-limit-harness run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
+.PHONY: test-memory all help dev dev-pulse build-ui build print-go-build-tags build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-cached-read-rate-limit-harness run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
 
 all: help
 
@@ -360,6 +360,20 @@ build-ui: install-ui ## Build ui
 	@rm -rf ui/.next
 	@$(USE_NODE); cd ui && npm run build && npm run copy-build
 
+# GATEWAY_GO_TAGS are the Go build tags every bifrost-http build uses, read from
+# transports/go-build-tags, the one place they are set (Dockerfiles, air and CI read it too).
+# gointl_zstd_slim keeps the JavaScript engine's locale data compressed.
+GATEWAY_GO_TAGS := $(strip $(shell cat transports/go-build-tags 2>/dev/null))
+# EXTRA_GO_TAGS is BUILD_TAGS with commas read as spaces: go build takes either list form, but
+# not both in one -tags value, so BUILD_TAGS=harness,netgo and BUILD_TAGS="harness netgo" both
+# add the two tags beside the shared ones.
+comma := ,
+EXTRA_GO_TAGS := $(strip $(subst $(comma), ,$(BUILD_TAGS)))
+GO_BUILD_TAGS := $(strip $(GATEWAY_GO_TAGS) $(EXTRA_GO_TAGS))
+
+print-go-build-tags: ## Print the Go build tags a bifrost-http build passes (BUILD_TAGS adds to them)
+	@echo "$(GO_BUILD_TAGS)"
+
 build: build-ui ## Build bifrost-http binary (BUILD_TAGS adds Go build tags; the MCP harness passes harness)
 	@if [ -n "$(LOCAL)" ]; then \
 		$(ECHO) "$(GREEN)╔═══════════════════════════════════════════════╗$(NC)"; \
@@ -401,7 +415,7 @@ build: build-ui ## Build bifrost-http binary (BUILD_TAGS adds Go build tags; the
 			cd transports/bifrost-http && CGO_ENABLED=1 GOOS=$$TARGET_OS GOARCH=$$TARGET_ARCH $(if $(LOCAL),,GOWORK=off) go build \
 				-ldflags="-w -s -X main.Version=v$(VERSION)" \
 				-a -trimpath \
-				$(if $(BUILD_TAGS),-tags "$(BUILD_TAGS)") \
+				-tags "$(GO_BUILD_TAGS)" \
 				-o ../../tmp/bifrost-http \
 				.; \
 		else \
@@ -409,7 +423,7 @@ build: build-ui ## Build bifrost-http binary (BUILD_TAGS adds Go build tags; the
 			cd transports/bifrost-http && CGO_ENABLED=1 GOOS=$$TARGET_OS GOARCH=$$TARGET_ARCH $(if $(LOCAL),,GOWORK=off) go build \
 				-ldflags="-w -s -extldflags "-static" -X main.Version=v$(VERSION)" \
 				-a -trimpath \
-				-tags "sqlite_static $(BUILD_TAGS)" \
+				-tags "sqlite_static $(GO_BUILD_TAGS)" \
 				-o ../../tmp/bifrost-http \
 				.; \
 		fi; \
@@ -419,7 +433,7 @@ build: build-ui ## Build bifrost-http binary (BUILD_TAGS adds Go build tags; the
 		cd transports/bifrost-http && CGO_ENABLED=1 GOOS=$$TARGET_OS GOARCH=$$TARGET_ARCH $(if $(LOCAL),,GOWORK=off) go build \
 			-ldflags="-w -s -X main.Version=v$(VERSION)" \
 			-a -trimpath \
-			-tags "sqlite_static $(BUILD_TAGS)" \
+			-tags "sqlite_static $(GO_BUILD_TAGS)" \
 			-o ../../tmp/bifrost-http \
 			.; \
 		$(ECHO) "$(GREEN)Built: tmp/bifrost-http (version: v$(VERSION))$(NC)"; \
@@ -456,7 +470,7 @@ _build-with-docker: # Internal target for Docker-based cross-compilation
 				go build \
 					-ldflags='-w -s -X main.Version=v$(VERSION)' \
 					-a -trimpath \
-					$(if $(BUILD_TAGS),-tags \"$(BUILD_TAGS)\") \
+					-tags \"$(GO_BUILD_TAGS)\" \
 					-o ../../tmp/bifrost-http \
 					."; \
 		else \
@@ -474,7 +488,7 @@ _build-with-docker: # Internal target for Docker-based cross-compilation
 				go build \
 					-ldflags='-w -s -extldflags "-static" -X main.Version=v$(VERSION)' \
 					-a -trimpath \
-					-tags \"sqlite_static $(BUILD_TAGS)\" \
+					-tags \"sqlite_static $(GO_BUILD_TAGS)\" \
 					-o ../../tmp/bifrost-http \
 					."; \
 		fi; \

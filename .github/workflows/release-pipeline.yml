@@ -302,7 +302,7 @@ jobs:
           make build-ui
           echo "🔨 Building bifrost-http binary..."
           mkdir -p tmp
-          (cd transports/bifrost-http && go build -o ../../tmp/bifrost-http .)
+          (cd transports/bifrost-http && go build -tags "$(cat ../go-build-tags)" -o ../../tmp/bifrost-http .)
           ls -lh tmp/bifrost-http
 
       - name: Upload bifrost-http binary

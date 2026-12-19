@@ -164,7 +164,7 @@ build_binaries() {
     log "using prebuilt bifrost-http at ${BIFROST_BIN}"
   else
     log "building bifrost-http"
-    (cd "${ROOT_DIR}/transports/bifrost-http" && go build -o "${BIFROST_BIN}" .)
+    (cd "${ROOT_DIR}/transports/bifrost-http" && go build -tags "$(cat ../go-build-tags)" -o "${BIFROST_BIN}" .)
   fi
 
   # GOWORK=off: bifrost-benchmarking is its own module and in CI is checked out

@@ -101,7 +101,7 @@ else
 
   echo "🔨 Building bifrost-http binary..."
   mkdir -p "$BIN_DIR"
-  (cd "$REPO_ROOT/transports/bifrost-http" && go build -o "$BIFROST_BINARY" .)
+  (cd "$REPO_ROOT/transports/bifrost-http" && go build -tags "$(cat ../go-build-tags)" -o "$BIFROST_BINARY" .)
 fi
 
 echo "🐳 Starting Docker services (PostgreSQL + dependencies)..."

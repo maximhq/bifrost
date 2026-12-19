@@ -19,7 +19,7 @@ if [ "${LIVE_PREBUILT:-}" = "1" ] && [ -x tmp/bifrost-http ]; then
   echo "📦 Using the prebuilt tmp/bifrost-http"
 else
   echo "🔨 Building bifrost-http..."
-  (cd transports && go build -o ../tmp/bifrost-http ./bifrost-http)
+  (cd transports && go build -tags "$(cat go-build-tags)" -o ../tmp/bifrost-http ./bifrost-http)
 fi
 
 # The suite would otherwise run against whatever already answers on the port, as a stale

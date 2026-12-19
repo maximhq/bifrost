@@ -48,7 +48,7 @@ else
   # The binary embeds transports/bifrost-http/ui, which a fresh checkout does not have (the UI is built elsewhere).
   mkdir -p transports/bifrost-http/ui
   touch transports/bifrost-http/ui/.gitkeep
-  (cd transports && go build -o ../tmp/bifrost-http ./bifrost-http)
+  (cd transports && go build -tags "$(cat go-build-tags)" -o ../tmp/bifrost-http ./bifrost-http)
 fi
 
 # The suite would otherwise run against whatever already answers on the port, as a stale
