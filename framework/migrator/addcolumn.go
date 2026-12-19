@@ -6,6 +6,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
 
 // AddColumnIfNotExists adds the column backing struct field `field` of `model`
@@ -54,10 +55,71 @@ func AddColumnIfNotExists(tx *gorm.DB, logger schemas.Logger, model interface{},
 	}
 
 	if tx.Dialector.Name() != "postgres" {
-		return mig.AddColumn(model, field)
+		if err := mig.AddColumn(model, field); err != nil {
+			return err
+		}
+		return createFieldIndexes(tx, logger, model, stmt, f)
 	}
 	return tx.Exec(
 		"ALTER TABLE ? ADD COLUMN IF NOT EXISTS ? ?",
 		clause.Table{Name: stmt.Table}, clause.Column{Name: f.DBName}, mig.FullDataTypeOf(f),
 	).Error
+}
+
+func CreateDeclaredIndexes(tx *gorm.DB, logger schemas.Logger, model interface{}) error {
+	stmt := &gorm.Statement{DB: tx}
+	if err := stmt.Parse(model); err != nil {
+		return fmt.Errorf("failed to parse schema for %T: %w", model, err)
+	}
+	return createIndexes(tx, logger, model, stmt, nil)
+}
+
+func createFieldIndexes(tx *gorm.DB, logger schemas.Logger, model interface{}, stmt *gorm.Statement, f *schema.Field) error {
+	return createIndexes(tx, logger, model, stmt, f)
+}
+
+func createIndexes(
+	tx *gorm.DB,
+	logger schemas.Logger,
+	model interface{},
+	stmt *gorm.Statement,
+	only *schema.Field,
+) error {
+	mig := tx.Migrator()
+	for _, idx := range stmt.Schema.ParseIndexes() {
+		if only != nil && (idx.Class == "UNIQUE" || !indexCoversField(idx, only)) {
+			continue
+		}
+		if mig.HasIndex(model, idx.Name) || !indexColumnsExist(mig, model, idx) {
+			continue
+		}
+		if logger != nil {
+			logger.Info("[migrator] creating index %s on table %s", idx.Name, stmt.Table)
+		}
+		if err := mig.CreateIndex(model, idx.Name); err != nil {
+			return fmt.Errorf("failed to create index %s on table %s: %w", idx.Name, stmt.Table, err)
+		}
+	}
+	return nil
+}
+
+func indexCoversField(idx *schema.Index, f *schema.Field) bool {
+	for _, opt := range idx.Fields {
+		if opt.Field != nil && opt.DBName == f.DBName {
+			return true
+		}
+	}
+	return false
+}
+
+func indexColumnsExist(mig gorm.Migrator, model interface{}, idx *schema.Index) bool {
+	for _, opt := range idx.Fields {
+		if opt.Field == nil {
+			continue
+		}
+		if !mig.HasColumn(model, opt.DBName) {
+			return false
+		}
+	}
+	return true
 }

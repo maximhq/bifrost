@@ -368,6 +368,7 @@ var logstoreMigrationSteps = []migrationStep{
 	incNumberStep("mcp_tool_logs", &MCPToolLog{}),
 	incNumberStep("agent_logs", &AgentLog{}),
 	incNumberStep("relay_logs", &RelayLog{}),
+	{IDs: []string{"logs_ensure_declared_indexes"}, run: migrationEnsureDeclaredIndexes},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -585,6 +586,41 @@ func migrationUpdateObjectColumnValues(ctx context.Context, db *gorm.DB, logger 
 		return fmt.Errorf("error while running object column migration: %s", err.Error())
 	}
 	return nil
+}
+
+func migrationEnsureDeclaredIndexes(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_ensure_declared_indexes"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = false
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() == "postgres" {
+				return nil
+			}
+			for _, model := range []interface{}{&Log{}, &MCPToolLog{}} {
+				if err := migrator.CreateDeclaredIndexes(tx, logger, model); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Rollback: ensureDeclaredIndexesRollback,
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while ensuring declared indexes: %w", err)
+	}
+	return nil
+}
+
+func ensureDeclaredIndexesRollback(tx *gorm.DB) error {
+	if tx.Dialector.Name() == "postgres" {
+		return nil
+	}
+	return fmt.Errorf("logs_ensure_declared_indexes is non-rollbackable: a fresh database gets these same indexes from CreateTable, and nothing distinguishes those from the ones backfilled here, so dropping them would strip indexes the installation never lacked; they are additive and older binaries ignore them")
 }
 
 // migrationAddParentRequestIDColumn adds the parent_request_id column to the logs table.
