@@ -5079,6 +5079,15 @@ func (bifrost *Bifrost) currentCodeModeConfig() *mcp.CodeModeConfig {
 	return mcp.MergeCodeModeConfig(nil, nil)
 }
 
+// CodeModeConfig returns a copy of the effective code mode record: the running code mode's, or
+// the one kept for a manager created later (see UpdateCodeModeConfig). The copy shares nothing
+// with either, so changing it changes no request.
+func (bifrost *Bifrost) CodeModeConfig() *mcp.CodeModeConfig {
+	bifrost.mcpFactoryMu.Lock()
+	defer bifrost.mcpFactoryMu.Unlock()
+	return mcp.MergeCodeModeConfig(bifrost.currentCodeModeConfig(), nil)
+}
+
 // UpdateCodeModeConfig replaces the whole code mode record (language, limits, tool execution
 // timeout and binding level) in one atomic publish, with or without an MCP manager: a manager
 // created later is built from it. A zero field takes its default. It refuses a language this
@@ -5377,6 +5386,26 @@ func (bifrost *Bifrost) UpdateToolManagerConfig(maxAgentDepth int, toolExecution
 		MaxInstructionsTotal:     maxInstructionsTotal,
 	})
 	return bifrost.publishCodeModeConfig(record)
+}
+
+// UpdateToolManagerSettings hot-reloads the tool manager's own settings: the tool execution
+// timeout of direct tool calls, the agent depth, auto tool injection and the instruction caps. It
+// publishes no code mode record, so a reload that publishes the record whole through
+// UpdateCodeModeConfig calls this beside it and the record is published exactly once.
+func (bifrost *Bifrost) UpdateToolManagerSettings(maxAgentDepth int, toolExecutionTimeoutInSeconds int, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int) error {
+	bifrost.mcpFactoryMu.Lock()
+	defer bifrost.mcpFactoryMu.Unlock()
+	if bifrost.mcpManager == nil {
+		return fmt.Errorf("mcp is not configured in this bifrost instance")
+	}
+	bifrost.mcpManager.UpdateToolManagerSettings(&schemas.MCPToolManagerConfig{
+		MaxAgentDepth:            maxAgentDepth,
+		ToolExecutionTimeout:     schemas.Duration(time.Duration(toolExecutionTimeoutInSeconds) * time.Second),
+		DisableAutoToolInject:    disableAutoToolInject,
+		MaxInstructionsPerClient: maxInstructionsPerClient,
+		MaxInstructionsTotal:     maxInstructionsTotal,
+	})
+	return nil
 }
 
 // publishCodeModeConfig makes record the effective code mode record and hands it to the MCP

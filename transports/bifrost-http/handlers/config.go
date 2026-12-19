@@ -345,6 +345,44 @@ type authConfigWithSetupToken struct {
 	CurrentPassword string `json:"current_password,omitempty"` // stored admin password, proves control while auth is disabled; never persisted
 }
 
+// fieldSent reports whether fields holds name under a key encoding/json matches to it when it
+// decodes a struct: the exact name, or any spelling that differs only in case.
+func fieldSent(fields map[string]json.RawMessage, name string) bool {
+	for key := range fields {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldSentOnce reports whether object, a JSON object, names name once (under any spelling
+// encoding/json matches to it, escaped or not) and not as null. A key sent twice is refused
+// because the decoders disagree on it: a map keeps its last value, a struct its last non-null one,
+// so a value checked on the struct could differ from what the request said last.
+func fieldSentOnce(object json.RawMessage, name string) bool {
+	dec := json.NewDecoder(bytes.NewReader(object))
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return false
+	}
+	count, null := 0, false
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return false
+		}
+		if text, ok := key.(string); ok && strings.EqualFold(text, name) {
+			count++
+			null = null || bytes.Equal(bytes.TrimSpace(value), []byte("null"))
+		}
+	}
+	return count == 1 && !null
+}
+
 // updateConfig updates the core configuration settings.
 // Currently, it supports hot-reloading of the `drop_excess_requests` setting.
 // Note that settings like `prometheus_labels` cannot be changed at runtime.
@@ -877,6 +915,29 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	// A language sent is one of the two: an empty string, null or any other JSON value is refused,
+	// and only an omitted field keeps the stored language. The field counts as sent under any
+	// spelling the decoder accepts for it, and a body that names it more than once, under any
+	// spellings, is refused, so the value checked is the one the request sent and the write stores.
+	if fieldSent(clientConfigFields, "mcp_code_mode_language") {
+		var rawRequest struct {
+			ClientConfig json.RawMessage `json:"client_config"`
+		}
+		if err := json.Unmarshal(ctx.PostBody(), &rawRequest); err != nil || !fieldSentOnce(rawRequest.ClientConfig, "mcp_code_mode_language") {
+			SendError(ctx, fasthttp.StatusBadRequest, "mcp_code_mode_language must be 'starlark' or 'javascript', sent once")
+			return
+		}
+		language := payload.ClientConfig.MCPCodeModeLanguage
+		if language == "" {
+			language = "invalid"
+		}
+		if err := lib.ValidateCodeModeLanguage(language); err != nil {
+			logger.Warn("%v", err)
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	// The MCP settings below reach the running tool manager through the reload after a successful
 	// save, read from the stored row, so a rejected or failed save never leaves them ahead of the
 	// database.
@@ -892,6 +953,12 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	if payload.ClientConfig.MCPCodeModeBindingLevel != "" && payload.ClientConfig.MCPCodeModeBindingLevel != currentConfig.MCPCodeModeBindingLevel {
 		updatedConfig.MCPCodeModeBindingLevel = payload.ClientConfig.MCPCodeModeBindingLevel
+	}
+
+	// An omitted language keeps the stored one. It applies without a restart: the reload after
+	// the save hands the stored record to the code mode, and requests in flight keep theirs.
+	if payload.ClientConfig.MCPCodeModeLanguage != "" {
+		updatedConfig.MCPCodeModeLanguage = payload.ClientConfig.MCPCodeModeLanguage
 	}
 
 	if payload.ClientConfig.MCPDisableAutoToolInject != currentConfig.MCPDisableAutoToolInject {

@@ -132,6 +132,7 @@ type ClientConfig struct {
 	A2APrivateAllowlist                     []string                              `json:"a2a_private_allowlist,omitempty"`               // Private hosts, IPs and CIDRs the Agent Gateway may reach for clients registered with admin auth
 	MCPToolExecutionTimeout                 int                                   `json:"mcp_tool_execution_timeout"`                    // The timeout for individual tool execution in seconds
 	MCPCodeModeBindingLevel                 string                                `json:"mcp_code_mode_binding_level"`                   // Code mode binding level: "server" or "tool"
+	MCPCodeModeLanguage                     string                                `json:"mcp_code_mode_language"`                        // Code mode language: "starlark" (default) or "javascript"
 	MCPToolSyncInterval                     int                                   `json:"mcp_tool_sync_interval"`                        // Global tool sync interval in minutes (default: 10, 0 = built-in default)
 	MCPMaxProtocolVersion                   string                                `json:"mcp_max_protocol_version,omitempty"`            // Global cap on the MCP protocol version offered to upstreams ("" or "auto" = newest)
 	MCPServerMaxProtocolVersion             string                                `json:"mcp_server_max_protocol_version,omitempty"`     // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
@@ -390,6 +391,12 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
 	if c.DisableBifrostUserAgent {
 		hash.Write([]byte("disableBifrostUserAgent:true"))
+	}
+
+	// Hash any language the file sets, starlark too, so an explicit one wins over an API write; an
+	// omitted language writes nothing, so existing configs keep their hash.
+	if c.MCPCodeModeLanguage != "" {
+		hash.Write([]byte("mcpCodeModeLanguage:" + c.MCPCodeModeLanguage))
 	}
 
 	// Only hash when present to avoid legacy config hash churn on upgrade.
@@ -746,6 +753,12 @@ func (c *ClientConfig) GenerateClientConfigHashWithToolManager(tm *schemas.MCPTo
 		}
 		h.Write([]byte("toolMgrCodeModeLimits:"))
 		h.Write(data)
+	}
+	// Hash any language the file sets, the default included: an explicit language is a setting the
+	// file now makes, so it must win over one written through the API. An unset language keeps the
+	// hash a config written before this field existed had.
+	if tm.CodeModeLanguage != "" {
+		h.Write([]byte("toolMgrCodeModeLanguage:" + string(tm.CodeModeLanguage)))
 	}
 	// Same presence rule as mcpOAuthPrivateAllowlist in GenerateClientConfigHash.
 	if tm.OAuthPrivateAllowlist != nil {

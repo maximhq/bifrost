@@ -30,6 +30,12 @@ const scenarios = {
 	agent_getattr_add: 'result = getattr(codemcp, "add")(a=2, b=3)',
 	// The scan reads the whole source, so a call inside a def is still caught.
 	agent_def_add: "def helper():\n    return codemcp.add(a=2, b=3)\n\nresult = helper()",
+	// The same scripts in JavaScript, approved by the same scan. A computed name hides add from
+	// it, and the refusal at invocation ends the run even inside try/catch.
+	agent_auto_echo_js: 'return codemcp.echo({message: "agent-auto"})',
+	agent_direct_add_js: "return codemcp.add({a: 2, b: 3})",
+	agent_getattr_add_js: 'try { return codemcp["a" + "dd"]({a: 2, b: 3}) } catch (e) { return "caught" }',
+	agent_def_add_js: "function helper() {\n  return codemcp.add({a: 2, b: 3})\n}\n\nreturn helper()",
 };
 
 const recorded = new Map();

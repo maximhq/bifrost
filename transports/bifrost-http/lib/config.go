@@ -952,6 +952,7 @@ var DefaultClientConfig = configstore.ClientConfig{
 	MCPAgentDepth:                   10,
 	MCPToolExecutionTimeout:         180,
 	MCPCodeModeBindingLevel:         string(schemas.CodeModeBindingLevelServer),
+	MCPCodeModeLanguage:             string(schemas.CodeModeLanguageStarlark),
 	MCPEnableTempTokenAuth:          false,
 	HideDeletedVirtualKeysInFilters: false,
 	DeleteExpiredVirtualKeys:        false,
@@ -1772,6 +1773,10 @@ func applyClientConfigDefaults(cc *configstore.ClientConfig) bool {
 		cc.MCPCodeModeBindingLevel = DefaultClientConfig.MCPCodeModeBindingLevel
 		changed = true
 	}
+	if cc.MCPCodeModeLanguage == "" {
+		cc.MCPCodeModeLanguage = DefaultClientConfig.MCPCodeModeLanguage
+		changed = true
+	}
 	if cc.AllowedOrigins == nil {
 		cc.AllowedOrigins = DefaultClientConfig.AllowedOrigins
 		changed = true
@@ -1865,6 +1870,10 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	if err := redirectURIControlCharError(cc.OAuth2ServerConfig); err != nil {
 		return err
 	}
+	// PUT /api/config refuses an unknown language; config.json and older DB rows reach here.
+	if err := ValidateCodeModeLanguage(cc.MCPCodeModeLanguage); err != nil {
+		return err
+	}
 	// PUT /api/config bounds the OpenAPI spec limit; config.json and older DB
 	// rows reach here, and a larger value would let one spec's parse hold
 	// several GiB.
@@ -1880,6 +1889,30 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 		return fmt.Errorf("a2a_private_allowlist: %w", err)
 	}
 	return nil
+}
+
+// ValidateCodeModeLanguage refuses a code mode language other than starlark and javascript; empty
+// is the default and passes. PUT /api/config and config.json give the same message.
+func ValidateCodeModeLanguage(language string) error {
+	switch schemas.CodeModeLanguage(language) {
+	case "", schemas.CodeModeLanguageStarlark, schemas.CodeModeLanguageJavaScript:
+		return nil
+	}
+	return errors.New("mcp_code_mode_language must be 'starlark' or 'javascript'")
+}
+
+// CodeModeConfigFromClientSettings is the whole code mode record the client settings describe:
+// language, limits, tool execution timeout and binding level.
+func CodeModeConfigFromClientSettings(cc *configstore.ClientConfig) *mcp.CodeModeConfig {
+	if cc == nil {
+		return &mcp.CodeModeConfig{}
+	}
+	return &mcp.CodeModeConfig{
+		BindingLevel:         schemas.CodeModeBindingLevel(cc.MCPCodeModeBindingLevel),
+		ToolExecutionTimeout: time.Duration(cc.MCPToolExecutionTimeout) * time.Second,
+		Limits:               cc.MCPCodeModeLimits,
+		Language:             schemas.CodeModeLanguage(cc.MCPCodeModeLanguage),
+	}
 }
 
 // ApplyMCPOAuthPrivateAllowlist publishes entries as the private-target
@@ -2254,10 +2287,12 @@ const legacyDefaultMCPToolExecutionTimeout = 30
 
 // legacyToolManagerOnlyHashMatches reports whether stored is toolManagerOnlyHash(tm) as
 // releases before #10771 computed it: the default client config, with the 30s tool
-// timeout default, and tm applied. Rows those releases stored carry it until their first
-// start under the current hash moves it forward.
+// timeout default and no code mode language (those releases had none), and tm applied.
+// Rows those releases stored carry it until their first start under the current hash
+// moves it forward.
 func legacyToolManagerOnlyHashMatches(stored string, tm *schemas.MCPToolManagerConfig) bool {
 	cc := new(DefaultClientConfig)
+	cc.MCPCodeModeLanguage = ""
 	applyToolManagerToClientConfig(cc, tm)
 	if tm.ToolExecutionTimeout.D() <= 0 {
 		cc.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
@@ -2296,6 +2331,10 @@ func applyToolManagerToClientConfig(cc *configstore.ClientConfig, tm *schemas.MC
 	// tool_manager_config.code_mode_limits keeps it instead of resetting it.
 	if tm.CodeModeLimits != nil {
 		cc.MCPCodeModeLimits = tm.CodeModeLimits
+	}
+	// Same for client_config.mcp_code_mode_language.
+	if tm.CodeModeLanguage != "" {
+		cc.MCPCodeModeLanguage = string(tm.CodeModeLanguage)
 	}
 	// Same for client_config.mcp_oauth_private_allowlist.
 	if tm.OAuthPrivateAllowlist != nil {
@@ -3759,6 +3798,7 @@ func applyMCPGlobalSettingsToClientConfig(ctx context.Context, config *Config, m
 	mcpCfg.ToolManagerConfig.MaxInstructionsPerClient = config.boot.client.MCPMaxInstructionsPerClient
 	mcpCfg.ToolManagerConfig.MaxInstructionsTotal = config.boot.client.MCPMaxInstructionsTotal
 	mcpCfg.ToolManagerConfig.CodeModeLimits = config.boot.client.MCPCodeModeLimits
+	mcpCfg.ToolManagerConfig.CodeModeLanguage = schemas.CodeModeLanguage(config.boot.client.MCPCodeModeLanguage)
 	mcpCfg.ToolManagerConfig.OAuthPrivateAllowlist = config.boot.client.MCPOAuthPrivateAllowlist
 
 	persist := func() {

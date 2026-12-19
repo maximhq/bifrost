@@ -1840,6 +1840,7 @@ V290_ROW
     fi
   done <<V290_COLUMNS
 config_client|object_storage_tags_json|'{"logs":[{"key":"env","value":"migration-test"}]}'|id = 1
+config_client|mcp_code_mode_language|'starlark'|id = 1
 config_client|safeguards_classifier|'{"classifier":{"provider":"anthropic","model":"claude-haiku-4-5"},"reviewer":{"provider":"anthropic","model":"claude-sonnet-4-5"}}'|id = 1
 config_providers|raw_request_response_mode|'errors_only'|name = 'anthropic'
 config_providers|safeguards_classifier|'{"classifier":{"provider":"anthropic","model":"claude-haiku-4-5"},"reviewer":{"provider":"anthropic","model":"claude-sonnet-4-5"}}'|name = 'anthropic'

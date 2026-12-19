@@ -33,6 +33,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/mcp/codemode/quickjs"
 	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -3222,6 +3223,133 @@ func TestReloadClientConfigFromConfigStore_AppliesUsageEstimationTokenizers(t *t
 	assert.Equal(t, "cl100k_base", tokenizer(), "clearing the stored list returns the client to the base encodings")
 }
 
+// The reload applies the whole code mode record first, from the stored row, also without an mcp
+// block: the manager created later for the first client runs it. A language the build has no
+// engine for is saved but not applied, and the running record stays.
+// failingNamesConfigStore fails the read of the names in per-user discoveries while fail is set.
+type failingNamesConfigStore struct {
+	configstore.ConfigStore
+	fail  atomic.Bool
+	reads atomic.Int32
+}
+
+// GetMCPPerUserDiscoveryNames counts the read, and fails it while fail is set.
+func (s *failingNamesConfigStore) GetMCPPerUserDiscoveryNames(context.Context, []string) (map[string]configstore.MCPPerUserDiscoveryNames, error) {
+	s.reads.Add(1)
+	if s.fail.Load() {
+		return nil, errors.New("names read refused")
+	}
+	return nil, nil
+}
+
+// TestReloadClientConfigFromConfigStore_ReturnsAndRetriesAFailedServerSync pins, with the real MCP
+// server handler, that a reload whose sync of the MCP servers cannot read the per-user discovery
+// names after a code mode change answers saved but not applied, and that the next reload syncs
+// again although the record did not change since.
+func TestReloadClientConfigFromConfigStore_ReturnsAndRetriesAFailedServerSync(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	handlers.SetLogger(noopTestLogger{})
+	cfg := libtest.Config(t, nil, nil)
+	require.NoError(t, cfg.ConfigStore.UpdateClientConfig(context.Background(), &configstore.ClientConfig{}))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &schemas.MCPClientConfig{ID: "notes-id", Name: "notes",
+		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), PerUserDiscovery: schemas.Ptr(true)}, nil))
+	store := &failingNamesConfigStore{ConfigStore: cfg.ConfigStore}
+	cfg.ConfigStore = store
+	libtest.FromStore(t, cfg)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError), CodeModeEngines: []schemas.CodeModeEngine{quickjs.Engine()},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	mcpHandler, err := handlers.NewMCPServerHandler(context.Background(), cfg, reloadVirtualKeyToolManager{}, nil, nil)
+	require.NoError(t, err)
+	server := &BifrostHTTPServer{Config: cfg, Client: client, MCPServerHandler: mcpHandler}
+
+	store.fail.Store(true)
+	require.NoError(t, store.UpdateClientConfig(context.Background(), &configstore.ClientConfig{MCPCodeModeLanguage: "javascript"}))
+	reads := store.reads.Load()
+	err = server.ReloadClientConfigFromConfigStore(context.Background())
+	require.Error(t, err)
+	assert.True(t, lib.IsSavedNotApplied(err), "a failed sync is saved but not applied: %v", err)
+	assert.Contains(t, err.Error(), "names read refused")
+	assert.Greater(t, store.reads.Load(), reads, "the reload must sync the MCP servers")
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, client.CodeModeConfig().Language, "the record stays applied")
+
+	store.fail.Store(false)
+	reads = store.reads.Load()
+	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()), "the retry must sync and succeed")
+	assert.Greater(t, store.reads.Load(), reads, "the next reload must retry the sync although the record is unchanged")
+	reads = store.reads.Load()
+	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()))
+	assert.Equal(t, reads, store.reads.Load(), "once synced, an unchanged record does not sync again")
+}
+
+func TestReloadClientConfigFromConfigStore_AppliesTheCodeModeRecord(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+
+	start := func(t *testing.T, engines ...schemas.CodeModeEngine) (*BifrostHTTPServer, *bifrost.Bifrost, func(*configstore.ClientConfig)) {
+		cfg := libtest.WithSettings(t, libtest.Config(t, nil, nil), libtest.Settings{Client: &configstore.ClientConfig{}})
+		client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+			Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError), CodeModeEngines: engines,
+		})
+		require.NoError(t, err)
+		t.Cleanup(client.Shutdown)
+		save := func(cc *configstore.ClientConfig) {
+			t.Helper()
+			require.NoError(t, cfg.ConfigStore.UpdateClientConfig(context.Background(), cc))
+		}
+		return &BifrostHTTPServer{Config: cfg, Client: client}, client, save
+	}
+
+	server, client, save := start(t, quickjs.Engine())
+	save(&configstore.ClientConfig{MCPCodeModeLanguage: "javascript", MCPCodeModeBindingLevel: "tool", MCPToolExecutionTimeout: 42,
+		MCPCodeModeLimits: &schemas.MCPCodeModeLimits{MaxToolCalls: 3}})
+	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()), "no mcp block must not fail the reload")
+	record := client.CodeModeConfig()
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, record.Language)
+	assert.Equal(t, schemas.CodeModeBindingLevelTool, record.BindingLevel)
+	assert.Equal(t, 42*time.Second, record.ToolExecutionTimeout)
+	assert.Equal(t, 3, record.Limits.MaxToolCalls)
+
+	save(&configstore.ClientConfig{MCPCodeModeLanguage: "javascript", LogRetentionDays: 9})
+	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()), "an unrelated setting must reload")
+
+	// The manager created for the first client runs the stored language.
+	_ = client.ReloadMCPClient(context.Background(), "missing")
+	msg, bifrostErr := client.ExecuteChatMCPTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+		ID: new("call-1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("executeToolCode"), Arguments: `{"code":"return [1, 2].map((x) => x * 3)"}`},
+	})
+	require.Nil(t, bifrostErr)
+	assert.Contains(t, *msg.Content.ContentStr, "Return value: [3,6]")
+
+	// With a manager running, the reload publishes the record once: the tool manager settings that
+	// follow it leave it as it is.
+	save(&configstore.ClientConfig{MCPCodeModeLanguage: "javascript", MCPToolExecutionTimeout: 21, MCPAgentDepth: 4})
+	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()))
+	published := client.CodeModeConfig()
+	assert.Equal(t, 21*time.Second, published.ToolExecutionTimeout)
+	require.NoError(t, client.UpdateToolManagerSettings(9, 99, false, 0, 0))
+	// The settings carry a tool execution timeout of 99s: a record they published would carry it.
+	assert.Equal(t, published, client.CodeModeConfig(), "the tool manager settings published a code mode record")
+
+	starlarkOnly, starlarkClient, saveStarlark := start(t)
+	_ = starlarkClient.ReloadMCPClient(context.Background(), "missing")
+	before := starlarkClient.CodeModeConfig()
+	saveStarlark(&configstore.ClientConfig{MCPCodeModeLanguage: "javascript", MCPToolExecutionTimeout: 77, MCPCodeModeBindingLevel: "tool"})
+	err := starlarkOnly.ReloadClientConfigFromConfigStore(context.Background())
+	require.Error(t, err)
+	assert.True(t, lib.IsSavedNotApplied(err), "a language the build cannot run is saved but not applied: %v", err)
+	after := starlarkClient.CodeModeConfig()
+	assert.Equal(t, schemas.CodeModeLanguageStarlark, after.Language, "the running record stays")
+	assert.Equal(t, before.ToolExecutionTimeout, after.ToolExecutionTimeout, "a refused record changed the running timeout")
+	assert.Equal(t, before.BindingLevel, after.BindingLevel, "a refused record changed the running binding level")
+	assert.Equal(t, "javascript", starlarkOnly.Config.ClientSettings().MCPCodeModeLanguage, "the saved row is kept")
+}
+
 // The routing plugin bounds captured request vectors by the logs' retention;
 // if it stopped satisfying the setter, bootstrap and reload would both skip
 // it without a word.
@@ -4629,5 +4757,41 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 			require.NoError(t, c.repair())
 			require.Equal(t, "second", c.serving(), "the next reload builds the change")
 		})
+	}
+}
+
+// TestReloadClientConfigFromConfigStore_LanguageNeverSetLeavesTheMCPServers pins the reload of a
+// gateway that never sets the code mode language: it runs Starlark, answers without an error and
+// does not sync the MCP servers (whose clients would be told the tool list changed), whatever
+// other setting was saved, as before the language existed.
+func TestReloadClientConfigFromConfigStore_LanguageNeverSetLeavesTheMCPServers(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	handlers.SetLogger(noopTestLogger{})
+	cfg := libtest.Config(t, nil, nil)
+	require.NoError(t, cfg.ConfigStore.UpdateClientConfig(context.Background(), &configstore.ClientConfig{}))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &schemas.MCPClientConfig{ID: "notes-id", Name: "notes",
+		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), PerUserDiscovery: schemas.Ptr(true)}, nil))
+	store := &failingNamesConfigStore{ConfigStore: cfg.ConfigStore}
+	cfg.ConfigStore = store
+	libtest.FromStore(t, cfg)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError), CodeModeEngines: []schemas.CodeModeEngine{quickjs.Engine()},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	mcpHandler, err := handlers.NewMCPServerHandler(context.Background(), cfg, reloadVirtualKeyToolManager{}, nil, nil)
+	require.NoError(t, err)
+	server := &BifrostHTTPServer{Config: cfg, Client: client, MCPServerHandler: mcpHandler}
+
+	// A sync would read the per-user discovery names and fail here.
+	store.fail.Store(true)
+	for _, cc := range []*configstore.ClientConfig{{}, {LogRetentionDays: 9, MCPAgentDepth: 4}, {MCPToolExecutionTimeout: 30}} {
+		require.NoError(t, store.UpdateClientConfig(context.Background(), cc))
+		reads := store.reads.Load()
+		require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()), "a reload without a language must not fail")
+		assert.Equal(t, reads, store.reads.Load(), "a reload without a language change must not sync the MCP servers")
+		assert.Contains(t, []schemas.CodeModeLanguage{"", schemas.CodeModeLanguageStarlark}, client.CodeModeConfig().Language, "a gateway that never sets the language runs Starlark")
 	}
 }

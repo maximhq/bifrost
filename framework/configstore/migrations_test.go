@@ -5142,6 +5142,33 @@ func TestMigrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(t *testing.T) {
 	require.NoError(t, migrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(ctx, db, testMigrationLogger))
 }
 
+// TestMigrationAddClientConfigMCPCodeModeLanguageColumn: up, down, up. Existing rows read
+// "starlark", the only language before the column existed, and the rollback drops the column.
+func TestMigrationAddClientConfigMCPCodeModeLanguageColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "mcp_code_mode_language"))
+	mg := db.Migrator()
+
+	require.NoError(t, migrationAddClientConfigMCPCodeModeLanguageColumn(ctx, db, testMigrationLogger))
+	require.True(t, mg.HasColumn(&tables.TableClientConfig{}, "mcp_code_mode_language"))
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.Equal(t, "starlark", cfg.MCPCodeModeLanguage, "an existing row reads the default language")
+
+	m := mcpCodeModeLanguageColumnMigration(ctx, testMigrationLogger)
+	require.NoError(t, migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{m}).RollbackMigration(m))
+	assert.False(t, mg.HasColumn(&tables.TableClientConfig{}, "mcp_code_mode_language"), "the rollback drops the column")
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", mcpCodeModeLanguageColumnMigrationID).Error)
+	require.NoError(t, migrationAddClientConfigMCPCodeModeLanguageColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, "mcp_code_mode_language"), "the migration runs again after a rollback")
+	require.NoError(t, db.First(&cfg).Error)
+	assert.Equal(t, "starlark", cfg.MCPCodeModeLanguage)
+}
+
 func TestMigrationAddClientConfigBifrostURLAndBifrostMCPColumns(t *testing.T) {
 	db := setupVKTestDBWithoutRotationColumns(t)
 	ctx := context.Background()

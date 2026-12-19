@@ -3521,6 +3521,30 @@ func TestUpdateClientConfig_MCPCodeModeLimitsRoundTrip(t *testing.T) {
 	assert.Nil(t, result.MCPCodeModeLimits, "clearing the limits must persist")
 }
 
+// TestUpdateClientConfig_MCPCodeModeLanguageRoundTrip checks that the code mode language is saved
+// with the client config, read back as written, carried into the MCP config, and changed by a
+// later update.
+func TestUpdateClientConfig_MCPCodeModeLanguageRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	base := func(language string) *ClientConfig {
+		return &ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, MCPCodeModeLanguage: language}
+	}
+	require.NoError(t, store.UpdateClientConfig(ctx, base("javascript")))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "javascript", result.MCPCodeModeLanguage)
+	mcpConfig, err := store.GetMCPConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, mcpConfig.ToolManagerConfig)
+	assert.Equal(t, schemas.CodeModeLanguageJavaScript, mcpConfig.ToolManagerConfig.CodeModeLanguage, "the MCP config built from the store must carry the language")
+
+	require.NoError(t, store.UpdateClientConfig(ctx, base("starlark")))
+	result, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "starlark", result.MCPCodeModeLanguage)
+}
+
 func TestUpdateClientConfig_UsageEstimationTokenizersRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -3613,6 +3637,32 @@ func TestGenerateClientConfigHash_MCPCodeModeLimits(t *testing.T) {
 	withLimits, err := cc.GenerateClientConfigHashWithToolManager(&schemas.MCPToolManagerConfig{MaxAgentDepth: 10, CodeModeLimits: &schemas.MCPCodeModeLimits{MaxToolCalls: 5}})
 	require.NoError(t, err)
 	assert.NotEqual(t, withoutLimits, withLimits, "tool_manager_config.code_mode_limits must take part in the file hash")
+}
+
+// The language takes part in both hashes only when it is not the default, so every config hashed
+// before the field existed keeps its hash.
+func TestGenerateClientConfigHash_MCPCodeModeLanguage(t *testing.T) {
+	hash := func(language string) string {
+		h, err := (&ClientConfig{InitialPoolSize: 100, LogRetentionDays: 30, MCPCodeModeLanguage: language}).GenerateClientConfigHash()
+		require.NoError(t, err)
+		return h
+	}
+	assert.NotEqual(t, hash(""), hash("starlark"), "an explicit starlark in the client section must change the hash, so the file wins over an API write")
+	assert.NotEqual(t, hash(""), hash("javascript"))
+	assert.NotEqual(t, hash("starlark"), hash("javascript"))
+	unset, err := (&ClientConfig{InitialPoolSize: 100, LogRetentionDays: 30}).GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.Equal(t, unset, hash(""), "an omitted language keeps existing hashes")
+
+	cc := &ClientConfig{InitialPoolSize: 100, LogRetentionDays: 30}
+	withTM := func(language schemas.CodeModeLanguage) string {
+		h, err := cc.GenerateClientConfigHashWithToolManager(&schemas.MCPToolManagerConfig{MaxAgentDepth: 10, CodeModeLanguage: language})
+		require.NoError(t, err)
+		return h
+	}
+	assert.NotEqual(t, withTM(""), withTM(schemas.CodeModeLanguageStarlark), "an explicit starlark in the file must change the hash, so the file wins over an API write")
+	assert.NotEqual(t, withTM(""), withTM(schemas.CodeModeLanguageJavaScript), "tool_manager_config.code_mode_language must take part in the file hash")
+	assert.NotEqual(t, withTM(schemas.CodeModeLanguageStarlark), withTM(schemas.CodeModeLanguageJavaScript))
 }
 
 func TestGenerateClientConfigHash_OAuth2ServerConfigPolicyFields(t *testing.T) {

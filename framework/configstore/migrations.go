@@ -641,6 +641,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
 	{IDs: []string{"add_disable_bifrost_user_agent_column"}, run: migrationAddDisableBifrostUserAgentColumn},
 	{IDs: []string{"add_coreweave_forge_key_config_column"}, run: migrationAddCoreWeaveForgeKeyConfigColumn},
+	{IDs: []string{"add_client_config_mcp_code_mode_language_column"}, run: migrationAddClientConfigMCPCodeModeLanguageColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -19305,4 +19306,34 @@ func migrationAddCoreWeaveForgeKeyConfigColumn(ctx context.Context, db *gorm.DB,
 		return fmt.Errorf("error while running coreweave forge key config column migration: %w", err)
 	}
 	return nil
+}
+
+// migrationAddClientConfigMCPCodeModeLanguageColumn adds the language code mode scripts are written
+// in. Existing rows read the column's default, "starlark", the only language before it existed.
+func migrationAddClientConfigMCPCodeModeLanguageColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	logger.Info("[configstore] starting migration %s", mcpCodeModeLanguageColumnMigrationID)
+	defer logger.Info("[configstore] finished migration %s", mcpCodeModeLanguageColumnMigrationID)
+	return RunSingleMigration(ctx, nil, db, logger, mcpCodeModeLanguageColumnMigration(ctx, logger))
+}
+
+// mcpCodeModeLanguageColumnMigrationID names migrationAddClientConfigMCPCodeModeLanguageColumn.
+const mcpCodeModeLanguageColumnMigrationID = "add_client_config_mcp_code_mode_language_column"
+
+// mcpCodeModeLanguageColumnMigration is the migration that adds, and on rollback drops, the
+// config_client mcp_code_mode_language column.
+func mcpCodeModeLanguageColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: mcpCodeModeLanguageColumnMigrationID,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "mcp_code_mode_language")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column code mode runs Starlark, as before.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "mcp_code_mode_language")
+		},
+	}
 }

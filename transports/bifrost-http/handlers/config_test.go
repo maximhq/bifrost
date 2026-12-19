@@ -2011,6 +2011,95 @@ func TestUpdateConfig_MCPCodeModeLimits(t *testing.T) {
 	assert.Equal(t, &schemas.MCPCodeModeLimits{}, recorder.limits, "the reset must be hot-reloaded")
 }
 
+// languageApplier re-reads the client settings record like the server's reload, then applies the
+// code mode language it holds, refusing the ones in refuse as a build without their engine does.
+type languageApplier struct {
+	stubConfigManager
+	refuse  map[string]bool
+	applied string
+	calls   int
+}
+
+// ReloadClientConfigFromConfigStore reloads the settings and answers saved-not-applied for a
+// language the build refuses, recording the language it applied otherwise.
+func (r *languageApplier) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...); err != nil {
+		return err
+	}
+	r.calls++
+	language := r.config.ClientSettings().MCPCodeModeLanguage
+	if r.refuse[language] {
+		return lib.NotApplied(livestore.KindClientSettings, livestore.SettingsID, fmt.Errorf("%s code mode is not available in this build", language))
+	}
+	r.applied = language
+	return nil
+}
+
+// TestUpdateConfig_MCPCodeModeLanguage checks that the config route validates, saves and applies the
+// code mode language, and answers 400 for an unknown or empty one.
+func TestUpdateConfig_MCPCodeModeLanguage(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	cfg.MCPConfig = &schemas.MCPConfig{}
+	applier := &languageApplier{stubConfigManager: stubConfigManager{config: cfg}, refuse: map[string]bool{}}
+	h := &ConfigHandler{store: cfg, manager: applier}
+	save := func(t *testing.T, field string) *fasthttp.RequestCtx {
+		t.Helper()
+		body := `{"client_config":{"log_retention_days":7` + field + `}}`
+		ctx := putConfigCtx(body)
+		h.updateConfig(ctx)
+		return ctx
+	}
+	persisted := func(t *testing.T) string {
+		t.Helper()
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return stored.MCPCodeModeLanguage
+	}
+
+	ctx := save(t, `,"mcp_code_mode_language":"javascript"`)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, "javascript", persisted(t))
+	assert.Equal(t, "javascript", applier.applied, "the language must be applied from the stored row")
+
+	ctx = save(t, "")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, "javascript", persisted(t), "an update that omits the language must keep it")
+
+	// The decoder matches the key without regard to case, and the last of duplicate keys wins: a
+	// value the write would store under any spelling is checked.
+	for _, invalid := range []string{`,"mcp_code_mode_language":"python"`, `,"mcp_code_mode_language":"JavaScript"`, `,"mcp_code_mode_language":"lua"`,
+		`,"mcp_code_mode_language":""`, `,"mcp_code_mode_language":null`, `,"MCP_Code_Mode_Language":"lua"`, `,"Mcp_Code_Mode_Language":""`,
+		`,"mcp_code_mode_language":"starlark","MCP_CODE_MODE_LANGUAGE":"lua"`,
+		`,"mcp_code_mode_language":"starlark","mcp_code_mode_language":null`, `,"mcp_code_mode_language":"starlark","MCP_Code_Mode_Language":null`,
+		`,"mcp_code_mode_language":"starlark","mcp_code_mode_language":"javascript"`} {
+		calls := applier.calls
+		ctx = save(t, invalid)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%s: %s", invalid, ctx.Response.Body())
+		assert.Contains(t, string(ctx.Response.Body()), "mcp_code_mode_language must be 'starlark' or 'javascript'")
+		assert.Equal(t, "javascript", persisted(t), "a refused language %s must not persist", invalid)
+		assert.Equal(t, calls, applier.calls, "a refused save must not reload")
+	}
+
+	// A language the build cannot apply is still saved: the row stays, and the route says it is
+	// saved but not applied.
+	applier.refuse["starlark"] = true
+	ctx = save(t, `,"mcp_code_mode_language":"starlark"`)
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Contains(t, string(ctx.Response.Body()), SavedNotAppliedCode)
+	assert.Equal(t, "starlark", persisted(t), "a failed apply must keep the saved row")
+	assert.Equal(t, "javascript", applier.applied, "the runtime keeps the language it had")
+	delete(applier.refuse, "starlark")
+
+	// No restart is ever asked for.
+	restart, err := store.GetRestartRequiredConfig(bgCtx())
+	require.NoError(t, err)
+	if restart != nil {
+		assert.NotContains(t, restart.Reason, "language")
+	}
+}
+
 // TestGetConfigSkillsMarketplaceURL exposes the live resolved URL used by marketplace serving.
 func TestGetConfigSkillsMarketplaceURL(t *testing.T) {
 	t.Setenv("BIFROST_TEST_SKILLS_URL", "https://skills.example/prefix/")
