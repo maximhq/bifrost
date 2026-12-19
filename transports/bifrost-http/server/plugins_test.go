@@ -7,7 +7,6 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -23,7 +22,11 @@ func TestTelemetryPluginTakesVirtualKeyLabelsFromStoredConfig(t *testing.T) {
 	if logger == nil {
 		SetLogger(bifrost.NewNoOpLogger())
 	}
-	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	// The key is live, as the hook's guard only keeps the label of a key the store holds.
+	server, _ := governedServer(t)
+	storeTestVirtualKey(t, server, "vk-1", "key-1", "sk-bf-key-1")
+	require.NoError(t, server.ReloadVirtualKey(context.Background(), "vk-1"))
+	config := server.Config
 	for _, tc := range []struct {
 		stored map[string]any
 		want   bool
