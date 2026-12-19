@@ -133,7 +133,7 @@ export class GovernancePage extends BasePage {
     }
 
     if (config.rateLimit?.tokenMaxLimit !== undefined) {
-      await this.teamDialog.locator('#tokenMaxLimit').fill(String(config.rateLimit.tokenMaxLimit))
+      await this.teamDialog.getByTestId('team-token-max-limit-input').fill(String(config.rateLimit.tokenMaxLimit))
     }
 
     if (config.excludeCachedReadTokens !== undefined) {

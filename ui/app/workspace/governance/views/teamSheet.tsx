@@ -542,6 +542,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 						{/* Rate Limit Configuration - Token Limits */}
 						<NumberAndSelect
 							id="tokenMaxLimit"
+							dataTestId="team-token-max-limit-input"
 							label={t("sheet.maximumTokens")}
 							value={formData.tokenMaxLimit}
 							selectValue={formData.tokenResetDuration}
