@@ -25,7 +25,7 @@ type TableMCPPerUserHeaderFlow struct {
 	ID           string                       `gorm:"type:varchar(255);primaryKey" json:"id"`                            // Flow UUID
 	MCPClientID  string                       `gorm:"type:varchar(255);not null;index" json:"mcp_client_id"`             // Which MCP server this submission is for
 	TargetKind   schemas.CredentialTargetKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"target_kind"` // Kind of target the submission is for
-	TargetID     string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`                                // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
+	TargetID     string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`            // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
 	SessionID    string                       `gorm:"type:varchar(255);index" json:"session_id,omitempty"`               // Session-mode identity: client-asserted x-bf-mcp-session-id. Empty for vk/user mode rows.
 	VirtualKeyID *string                      `gorm:"type:varchar(255);index" json:"virtual_key_id"`                     // VK identity (vk-mode rows)
 	UserID       *string                      `gorm:"type:varchar(255);index" json:"user_id"`                            // User identity (user-mode rows)
@@ -88,7 +88,7 @@ type TableMCPPerUserHeaderCredential struct {
 	UserID           *string                      `gorm:"type:varchar(255);index" json:"user_id"`                            // User identity (user-mode rows)
 	MCPClientID      string                       `gorm:"type:varchar(255);not null;index" json:"mcp_client_id"`             // Which MCP server
 	TargetKind       schemas.CredentialTargetKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"target_kind"` // Kind of target the values are for
-	TargetID         string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`                                // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
+	TargetID         string                       `gorm:"type:varchar(255);not null;default:''" json:"target_id"`            // The target's ID; for mcp_client rows the same as MCPClientID, which non-MCP rows leave empty
 	AuthMode         string                       `gorm:"type:varchar(20);not null" json:"auth_mode"`                        // 'user' | 'vk' | 'session' | 'admin' — which identity column keys this row; 'admin' has none, keyed by mcp_client_id alone
 	Status           string                       `gorm:"type:varchar(20);not null;default:'active'" json:"status"`          // 'active' | 'orphaned' | 'needs_update'
 	HeadersJSON      string                       `gorm:"type:text;not null" json:"-"`                                       // Encrypted JSON map[string]string of user-supplied header values
