@@ -37,10 +37,13 @@ lockedmap	core/network	HTTPClientFactory.liveFasthttp	core: OSS core cannot impo
 lockedmap	core/network	HTTPClientFactory.liveHTTP	core: OSS core cannot import livestore
 lockedmap	core/providers/anthropic	anthropicStreamDeltaPromptUsageLedger.absent	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/anthropic	anthropicStreamDeltaPromptUsageLedgers	core: OSS core cannot import livestore
+pkgsyncmap	core/providers/anthropic	signatureRuns	inflight: held trailing-signature run of one Responses stream, deleted on its terminal event or by the converter state's cleanup
 syncmap	core/providers/azure	AzureProvider.credentials	core: OSS core cannot import livestore
 lockedmap	core/providers/bedrock	bedrockInvokeStreamState.openedBlocks	core: OSS core cannot import livestore
 lockedmap	core/providers/bedrock	signingKeyCache.cache	core: OSS core cannot import livestore
 syncmap	core/providers/databricks	DatabricksProvider.responsesUnsupported	core: OSS core cannot import livestore
+syncmap	core/providers/databricks	DatabricksProvider.geminiUnsupported	core: OSS core cannot import livestore
+syncmap	core/providers/databricks	DatabricksProvider.messagesUnsupported	core: OSS core cannot import livestore
 lockedmap	core/providers/elevenlabs	speechSession.headers	core: OSS core cannot import livestore
 syncmap	core/providers/huggingface	HuggingFaceProvider.modelProviderMappingCache	core: OSS core cannot import livestore
 lockedmap	core/providers/utils	chatCustomToolStreamRestorer.calls	core: OSS core cannot import livestore; one streamed response's working state
@@ -75,6 +78,10 @@ syncmap	framework/logstore	ClickHouseLogStore.retentionCutoffs	backend: the log 
 lockedmap	framework/logstore	LogsCleaner.batchSizes	decided: kept as a map; per-table batch size after a statement timeout shrank it, a handful of entries; logstore cannot hold a live-store table, since framework/livestore imports framework/logstore
 pkgsyncmap	framework/logstore	chSchemaCache	handle: GORM schema parses of the log tables, built from code
 pkgsyncmap	framework/logstore	pgTextFieldCache	handle: text columns of GORM schemas, built from code
+lockedmap	framework/logstore	HybridLogStore.excludedPayloadFields	config: payload fields kept in the database, built once from the object storage config and only read
+lockedmap	framework/logstore	HybridLogStore.excludedRequestTypes	config: request types never offloaded, built once from the object storage config and only read
+lockedmap	framework/logstore	HybridLogStore.peers	config: other nodes' object stores, built once from object_storage_peers and only read
+lockedmap	framework/logstore	HybridLogStore.unconfirmed	backend: the log store's own bookkeeping of ids from failed batch inserts, capped at 100k; logstore cannot hold a live-store table, since framework/livestore imports framework/logstore
 lockedmap	framework/mcpdiscovery	SharedStore.writes	inflight: shared discovery writes in flight, by client
 pkgsyncmap	framework/modelcatalog	aliasNameIndexes	decided: kept as a map; one alias-name set per provider, rebuilt when the provider's keys slice changes; MayBeKeyAlias is a package function its callers reach with an optional catalog, so no live store is in reach
 pkgsyncmap	framework/modelcatalog/datasheet	peakHoursLocations	handle: parsed time zones
@@ -114,6 +121,8 @@ syncmap	framework/tracing	TraceStore.deferredSpans	inflight: traces and spans be
 syncmap	framework/tracing	TraceStore.traces	inflight: traces and spans being built
 syncmap	framework/tracing	Tracer.deferredCompletions	inflight: traces and spans being built
 syncmap	framework/tracing	Tracer.flushHolds	inflight: traces and spans being built
+lockedmap	framework/usageticket	Book.frozen	inflight: ids of the counter batch a sync is committing, nil once it thaws
+lockedmap	framework/usageticket	Book.tickets	inflight: tickets of requests charging counters, released when each request ends
 lockedmap	framework/vectorstore	ChromemStore.namespaceDimensions	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	ChromemStore.snapshots	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	PgVectorStore.namespaces	backend: the vector store backends' own bookkeeping
@@ -189,6 +198,8 @@ lockedmap	transports/bifrost-http/handlers	skillsGitRepoCache.entries	handle: re
 lockedmap	transports/bifrost-http/handlers	webrtcRelayRegistry.relays	handle: open WebRTC relays
 pkgsyncmap	transports/bifrost-http/handlers	wildcardRegexpCache	handle: compiled origin patterns
 pkgsyncmap	transports/bifrost-http/integrations	genAIInteractionsStreams	inflight: per-request GenAI interactions stream state, removed when the stream ends
+pkgsyncmap	transports/bifrost-http/integrations	genAIStreams	inflight: per-request generateContent stream state, removed when the stream ends
+lockedmap	transports/bifrost-http/integrations	safeguardLog.outcomes	inflight: safeguard outcomes of one request's log, dropped with the request
 atomicmaps	transports/bifrost-http/lib	Config.ConfigMarshallers	decided: derived plugin marshaller index, rebuilt on plugin change
 atomicmaps	transports/bifrost-http/lib	Config.headerMatcher	decided: compiled header matcher, a memo once client config is a store singleton
 lockedmap	transports/bifrost-http/lib	Config.pluginOrderMap	decided: plugin ordering metadata, kept as a map
