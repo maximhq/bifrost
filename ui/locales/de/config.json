@@ -1444,11 +1444,11 @@
 		"addSheet": {
 			"toastAdded": "Relay erfolgreich hinzugefügt",
 			"toastFailed": "Relay konnte nicht hinzugefügt werden",
-			"title": "Relay hinzufügen",
-			"nameLabel": "Name (Erforderlich)",
-			"nameInfo": "Aufrufer verwenden /relay/<name>. Der Name kann später nicht geändert werden."
+			"title": "Relay hinzufügen"
 		},
 		"fields": {
+			"nameLabel": "Name (Erforderlich)",
+			"nameInfo": "Aufrufer verwenden /relay/<name>/. Eine Umbenennung des Relays ändert diese Adresse, und Aufrufer müssen die neue verwenden.",
 			"baseUrlLabel": "Basis-URL (Erforderlich)",
 			"baseUrlInfo": "Jede Anfrage ist an diesen Origin und Pfad gebunden; Aufrufer können keinen anderen Host erreichen.",
 			"method": "Methode"
@@ -1746,6 +1746,7 @@
 			"anyPathLabel": "Relay Any Path",
 			"anyPathInfo": "Leitet Anfragen weiter, die auf keine Route passen, statt sie mit 404 abzulehnen. POSTs ohne Route verwenden die Relay-Preise.",
 			"anyPathWarning": "Jeder Pfad auf dem Upstream ist mit den Anmeldedaten dieses Relays erreichbar. Bevorzuge das Auflisten von Routen.",
+			"renameWarning": "Beim Speichern ändert sich die Adresse dieses Relays zu /relay/{{name}}/. Aufrufer müssen die neue Adresse verwenden; /relay/{{previous}}/ funktioniert dann nicht mehr.",
 			"pricingTitle": "Preise",
 			"pricingInfo": "Der Standardpreis eines gezählten Aufrufs. Routen können jedes Feld überschreiben. Die Kosten werden den Budgets des virtuellen Schlüssels, des Teams und des Kunden des Aufrufers belastet.",
 			"streamingTitle": "Streaming",

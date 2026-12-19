@@ -10,7 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { getErrorMessage, useGetCoreConfigQuery, useUpdateRelayMutation } from "@/lib/store";
-import type { Relay } from "@/lib/types/relays";
+import type { SavedRelay } from "@/lib/types/relays";
 import { relayFormSchema, type RelayFormValues } from "@/lib/types/schemas";
 import { cn } from "@/lib/utils";
 import { toRelayConfig, toRelayForm } from "@/lib/utils/relayForm";
@@ -77,7 +77,7 @@ function SwitchField({
 }
 
 /** The endpoint's configuration, in the same tabbed sheet shape as a provider's configuration. */
-export function EndpointConfigSheet({ show, onCancel, endpoint }: { show: boolean; onCancel: () => void; endpoint: Relay }) {
+export function EndpointConfigSheet({ show, onCancel, endpoint }: { show: boolean; onCancel: () => void; endpoint: SavedRelay }) {
 	const { t } = useTranslation("config");
 	const tabLabels = {
 		general: t("relays.endpointConfig.tabs.general"),
@@ -104,6 +104,9 @@ export function EndpointConfigSheet({ show, onCancel, endpoint }: { show: boolea
 	const globalProxy = coreConfig?.proxy_config;
 	const inheritsGlobalProxy = !!globalProxy?.enabled && !!globalProxy.enable_for_inference && !!globalProxy.url?.trim();
 	const skipRouteCheck = form.watch("skip_route_check");
+	// A new name moves the relay to /relay/<new name>/, so the sheet says so before it is saved.
+	const editedName = form.watch("name")?.trim();
+	const renamedTo = editedName && editedName !== endpoint.name ? editedName : undefined;
 
 	// Every open starts from the latest endpoint, so edits abandoned on close (or routes changed
 	// since) are never saved back. A refetch while the sheet stays open does not overwrite unsaved edits.
@@ -116,7 +119,7 @@ export function EndpointConfigSheet({ show, onCancel, endpoint }: { show: boolea
 
 	const onSubmit = async (values: RelayFormValues) => {
 		try {
-			const saved = await updateEndpoint({ name: endpoint.name, data: toRelayConfig(values) }).unwrap();
+			const saved = await updateEndpoint({ id: endpoint.id, data: toRelayConfig(values) }).unwrap();
 			form.reset(toRelayForm(saved));
 			toast.success(t("relays.endpointConfig.toastUpdated"));
 		} catch (e) {
@@ -172,6 +175,27 @@ export function EndpointConfigSheet({ show, onCancel, endpoint }: { show: boolea
 									</div>
 
 									<TabsContent value="general" className="space-y-6 px-4 md:px-6">
+										<FormField
+											control={form.control}
+											name="name"
+											render={({ field }) => (
+												<FormItem>
+													<InfoLabel label={t("relays.fields.nameLabel")} info={t("relays.fields.nameInfo")} />
+													<FormControl>
+														<Input placeholder="tavily" disabled={!canUpdate} data-testid="relay-config-name" {...field} />
+													</FormControl>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+										{renamedTo && (
+											<Alert variant="warning" data-testid="relay-rename-warning">
+												<AlertTriangle className="h-4 w-4" />
+												<AlertDescription>
+													{t("relays.endpointConfig.renameWarning", { name: renamedTo, previous: endpoint.name })}
+												</AlertDescription>
+											</Alert>
+										)}
 										<FormField
 											control={form.control}
 											name="base_url"

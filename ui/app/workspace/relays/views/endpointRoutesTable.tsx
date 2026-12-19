@@ -20,7 +20,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { getErrorMessage, useUpdateRelayMutation } from "@/lib/store";
-import type { Relay } from "@/lib/types/relays";
+import type { SavedRelay } from "@/lib/types/relays";
 import { cn } from "@/lib/utils";
 import type { OpenAPIImport } from "@/lib/utils/openapiImport";
 import {
@@ -90,7 +90,7 @@ function RouteActionsMenu({
 // The route's own enforced body fields, by path; hovering the chip lists them.
 const forcedFields = (route: RouteForm) => (route.body_overrides ?? []).map((o) => o.name).filter(Boolean);
 
-export function EndpointRoutesTable({ endpoint }: { endpoint: Relay }) {
+export function EndpointRoutesTable({ endpoint }: { endpoint: SavedRelay }) {
 	const { t } = useTranslation("config");
 	const canUpdate = useRbac(RbacResource.Relays, RbacOperation.Update);
 	const [updateEndpoint, { isLoading: saving }] = useUpdateRelayMutation();
@@ -114,7 +114,7 @@ export function EndpointRoutesTable({ endpoint }: { endpoint: Relay }) {
 
 	const save = async (next: RouteForm[], success: string) => {
 		try {
-			await updateEndpoint({ name: endpoint.name, data: withRoutes(endpoint, next) }).unwrap();
+			await updateEndpoint({ id: endpoint.id, data: withRoutes(endpoint, next) }).unwrap();
 			toast.success(success);
 			return true;
 		} catch (e) {

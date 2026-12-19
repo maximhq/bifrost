@@ -27,7 +27,8 @@ import (
 // endpoint route started, captured at start so an endpoint config edited later does not change
 // how a job already running is settled. It rides on the job row's params column as JSON.
 type JobSnapshot struct {
-	RouteID            string                    `json:"route_id,omitempty"` // the start route, so a status check is authorised against the route that started the job
+	RouteID            string                    `json:"route_id,omitempty"`   // the start route, so a status check is authorised against the route that started the job
+	RelayName          string                    `json:"relay_name,omitempty"` // the relay's name when the job started, which names its settlement when neither a poll nor the start call's row can
 	Job                schemas.RelayJobConfig    `json:"job"`
 	Usage              *schemas.RelayUsageConfig `json:"usage,omitempty"`                // the mapping the terminal poll response is priced with, fully merged
 	IgnoreUpstreamCost bool                      `json:"ignore_upstream_cost,omitempty"` // the endpoint's ignore_upstream_cost at start
@@ -227,13 +228,14 @@ func mergeUsageConfig(base, override *schemas.RelayUsageConfig) *schemas.RelayUs
 }
 
 // jobSnapshotFor builds the snapshot a route's job block is settled with: the job block, the
-// mapping merged endpoint → route → job, and the endpoint's cost policy.
+// mapping merged endpoint → route → job, the endpoint's cost policy and the relay's name.
 func jobSnapshotFor(cfg *schemas.RelayConfig, route schemas.RelayRouteConfig, ignoreUpstreamCost bool) (string, error) {
 	if route.Job == nil {
 		return "", nil
 	}
 	snap := JobSnapshot{
 		RouteID:            route.ID,
+		RelayName:          cfg.Name,
 		Job:                *route.Job,
 		Usage:              mergeUsageConfig(mergeUsageConfig(cfg.Usage, route.Usage), route.Job.Usage),
 		IgnoreUpstreamCost: ignoreUpstreamCost,

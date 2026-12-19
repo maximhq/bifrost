@@ -1,6 +1,6 @@
 // Relay harness cases: streamed relay replies.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, mint } from "../lib/relay-harness.mjs";
 
 export const streaming = folder("Streaming: auto, never and always-stream paths, size-priced streams, idle timeout and heartbeats",
   "A run-scoped relay under /v1/program priced at a $0.001 fee plus usage.n x $0.01, with timeout_seconds 3 and stream_idle_timeout_in_seconds 2, streaming.paths [/always/**], and routes left on Auto, set to stream: false, and forced to stream with body_bytes or body_chars pricing. The fixture's events and chunks options write SSE events or plain chunks with pauses. The caller cannot choose streaming (Accept or a stream flag change nothing); a stream is billed when it ends from the last event carrying usage, or by the bytes or characters forwarded; a plain stream is passed through unread; an SSE stream gets comment heartbeats while the upstream is quiet and is cut when it stays quiet past the idle timeout.", [
@@ -70,6 +70,7 @@ export const streaming = folder("Streaming: auto, never and always-stream paths,
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
+      keepRelayId("relayGapStreamId"),
     ],
   }),
   item({
@@ -291,7 +292,7 @@ export const streaming = folder("Streaming: auto, never and always-stream paths,
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped streaming relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapStream}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapStreamId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [

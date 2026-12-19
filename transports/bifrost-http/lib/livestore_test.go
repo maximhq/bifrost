@@ -630,29 +630,30 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 
 // TestBaseAccountServesRelaysFromTheLiveStore checks that the account serves the relays the live
 // store holds, not the config store: a stored row the live store does not hold yet is neither
-// listed nor found, and once it is refreshed in, the account lists it and returns the record's
+// listed nor found, and once it is refreshed in, the account lists it by its ID and returns the record's
 // value itself, not a copy.
 func TestBaseAccountServesRelaysFromTheLiveStore(t *testing.T) {
 	ctx := context.Background()
 	c := providerStore(t, nil, nil)
-	require.NoError(t, c.ConfigStore.CreateRelay(ctx, &schemas.RelayConfig{
+	search := &schemas.RelayConfig{
 		Name: "search", BaseURL: "https://search.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-search")},
-	}, ""))
+	}
+	require.NoError(t, c.ConfigStore.CreateRelay(ctx, search, ""))
 	account := NewBaseAccount(c)
 	names, err := account.GetConfiguredRelays()
 	require.NoError(t, err)
 	require.Empty(t, names, "a row the live store does not hold is not listed")
-	_, err = account.GetConfigForRelay("search")
+	_, err = account.GetConfigForRelay(search.ID)
 	require.ErrorIs(t, err, ErrNotFound, "nor served")
 
-	require.NoError(t, c.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindRelay, ID: "search"}}))
-	names, err = account.GetConfiguredRelays()
+	require.NoError(t, c.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindRelay, ID: search.ID}}))
+	ids, err := account.GetConfiguredRelays()
 	require.NoError(t, err)
-	require.Equal(t, []string{"search"}, names)
-	served, err := account.GetConfigForRelay("search")
+	require.Equal(t, []string{search.ID}, ids, "the account lists each relay by its ID")
+	served, err := account.GetConfigForRelay(search.ID)
 	require.NoError(t, err)
-	record, ok := c.LiveStore.Collections.Relays.Get("search")
+	record, ok := c.LiveStore.Collections.Relays.GetBy(registry.RelayByName, "search")
 	require.True(t, ok)
 	require.Same(t, &record.Config, served, "the account returns the record's value, not a copy")
 }

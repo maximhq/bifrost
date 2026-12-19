@@ -219,6 +219,7 @@ test.describe('Base path: self URLs', () => {
       data: { name, base_url: 'https://api.example.com', auth: { type: 'bearer' }, credential: { value: { value: 'sk-e2e' } } },
     })
     expect(created.status(), await created.text()).toBe(201)
+    const relayId = (await created.json()).id
     try {
       await context.grantPermissions(['clipboard-read', 'clipboard-write'])
       await page.goto(`${basePath}/workspace/relays`)
@@ -227,7 +228,7 @@ test.describe('Base path: self URLs', () => {
       await page.getByTestId('relay-copy-path').click()
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(`${basePath}/relay/${name}`)
     } finally {
-      await request.delete(`${basePath}/api/relays/${name}`)
+      await request.delete(`${basePath}/api/relays/${relayId}`)
     }
   })
 

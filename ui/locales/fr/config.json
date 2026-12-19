@@ -1444,11 +1444,11 @@
 		"addSheet": {
 			"toastAdded": "Relais ajouté avec succès",
 			"toastFailed": "Échec de l’ajout du relais",
-			"title": "Ajouter un relais",
-			"nameLabel": "Nom (obligatoire)",
-			"nameInfo": "Les appelants utilisent /relay/<name>. Il ne peut pas être modifié par la suite."
+			"title": "Ajouter un relais"
 		},
 		"fields": {
+			"nameLabel": "Nom (obligatoire)",
+			"nameInfo": "Les appelants utilisent /relay/<name>/. Renommer le relais change cette adresse, et les appelants doivent utiliser la nouvelle.",
 			"baseUrlLabel": "URL de base (obligatoire)",
 			"baseUrlInfo": "Chaque requête est liée à cette origine et à ce chemin ; les appelants ne peuvent pas atteindre un autre hôte.",
 			"method": "Méthode"
@@ -1746,6 +1746,7 @@
 			"anyPathLabel": "Relayer tout chemin",
 			"anyPathInfo": "Relaie les requêtes qui ne correspondent à aucune route au lieu de les refuser avec une erreur 404. Les POST sans route utilisent la tarification du relais.",
 			"anyPathWarning": "Tous les chemins de l’amont sont accessibles avec l’identifiant de ce relais. Préférez lister les routes.",
+			"renameWarning": "L’enregistrement change l’adresse de ce relais en /relay/{{name}}/. Les appelants doivent utiliser la nouvelle adresse ; /relay/{{previous}}/ cesse de fonctionner.",
 			"pricingTitle": "Tarification",
 			"pricingInfo": "Le prix par défaut d’un appel comptabilisé. Les routes peuvent remplacer chaque champ. Le coût est imputé aux budgets de la clé virtuelle, de l’équipe et du client de l’appelant.",
 			"streamingTitle": "Streaming",

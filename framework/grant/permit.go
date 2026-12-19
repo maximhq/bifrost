@@ -106,7 +106,7 @@ func WithRelayPermits(permits []schemas.RelayPermit) PermitOption {
 	return func(p *Permit) {
 		p.relayPermits = make([]schemas.RelayPermit, len(permits))
 		for i, rp := range permits {
-			p.relayPermits[i] = schemas.RelayPermit{Relay: rp.Relay, Routes: slices.Clone(rp.Routes)}
+			p.relayPermits[i] = schemas.RelayPermit{RelayID: rp.RelayID, Routes: slices.Clone(rp.Routes)}
 		}
 	}
 }
@@ -263,7 +263,7 @@ func (p *Permit) RelayPermits() []schemas.RelayPermit {
 	}
 	out := make([]schemas.RelayPermit, len(p.relayPermits))
 	for i, rp := range p.relayPermits {
-		out[i] = schemas.RelayPermit{Relay: rp.Relay, Routes: slices.Clone(rp.Routes)}
+		out[i] = schemas.RelayPermit{RelayID: rp.RelayID, Routes: slices.Clone(rp.Routes)}
 	}
 	return out
 }
@@ -309,11 +309,11 @@ func allowsAgent(p schemas.Permit, agentName string) bool {
 	return !isNilPermit(p) && slices.Contains(p.AgentPermits(), agentName)
 }
 
-// allowsRelay reports whether the permit allows routeID on this relay. There is no allow-all
+// allowsRelay reports whether the permit allows routeID on the relay with ID relayID. There is no allow-all
 // across relays, as there is none for agents: a holder reaches exactly the relays it is granted.
 // Within a relay, ["*"] allows every route (and calls no route matched), and a list allows only
 // those route IDs. The first permit entry for the relay decides, as for MCP clients.
-func allowsRelay(p schemas.Permit, endpointName, routeID string) bool {
+func allowsRelay(p schemas.Permit, relayID, routeID string) bool {
 	if isNilPermit(p) {
 		return false
 	}
@@ -325,7 +325,7 @@ func allowsRelay(p schemas.Permit, endpointName, routeID string) bool {
 		rps = p.RelayPermits()
 	}
 	for i := range rps {
-		if rps[i].Relay == endpointName {
+		if rps[i].RelayID == relayID {
 			return rps[i].AllowsRoute(routeID)
 		}
 	}

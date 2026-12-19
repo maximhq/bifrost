@@ -15,33 +15,41 @@ import (
 	"gorm.io/gorm"
 )
 
-// Relay is one saved relay, keyed by its name, as its row stores it: where it sends calls, how it
-// authenticates and what it charges, with its secrets decrypted. Records are shared: readers never
+// Relay is one saved relay, keyed by its ID, as its row stores it: where it sends calls, how it
+// authenticates and what it charges, with its secrets decrypted. Its name, which the gateway serves
+// it under and a rename changes, is a unique index (RelayByName). Records are shared: readers never
 // change them. A relay stored in a form this version cannot read (a secret that does not decrypt, a
 // config, header or route that does not decode) fails every read of it with
 // configstore.ErrConfigUnreadable naming it: the boot load and a refresh of the whole kind fail, and
-// a refresh of it by name fails and keeps its record.
+// a refresh of it by ID fails and keeps its record.
 type Relay struct {
 	Config schemas.RelayConfig
 }
 
-// RelayName is a relay record's primary key: the relay's name, which never changes.
+// RelayByName is the unique index of relays by name, the segment the gateway serves a relay under.
+const RelayByName = "name"
+
+// RelayID is a relay record's primary key: the relay's ID, which a relay created again under a
+// deleted relay's name does not share.
+func RelayID(r *Relay) string { return r.Config.ID }
+
+// RelayName is a relay record's key in RelayByName.
 func RelayName(r *Relay) string { return r.Config.Name }
 
-// RelaysPage reads up to limit relays named after the cursor, in name order, and returns the next
-// cursor, "" after the last page. A relay this version cannot read fails the read.
+// RelaysPage reads up to limit relays whose ID sorts after the cursor, in ID order, and returns the
+// next cursor, "" after the last page. A relay this version cannot read fails the read.
 func RelaysPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*Relay, string, error) {
-	recs, err := readRelays(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where("name > ?", after).Order("name").Limit(limit) })
+	recs, err := readRelays(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where("id > ?", after).Order("id").Limit(limit) })
 	if err != nil || len(recs) < limit {
 		return recs, "", err
 	}
-	return recs, recs[len(recs)-1].Config.Name, nil
+	return recs, recs[len(recs)-1].Config.ID, nil
 }
 
-// RelaysByName reads the named relays; a name with no row is left out, and a relay this version
-// cannot read fails the read, as reading it from the config store does.
-func RelaysByName(ctx context.Context, db *gorm.DB, names []string) ([]*Relay, error) {
-	return readRelays(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "name", names)) })
+// RelaysByID reads the relays with these IDs; an ID with no row is left out, and a relay this
+// version cannot read fails the read, as reading it from the config store does.
+func RelaysByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Relay, error) {
+	return readRelays(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
 // readRelays reads the relays where selects, with their routes, building each record as the config
@@ -57,18 +65,20 @@ func readRelays(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB)
 	if len(rows) == 0 {
 		return nil, nil
 	}
-	names := make([]string, len(rows))
+	ids := make([]string, len(rows))
+	names := make(map[string]string, len(rows))
 	for i := range rows {
-		names[i] = rows[i].Name
+		ids[i] = rows[i].ID
+		names[rows[i].ID] = rows[i].Name
 	}
-	routes, err := relayRoutesOf(ctx, db, names)
+	routes, err := relayRoutesOf(ctx, db, ids, names)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]*Relay, 0, len(rows))
 	for i := range rows {
 		row := &rows[i]
-		row.Routes = routes[row.Name]
+		row.Routes = routes[row.ID]
 		err := row.AfterFind(nil)
 		var cfg *schemas.RelayConfig
 		if err == nil {
@@ -82,19 +92,19 @@ func readRelays(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB)
 	return out, nil
 }
 
-// relayRoutesOf reads the routes of the named relays, as the config store's reads do. A route row
-// that does not decode fails the read of every route it is read with, so the routes are then read
-// relay by relay to name the relay whose routes do not decode; any other failure fails the read with
-// its own error.
-func relayRoutesOf(ctx context.Context, db *gorm.DB, names []string) (map[string][]tables.TableRelayRoute, error) {
-	routes, err := configstore.LoadRelayRoutes(db.WithContext(ctx), names)
+// relayRoutesOf reads the routes of the relays with these IDs, by relay ID, as the config store's
+// reads do; names gives each relay's name by ID. A route row that does not decode fails the read of
+// every route it is read with, so the routes are then read relay by relay to name the relay whose
+// routes do not decode; any other failure fails the read with its own error.
+func relayRoutesOf(ctx context.Context, db *gorm.DB, ids []string, names map[string]string) (map[string][]tables.TableRelayRoute, error) {
+	routes, err := configstore.LoadRelayRoutes(db.WithContext(ctx), ids)
 	if err == nil || !isDecodeError(err) {
 		return routes, err
 	}
-	for _, name := range names {
-		if _, err := configstore.LoadRelayRoutes(db.WithContext(ctx), []string{name}); err != nil {
+	for _, id := range ids {
+		if _, err := configstore.LoadRelayRoutes(db.WithContext(ctx), []string{id}); err != nil {
 			if isDecodeError(err) {
-				return nil, unreadableRelay(name, err)
+				return nil, unreadableRelay(names[id], err)
 			}
 			return nil, err
 		}
@@ -116,23 +126,23 @@ func isDecodeError(err error) bool {
 	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
 }
 
-// RelayRoute is one route of a saved relay, as its config_relay_routes row names it: the relay it
-// belongs to and its ID. The relay's record holds the route itself (Relay.Config.Routes); this record
+// RelayRoute is one route of a saved relay, as its config_relay_routes row names it: the ID of the
+// relay it belongs to and its own ID. The relay's record holds the route itself (Relay.Config.Routes); this record
 // is what a grant naming the route links to, so an edit that drops the route, which prunes it from
 // those grants, re-reads their holders.
 type RelayRoute struct {
-	Relay string // the parent: config_relay_routes.relay_name
+	Relay string // the parent's ID: config_relay_routes.relay_id
 	ID    string // config_relay_routes.id, unique within its relay
 }
 
-// RelayRouteKey is the primary key of the route id of relay: the table's key is the pair, since a
-// route ID is unique only within its relay.
-func RelayRouteKey(relay, id string) string { return relay + "\x00" + id }
+// RelayRouteKey is the primary key of the route id of the relay relayID: the table's key is the
+// pair, since a route ID is unique only within its relay.
+func RelayRouteKey(relayID, id string) string { return relayID + "\x00" + id }
 
 // RelayRouteID is a relay route record's primary key (RelayRouteKey).
 func RelayRouteID(r *RelayRoute) string { return RelayRouteKey(r.Relay, r.ID) }
 
-// RelayRouteRelay is the name of the relay a route belongs to, its parent.
+// RelayRouteRelay is the ID of the relay a route belongs to, its parent.
 func RelayRouteRelay(r *RelayRoute) string { return r.Relay }
 
 // RelayRoutesPage reads up to limit routes whose key sorts after the cursor, in relay and ID
@@ -140,7 +150,7 @@ func RelayRouteRelay(r *RelayRoute) string { return r.Relay }
 func RelayRoutesPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*RelayRoute, string, error) {
 	relay, id, _ := strings.Cut(after, "\x00")
 	recs, err := readRelayRoutes(ctx, db, func(q *gorm.DB) *gorm.DB {
-		return q.Where("relay_name > ? OR (relay_name = ? AND id > ?)", relay, relay, id).Order("relay_name").Order("id").Limit(limit)
+		return q.Where("relay_id > ? OR (relay_id = ? AND id > ?)", relay, relay, id).Order("relay_id").Order("id").Limit(limit)
 	})
 	if err != nil || len(recs) < limit {
 		return recs, "", err
@@ -174,22 +184,22 @@ func RelayRoutesByID(ctx context.Context, db *gorm.DB, keys []string) ([]*RelayR
 	}), nil
 }
 
-// RelayRoutesByRelays reads every route of the named relays.
+// RelayRoutesByRelays reads every route of the relays with these IDs.
 func RelayRoutesByRelays(ctx context.Context, db *gorm.DB, relays []string) ([]*RelayRoute, error) {
 	return readRelayRoutes(ctx, db, func(q *gorm.DB) *gorm.DB {
-		return q.Where(queryscope.InStrings(q, "relay_name", relays)).Order("relay_name").Order("id")
+		return q.Where(queryscope.InStrings(q, "relay_id", relays)).Order("relay_id").Order("id")
 	})
 }
 
-// readRelayRoutes reads the relay name and ID of the route rows where selects.
+// readRelayRoutes reads the relay ID and route ID of the route rows where selects.
 func readRelayRoutes(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*RelayRoute, error) {
 	var rows []tables.TableRelayRoute
-	if err := where(db.WithContext(ctx).Model(&tables.TableRelayRoute{}).Select("relay_name", "id")).Find(&rows).Error; err != nil {
+	if err := where(db.WithContext(ctx).Model(&tables.TableRelayRoute{}).Select("relay_id", "id")).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]*RelayRoute, len(rows))
 	for i := range rows {
-		out[i] = &RelayRoute{Relay: rows[i].RelayName, ID: rows[i].ID}
+		out[i] = &RelayRoute{Relay: rows[i].RelayID, ID: rows[i].ID}
 	}
 	return out, nil
 }

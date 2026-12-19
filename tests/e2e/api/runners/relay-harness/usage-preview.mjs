@@ -1,6 +1,6 @@
 // Relay harness cases: the usage preview of saved and unsaved relay configs.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, matrix } from "../lib/relay-harness.mjs";
+import { folder, item, matrix, profileRelayId } from "../lib/relay-harness.mjs";
 
 export const liveMatching = folder("Usage preview: matches a sample the way live traffic is matched",
   "The usage preview resolves . and .. in the sample path as the transport does, and recognizes a caller's status check for one of the relay's jobs, which is relayed free.", [
@@ -44,7 +44,7 @@ export const liveMatching = folder("Usage preview: matches a sample the way live
     url: "{{baseUrl}}/api/relays/usage-preview",
     headers: { "Content-Type": "application/json" },
     body: {
-      "name": "harness-relay-jobs",
+      "id": "{{relayJobsId}}",
       "sample": {
         "method": "POST",
         "path": "/v1/textract",
@@ -55,6 +55,7 @@ export const liveMatching = folder("Usage preview: matches a sample the way live
         "response_body": "{\"JobStatus\":\"IN_PROGRESS\"}"
       }
     },
+    pre: profileRelayId("harness-relay-jobs", "relayJobsId"),
     test: [
       "pm.test('preview status check: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200); });",
       "var out = pm.response.json();",

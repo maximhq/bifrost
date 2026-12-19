@@ -1,6 +1,6 @@
 // Relay harness cases: upstream auth and the caller overrides a relay wins over.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, mint } from "../lib/relay-harness.mjs";
 
 export const callerOverrides = folder("Caller overrides: the relay's extra headers, method and query credential win",
   "A run-scoped relay with a query credential (key), an extra header X-Api-Version: 2024-01 and a route that matches on that header. A caller cannot replace the extra header, directly or through x-bf-eh-*, and the route matcher reads the relay's value; method-override headers are dropped; a credential query parameter is removed in any letter case. The fixture's echo shows what the upstream received.", [
@@ -42,6 +42,7 @@ export const callerOverrides = folder("Caller overrides: the relay's extra heade
     ],
     test: [
       "pm.test('create: HTTP 201', function () { pm.expect(pm.response.code, 'expected 201, got: ' + pm.response.text()).to.eql(201); });",
+      keepRelayId("relayCallerProofId"),
     ],
   }),
   item({
@@ -122,7 +123,7 @@ export const callerOverrides = folder("Caller overrides: the relay's extra heade
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped caller overrides relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayCallerProofName}}",
+    url: "{{baseUrl}}/api/relays/{{relayCallerProofId}}",
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('cleanup: HTTP 204', function () { pm.expect(pm.response.code, 'expected 204, got: ' + pm.response.text()).to.eql(204); });",
@@ -168,12 +169,15 @@ export const auth = folder("Auth: basic, none, value prefix, SigV4 and caller cr
     helpers: true,
     test: [
       "expectStatus(201, 'create basic relay');",
+      keepRelayId("relayGapAuthBasicId"),
       "// The other run-scoped relays of this folder, created alongside the first.",
       "var others = [{\"var\":\"relayGapAuthNone\",\"cfg\":{\"base_url\":\"http://127.0.0.1:8783\",\"auth\":{\"type\":\"none\"},\"usage\":{\"cost_per_request\":0.001},\"routes\":[{\"method\":\"POST\",\"path\":\"/v1/echo\"}]}},{\"var\":\"relayGapAuthPrefix\",\"cfg\":{\"base_url\":\"http://127.0.0.1:8783\",\"auth\":{\"type\":\"header\",\"header_name\":\"X-Upstream-Key\",\"value_prefix\":\"Token \"},\"credential\":{\"value\":\"sk-harness-relay-prefix\"},\"usage\":{\"cost_per_request\":0.001},\"routes\":[{\"method\":\"POST\",\"path\":\"/v1/echo\"}]}},{\"var\":\"relayGapAuthSig\",\"cfg\":{\"base_url\":\"http://127.0.0.1:8783\",\"auth\":{\"type\":\"aws_sigv4\",\"aws\":{\"service\":\"textract\"}},\"credential\":{\"aws\":{\"access_key\":\"AKIAHARNESSRELAY0000\",\"secret_key\":\"harness-relay-secret-key\",\"region\":\"us-east-1\"}},\"usage\":{\"cost_per_request\":0.001},\"routes\":[{\"method\":\"POST\",\"path\":\"/v1/echo\",\"headers\":{\"X-Amz-Target\":\"Textract.*\"}}]}}];",
       "others.forEach(function (o) {",
       "  o.cfg.name = pm.collectionVariables.get(o.var);",
-      "  api('POST', '/api/relays', o.cfg, function (err, res) {",
+      "  api('POST', '/api/relays', o.cfg, function (err, res, created) {",
       "    pm.test('create ' + o.cfg.name + ': HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); });",
+      "    // Kept as <name variable>Id, which cleanup deletes by.",
+      "    if (!err && res.code === 201) { pm.collectionVariables.set(o.var + 'Id', created.id || ''); }",
       "  });",
       "});",
     ],
@@ -361,13 +365,13 @@ export const auth = folder("Auth: basic, none, value prefix, SigV4 and caller cr
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped auth relays",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapAuthBasic}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapAuthBasicId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
       "expectStatus(204, 'cleanup basic');",
       "['relayGapAuthNone', 'relayGapAuthPrefix', 'relayGapAuthSig'].forEach(function (v) {",
-      "  api('DELETE', '/api/relays/' + pm.collectionVariables.get(v), undefined, function (err, res) { pm.test('cleanup ' + v + ': HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
+      "  api('DELETE', '/api/relays/' + pm.collectionVariables.get(v + 'Id'), undefined, function (err, res) { pm.test('cleanup ' + v + ': HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
       "});",
     ],
   }),

@@ -1821,10 +1821,11 @@ func TestEncryptPlaintextRelays(t *testing.T) {
 	now := time.Now().UTC().Format("2006-01-02 15:04:05")
 
 	// A row written before encryption was enabled: plaintext credential and header.
+	const relayID = "11111111-1111-4111-8111-111111111111"
 	insertPlaintextRow(t, db,
-		`INSERT INTO config_relays (name, config_json, credential_value, extra_headers_json, encryption_status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, 'plain_text', ?, ?)`,
-		"tavily", `{"base_url":"https://search.example.com","auth":{"type":"bearer"}}`, "tvly-plain", `{"X-Tenant":{"value":"acme"}}`, now, now)
+		`INSERT INTO config_relays (id, name, config_json, credential_value, extra_headers_json, encryption_status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, 'plain_text', ?, ?)`,
+		relayID, "tavily", `{"base_url":"https://search.example.com","auth":{"type":"bearer"}}`, "tvly-plain", `{"X-Tenant":{"value":"acme"}}`, now, now)
 
 	count, err := store.encryptPlaintextRelays(ctx)
 	require.NoError(t, err)
@@ -1836,7 +1837,7 @@ func TestEncryptPlaintextRelays(t *testing.T) {
 	assert.NotEqual(t, "tvly-plain", raw.CredentialValue.Val)
 	assert.NotContains(t, raw.ExtraHeadersJSON, "acme")
 
-	cfg, err := store.GetRelay(ctx, "tavily")
+	cfg, err := store.GetRelay(ctx, relayID)
 	require.NoError(t, err)
 	assert.Equal(t, "tvly-plain", cfg.Credential.Value.GetValue(), "the encrypted row still decrypts")
 	tenant := cfg.ExtraHeaders["X-Tenant"]

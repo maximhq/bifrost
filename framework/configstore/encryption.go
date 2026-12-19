@@ -525,21 +525,21 @@ func (s *RDBConfigStore) encryptPlaintextRelays(ctx context.Context) (int, error
 	var count int
 	cursor := ""
 	for {
-		// Read names only, so no secret column is scanned (and no vault ref resolved) twice.
-		var names []string
+		// Read IDs only, so no secret column is scanned (and no vault ref resolved) twice.
+		var ids []string
 		if err := s.DB().WithContext(ctx).
 			Model(&tables.TableRelay{}).
-			Where("(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND name > ?", encryptionStatusPlainText, cursor).
-			Order("name").
+			Where("(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND id > ?", encryptionStatusPlainText, cursor).
+			Order("id").
 			Limit(encryptionBatchSize).
-			Pluck("name", &names).Error; err != nil {
+			Pluck("id", &ids).Error; err != nil {
 			return count, err
 		}
-		if len(names) == 0 {
+		if len(ids) == 0 {
 			break
 		}
-		cursor = names[len(names)-1]
-		n, err := encryptClaimedRows(ctx, s, names, "(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND name = ?",
+		cursor = ids[len(ids)-1]
+		n, err := encryptClaimedRows(ctx, s, ids, "(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND id = ?",
 			func(r *tables.TableRelay) string { return r.EncryptionStatus })
 		count += n
 		if err != nil {

@@ -27,10 +27,10 @@ describe("relay reads", () => {
 
 	test("a refetch that changes a whole number past 2^53 keeps its exact digits", async () => {
 		const store = newStore();
-		reply = `{"name":"r","body_overrides":{"seed":9007199254740993}}`;
-		await store.dispatch(relaysApi.endpoints.getRelay.initiate("r"));
-		reply = `{"name":"r","body_overrides":{"seed":9007199254740995}}`;
-		const second = await store.dispatch(relaysApi.endpoints.getRelay.initiate("r", { forceRefetch: true }));
+		reply = `{"id":"r1","name":"r","body_overrides":{"seed":9007199254740993}}`;
+		await store.dispatch(relaysApi.endpoints.getRelay.initiate("r1"));
+		reply = `{"id":"r1","name":"r","body_overrides":{"seed":9007199254740995}}`;
+		const second = await store.dispatch(relaysApi.endpoints.getRelay.initiate("r1", { forceRefetch: true }));
 		expect(JSON.stringify(second.data?.body_overrides)).toBe(`{"seed":9007199254740995}`);
 	});
 });

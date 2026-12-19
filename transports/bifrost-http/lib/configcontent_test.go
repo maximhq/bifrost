@@ -6,6 +6,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
@@ -85,7 +86,7 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 			want = 1
 		}
 		_, agent := c.Agents.Get("helper")
-		_, relay := c.Relays.Get("search")
+		_, relay := c.Relays.GetBy(registry.RelayByName, "search")
 		_, modelRouter := c.ModelRouters.Get("support")
 		require.Equal(t, want, countRecords(c.MCPClients), "%s: MCP clients load only with a config store", tc.mode)
 		require.Equal(t, want, countRecords(c.VirtualMCPs), "%s: virtual MCPs load only with a config store", tc.mode)

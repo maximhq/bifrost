@@ -267,7 +267,7 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 		// The reply names the relay that started the job; the entry was found by the caller's
 		// x-request-id, which another relay's call in flight may share.
 		dims, _ := ctx.Value(schemas.BifrostContextKeyDimensions).(map[string]string)
-		p.recordEndpointJob(entry, clampString(resp.RelayName, 64), resp.Usage.Job, dims)
+		p.recordEndpointJob(entry, resp.RelayID, resp.Usage.Job, dims)
 	}
 	// Only a pending entry knows when the check was sent, which tells which run of a reused job id it
 	// asked about; an evicted or unseen one is left to the sweeper.
@@ -649,13 +649,13 @@ func (p *LoggerPlugin) accountRelayStatusCheck(entry *logstore.RelayLog, resp *s
 	check := resp.JobStatusCheck
 	// One settle per job, and a few at once, decided before the reply is copied: other checks of a job
 	// already being settled, and any past the cap, are left to the sweeper. The caller never waits.
-	release, ok := p.admitRelaySettle(entry.RelayName + "\x00" + check.JobID)
+	release, ok := p.admitRelaySettle(resp.RelayID + "\x00" + check.JobID)
 	if !ok {
 		return
 	}
 	reporter, _ := usageReporter.(jobaccounting.RelayUsageReporter)
 	req := jobaccounting.JobRequest{
-		Provider:      schemas.ModelProvider(clampString(resp.RelayName, 64)),
+		Provider:      schemas.ModelProvider(resp.RelayID),
 		ProviderJobID: check.JobID,
 		ClaimedBy:     p.batchRunnerID("logging"),
 		// The body is copied: the reply goes back to the caller while Bifrost polls the job itself.
@@ -681,20 +681,19 @@ func (p *LoggerPlugin) accountRelayStatusCheck(entry *logstore.RelayLog, resp *s
 	}()
 }
 
-// recordEndpointJob writes the job row the sweeper settles. The row is keyed by endpoint and upstream
+// recordEndpointJob writes the job row the sweeper settles, under relayID, the ID of the relay that
+// started it, so a rename of the relay leaves the job its own. The row is keyed by relay and upstream
 // job id, so a caller retrying an idempotent start (the upstream answers with the same id, while the
 // job runs or after it finished) records nothing new and is billed once. Only a job configured with
 // reused_id_is_new_job treats an id returned after settlement as new work: it takes the next
 // generation slot, so retries of that job dedupe against the same slot.
-func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName string, job *schemas.RelayJobHandle, dims map[string]string) {
-	if p.batchStore == nil || job == nil || job.ID == "" {
+func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayID string, job *schemas.RelayJobHandle, dims map[string]string) {
+	if p.batchStore == nil || job == nil || job.ID == "" || relayID == "" {
 		return
 	}
-	if relayName == "" {
-		relayName = entry.RelayName
-	}
+	relayName := entry.RelayName
 	kind := tables.ProviderJobKindRelay
-	gen, newest, err := jobaccounting.NewestRelayJob(p.ctx, p.batchStore, relayName, job.RouteKey, job.ID)
+	gen, newest, err := jobaccounting.NewestRelayJob(p.ctx, p.batchStore, relayID, job.RouteKey, job.ID)
 	if err != nil {
 		// Recording on a lookup error could open a second row for an idempotent retry.
 		p.logger.Warn("failed to look up relay job endpoint=%s job_id=%s: %v", relayName, job.ID, err)
@@ -710,7 +709,7 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 			return
 		}
 	}
-	id, scoped := jobaccounting.RelayJobRowID(relayName, job.RouteKey, job.ID, gen+1)
+	id, scoped := jobaccounting.RelayJobRowID(relayID, job.RouteKey, job.ID, gen+1)
 	next := time.Now().UTC().Add(time.Duration(max(job.IntervalSeconds, 1)) * time.Second)
 	// Only the start call's x-bf-dim-* values travel with the job, for its settlement's metrics
 	// labels; its names come from the start call's own row when it settles, as for an LLM job.
@@ -718,7 +717,7 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 	row := &tables.TableProviderJob{
 		ID:           id,
 		Kind:         kind,
-		Provider:     relayName,
+		Provider:     relayID,
 		JobID:        scoped,
 		Endpoint:     entry.RoutePath,
 		Params:       &params,

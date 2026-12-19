@@ -65,6 +65,8 @@ const { request, mustRequest } = api;
 const runTag = `clmx${process.pid}${Date.now().toString(36)}`;
 const providerName = `clmx-provider-${runTag}`;
 const relayName = `clmx-relay-${runTag}`;
+// The run relay's id, from its create answer: key grants and the management API name a relay by its id.
+let relayId = "";
 const requestedModel = `${providerName}/${ECHO_MODEL}`;
 const retryProviderName = `clmx-retry-${runTag}`;
 const retryModel = `${retryProviderName}/${ECHO_MODEL}`;
@@ -249,7 +251,7 @@ async function createVirtualKey(vkMode, { teamMode, teamID, provider = providerN
 		name: `${runTag}-vk-${teamMode ?? "noteam"}-${vkMode}-${provider === providerName ? "matrix" : "retry"}`,
 		is_active: true,
 		provider_configs: [{ provider, weight: 1, allowed_models: ["*"], key_ids: ["*"] }],
-		relay_grants: [{ relay_name: relayName }],
+		relay_grants: [{ relay_id: relayId }],
 	};
 	if (teamID) body.team_id = teamID;
 	const decision = layerDisableValue(vkMode);
@@ -465,7 +467,8 @@ async function main() {
 	try {
 		await addKeyedEchoProvider(providerName, endpoints.providerBaseURL, 0);
 		addedProviders.push(providerName);
-		await addEchoRelay(api, relayName, endpoints.providerBaseURL);
+		relayId = (await addEchoRelay(api, relayName, endpoints.providerBaseURL))?.id || "";
+		if (!relayId) throw new Error(`relay ${relayName} create returned no id`);
 		relayAdded = true;
 		const providerKeyIDs = {};
 		for (const mode of LAYER_MODES) {
@@ -515,7 +518,7 @@ async function main() {
 			if (!res.ok) cleanupErrors.push(`delete team ${id}: ${res.text}`);
 		}
 		if (relayAdded) {
-			const res = await request("DELETE", `/api/relays/${encodeURIComponent(relayName)}`).catch((e) => ({ ok: false, text: e.message }));
+			const res = await request("DELETE", `/api/relays/${encodeURIComponent(relayId)}`).catch((e) => ({ ok: false, text: e.message }));
 			if (!res.ok) cleanupErrors.push(`delete relay: ${res.text}`);
 		}
 		for (const name of addedProviders) {

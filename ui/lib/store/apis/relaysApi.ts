@@ -10,6 +10,7 @@ import type {
 	RelayLogSearchResponse,
 	RelayLogStatsResponse,
 	RelayOpenAPISpecResponse,
+	SavedRelay,
 	UsagePreview,
 	UsagePreviewRequest,
 } from "@/lib/types/relays";
@@ -27,30 +28,33 @@ export const relaysApi = baseApi.injectEndpoints({
 		// Without params every relay is listed; the selector passes search and a page.
 		getRelays: builder.query<GetRelaysResponse, GetRelaysParams | void>({
 			query: (params) => ({ url: "/relays", params: params ?? undefined, responseHandler: exactJSON }),
-			providesTags: (result) => ["Relays", ...(result?.relays ?? []).map((e) => ({ type: "Relays" as const, id: e.name }))],
+			providesTags: (result) => ["Relays", ...(result?.relays ?? []).map((e) => ({ type: "Relays" as const, id: e.id }))],
 			// Structural sharing would rebuild an exact number (JSON.rawJSON) as a plain object on refetch.
 			structuralSharing: false,
 		}),
-		getRelay: builder.query<Relay, string>({
-			query: (name) => ({ url: `/relays/${encodeURIComponent(name)}`, responseHandler: exactJSON }),
-			providesTags: (_r, _e, name) => [{ type: "Relays", id: name }],
+		// Relays are read, updated and deleted by ID; the name is only the gateway path segment.
+		getRelay: builder.query<SavedRelay, string>({
+			query: (id) => ({ url: `/relays/${encodeURIComponent(id)}`, responseHandler: exactJSON }),
+			providesTags: (_r, _e, id) => [{ type: "Relays", id }],
 			structuralSharing: false,
 		}),
-		createRelay: builder.mutation<Relay, Relay>({
+		createRelay: builder.mutation<SavedRelay, Relay>({
 			query: (body) => ({ url: "/relays", method: "POST", body, responseHandler: exactJSON }),
 			invalidatesTags: ["Relays"],
 		}),
-		updateRelay: builder.mutation<Relay, { name: string; data: Relay }>({
-			query: ({ name, data }) => ({
-				url: `/relays/${encodeURIComponent(name)}`,
+		// A name in data that differs from the stored one renames the relay; the ID stays.
+		updateRelay: builder.mutation<SavedRelay, { id: string; data: Relay }>({
+			query: ({ id, data }) => ({
+				url: `/relays/${encodeURIComponent(id)}`,
 				method: "PUT",
 				body: data,
 				responseHandler: exactJSON,
 			}),
-			invalidatesTags: (_r, _e, { name }) => [{ type: "Relays", id: name }],
+			// A rename changes which name searches list the relay, so the lists are refetched too.
+			invalidatesTags: (_r, _e, { id }) => ["Relays", { type: "Relays", id }],
 		}),
 		deleteRelay: builder.mutation<void, string>({
-			query: (name) => ({ url: `/relays/${encodeURIComponent(name)}`, method: "DELETE" }),
+			query: (id) => ({ url: `/relays/${encodeURIComponent(id)}`, method: "DELETE" }),
 			// Deleting an endpoint cascades its virtual-key grants.
 			invalidatesTags: ["Relays", "VirtualKeys"],
 		}),

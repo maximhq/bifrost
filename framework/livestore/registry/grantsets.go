@@ -119,14 +119,14 @@ func GrantedAgents(g *GrantSet) []string {
 	return g.Agents
 }
 
-// GrantedRelays lists the relays g grants, by name.
+// GrantedRelays lists the relays g grants, by ID.
 func GrantedRelays(g *GrantSet) []string {
 	if g == nil || len(g.Relays) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(g.Relays))
 	for _, r := range g.Relays {
-		out = append(out, r.Relay)
+		out = append(out, r.RelayID)
 	}
 	return out
 }
@@ -143,7 +143,7 @@ func GrantedRelayRoutes(g *GrantSet) []string {
 			continue
 		}
 		for _, id := range r.Routes {
-			out = append(out, RelayRouteKey(r.Relay, id))
+			out = append(out, RelayRouteKey(r.RelayID, id))
 		}
 	}
 	return out
@@ -198,7 +198,7 @@ func SealGrantSet(g *GrantSet) *GrantSet {
 	w.Strs(g.Agents)
 	w.Count(len(g.Relays), g.Relays == nil)
 	for i := range g.Relays {
-		w.Str(g.Relays[i].Relay)
+		w.Str(g.Relays[i].RelayID)
 		w.Strs(g.Relays[i].Routes)
 	}
 	g.ID = w.Sum()
