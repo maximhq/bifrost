@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Se ativado, o endpoint /health ignora as verificações de conectividade à base de dados e devolve OK de imediato.",
 		"dumpErrors": "Despejar erros nos registos da consola",
 		"dumpErrorsHelp": "Se ativado, os detalhes completos dos erros são escritos nos registos da consola do servidor. Útil para depuração, mas pode ser ruidoso em produção.",
+		"bifrostUserAgent": "Enviar o User-Agent do Bifrost aos fornecedores",
+		"bifrostUserAgentHelp": "Se ativado, os pedidos à API dos fornecedores levam o User-Agent <code>bifrost/&lt;version&gt;</code>, para que um fornecedor saiba que o tráfego vem do Bifrost. Se desativado, é enviado o valor predefinido da biblioteca HTTP. Um fornecedor que define o seu próprio User-Agent mantém-no. Requer um reinício.",
 		"asyncJobTtl": "TTL do resultado de tarefas assíncronas (segundos)",
 		"asyncJobTtlHelp": "Tempo de vida predefinido dos resultados de tarefas assíncronas, em segundos. Os resultados são limpos automaticamente após expirarem.",
 		"bifrostUrl": "URL do Bifrost",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "O tamanho máximo do payload tem de ser maior ou igual ao limiar da resposta.",
 		"toastSaveClientFailed": "Falha ao guardar a configuração do cliente: {{error}}",
 		"toastSaveLargePayloadFailed": "Falha ao guardar a configuração de payload grande: {{error}}",
-		"toastSavedWithRestart": "Definições atualizadas. As alterações de payload grande exigem um reinício para serem aplicadas.",
+		"toastSavedWithRestart": "Definições atualizadas. Ativar ou desativar a otimização de payloads grandes aplica-se após um reinício.",
 		"toastSaved": "Definições do cliente atualizadas com sucesso.",
 		"droppedRequests_one": "Foi descartado {{count}} pedido desde o último reinício.",
 		"droppedRequests_other": "Foram descartados {{count}} pedidos desde o último reinício.",
@@ -284,7 +286,7 @@
 		"enableLogsHelp": "Ativar o registo de pedidos e respostas, incluindo chamadas de relay, numa base de dados SQL. Isto pode adicionar 40-60mb de sobrecarga à memória do sistema.",
 		"requiresStore": "Requer que o armazenamento de registos esteja configurado e ativado em config.json.",
 		"disableContentLogging": "Desativar o registo de conteúdo",
-		"disableContentLoggingHelp": "Aplica-se aos registos de LLM, MCP, agentes e relays. Quando ativado, apenas os metadados de utilização (latência, custo, contagem de tokens, estado, IDs de encaminhamento, etc.) são registados. O conteúdo de pedidos/respostas (mensagens, parâmetros, chamadas de ferramentas e quaisquer bytes brutos do fornecedor) é descartado dos registos, mesmo com <code0>store_raw_request_response</code0> ativo. O reenvio de bytes brutos a quem chama através de <code1>send_back_raw_*</code1> não é afetado. Os corpos do protocolo de agentes seguem esta definição; as capturas brutas a montante também exigem Capturar pedido e resposta brutos nas definições do Agent Gateway.",
+		"disableContentLoggingHelp": "Aplica-se aos registos de LLM, MCP, agentes e relays. Quando ativado, apenas os metadados de utilização (latência, custo, contagem de tokens, estado, IDs de encaminhamento, etc.) são registados. O conteúdo de pedidos/respostas (mensagens, parâmetros, chamadas de ferramentas e quaisquer bytes brutos do fornecedor) é descartado dos registos, mesmo com <code0>store_raw_request_response</code0> ativo. As mensagens de erro continuam visíveis e podem conter conteúdo do pedido ou do fornecedor. Um pedido falhado mantém a mensagem de erro (até 2 KB), o tipo, o código e o estado HTTP. O reenvio de bytes brutos a quem chama através de <code1>send_back_raw_*</code1> não é afetado. Os corpos do protocolo de agentes seguem esta definição; as capturas brutas a montante também exigem Capturar pedido e resposta brutos nas definições do Agent Gateway.",
 		"retainContent": "Reter conteúdo no armazenamento de objetos",
 		"retainContentHelp": "Quando ativado, os pedidos com registo de conteúdo desativado (via a definição global acima ou o cabeçalho x-bf-disable-content-logging) continuam a ter o conteúdo completo descarregado para o armazenamento de objetos, mas o conteúdo nunca é mostrado nos registos: a linha da base de dados permanece só com metadados e a interface/API nunca voltam a obter o payload. O conteúdo só é então legível com acesso direto ao bucket de armazenamento. Quando desativado, o conteúdo desses pedidos é descartado por completo (comportamento atual).",
 		"requiresObjectStorage": "Requer que o armazenamento de objetos esteja configurado no armazenamento de registos em config.json.",
@@ -441,6 +443,8 @@
 		"refreshIntervalHelp": "Com que frequência atualizar as listas de ferramentas dos servidores MCP. Defina 0 para usar o predefinido de 10 minutos.",
 		"disableAutoToolInjectionHelp": "Quando ativado, as ferramentas MCP não são automaticamente incluídas em cada pedido. As ferramentas só são injetadas quando especificadas explicitamente via cabeçalhos de pedido (<code0>x-bf-mcp-include-tools</code0>) e ainda têm de ser permitidas pela configuração MCP da chave virtual.",
 		"tempTokenHelp": "Quando ativado, as ligações OAuth MCP por utilizador e as ligações de início de sessão do Claude Code podem incluir um token com âmbito de curta duração para que alguém sem sessão ativa no painel Bifrost possa concluir o fluxo. Mantenha desativado para exigir autenticação normal do painel.",
+		"lastUserCredential": "Utilizar por predefinição a credencial do último utilizador que iniciou sessão",
+		"lastUserCredentialHelp": "Quando o início de sessão do administrador de um servidor OAuth por utilizador expirar, a respetiva lista de ferramentas continua a ser atualizada com o início de sessão do utilizador mais recente. Cada servidor pode substituir esta definição.",
 		"bindingHelp": "Como as ferramentas são expostas no VFS: ao nível do servidor (todas as ferramentas por servidor) ou ao nível da ferramenta (ferramentas individuais).",
 		"externalClientUrlHelp": "Sobrepor o URL base público do Bifrost quando corre atrás de um proxy inverso. <b0>Deixe em branco para derivar o URL</b0> a partir do cabeçalho <code1>Host</code1> recebido. Usado como o <code2>redirect_uri</code2> que o Bifrost regista junto de fornecedores OAuth a montante quando atua como cliente de um servidor MCP (ex.: Notion ou Jira redirecionam o browser para <code3>&lt;URL&gt;/api/oauth/callback</code3> após o início de sessão). Suporta sintaxe de variável de ambiente (ex.:  <code4>env.BIFROST_EXTERNAL_URL</code4>). Atrás de um prefixo de URL (server.base_path), inclua o prefixo, por exemplo https://host/bifrost.",
 		"externalClientUrlWarningHelp": "Os fornecedores OAuth a montante bloqueiam o <code0>redirect_uri</code0> ao que foi registado inicialmente, pelo que os clientes MCP que já concluíram OAuth falharão com <em1>\"Invalid redirect URI\"</em1>. Para recuperar, limpe as credenciais de cliente OAuth armazenadas dos servidores MCP afetados e volte a autorizar para o Bifrost voltar a executar o Dynamic Client Registration com o novo URL.",
@@ -483,6 +487,9 @@
 		"oauthPrivateAllowlist": "Lista de permissões de rede privada OAuth",
 		"oauthPrivateAllowlistHelp": "Hosts, endereços IP ou intervalos CIDR (sem esquema nem porta) que a descoberta OAuth, o registo de clientes e os pedidos de token para servidores MCP podem alcançar quando resolvem para um endereço loopback ou privado, p. ex., <code0>localhost</code0>, <code1>127.0.0.1</code1> ou <code2>10.20.0.0/16</code2>. Aplica-se a servidores MCP adicionados com a autenticação do dashboard ativada; alterá-lo requer autenticação do dashboard. Os endereços link-local e de metadados cloud são sempre bloqueados.",
 		"oauthPrivateAllowlistPlaceholder": "Adicionar host, IP ou CIDR (Enter ou vírgula)",
+		"oauthReturnUrlAllowlist": "Lista de permissões de URL de retorno OAuth",
+		"oauthReturnUrlAllowlistHelp": "Origens em que as suas próprias páginas podem estar para que um início de sessão MCP volte a elas, por exemplo <code0>https://app.example.com</code0>. Um pedido que inicia um início de sessão OAuth de MCP pode enviar um <code1>return_url</code1>; se a origem estiver listada aqui, o navegador é enviado para lá depois de o fornecedor responder, com o resultado na query string, em vez de para uma página do Bifrost. Tem de ser HTTPS, exceto se o host for localhost. Deixe vazio para recusar qualquer URL de retorno.",
+		"oauthReturnUrlAllowlistPlaceholder": "Adicionar origem, p. ex. https://app.example.com (Enter ou vírgula)",
 		"maxInstructionsPerServer": "Comprimento máximo das instruções por servidor (bytes)",
 		"maxInstructionsPerServerHelp": "O texto mais longo é truncado com um aviso. Defina 0 para usar o valor predefinido de 4096.",
 		"maxProtocolVersion": "Versão máxima do protocolo",
@@ -531,7 +538,7 @@
 		"modelDiscoveryIntervalHelp": "Com que frequência a lista de modelos de cada fornecedor é voltada a obter em segundo plano, para que os modelos que um fornecedor começa a servir fiquem disponíveis sem reinício. Defina 0 para desativar e atualizar apenas a partir da página Fornecedores.",
 		"modelDiscoveryOffHelp": "A descoberta em segundo plano está desativada. As listas de modelos atualizam-se apenas no arranque, em alterações de chave e quando atualizadas manualmente.",
 		"routingChainMaxDepth": "Profundidade máxima da cadeia de encaminhamento",
-		"routingChainMaxDepthHelp": "Número máximo de avaliações encadeadas de regras de encaminhamento por pedido. Impede ciclos infinitos de definições circulares de regras.",
+		"routingChainMaxDepthHelp": "Número máximo de vezes que a escolha de um roteador de modelos encadeado é roteada novamente por pedido. Impede ciclos entre roteadores que se encadeiam entre si.",
 		"urlScheme": "O URL tem de começar com http://, https:// ou file://",
 		"pricingSyncRequired": "O intervalo de sincronização de preços é obrigatório",
 		"pricingSyncMin": "O intervalo de sincronização tem de ser pelo menos 1 hora",
@@ -1112,12 +1119,41 @@
 		"quickStartGuide": "Guia de início rápido",
 		"readMore": "Ler mais",
 		"items": {
-			"quickStart": ["Configuração do transporte HTTP", "Utilização do pacote Go", "Guia do Docker"],
-			"architecture": ["Visão geral do sistema", "Fluxo de pedidos", "Modelo de concorrência", "Decisões de design"],
-			"usageGuides": ["Configuração de fornecedores", "Gestão de chaves", "Tratamento de erros", "Memória e rede"],
-			"contributing": ["Guia de contribuição", "Adicionar fornecedores", "Desenvolvimento de plugins", "Convenções de código"],
-			"integrationExamples": ["Integração com OpenAI", "Integração com Anthropic", "Integração com GenAI", "Guias de migração"],
-			"benchmarks": ["Resultados do teste de 5K RPS", "Métricas de desempenho", "Ajuste de configuração", "Comparações de hardware"]
+			"quickStart": [
+				"Configuração do transporte HTTP",
+				"Utilização do pacote Go",
+				"Guia do Docker"
+			],
+			"architecture": [
+				"Visão geral do sistema",
+				"Fluxo de pedidos",
+				"Modelo de concorrência",
+				"Decisões de design"
+			],
+			"usageGuides": [
+				"Configuração de fornecedores",
+				"Gestão de chaves",
+				"Tratamento de erros",
+				"Memória e rede"
+			],
+			"contributing": [
+				"Guia de contribuição",
+				"Adicionar fornecedores",
+				"Desenvolvimento de plugins",
+				"Convenções de código"
+			],
+			"integrationExamples": [
+				"Integração com OpenAI",
+				"Integração com Anthropic",
+				"Integração com GenAI",
+				"Guias de migração"
+			],
+			"benchmarks": [
+				"Resultados do teste de 5K RPS",
+				"Métricas de desempenho",
+				"Ajuste de configuração",
+				"Comparações de hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1125,14 +1161,14 @@
 			"title": "Ferramentas de configuração",
 			"description": "O Warp pode ler como o Bifrost está configurado. Escolha quais tipos de alteração ele também pode fazer; cada um continua aguardando a confirmação do usuário.",
 			"reads": "Ler a configuração",
-			"readsHelp": "Provedores, chaves virtuais, equipes, orçamentos, regras de roteamento e o resto.",
+			"readsHelp": "Provedores, chaves virtuais, equipes, orçamentos, roteadores de modelos e o resto.",
 			"alwaysOn": "Sempre ativo",
 			"size_one": "{{count}} ferramenta · ~{{tokens}} tokens",
 			"size_other": "{{count}} ferramentas · ~{{tokens}} tokens",
 			"kinds": {
 				"create": {
 					"label": "Criar",
-					"help": "Adicionar chaves virtuais, equipes, regras de roteamento e mais."
+					"help": "Adicionar chaves virtuais, equipes, roteadores de modelos e mais."
 				},
 				"update": {
 					"label": "Atualizar",
@@ -1155,7 +1191,7 @@
 		"mcpNotice": {
 			"title": "O Warp agora funciona por meio do Bifrost MCP",
 			"intro": "Veja o que muda e as configurações que controlam isso.",
-			"changeReads": "Lê sua configuração: provedores, chaves virtuais, equipes, orçamentos, regras de roteamento e mais.",
+			"changeReads": "Lê sua configuração: provedores, chaves virtuais, equipes, orçamentos, roteadores de modelos e mais.",
 			"changeWrites": "Faz apenas as alterações que um administrador permite nas configurações do Warp, cada uma após a confirmação do usuário. Por padrão, só lê.",
 			"changeAccess": "Usa as permissões de cada usuário e envia o que lê ao provedor de modelos do Warp, sem os valores das chaves virtuais.",
 			"settingsHeading": "Suas configurações",

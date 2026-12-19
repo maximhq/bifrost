@@ -1,0 +1,146 @@
+---
+title: "Migrating to v3.0.0"
+description: "Breaking changes and migration instructions for the v3.0.0 release"
+---
+
+v3.0.0 replaces routing rules and the Complexity Router with [routers](/features/routers). This page covers the breaking changes in this release and how to migrate.
+
+<Note>
+**Running Bifrost Enterprise?** Each breaking change below ends with what it means for Enterprise features.
+</Note>
+
+---
+
+## Breaking Change 1: Routing Rules and the Complexity Router Are Now Routers
+
+**What changed:** routing rules, the Complexity Router, and the `complexity_tier` condition variable were removed. [Routers](/features/routers) replace them:
+
+- A **conditional router** does what a routing rule did: its CEL condition picks the requests, and it sends each one to one of its weighted targets.
+- A **classifier router** does what the Complexity Router and the rules that read `complexity_tier` did: it classifies each request as Simple, Medium, or Complex, and sends each tier to its own targets.
+
+**Who is affected:**
+
+- **Rules kept in the config store** (made in the dashboard or through the API): nothing to do. The upgrade converts them.
+- **`config.json` or Helm values** that use routing rules, the Complexity Router settings, `RoutingRules` in custom roles, or `tier_boundaries` on a router. Rewrite the file with the [migration CLI](#migrate-a-configjson).
+- **API clients** that call the routing rule or Complexity Router endpoints, or send `tier_boundaries`.
+- **Dashboards and alerts** that read the `routing-rule` engine name or the `routing_rule_id` and `routing_rule_name` log fields.
+
+### What maps to what
+
+| Before (v2.x) | Now (v3.0.0) |
+|---|---|
+| A routing rule | A conditional router |
+| A rule that reads `complexity_tier` | A classifier router, with a target for each tier the rule matched |
+| The Complexity Router's settings | Each classifier router's own settings (its **Classifier** tab) |
+| A rule's `scope`, `scope_id`, `priority`, `enabled`, `cel_expression`, and `chain_rule` | The router's `routing` (`chain_rule` is now `chain`) |
+| A rule's `fallbacks` and `ttft_timeout_ms` | Set on each of the router's `targets` |
+| `governance.routing_rules` and `governance.complexity_analyzer_config` in `config.json` | Top-level `model_routers` |
+| `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` in Helm | `bifrost.modelRouters` |
+| `tier_boundaries` and the `complexity_tier` variable | Removed |
+| Log fields `routing_rule_id` and `routing_rule_name`, engine `routing-rule` | `model_router_id` and `model_router_name`, engine `model-router` |
+
+### What the upgrade does
+
+The first time v3.0.0 starts, it turns every routing rule in the config store into a router:
+
+- A rule that converts to one router normally keeps its ID, name, scope, condition, and targets. The migration preserves evaluation order and keeps the priority when available. Existing routers in the same scope follow the converted rules and keep their order.
+- A rule that reads `complexity_tier` becomes a classifier router set to **Try the next router**, so a request on another tier goes on to the next router, as it went on to the next rule. Neighbouring tier rules can share one classifier router, and a rule with a more involved tier condition can become up to four routers chained as one.
+- The routing rule rows stay in the store, unused, for a [rollback](#rolling-back-to-v29x). Routers made from rules carry a **Migrated** tag.
+
+### Migrate a config.json
+
+Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. An empty `routing_rules` list and null values for the other two settings do not block startup. For example, a file with all three settings populated produces this error.
+
+```text
+failed to load config: config.json declares governance.routing_rules, governance.complexity_analyzer_config and tier_boundaries on model router "ops-router", which v3.0.0 removed: routing rules are now model routers. To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json
+```
+
+<Steps>
+<Step title="Run the migration CLI">
+```bash
+npx @maximhq/bifrost-migration-cli routers --config ./config.json
+```
+
+Keep any `migration` fields the CLI writes. In split mode, `previous_priority` preserves dashboard edits when the CLI moves an existing router. For a chained rule split across routers, `chain_group` lets the pieces fire only once per request even when the gateway starts with an empty config store.
+
+The CLI (0.2.0 or later) reads the config store read-only, so each router gets the same ID and priority the upgrade gives it, and writes `config.migrated.json` next to the input. It prints a line for each change: `PLAN` (a rule conversion or custom role change), `MOVE` (a router whose priority moves), `REMOVE` (a key taken out), and `WARN` (something to check by hand).
+</Step>
+
+<Step title="Review and back up">
+Run `diff config.json config.migrated.json` to check the routers and any custom role changes. Then stop the gateway and back up the config store (`config.db` with its `-wal` and `-shm` files, or a `pg_dump`), since v3.0.0 changes it on first start.
+</Step>
+
+<Step title="Start v3.0.0">
+Put `config.migrated.json` in place as `config.json` and start v3.0.0.
+</Step>
+</Steps>
+
+| Flag | Use |
+|---|---|
+| `--config-db <path or URL>` | The config store (a SQLite file or a `postgres://` URL). Found from `config.json` when omitted; required with `--values` for rule conversion |
+| `--file-only` | Convert from the file alone, when the config store keeps nothing between restarts (a container without a volume) |
+| `--dry-run` | Print the plan and write nothing |
+| `--out <path>` | Where to write the result |
+| `--print` | Print only the routers, to paste by hand |
+
+### Migrate Helm values
+
+With the v3.0.0 chart, `helm upgrade` refuses values that still set `routingRules`, `complexityAnalyzerConfig`, or `tier_boundaries`. Copy the release's config store out of the cluster (`config.db` from its volume while no gateway pod runs, or a `postgres://` URL through `kubectl port-forward`), back it up, then:
+
+```bash
+npx @maximhq/bifrost-migration-cli routers --values ./values.yaml --config-db ./config.db
+helm upgrade <release> bifrost/bifrost --version <chart version> -f values.migrated.yaml
+```
+
+For values you cannot rewrite in place (helmfile, Terraform, `--set`), `--print` prints the routers to paste under `bifrost.modelRouters`. Apply any `PLAN role` changes on stderr to `bifrost.governance.roles` by hand.
+
+### Update API clients
+
+The routing rule and Complexity Router endpoints were removed, under `/api/routing` and `/api/governance` alike: a `GET` answers `404`, any other method `405`.
+
+Use the IDs returned by `GET /api/routing/model-routers`. When neighbouring tier rules merge, the shared router takes its ID from the first rule in evaluation order (lowest priority number first). Use that router ID for all the merged rules. A split rule produces multiple IDs, and an ID that is too long or already taken can change.
+
+| Removed | Use instead |
+|---|---|
+| `/api/routing/rules[/{rule_id}]` and `/api/governance/routing-rules[/{rule_id}]` | `/api/routing/model-routers[/{router_id}]`, with `PUT .../targets` and `PUT .../routing` |
+| `/api/routing/complexity-analyzer-config` and `/api/governance/complexity-analyzer-config` | `GET`, `PUT /api/routing/model-routers/{router_id}` |
+| `.../complexity-analyzer-config/reset` | `POST /api/routing/model-routers/{router_id}/reset` |
+| `/api/routing/complexity-analyzer-status[/retry]` | `/api/routing/model-routers/{router_id}/status[/retry]` |
+
+The router API answers `400` for `tier_boundaries`. See [Routers](/features/routers#configuration) for the request shapes.
+
+### Rolling back to v2.9.x
+
+Restore the config store backup and your original `config.json` or values file, then start v2.9.x. Without a backup, delete the routers marked **Migrated** first: the rule rows are still in the store, and v2.9.x would run the classifier routers made from rules alongside the rules themselves.
+
+### Enterprise
+
+- **RBAC:** the **RoutingRules** resource was removed, and each role gets the same permissions on **Routers**. See [Role-Based Access Control](/enterprise/rbac).
+- **Data access control:** a role that could access only routing rules keeps that scope on **Routers**. If it could access both resources, the migration uses the narrower scope, or `own-data` when neither scope contains the other. The CLI applies the same rules to custom roles in `config.json` and Helm values. See [Data Access Control](/enterprise/data-access-control).
+- **Audit logs:** router changes are recorded as `model_router.*` events, in place of `routing_rule.*` and Complexity Router events. See [Audit Logs](/enterprise/audit-logs).
+
+---
+
+## Migration Checklist
+
+<Steps>
+<Step title="Back up the config store before the first v3.0.0 start">
+For SQLite, stop all processes using the config store before copying `config.db` and any `-wal` and `-shm` files. For PostgreSQL, take a `pg_dump`. Keep the backup for rollback.
+</Step>
+
+<Step title="Rewrite config.json and Helm values that declare routing rules">
+Run the [migration CLI](#migrate-a-configjson) and deploy the file it writes.
+</Step>
+
+<Step title="Move API clients to /api/routing/model-routers">
+Replace the removed endpoints using the [endpoint table](#update-api-clients), and stop sending `tier_boundaries`.
+</Step>
+
+<Step title="Update dashboards and alerts">
+Replace `routing-rule` with `model-router`, and `routing_rule_id` and `routing_rule_name` with `model_router_id` and `model_router_name`.
+</Step>
+
+<Step title="Check the routers after the upgrade">
+Open **Models > Routers**: each rule is now a router with a **Migrated** tag, in the same order. On Enterprise, review the **Routers** permissions of any custom role.
+</Step>
+</Steps>

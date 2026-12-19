@@ -407,6 +407,8 @@ func TestClearCtxForFallback(t *testing.T) {
 		schemas.BifrostContextKeyStructuredOutputGrammarRetry,
 		// Tools the previous attempt's provider dropped; the next attempt reports its own.
 		schemas.BifrostContextKeyDroppedUnsupportedTools,
+		// Whether the previous attempt sent safeguards upstream; the next attempt's log row records its own.
+		schemas.BifrostContextKeySafeguardsSent,
 	}
 	// The next attempt resolves its own limits, which needs the same credential and caller.
 	preserved := []schemas.BifrostContextKey{
