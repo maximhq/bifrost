@@ -1603,6 +1603,19 @@ func (c *MCPClientConfig) CodeModeFor(ctx context.Context) bool {
 	return c.IsCodeModeClient
 }
 
+// CredentialTarget is the target the client's per-user credentials are held for: keyed by
+// its client_id, held under a user, a virtual key or a session.
+func (c *MCPClientConfig) CredentialTarget() CredentialTarget {
+	target := MCPClientCredentialTarget(c.ID)
+	target.Name = c.Name
+	if c.OauthConfigID != nil {
+		target.OauthConfigID = *c.OauthConfigID
+	}
+	target.PerUserHeaderKeys = slices.Clone(c.PerUserHeaderKeys)
+	target.AllowedModes = []MCPAuthMode{MCPAuthModeUser, MCPAuthModeVK, MCPAuthModeSession}
+	return target
+}
+
 // UsesCodeModeGlobalOrSlug reports whether the client runs in code mode on /mcp or on its own slug.
 func (c *MCPClientConfig) UsesCodeModeGlobalOrSlug() bool {
 	return c.IsCodeModeClient || c.ServerTypeOnSlug == MCPServerTypeOnSlugEnabled

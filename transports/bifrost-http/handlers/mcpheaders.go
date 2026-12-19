@@ -116,7 +116,7 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	config, cfgErr := h.loadMCPClientConfig(ctx, flow.MCPClientID)
+	config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
 	if cfgErr != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
 		return
@@ -135,7 +135,7 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 	if flow.MCPClient != nil {
 		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
 	} else {
-		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClientID}
+		resp.MCPClient = &mcpClientSummary{ClientID: flow.TargetID}
 	}
 	if flow.VirtualKey != nil {
 		resp.VirtualKey = &virtualKeySummary{ID: flow.VirtualKey.ID, Name: flow.VirtualKey.Name}
@@ -164,7 +164,7 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 			// needs_update row is NOT an active credential and the UI
 			// shouldn't show "you're editing your existing credential"
 			// copy for it (the user must resubmit, not edit-in-place).
-			if cred, lookupErr := h.store.MCPHeadersProvider.GetCredentialByMode(ctx, mode, identity, flow.MCPClientID); lookupErr == nil && cred != nil {
+			if cred, lookupErr := h.store.MCPHeadersProvider.GetCredentialByMode(ctx, mode, identity, flow.TargetID); lookupErr == nil && cred != nil {
 				resp.HasActiveCredential = cred.Status == schemas.MCPHeadersUserCredentialStatusActive
 				resp.SubmittedKeys = sortedKeys(cred.Headers)
 			}
@@ -222,7 +222,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	config, cfgErr := h.loadMCPClientConfig(ctx, flow.MCPClientID)
+	config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
 	if cfgErr != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
 		return
@@ -237,7 +237,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	canonHeaders := mcputils.CanonicalizeHeaderMap(req.Headers)
 	mergedHeaders := canonHeaders
 	if mode, identity, ok := headersFlowIdentity(flow); ok {
-		mergedHeaders = mergeExistingPerUserHeaders(ctx, h.store.MCPHeadersProvider, mode, identity, flow.MCPClientID, canonHeaders)
+		mergedHeaders = mergeExistingPerUserHeaders(ctx, h.store.MCPHeadersProvider, mode, identity, flow.TargetID, canonHeaders)
 	}
 	if missing := missingPerUserHeaderValues(config.PerUserHeaderKeys, mergedHeaders); len(missing) > 0 {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("missing values for required keys: %s", strings.Join(missing, ", ")))
@@ -274,7 +274,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	mode := schemas.MCPAuthMode(flow.FlowMode)
 	cred := &schemas.MCPHeadersUserCredential{
 		ID:          uuid.New().String(),
-		MCPClientID: flow.MCPClientID,
+		MCPClientID: flow.TargetID,
 		AuthMode:    mode,
 		Headers:     filtered,
 		Status:      schemas.MCPHeadersUserCredentialStatusActive,
@@ -319,7 +319,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	clientName := flow.MCPClientID
+	clientName := flow.TargetID
 	if config.Name != "" {
 		clientName = config.Name
 	}
@@ -430,7 +430,7 @@ func (h *MCPPerUserHeadersHandler) revoke(ctx *fasthttp.RequestCtx) {
 		credIdentity = cred.SessionID
 	}
 	if credIdentity != "" {
-		if err := h.store.ConfigStore.DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx, credMode, credIdentity, cred.MCPClientID); err != nil {
+		if err := h.store.ConfigStore.DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx, credMode, credIdentity, cred.Target()); err != nil {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to clear pending submission flows: %v", err))
 			return
 		}
@@ -439,12 +439,12 @@ func (h *MCPPerUserHeadersHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to revoke credential: %v", err))
 		return
 	}
-	evictRevokedCredentialDiscovery(ctx, h.cacheManager, credMode, credIdentity, cred.MCPClientID)
-	credClientName := cred.MCPClientID
+	evictRevokedCredentialDiscovery(ctx, h.cacheManager, credMode, credIdentity, cred.TargetID)
+	credClientName := cred.TargetID
 	if cred.MCPClient != nil && cred.MCPClient.Name != "" {
 		credClientName = cred.MCPClient.Name
 	}
-	lib.RecordAuditChange(ctx, "mcp_header_credential.revoked", "mcp_header_credential", cred.ID, credClientName, auditMCPHeaderCredential(cred.MCPClientID, cred.AuthMode, cred.UserID, cred.VirtualKeyID, nil), nil)
+	lib.RecordAuditChange(ctx, "mcp_header_credential.revoked", "mcp_header_credential", cred.ID, credClientName, auditMCPHeaderCredential(cred.TargetID, cred.AuthMode, cred.UserID, cred.VirtualKeyID, nil), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 

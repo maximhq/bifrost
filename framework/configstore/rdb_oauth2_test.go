@@ -76,7 +76,8 @@ func seedExpiringTokenFixtures(t *testing.T, s *RDBConfigStore) (mkToken func(id
 
 	mkToken = func(id, oauthConfigID, status string) {
 		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-			ID: id, AuthMode: "shared", OauthConfigID: oauthConfigID, Status: status,
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         id, AuthMode: "shared", OauthConfigID: oauthConfigID, Status: status,
 			AccessToken: "at-" + id, TokenType: "Bearer",
 			ExpiresAt: &past, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 		}).Error)
@@ -145,7 +146,8 @@ func TestGetExpiringOauthTokens_FiltersByAuthMode(t *testing.T) {
 	mkToken("tok-shared", "cfg-mixed", "active")
 	mkClient("client-mixed", "cfg-mixed", false)
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-user", AuthMode: "user", OauthConfigID: "cfg-mixed", Status: "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-user", AuthMode: "user", OauthConfigID: "cfg-mixed", Status: "active",
 		AccessToken: "at-tok-user", TokenType: "Bearer",
 		ExpiresAt: &past, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}).Error)
@@ -225,7 +227,8 @@ func TestCreateOauthToken_AdminMode_UpsertsByMCPClientIDNotDuplicate(t *testing.
 	first := &tables.TableMCPOauthToken{
 		ID:          "tok-admin-1",
 		AuthMode:    "admin",
-		MCPClientID: "client-1",
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    "client-1",
 		AccessToken: "first-access-token",
 		TokenType:   "Bearer",
 		Status:      "active",
@@ -238,7 +241,8 @@ func TestCreateOauthToken_AdminMode_UpsertsByMCPClientIDNotDuplicate(t *testing.
 	second := &tables.TableMCPOauthToken{
 		ID:          "tok-admin-2",
 		AuthMode:    "admin",
-		MCPClientID: "client-1",
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    "client-1",
 		AccessToken: "second-access-token",
 		TokenType:   "Bearer",
 		Status:      "active",
@@ -246,7 +250,7 @@ func TestCreateOauthToken_AdminMode_UpsertsByMCPClientIDNotDuplicate(t *testing.
 	require.NoError(t, s.CreateOauthToken(ctx, second))
 
 	var rows []tables.TableMCPOauthToken
-	require.NoError(t, s.DB().Where("auth_mode = ? AND mcp_client_id = ?", "admin", "client-1").Find(&rows).Error)
+	require.NoError(t, s.DB().Where("auth_mode = ? AND target_kind = ? AND target_id = ?", "admin", schemas.CredentialTargetMCPClient, "client-1").Find(&rows).Error)
 	require.Len(t, rows, 1, "must reuse the existing row for this binding, not insert a duplicate")
 	assert.Equal(t, "second-access-token", rows[0].AccessToken, "the repair's new credential must win")
 
@@ -254,7 +258,8 @@ func TestCreateOauthToken_AdminMode_UpsertsByMCPClientIDNotDuplicate(t *testing.
 	other := &tables.TableMCPOauthToken{
 		ID:          "tok-admin-3",
 		AuthMode:    "admin",
-		MCPClientID: "client-2",
+		TargetKind:  schemas.CredentialTargetMCPClient,
+		TargetID:    "client-2",
 		AccessToken: "other-client-access-token",
 		TokenType:   "Bearer",
 		Status:      "active",
@@ -911,7 +916,8 @@ func TestRefreshOauthTokenFieldsIfActive_CAS(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-1", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-1", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
 		AccessToken: "at-original", RefreshToken: "rt-original", TokenType: "Bearer",
 		ExpiresAt: &future, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}).Error)
@@ -955,7 +961,8 @@ func TestRefreshOauthTokenFieldsIfActive_StatusGuardStillApplies(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-2", AuthMode: "shared", OauthConfigID: "cfg-2", Status: "needs_reauth",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-2", AuthMode: "shared", OauthConfigID: "cfg-2", Status: "needs_reauth",
 		AccessToken: "at-original", RefreshToken: "rt-original", TokenType: "Bearer",
 		ExpiresAt: &future, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}).Error)
@@ -985,7 +992,8 @@ func TestMarkOauthTokenNeedsReauthIfUnrenewable(t *testing.T) {
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-				ID: tc.id, AuthMode: "shared", OauthConfigID: "cfg-" + tc.id, Status: tc.status,
+				TargetKind: schemas.CredentialTargetMCPClient,
+				ID:         tc.id, AuthMode: "shared", OauthConfigID: "cfg-" + tc.id, Status: tc.status,
 				AccessToken: "at", RefreshToken: tc.refreshToken, TokenType: "Bearer",
 				ExpiresAt: tc.expiresAt, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 			}).Error)
@@ -1022,7 +1030,7 @@ func TestMarkOauthTokenNeedsReauthIfUnrenewable_DeletesTheCallersDiscovery(t *te
 		t.Run(tc.id, func(t *testing.T) {
 			user := tc.user
 			require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-				ID: tc.id, AuthMode: string(schemas.MCPAuthModeUser), UserID: &user, MCPClientID: "notes",
+				ID: tc.id, AuthMode: string(schemas.MCPAuthModeUser), UserID: &user, TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes",
 				OauthConfigID: "cfg-" + tc.id, Status: "active", AccessToken: "at", TokenType: "Bearer",
 				ExpiresAt: tc.expiresAt, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 			}).Error)
@@ -1060,7 +1068,7 @@ func TestMarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			user := "user-" + tc.id
 			require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-				ID: tc.id, AuthMode: string(schemas.MCPAuthModeUser), UserID: &user, MCPClientID: "notion",
+				ID: tc.id, AuthMode: string(schemas.MCPAuthModeUser), UserID: &user, TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notion",
 				OauthConfigID: "cfg-" + tc.id, Status: tc.status, AccessToken: "at", RefreshToken: tc.storedRefreshToken,
 				TokenType: "Bearer", ExpiresAt: &future, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 			}).Error)
@@ -1274,7 +1282,7 @@ func TestGetLastSignedInOauthUserTokens_OrdersBySignIn(t *testing.T) {
 	ctx := context.Background()
 
 	create := func(id, mode, identity, client string) {
-		token := &tables.TableMCPOauthToken{ID: id, AuthMode: mode, MCPClientID: client, AccessToken: id + "-access", TokenType: "Bearer", Status: "active"}
+		token := &tables.TableMCPOauthToken{ID: id, AuthMode: mode, TargetKind: schemas.CredentialTargetMCPClient, TargetID: client, AccessToken: id + "-access", TokenType: "Bearer", Status: "active"}
 		switch mode {
 		case "vk":
 			token.VirtualKeyID = &identity
@@ -1306,7 +1314,7 @@ func TestGetLastSignedInOauthUserTokens_OrdersBySignIn(t *testing.T) {
 
 	// Signing in again on the first binding makes it the last sign-in.
 	identity := "vk-1"
-	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-again", AuthMode: "vk", VirtualKeyID: &identity, MCPClientID: "client-1", AccessToken: "again", TokenType: "Bearer", Status: "active"}))
+	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-again", AuthMode: "vk", VirtualKeyID: &identity, TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", AccessToken: "again", TokenType: "Bearer", Status: "active"}))
 	rows, err = s.GetLastSignedInOauthUserTokens(ctx, "client-1", 1)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
@@ -1341,7 +1349,7 @@ func TestGetLastSignedInOauthUserTokens_OrdersBySignIn(t *testing.T) {
 	assert.Equal(t, "vk-1", *standIns["client-1"].VirtualKeyID, "the row carries the identity to display")
 
 	// Signing in again on the binding that stands in keeps the record.
-	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-once-more", AuthMode: "vk", VirtualKeyID: &identity, MCPClientID: "client-1", AccessToken: "once-more", TokenType: "Bearer", Status: "active"}))
+	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-once-more", AuthMode: "vk", VirtualKeyID: &identity, TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", AccessToken: "once-more", TokenType: "Bearer", Status: "active"}))
 	assert.Equal(t, map[string]string{"client-1": "first"}, standIn("client-1"))
 
 	// A stand-in whose sign-in is no longer active is not reported.
@@ -1353,7 +1361,7 @@ func TestGetLastSignedInOauthUserTokens_OrdersBySignIn(t *testing.T) {
 	// Installing an admin credential ends the stand-in: a later failure must not name the old one.
 	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "other-client", time.Now()))
 	require.Equal(t, map[string]string{"client-2": "other-client"}, standIn("client-2"))
-	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{ID: "staged", AuthMode: "shared", OauthConfigID: "cfg-2", AccessToken: "fresh", TokenType: "Bearer", Status: "active"}).Error)
+	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{TargetKind: schemas.CredentialTargetMCPClient, ID: "staged", AuthMode: "shared", OauthConfigID: "cfg-2", AccessToken: "fresh", TokenType: "Bearer", Status: "active"}).Error)
 	require.NoError(t, s.PromoteSharedOauthTokenToAdmin(ctx, "cfg-2", "client-2"))
 	assert.Empty(t, standIn("client-2"))
 }

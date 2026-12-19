@@ -51,7 +51,7 @@ func TestTokenRow_TokenOnlyFields(t *testing.T) {
 	if empty.HasRefreshToken == nil || *empty.HasRefreshToken {
 		t.Fatalf("has_refresh_token = %v, want false", empty.HasRefreshToken)
 	}
-	if flow := flowRow(configstoreTables.TableMCPOauthFlow{ID: "f1", FlowMode: "user"}); flow.HasRefreshToken != nil || flow.Scopes != nil {
+	if flow := flowRow(configstoreTables.TableMCPOauthFlow{TargetKind: schemas.CredentialTargetMCPClient, ID: "f1", FlowMode: "user"}); flow.HasRefreshToken != nil || flow.Scopes != nil {
 		t.Fatalf("flow rows must omit token-only fields, got scopes=%#v has_refresh_token=%v", flow.Scopes, flow.HasRefreshToken)
 	}
 }
@@ -67,19 +67,22 @@ func TestMCPClientCredentialResponse(t *testing.T) {
 	refreshed := updated
 
 	adminToken := &configstoreTables.TableMCPOauthToken{
-		ID: "admin", AuthMode: "admin", Status: "needs_reauth",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "admin", AuthMode: "admin", Status: "needs_reauth",
 		StatusReason: "provider rejected the refresh (HTTP 400, invalid_grant: Token has been expired or revoked.)",
 		AccessToken:  "secret", RefreshToken: "",
 		Scopes: "null", CreatedAt: created, UpdatedAt: updated,
 	}
 	sharedToken := &configstoreTables.TableMCPOauthToken{
-		ID: "shared", AuthMode: "shared", Status: "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "shared", AuthMode: "shared", Status: "active",
 		AccessToken: "secret", RefreshToken: "refresh-secret",
 		ExpiresAt: &expires, LastRefreshedAt: &refreshed,
 		Scopes: `["repo","read:org"]`, CreatedAt: created, UpdatedAt: updated,
 	}
 	adminCred := &configstoreTables.TableMCPPerUserHeaderCredential{
-		ID: "cred", AuthMode: "admin", Status: "needs_update", CreatedAt: created, UpdatedAt: updated,
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "cred", AuthMode: "admin", Status: "needs_update", CreatedAt: created, UpdatedAt: updated,
 	}
 	if err := adminCred.SetHeaders(map[string]string{"X-Tenant-ID": "acme", "X-API-Key": "k"}); err != nil {
 		t.Fatal(err)

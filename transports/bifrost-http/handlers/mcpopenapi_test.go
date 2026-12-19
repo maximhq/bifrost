@@ -747,7 +747,7 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 
 	now := time.Now()
 	flow := &configstoreTables.TableMCPPerUserHeaderFlow{
-		ID: "flow-openapi-1", MCPClientID: client.ID, SessionID: "session-1", FlowMode: string(schemas.MCPAuthModeSession),
+		ID: "flow-openapi-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, SessionID: "session-1", FlowMode: string(schemas.MCPAuthModeSession),
 		Status: "pending", ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now,
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
@@ -770,7 +770,7 @@ func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 
 	expired := time.Now().Add(-time.Minute)
 	flow := &configstoreTables.TableMCPPerUserHeaderFlow{
-		ID: "flow-expired-1", MCPClientID: client.ID, SessionID: "session-1", FlowMode: string(schemas.MCPAuthModeSession),
+		ID: "flow-expired-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, SessionID: "session-1", FlowMode: string(schemas.MCPAuthModeSession),
 		Status: "pending", ExpiresAt: expired, CreatedAt: expired.Add(-15 * time.Minute), UpdatedAt: expired,
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))

@@ -264,12 +264,12 @@ func (s *dcrConfigStore) GetOauthFlowByID(ctx context.Context, id string) (*tabl
 	return &flow, nil
 }
 
-func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
-	if mcpClientID == "" || mode != schemas.MCPAuthModeAdmin {
+func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndTarget(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthFlow, error) {
+	if target.ID == "" || mode != schemas.MCPAuthModeAdmin {
 		return nil, nil
 	}
 	var flow tables.TableMCPOauthFlow
-	err := s.db.WithContext(ctx).Where("flow_mode = ? AND mcp_client_id = ?", "admin", mcpClientID).First(&flow).Error
+	err := s.db.WithContext(ctx).Where("flow_mode = ? AND target_kind = ? AND target_id = ?", "admin", string(target.Kind), target.ID).First(&flow).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
@@ -462,7 +462,8 @@ func dcrFixture(t *testing.T, as *evictableAuthServer, store *dcrConfigStore, pr
 	require.NoError(t, store.db.Create(&tables.TableMCPOauthToken{
 		ID:            dcrTokenID,
 		AuthMode:      "shared",
-		MCPClientID:   dcrMCPClientID,
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      dcrMCPClientID,
 		OauthConfigID: initiation.OauthConfigID,
 		Status:        "active",
 		AccessToken:   "at-for-" + registeredClientID,
@@ -605,7 +606,8 @@ func TestReregisterDynamicClient_CascadesEveryBoundToken(t *testing.T) {
 	require.NoError(t, store.db.Create(&tables.TableMCPOauthToken{
 		ID:            dcrUserTokenID,
 		AuthMode:      "user",
-		MCPClientID:   dcrMCPClientID,
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      dcrMCPClientID,
 		OauthConfigID: oauthConfigID,
 		UserID:        bifrost.Ptr("user-1"),
 		Status:        "active",
@@ -865,7 +867,7 @@ func TestOAuthLoopbackProviderFollowsPrivateTargetAllowlist(t *testing.T) {
 			oauthConfigID, _ := dcrFixture(t, as, store, provider)
 			if tc.unlinked {
 				require.NoError(t, store.db.Where("client_id = ?", dcrMCPClientID).Delete(&tables.TableMCPClient{}).Error)
-				require.NoError(t, store.db.Model(&tables.TableMCPOauthToken{}).Where("id = ?", dcrTokenID).Update("mcp_client_id", "").Error)
+				require.NoError(t, store.db.Model(&tables.TableMCPOauthToken{}).Where("id = ?", dcrTokenID).Update("target_id", "").Error)
 			} else {
 				require.NoError(t, store.db.Model(&tables.TableMCPClient{}).Where("client_id = ?", dcrMCPClientID).Update("require_public_target", tc.requirePublicTarget).Error)
 			}
@@ -1198,7 +1200,7 @@ func TestSignIn_ClientIDMetadataDocumentFollowsBaseURL(t *testing.T) {
 			provider.SetHostedClientMetadataDocumentURL(func() string { return tc.hosted })
 			require.NoError(t, store.db.Create(&tables.TableMCPClient{ClientID: dcrMCPClientID, Name: "grafana", OauthConfigID: bifrost.Ptr(initiation.OauthConfigID)}).Error)
 			require.NoError(t, store.db.Create(&tables.TableMCPOauthToken{
-				ID: "cimd-token", AuthMode: "shared", MCPClientID: dcrMCPClientID, OauthConfigID: initiation.OauthConfigID,
+				ID: "cimd-token", AuthMode: "shared", TargetKind: schemas.CredentialTargetMCPClient, TargetID: dcrMCPClientID, OauthConfigID: initiation.OauthConfigID,
 				Status: "active", AccessToken: "at", TokenType: "Bearer",
 			}).Error)
 
@@ -1255,7 +1257,7 @@ func TestSignIn_StaleClientIDMetadataDocumentMoveIsNotRepeated(t *testing.T) {
 	require.Equal(t, newBase+"/api/oauth/client-metadata.json", moved.GetResolvedClientID())
 	// The winner's sign-in completes under the new client_id.
 	require.NoError(t, store.db.Create(&tables.TableMCPOauthToken{
-		ID: "fresh-token", AuthMode: "shared", MCPClientID: dcrMCPClientID, OauthConfigID: initiation.OauthConfigID,
+		ID: "fresh-token", AuthMode: "shared", TargetKind: schemas.CredentialTargetMCPClient, TargetID: dcrMCPClientID, OauthConfigID: initiation.OauthConfigID,
 		Status: "active", AccessToken: "at", TokenType: "Bearer",
 	}).Error)
 
@@ -1471,7 +1473,7 @@ func TestCompleteFlow_RefusesCodeAfterAuthorizationServerChange(t *testing.T) {
 				RedirectURI: "http://localhost/callback", Issuer: "https://new.example.com",
 			}
 			store.flow = &tables.TableMCPOauthFlow{
-				ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
+				ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
 				SessionID: "sess-1", FlowMode: string(mode), Status: "claiming", ExpiresAt: time.Now().Add(10 * time.Minute),
 				Issuer: "https://old.example.com",
 			}
