@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -469,6 +472,141 @@ func TestConcurrentChangesToOnePluginCleanEachInstanceOnce(t *testing.T) {
 		require.NoError(t, server.RemovePlugin(ctx, "http-only"))
 		for n, instance := range instances {
 			require.EqualValues(t, 1, instance.cleanups.Load(), "iteration %d: instance %d was not cleaned up exactly once", i, n)
+		}
+	}
+}
+
+const serverTestStarlarkScript = "def pre_llm_hook(ctx, req):\n    req.model = 'gpt-4o-mini'\n"
+
+func TestInstantiatePluginFromSourceLoadsStarlark(t *testing.T) {
+	prev := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prev }()
+	cfg := libtest.FileOnly(t, &lib.Config{StarlarkLoader: dynamicPlugins.NewStarlarkPluginLoader(nil)}, nil, nil)
+	src := serverTestStarlarkScript
+	plugin, err := InstantiatePluginFromSource(context.Background(), "rewrite", &schemas.PluginSource{Source: &src}, map[string]any{"n": 1}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plugin.(*dynamicPlugins.StarlarkPlugin); !ok {
+		t.Fatalf("plugin = %T, want a Starlark plugin", plugin)
+	}
+	if plugin.GetName() != "rewrite" {
+		t.Errorf("name = %q, want the configured one", plugin.GetName())
+	}
+	if got := InferPluginTypes(plugin); !slices.Equal(got, []schemas.PluginType{schemas.PluginTypeLLM}) {
+		t.Errorf("types = %v, want only llm", got)
+	}
+}
+
+func TestInstantiatePluginFromSourceRefusesAnInvalidSource(t *testing.T) {
+	prev := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prev }()
+	cfg := libtest.FileOnly(t, &lib.Config{StarlarkLoader: dynamicPlugins.NewStarlarkPluginLoader(nil)}, nil, nil)
+	goType := schemas.CustomPluginTypeGo
+	_, err := InstantiatePluginFromSource(context.Background(), "bad", &schemas.PluginSource{Type: &goType}, nil, cfg)
+	if !errors.Is(err, lib.ErrInvalidPluginConfig) {
+		t.Fatalf("err = %v, want an invalid plugin config error", err)
+	}
+	src := serverTestStarlarkScript
+	_, err = InstantiatePluginFromSource(context.Background(), "nostar", &schemas.PluginSource{Source: &src}, nil, libtest.FileOnly(t, &lib.Config{}, nil, nil))
+	if err == nil || !strings.Contains(err.Error(), "starlark plugins are not available") {
+		t.Fatalf("err = %v, want starlark unavailable", err)
+	}
+}
+
+// TestLoadCustomPluginsStarlark pins boot loading: an enabled script is loaded under its
+// configured name, and a disabled one is reported disabled without being fetched or run.
+func TestLoadCustomPluginsStarlark(t *testing.T) {
+	prev := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prev }()
+	enabled, disabled, broken := serverTestStarlarkScript, "fail('must not run')\n", "def pre_llm_hook(ctx, req:\n"
+	ctx := context.Background()
+	cfg := libtest.Config(t, nil, nil)
+	cfg.StarlarkLoader = dynamicPlugins.NewStarlarkPluginLoader(nil)
+	for _, row := range []*configstoreTables.TablePlugin{
+		{Name: "script-on", Enabled: true, IsCustom: true, Source: &enabled},
+		{Name: "script-off", Enabled: false, IsCustom: true, Source: &disabled},
+		{Name: "script-broken", Enabled: true, IsCustom: true, Source: &broken},
+	} {
+		require.NoError(t, cfg.ConfigStore.CreatePlugin(ctx, row))
+	}
+	require.NoError(t, cfg.LiveStore.RefreshKind(ctx, livestore.KindPlugin))
+	s := &BifrostHTTPServer{Config: cfg}
+	if err := s.loadCustomPlugins(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.FindPluginByName("script-on"); err != nil {
+		t.Errorf("enabled script not loaded: %v", err)
+	}
+	if _, err := cfg.FindPluginByName("script-off"); err == nil {
+		t.Error("a disabled script must not be loaded")
+	}
+	statuses := map[string]schemas.PluginStatus{}
+	for _, st := range cfg.GetPluginStatus() {
+		statuses[st.Name] = st
+	}
+	if statuses["script-on"].Status != schemas.PluginStatusActive {
+		t.Errorf("script-on status = %+v, want active", statuses["script-on"])
+	}
+	if statuses["script-off"].Status != schemas.PluginStatusDisabled {
+		t.Errorf("script-off status = %+v, want disabled", statuses["script-off"])
+	}
+	// A stored script that does not compile is skipped with its error, and the rest still load.
+	if _, err := cfg.FindPluginByName("script-broken"); err == nil {
+		t.Error("a script that does not compile must not be loaded")
+	}
+	if st := statuses["script-broken"]; st.Status != schemas.PluginStatusError || len(st.Logs) == 0 || !strings.Contains(st.Logs[0], "error loading plugin script-broken") {
+		t.Errorf("script-broken status = %+v, want error with the load failure", st)
+	}
+}
+
+// recordingTestLogger keeps every line logged at Info or Error.
+type recordingTestLogger struct {
+	noopTestLogger
+	lines *[]string
+}
+
+func (l recordingTestLogger) Info(format string, args ...any) {
+	*l.lines = append(*l.lines, fmt.Sprintf(format, args...))
+}
+func (l recordingTestLogger) Error(format string, args ...any) {
+	*l.lines = append(*l.lines, fmt.Sprintf(format, args...))
+}
+
+// urlRecordingLoader is a Go plugin loader that fails every load.
+type urlRecordingLoader struct{}
+
+func (urlRecordingLoader) LoadPlugin(string, any) (schemas.BasePlugin, error) {
+	return nil, errors.New("not loadable")
+}
+func (urlRecordingLoader) VerifyBasePlugin(string) (string, error) {
+	return "", errors.New("not loadable")
+}
+
+// TestLoadingAPluginLogsNoURLCredentials pins that loading a custom plugin of either kind from
+// a URL logs the URL without its userinfo and query, which may hold a token.
+func TestLoadingAPluginLogsNoURLCredentials(t *testing.T) {
+	var lines []string
+	prev := logger
+	logger = recordingTestLogger{lines: &lines}
+	defer func() { logger = prev }()
+	cfg := libtest.FileOnly(t, &lib.Config{StarlarkLoader: dynamicPlugins.NewStarlarkPluginLoader(nil), PluginLoader: urlRecordingLoader{}}, nil, nil)
+	for kind, path := range map[schemas.CustomPluginType]string{
+		schemas.CustomPluginTypeStarlark: "https://user:hunter2@plugins.example/plugin.star?token=hunter2",
+		schemas.CustomPluginTypeGo:       "https://user:hunter2@plugins.example/plugin.so?token=hunter2",
+	} {
+		lines = lines[:0]
+		source := &schemas.PluginSource{Type: &kind, Path: &path}
+		_, err := InstantiatePluginFromSource(context.Background(), "remote", source, nil, cfg)
+		require.Error(t, err, kind)
+		require.NotContains(t, err.Error(), "hunter2", kind)
+		require.NotEmpty(t, lines, "%s: loading logged nothing", kind)
+		for _, line := range lines {
+			require.NotContains(t, line, "hunter2", kind)
+			require.Contains(t, line, "https://plugins.example/plugin.", "%s: the log names where the plugin comes from", kind)
 		}
 	}
 }

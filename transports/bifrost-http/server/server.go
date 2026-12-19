@@ -2524,7 +2524,7 @@ func (s *BifrostHTTPServer) loadPlugin(ctx context.Context, record *registry.Plu
 		}
 		config = normalized
 	}
-	plugin, err := InstantiatePlugin(s.PluginInitContext(), name, record.Path, config, s.Config)
+	plugin, err := InstantiatePluginFromSource(s.PluginInitContext(), name, record.CustomSource(), config, s.Config)
 	if err != nil {
 		return s.pluginLoadFailed(name, err)
 	}
@@ -3928,6 +3928,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		}
 	}
 	s.Config.PluginLoader = dynamicPlugins.NewSharedObjectPluginLoader(pluginDownloadAllowlist, dynamicPlugins.WithHTTPClientFactory(s.HTTPClientFactory))
+	// Starlark scripts from a URL go through the same SSRF policy and URL allowlist as .so downloads.
+	s.Config.StarlarkLoader = dynamicPlugins.NewStarlarkPluginLoader(dynamicPlugins.NewProxiedPluginDownloadClient(pluginDownloadAllowlist, s.HTTPClientFactory))
 	// Initialize log retention cleaner if log store is configured
 	if s.Config.LogsStore != nil {
 		// If log retention days remains 0, then we wont be initializing the log retention cleaner
