@@ -62,6 +62,11 @@ func TestToCohereChatRequestToolChoice(t *testing.T) {
 			want:       &none,
 		},
 		{
+			name:       "none struct maps to NONE",
+			toolChoice: &schemas.ChatToolChoice{ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{Type: schemas.ChatToolChoiceTypeNone}},
+			want:       &none,
+		},
+		{
 			name:       "required string",
 			toolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("required")},
 			want:       &required,

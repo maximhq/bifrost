@@ -222,7 +222,8 @@ func ToCohereChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) (*Coh
 		// Convert tool choice. Cohere only accepts REQUIRED and NONE; leaving
 		// tool_choice unset lets the model decide, which is what "auto" means.
 		if toolChoice := bifrostReq.Params.ToolChoice; toolChoice != nil {
-			if toolChoice.ChatToolChoiceStr != nil && schemas.ChatToolChoiceType(*toolChoice.ChatToolChoiceStr) == schemas.ChatToolChoiceTypeNone {
+			if (toolChoice.ChatToolChoiceStr != nil && schemas.ChatToolChoiceType(*toolChoice.ChatToolChoiceStr) == schemas.ChatToolChoiceTypeNone) ||
+				(toolChoice.ChatToolChoiceStruct != nil && toolChoice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone) {
 				choice := ToolChoiceNone
 				cohereReq.ToolChoice = &choice
 			} else if toolChoice.IsForced() {
