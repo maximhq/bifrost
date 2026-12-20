@@ -299,11 +299,24 @@ func TestGenerationConfig_TopKAcceptsIntegerValuedFloat(t *testing.T) {
 		})
 
 		t.Run(u.name+"/null clears prior value on reuse", func(t *testing.T) {
-			for _, body := range []string{`{"topK": null}`, `{"top_k": null}`} {
+			for _, body := range []string{
+				`{"topK": null}`,
+				`{"TopK": null}`,
+				`{"TOPK": null}`,
+				`{"top_k": null}`,
+				`{"Top_K": null}`,
+				`{"TopK": null, "top_k": 20.0}`,
+			} {
 				cfg := GenerationConfig{TopK: schemas.Ptr(40)}
 				require.NoError(t, u.fn([]byte(body), &cfg))
 				assert.Nil(t, cfg.TopK, "body=%s", body)
 			}
+
+			// Control: omitting topK/top_k must leave a reused config's TopK intact.
+			cfg := GenerationConfig{TopK: schemas.Ptr(40)}
+			require.NoError(t, u.fn([]byte(`{"temperature": 0.5}`), &cfg))
+			require.NotNil(t, cfg.TopK)
+			assert.Equal(t, 40, *cfg.TopK)
 		})
 
 		invalidCases := []struct {

@@ -1266,6 +1266,7 @@ type GenerationConfig struct {
 type flexibleInt struct {
 	value int
 	valid bool
+	seen  bool
 }
 
 var flexibleNumberJSON = sonic.Config{UseNumber: true}.Froze()
@@ -1280,6 +1281,7 @@ func (i *flexibleInt) UnmarshalJSON(data []byte) error {
 	case nil:
 		i.value = 0
 		i.valid = false
+		i.seen = true
 		return nil
 	case json.Number:
 		parsed, err := parseExactJSONInt(string(typedValue))
@@ -1288,6 +1290,7 @@ func (i *flexibleInt) UnmarshalJSON(data []byte) error {
 		}
 		i.value = parsed
 		i.valid = true
+		i.seen = true
 		return nil
 	default:
 		return fmt.Errorf("invalid integer value %v", typedValue)
@@ -1369,8 +1372,8 @@ func parseExactJSONInt(numStr string) (int, error) {
 	return int(parsed), nil
 }
 
-func flexibleIntPtr(v *flexibleInt) *int {
-	if v == nil || !v.valid {
+func flexibleIntPtr(v flexibleInt) *int {
+	if !v.valid {
 		return nil
 	}
 	out := v.value
@@ -1412,8 +1415,8 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 		SpeechConfigSnake         *SpeechConfig                   `json:"speech_config,omitempty"`
 		StopSequencesSnake        []string                        `json:"stop_sequences,omitempty"`
 		ThinkingConfigSnake       *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
-		TopK                      *flexibleInt                    `json:"topK,omitempty"`
-		TopKSnake                 *flexibleInt                    `json:"top_k,omitempty"`
+		TopK                      flexibleInt                     `json:"topK,omitempty"`
+		TopKSnake                 flexibleInt                     `json:"top_k,omitempty"`
 		TopPSnake                 *float64                        `json:"top_p,omitempty"`
 	}{
 		Alias: (*Alias)(g),
@@ -1482,9 +1485,9 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	if !hasJSONKey(data, "thinkingConfig") && aux.ThinkingConfigSnake != nil {
 		g.ThinkingConfig = aux.ThinkingConfigSnake
 	}
-	if hasJSONKey(data, "topK") || aux.TopK != nil {
+	if aux.TopK.seen {
 		g.TopK = flexibleIntPtr(aux.TopK)
-	} else if hasJSONKey(data, "top_k") || aux.TopKSnake != nil {
+	} else if aux.TopKSnake.seen {
 		g.TopK = flexibleIntPtr(aux.TopKSnake)
 	}
 	if !hasJSONKey(data, "topP") && aux.TopPSnake != nil {
