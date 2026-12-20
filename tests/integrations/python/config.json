@@ -265,6 +265,13 @@
           },
           "weight": 1,
           "models": ["*"],
+          "aliases": {
+            "bf-publisher-muse": {
+              "model_id": "meta/muse-ember-1.1",
+              "region": "global",
+              "vertex_endpoint": { "format": "openai_responses", "publisher": "meta" }
+            }
+          },
           "use_for_batch_api": true,
           "blacklisted_models": [
             "claude-sonnet-4-6",

@@ -9612,6 +9612,20 @@ func resolveToolModelAlias(aliases schemas.KeyAliases, model string) (string, bo
 	return aliasConfig.ModelID, true
 }
 
+func prepareChatDispatch(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest, vertexPublisher bool) (*schemas.BifrostChatRequest, func(), *schemas.BifrostError) {
+	if !vertexPublisher {
+		return req, nil, routeChatReasoningMode(ctx, provider, req)
+	}
+	req, restore, err := vertex.PreparePublisherChat(ctx, req)
+	if err == nil && req.Params != nil && req.Params.Reasoning != nil && req.Params.Reasoning.Mode != nil {
+		prior, _ := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+		if i := slices.Index(prior, "reasoning.mode"); i >= 0 {
+			ctx.SetValue(schemas.BifrostContextKeyCompatDroppedParams, slices.Delete(slices.Clone(prior), i, i+1))
+		}
+	}
+	return req, restore, err
+}
+
 // prepareResponsesRequest returns the Responses request to dispatch for one attempt:
 // billing metadata restored for Anthropic models, prompt-cache breakpoints
 // injected, then embedded client tools promoted and namespace
@@ -9639,7 +9653,7 @@ func routeChatReasoningMode(ctx *schemas.BifrostContext, provider schemas.Provid
 	if schemas.ChatReasoningModeRequiresResponses(schemas.ResolveBaseProvider(ctx, provider.GetProviderKey())) {
 		// The Responses API has no equivalent for these chat parameters, so the conversion
 		// would drop them silently and serve a weaker contract than the caller asked for.
-		if unsupported := chatParamsWithoutResponsesEquivalent(req.Params); len(unsupported) > 0 {
+		if unsupported := schemas.ChatParamsWithoutResponsesEquivalent(req.Params); len(unsupported) > 0 {
 			sc := fasthttp.StatusBadRequest
 			return &schemas.BifrostError{
 				IsBifrostError: false,
@@ -9658,41 +9672,6 @@ func routeChatReasoningMode(ctx *schemas.BifrostContext, provider schemas.Provid
 		ctx.SetValue(schemas.BifrostContextKeyCompatDroppedParams, append(slices.Clip(prior), "reasoning.mode"))
 	}
 	return nil
-}
-
-// chatParamsWithoutResponsesEquivalent lists the set chat parameters that
-// ToResponsesRequest cannot carry to the Responses API. user is left out: it only
-// buckets caching and abuse detection and does not change the output contract.
-func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
-	var out []string
-	if p.N != nil && *p.N > 1 {
-		out = append(out, "n > 1")
-	}
-	if len(p.Stop) > 0 {
-		out = append(out, "stop")
-	}
-	if p.Seed != nil {
-		out = append(out, "seed")
-	}
-	if p.LogitBias != nil && len(*p.LogitBias) > 0 {
-		out = append(out, "logit_bias")
-	}
-	if p.PresencePenalty != nil {
-		out = append(out, "presence_penalty")
-	}
-	if p.FrequencyPenalty != nil {
-		out = append(out, "frequency_penalty")
-	}
-	if p.Audio != nil || slices.Contains(p.Modalities, "audio") {
-		out = append(out, "audio")
-	}
-	if p.Prediction != nil {
-		out = append(out, "prediction")
-	}
-	if p.WebSearchOptions != nil {
-		out = append(out, "web_search_options")
-	}
-	return out
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
@@ -9979,8 +9958,13 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	request := chatRequest
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
-	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
+	vertexPublisher := len(key.Aliases) > 0 && schemas.IsVertexPublisher(ctx)
+	chatRequest, restore, bifrostError := prepareChatDispatch(ctx, provider, chatRequest, vertexPublisher)
+	if bifrostError != nil {
 		return nil, bifrostError
+	}
+	if restore != nil {
+		defer restore()
 	}
 	automatic := bifrost.chatViaResponses(ctx, provider, request, chatRequest)
 	if changeType, _ := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); automatic || changeType == schemas.ResponsesRequest {
@@ -9998,6 +9982,11 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 				return nil, bifrostError
 			}
 			providerUtils.RestoreResponsesToolCalls(responsesRequest, responsesResponse)
+			if vertexPublisher {
+				chatResponse, err := vertex.PublisherChatResponse(responsesResponse)
+				chatResponse.BackfillParams(original)
+				return chatResponse, err
+			}
 			chatResponse := responsesResponse.ToBifrostChatResponse()
 			if chatResponse != nil {
 				// RawResponse is still the Responses body; integrations must not echo it as chat.
@@ -10059,8 +10048,13 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest *schemas.BifrostChatRequest, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	request := chatRequest
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
-	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
+	vertexPublisher := len(key.Aliases) > 0 && schemas.IsVertexPublisher(ctx)
+	chatRequest, restore, bifrostError := prepareChatDispatch(ctx, provider, chatRequest, vertexPublisher)
+	if bifrostError != nil {
 		return nil, bifrostError
+	}
+	if restore != nil {
+		defer restore()
 	}
 	automatic := bifrost.chatViaResponses(ctx, provider, request, chatRequest)
 	if changeType, _ := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); automatic || changeType == schemas.ResponsesRequest {
@@ -10073,8 +10067,12 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 			if bifrostError != nil {
 				return nil, bifrostError
 			}
-			// Custom tool events are restored before the conversion to chat chunks sees them.
-			return provider.ResponsesStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest), responsesRequest), postHookSpanFinalizer, key, responsesRequest)
+			var fallbackModel string
+			if vertexPublisher {
+				fallbackModel = schemas.VertexPublisherModel(responsesRequest.Model)
+			}
+			hook := providerUtils.WrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest, fallbackModel)
+			return provider.ResponsesStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(hook, responsesRequest), postHookSpanFinalizer, key, responsesRequest)
 		}
 	}
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
@@ -10621,7 +10619,7 @@ func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, c
 		if changeType, ok := req.Context.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
 			chatRequest := req.BifrostRequest.TextCompletionRequest.ToBifrostChatRequest()
 			if chatRequest != nil {
-				return provider.ChatCompletionStream(req.Context, wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ChatCompletionRequest), postHookSpanFinalizer, key, prepareChatRequest(req.Context, config, provider.GetProviderKey(), chatRequest))
+				return provider.ChatCompletionStream(req.Context, providerUtils.WrapConvertedStreamPostHookRunner(postHookRunner, schemas.ChatCompletionRequest, ""), postHookSpanFinalizer, key, prepareChatRequest(req.Context, config, provider.GetProviderKey(), chatRequest))
 			}
 		}
 		return provider.TextCompletionStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.TextCompletionRequest)

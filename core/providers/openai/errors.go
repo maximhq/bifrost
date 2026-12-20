@@ -12,6 +12,27 @@ import (
 // ErrorConverter is a function that converts provider-specific error responses to BifrostError.
 type ErrorConverter func(resp *fasthttp.Response) *schemas.BifrostError
 
+// ResponsesFailure returns the provider error for a failed generation on a successful HTTP response.
+func ResponsesFailure(response *schemas.BifrostResponsesResponse) *schemas.BifrostError {
+	if response == nil || (response.Error == nil && (response.Status == nil || *response.Status != schemas.ResponsesResponseStatusFailed)) {
+		return nil
+	}
+	err := responsesStreamError(&schemas.BifrostResponsesStreamResponse{
+		Type:     schemas.ResponsesStreamResponseTypeFailed,
+		Response: response,
+	})
+	if response.Error == nil || response.Error.Message == "" {
+		err.Error.Message = "response failed"
+	}
+	err.ExtraFields.Latency = response.ExtraFields.Latency
+	err.ExtraFields.RawRequest = response.ExtraFields.RawRequest
+	err.ExtraFields.RawResponse = response.ExtraFields.RawResponse
+	if response.Usage != nil {
+		err.ExtraFields.BilledUsage = response.Usage.ToBifrostLLMUsage()
+	}
+	return err
+}
+
 // responsesStreamError converts either Responses API error event shape into
 // Bifrost's provider-error envelope. Responses-compatible services can report
 // an error after the HTTP headers have been committed, so the transport status

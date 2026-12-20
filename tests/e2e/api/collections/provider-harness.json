@@ -395005,6 +395005,165 @@
           }
         }
       ]
+    },
+    {
+      "name": "498. Vertex explicit publisher Responses",
+      "description": "The bf-publisher-muse alias selects the meta publisher at global. Both APIs must send the bare model in a Responses request and return the requested client format.",
+      "item": [
+        {
+          "name": "Vertex explicit publisher muse-ember-1.1 /v1/responses unary",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"input\": \"Reply with just the word OK.\",\n  \"max_output_tokens\": 256\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex explicit publisher returns the requested format', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var wire = j.extra_fields.raw_request;",
+                  "  pm.expect(wire.model).to.equal('muse-ember-1.1');",
+                  "  pm.expect(wire).to.have.property('input');",
+                  "  pm.expect(wire).not.to.have.property('messages');",
+                  "  pm.expect(j.status).to.equal('completed');",
+                  "  pm.expect(j.output.some(function (item) {",
+                  "    return Array.isArray(item.content) && item.content.some(function (part) {",
+                  "      return part.type === 'output_text' && typeof part.text === 'string' && part.text.trim().length > 0;",
+                  "    });",
+                  "  }), pm.response.text()).to.equal(true);",
+                  "  pm.expect(j.usage.total_tokens).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Vertex explicit publisher muse-ember-1.1 /v1/responses stream",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"input\": \"Reply with just the word OK.\",\n  \"stream\": true,\n  \"max_output_tokens\": 256\n}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex explicit publisher returns the requested format', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var data = pm.response.text().split(/\\r?\\n/).filter(function (s) { return s.indexOf('data:') === 0; }).map(function (s) { return s.slice(5).trim(); });",
+                  "  var events = data.filter(function (s) { return s && s !== '[DONE]'; }).map(function (s) { return JSON.parse(s); });",
+                  "  pm.expect(events.some(function (e) { return e.type === 'response.output_text.delta' && e.delta; })).to.equal(true);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'response.completed'; })[0].response.usage.total_tokens).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Vertex explicit publisher muse-ember-1.1 /v1/chat/completions unary",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the word OK.\"\n    }\n  ],\n  \"max_completion_tokens\": 256\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex explicit publisher returns the requested format', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var wire = j.extra_fields.raw_request;",
+                  "  pm.expect(wire.model).to.equal('muse-ember-1.1');",
+                  "  pm.expect(wire).to.have.property('input');",
+                  "  pm.expect(wire).not.to.have.property('messages');",
+                  "  pm.expect(j.choices[0].message.content).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.usage.total_tokens).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Vertex explicit publisher muse-ember-1.1 /v1/chat/completions stream",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/bf-publisher-muse\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the word OK.\"\n    }\n  ],\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"max_completion_tokens\": 256\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex explicit publisher returns the requested format', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var data = pm.response.text().split(/\\r?\\n/).filter(function (s) { return s.indexOf('data:') === 0; }).map(function (s) { return s.slice(5).trim(); });",
+                  "  var events = data.filter(function (s) { return s && s !== '[DONE]'; }).map(function (s) { return JSON.parse(s); });",
+                  "  pm.expect(data).to.include('[DONE]');",
+                  "  events.forEach(function (chunk) {",
+                  "    pm.expect(chunk.model, JSON.stringify(chunk)).to.be.a('string').and.match(/\\S/);",
+                  "  });",
+                  "  var delta = events.filter(function (e) { return e.choices && e.choices[0] && e.choices[0].delta.content; })[0];",
+                  "  pm.expect(delta.id).to.be.a('string').and.not.empty;",
+                  "  pm.expect(delta.created).to.be.above(0);",
+                  "  pm.expect(events.some(function (e) { return e.usage && e.usage.total_tokens > 0; })).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
