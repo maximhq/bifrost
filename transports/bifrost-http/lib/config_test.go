@@ -27913,7 +27913,7 @@ func TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits(t *test
 		require.Equal(t, editedHash, merged[0].ConfigHash)
 	})
 
-	t.Run("false to true use_openai_endpoints file edit replaces stored key", func(t *testing.T) {
+	t.Run("ambiguous use_openai_endpoints flag edits persist conflict", func(t *testing.T) {
 		falseVal := false
 		storedFalse := schemas.Key{
 			Name:               "bedrock-openai-endpoints",
@@ -27933,11 +27933,41 @@ func TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits(t *test
 		require.NoError(t, err)
 		require.NotEqual(t, storedFalseHash, fileTrueHash)
 
+		// Genuine false-to-true file edit: the old true baseline collides with current false,
+		// so reconciliation preserves stored false and persists a conflict instead of
+		// silently acknowledging the unapplied file change.
 		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
 		require.Len(t, merged, 1)
 		require.NotNil(t, merged[0].UseOpenAIEndpoints)
-		require.True(t, *merged[0].UseOpenAIEndpoints, "a false-to-true file edit must be applied")
-		require.Equal(t, fileTrueHash, merged[0].ConfigHash)
+		require.False(t, *merged[0].UseOpenAIEndpoints, "the stored false must be preserved as a conflict")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+
+		// Dashboard edit true-to-false before upgrade: the unchanged file is true, and the
+		// legacy hash matches; preserve the dashboard false and persist a conflict.
+		legacyTrue := storedFalse
+		legacyTrue.UseOpenAIEndpoints = &trueVal
+		legacyTrueHash, err := configstore.LegacyOpenAIEndpointsKeyHash(legacyTrue)
+		require.NoError(t, err)
+		dashboardFalse := storedFalse
+		dashboardFalse.ConfigHash = legacyTrueHash
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{legacyTrue}, []schemas.Key{dashboardFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints, "the dashboard true-to-false edit must survive migration")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+
+		// Dashboard weight edit plus false-to-true file edit: the edited stored key no longer
+		// matches the baseline hash, so preserve both edits and persist a conflict.
+		dashboardWeight := storedFalse
+		dashboardWeight.Weight = 0.25
+		dashboardWeight.ConfigHash = legacyTrueHash
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{legacyTrue}, []schemas.Key{dashboardWeight})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard weight edit must survive")
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
 	})
 }
 

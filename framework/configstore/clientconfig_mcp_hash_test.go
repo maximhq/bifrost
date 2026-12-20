@@ -453,15 +453,15 @@ func TestGenerateKeyHash_UseOpenAIEndpoints(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok, "a real edit must still be detected")
 
-	// A current false baseline hashes the same as an old true baseline; a file edit to true
-	// must not be mistaken for a legacy unchanged file.
+	// A current false baseline hashes the same as an old true baseline; the matcher reports the
+	// legacy collision and reconciliation resolves it as an explicit conflict.
 	currentFalse := withFalse
 	currentFalseHash, err := GenerateKeyHash(currentFalse)
 	require.NoError(t, err)
 	currentFalse.ConfigHash = currentFalseHash
 	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(withTrue, currentFalse, currentFalseHash)
 	require.NoError(t, err)
-	require.False(t, ok, "a false-to-true file edit must not be treated as a legacy baseline")
+	require.True(t, ok, "the legacy matcher reports the old-true/current-false collision")
 }
 
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is
