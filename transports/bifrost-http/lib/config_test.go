@@ -27869,6 +27869,52 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 	})
 }
 
+// TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits pins the upgrade path for
+// keys hashed before use_openai_endpoints was included: an unchanged file keeps dashboard edits
+// and upgrades the hash, while an edited file still replaces the stored key.
+func TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits(t *testing.T) {
+	SetLogger(&testLogger{})
+	trueVal := true
+	fileKey := schemas.Key{
+		Name:               "bedrock-openai-endpoints",
+		Value:              *schemas.NewSecretVar("sk"),
+		Weight:             1,
+		UseOpenAIEndpoints: &trueVal,
+		BedrockKeyConfig:   &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+	}
+	current, err := configstore.GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+	legacy, err := configstore.LegacyOpenAIEndpointsKeyHash(fileKey)
+	require.NoError(t, err)
+	require.NotEqual(t, current, legacy)
+
+	t.Run("unchanged file keeps dashboard edit", func(t *testing.T) {
+		dbKey := fileKey
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.ConfigHash = legacy
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileKey}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash upgrade")
+		require.Equal(t, current, merged[0].ConfigHash)
+	})
+
+	t.Run("edited file still replaces stored key", func(t *testing.T) {
+		dbKey := fileKey
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.ConfigHash = legacy
+		edited := fileKey
+		edited.Weight = 2
+		editedHash, err := configstore.GenerateKeyHash(edited)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight)
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+	})
+}
+
 // TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys pins the upgrade path from the
 // unsorted request_path_overrides hash: a stored provider config_hash computed under any
 // override order still means "config.json unchanged", so keys added through the API survive

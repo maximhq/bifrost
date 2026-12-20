@@ -415,6 +415,42 @@ func TestConfigConflictHash(t *testing.T) {
 	require.False(t, ok, "an empty file hash is not a conflict marker")
 }
 
+// TestGenerateKeyHash_UseOpenAIEndpoints pins that use_openai_endpoints is part of the key hash
+// and that hashes stored before the field was hashed are still recognized.
+func TestGenerateKeyHash_UseOpenAIEndpoints(t *testing.T) {
+	falseVal, trueVal := false, true
+	base := schemas.Key{ID: "k1", Name: "bedrock-openai", Value: *schemas.NewSecretVar("sk"), Weight: 1}
+	nilHash, err := GenerateKeyHash(base)
+	require.NoError(t, err)
+	withFalse := base
+	withFalse.UseOpenAIEndpoints = &falseVal
+	falseHash, err := GenerateKeyHash(withFalse)
+	require.NoError(t, err)
+	require.Equal(t, nilHash, falseHash, "nil and false use_openai_endpoints must hash the same")
+
+	withTrue := base
+	withTrue.UseOpenAIEndpoints = &trueVal
+	trueHash, err := GenerateKeyHash(withTrue)
+	require.NoError(t, err)
+	require.NotEqual(t, nilHash, trueHash, "use_openai_endpoints true must change the hash")
+
+	legacy, err := LegacyOpenAIEndpointsKeyHash(withTrue)
+	require.NoError(t, err)
+	require.Equal(t, nilHash, legacy, "legacy hash omits use_openai_endpoints")
+	ok, err := KeyHashMatchesLegacyOpenAIEndpoints(withTrue, legacy)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(withTrue, trueHash)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	edited := withTrue
+	edited.Weight = 2
+	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(edited, legacy)
+	require.NoError(t, err)
+	require.False(t, ok, "a real edit must still be detected")
+}
+
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is
 // also a map: a key whose only change is the encoder's walk order must not be treated as edited.
 func TestGenerateKeyHash_AliasesIsOrderIndependent(t *testing.T) {

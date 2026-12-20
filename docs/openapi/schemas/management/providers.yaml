@@ -615,7 +615,7 @@ Key:
       description: "Service tier sent on chat completions and responses requests served by this key, in place of any service_tier the request sets; the request's own tier applies only when neither the key nor the alias sets one. An alias's service_tier overrides the key's. Allowed values by provider: openai auto, default, flex, priority, fast, ultrafast; azure auto, default, flex, priority; anthropic auto, default; vertex and gemini default, flex, priority. Other providers reject it. A value the key's provider does not allow is rejected with 400. Send null on an update to clear it."
     config_hash:
       type: [string, 'null']
-      description: Hash of config.json version, used for change detection. A value prefixed with config-conflict marks an unresolved reconciliation conflict. On update, sending null or an empty string explicitly clears the stored hash so config.json is accepted on the next restart; omitting the field keeps the existing hash.
+      description: Hash of config.json version, used for change detection. A value prefixed with config-conflict marks an unresolved reconciliation conflict. On update, sending null or an empty string explicitly clears the stored hash so config.json is accepted on the next restart. Omitting the field keeps the existing hash for non-conflicted keys; on a conflicted key, omitting it resolves the conflict in favor of the stored values by replacing the conflict marker with the conflicted file hash.
     config_conflict:
       type: boolean
       description: True when config.json reconciliation kept the stored key values because a legacy Bedrock profile hash could not be verified. Save the key to keep the stored values, or clear config_hash to accept config.json on the next restart.

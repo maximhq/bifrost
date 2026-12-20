@@ -1456,7 +1456,9 @@ func LegacyAliasOrderKeyHash(key schemas.Key, order []string) (string, error) {
 		}
 		aliases = data
 	}
-	return generateKeyHash(key, aliases)
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return generateKeyHash(legacy, aliases)
 }
 
 // maxLegacyMapPermutations bounds the upgrade searches in KeyHashMatchesLegacyAliasOrder and
@@ -1644,7 +1646,9 @@ func LegacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
 		}
 		aliases = data
 	}
-	return generateKeyHashWithBedrockConfig(key, aliases, key.BedrockKeyConfig)
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return generateKeyHashWithBedrockConfig(legacy, aliases, legacy.BedrockKeyConfig)
 }
 
 // KeyHashMatchesLegacyBedrockProfile reports whether storedHash is this key's hash under the
@@ -1673,7 +1677,27 @@ func LegacyBedrockProfileSourceKeyHash(key schemas.Key) (string, error) {
 		}
 		aliases = data
 	}
-	return generateKeyHash(key, aliases)
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return generateKeyHash(legacy, aliases)
+}
+
+// LegacyOpenAIEndpointsKeyHash returns the config_hash a key had before UseOpenAIEndpoints was
+// included in the hash: the same key with that field omitted.
+func LegacyOpenAIEndpointsKeyHash(key schemas.Key) (string, error) {
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil
+	return GenerateKeyHash(legacy)
+}
+
+// KeyHashMatchesLegacyOpenAIEndpoints reports whether storedHash is this key's hash under the
+// encoding before UseOpenAIEndpoints was hashed.
+func KeyHashMatchesLegacyOpenAIEndpoints(key schemas.Key, storedHash string) (bool, error) {
+	legacy, err := LegacyOpenAIEndpointsKeyHash(key)
+	if err != nil {
+		return false, err
+	}
+	return legacy == storedHash, nil
 }
 
 // KeyHashMatchesLegacyBedrockProfileSource reports whether storedHash is this key's hash under
@@ -1984,6 +2008,14 @@ func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCf
 	}
 	if useAnthropicEndpoints {
 		hash.Write([]byte("useAnthropicEndpoints:true"))
+	}
+	// Hash UseOpenAIEndpoints (nil = default false for new keys)
+	useOpenAIEndpoints := false
+	if key.UseOpenAIEndpoints != nil {
+		useOpenAIEndpoints = *key.UseOpenAIEndpoints
+	}
+	if useOpenAIEndpoints {
+		hash.Write([]byte("useOpenAIEndpoints:true"))
 	}
 	if key.ServiceTier != nil {
 		hash.Write([]byte("serviceTier:" + string(*key.ServiceTier)))

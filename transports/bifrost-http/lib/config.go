@@ -2810,6 +2810,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					Enabled:                 dbKey.Enabled,
 					UseForBatchAPI:          dbKey.UseForBatchAPI,
 					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					UseOpenAIEndpoints:      dbKey.UseOpenAIEndpoints,
 					DisableContentLogging:   dbKey.DisableContentLogging,
 					ServiceTier:             dbKey.ServiceTier,
 				})
@@ -2900,6 +2901,13 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					dbKey.ConfigHash = fileKeyHash
 					dbKey.ConfigConflict = false
 					mergedKeys = append(mergedKeys, dbKey)
+				} else if legacy, err := configstore.KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey.ConfigHash); err == nil && legacy {
+					// Same file key, hashed by an earlier build that did not hash use_openai_endpoints:
+					// keep the stored edits and move the stored hash to the current form.
+					logger.Debug("key %s for provider %s carries a pre-openai-endpoints hash, keeping stored version", fileKey.Name, provider)
+					dbKey.ConfigHash = fileKeyHash
+					dbKey.ConfigConflict = false
+					mergedKeys = append(mergedKeys, dbKey)
 				} else if ambiguous, err := configstore.KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey, dbKey.ConfigHash); err == nil && ambiguous {
 					// A secret-backed profile rotated before the first restart on source-based hashing,
 					// or a dashboard edit and a file edit both changed the key, so the legacy baseline
@@ -2944,6 +2952,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					Enabled:                 dbKey.Enabled,
 					UseForBatchAPI:          dbKey.UseForBatchAPI,
 					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					UseOpenAIEndpoints:      dbKey.UseOpenAIEndpoints,
 					DisableContentLogging:   dbKey.DisableContentLogging,
 					ServiceTier:             dbKey.ServiceTier,
 				})

@@ -119672,7 +119672,7 @@
               "string",
               "null"
             ],
-            "description": "Hash of config.json version, used for change detection. A value prefixed with config-conflict marks an unresolved reconciliation conflict. On update, sending null or an empty string explicitly clears the stored hash so config.json is accepted on the next restart; omitting the field keeps the existing hash."
+            "description": "Hash of config.json version, used for change detection. A value prefixed with config-conflict marks an unresolved reconciliation conflict. On update, sending null or an empty string explicitly clears the stored hash so config.json is accepted on the next restart. Omitting the field keeps the existing hash for non-conflicted keys; on a conflicted key, omitting it resolves the conflict in favor of the stored values by replacing the conflict marker with the conflicted file hash."
           },
           "config_conflict": {
             "type": "boolean",
