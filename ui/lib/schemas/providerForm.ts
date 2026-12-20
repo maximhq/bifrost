@@ -203,7 +203,7 @@ const BedrockKeyConfigSchema = z
 			return data.profile === undefined || data.profile === "" || data.profile.trim() !== "";
 		},
 		{
-			message: "Profile must be non-empty when configured",
+			...msg("validation.bedrockProfileMustBeNonEmpty"),
 			path: ["profile"],
 		},
 	)
@@ -217,7 +217,7 @@ const BedrockKeyConfigSchema = z
 			return accessKey === "" && secretKey === "" && sessionToken === "";
 		},
 		{
-			message: "Profile cannot be combined with explicit AWS credentials",
+			...msg("validation.bedrockProfileCannotBeCombinedWithExplicitCredentials"),
 			path: ["profile"],
 		},
 	);
@@ -316,7 +316,7 @@ const KeySchema = z
 		disable_content_logging: z.boolean().nullable().optional(),
 	})
 	.refine((data) => !data.bedrock_key_config?.profile?.trim() || !data.value.trim(), {
-		message: "AWS Profile cannot be combined with a Bedrock API key",
+		...msg("validation.bedrockProfileCannotBeCombinedWithApiKey"),
 		path: ["bedrock_key_config", "profile"],
 	});
 

@@ -1568,6 +1568,24 @@ func oauthKeyConfigHashView(cfg *schemas.OAuthKeyConfig) *schemas.OAuthKeyConfig
 	return &view
 }
 
+// bedrockKeyConfigHashView returns the copy of a Bedrock block that the key hash is computed
+// over. Its Profile field carries its source like the other secret-bearing blocks: a reference
+// as "ref:<reference>" and a literal as "val:<value>". Hashing the resolved profile value
+// instead would make an unchanged config.json look edited whenever the environment value behind
+// the reference changes, and reconciliation would replace the stored key and its edits.
+func bedrockKeyConfigHashView(cfg *schemas.BedrockKeyConfig) *schemas.BedrockKeyConfig {
+	if cfg == nil || cfg.Profile == nil {
+		return cfg
+	}
+	view := *cfg
+	if cfg.Profile.IsFromSecret() {
+		view.Profile = &schemas.SecretVar{Val: "ref:" + cfg.Profile.GetRawRef()}
+	} else {
+		view.Profile = &schemas.SecretVar{Val: "val:" + cfg.Profile.Val}
+	}
+	return &view
+}
+
 // anthropicKeyConfigHashView is oauthKeyConfigHashView for anthropic_key_config: every field
 // hashes by its source, so a rotated env identity token does not read as a config.json edit.
 func anthropicKeyConfigHashView(cfg *schemas.AnthropicKeyConfig) *schemas.AnthropicKeyConfig {
@@ -1598,6 +1616,39 @@ func anthropicKeyConfigHashView(cfg *schemas.AnthropicKeyConfig) *schemas.Anthro
 }
 
 func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
+	return generateKeyHashWithBedrockConfig(key, aliases, bedrockKeyConfigHashView(key.BedrockKeyConfig))
+}
+
+// LegacyBedrockProfileKeyHash returns the config_hash a key with a Bedrock profile had before
+// profile values were hashed by source. Reconciliation uses it to recognise a hash stored by
+// that build; tests use it to craft one.
+func LegacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
+	var aliases []byte
+	if key.Aliases != nil {
+		data, err := providerUtils.MarshalSorted(key.Aliases)
+		if err != nil {
+			return "", err
+		}
+		aliases = data
+	}
+	return generateKeyHashWithBedrockConfig(key, aliases, key.BedrockKeyConfig)
+}
+
+// KeyHashMatchesLegacyBedrockProfile reports whether storedHash is this key's hash under the
+// resolved-profile-value encoding used before profile references were hashed by source. It runs
+// only after a direct compare failed, never on the request path.
+func KeyHashMatchesLegacyBedrockProfile(key schemas.Key, storedHash string) (bool, error) {
+	if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.Profile == nil {
+		return false, nil
+	}
+	legacy, err := LegacyBedrockProfileKeyHash(key)
+	if err != nil {
+		return false, err
+	}
+	return legacy == storedHash, nil
+}
+
+func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCfg *schemas.BedrockKeyConfig) (string, error) {
 	hash := sha256.New()
 	// Hash Name
 	hash.Write([]byte(key.Name))
@@ -1653,8 +1704,8 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 		hash.Write(data)
 	}
 	// Hash BedrockKeyConfig
-	if key.BedrockKeyConfig != nil {
-		data, err := sonic.Marshal(key.BedrockKeyConfig)
+	if bedrockCfg != nil {
+		data, err := sonic.Marshal(bedrockCfg)
 		if err != nil {
 			return "", err
 		}

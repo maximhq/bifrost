@@ -2115,7 +2115,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 									{t("providers.keys.iamRoleInherited")}
 								</TabsTrigger>
 								<TabsTrigger data-testid="apikey-bedrock-profile-tab" value="profile">
-									AWS Profile / SSO
+									{t("providers.keys.awsProfileSso")}
 								</TabsTrigger>
 								<TabsTrigger data-testid="apikey-bedrock-explicit-credentials-tab" value="explicit">
 									{t("providers.keys.explicitCredentials")}
@@ -2126,9 +2126,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							</TabsList>
 						</Tabs>
 						{bedrockAuthType === "iam_role" && <p className="text-muted-foreground text-sm">{t("providers.keys.iamRoleHelp")}</p>}
-						{bedrockAuthType === "profile" && (
-							<p className="text-muted-foreground text-sm">Uses a named AWS profile available to the gateway process.</p>
-						)}
+						{bedrockAuthType === "profile" && <p className="text-muted-foreground text-sm">{t("providers.keys.awsProfileHelp")}</p>}
 						{bedrockAuthType === "api_key" && <p className="text-muted-foreground text-sm">{t("providers.keys.bearerApiKeyHelp")}</p>}
 					</div>
 
@@ -2238,13 +2236,14 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							name={`key.bedrock_key_config.profile`}
 							render={({ field }) => (
 								<FormItem>
-									<FormLabel>AWS Profile (Required)</FormLabel>
-									<FormDescription>
-										Named profile from ~/.aws/config or ~/.aws/credentials. For SSO, run aws sso login --profile &lt;name&gt; on the gateway
-										host. This profile can provide the source credentials for Assume Role below.
-									</FormDescription>
+									<FormLabel>{t("providers.keys.awsProfileRequired")}</FormLabel>
+									<FormDescription>{t("providers.keys.awsProfileDescription")}</FormDescription>
 									<FormControl>
-										<SecretVarInput data-testid="apikey-bedrock-profile-input" placeholder="my-profile or env.AWS_PROFILE" {...field} />
+										<SecretVarInput
+											data-testid="apikey-bedrock-profile-input"
+											placeholder={t("providers.keys.awsProfilePlaceholder")}
+											{...field}
+										/>
 									</FormControl>
 									<FormMessage />
 								</FormItem>

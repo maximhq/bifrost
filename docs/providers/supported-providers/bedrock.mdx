@@ -1972,7 +1972,7 @@ For load-balancing across multiple AWS accounts, list one key per profile:
     --user "$(id -u):0" \
     -e HOME=/home/appuser \
     -v ~/.aws:/home/appuser/.aws \
-    -v "$PWD/config.json:/app/config.json" \
+    -v "$PWD/config.json:/app/data/config.json" \
     maximhq/bifrost
   ```
   The `profile` field selects the identity for each key; `AWS_PROFILE` is not needed. For hosted deployments, prefer a gateway workload identity over mounting a person's AWS CLI cache.

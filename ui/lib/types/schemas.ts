@@ -434,7 +434,7 @@ export const bedrockKeyConfigSchema = z
 			return isSecretVarSet(data.profile);
 		},
 		{
-			message: "AWS Profile is required",
+			error: () => i18n.t("validation.bedrockProfileRequired"),
 			path: ["profile"],
 		},
 	)
@@ -444,7 +444,7 @@ export const bedrockKeyConfigSchema = z
 			return !isSecretVarSet(data.access_key) && !isSecretVarSet(data.secret_key) && !isSecretVarSet(data.session_token);
 		},
 		{
-			message: "Profile cannot be combined with explicit AWS credentials",
+			error: () => i18n.t("validation.bedrockProfileCannotBeCombinedWithExplicitCredentials"),
 			path: ["profile"],
 		},
 	);
@@ -1074,7 +1074,7 @@ export const modelProviderKeySchema = z
 		enabled: z.boolean().optional(),
 	})
 	.refine((data) => !isSecretVarSet(data.bedrock_key_config?.profile) || !isSecretVarSet(data.value), {
-		message: "AWS Profile cannot be combined with a Bedrock API key",
+		error: () => i18n.t("validation.bedrockProfileCannotBeCombinedWithApiKey"),
 		path: ["bedrock_key_config", "profile"],
 	})
 	.refine(

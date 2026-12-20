@@ -395197,7 +395197,7 @@
           }
         },
         {
-          "name": "DELETE /api/providers/bedrock/keys/{id} - cleanup the profile-only key - bedrock-profile-auth",
+          "name": "cleanup: DELETE /api/providers/bedrock/keys/{id} - bedrock-profile-auth",
           "event": [
             {
               "listen": "prerequest",

@@ -573,6 +573,39 @@ func TestValidateKeyBedrockProfile(t *testing.T) {
 	}
 }
 
+// BenchmarkValidateKeyBedrockProfile measures the per-request key validation path for a
+// profile-backed Bedrock key versus a default-chain Bedrock key.
+func BenchmarkValidateKeyBedrockProfile(b *testing.B) {
+	region := schemas.NewSecretVar("us-east-1")
+	cases := []struct {
+		name string
+		key  schemas.Key
+	}{
+		{
+			name: "profile",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"),
+				Region:  region,
+			}},
+		},
+		{
+			name: "default_chain",
+			key:  schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{Region: region}},
+		},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				key := tc.key
+				if err := validateKey(schemas.Bedrock, &key); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestValidateKeyGithubCopilot pins that a GitHub Copilot key without a token is refused at
 // setup rather than at the first inference call.
 func TestValidateKeyGithubCopilot(t *testing.T) {

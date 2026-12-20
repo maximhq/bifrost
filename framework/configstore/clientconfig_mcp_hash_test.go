@@ -238,6 +238,73 @@ func TestGenerateKeyHash_AnthropicWorkloadIdentityHashesByReference(t *testing.T
 	require.NotEqual(t, plain, before, "adding the block is an edit")
 }
 
+// TestGenerateKeyHash_BedrockProfileHashesByReference pins that rotating the environment value
+// behind an env-backed Bedrock profile does not change the key's hash. The file itself is
+// unchanged, so reconciliation must keep the stored key and its dashboard edits, exactly as it
+// does for an env-backed top-level value. A changed literal is still an edit.
+func TestGenerateKeyHash_BedrockProfileHashesByReference(t *testing.T) {
+	build := func(profile string) schemas.Key {
+		return schemas.Key{ID: "k1", Name: "bedrock-profile", BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar(profile),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		}}
+	}
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+	before, err := GenerateKeyHash(build("env.HASH_TEST_BEDROCK_PROFILE"))
+	require.NoError(t, err)
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
+	after, err := GenerateKeyHash(build("env.HASH_TEST_BEDROCK_PROFILE"))
+	require.NoError(t, err)
+	require.Equal(t, before, after, "rotating the env-backed Bedrock profile changed the hash of an unchanged file")
+
+	literalA, err := GenerateKeyHash(build("team-a"))
+	require.NoError(t, err)
+	literalB, err := GenerateKeyHash(build("team-b"))
+	require.NoError(t, err)
+	require.NotEqual(t, literalA, literalB, "a changed literal profile must still change the hash")
+
+	viaRef, err := GenerateKeyHash(build("env.HASH_TEST_BEDROCK_PROFILE"))
+	require.NoError(t, err)
+	require.NotEqual(t, viaRef, literalB, "switching between a reference and a literal is an edit")
+}
+
+// TestKeyHashMatchesLegacyBedrockProfile pins the upgrade path for keys hashed before the
+// Bedrock profile was hashed by source: the old resolved-value hash is recognised as this
+// unchanged key, while another key's hash and a real edit are not.
+func TestKeyHashMatchesLegacyBedrockProfile(t *testing.T) {
+	build := func(profile, region string) schemas.Key {
+		return schemas.Key{ID: "k1", Name: "bedrock-profile", BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar(profile),
+			Region:  schemas.NewSecretVar(region),
+		}}
+	}
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+	key := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1")
+	current, err := GenerateKeyHash(key)
+	require.NoError(t, err)
+	legacy, err := LegacyBedrockProfileKeyHash(key)
+	require.NoError(t, err)
+	require.NotEqual(t, current, legacy)
+
+	ok, err := KeyHashMatchesLegacyBedrockProfile(key, legacy)
+	require.NoError(t, err)
+	require.True(t, ok, "the resolved-profile hash of an unchanged key must be recognised")
+
+	editedLegacy, err := LegacyBedrockProfileKeyHash(build("env.HASH_TEST_BEDROCK_PROFILE", "us-west-2"))
+	require.NoError(t, err)
+	ok, err = KeyHashMatchesLegacyBedrockProfile(key, editedLegacy)
+	require.NoError(t, err)
+	require.False(t, ok, "a real edit must still be detected")
+
+	ok, err = KeyHashMatchesLegacyBedrockProfile(schemas.Key{ID: "k1", Name: "no-profile"}, legacy)
+	require.NoError(t, err)
+	require.False(t, ok, "a key without a profile has no legacy profile hash")
+
+	ok, err = KeyHashMatchesLegacyBedrockProfile(key, "not-a-hash")
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is
 // also a map: a key whose only change is the encoder's walk order must not be treated as edited.
 func TestGenerateKeyHash_AliasesIsOrderIndependent(t *testing.T) {

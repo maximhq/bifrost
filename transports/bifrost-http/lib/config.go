@@ -2872,6 +2872,12 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					logger.Debug("key %s for provider %s carries a pre-sorted alias hash, keeping stored version", fileKey.Name, provider)
 					dbKey.ConfigHash = fileKeyHash
 					mergedKeys = append(mergedKeys, dbKey)
+				} else if legacy, err := configstore.KeyHashMatchesLegacyBedrockProfile(fileKey, dbKey.ConfigHash); err == nil && legacy {
+					// Same file key, hashed by an earlier build that hashed the resolved profile value:
+					// keep the stored edits and move the stored hash to the source-based form.
+					logger.Debug("key %s for provider %s carries a resolved-profile hash, keeping stored version", fileKey.Name, provider)
+					dbKey.ConfigHash = fileKeyHash
+					mergedKeys = append(mergedKeys, dbKey)
 				} else {
 					// File changed - use file version but preserve ID and set ConfigHash
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)

@@ -993,6 +993,11 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 	assert.Equal(t, "arn:aws:iam::123456789:role/test", found.BedrockKeyConfig.ARN.GetValue())
 	require.NotNil(t, found.BedrockKeyConfig.Profile)
 	assert.Equal(t, "my-corp-sso-profile", found.BedrockKeyConfig.Profile.GetValue())
+
+	var rawProfile string
+	require.NoError(t, db.Raw("SELECT bedrock_profile FROM config_keys WHERE name = ?", "shared-ptr-test").Scan(&rawProfile).Error)
+	require.NotEmpty(t, rawProfile)
+	assert.NotContains(t, rawProfile, "my-corp-sso-profile", "bedrock_profile must be stored encrypted")
 }
 
 // ============================================================================
