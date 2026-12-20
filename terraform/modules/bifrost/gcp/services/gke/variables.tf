@@ -179,7 +179,19 @@ variable "service_type" {
 }
 
 variable "allowed_cidr" {
-  description = "CIDR allowed to reach a LoadBalancer Service; 0.0.0.0/0 or * leaves loadBalancerSourceRanges unset."
+  description = "Source range allowed to reach a LoadBalancer Service (loadBalancerSourceRanges). The GCE Ingress cannot be narrowed by the module: with create_load_balancer and a narrow range the plan fails unless ingress_cidr_enforced_by_caller is set. * and 0.0.0.0/0 set no source range; ::/0 stays an IPv6 source range on the Service and is open only for the Ingress; a bare address is written as a /32 or /128. Service tags are refused."
   type        = string
   default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = var.allowed_cidr == "*" || can(cidrhost(var.allowed_cidr, 0)) || can(cidrnetmask("${var.allowed_cidr}/32")) || can(cidrhost("${var.allowed_cidr}/128", 0))
+    error_message = "allowed_cidr must be * or an IPv4 or IPv6 CIDR block or address; a service tag applies only on Azure."
+  }
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "GKE only. Set to true when allowed_cidr is narrow and create_load_balancer is on, to state that a Cloud Armor security policy you attach to the Ingress backend enforces the range; the GCE Ingress has no source-range setting the module can write. Without it such a plan fails."
+  type        = bool
+  default     = false
+  nullable    = false
 }

@@ -226,9 +226,32 @@ variable "existing_subnet_ids" {
 }
 
 variable "allowed_cidr" {
-  description = "CIDR block allowed for ingress traffic. Set to a specific range for production (e.g. your VPN or office IP)."
+  description = "Source range allowed to reach the service; set your VPN or office range for production. What enforces it, and what it accepts, depends on the target: ECS, the ALB or task security group; EKS, those security groups, the LoadBalancer Service's loadBalancerSourceRanges and the ALB's inbound-cidrs (caller security groups need ingress_cidr_enforced_by_caller; an IPv6 range needs a dualstack ALB); GKE, the LoadBalancer Service's loadBalancerSourceRanges and the node firewall, while a GKE Ingress needs a Cloud Armor policy the caller attaches (see ingress_cidr_enforced_by_caller); AKS, the NSG of the subnet the module creates, the LoadBalancer Service's source ranges and the ingress-nginx allowlist on the AKS Ingress; Cloud Run, nothing (its URL is reached without a network rule; a narrow range fails the plan unless ingress_cidr_enforced_by_caller states that a load balancer of yours in front that enforces it (for example with a Cloud Armor policy), with the service's ingress limited to internal and Cloud Load Balancing, which blocks direct internet access to the run.app URL (internal sources that setting admits, such as VPC, Shared VPC, VPN or Interconnect networks, can still reach the URL directly and skip the load balancer's policy)); ACI, nothing (its container group is public; the plan warns); generic kubernetes, the ingress-nginx allowlist on an Ingress of class nginx, any other class needing ingress_cidr_enforced_by_caller. AWS and GCP take * or an IPv4 or IPv6 range or address; Azure also takes a service tag. * and 0.0.0.0/0 mean no restriction. ::/0 is the IPv6 range it names in firewalls, NSGs and Service source ranges, and no restriction for an Ingress. AWS refuses an IPv6 range on ECS and on the subnets the module creates, which carry IPv4 only. The ingress-nginx allowlist is only as strong as the controller's real-IP settings: forwarded headers from the internet must not be trusted."
   type        = string
   default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = var.allowed_cidr == "*" || can(cidrhost(var.allowed_cidr, 0)) || can(cidrhost("${var.allowed_cidr}/32", 0)) || can(cidrhost("${var.allowed_cidr}/128", 0)) || can(regex("^[A-Za-z][A-Za-z0-9]*([.-][A-Za-z0-9]+)*$", var.allowed_cidr))
+    error_message = "allowed_cidr must be *, an IPv4 or IPv6 CIDR block or address, or (Azure only) a service tag such as Internet."
+  }
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when allowed_cidr is narrow and the module cannot narrow the Ingress or load balancer, to state that you enforce the range yourself: on generic kubernetes an Ingress class other than nginx (your ingress_annotations or controller enforce it), on GKE a Cloud Armor security policy you attach to the Ingress backend, on EKS your own ALB security groups, on AKS a service tag or your own NSG in a caller-managed network, on Cloud Run a load balancer of yours in front that enforces it (for example with a Cloud Armor policy), with the service's ingress limited to internal and Cloud Load Balancing, which blocks direct internet access to the run.app URL (internal sources that setting admits, such as VPC, Shared VPC, VPN or Interconnect networks, can still reach the URL directly and skip the load balancer's policy). It also stops the module writing the ingress-nginx allowlist (generic kubernetes and AKS), for a controller that sees node addresses. Without it such a plan fails."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "gke_master_authorized_cidr" {
+  description = "GKE only. CIDR block allowed to reach the cluster's control-plane endpoint. The default keeps it reachable from anywhere so the Cloud Shell one-click works; set your VPN or office range for production."
+  type        = string
+  default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = can(cidrnetmask(var.gke_master_authorized_cidr))
+    error_message = "gke_master_authorized_cidr must be an IPv4 CIDR block such as 203.0.113.0/24."
+  }
 }
 
 variable "existing_security_group_ids" {
@@ -351,7 +374,7 @@ variable "ingress_class_name" {
 }
 
 variable "ingress_annotations" {
-  description = "Annotations to add to the Kubernetes Ingress resource. Used when cloud_provider = kubernetes."
+  description = "Annotations to add to the Kubernetes Ingress resource. Used when cloud_provider = kubernetes, and on EKS for the ALB Ingress (create_load_balancer), where the module's own ALB annotations win on a shared key. Other targets do not read it."
   type        = map(string)
   default     = {}
 }

@@ -43,6 +43,11 @@ if [[ "${1:-}" == "--preflight-only" ]]; then
 fi
 
 TERRAFORM_BIN="$(command -v "${TERRAFORM:-terraform}" || true)"
+# A relative path names the binary from the caller's directory; link it by
+# its absolute path, so the private PATH below still reaches it.
+if [[ -n "$TERRAFORM_BIN" && "$TERRAFORM_BIN" != /* ]]; then
+  TERRAFORM_BIN="$(cd "$(dirname "$TERRAFORM_BIN")" && pwd)/$(basename "$TERRAFORM_BIN")"
+fi
 if [[ -z "$TERRAFORM_BIN" && $PREFLIGHT_ONLY -eq 0 ]]; then
   echo "ERROR: terraform binary '${TERRAFORM:-terraform}' not found" >&2
   exit 2
@@ -52,14 +57,39 @@ DECLARED_PROVIDERS="aws,google,azurerm,kubernetes,random,tls"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK:?}"' EXIT
+# The resolved path, so the tree check below sees no symlink in its ancestors.
+WORK="$(cd "$WORK" && pwd -P)"
 mkdir "$WORK/terraform" "$WORK/home" "$WORK/bin"
 (cd "$TERRAFORM_TREE" && tar -cf - --exclude=.terraform --exclude=.terraform.lock.hcl .) | tar -xf - -C "$WORK/terraform"
-# The one-click examples read the shared config from deploy/.
-if [[ -f "$TERRAFORM_TREE/../deploy/config.postgres.json" ]]; then
+# The one-click examples read the shared config from deploy/. It sits outside
+# the copied tree, so it is opened from the source tree's parent one
+# component at a time without following a link (a linked deploy/ directory
+# is refused too), and only a regular file is copied.
+SOURCE_ROOT="$(cd "$TERRAFORM_TREE/.." && pwd -P)"
+SHARED_CONFIG="$SOURCE_ROOT/deploy/config.postgres.json"
+if [[ -e "$SHARED_CONFIG" || -L "$SHARED_CONFIG" || -L "$SOURCE_ROOT/deploy" ]]; then
   mkdir "$WORK/deploy"
-  cp "$TERRAFORM_TREE/../deploy/config.postgres.json" "$WORK/deploy/config.postgres.json"
+  if ! python3 -I "$SCRIPT_DIR/nested_plan_preflight.py" copy "$SOURCE_ROOT" deploy/config.postgres.json "$WORK/deploy/config.postgres.json"; then
+    echo "ERROR: refusing deploy/config.postgres.json: it is a symlink or not a regular file" >&2
+    exit 2
+  fi
 fi
 SCRATCH_MODULE="$WORK/terraform/modules/bifrost"
+
+# Before anything is written into the copy: the scratch tree is private and
+# holds only directories and regular files, so a symlink carried over from
+# the source tree cannot send a generated file anywhere else.
+if ! python3 -I "$SCRIPT_DIR/nested_plan_preflight.py" tree "$WORK"; then
+  echo "ERROR: refusing to write into the scratch copy: it holds a symlink or a special file" >&2
+  exit 2
+fi
+
+# fresh_write <path> writes stdin to a new file at <path>, never through an
+# existing entry.
+fresh_write() {
+  rm -f -- "$1"
+  (set -o noclobber && cat >"$1")
+}
 
 # write_provider_override <dir> declares every provider the mocks replace.
 write_provider_override() {
@@ -72,17 +102,18 @@ write_provider_override() {
     done
     echo "  }"
     echo "}"
-  } >"$1/nested_plan_override.tf"
+  } | fresh_write "$1/nested_plan_override.tf"
 }
 
 python3 -I "$SCRIPT_DIR/nested_plan_preflight.py" strip "$SCRATCH_MODULE" >/dev/null
 
 # Suites: "<directory terraform test runs in>|<report name>|<test file>".
 suites=("$SCRATCH_MODULE|module|tests/nested_plan.tftest.hcl")
-if [[ -f "$TESTS_DIR/nested_apply.tftest.hcl" ]]; then
+# Test files are read from the checked copy, not the source tree.
+if [[ -f "$SCRATCH_MODULE/tests/nested_apply.tftest.hcl" ]]; then
   suites+=("$SCRATCH_MODULE|apply|tests/nested_apply.tftest.hcl")
 fi
-for example_test in "$TESTS_DIR"/examples/*.tftest.hcl; do
+for example_test in "$SCRATCH_MODULE"/tests/examples/*.tftest.hcl; do
   [[ -f "$example_test" ]] || continue
   example="$(basename "$example_test" .tftest.hcl)"
   example_dir="$WORK/terraform/examples/$example"
@@ -91,7 +122,7 @@ for example_test in "$TESTS_DIR"/examples/*.tftest.hcl; do
     exit 2
   fi
   mkdir -p "$example_dir/tests"
-  cp "$example_test" "$example_dir/tests/nested_plan.tftest.hcl"
+  fresh_write "$example_dir/tests/nested_plan.tftest.hcl" <"$example_test"
   suites+=("$example_dir|example-$example|tests/nested_plan.tftest.hcl")
 done
 

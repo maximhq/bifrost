@@ -85,6 +85,11 @@ jobs:
       - name: Check the provider declarations
         run: PROVIDERS_TEST_INITIALIZED=1 bash terraform/examples/providers.test.sh
 
+      # Reads the module sources only: grants, init container, source ranges
+      # and the defaults that must stay as they are.
+      - name: Check the module structure
+        run: bash terraform/modules/bifrost/terraform.test.sh
+
       # A run block cannot read a resource inside a nested module, so this
       # script compares the planned resources of tests/nested_plan.tftest.hcl
       # with tests/nested_plan.expect, on a scratch copy of the module.
@@ -114,7 +119,11 @@ jobs:
             -filter=tests/azure_aci_container.tftest.hcl \
             -filter=tests/azure_aks_network_policy.tftest.hcl \
             -filter=tests/gcp_database.tftest.hcl \
-            -filter=tests/kubernetes_services.tftest.hcl
+            -filter=tests/kubernetes_services.tftest.hcl \
+            -filter=tests/gcp_access_scope.tftest.hcl \
+            -filter=tests/kubernetes_access_scope.tftest.hcl \
+            -filter=tests/kubernetes_ingress_cidr.tftest.hcl \
+            -filter=tests/aws_database_ingress.tftest.hcl
 
       # Examples that call a platform module directly plan offline against
       # mocked providers; the ones that go through the root module need cloud

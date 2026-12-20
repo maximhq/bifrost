@@ -24,6 +24,16 @@ locals {
   memory_limit    = "${var.memory * 2}Mi"
   cluster_name    = "${var.name_prefix}-aks"
   ingress_enabled = var.create_load_balancer && var.domain_name != null
+
+  # allowed_cidr as a CIDR field takes it: a bare address becomes a /32 or
+  # /128, host bits are cleared, and ::/0 stays IPv6. A Service source range
+  # is left off for * and 0.0.0.0/0; the Ingress also treats ::/0 as open.
+  # A service tag has no CIDR form (null): only the subnet NSG applies it.
+  allowed_cidr_open  = contains(["*", "0.0.0.0/0"], var.allowed_cidr)
+  ingress_cidr_open  = contains(["*", "0.0.0.0/0", "::/0"], var.allowed_cidr)
+  allowed_cidr_block = var.allowed_cidr == "*" ? "0.0.0.0/0" : try(cidrsubnet(var.allowed_cidr, 0, 0), can(cidrnetmask("${var.allowed_cidr}/32")) ? "${var.allowed_cidr}/32" : cidrsubnet("${var.allowed_cidr}/128", 0, 0), null)
+  # The module writes the ingress-nginx allowlist unless the caller enforces the range.
+  ingress_allowlist = !local.ingress_cidr_open && !var.ingress_cidr_enforced_by_caller
 }
 
 # =============================================================================
@@ -269,12 +279,24 @@ resource "kubernetes_deployment" "bifrost" {
         dynamic "init_container" {
           for_each = var.volume_size_gb > 0 ? [1] : []
           content {
+            # The image is pinned to the digest of the busybox 1.36.1 multi-arch index.
+            # The volume goes to uid 1000 with directories 0770 and files 0660, so the
+            # pod's fs_group keeps access and nothing is world-readable or executable;
+            # -xdev keeps find on the data volume.
             name    = "fix-permissions"
-            image   = "busybox:latest"
-            command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+            image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+            command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
+            # chown needs CHOWN, chmod on files uid 1000 now owns needs FOWNER, and
+            # reading the 0770 directories needs DAC_OVERRIDE; nothing else is kept.
             security_context {
-              run_as_user = 0
+              run_as_user                = 0
+              allow_privilege_escalation = false
+              read_only_root_filesystem  = true
+              capabilities {
+                drop = ["ALL"]
+                add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+              }
             }
 
             volume_mount {
@@ -429,7 +451,8 @@ resource "kubernetes_service" "bifrost" {
     type = var.service_type
 
     # Narrow the cloud load balancer itself, not only the node security rules.
-    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !contains(["0.0.0.0/0", "*"], var.allowed_cidr) ? [var.allowed_cidr] : null
+    # A service tag is no source range; the subnet NSG applies it.
+    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !local.allowed_cidr_open && local.allowed_cidr_block != null ? [local.allowed_cidr_block] : null
   }
 }
 
@@ -489,8 +512,22 @@ resource "kubernetes_ingress_v1" "bifrost" {
   metadata {
     name      = "${local.service_name}-ingress"
     namespace = kubernetes_namespace.this.metadata[0].name
-    annotations = {
+    # The Ingress uses the ingress-nginx class, so a narrow allowed_cidr is
+    # written as its allowlist annotation unless the caller enforces it.
+    # ingress-nginx compares the address it sees: its Service needs
+    # externalTrafficPolicy: Local (or proxy protocol) for that to be the
+    # client's.
+    annotations = merge({
       "kubernetes.io/ingress.class" = "nginx"
+      }, local.ingress_allowlist && local.allowed_cidr_block != null ? {
+      "nginx.ingress.kubernetes.io/whitelist-source-range" = local.allowed_cidr_block
+    } : {})
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !local.ingress_allowlist || local.allowed_cidr_block != null
+      error_message = "allowed_cidr is a service tag, which the ingress-nginx allowlist cannot carry, so the Ingress would not be narrowed. Use an IP range or address, or enforce the tag with your own controls and set ingress_cidr_enforced_by_caller = true."
     }
   }
 

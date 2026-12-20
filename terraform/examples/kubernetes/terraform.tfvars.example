@@ -64,6 +64,7 @@ storage_class_name   = "standard"
 create_load_balancer = false
 # ingress_class_name   = "nginx"
 # ingress_annotations  = { "cert-manager.io/cluster-issuer" = "letsencrypt-prod" }
+# allowed_cidr         = "203.0.113.0/24" # ingress-nginx allowlist on class nginx
 # domain_name          = "bifrost.example.com"
 
 # -----------------------------------------------------------------------------
