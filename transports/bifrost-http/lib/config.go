@@ -2863,20 +2863,28 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			// Compare file hash against STORED config hash (not fresh hash from DB values)
 			// This ensures DB updates are preserved when config.json hasn't changed
 			if dbKey.ConfigHash != "" {
-				if fileKeyHash == dbKey.ConfigHash {
+				storedFileHash := configstore.BedrockProfileKeyHashForStorage(fileKey, fileKeyHash)
+				if fileKeyHash == dbKey.ConfigHash || storedFileHash == dbKey.ConfigHash {
 					// File unchanged - keep DB version (preserves user updates)
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if legacy, err := configstore.KeyHashMatchesLegacyAliasOrder(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an older build with unsorted aliases: keep the stored
 					// edits and move the stored hash to the sorted form so this search runs once.
 					logger.Debug("key %s for provider %s carries a pre-sorted alias hash, keeping stored version", fileKey.Name, provider)
-					dbKey.ConfigHash = fileKeyHash
+					dbKey.ConfigHash = storedFileHash
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if legacy, err := configstore.KeyHashMatchesLegacyBedrockProfile(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an earlier build that hashed the resolved profile value:
 					// keep the stored edits and move the stored hash to the source-based form.
 					logger.Debug("key %s for provider %s carries a resolved-profile hash, keeping stored version", fileKey.Name, provider)
-					dbKey.ConfigHash = fileKeyHash
+					dbKey.ConfigHash = storedFileHash
+					mergedKeys = append(mergedKeys, dbKey)
+				} else if unverifiable, err := configstore.KeyHashLegacyBedrockProfileUnverifiable(fileKey, dbKey, dbKey.ConfigHash); err == nil && unverifiable {
+					// A secret-backed profile rotated before the first restart on source-based hashing,
+					// so the legacy hash cannot be reproduced. Keep the stored key and edits, and mark
+					// the upgraded hash so a later file edit is detected normally.
+					logger.Warn("key %s for provider %s has an unverifiable legacy Bedrock profile hash; keeping stored version and upgrading hash", fileKey.Name, provider)
+					dbKey.ConfigHash = storedFileHash
 					mergedKeys = append(mergedKeys, dbKey)
 				} else {
 					// File changed - use file version but preserve ID and set ConfigHash

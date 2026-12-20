@@ -305,6 +305,56 @@ func TestKeyHashMatchesLegacyBedrockProfile(t *testing.T) {
 	require.False(t, ok)
 }
 
+// TestKeyHashLegacyBedrockProfileUnverifiable pins the upgrade boot where an env-backed
+// Bedrock profile rotated before source-based hashing was deployed: the legacy hash cannot be
+// reproduced, so reconciliation must treat the mismatch as unverifiable instead of a file edit.
+// A key that still reproduces the legacy hash is a real file edit, and marked hashes are always
+// verifiable.
+func TestKeyHashLegacyBedrockProfileUnverifiable(t *testing.T) {
+	build := func(profile, region string, weight float64) schemas.Key {
+		return schemas.Key{ID: "k1", Name: "bedrock-profile", Weight: weight, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar(profile),
+			Region:  schemas.NewSecretVar(region),
+		}}
+	}
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+	oldKey := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
+	legacy, err := LegacyBedrockProfileKeyHash(oldKey)
+	require.NoError(t, err)
+
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
+	fileKey := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
+	dbKey := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 0.25)
+	unverifiable, err := KeyHashLegacyBedrockProfileUnverifiable(fileKey, dbKey, legacy)
+	require.NoError(t, err)
+	require.True(t, unverifiable, "a rotated env value makes the legacy hash unverifiable")
+
+	// If the stored key still reproduces the legacy hash under the current env value, the file
+	// changed, so reconciliation must not suppress the file edit.
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+	fileKeyV1 := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
+	editedV1 := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 2)
+	unverifiable, err = KeyHashLegacyBedrockProfileUnverifiable(editedV1, fileKeyV1, legacy)
+	require.NoError(t, err)
+	require.False(t, unverifiable, "a stored key that reproduces the legacy hash means the file changed")
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
+
+	// A literal profile is deterministic, so a mismatch is always a real edit.
+	literal := build("team-a", "us-east-1", 1)
+	literalLegacy, err := LegacyBedrockProfileKeyHash(literal)
+	require.NoError(t, err)
+	unverifiable, err = KeyHashLegacyBedrockProfileUnverifiable(literal, literal, literalLegacy)
+	require.NoError(t, err)
+	require.False(t, unverifiable)
+
+	// A marked hash was already upgraded and is always verifiable.
+	current, err := GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+	unverifiable, err = KeyHashLegacyBedrockProfileUnverifiable(fileKey, dbKey, BedrockProfileKeyHashForStorage(fileKey, current))
+	require.NoError(t, err)
+	require.False(t, unverifiable)
+}
+
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is
 // also a map: a key whose only change is the encoder's walk order must not be treated as edited.
 func TestGenerateKeyHash_AliasesIsOrderIndependent(t *testing.T) {

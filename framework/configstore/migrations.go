@@ -358,7 +358,6 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_vllm_key_config_columns"}, run: migrationAddVLLMKeyConfigColumns},
 	{IDs: []string{"widen_encrypted_varchar_columns"}, run: migrationWidenEncryptedVarcharColumns},
 	{IDs: []string{"add_bedrock_assume_role_columns"}, run: migrationAddBedrockAssumeRoleColumns},
-	{IDs: []string{"add_bedrock_profile_column"}, run: migrationAddBedrockProfileColumn},
 	{IDs: []string{"add_store_raw_request_response_column"}, run: migrationAddStoreRawRequestResponseColumn},
 	{IDs: []string{"add_pricing_refactor_columns"}, run: migrationAddPricingRefactorColumns},
 	{IDs: []string{"rename_truncated_pricing_column"}, run: migrationRenameTruncatedPricingColumn},
@@ -649,6 +648,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
+	{IDs: []string{"add_bedrock_profile_column"}, run: migrationAddBedrockProfileColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
