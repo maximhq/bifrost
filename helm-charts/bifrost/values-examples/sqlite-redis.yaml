@@ -30,10 +30,11 @@ vectorStore:
     enabled: true
     auth:
       enabled: true
-      # REQUIRED: Replace with a strong, randomly generated password
+      # REQUIRED: Replace with a strong, randomly generated password; the chart has no default
       # Example: Use `openssl rand -base64 32` to generate a secure password
-      # Or set via Helm: --set vectorStore.redis.auth.password="$(openssl rand -base64 32)"
       # Or use a Kubernetes secret: --set vectorStore.redis.auth.existingSecret=redis-secret
+      # The chart refuses this placeholder: the render fails until you replace it,
+      # for example with --set-file vectorStore.redis.auth.password=<file holding your password>.
       password: "REPLACE_ME_WITH_STRONG_PASSWORD"
     master:
       persistence:

@@ -53,6 +53,8 @@ postgresql:
   enabled: true
   auth:
     username: bifrost
+    # The chart refuses this placeholder: the render fails until you replace it,
+    # for example with --set-file postgresql.auth.password=<file holding your password>.
     password: "CHANGE_ME_SECURE_PASSWORD"
     database: bifrost
   primary:

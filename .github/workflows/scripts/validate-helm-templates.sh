@@ -14,6 +14,14 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
+# Every render and values file lives in one private directory, created here
+# (mode 0700) and removed on exit, so no other user on a shared host can
+# pre-create or read the files.
+RENDER_DIR=$(mktemp -d)
+trap 'rm -rf "$RENDER_DIR"' EXIT
+RENDER_OUT="$RENDER_DIR/helm-template-output.yaml"
+export RENDER_OUT
+
 # Track test results
 TESTS_PASSED=0
 TESTS_FAILED=0
@@ -41,13 +49,13 @@ test_template() {
   if helm template bifrost ./helm-charts/bifrost \
     --set image.tag=v1.0.0 \
     "${helm_args[@]}" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > "$RENDER_OUT" 2>&1; then
     report_result "$test_name" 0
     return 0
   else
     report_result "$test_name" 1
     echo -e "${YELLOW}  Error output:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 "$RENDER_OUT" | sed 's/^/    /'
     return 1
   fi
 }
@@ -139,7 +147,7 @@ test_template "vectorStore=weaviate" \
 test_template "vectorStore=redis" \
   --set vectorStore.enabled=true \
   --set vectorStore.type=redis \
-  --set vectorStore.redis.enabled=true
+  --set vectorStore.redis.enabled=true --set vectorStore.redis.auth.password=testpass
 
 # Qdrant
 test_template "vectorStore=qdrant" \
@@ -185,7 +193,7 @@ test_template "semanticCache: direct mode (dimension: 1)" \
   --set bifrost.plugins.semanticCache.config.ttl=30m \
   --set vectorStore.enabled=true \
   --set vectorStore.type=redis \
-  --set vectorStore.redis.enabled=true
+  --set vectorStore.redis.enabled=true --set vectorStore.redis.auth.password=testpass
 
 # semantic cache: semantic mode (dimension > 1, requires provider/keys)
 test_template "semanticCache: semantic mode (dimension: 1536)" \
@@ -195,7 +203,7 @@ test_template "semanticCache: semantic mode (dimension: 1536)" \
   --set 'bifrost.plugins.semanticCache.config.keys[0]=sk-test' \
   --set vectorStore.enabled=true \
   --set vectorStore.type=redis \
-  --set vectorStore.redis.enabled=true
+  --set vectorStore.redis.enabled=true --set vectorStore.redis.auth.password=testpass
 
 # semantic cache: direct mode with redis + postgres
 test_template "semanticCache: direct mode + postgres" \
@@ -206,7 +214,7 @@ test_template "semanticCache: direct mode + postgres" \
   --set postgresql.auth.password=testpass \
   --set vectorStore.enabled=true \
   --set vectorStore.type=redis \
-  --set vectorStore.redis.enabled=true
+  --set vectorStore.redis.enabled=true --set vectorStore.redis.auth.password=testpass
 
 # sqlite + persistence + autoscaling (StatefulSet HPA)
 test_template "sqlite + persistence + autoscaling (StatefulSet)" \
@@ -367,9 +375,9 @@ if helm template bifrost ./helm-charts/bifrost \
   --set 'bifrost.plugins.semanticCache.config.keys[0]=sk-test' \
   --set vectorStore.enabled=true \
   --set vectorStore.type=redis \
-  --set vectorStore.redis.enabled=true \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -Eq '"name"[[:space:]]*:[[:space:]]*"semantic_cache"' /tmp/helm-template-output.yaml; then
+  --set vectorStore.redis.enabled=true --set vectorStore.redis.auth.password=testpass \
+  > "$RENDER_OUT" 2>&1; then
+  if grep -Eq '"name"[[:space:]]*:[[:space:]]*"semantic_cache"' "$RENDER_OUT"; then
     report_result "$test_name" 0
   else
     report_result "$test_name" 1
@@ -377,7 +385,7 @@ if helm template bifrost ./helm-charts/bifrost \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 # 6. Custom Plugin Placement and Order Rendering
@@ -402,8 +410,8 @@ if helm template bifrost ./helm-charts/bifrost \
   --set 'bifrost.plugins.custom[0].path=/plugins/my-plugin.so' \
   --set 'bifrost.plugins.custom[0].placement=pre_builtin' \
   --set 'bifrost.plugins.custom[0].order=2' \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -Eq '"placement"[[:space:]]*:[[:space:]]*"pre_builtin"' /tmp/helm-template-output.yaml; then
+  > "$RENDER_OUT" 2>&1; then
+  if grep -Eq '"placement"[[:space:]]*:[[:space:]]*"pre_builtin"' "$RENDER_OUT"; then
     report_result "$test_name" 0
   else
     report_result "$test_name" 1
@@ -412,7 +420,7 @@ if helm template bifrost ./helm-charts/bifrost \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 # Verify order appears in rendered output
@@ -424,8 +432,8 @@ if helm template bifrost ./helm-charts/bifrost \
   --set 'bifrost.plugins.custom[0].path=/plugins/my-plugin.so' \
   --set 'bifrost.plugins.custom[0].placement=pre_builtin' \
   --set 'bifrost.plugins.custom[0].order=2' \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -Eq '"order"[[:space:]]*:[[:space:]]*2' /tmp/helm-template-output.yaml; then
+  > "$RENDER_OUT" 2>&1; then
+  if grep -Eq '"order"[[:space:]]*:[[:space:]]*2' "$RENDER_OUT"; then
     report_result "$test_name" 0
   else
     report_result "$test_name" 1
@@ -434,7 +442,7 @@ if helm template bifrost ./helm-charts/bifrost \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 # 7. Security Context Rendering
@@ -450,8 +458,8 @@ test_name="default Bifrost pod sets runAsUser: 1000 (kubelet runAsNonRoot verifi
 if helm template bifrost ./helm-charts/bifrost \
   --set image.tag=v1.0.0 \
   -s templates/stateful.yaml \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -Eq '^[[:space:]]*runAsUser:[[:space:]]*1000$' /tmp/helm-template-output.yaml; then
+  > "$RENDER_OUT" 2>&1; then
+  if grep -Eq '^[[:space:]]*runAsUser:[[:space:]]*1000$' "$RENDER_OUT"; then
     report_result "$test_name" 0
   else
     report_result "$test_name" 1
@@ -460,7 +468,7 @@ if helm template bifrost ./helm-charts/bifrost \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 # Postgres mode renders a Deployment (not the sqlite StatefulSet); assert the
@@ -472,8 +480,8 @@ if helm template bifrost ./helm-charts/bifrost \
   --set postgresql.enabled=true \
   --set postgresql.auth.password=testpass \
   -s templates/deployment.yaml \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -Eq '^[[:space:]]*runAsUser:[[:space:]]*1000$' /tmp/helm-template-output.yaml; then
+  > "$RENDER_OUT" 2>&1; then
+  if grep -Eq '^[[:space:]]*runAsUser:[[:space:]]*1000$' "$RENDER_OUT"; then
     report_result "$test_name" 0
   else
     report_result "$test_name" 1
@@ -482,7 +490,7 @@ if helm template bifrost ./helm-charts/bifrost \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 # OpenShift path: explicit nulls must unset the UID pins so the SCC can
@@ -493,8 +501,8 @@ if helm template bifrost ./helm-charts/bifrost \
   --set podSecurityContext.runAsUser=null \
   --set podSecurityContext.fsGroup=null \
   --set securityContext.runAsUser=null \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -Eq '^[[:space:]]*(runAsUser|fsGroup):' /tmp/helm-template-output.yaml; then
+  > "$RENDER_OUT" 2>&1; then
+  if grep -Eq '^[[:space:]]*(runAsUser|fsGroup):' "$RENDER_OUT"; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  runAsUser/fsGroup still rendered with null overrides (OpenShift SCC cannot assign a UID)${NC}"
   else
@@ -503,7 +511,7 @@ if helm template bifrost ./helm-charts/bifrost \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 # 8. Pod Scheduling: topologySpreadConstraints
@@ -511,10 +519,9 @@ echo ""
 echo -e "${CYAN}🗺️  8/10 - Validating topologySpreadConstraints Rendering...${NC}"
 echo "----------------------------------------------------------------"
 
-# Values files for the sections below live in a private directory (not fixed /tmp paths,
-# which another user on a shared host could pre-create as symlinks).
-VALUES_DIR=$(mktemp -d)
-trap 'rm -rf "$VALUES_DIR"' EXIT
+# Values files for the sections below live in the private render directory.
+VALUES_DIR="$RENDER_DIR/values"
+mkdir -p "$VALUES_DIR"
 
 # check_workload renders the chart and runs a python assertion against the Bifrost
 # server workload (Deployment or StatefulSet). The assertion sees `w` (the workload
@@ -524,16 +531,16 @@ check_workload() {
   local assertion=$2
   shift 2
   if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > "$RENDER_OUT" 2>&1; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  Error output:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 "$RENDER_OUT" | sed 's/^/    /'
     return
   fi
   local reason
   reason=$(ASSERTION="$assertion" python3 -c '
 import os, yaml
-docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+docs = [d for d in yaml.safe_load_all(open(os.environ["RENDER_OUT"])) if d]
 ws = [d for d in docs if d.get("kind") in ("Deployment", "StatefulSet") and d["metadata"]["name"] == "bifrost"]
 if len(ws) != 1:
     print("expected exactly one bifrost Deployment/StatefulSet, got %d" % len(ws))
@@ -561,16 +568,16 @@ check_config() {
   local assertion=$2
   shift 2
   if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > "$RENDER_OUT" 2>&1; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  Error output:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 "$RENDER_OUT" | sed 's/^/    /'
     return
   fi
   local reason
   reason=$(ASSERTION="$assertion" python3 -c '
 import json, os, yaml
-docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+docs = [d for d in yaml.safe_load_all(open(os.environ["RENDER_OUT"])) if d]
 cms = [d for d in docs if d.get("kind") == "ConfigMap" and "config.json" in (d.get("data") or {})]
 if len(cms) != 1:
     print("expected exactly one ConfigMap carrying config.json, got %d" % len(cms))
@@ -597,17 +604,30 @@ expect_render_failure() {
   local expected=$2
   shift 2
   if helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > "$RENDER_OUT" 2>&1; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  render succeeded; expected it to fail with: $expected${NC}"
-  elif grep -q -- "$expected" /tmp/helm-template-output.yaml; then
+  elif grep -q -- "$expected" "$RENDER_OUT"; then
     report_result "$test_name" 0
   else
     report_result "$test_name" 1
     echo -e "${YELLOW}  render failed for another reason:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 "$RENDER_OUT" | sed 's/^/    /'
   fi
 }
+
+# The bundled PostgreSQL has no default password: without one (or an existing
+# Secret) the render fails and names both settings.
+expect_render_failure "postgresql: bundled database without a password is refused" \
+  "set postgresql.auth.password" \
+  --set storage.mode=postgres --set postgresql.enabled=true
+expect_render_failure "postgresql: the refusal names postgresql.auth.existingSecret" \
+  "postgresql.auth.existingSecret" \
+  --set storage.mode=postgres --set postgresql.enabled=true
+expect_render_failure "postgresql: the example password placeholder is refused" \
+  "is still the placeholder" \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set postgresql.auth.password=CHANGE_ME_SECURE_PASSWORD
 
 cat > "$VALUES_DIR/tsc-values.yaml" << 'VALS'
 topologySpreadConstraints:
@@ -764,6 +784,8 @@ storage:
   mode: postgres
 postgresql:
   enabled: true
+  auth:
+    password: testpass
   primary:
     extraArgs: ["-c", "max_connections=200", "-c", "shared_buffers=256MB"]
     persistence:
@@ -777,7 +799,7 @@ pvc = next(d for d in docs if d.get("kind") == "PersistentVolumeClaim")
 assert "args" not in pg["spec"]["template"]["spec"]["containers"][0], "PostgreSQL manifest contract failed"
 assert "annotations" not in pvc["metadata"], "PostgreSQL manifest contract failed"
 assert "volumeAttributesClassName" not in pvc["spec"], "PostgreSQL manifest contract failed"' \
-  --set storage.mode=postgres --set postgresql.enabled=true
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass
 
 check_workload "postgresql: extra arguments and PVC annotations render verbatim" \
   'pg = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "bifrost-postgresql")
@@ -790,7 +812,7 @@ assert pg["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"]["cl
 check_workload "postgresql: optional VolumeAttributesClass renders on PVC" \
   'pvc = next(d for d in docs if d.get("kind") == "PersistentVolumeClaim")
 assert pvc["spec"].get("volumeAttributesClassName") == "fast-storage", "PostgreSQL manifest contract failed"' \
-  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass \
   --set postgresql.primary.persistence.volumeAttributesClassName=fast-storage
 
 check_workload "postgresql: external database has no bundled workload or PVC" \
@@ -809,7 +831,7 @@ expect_render_failure "postgresql: schema rejects non-string PVC annotations" "a
 
 # Bundled Redis: metrics.enabled runs a redis_exporter sidecar, and master.extraEnv/envFrom
 # reach the Redis container. With both off the pod is unchanged.
-REDIS_BUNDLED=(--set vectorStore.enabled=true --set vectorStore.type=redis --set vectorStore.redis.enabled=true)
+REDIS_BUNDLED=(--set vectorStore.enabled=true --set vectorStore.type=redis --set vectorStore.redis.enabled=true --set vectorStore.redis.auth.password=testpass)
 cat > "$VALUES_DIR/redis-metrics.yaml" << 'VALS'
 vectorStore:
   redis:
@@ -837,7 +859,9 @@ c = rd["spec"]["template"]["spec"]["containers"]
 assert [x["name"] for x in c] == ["redis"], "Redis manifest contract failed: %s" % [x["name"] for x in c]
 assert [e["name"] for e in c[0]["env"]] == ["REDIS_PASSWORD", "REDISCLI_AUTH"], "Redis manifest contract failed"
 assert c[0]["command"] == ["redis-stack-server", "--dir", "/data", "--requirepass", "$(REDIS_PASSWORD)"], "redis-stack must save to the /data volume: %r" % c[0]["command"]
-assert "envFrom" not in c[0] and "annotations" not in rd["spec"]["template"]["metadata"], "Redis manifest contract failed"
+ann = rd["spec"]["template"]["metadata"].get("annotations") or {}
+assert "envFrom" not in c[0] and not any(k.startswith("prometheus.io/") for k in ann), "Redis manifest contract failed"
+assert "checksum/redis-secret" in ann, "the Redis pod template must carry the managed Secret checksum"
 assert [p["name"] for p in rs["spec"]["ports"]] == ["redis"], "Redis manifest contract failed"
 assert not any(d.get("kind") == "ServiceMonitor" for d in docs), "ServiceMonitor unexpectedly rendered"' \
   "${REDIS_BUNDLED[@]}"
@@ -858,7 +882,7 @@ assert env["REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT"]["value"] == "true", "the /s
 assert exporter["ports"][0]["containerPort"] == 9200, "Redis manifest contract failed"
 assert "readinessProbe" not in exporter, "exporter readiness would gate the Redis Service endpoints"
 assert exporter["livenessProbe"]["tcpSocket"] == {"port": "metrics"} and "httpGet" not in exporter["livenessProbe"], "exporter liveness must not call /health: %r" % exporter["livenessProbe"]
-assert rd["spec"]["template"]["metadata"]["annotations"] == {"prometheus.io/scrape": "true", "prometheus.io/port": "9200", "prometheus.io/path": "/metrics"}, "Redis manifest contract failed"
+assert {k: v for k, v in rd["spec"]["template"]["metadata"]["annotations"].items() if k.startswith("prometheus.io/")} == {"prometheus.io/scrape": "true", "prometheus.io/port": "9200", "prometheus.io/path": "/metrics"}, "Redis manifest contract failed"
 assert {"name": "metrics", "port": 9200, "targetPort": "metrics", "protocol": "TCP"} in rs["spec"]["ports"], "Redis manifest contract failed"
 assert all(rs["metadata"]["labels"].get(k) == v for k, v in sm["spec"]["selector"]["matchLabels"].items()), "ServiceMonitor does not select the Redis Service"
 assert sm["spec"]["endpoints"] == [{"port": "metrics", "path": "/metrics", "interval": "30s"}], "ServiceMonitor contract failed"
@@ -1474,16 +1498,16 @@ check_service_monitor() {
   local assertion=$2
   shift 2
   if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > "$RENDER_OUT" 2>&1; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  Error output:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 "$RENDER_OUT" | sed 's/^/    /'
     return
   fi
   local reason
   reason=$(ASSERTION="$assertion" python3 -c '
 import os, yaml
-docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+docs = [d for d in yaml.safe_load_all(open(os.environ["RENDER_OUT"])) if d]
 sms = [d for d in docs if d.get("kind") == "ServiceMonitor"]
 services = [d for d in docs if d.get("kind") == "Service"]
 if len(sms) != 1:
@@ -1507,8 +1531,8 @@ else:
 
 test_name="serviceMonitor: omitted by default"
 if helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 \
-  > /tmp/helm-template-output.yaml 2>&1; then
-  if grep -q '^kind: ServiceMonitor' /tmp/helm-template-output.yaml; then
+  > "$RENDER_OUT" 2>&1; then
+  if grep -q '^kind: ServiceMonitor' "$RENDER_OUT"; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  ServiceMonitor rendered without being enabled${NC}"
   else
@@ -1517,7 +1541,7 @@ if helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 \
 else
   report_result "$test_name" 1
   echo -e "${YELLOW}  Error output:${NC}"
-  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+  head -10 "$RENDER_OUT" | sed 's/^/    /'
 fi
 
 check_service_monitor "serviceMonitor: selects the primary Service and not the SQLite headless Service" \
@@ -1705,7 +1729,7 @@ assert c["user"] == "bifrost" and c["password"] == "testpass" and c["ssl_mode"] 
 check_config "pgvector: the README fresh-install example renders on the bundled pgvector image" \
   'c = cfg["vector_store"]["config"]
 assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
-  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass \
   --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16 \
   --set vectorStore.enabled=true --set vectorStore.type=pgvector
 check_config "pgvector: renders an external database with a secret password and pool settings" \
@@ -1730,7 +1754,7 @@ assert c["host"] == "pg.db" and c["password_command"] == {"command": "aws"} and 
 check_config "pgvector: renders when vectorStore.pgvector is missing (helm upgrade --reuse-values)" \
   'c = cfg["vector_store"]["config"]
 assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
-  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set storage.mode=postgres --set postgresql.enabled=true --set postgresql.auth.password=testpass \
   --set vectorStore.enabled=true --set vectorStore.type=pgvector --set vectorStore.pgvector=null
 expect_render_failure "pgvector: refused with no PostgreSQL to connect to" "vectorStore.type pgvector needs a PostgreSQL database" \
   --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector
@@ -1753,16 +1777,16 @@ check_docs() {
   local assertion=$2
   shift 2
   if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > "$RENDER_OUT" 2>&1; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  Error output:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 "$RENDER_OUT" | sed 's/^/    /'
     return
   fi
   local reason
   reason=$(ASSERTION="$assertion" python3 -c '
 import os, yaml
-docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+docs = [d for d in yaml.safe_load_all(open(os.environ["RENDER_OUT"])) if d]
 def by_kind(kind):
     return [d for d in docs if d.get("kind") == kind]
 try:
@@ -1801,9 +1825,6 @@ check_docs "licenseCheck: binding follows a custom serviceAccount.name" \
   'subjects = by_kind("ClusterRoleBinding")[0]["subjects"]
 assert subjects == [{"kind": "ServiceAccount", "name": "gateway-sa", "namespace": "bf-ns"}], "subjects: %r" % subjects' \
   --namespace bf-ns --set serviceAccount.name=gateway-sa
-
-# Cleanup
-rm -f /tmp/helm-template-output.yaml
 
 # Final Summary
 echo ""

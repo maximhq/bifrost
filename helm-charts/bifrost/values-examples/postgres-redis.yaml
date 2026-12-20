@@ -14,7 +14,11 @@ postgresql:
   enabled: true
   auth:
     username: bifrost
-    password: bifrost_password
+    # REQUIRED: Replace with a strong, randomly generated password; the chart has no default
+    # Example: Use `openssl rand -base64 32` to generate a secure password
+    # The chart refuses this placeholder: the render fails until you replace it,
+    # for example with --set-file postgresql.auth.password=<file holding your password>.
+    password: "REPLACE_ME_WITH_STRONG_PASSWORD"
     database: bifrost
   primary:
     persistence:
@@ -36,7 +40,11 @@ vectorStore:
     enabled: true
     auth:
       enabled: true
-      password: "redis_password"
+      # REQUIRED: the chart has no default Redis password.
+      # The chart refuses this placeholder: the render fails until you replace it,
+      # for example with --set-file vectorStore.redis.auth.password=<file holding your password>,
+      # or name a Secret in vectorStore.redis.auth.existingSecret.
+      password: "REPLACE_ME_WITH_STRONG_PASSWORD"
     master:
       persistence:
         enabled: true
