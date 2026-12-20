@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
+# Publishes the changelog page of a CLI release on the release branch. The helpers
+# and the release notes (cli/changelog.md) are read from the commit the job started
+# on, the release's own, before the branch moves. Then the branch tip is fetched
+# and fast-forwarded (never merged), so the page is written on top of the branch as
+# it is now and the push is a plain fast-forward; when the tip already has the page
+# (a rerun after the push), nothing changes. The notes file on the tip is cleared
+# only when it still holds exactly the notes published, so notes added for a later
+# release are kept. The whole script is read before it runs (main), since the
+# fast-forward can rewrite this file. Any failure, a rejected push included, stops
+# the script.
+set -eo pipefail
 
-VERSION=$1
+# main <version> publishes the page; see the header.
+main() {
+VERSION=${1:-}
 
 if [ -z "$VERSION" ]; then
   echo "Usage: $0 <version>"
@@ -10,30 +23,48 @@ fi
 
 VERSION_WITH_PREFIX="cli-v$VERSION"
 
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [ "$CURRENT_BRANCH" = "HEAD" ]; then
+  # In detached HEAD state (common in CI), use GITHUB_REF_NAME or default to main
+  CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
+fi
+
+# The helpers and the notes of the release, read before the branch moves.
+source "$(dirname "$0")/changelog-utils.sh"
+CLI_CHANGELOG_PATH="cli/changelog.md"
+RELEASE_NOTES_COPY="$(mktemp)"
+trap 'rm -f "$RELEASE_NOTES_COPY"' EXIT
+HAVE_NOTES=0
+CHANGELOG_CONTENT=""
+if [ -f "$CLI_CHANGELOG_PATH" ]; then
+  HAVE_NOTES=1
+  cp "$CLI_CHANGELOG_PATH" "$RELEASE_NOTES_COPY"
+  CHANGELOG_CONTENT=$(get_file_content "$CLI_CHANGELOG_PATH")
+fi
+
+echo "Moving to the tip of origin/$CURRENT_BRANCH..."
+if ! git fetch origin "$CURRENT_BRANCH" || ! git merge --ff-only FETCH_HEAD; then
+  echo "❌ Error: could not fast-forward to origin/$CURRENT_BRANCH"
+  exit 1
+fi
+
 # Check if this page already exists in docs/changelogs/
 if [ -f "docs/changelogs/$VERSION_WITH_PREFIX.mdx" ]; then
   echo "✅ Changelog for $VERSION_WITH_PREFIX already exists"
   exit 0
 fi
 
-# Source changelog utilities
-source "$(dirname "$0")/changelog-utils.sh"
-
-# Get current date
-CURRENT_DATE=$(date +"%Y-%m-%d")
-
-# Get changelog content from cli/changelog.md
-CLI_CHANGELOG_PATH="cli/changelog.md"
-if [ ! -f "$CLI_CHANGELOG_PATH" ]; then
-  echo "❌ CLI changelog not found at $CLI_CHANGELOG_PATH"
+if [ "$HAVE_NOTES" != 1 ]; then
+  echo "❌ CLI changelog not found at $CLI_CHANGELOG_PATH in the release commit"
   exit 1
 fi
-
-CHANGELOG_CONTENT=$(get_file_content "$CLI_CHANGELOG_PATH")
 if [ -z "$CHANGELOG_CONTENT" ]; then
   echo "❌ CLI changelog is empty"
   exit 1
 fi
+
+# Get current date
+CURRENT_DATE=$(date +"%Y-%m-%d")
 
 # Preparing changelog file
 CHANGELOG_BODY="---
@@ -52,9 +83,14 @@ mkdir -p docs/changelogs
 echo "$CHANGELOG_BODY" > "docs/changelogs/$VERSION_WITH_PREFIX.mdx"
 echo "✅ Created docs/changelogs/$VERSION_WITH_PREFIX.mdx"
 
-# Clear the CLI changelog file after processing
-printf '' > "$CLI_CHANGELOG_PATH"
-echo "✅ Cleared $CLI_CHANGELOG_PATH"
+# Clear the notes file on the tip only when it still holds the notes just published;
+# notes added for a later release since the job started stay for that release.
+if [ -f "$CLI_CHANGELOG_PATH" ] && cmp -s "$CLI_CHANGELOG_PATH" "$RELEASE_NOTES_COPY"; then
+  printf '' > "$CLI_CHANGELOG_PATH"
+  echo "✅ Cleared $CLI_CHANGELOG_PATH"
+else
+  echo "ℹ️ $CLI_CHANGELOG_PATH on the branch holds newer notes; left as it is"
+fi
 
 # Update docs.json to include this new changelog route in the Bifrost CLI menu
 route="changelogs/$VERSION_WITH_PREFIX"
@@ -225,26 +261,17 @@ if ! grep -q "\"$route\"" docs/docs.json; then
   "
 fi
 
-# Pulling again before committing
-CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-if [ "$CURRENT_BRANCH" = "HEAD" ]; then
-  # In detached HEAD state (common in CI), use GITHUB_REF_NAME or default to main
-  CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
-fi
-
-echo "Pulling latest changes from origin/$CURRENT_BRANCH..."
-if ! git pull origin "$CURRENT_BRANCH"; then
-  echo "❌ Error: git pull origin $CURRENT_BRANCH failed"
-  exit 1
-fi
-
 # Commit and push changes
 git add "docs/changelogs/$VERSION_WITH_PREFIX.mdx"
 git add docs/docs.json
-git add "$CLI_CHANGELOG_PATH"
+[ -f "$CLI_CHANGELOG_PATH" ] && git add "$CLI_CHANGELOG_PATH"
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 git commit -m "Adds CLI changelog for v$VERSION --skip-ci"
-git push origin "$CURRENT_BRANCH"
+git push origin "HEAD:refs/heads/$CURRENT_BRANCH"
 
 echo "✅ Pushed CLI changelog for v$VERSION"
+}
+
+main "$@"
+exit

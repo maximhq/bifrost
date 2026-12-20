@@ -33,9 +33,17 @@ fi
 echo "🔌 Processing plugin releases..."
 echo "📋 Changed plugins JSON: $CHANGED_PLUGINS_JSON"
 
-# No work early‐exit if array is empty
+# record_start_commit records the job's start commit as its release commit, for a
+# successful job with nothing to release, so later jobs never take it for a
+# skipped one.
+record_start_commit() {
+  "$(dirname "$0")/release-push-commit.sh" "${RELEASE_START_SHA:?RELEASE_START_SHA is required}" "${GITHUB_REF_NAME:-main}" >/dev/null
+}
+
+# No work early-exit if array is empty
 if jq -e 'length==0' <<<"$CHANGED_PLUGINS_JSON" >/dev/null 2>&1; then
   echo "⏭️ No plugins to release"
+  record_start_commit
   echo "success=true" >> "${GITHUB_OUTPUT:-/dev/null}"
   exit 0
 fi
@@ -61,6 +69,7 @@ fi
 
 if [ ${#PLUGINS[@]} -eq 0 ]; then
   echo "⏭️ No plugins to release"
+  record_start_commit
   echo "success=true" >> "${GITHUB_OUTPUT:-/dev/null}"
   exit 0
 fi
@@ -74,10 +83,22 @@ FAILED_PLUGINS=()
 SUCCESS_COUNT=0
 OVERALL_EXIT_CODE=0
 
-# Release each plugin
+# Release each plugin, in order. The first failure stops the loop: a later plugin
+# must not be released on top of a chain the failed one did not finish, and a
+# rerun picks up the commits already pushed (release-push-commit.sh).
 for plugin in "${PLUGINS[@]}"; do
   echo ""
   echo "🔌 Releasing plugin: $plugin"
+
+  # Each plugin starts from the commit the previous one left the branch at, so
+  # the release commits chain onto the job's start commit one after another.
+  RELEASE_START_SHA="$(git rev-parse HEAD)"
+  export RELEASE_START_SHA
+  # Every plugin but the last tells release-push-commit.sh that more of this job's
+  # commits follow, so a rerun can pick up the chain an earlier attempt pushed.
+  RELEASE_MORE_COMMITS=1
+  [[ "$plugin" == "${PLUGINS[${#PLUGINS[@]}-1]}" ]] && RELEASE_MORE_COMMITS=0
+  export RELEASE_MORE_COMMITS
 
   # Capture the exit code of the plugin release
   if "$RELEASE_SCRIPT" "$plugin"; then
@@ -89,6 +110,7 @@ for plugin in "${PLUGINS[@]}"; do
     echo "❌ Failed to release plugin '$plugin' (exit code: $PLUGIN_EXIT_CODE)"
     FAILED_PLUGINS+=("$plugin")
     OVERALL_EXIT_CODE=1
+    break
   fi
 done
 

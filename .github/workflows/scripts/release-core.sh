@@ -13,6 +13,15 @@ VERSION="$1"
 
 TAG_NAME="core/v${VERSION}"
 
+# The workflow checked out the commit this release starts from. Core adds no
+# commit; the branch is checked to still be at that commit, and the tag goes on it.
+: "${RELEASE_START_SHA:?RELEASE_START_SHA is required (the commit this release starts from)}"
+RELEASE_BRANCH="${GITHUB_REF_NAME:-main}"
+if [[ "$(git rev-parse HEAD)" != "$RELEASE_START_SHA" ]]; then
+  echo "❌ HEAD is not the release start commit $RELEASE_START_SHA"
+  exit 1
+fi
+
 echo "🔧 Releasing core v$VERSION..."
 
 # Validate core build
@@ -61,10 +70,15 @@ if [[ "$PREV_CHANGELOG" == "$CHANGELOG_BODY" ]]; then
   exit 1
 fi
 
+# Publishes nothing new; fails when the branch moved after the start commit and
+# writes sha= for the next writer.
+"$(dirname "$0")/release-push-commit.sh" "$RELEASE_START_SHA" "$RELEASE_BRANCH" >/dev/null
+
 # Create and push tag
 echo "🏷️ Creating tag: $TAG_NAME"
-git tag "$TAG_NAME" -m "Release core v$VERSION" -m "$CHANGELOG_BODY"
-git push origin "$TAG_NAME"
+# Tags HEAD, the module's release commit; a rerun finds an existing tag on it and
+# goes on, and a tag on another commit fails the job (release-tag.sh).
+"$(dirname "$0")/release-tag.sh" "$TAG_NAME" "Release core v$VERSION" "$CHANGELOG_BODY"
 
 # Create GitHub release
 TITLE="Core v$VERSION"
@@ -94,10 +108,14 @@ go get github.com/maximhq/bifrost/core@v$VERSION
 _This release was automatically created from version file: \`core/version\`_"
 
 echo "🎉 Creating GitHub release for $TITLE..."
-gh release create "$TAG_NAME" \
-  --title "$TITLE" \
-  --notes "$BODY" \
-  ${PRERELEASE_FLAG} ${LATEST_FLAG}
+if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+  echo "ℹ️ Release $TAG_NAME already exists. Skipping creation."
+else
+  gh release create "$TAG_NAME" \
+    --title "$TITLE" \
+    --notes "$BODY" \
+    ${PRERELEASE_FLAG} ${LATEST_FLAG}
+fi
 
 echo "✅ Core released successfully"
 echo "success=true" >> "$GITHUB_OUTPUT"

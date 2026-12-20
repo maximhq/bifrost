@@ -21,6 +21,7 @@ on:
       - "deploy/**"
       - "tests/e2e/api/package.json"
       - "tests/e2e/api/package-lock.json"
+      - "tests/e2e/clis/runner_test.go"
       - "examples/k8s/examples/values-ingress-named.yaml"
       - "examples/k8s/examples/values-ingress-legacy.yaml"
       - "examples/configs/withnginxreverseproxy/docker-compose.yml"
@@ -162,6 +163,12 @@ jobs:
       - name: Check the UI build stage Node base image
         run: bash ./transports/docker-node-base.test.sh
 
+      - name: Check the release changelog publisher
+        run: bash ./.github/workflows/scripts/push-mintlify-changelog.test.sh
+
+      - name: Check the CLI changelog publisher
+        run: bash ./.github/workflows/scripts/push-cli-mintlify-changelog.test.sh
+
       - name: Check the AWS one-click deploy script
         run: bash ./deploy/aws/deploy.test.sh
 
@@ -264,6 +271,15 @@ jobs:
 
       - name: Check the release commit checkout
         run: bash ./.github/workflows/scripts/checkout-release-commit.test.sh
+
+      - name: Check the release commit chaining helpers
+        run: bash ./.github/workflows/scripts/release-commit-helpers.test.sh
+
+      - name: Check the benchmark repository pin
+        run: bash ./.github/workflows/scripts/benchmark-pin.test.sh
+
+      - name: Check the CLI harness install and launch environment
+        run: bash ./.github/workflows/scripts/cli-harness-isolation.test.sh
 
       - name: Check the release record and its lookup
         run: bash ./.github/workflows/scripts/release-record.test.sh

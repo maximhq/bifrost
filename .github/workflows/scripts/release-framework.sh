@@ -32,21 +32,24 @@ if [ "$CURRENT_BRANCH" = "HEAD" ]; then
   CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
 fi
 
-echo "Pulling latest changes from origin/$CURRENT_BRANCH..."
-if ! git pull origin "$CURRENT_BRANCH"; then
-  echo "❌ Error: git pull origin $CURRENT_BRANCH failed"
+# The workflow checked out the commit this release starts from (the earlier
+# writers' release commit, or the approved commit). Nothing is pulled: the bump
+# goes on top of that commit and is published only on top of it.
+: "${RELEASE_START_SHA:?RELEASE_START_SHA is required (the commit this release starts from)}"
+if [[ "$(git rev-parse HEAD)" != "$RELEASE_START_SHA" ]]; then
+  echo "❌ Error: HEAD is not the release start commit $RELEASE_START_SHA"
   exit 1
 fi
 
-# Check for merge conflicts or unexpected working-tree changes
+# Check for unexpected working-tree changes
 if ! git diff --quiet; then
-  echo "❌ Error: Unstaged changes detected after pull (possible merge conflict)"
+  echo "❌ Error: Unstaged changes detected in the checkout"
   git status --short
   exit 1
 fi
 
 if ! git diff --cached --quiet; then
-  echo "❌ Error: Staged changes detected after pull (unexpected state)"
+  echo "❌ Error: Staged changes detected in the checkout (unexpected state)"
   git status --short
   exit 1
 fi
@@ -89,18 +92,15 @@ echo "✅ Framework build validation successful"
 if ! git diff --cached --quiet; then
   git config user.name "github-actions[bot]"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-  git commit -m "framework: bump core to $CORE_VERSION --skip-ci"
-  # Push the bump so go.mod/go.sum changes are recorded on the branch
-  CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-  if [ "$CURRENT_BRANCH" = "HEAD" ]; then
-    # In detached HEAD state (common in CI), use GITHUB_REF_NAME or default to main
-    CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
-  fi
-  git push origin "$CURRENT_BRANCH"
-  echo "🔧 Pushed framework bump to $CURRENT_BRANCH"
+  git commit -m "framework: bump core to $CORE_VERSION --skip-ci" -m "$("$(dirname "$0")/release-push-commit.sh" --trailer)"
 else
   echo "No dependency changes detected; skipping commit."
 fi
+# Publishes the bump (if any) as a fast-forward of the start commit, fails when
+# the branch moved after it, and writes sha= for the next writer. The tag below
+# goes on the commit the branch now holds.
+"$(dirname "$0")/release-push-commit.sh" "$RELEASE_START_SHA" "$CURRENT_BRANCH" >/dev/null
+echo "🔧 Framework release commit: $(git rev-parse HEAD)"
 
 # Capturing changelog
 CHANGELOG_BODY=$(cat framework/changelog.md)
@@ -134,12 +134,9 @@ fi
 
 # Create and push tag
 echo "🏷️ Creating tag: $TAG_NAME"
-if git rev-parse --verify "$TAG_NAME" >/dev/null 2>&1; then
-  echo "Tag $TAG_NAME already exists; skipping tag creation."
-else
-  git tag "$TAG_NAME" -m "Release framework $VERSION" -m "$CHANGELOG_BODY"
-  git push origin "$TAG_NAME"
-fi
+# Tags HEAD, the module's release commit; a rerun finds an existing tag on it and
+# goes on, and a tag on another commit fails the job (release-tag.sh).
+"$(dirname "$0")/release-tag.sh" "$TAG_NAME" "Release framework $VERSION" "$CHANGELOG_BODY"
 
 # Create GitHub release
 TITLE="Framework $VERSION"

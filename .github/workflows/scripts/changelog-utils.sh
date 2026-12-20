@@ -7,7 +7,7 @@ get_file_content() {
     if [ -f "$1" ]; then
         content=$(cat "$1")
         # Skip comments from content
-        content=$(echo "$content" | grep -v '^<!--' | grep -v '^-->')
+        content=$(echo "$content" | { grep -v '^<!--' || true; } | { grep -v '^-->' || true; })
         # For version files, also trim newlines and whitespace
         if [[ "$1" == *"/version" ]]; then
             content=$(echo "$content" | tr -d '\n' | xargs)
