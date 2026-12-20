@@ -20,12 +20,13 @@ import (
 )
 
 // Config is a resolved AWS credential source. With no access key or secret key the default
-// credential chain is used (environment, shared files, Pod Identity, IRSA, instance profile);
-// RoleARN assumes a role on top of either.
+// credential chain is used (environment, shared files, Pod Identity, IRSA, instance profile),
+// or the named shared-config profile when Profile is set. RoleARN assumes a role on top of either.
 type Config struct {
 	AccessKey    string
 	SecretKey    string
 	SessionToken string
+	Profile      string
 	RoleARN      string
 	ExternalID   string
 	SessionName  string
@@ -40,32 +41,46 @@ const expiryWindow = 5 * time.Minute
 
 func withExpiryWindow(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = expiryWindow }
 
-// defaultChainProviders caches one default-chain provider per region, so the chain is loaded
-// once and its credentials are fetched again only when they near expiry.
-var defaultChainProviders sync.Map // region -> *chainSource
+// defaultChainProviders caches one credential-chain provider per region and profile, so the
+// chain is loaded once and its credentials are fetched again only when they near expiry. The
+// default chain uses the region alone as its key; a named profile adds its name so profiles
+// never share the ambient chain's entry.
+var defaultChainProviders sync.Map // chainCacheKey(region, profile) -> *chainSource
 
-// chainSource is a cached default-chain provider. A failed fetch drops it, so the next lookup loads
-// the chain again and can pick a source that appeared since, such as a credentials file.
+// chainSource is a cached credential-chain provider. A failed fetch drops it, so the next lookup
+// loads the chain again and can pick a source that appeared since, such as a credentials file.
 type chainSource struct {
 	aws.CredentialsProvider
-	region string
+	cacheKey string
 }
 
 func (s *chainSource) Retrieve(ctx context.Context) (aws.Credentials, error) {
 	creds, err := s.CredentialsProvider.Retrieve(ctx)
 	if err != nil {
-		defaultChainProviders.CompareAndDelete(s.region, s)
+		defaultChainProviders.CompareAndDelete(s.cacheKey, s)
 	}
 	return creds, err
+}
+
+func chainCacheKey(region, profile string) string {
+	if profile == "" {
+		return region
+	}
+	return region + "\x00" + profile
 }
 
 // assumeRoleProviders caches one AssumeRole provider per role and source credential, so STS
 // is called only when the assumed credentials near expiry.
 var assumeRoleProviders sync.Map // assumeRoleKey -> *aws.CredentialsCache
 
-// usesDefaultChain reports whether cfg carries no static keys.
+// usesStaticKeys reports whether cfg carries explicit access or secret keys.
+func (cfg Config) usesStaticKeys() bool {
+	return cfg.AccessKey != "" || cfg.SecretKey != ""
+}
+
+// usesDefaultChain reports whether cfg carries neither static keys nor a named profile.
 func (cfg Config) usesDefaultChain() bool {
-	return cfg.AccessKey == "" && cfg.SecretKey == ""
+	return !cfg.usesStaticKeys() && cfg.Profile == ""
 }
 
 // CredentialsProvider returns the provider for cfg in region. Static keys need no lookup; the
@@ -79,7 +94,14 @@ func CredentialsProvider(ctx context.Context, cfg Config, region string) (aws.Cr
 	if cached, ok := assumeRoleProviders.Load(key); ok {
 		return cached.(*aws.CredentialsCache), nil
 	}
-	awsCfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region), config.WithCredentialsProvider(source))
+	loadOptions := []func(*config.LoadOptions) error{
+		config.WithRegion(region),
+		config.WithCredentialsProvider(source),
+	}
+	if cfg.Profile != "" {
+		loadOptions = append(loadOptions, config.WithSharedConfigProfile(cfg.Profile))
+	}
+	awsCfg, err := config.LoadDefaultConfig(ctx, loadOptions...)
 	if err != nil {
 		return nil, err
 	}
@@ -114,9 +136,9 @@ func Invalidate(cfg Config, region string) {
 			cached.(*aws.CredentialsCache).Invalidate()
 		}
 	}
-	if cfg.usesDefaultChain() {
+	if !cfg.usesStaticKeys() {
 		// A shared-file source reads the file on each use, so it holds nothing to invalidate.
-		if cached, ok := defaultChainProviders.Load(region); ok {
+		if cached, ok := defaultChainProviders.Load(chainCacheKey(region, cfg.Profile)); ok {
 			if cache, ok := cached.(*chainSource).CredentialsProvider.(*aws.CredentialsCache); ok {
 				cache.Invalidate()
 			}
@@ -126,18 +148,26 @@ func Invalidate(cfg Config, region string) {
 
 // sourceProvider returns the credentials a role is assumed with, or used directly without one.
 func sourceProvider(ctx context.Context, cfg Config, region string) (aws.CredentialsProvider, error) {
-	if !cfg.usesDefaultChain() {
+	if cfg.usesStaticKeys() {
 		// Not credentials.NewStaticCredentialsProvider: it refuses a half-filled pair, which has
 		// always been signed and left for AWS to reject.
 		static := aws.Credentials{AccessKeyID: cfg.AccessKey, SecretAccessKey: cfg.SecretKey, SessionToken: cfg.SessionToken, Source: "StaticCredentials"}
 		return aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return static, nil }), nil
 	}
-	if cached, ok := defaultChainProviders.Load(region); ok {
+	cacheKey := chainCacheKey(region, cfg.Profile)
+	if cached, ok := defaultChainProviders.Load(cacheKey); ok {
 		return cached.(*chainSource), nil
 	}
 	// The window also applies to the caches the SDK builds itself, which refresh IRSA and IMDS
 	// credentials only at expiry.
-	awsCfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region), config.WithCredentialsCacheOptions(withExpiryWindow))
+	loadOptions := []func(*config.LoadOptions) error{
+		config.WithRegion(region),
+		config.WithCredentialsCacheOptions(withExpiryWindow),
+	}
+	if cfg.Profile != "" {
+		loadOptions = append(loadOptions, config.WithSharedConfigProfile(cfg.Profile))
+	}
+	awsCfg, err := config.LoadDefaultConfig(ctx, loadOptions...)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +179,11 @@ func sourceProvider(ctx context.Context, cfg Config, region string) (aws.Credent
 		provider = aws.NewCredentialsCache(awsCfg.Credentials, withExpiryWindow)
 	}
 	reload := aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
-		reloaded, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+		reloadOptions := []func(*config.LoadOptions) error{config.WithRegion(region)}
+		if cfg.Profile != "" {
+			reloadOptions = append(reloadOptions, config.WithSharedConfigProfile(cfg.Profile))
+		}
+		reloaded, err := config.LoadDefaultConfig(ctx, reloadOptions...)
 		if err != nil {
 			return aws.Credentials{}, err
 		}
@@ -169,7 +203,7 @@ func sourceProvider(ctx context.Context, cfg Config, region string) (aws.Credent
 		// so rotated keys are used while STS is still called only near expiry.
 		source = aws.NewCredentialsCache(reload, withExpiryWindow)
 	}
-	actual, _ := defaultChainProviders.LoadOrStore(region, &chainSource{CredentialsProvider: source, region: region})
+	actual, _ := defaultChainProviders.LoadOrStore(cacheKey, &chainSource{CredentialsProvider: source, cacheKey: cacheKey})
 	return actual.(*chainSource), nil
 }
 
@@ -178,9 +212,12 @@ func sourceProvider(ctx context.Context, cfg Config, region string) (aws.Credent
 // a corrected or rotated secret gets a provider of its own.
 func assumeRoleKey(cfg Config, region string) string {
 	source := "default_chain"
-	if !cfg.usesDefaultChain() {
+	switch {
+	case cfg.usesStaticKeys():
 		pairHash := sha256.Sum256([]byte(cfg.AccessKey + "\x00" + cfg.SecretKey + "\x00" + cfg.SessionToken))
 		source = cfg.AccessKey + "|" + hex.EncodeToString(pairHash[:8])
+	case cfg.Profile != "":
+		source = "profile:" + cfg.Profile
 	}
 	sessionName := cfg.SessionName
 	if sessionName == "" {
