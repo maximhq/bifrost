@@ -3,7 +3,6 @@ package schemas
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1986,6 +1985,11 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 	return chatResp
 }
 
+type closedChatMessage struct {
+	outputIndex int
+	item        ResponsesMessage
+}
+
 // ChatToResponsesStreamState tracks state during Chat-to-Responses streaming conversion
 type ChatToResponsesStreamState struct {
 	ToolArgumentBuffers   map[string]string   // Maps tool call ID to accumulated argument JSON
@@ -2002,7 +2006,7 @@ type ChatToResponsesStreamState struct {
 	TextItemHasContent    bool                // Whether text item has received any content deltas
 	TextBuffer            strings.Builder     // Accumulated text deltas for output_text.done/content_part.done
 	messageItemID         string              // Kept separate from user-provided tool call IDs
-	closedMessageStatus   string              // A later tool can be truncated after the message completed
+	closedMessages        []closedChatMessage // Snapshots in output_item.done, including messages before tools
 	refusalBuffer         strings.Builder     // Refusal fragments belong to their own message part
 	refusalFirst          bool                // Content indexes follow the order parts first appear
 	TextOutputIndex       int                 // Output index assigned to the text/message item
@@ -2082,7 +2086,7 @@ func AcquireChatToResponsesStreamState() *ChatToResponsesStreamState {
 	state.TextItemHasContent = false
 	state.TextBuffer = strings.Builder{}
 	state.messageItemID = ""
-	state.closedMessageStatus = ""
+	state.closedMessages = nil
 	state.refusalBuffer.Reset()
 	state.refusalFirst = false
 	state.TextOutputIndex = 0
@@ -2128,7 +2132,7 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.TextItemHasContent = false
 		state.TextBuffer = strings.Builder{}
 		state.messageItemID = ""
-		state.closedMessageStatus = ""
+		state.closedMessages = nil
 		state.refusalBuffer.Reset()
 		state.refusalFirst = false
 		state.TextOutputIndex = 0
@@ -2233,6 +2237,17 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	hasContent := delta.Content != nil && *delta.Content != ""
 	hasReasoning := delta.Reasoning != nil && *delta.Reasoning != ""
 
+	// A tool opening first reserves slot zero. Whichever comes first, reasoning
+	// or an assistant message, fills that slot exactly once.
+	nextMessageIndex := func() int {
+		if state.CurrentOutputIndex > 0 && !state.ReasoningItemAdded && !state.TextItemAdded && len(state.closedMessages) == 0 {
+			return 0
+		}
+		index := state.CurrentOutputIndex
+		state.CurrentOutputIndex++
+		return index
+	}
+
 	// closeReasoningItem brackets the reasoning block with an output_item.done so the
 	// reverse converters emit a content_block_stop. Called before the text/tool blocks
 	// open and at finish, so reasoning is fully closed before any other block starts —
@@ -2274,8 +2289,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	// Skip once closed: a reasoning chunk resuming after text/tool would emit a delta past its stop.
 	if hasReasoning && !state.ReasoningItemClosed {
 		if !state.ReasoningItemAdded {
-			outputIndex := state.CurrentOutputIndex
-			state.CurrentOutputIndex++
+			outputIndex := nextMessageIndex()
 			var itemID string
 			if state.MessageID == nil {
 				itemID = fmt.Sprintf("item_%d_reasoning", outputIndex)
@@ -2322,9 +2336,16 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		state.SequenceNumber++
 	}
 
-	// Text and refusals are distinct parts of one assistant message. Once a
-	// tool closes the message, neither part can accept more deltas.
+	// Never append to a message that already emitted output_item.done. A refusal
+	// on either side of a tool can split the answer across two assistant items.
+	// Keep ignoring trailing text on ordinary text-to-tool streams.
 	hasRefusal := delta.Refusal != nil && *delta.Refusal != ""
+	if state.TextItemClosed && (hasRefusal || (hasContent && state.refusalBuffer.Len() > 0)) {
+		state.TextItemAdded = false
+		state.TextItemClosed = false
+		state.TextBuffer.Reset()
+		state.refusalBuffer.Reset()
+	}
 	emitPartEvent := func(kind ResponsesStreamResponseType, index int, itemID *string) *BifrostResponsesStreamResponse {
 		event := &BifrostResponsesStreamResponse{
 			Type:           kind,
@@ -2342,13 +2363,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		closeReasoningItem()
 
 		if !state.TextItemAdded {
-			outputIndex := state.CurrentOutputIndex
-			if outputIndex > 0 && !state.ReasoningItemAdded {
-				// A tool opening first reserves slot zero for the message.
-				outputIndex = 0
-			} else {
-				state.CurrentOutputIndex++
-			}
+			outputIndex := nextMessageIndex()
 			state.TextOutputIndex = outputIndex
 			// Generate stable ID for text item
 			var itemID string
@@ -2432,7 +2447,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		})
 		state.SequenceNumber++
 		state.TextItemClosed = true
-		state.closedMessageStatus = status
+		state.closedMessages = append(state.closedMessages, closedChatMessage{state.TextOutputIndex, item})
 	}
 
 	if len(delta.ToolCalls) > 0 {
@@ -2617,7 +2632,11 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		if state.Model != nil {
 			response.Model = *state.Model
 		}
-		var allOutput []ResponsesMessage
+		// Place each item at its streaming index, even when tools and messages alternate.
+		allOutput := make([]ResponsesMessage, state.CurrentOutputIndex)
+		for _, message := range state.closedMessages {
+			allOutput[message.outputIndex] = message.item
+		}
 
 		// Reasoning first (output index 0), mirroring the non-streaming converter's ordering.
 		if state.ReasoningItemAdded {
@@ -2637,24 +2656,10 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			if itemID != "" {
 				rMsg.ID = &itemID
 			}
-			allOutput = append(allOutput, rMsg)
+			allOutput[state.ReasoningOutputIndex] = rMsg
 		}
 
-		// Collect tool call IDs sorted by outputIndex for deterministic order
-		type toolCallEntry struct {
-			toolCallID  string
-			outputIndex int
-		}
-		var toolCallEntries []toolCallEntry
 		for toolCallID, outputIndex := range state.ToolCallOutputIndices {
-			toolCallEntries = append(toolCallEntries, toolCallEntry{toolCallID: toolCallID, outputIndex: outputIndex})
-		}
-		sort.Slice(toolCallEntries, func(i, j int) bool {
-			return toolCallEntries[i].outputIndex < toolCallEntries[j].outputIndex
-		})
-
-		for _, entry := range toolCallEntries {
-			toolCallID := entry.toolCallID
 			statusFinal := terminalStatus
 			messageType := ResponsesMessageTypeFunctionCall
 			callName, hasName := state.ToolCallNames[toolCallID]
@@ -2676,11 +2681,11 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			if itemID != "" {
 				fcMsg.ID = &itemID
 			}
-			allOutput = append(allOutput, fcMsg)
+			allOutput[outputIndex] = fcMsg
 		}
-		if state.TextItemAdded {
-			// A message can start after a tool; use its streaming index in the snapshot too.
-			allOutput = slices.Insert(allOutput, min(state.TextOutputIndex, len(allOutput)), state.messageOutput(state.closedMessageStatus))
+		if len(allOutput) > 0 && !state.TextItemAdded && !state.ReasoningItemAdded {
+			// A tool-only stream never used the reserved message slot.
+			allOutput = allOutput[1:]
 		}
 
 		if len(allOutput) > 0 {

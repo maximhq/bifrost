@@ -342,6 +342,15 @@ const server = http.createServer((req, res) => {
 					{ delta: { role: "assistant", content: "replay-ok" }, finish_reason: null },
 					{ delta: {}, finish_reason: "stop" },
 				];
+			} else if (prompt === "refusal across tools fixture") {
+				const tool = (index) => ({
+					tool_calls: [{ index, id: "call_" + index, type: "function", function: { name: "run", arguments: "{}" } }],
+				});
+				choices = [
+					{ role: "assistant", content: "prefix" }, tool(0), { refusal: "Not" },
+					tool(1), { refusal: " available." }, tool(2), { content: "later" },
+				].map((delta) => ({ delta, finish_reason: null }));
+				choices.push({ delta: {}, finish_reason: "stop" });
 			} else if (prompt === "refusal before truncated tool fixture") {
 				const call = { index: 0, id: "call_1", type: "function", function: { name: "run", arguments: "{" } };
 				choices = [

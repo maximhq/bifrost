@@ -395007,11 +395007,11 @@
       ]
     },
     {
-      "name": "599. Converted refusal streams (refusal stream fixture)",
+      "name": "599. Converted refusal streams (refusal stream fixture) (#11251 / PR #11252)",
       "description": "Isolated provider-error-fixture only, with providerErrorFixture=1. Cerebras serves Responses over Chat, and gpt-5-pro serves Chat over Responses. Both upstreams are local; the fixture scripts the same two fragments in opposite wire formats.",
       "item": [
         {
-          "name": "cerebras/upstream-refusal /v1/responses keeps each converted refusal fragment once (refusal stream fixture)",
+          "name": "cerebras/upstream-refusal /v1/responses keeps each converted refusal fragment once (refusal stream fixture) - #11251",
           "request": {
             "method": "POST",
             "header": [
@@ -395075,7 +395075,7 @@
           ]
         },
         {
-          "name": "cerebras/upstream-refusal /v1/responses replays assistant refusal history (refusal stream fixture)",
+          "name": "cerebras/upstream-refusal /v1/responses replays assistant refusal history (refusal stream fixture) - #11251",
           "request": {
             "method": "POST",
             "header": [
@@ -395132,7 +395132,7 @@
           ]
         },
         {
-          "name": "cerebras/upstream-refusal /v1/responses keeps a closed message across a truncated tool (refusal stream fixture)",
+          "name": "cerebras/upstream-refusal /v1/responses keeps a closed message across a truncated tool (refusal stream fixture) - #11251",
           "request": {
             "method": "POST",
             "header": [
@@ -395197,7 +395197,7 @@
           ]
         },
         {
-          "name": "openai/gpt-5-pro /v1/chat/completions keeps each converted refusal fragment once (refusal stream fixture)",
+          "name": "openai/gpt-5-pro /v1/chat/completions keeps each converted refusal fragment once (refusal stream fixture) - #11251",
           "request": {
             "method": "POST",
             "header": [
@@ -395251,6 +395251,275 @@
                   "  });",
                   "  pm.expect(fragments, body).to.eql(['Not', ' available.']);",
                   "  pm.expect(frames.some(function (f) { return f.choices && f.choices[0] && f.choices[0].finish_reason === 'stop'; }), body).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "cerebras/upstream-refusal /v1/responses preserves refusal and text across tools (refusal stream fixture) - #11251",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cerebras/upstream-refusal\",\"input\":\"refusal across tools fixture\",\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('each new message has its own deltas and matching final snapshot', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream');",
+                  "  var frames = pm.response.text().split(/\\r?\\n/).filter(function (s) { return /^data:/.test(s) && !/^data:\\s*\\[DONE\\]\\s*$/.test(s); })",
+                  "    .map(function (s) { return JSON.parse(s.slice(5)); });",
+                  "  frames.forEach(function (f) { pm.expect(f.error || f.type === 'error' || f.type === 'response.failed').to.be.false; });",
+                  "  function events(type) { return frames.filter(function (f) { return f.type === 'response.' + type; }); }",
+                  "  var terminal = events('completed');",
+                  "  pm.expect(terminal).to.have.lengthOf(1);",
+                  "  var output = terminal[0].response.output;",
+                  "  pm.expect(output.map(function (o) { return o.type; })).to.eql(['message', 'function_call', 'message', 'function_call', 'message', 'function_call', 'message']);",
+                  "  var deltas = frames.filter(function (f) { return f.type === 'response.refusal.delta' || f.type === 'response.output_text.delta'; });",
+                  "  pm.expect(deltas.map(function (f) { return [f.output_index, f.delta]; })).to.eql([[0, 'prefix'], [2, 'Not'], [4, ' available.'], [6, 'later']]);",
+                  "  deltas.forEach(function (d) {",
+                  "    var item = output[d.output_index], part = item.content[0];",
+                  "    pm.expect([d.item_id, d.content_index]).to.eql([item.id, 0]);",
+                  "    pm.expect(d.type).to.equal('response.' + part.type + '.delta');",
+                  "    pm.expect(part.refusal || part.text).to.equal(d.delta);",
+                  "  });",
+                  "  pm.expect(events('refusal.done').map(function (f) { return f.refusal; })).to.eql(['Not', ' available.']);",
+                  "  var done = events('output_item.done');",
+                  "  pm.expect(done).to.have.lengthOf(7);",
+                  "  done.forEach(function (e) { pm.expect(e.item).to.eql(output[e.output_index]); });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "openai/gpt-5-pro /cursor/v1/chat/completions projects refusal once (refusal stream fixture) - #11251",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5-pro\",\"messages\":[{\"role\":\"user\",\"content\":\"refusal fixture\"}],\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/cursor/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Cursor projects each refusal delta once as content', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream');",
+                  "  var frames = pm.response.text().split(/\\r?\\n/).filter(function (s) { return /^data:/.test(s) && !/^data:\\s*\\[DONE\\]\\s*$/.test(s); })",
+                  "    .map(function (s) { return JSON.parse(s.slice(5)); });",
+                  "  frames.forEach(function (f) { pm.expect(f.error || f.type === 'error' || f.type === 'response.failed').to.be.false; });",
+                  "  var text = [];",
+                  "  frames.forEach(function (frame) {",
+                  "    var choice = frame.choices && frame.choices[0];",
+                  "    if (choice && choice.delta && choice.delta.content) text.push(choice.delta.content);",
+                  "  });",
+                  "  pm.expect(text).to.eql(['Not', ' available.']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "cerebras/upstream-refusal /genai streamGenerateContent finishes after the refusal (refusal stream fixture) - #11251",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"refusal fixture\"}]}]}"
+            },
+            "url": "{{baseUrl}}/genai/v1beta/models/cerebras/upstream-refusal:streamGenerateContent?alt=sse"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Gemini streams two text parts and a single terminal STOP', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream');",
+                  "  var frames = pm.response.text().split(/\\r?\\n/).filter(function (s) { return /^data:/.test(s) && !/^data:\\s*\\[DONE\\]\\s*$/.test(s); })",
+                  "    .map(function (s) { return JSON.parse(s.slice(5)); });",
+                  "  frames.forEach(function (f) { pm.expect(f.error || f.type === 'error' || f.type === 'response.failed').to.be.false; });",
+                  "  var parts = [], finishes = [];",
+                  "  frames.forEach(function (frame) {",
+                  "    (frame.candidates || []).forEach(function (candidate) {",
+                  "      ((candidate.content && candidate.content.parts) || []).forEach(function (p) { parts.push(p.text); });",
+                  "      if (candidate.finishReason) finishes.push(candidate.finishReason);",
+                  "    });",
+                  "  });",
+                  "  pm.expect(parts).to.eql(['Not', ' available.']);",
+                  "  pm.expect(finishes).to.eql(['STOP']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "cerebras/upstream-refusal /bedrock converse-stream skips refusal-only blocks (refusal stream fixture) - #11251",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"refusal fixture\"}]}]}"
+            },
+            "url": "{{baseUrl}}/bedrock/model/cerebras%2Fupstream-refusal/converse-stream"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock Converse emits no orphaned content block', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('amazon.eventstream');",
+                  "  var bytes = Buffer.from(pm.response.stream), types = [];",
+                  "  for (var i = 0; i < bytes.length;) {",
+                  "    var size = bytes.readUInt32BE(i), start = i + 12, end = start + bytes.readUInt32BE(i + 4);",
+                  "    pm.expect(i + size).to.be.within(end + 4, bytes.length);",
+                  "    var headers = bytes.slice(start, end).toString('binary');",
+                  "    pm.expect(headers).to.include(':message-type\\x07\\x00\\x05event');",
+                  "    var tag = headers.indexOf(':event-type\\x07');",
+                  "    pm.expect(tag).to.be.at.least(0);",
+                  "    var type = headers.substr(tag + 14, bytes.readUInt16BE(start + tag + 12));",
+                  "    types.push(type);",
+                  "    i += size;",
+                  "  }",
+                  "  pm.expect(types).to.eql(['messageStart', 'messageStop', 'metadata']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "cerebras/upstream-refusal /bedrock invoke-with-response-stream skips refusal-only blocks (refusal stream fixture) - #11251",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"messages\":[{\"role\":\"user\",\"content\":\"refusal fixture\"}],\"max_tokens\":32}"
+            },
+            "url": "{{baseUrl}}/bedrock/model/cerebras%2Fupstream-refusal/invoke-with-response-stream"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock Invoke emits no orphaned Anthropic content block', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('amazon.eventstream');",
+                  "  var bytes = Buffer.from(pm.response.stream), types = [];",
+                  "  for (var i = 0; i < bytes.length;) {",
+                  "    var size = bytes.readUInt32BE(i), start = i + 12, end = start + bytes.readUInt32BE(i + 4);",
+                  "    pm.expect(i + size).to.be.within(end + 4, bytes.length);",
+                  "    var headers = bytes.slice(start, end).toString('binary');",
+                  "    pm.expect(headers).to.include(':message-type\\x07\\x00\\x05event');",
+                  "    var tag = headers.indexOf(':event-type\\x07');",
+                  "    pm.expect(tag).to.be.at.least(0);",
+                  "    var type = headers.substr(tag + 14, bytes.readUInt16BE(start + tag + 12));",
+                  "    pm.expect(type).to.equal('chunk');",
+                  "    var payload = JSON.parse(bytes.slice(end, i + size - 4).toString('utf8'));",
+                  "    types.push(JSON.parse(Buffer.from(payload.bytes, 'base64').toString('utf8')).type);",
+                  "    i += size;",
+                  "  }",
+                  "  pm.expect(types).to.eql(['message_start', 'message_delta', 'message_stop']);",
                   "});"
                 ]
               }

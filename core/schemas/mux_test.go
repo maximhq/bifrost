@@ -901,10 +901,15 @@ func TestToBifrostResponsesStreamResponse_RefusalWithText(t *testing.T) {
 			require.Len(t, events, 7)
 			require.Equal(t, ResponsesStreamResponseTypeOutputItemDone, events[4].Type)
 			require.Equal(t, ResponsesStreamResponseTypeOutputItemAdded, events[5].Type)
-			require.Empty(t, push(`{"choices":[{"delta":{"refusal":"late"}}]}`))
+			late := push(`{"choices":[{"delta":{"refusal":"late"}}]}`)
+			require.Len(t, late, 3)
+			require.Equal(t, ResponsesStreamResponseTypeRefusalDelta, late[2].Type)
+			require.Equal(t, Ptr("late"), late[2].Delta)
 			terminal := push(`{"choices":[{"delta":null,"finish_reason":"tool_calls"}]}`)
 			output := terminal[len(terminal)-1].Response.Output
-			require.Len(t, output, 2)
+			require.Len(t, output, 3)
+			require.Equal(t, late[2].ItemID, output[2].ID)
+			require.Equal(t, "late", output[2].Content.ContentBlocks[0].Refusal)
 			require.Equal(t, initial[0].Item.ID, output[0].ID)
 			wire, err := Marshal(output[0])
 			require.NoError(t, err)
@@ -920,6 +925,76 @@ func TestToBifrostResponsesStreamResponse_RefusalWithText(t *testing.T) {
 	}
 }
 
+// TestToBifrostResponsesStreamResponse_RefusalAcrossTool checks both sides of a closed message.
+func TestToBifrostResponsesStreamResponse_RefusalAcrossTool(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after, kind, want string
+	}{
+		{"text then refusal", `{"content":"prefix"}`, `{"refusal":"Not"}`, "refusal", "Not"},
+		{"split refusal", `{"refusal":"Not"}`, `{"refusal":" available."}`, "refusal", " available."},
+		{"refusal then text", `{"refusal":"Not"}`, `{"content":"later"}`, "output_text", "later"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := AcquireChatToResponsesStreamState()
+			defer ReleaseChatToResponsesStreamState(state)
+			var events []gjson.Result
+			for _, raw := range []string{
+				`{"id":"chat","choices":[{"delta":` + tc.before + `}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"id":"call","index":0,"function":{"name":"run","arguments":"{}"}}]}}]}`,
+				`{"choices":[{"delta":` + tc.after + `,"finish_reason":"length"}]}`,
+			} {
+				for _, event := range convertChatChunk(t, state, raw) {
+					wire, err := Marshal(event.WithDefaults())
+					require.NoError(t, err)
+					require.Equal(t, len(events), event.SequenceNumber)
+					events = append(events, gjson.ParseBytes(wire))
+				}
+			}
+			last := events[len(events)-1]
+			require.Equal(t, "response.incomplete", last.Get("type").String())
+			out := last.Get("response.output").Array()
+			require.Len(t, out, 3)
+			require.Equal(t, "completed", out[0].Get("status").String())
+			require.Equal(t, "call", out[1].Get("id").String())
+			require.Equal(t, "incomplete", out[2].Get("status").String())
+			id := out[2].Get("id").String()
+			require.NotEmpty(t, id)
+			require.NotEqual(t, out[0].Get("id").String(), id)
+			field := strings.TrimPrefix(tc.kind, "output_")
+			require.Equal(t, tc.want, out[2].Get("content.0."+field).String())
+			var kinds []string
+			for _, e := range events {
+				i := int(e.Get("output_index").Int())
+				kind := e.Get("type").String()
+				if kind == "response.output_item.done" {
+					require.Less(t, i, len(out))
+					require.JSONEq(t, out[i].Raw, e.Get("item").Raw)
+				}
+				if i != 2 {
+					continue
+				}
+				kinds = append(kinds, kind)
+				switch kind {
+				case "response." + tc.kind + ".delta":
+					require.Equal(t, tc.want, e.Get("delta").String())
+				case "response." + tc.kind + ".done":
+					require.Equal(t, tc.want, e.Get(field).String())
+				}
+				if e.Get("item").Exists() {
+					require.Equal(t, id, e.Get("item.id").String())
+				} else {
+					require.Equal(t, id, e.Get("item_id").String())
+					require.Equal(t, "0", e.Get("content_index").Raw)
+				}
+			}
+			require.Equal(t, []string{"response.output_item.added", "response.content_part.added",
+				"response." + tc.kind + ".delta", "response." + tc.kind + ".done",
+				"response.content_part.done", "response.output_item.done"}, kinds)
+		})
+	}
+}
+
+// TestToBifrostResponsesStreamResponse_RefusalBeforeTruncatedTool keeps the first message completed.
 func TestToBifrostResponsesStreamResponse_RefusalBeforeTruncatedTool(t *testing.T) {
 	state := AcquireChatToResponsesStreamState()
 	defer ReleaseChatToResponsesStreamState(state)
@@ -946,17 +1021,26 @@ func TestToBifrostResponsesStreamResponse_RefusalBeforeTruncatedTool(t *testing.
 
 // TestToBifrostResponsesStreamResponse_RefusalAfterTool checks the message slot and the next stream.
 func TestToBifrostResponsesStreamResponse_RefusalAfterTool(t *testing.T) {
-	for _, reasoning := range []bool{false, true} {
+	for _, reasoning := range []string{"none", "before tool", "after tool"} {
 		state := AcquireChatToResponsesStreamState()
-		if reasoning {
-			convertChatChunk(t, state, `{"choices":[{"delta":{"reasoning":"first"}}]}`)
+		var events []*BifrostResponsesStreamResponse
+		push := func(raw string) { events = append(events, convertChatChunk(t, state, raw)...) }
+		const thought = `{"choices":[{"delta":{"reasoning":"think"}}]}`
+		if reasoning == "before tool" {
+			push(thought)
 		}
-		tool := convertChatChunk(t, state, `{"choices":[{"delta":{"tool_calls":[{"id":"call","index":0,"function":{"name":"run","arguments":"{}"}}]}}]}`)
-		events := convertChatChunk(t, state, `{"choices":[{"delta":{"refusal":"sorry"},"finish_reason":"stop"}]}`)
+		push(`{"choices":[{"delta":{"tool_calls":[{"id":"call","index":0,"function":{"name":"run","arguments":"{}"}}]}}]}`)
+		if reasoning == "after tool" {
+			push(thought)
+		}
+		push(`{"choices":[{"delta":{"refusal":"sorry"},"finish_reason":"stop"}]}`)
 		ReleaseChatToResponsesStreamState(state)
 		require.NotEmpty(t, events)
 		output := events[len(events)-1].Response.Output
-		for _, event := range append(tool, events...) {
+		for _, item := range output {
+			require.NotNil(t, item.ID, reasoning)
+		}
+		for _, event := range events {
 			if event.Type == ResponsesStreamResponseTypeOutputItemAdded {
 				require.Less(t, *event.OutputIndex, len(output))
 				require.Equal(t, event.Item.ID, output[*event.OutputIndex].ID)
@@ -1009,6 +1093,25 @@ func BenchmarkChatStreamMessage(b *testing.B) {
 			}
 		})
 	}
+	b.Run("refusal_across_tool", func(b *testing.B) {
+		var chunks []BifrostChatResponse
+		for _, raw := range []string{
+			`{"choices":[{"delta":{"refusal":"Not"}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"id":"call","index":0,"function":{"name":"run","arguments":"{}"}}]}}]}`,
+			`{"choices":[{"delta":{"refusal":" available."},"finish_reason":"stop"}]}`,
+		} {
+			var chunk BifrostChatResponse
+			require.NoError(b, Unmarshal([]byte(raw), &chunk))
+			chunks = append(chunks, chunk)
+		}
+		for b.Loop() {
+			state := AcquireChatToResponsesStreamState()
+			for i := range chunks {
+				chunks[i].ToBifrostResponsesStreamResponse(state)
+			}
+			ReleaseChatToResponsesStreamState(state)
+		}
+	})
 }
 
 func TestToBifrostResponsesStreamResponse_PopulatesFinalDoneTextAndCompletedOutput(t *testing.T) {
@@ -2979,6 +3082,7 @@ func TestChatToResponsesKeepsPromptCacheBreakpoint(t *testing.T) {
 	}
 }
 
+// BenchmarkToChatMessagesReplayedRefusal measures conversion of mixed assistant history.
 func BenchmarkToChatMessagesReplayedRefusal(b *testing.B) {
 	var input []ResponsesMessage
 	require.NoError(b, Unmarshal([]byte(`[
