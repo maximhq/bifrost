@@ -109,6 +109,23 @@ app.kubernetes.io/component: server
 {{- end }}
 {{- end }}
 
+{{- /*
+  "true" when the chart renders the bundled PostgreSQL password into its own
+  Secret (<fullname>-postgresql, key password); the same condition as that
+  Secret in secrets.yaml.
+*/ -}}
+{{- define "bifrost.postgresql.chartSecret" -}}
+{{- if and (eq .Values.storage.mode "postgres") .Values.postgresql.enabled (not .Values.postgresql.external.enabled) (not .Values.postgresql.auth.existingSecret) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /*
+  The password the gateway config carries. A password held in a Secret (an
+  existing one, or the chart's own for the bundled PostgreSQL) is referenced
+  through BIFROST_POSTGRES_PASSWORD, which the gateway workload reads from
+  that Secret, so it never lands in the ConfigMap.
+*/ -}}
 {{- define "bifrost.postgresql.password" -}}
 {{- if .Values.postgresql.external.enabled -}}
 {{- if .Values.postgresql.external.existingSecret -}}
@@ -117,7 +134,7 @@ env.BIFROST_POSTGRES_PASSWORD
 {{- .Values.postgresql.external.password -}}
 {{- end -}}
 {{- else -}}
-{{- if .Values.postgresql.auth.existingSecret -}}
+{{- if or .Values.postgresql.auth.existingSecret (eq (include "bifrost.postgresql.chartSecret" .) "true") -}}
 env.BIFROST_POSTGRES_PASSWORD
 {{- else -}}
 {{- .Values.postgresql.auth.password -}}
@@ -294,6 +311,41 @@ env.BIFROST_WEAVIATE_API_KEY
 {{- end -}}
 {{- end -}}
 
+{{- /*
+  "true" when the chart deploys Redis with a password: the bundled Redis is
+  enabled for the vector store, not replaced by an external one, with auth on.
+*/ -}}
+{{- define "bifrost.redis.bundledAuth" -}}
+{{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "redis") .Values.vectorStore.redis.enabled (not .Values.vectorStore.redis.external.enabled) .Values.vectorStore.redis.auth.enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /* "true" when the chart renders the bundled Redis password into its own Secret. */ -}}
+{{- define "bifrost.redis.chartSecret" -}}
+{{- if and (eq (include "bifrost.redis.bundledAuth" .) "true") (not .Values.vectorStore.redis.auth.existingSecret) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /* The Secret and key the bundled Redis password is read from. */ -}}
+{{- define "bifrost.redis.secretName" -}}
+{{- .Values.vectorStore.redis.auth.existingSecret | default (printf "%s-redis" (include "bifrost.fullname" .)) -}}
+{{- end -}}
+
+{{- define "bifrost.redis.secretKey" -}}
+{{- if .Values.vectorStore.redis.auth.existingSecret -}}
+{{- .Values.vectorStore.redis.auth.passwordKey | default "password" -}}
+{{- else -}}
+password
+{{- end -}}
+{{- end -}}
+
+{{- /*
+  The Redis password the gateway config carries. A password held in a Secret
+  (an existing one, or the chart's own for the bundled Redis) is referenced
+  through BIFROST_REDIS_PASSWORD, which the gateway reads from that Secret.
+*/ -}}
 {{- define "bifrost.redis.password" -}}
 {{- if .Values.vectorStore.redis.external.enabled -}}
 {{- if .Values.vectorStore.redis.external.existingSecret -}}
@@ -301,8 +353,8 @@ env.BIFROST_REDIS_PASSWORD
 {{- else -}}
 {{- .Values.vectorStore.redis.external.password -}}
 {{- end -}}
-{{- else -}}
-{{- .Values.vectorStore.redis.auth.password -}}
+{{- else if eq (include "bifrost.redis.bundledAuth" .) "true" -}}
+env.BIFROST_REDIS_PASSWORD
 {{- end -}}
 {{- end -}}
 

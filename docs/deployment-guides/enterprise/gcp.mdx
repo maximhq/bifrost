@@ -104,7 +104,7 @@ gcloud iam service-accounts add-iam-policy-binding \
 
 ### Step 6: Create Image Pull Secret with Token Refresh
 
-Artifact Registry tokens expire after 60 minutes. Use a CronJob to refresh the imagePullSecret:
+Artifact Registry tokens expire after 60 minutes. Use a CronJob to refresh the imagePullSecret. The job runs gcloud and kubectl, so its image must contain both: `google/cloud-sdk:slim` has no kubectl, the full `google/cloud-sdk` image has both. Run it once by hand (`kubectl create job --from=cronjob/refresh-ar-secret manual-refresh -n bifrost`) and check the Secret before you rely on it.
 
 ```yaml
 apiVersion: batch/v1
@@ -121,9 +121,15 @@ spec:
       template:
         spec:
           serviceAccountName: bifrost-sa
+          # The image below is published for amd64 only.
+          nodeSelector:
+            kubernetes.io/arch: amd64
           containers:
           - name: token-refresh
-            image: google/cloud-sdk:slim
+            # Needs gcloud and kubectl: the full image has both, the slim one has
+            # no kubectl. Pin a version you have checked (596.0.1 is published
+            # for amd64 only), or build a smaller image with both tools.
+            image: google/cloud-sdk:596.0.1
             command: ["/bin/bash", "-c"]
             args:
             - |
@@ -131,16 +137,21 @@ spec:
               
               # Get access token using Workload Identity
               TOKEN=$(gcloud auth print-access-token)
+              [ -n "$TOKEN" ] || { echo "no access token" >&2; exit 1; }
               
-              # Delete existing secret if it exists
-              kubectl delete secret ar-pull-secret --ignore-not-found -n bifrost
-              
-              # Create new imagePullSecret
-              kubectl create secret docker-registry ar-pull-secret \
-                --docker-server=REGION-docker.pkg.dev \
-                --docker-username=oauth2accesstoken \
-                --docker-password="$TOKEN" \
-                -n bifrost
+              # Write the Docker config with shell builtins (printf), so the
+              # token reaches no command line; the image has no docker CLI. The
+              # Secret is replaced in place with kubectl apply, so it is never absent,
+              # and a failed step leaves the previous one serving pulls.
+              umask 077
+              CFG="$(mktemp -d)" || exit 1
+              trap 'rm -rf "$CFG"' EXIT
+              AUTH="$(printf 'oauth2accesstoken:%s' "$TOKEN" | base64 -w0)"
+              printf '{"auths":{"REGION-docker.pkg.dev":{"auth":"%s"}}}\n' "$AUTH" > "$CFG/config.json"
+              kubectl create secret generic ar-pull-secret \
+                --from-file=.dockerconfigjson="$CFG/config.json" \
+                --type=kubernetes.io/dockerconfigjson \
+                -n bifrost --dry-run=client -o yaml | kubectl apply -f -
               
               echo "Secret refreshed at $(date)"
           restartPolicy: OnFailure
@@ -153,7 +164,7 @@ metadata:
 rules:
 - apiGroups: [""]
   resources: ["secrets"]
-  verbs: ["get", "create", "delete"]
+  verbs: ["get", "create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -253,11 +264,31 @@ Before the first deployment, manually create the initial imagePullSecret:
 gcloud auth login
 
 # Create initial secret
-kubectl create secret docker-registry ar-pull-secret \
-  --docker-server=REGION-docker.pkg.dev \
-  --docker-username=oauth2accesstoken \
-  --docker-password="$(gcloud auth print-access-token)" \
-  -n bifrost
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='REGION-docker.pkg.dev'
+  user='oauth2accesstoken'
+  # Command substitution drops the final newline and the carriage return is
+  # removed, so the key is encoded without its line terminator.
+  secret="$(gcloud auth print-access-token)"
+  secret="${secret%$'\r'}"
+  [ -n "$secret" ] || { echo "no registry key was read for $server" >&2; exit 1; }
+  auth="$(printf '%s:%s' "$user" "$secret" | base64 | tr -d '\n')"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic ar-pull-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson \
+    --namespace=bifrost
+)
 ```
 
 ## Service Account Impersonation
@@ -276,7 +307,7 @@ gcloud iam service-accounts add-iam-policy-binding \
 
 ### Token Refresh with Impersonation
 
-Update the CronJob to use impersonation:
+Update the CronJob to use impersonation (same image, with gcloud and kubectl):
 
 ```yaml
 args:
@@ -286,13 +317,19 @@ args:
   # Get access token by impersonating the Bifrost SA
   TOKEN=$(gcloud auth print-access-token \
     --impersonate-service-account=BIFROST_PROVIDED_SA@BIFROST_PROJECT.iam.gserviceaccount.com)
+  [ -n "$TOKEN" ] || { echo "no access token" >&2; exit 1; }
   
-  kubectl delete secret ar-pull-secret --ignore-not-found -n bifrost
-  kubectl create secret docker-registry ar-pull-secret \
-    --docker-server=REGION-docker.pkg.dev \
-    --docker-username=oauth2accesstoken \
-    --docker-password="$TOKEN" \
-    -n bifrost
+  # The image has no docker CLI: write the Docker config with shell
+  # builtins and replace the Secret in place with kubectl apply.
+  umask 077
+  CFG="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$CFG"' EXIT
+  AUTH="$(printf 'oauth2accesstoken:%s' "$TOKEN" | base64 -w0)"
+  printf '{"auths":{"REGION-docker.pkg.dev":{"auth":"%s"}}}\n' "$AUTH" > "$CFG/config.json"
+  kubectl create secret generic ar-pull-secret \
+    --from-file=.dockerconfigjson="$CFG/config.json" \
+    --type=kubernetes.io/dockerconfigjson \
+    -n bifrost --dry-run=client -o yaml | kubectl apply -f -
 ```
 
 ## Service Account Key (Legacy)
@@ -308,11 +345,28 @@ For environments that cannot use Workload Identity:
 # Store key securely
 
 # Create imagePullSecret
-kubectl create secret docker-registry ar-pull-secret \
-  --docker-server=REGION-docker.pkg.dev \
-  --docker-username=_json_key \
-  --docker-password="$(cat sa-key.json)" \
-  -n bifrost
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='REGION-docker.pkg.dev'
+  auth="$( { printf '%s:' '_json_key'; cat sa-key.json; } | base64 | tr -d '\n' )"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  # The auth must hold more than the user name, or the key was empty.
+  [ "$auth" != "$(printf '%s:' '_json_key' | base64 | tr -d '\n')" ] \
+    || { echo "no registry key was read for $server" >&2; exit 1; }
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic ar-pull-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson \
+    --namespace=bifrost
+)
 ```
 
 ## Verifying Access

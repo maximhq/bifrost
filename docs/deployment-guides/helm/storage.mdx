@@ -97,11 +97,15 @@ The chart can deploy a PostgreSQL instance alongside Bifrost. Good for simple pr
 | `storage.mode` | Set to `postgres` | `sqlite` |
 | `postgresql.enabled` | Deploy PostgreSQL as a sub-deployment | `false` |
 | `postgresql.auth.username` | Database user | `bifrost` |
-| `postgresql.auth.password` | Database password (ignored when `existingSecret` is set) | `bifrost_password` |
+| `postgresql.auth.password` | Database password, required with `postgresql.enabled` unless `existingSecret` is set; the render fails without one | `""` (no default) |
 | `postgresql.auth.database` | Database name | `bifrost` |
 | `postgresql.auth.existingSecret` | Name of an existing Kubernetes secret containing the password. When set, the chart skips creating its own secret — both the postgres pod and the Bifrost pod read from this secret. | `""` |
 | `postgresql.auth.passwordKey` | Key inside `existingSecret` that holds the password | `"password"` |
 | `postgresql.primary.persistence.size` | PVC size for PostgreSQL data | `8Gi` |
+
+<Warning>
+The chart ships no default PostgreSQL password. With `postgresql.enabled: true` the render fails until you set `postgresql.auth.password` from a file only you can read (`--set-file postgresql.auth.password=<file>`, or a values file kept out of version control) or name a Secret in `postgresql.auth.existingSecret`; the example placeholders (`REPLACE_ME_WITH_STRONG_PASSWORD`, `CHANGE_ME_SECURE_PASSWORD`) are refused the same way. A release installed with an older chart keeps the password its database was created with: pass that value on `helm upgrade`, then rotate it (see "Upgrading" in the chart README).
+</Warning>
 
 <Note>
 Ensure the database is created with **UTF8 encoding**. The embedded PostgreSQL deployment handles this automatically. See [PostgreSQL UTF8 Requirement](/quickstart/gateway/setting-up#postgresql-utf8-requirement) for manual setups.
@@ -618,7 +622,7 @@ storage:
 
 ```bash
 kubectl create secret generic gcs-credentials \
-  --from-literal=service-account-json="$(cat service-account-key.json)"
+  --from-file=service-account-json=service-account-key.json
 ```
 
 ```yaml
@@ -762,7 +766,11 @@ vectorStore:
     enabled: true          # deploy embedded Redis
     auth:
       enabled: true
-      password: "redis_password"
+      # No default: give the password from a file
+      # (--set-file vectorStore.redis.auth.password=<file>), or instead name
+      # an existing Secret here (it wins over a password); either way the
+      # gateway reads the password from a Secret.
+      # existingSecret: "bifrost-redis-auth"
     master:
       persistence:
         size: 8Gi
@@ -894,6 +902,8 @@ storage:
   mode: postgres
 postgresql:
   enabled: true
+  auth:
+    password: "<a strong password>"  # required: the chart ships no default
   image:
     repository: pgvector/pgvector
     tag: "0.8.0-pg16"

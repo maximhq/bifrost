@@ -39,6 +39,10 @@ on:
       - "docs/deployment-guides/platforms/digitalocean.mdx"
       - "docs/deployment-guides/platforms/heroku.mdx"
       - "docs/deployment-guides/ecs.mdx"
+      - "docs/deployment-guides/helm.mdx"
+      - "docs/deployment-guides/enterprise/gcp.mdx"
+      - "docs/deployment-guides/enterprise/azure.mdx"
+      - "docs/deployment-guides/enterprise/on-premise.mdx"
       - "docs/deployment-guides/fly.mdx"
       - "docs/deployment-guides/platforms/cloud-run.mdx"
       - "docs/deployment-guides/platforms/eks.mdx"
@@ -253,6 +257,12 @@ jobs:
 
       - name: Check the Helm chart publish script
         run: bash ./.github/workflows/scripts/update-helm-index.test.sh
+
+      # The template check's private render directory, the bundled PostgreSQL
+      # password rule (rendered with the pinned helm) and the registry-secret
+      # steps of the chart README and the Helm and Enterprise guides.
+      - name: Check Helm chart credentials and the template check
+        run: PATH="$(dirname "$HELM_BIN"):$PATH" REQUIRE_HELM=1 bash ./.github/workflows/scripts/validate-helm-templates.test.sh
 
       - name: Check that signing never gates an existing release job
         run: bash ./.github/workflows/scripts/release-signing-lint.test.sh
