@@ -72,7 +72,7 @@
     "azure": {
       "keys": [
         {
-          "name": "local-error-fixture",
+          "name": "local-error-fixture-azure",
           "value": "test-key",
           "models": [
             "azure-filtered"
