@@ -57,7 +57,7 @@ module "bifrost" {
   service = "aci"
 
   config_json       = local.config_json
-  image             = "${var.image_repository}:${var.image_tag}"
+  image             = var.image_digest != null ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
   container_port    = 8080
   health_check_path = "/health"
 

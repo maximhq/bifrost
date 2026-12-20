@@ -37,6 +37,10 @@ Open the `service_url` output, create the first admin account with the setup tok
 
 Bifrost connects to Cloud SQL over the connector's unix socket, so the instance has no authorized networks and no private IP wiring is needed.
 
+## Access
+
+The service is public by default (`cloud_run_allow_unauthenticated = true`, `cloud_run_ingress = "INGRESS_TRAFFIC_ALL"`); Bifrost authenticates these callers only while `enforce_auth_on_inference` is on (the default for a new deployment; an existing one keeps its stored value). Set `cloud_run_allow_unauthenticated = false` and list callers in `cloud_run_invoker_members`, or narrow the networks with `cloud_run_ingress`. `allowed_cidr` does not restrict the Cloud Run URL: a narrow value fails the plan unless `ingress_cidr_enforced_by_caller = true` states that you enforce it yourself, for example with a load balancer in front.
+
 ## Enterprise
 
 Set `image_repository` to the Artifact Registry path Maxim issued for your organization. Grant the created service account `roles/artifactregistry.reader` on that repository, or follow the enterprise deployment guide for Workload Identity Federation.

@@ -39,3 +39,13 @@ output "cluster_resource_group" {
   description = "Resource group the cluster lives in."
   value       = local.resource_group_name
 }
+
+output "kubernetes_namespace" {
+  description = "Kubernetes namespace Bifrost runs in (AKS only), for kubectl."
+  value       = try(module.aks[0].namespace, null)
+}
+
+output "kubernetes_service_name" {
+  description = "Name of the Kubernetes Service in front of Bifrost (AKS only), for kubectl port-forward."
+  value       = try(module.aks[0].service_name, null)
+}

@@ -482,6 +482,31 @@ def check_access(mod, examples):
 
 
 def check_exposure(mod, examples):
+    # Anonymous Cloud Run access is only as safe as Bifrost's own inference
+    # check, and the invoker inputs never point allAuthenticatedUsers at the
+    # allUsers flag.
+    repo = os.path.join(mod, "../../..")
+    cloud_run_texts = ["terraform/modules/bifrost/README.md", "terraform/modules/bifrost/variables.tf",
+                       "terraform/modules/bifrost/gcp/variables.tf", "terraform/modules/bifrost/gcp/services/cloud-run/variables.tf",
+                       "terraform/modules/bifrost/tests/root_access_inputs.tftest.hcl",
+                       "terraform/examples/gcp-cloud-run-postgres/variables.tf", "terraform/examples/gcp-cloud-run-postgres/README.md",
+                       "deploy/gcp/deploy.sh"]
+    for rel in cloud_run_texts:
+        raw = open(os.path.join(repo, rel)).read()
+        for line in raw.splitlines():
+            if re.search(r"Bifrost (still )?authenticates (its|these)", line) and "enforce_auth_on_inference" not in line:
+                fail("TF-CLOUDRUN-AUTH-CONDITION", f"{rel}: a claim that Bifrost authenticates anonymous Cloud Run callers must name enforce_auth_on_inference: {line.strip()[:90]}")
+        if re.search(r"for public access|allAuthenticatedUsers, which cloud_run_allow_unauthenticated grants|use `cloud_run_allow_unauthenticated`", raw):
+            fail("TF-INVOKER-NO-STEER", f"{rel}: the invoker inputs must say that cloud_run_allow_unauthenticated grants allUsers and that callers are named instead")
+    deploy_gcp = open(os.path.join(repo, "deploy/gcp/deploy.sh")).read()
+    if "authenticates its callers." in deploy_gcp.split("\n#\n", 1)[0]:
+        fail("TF-CLOUDRUN-AUTH-CONDITION", "deploy/gcp/deploy.sh: the header must name enforce_auth_on_inference")
+
+    gke = open(os.path.join(repo, "docs/deployment-guides/platforms/gke.mdx")).read()
+    expose = next((p for p in gke.split("\n\n") if p.startswith("**To expose Bifrost:**")), "")
+    if "cannot be combined" in expose or "fully programmed" not in expose or "redirectToHttps" not in expose:
+        fail("TF-DOCS-GKE-ALLOW-HTTP", "docs/deployment-guides/platforms/gke.mdx: disable HTTP with allow-http once the load balancer is fully programmed, and offer redirectToHttps as the redirect alternative")
+
     # ACI is public-only and has no input that promises a private network.
     aci_vars = read(os.path.join(mod, "azure/services/aci/variables.tf"))
     if variable(aci_vars, "subnet_ids") is not None:
@@ -549,10 +574,54 @@ def check_exposure(mod, examples):
         if default_of(variable(text, "create_load_balancer")) != "false":
             fail("TF-EX-NO-PUBLIC-INGRESS", f"{name}: create_load_balancer default is {default_of(variable(text, 'create_load_balancer'))}, expected false")
 
-    # The Cloud Run one-click example opts in to anonymous access explicitly.
+    # The Cloud Run one-click example opts in to anonymous access explicitly:
+    # set to true, or forwarded from an example variable that defaults to true.
     cr_example = read(os.path.join(examples, "gcp-cloud-run-postgres", "main.tf"))
-    if not re.search(r"^\s*cloud_run_allow_unauthenticated\s*=\s*true\s*$", cr_example, re.MULTILINE):
-        fail("TF-EX-CLOUDRUN-OPTIN", "gcp-cloud-run-postgres/main.tf must set cloud_run_allow_unauthenticated = true")
+    cr_vars = read(os.path.join(examples, "gcp-cloud-run-postgres", "variables.tf"))
+    literal = re.search(r"^\s*cloud_run_allow_unauthenticated\s*=\s*true\s*$", cr_example, re.MULTILINE)
+    forwarded = re.search(r"^\s*cloud_run_allow_unauthenticated\s*=\s*var\.cloud_run_allow_unauthenticated\s*$", cr_example, re.MULTILINE) \
+        and default_of(variable(cr_vars, "cloud_run_allow_unauthenticated")) == "true"
+    if not (literal or forwarded):
+        fail("TF-EX-CLOUDRUN-OPTIN", "gcp-cloud-run-postgres/main.tf must set cloud_run_allow_unauthenticated = true, or forward a variable that defaults to true")
+
+    docs = os.path.join(mod, "../../../docs/deployment-guides/platforms")
+    # Markdown is read as it is: read() strips # and // comments, which would cut http:// links.
+    guides = {n: open(os.path.join(docs, f"{n}.mdx"), encoding="utf-8").read() for n in ("gke", "aks", "eks")}
+    # The guides say how a browser reaches the loopback port-forward from a
+    # cloud shell, and how to run it on your own computer instead.
+    for n, needles in (("gke", ("Web Preview", "gcloud container clusters get-credentials")),
+                       ("aks", ("web preview", "az aks get-credentials")),
+                       ("eks", ("AWS CloudShell", "aws eks update-kubeconfig"))):
+        reach = next((p for p in guides[n].split("\n\n") if p.startswith("**Reaching the dashboard:**")), "")
+        missing = [x for x in needles if x not in reach]
+        if missing:
+            fail("TF-DOCS-CLOUDSHELL", f"docs/deployment-guides/platforms/{n}.mdx: the dashboard steps must name {', '.join(missing)}")
+    # Switching to an Enterprise tag clears or replaces a digest pin.
+    for n in ("gke", "aks"):
+        enterprise = [p for p in guides[n].split("\n\n") if p.startswith("**Enterprise:**") and "image_tag" in p]
+        if not enterprise or any("image_digest" not in p for p in enterprise):
+            fail("TF-DOCS-ENTERPRISE-DIGEST", f"docs/deployment-guides/platforms/{n}.mdx: the Enterprise steps must clear image_digest or set the Enterprise digest")
+    aks_readme = read(os.path.join(examples, "azure-aks", "README.md"))
+    if "or a controller that sees node addresses) the plan fails" in aks_readme:
+        fail("TF-EX-AKS-TAG-ONLY", "examples/azure-aks/README.md: only a service tag fails the plan; a controller that sees node addresses is an operator check")
+    aks_lb = variable(read(os.path.join(examples, "azure-aks", "variables.tf")), "create_load_balancer") or ""
+    if "external IP" in aks_lb or "Ingress" not in aks_lb:
+        fail("TF-EX-AKS-LB-DESC", "examples/azure-aks/variables.tf: create_load_balancer removes the Bifrost Ingress, not an external IP")
+    mod_readme = read(os.path.join(mod, "README.md"))
+    az_row = next((l for l in mod_readme.splitlines() if l.startswith("| `database_allow_azure_services` |")), "")
+    if "ACI" not in az_row:
+        fail("TF-AZ-EGRESS", "README.md: database_allow_azure_services must say that ACI has no fixed outbound address")
+    for rel, body in (("terraform/README.md", read(os.path.join(mod, "../../README.md"))), ("README.md", mod_readme)):
+        line = next((l for l in body.splitlines() if "plain HTTP" in l and "TLS" in l), "")
+        if "Cloud Run" not in line or "ecs_enable_https" not in line:
+            fail("TF-HTTPS-FRONTENDS", f"{rel}: the plain-HTTP note must name the Cloud Run HTTPS URL and the ECS HTTPS listener (ecs_enable_https)")
+
+    # With the Cloud Run access inputs present, the plan error for a narrow
+    # allowed_cidr on Cloud Run names them.
+    gcp_main_text = read(os.path.join(mod, "gcp/main.tf"))
+    cr_messages = [m for m in re.findall(r'error_message\s*=\s*"((?:[^"\\]|\\.)*)"', gcp_main_text) if "Cloud Run" in m]
+    if not any("cloud_run_ingress" in m and "cloud_run_invoker_members" in m for m in cr_messages):
+        fail("TF-CLOUDRUN-MESSAGE-INPUTS", "the Cloud Run plan error in gcp/main.tf must name cloud_run_ingress and cloud_run_invoker_members")
 
     # Every example can take a digest.
     for name in sorted(os.listdir(examples)):

@@ -24,6 +24,7 @@ module "bifrost" {
   region         = var.region
   gcp_project_id = var.project_id
   image_tag      = var.image_tag
+  image_digest   = var.image_digest
   name_prefix    = var.name_prefix
 
   # Config: use a file as base, override with variables
@@ -41,6 +42,9 @@ module "bifrost" {
   create_cluster       = var.create_cluster
   node_count           = var.node_count
   create_load_balancer = var.create_load_balancer
+
+  allowed_cidr                    = var.allowed_cidr
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 
   # Autoscaling
   enable_autoscaling = var.enable_autoscaling

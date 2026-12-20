@@ -123,7 +123,14 @@ jobs:
             -filter=tests/gcp_access_scope.tftest.hcl \
             -filter=tests/kubernetes_access_scope.tftest.hcl \
             -filter=tests/kubernetes_ingress_cidr.tftest.hcl \
-            -filter=tests/aws_database_ingress.tftest.hcl
+            -filter=tests/aws_database_ingress.tftest.hcl \
+            -filter=tests/azure_database_access.tftest.hcl
+
+      # The root module's own inputs (validation, defaults, image digest),
+      # planned offline in a scratch copy where the mocks replace every
+      # provider, the way the nested plan check runs.
+      - name: Run the root-module input tests
+        run: bash terraform/modules/bifrost/tests/root_inputs.test.sh
 
       # Examples that call a platform module directly plan offline against
       # mocked providers; the ones that go through the root module need cloud

@@ -6,6 +6,7 @@
 
 region      = "us-east-1"
 # image_tag   = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
+# image_digest = "sha256:<64 hex>"  # pins the image by digest; wins over image_tag
 name_prefix = "bifrost"
 
 # -----------------------------------------------------------------------------
@@ -50,6 +51,7 @@ desired_count        = 2
 cpu                  = 512
 memory               = 1024
 create_load_balancer = true
+# allowed_cidr       = "203.0.113.0/24" # narrow who reaches the service (default 0.0.0.0/0)
 
 # -----------------------------------------------------------------------------
 # Autoscaling

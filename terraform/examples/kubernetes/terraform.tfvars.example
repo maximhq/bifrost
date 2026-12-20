@@ -5,6 +5,7 @@
 # =============================================================================
 
 # image_tag   = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
+# image_digest = "sha256:<64 hex>"  # pins the image by digest; wins over image_tag
 name_prefix = "bifrost"
 
 # -----------------------------------------------------------------------------

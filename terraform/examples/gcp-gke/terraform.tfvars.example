@@ -7,6 +7,7 @@
 project_id  = "my-gcp-project"
 region      = "us-central1"
 # image_tag   = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
+# image_digest = "sha256:<64 hex>"  # pins the image by digest; wins over image_tag
 name_prefix = "bifrost"
 
 # -----------------------------------------------------------------------------
@@ -53,7 +54,7 @@ cpu                  = 500
 memory               = 1024
 create_cluster       = true
 node_count           = 3
-create_load_balancer = true
+create_load_balancer = false # true adds a public plain-HTTP Ingress; reach the dashboard with kubectl port-forward
 
 # -----------------------------------------------------------------------------
 # Autoscaling

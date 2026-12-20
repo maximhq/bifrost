@@ -1,5 +1,5 @@
 # =============================================================================
-# Bifrost on AWS: EKS + RDS PostgreSQL 16 + public LoadBalancer Service
+# Bifrost on AWS: EKS + RDS PostgreSQL 16 + ClusterIP Service
 #
 # The one-click EKS stack. deploy/eks/deploy.sh drives it from AWS CloudShell
 # in two phases: the cluster first, then (after `aws eks update-kubeconfig`)
@@ -56,7 +56,7 @@ module "bifrost" {
   service = "eks"
 
   config_json       = local.config_json
-  image             = "${var.image_repository}:${var.image_tag}"
+  image             = var.image_digest != null ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
   container_port    = 8080
   health_check_path = "/health"
 
@@ -79,7 +79,7 @@ module "bifrost" {
   database_skip_final_snapshot = var.database_skip_final_snapshot
   generate_secrets             = true
 
-  # One pod behind a public Network Load Balancer.
+  # One pod behind a ClusterIP Service by default (service_type).
   desired_count = 1
   cpu           = var.cpu
   memory        = var.memory

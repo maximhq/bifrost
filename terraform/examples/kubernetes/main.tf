@@ -19,6 +19,7 @@ module "bifrost" {
   service        = "deployment"
   region         = "local"
   image_tag      = var.image_tag
+  image_digest   = var.image_digest
   name_prefix    = var.name_prefix
 
   # Config: use a file as base, override with variables

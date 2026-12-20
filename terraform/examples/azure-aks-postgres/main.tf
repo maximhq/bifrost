@@ -1,5 +1,5 @@
 # =============================================================================
-# Bifrost on Azure: AKS + PostgreSQL Flexible Server 16 + public Service
+# Bifrost on Azure: AKS + PostgreSQL Flexible Server 16 + ClusterIP Service
 #
 # The one-click AKS stack. deploy/aks/deploy.sh drives it from Azure Cloud
 # Shell in two phases: the cluster first, then (after `az aks
@@ -55,7 +55,7 @@ module "bifrost" {
   service = "aks"
 
   config_json       = local.config_json
-  image             = "${var.image_repository}:${var.image_tag}"
+  image             = var.image_digest != null ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
   container_port    = 8080
   health_check_path = "/health"
 
@@ -82,7 +82,7 @@ module "bifrost" {
   # Cloud Shell writes the config secret from outside the service subnet.
   key_vault_network_default_action = "Allow"
 
-  # One pod behind a public Azure load balancer.
+  # One pod behind a ClusterIP Service by default (service_type).
   desired_count = 1
   cpu           = var.cpu
   memory        = var.memory

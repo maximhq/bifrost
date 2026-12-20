@@ -38,8 +38,10 @@ module "bifrost" {
 | GCP | `gke` | GKE with K8s Deployment, persistent disk, HPA |
 | GCP | `cloud-run` | Cloud Run v2 with Secret Manager, auto-scaling |
 | Azure | `aks` | AKS with K8s Deployment, managed disk, HPA |
-| Azure | `aci` | Azure Container Instances (single instance, dev/test) |
+| Azure | `aci` | Azure Container Instances (single instance, dev/test, public address only) |
 | Kubernetes | `deployment` | Any K8s cluster with Deployment, PVC, HPA, Ingress |
+
+The Bifrost container serves plain HTTP and the modules add no TLS certificates. Cloud Run serves its URL over HTTPS, and ECS adds an HTTPS listener with `ecs_enable_https`; elsewhere terminate TLS at your own load balancer, ingress controller or reverse proxy in front of Bifrost.
 
 ## Configuration
 
@@ -93,13 +95,13 @@ terraform/
   examples/
     aws-ecs/                    # Deploy on ECS Fargate
     aws-ecs-postgres/           # ECS Fargate + RDS + ALB (the one-click AWS stack)
-    aws-eks-postgres/           # EKS + RDS + LoadBalancer Service (the one-click EKS stack)
+    aws-eks-postgres/           # EKS + RDS + ClusterIP Service, reached with kubectl port-forward (the one-click EKS stack)
     gcp-gke/                    # Deploy on GKE
     gcp-cloud-run-postgres/     # Cloud Run + Cloud SQL (the one-click GCP stack)
-    gcp-gke-postgres/           # GKE + Cloud SQL private IP + LoadBalancer Service (the one-click GKE stack)
+    gcp-gke-postgres/           # GKE + Cloud SQL private IP + ClusterIP Service, reached with kubectl port-forward (the one-click GKE stack)
     azure-aks/                  # Deploy on AKS
     azure-aci-postgres/         # Container Instances + Flexible Server (the one-click Azure stack)
-    azure-aks-postgres/         # AKS + Flexible Server + LoadBalancer Service (the one-click AKS stack)
+    azure-aks-postgres/         # AKS + Flexible Server + ClusterIP Service, reached with kubectl port-forward (the one-click AKS stack)
     kubernetes/                 # Deploy on any K8s cluster
 ```
 
@@ -138,6 +140,14 @@ terraform apply
 | `generate_secrets` | `false` | Generate and inject `BIFROST_ENCRYPTION_KEY` and `BIFROST_SETUP_TOKEN`; every aws, gcp and azure target |
 | `service_type` | `"ClusterIP"` | Kubernetes Service type on EKS, GKE, AKS; `LoadBalancer` exposes a public URL in `external_url` |
 | `image_repository` | `"maximhq/bifrost"` | Image repository; set to your private registry path for Bifrost Enterprise |
+| `image_digest` | `null` | `sha256:<64 hex>`; pins the image as `<image_repository>@<image_digest>` and wins over `image_tag` |
+| `allowed_cidr` | `"0.0.0.0/0"` | Source range for the service; on generic Kubernetes an nginx Ingress gets the allowlist annotation and other classes need `ingress_cidr_enforced_by_caller` |
+| `gke_master_authorized_cidr` | `"0.0.0.0/0"` | Range allowed to reach the GKE control plane |
+| `cloud_run_allow_unauthenticated` | `false` | Grant `allUsers` the Cloud Run invoker role (public URL) |
+| `cloud_run_ingress` | `"INGRESS_TRAFFIC_ALL"` | Cloud Run ingress setting |
+| `cloud_run_invoker_members` | `[]` | IAM members granted the Cloud Run invoker role |
+| `database_allow_azure_services` | `true` | Keep the Azure-wide Flexible Server firewall rule; set `false` with `database_allowed_ips` for a narrower one |
+| `database_allowed_ips` | `[]` | Single IPv4 addresses the Flexible Server firewall admits |
 
 ## Outputs
 

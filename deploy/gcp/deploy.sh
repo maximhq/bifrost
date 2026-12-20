@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Bifrost one-click GCP deployment: Cloud Run + Cloud SQL PostgreSQL 16.
+# The Cloud Run URL is public (cloud_run_allow_unauthenticated in the
+# example): Cloud Run serves HTTPS. Bifrost authenticates callers only while
+# enforce_auth_on_inference is on (the default for a new deployment).
 #
 # Runs from Google Cloud Shell or any shell with gcloud credentials. Drives
 # terraform/examples/gcp-cloud-run-postgres and keeps the Terraform state in
@@ -15,6 +18,7 @@
 #   BIFROST_NAME_PREFIX        Resource name prefix           (default: bifrost)
 #   BIFROST_IMAGE_REPOSITORY   Image repository               (default: maximhq/bifrost)
 #   BIFROST_IMAGE_TAG          Image tag                      (default: deploy/image-tag for maximhq/bifrost, else latest)
+#   BIFROST_IMAGE_DIGEST       Image digest (sha256:<64 hex>); pins the image and wins over the tag
 #   BIFROST_AUTO_APPROVE=1     Skip the terraform apply confirmation
 # =============================================================================
 set -euo pipefail
@@ -109,6 +113,32 @@ else
     echo "Warning: could not read the Terraform state (terraform state pull failed), so this may be a deployed stack; using latest instead of the release tag in deploy/image-tag. Set BIFROST_IMAGE_TAG to choose the tag." >&2
   fi
 fi
+# BIFROST_IMAGE_DIGEST pins the image by digest; the modules then use
+# <repository>@<digest> and ignore the tag. It is written to a new
+# terraform.tfvars only, like the other overrides.
+IMAGE_DIGEST="${BIFROST_IMAGE_DIGEST:-}"
+# A rerun keeps terraform.tfvars, which decides the image, so the variable is
+# not read there and only a new file needs a well-formed digest.
+if [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ] && [ -n "$IMAGE_DIGEST" ] && ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  die "BIFROST_IMAGE_DIGEST must be sha256: followed by 64 lowercase hex characters."
+fi
+
+# tfvar_value_ok <name> <value> <pattern>: refuses a value that does not match
+# <pattern> before it is written between quotes into terraform.tfvars, so a
+# quote, backslash or newline cannot add or change another setting there.
+NAME_PREFIX_PATTERN='^[A-Za-z0-9][A-Za-z0-9-]*$'
+REGION_PATTERN='^[A-Za-z0-9][A-Za-z0-9 _-]*$'
+REPOSITORY_PATTERN='^([A-Za-z0-9.-]+(:[0-9]+)?/)?[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$'
+PROJECT_ID_PATTERN='^([a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$'
+IMAGE_TAG_PATTERN='^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'
+tfvar_value_ok() {
+  [[ "$2" =~ $3 ]] || die "$1 must match $3, got $(printf %q "$2")."
+}
+IMAGE_REF="$IMAGE_REPOSITORY:$IMAGE_TAG"
+# Terraform falls back to TF_VAR_image_digest when terraform.tfvars sets no
+# digest, so the display does too; only BIFROST_IMAGE_DIGEST is ever written.
+DISPLAY_DIGEST="${IMAGE_DIGEST:-${TF_VAR_image_digest:-}}"
+[ -z "$DISPLAY_DIGEST" ] || IMAGE_REF="$IMAGE_REPOSITORY@$DISPLAY_DIGEST"
 
 # A kept terraform.tfvars decides the project Terraform deploys into, so the
 # API preflight has to follow it when the shell's default project differs.
@@ -168,9 +198,14 @@ else
 Project:          $PROJECT_ID
 Region:           $REGION
 Name prefix:      $NAME_PREFIX
-Image:            $IMAGE_REPOSITORY:$IMAGE_TAG
+Image:            $IMAGE_REF
 Terraform dir:    $EXAMPLE_DIR
 SETTINGS
+  tfvar_value_ok name_prefix "$NAME_PREFIX" "$NAME_PREFIX_PATTERN"
+  tfvar_value_ok region "$REGION" "$REGION_PATTERN"
+  tfvar_value_ok image_repository "$IMAGE_REPOSITORY" "$REPOSITORY_PATTERN"
+  tfvar_value_ok image_tag "$IMAGE_TAG" "$IMAGE_TAG_PATTERN"
+  tfvar_value_ok project_id "$PROJECT_ID" "$PROJECT_ID_PATTERN"
   cat > terraform.tfvars <<TFVARS
 # Written by deploy/gcp/deploy.sh. Edit and rerun 'terraform apply' to change the stack.
 project_id       = "$PROJECT_ID"
@@ -178,7 +213,10 @@ region           = "$REGION"
 name_prefix      = "$NAME_PREFIX"
 image_repository = "$IMAGE_REPOSITORY"
 image_tag        = "$IMAGE_TAG"
+# Public on purpose: Cloud Run serves HTTPS; Bifrost authenticates these callers while enforce_auth_on_inference is on.
+cloud_run_allow_unauthenticated = true
 TFVARS
+  [ -z "$IMAGE_DIGEST" ] || printf 'image_digest     = "%s"\n' "$IMAGE_DIGEST" >> terraform.tfvars
 fi
 
 log "Initializing Terraform"
@@ -195,11 +233,27 @@ fi
 SERVICE_URL=$(terraform output -raw service_url)
 SETUP_TOKEN=$(terraform output -raw setup_token)
 
+# The closing text follows the anonymous-access setting terraform.tfvars holds.
+if grep -Eq '^[[:space:]]*cloud_run_allow_unauthenticated[[:space:]]*=[[:space:]]*false' "$EXAMPLE_DIR/terraform.tfvars" 2>/dev/null; then
+  ACCESS_NOTE="terraform.tfvars sets cloud_run_allow_unauthenticated = false, so only the
+Google identities that hold roles/run.invoker (cloud_run_invoker_members) can
+call the URL."
+else
+  ACCESS_NOTE="The URL is public: terraform.tfvars sets cloud_run_allow_unauthenticated = true,
+since Cloud Run serves it over HTTPS with a Google-managed certificate.
+Bifrost authenticates these callers while enforce_auth_on_inference is on
+(the default for a new deployment; an existing one keeps its stored value). Set it
+to false in $EXAMPLE_DIR/terraform.tfvars (and list callers in
+cloud_run_invoker_members) to admit only Google identities that hold
+roles/run.invoker."
+fi
 log "Bifrost is deployed"
 cat <<NEXT
 Dashboard:    $SERVICE_URL
 Health:       $SERVICE_URL/health
 Setup token:  $SETUP_TOKEN
+
+$ACCESS_NOTE
 
 Next steps:
   1. Open the dashboard and create the first admin account with the setup token.

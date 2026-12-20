@@ -58,7 +58,7 @@ module "bifrost" {
   service = "cloud-run"
 
   config_json       = local.config_json
-  image             = "${var.image_repository}:${var.image_tag}"
+  image             = var.image_digest != null ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
   container_port    = 8080
   health_check_path = "/health"
 
@@ -74,13 +74,27 @@ module "bifrost" {
   database_deletion_protection = var.database_deletion_protection
   generate_secrets             = true
 
-  # Compute and exposure. create_load_balancer grants allUsers the invoker
-  # role, which is what makes the Cloud Run URL public.
+  # Compute and exposure.
   desired_count        = var.min_instances
   max_capacity         = var.max_instances
   cpu                  = var.cpu
   memory               = var.memory
-  create_load_balancer = true
+  create_load_balancer = false
+
+  # The one-click stack is public by default: Cloud Run serves the URL over
+  # HTTPS with a Google-managed certificate, and Bifrost authenticates its own
+  # callers (the admin login, and virtual keys on inference while
+  # enforce_auth_on_inference is on). With cloud_run_allow_unauthenticated
+  # false only cloud_run_invoker_members (and project principals that hold
+  # run.invoker) can call the URL.
+  cloud_run_allow_unauthenticated = var.cloud_run_allow_unauthenticated
+  cloud_run_ingress               = var.cloud_run_ingress
+  cloud_run_invoker_members       = var.cloud_run_invoker_members
+
+  # allowed_cidr does not reach Cloud Run; a narrow value needs the caller's
+  # own enforcement.
+  allowed_cidr                    = var.allowed_cidr
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 
   # Not used by Cloud Run; required by the shared platform interface.
   enable_autoscaling           = false

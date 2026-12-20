@@ -10,6 +10,16 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "image_digest" {
+  description = "Image digest (sha256:<64 hex>). When set, the image is pinned as <image_repository>@<image_digest> and image_tag is ignored. Use the digest of the multi-arch index so every node architecture resolves."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.image_digest))
+    error_message = "image_digest must be null or sha256: followed by 64 lowercase hex characters."
+  }
+}
+
 variable "name_prefix" {
   description = "Prefix for all resource names."
   type        = string
@@ -88,4 +98,10 @@ variable "max_capacity" {
   description = "Maximum number of tasks when autoscaling is enabled."
   type        = number
   default     = 10
+}
+
+variable "allowed_cidr" {
+  description = "Source range allowed to reach Bifrost: the ALB security group with create_load_balancer, otherwise the task security group. An IPv4 range or address, or *; the default admits every address."
+  type        = string
+  default     = "0.0.0.0/0"
 }

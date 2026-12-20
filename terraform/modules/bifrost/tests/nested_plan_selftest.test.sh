@@ -464,6 +464,20 @@ else
   fail "runner (nested_plan.test.sh): a relative TERRAFORM path does not reach the binary: $(tail -2 "$WORK/out.log" | tr '\n' ' ')"
 fi
 
+# A relative TERRAFORM path names the binary from the caller's directory: the
+# runner (root_inputs.test.sh) resolves it before linking it into its private PATH, so
+# the stand-in still runs.
+rm -f "$WORK/env/init.env"
+mkdir -p "$WORK/roottree"
+cp -R "$WORK/minitree/modules" "$WORK/roottree/"
+printf 'mock_provider "aws" {}\n\nrun "plan" {\n  command = plan\n}\n' >"$WORK/roottree/modules/bifrost/tests/root_access_inputs.tftest.hcl"
+( cd "$WORK" && env NESTED_PLAN_TREE="$WORK/roottree" TERRAFORM=./fake/terraform bash "$SCRIPT_DIR/root_inputs.test.sh" ) >"$WORK/out.log" 2>&1 || true
+if [[ -f "$WORK/env/init.env" ]]; then
+  echo "PASS: runner (root_inputs.test.sh): a relative TERRAFORM path still reaches the binary"
+else
+  fail "runner (root_inputs.test.sh): a relative TERRAFORM path does not reach the binary: $(tail -2 "$WORK/out.log" | tr '\n' ' ')"
+fi
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi
