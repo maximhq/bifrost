@@ -3492,6 +3492,48 @@ func TestResponsesToolOutputAudioBecomesPlaceholder(t *testing.T) {
 	}
 }
 
+// An input_image tool output block that also carries a stray input_audio field is still an image:
+// the audio exclusion goes by the block's type, so the image reaches functionResponse.parts.
+func TestResponsesToolOutputImageWithStrayAudioStaysImage(t *testing.T) {
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-bytes"))
+	callID := "call_1"
+	functionName := "screenshot"
+	callType := schemas.ResponsesMessageTypeFunctionCall
+	outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+	request := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Gemini,
+		Model:    "gemini-3-pro-preview",
+		Input: []schemas.ResponsesMessage{
+			{
+				Type:                 &callType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: &functionName},
+			},
+			{
+				Type: &outputType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{
+							Type:                                   schemas.ResponsesInputMessageContentBlockTypeImage,
+							ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: &imageURL},
+							Audio:                                  &schemas.ResponsesInputMessageContentBlockAudio{Data: base64.StdEncoding.EncodeToString([]byte("audio-bytes")), Format: "wav"},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	result, err := ToGeminiResponsesRequest(ctx, request)
+	require.NoError(t, err)
+	payload, err := sonic.Marshal(result)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), base64.StdEncoding.EncodeToString([]byte("png-bytes")))
+	require.Contains(t, string(payload), "image/png")
+	require.NotContains(t, string(payload), "returned by the tool, not shown]")
+}
+
 func TestResolveResponsesAudioURLsStillFailsOnMessageAudioWithoutToolMedia(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	request := responsesAudioURLRequest("http://169.254.169.254/audio.mp3")

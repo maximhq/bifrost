@@ -1109,10 +1109,15 @@ func toGeminiInteractionsFunctionResult(output *schemas.ResponsesToolMessageOutp
 			blocks = []GeminiInteractionsItem{{Type: GeminiContentTypeText, Text: &text}}
 		case len(output.ResponsesFunctionToolCallOutputBlocks) > 0:
 			outputBlocks := output.ResponsesFunctionToolCallOutputBlocks
-			if slices.ContainsFunc(outputBlocks, func(b schemas.ResponsesMessageContentBlock) bool { return b.Audio != nil }) {
+			// Audio is judged by the block's type, so an image block that also carries a stray
+			// input_audio field still goes out as the image.
+			isAudio := func(b schemas.ResponsesMessageContentBlock) bool {
+				return b.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && b.Audio != nil
+			}
+			if slices.ContainsFunc(outputBlocks, isAudio) {
 				outputBlocks = slices.Clone(outputBlocks)
 				for i := range outputBlocks {
-					if outputBlocks[i].Audio == nil {
+					if !isAudio(outputBlocks[i]) {
 						continue
 					}
 					placeholder, _ := schemas.ResponsesToolResultMediaPlaceholder(outputBlocks[i])

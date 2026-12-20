@@ -6211,7 +6211,10 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 							}
 							// Older models reject media here, and no model takes audio in
 							// functionResponse.parts (images, PDF and plain text only); name it instead.
-							if !supportsMultimodalToolOutput || block.Audio != nil {
+							// Audio is judged by the block's type, so an image block that also carries
+							// a stray input_audio field still goes out as the image.
+							isAudio := block.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && block.Audio != nil
+							if !supportsMultimodalToolOutput || isAudio {
 								if placeholder, isMedia := schemas.ResponsesToolResultMediaPlaceholder(block); isMedia {
 									textParts = append(textParts, placeholder)
 								}

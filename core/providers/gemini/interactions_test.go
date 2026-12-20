@@ -3142,6 +3142,24 @@ func TestGeminiInteractionsFunctionResultAudioURL(t *testing.T) {
 	}
 }
 
+// TestGeminiInteractionsFunctionResultImageWithStrayAudio pins that an input_image block in a
+// function result that also carries a stray input_audio field goes out as the image, not as an
+// audio placeholder.
+func TestGeminiInteractionsFunctionResultImageWithStrayAudio(t *testing.T) {
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-bytes"))
+	output := &schemas.ResponsesToolMessageOutputStruct{
+		ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type:                                   schemas.ResponsesInputMessageContentBlockTypeImage,
+			ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: &imageURL},
+			Audio:                                  &schemas.ResponsesInputMessageContentBlockAudio{Data: base64.StdEncoding.EncodeToString([]byte("audio-bytes")), Format: "wav"},
+		}},
+	}
+	raw, err := toGeminiInteractionsFunctionResult(output)
+	require.NoError(t, err)
+	assert.Equal(t, "image", gjson.GetBytes(raw, "0.type").String(), string(raw))
+	assert.NotContains(t, string(raw), "returned by the tool, not shown]")
+}
+
 // TestGeminiInteractionsCustomAgent pins that an agent Google hosts under a name of the caller's own
 // runs as an agent: from the typed route's body, and from /v1/responses when its agent field repeats
 // the model. The name sent is always the request's model, the one governance checked.
