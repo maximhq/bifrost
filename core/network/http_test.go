@@ -1759,7 +1759,8 @@ func TestDefaultProxyRouteReadsOneConfig(t *testing.T) {
 		Enabled: true, Type: GlobalProxyTypeHTTP, URL: "https://proxy.internal:3128", EnableForAPI: true,
 		NoProxy: "internal.example.com", CACertPEM: caPEM, SkipTLSVerify: true,
 	}
-	SetDefaultHTTPClientFactory(NewHTTPClientFactory(config, nil))
+	factory := NewHTTPClientFactory(config, nil)
+	SetDefaultHTTPClientFactory(factory)
 	t.Cleanup(func() { SetDefaultHTTPClientFactory(nil) })
 	request := func(raw string) *http.Request {
 		req, err := http.NewRequest(http.MethodGet, raw, nil)
@@ -1771,7 +1772,7 @@ func TestDefaultProxyRouteReadsOneConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, route.URL)
 	require.Equal(t, "proxy.internal:3128", route.URL.Host)
-	require.Same(t, config, route.Global, "the route carries the config its URL was read from")
+	require.Same(t, factory.GetProxyConfig(), route.Global, "the route carries the config its URL was read from")
 	require.NotNil(t, route.Roots, "the route carries that config's CA roots")
 	hop := route.HopTLS()
 	require.NotNil(t, hop)
@@ -1809,4 +1810,628 @@ func TestDefaultProxyRouteReadsOneConfig(t *testing.T) {
 	route, err = DefaultProxyRoute(ClientPurposeAPI, request("https://auth.example.com/token"))
 	require.NoError(t, err)
 	require.Equal(t, ProxyRoute{URL: envProxy}, route, "with no factory the environment decides")
+}
+
+// caSignedTarget is an HTTPS server whose certificate, for upstream.test and
+// 127.0.0.1, is signed by a CA generated for the test. caPEM is that CA, which
+// the tests configure as the proxy's CA.
+func caSignedTarget(t testing.TB) (addr, caPEM string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "proxy test CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "upstream.test"},
+		DNSNames: []string{"upstream.test"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature,
+	}, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server.Listener.Addr().String(), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+}
+
+// directFasthttpGet sends one GET through client and returns its error.
+func directFasthttpGet(client *fasthttp.Client, target string) error {
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI(target)
+	return client.DoTimeout(req, resp, 5*time.Second)
+}
+
+// directHTTPGet sends one GET through rt and returns its error.
+func directHTTPGet(t *testing.T, rt http.RoundTripper, target string) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r, _ := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	resp, err := rt.RoundTrip(r)
+	if err == nil {
+		resp.Body.Close()
+	}
+	return err
+}
+
+// TestProxyCAIsNotTrustedForDirectConnections: the proxy's CA verifies only
+// connections that go through the proxy. A connection that goes direct (the
+// proxy off for the client's purpose, a local target, a no_proxy host) is
+// verified against the target's own roots, so a certificate signed only by the
+// proxy CA is refused there.
+func TestProxyCAIsNotTrustedForDirectConnections(t *testing.T) {
+	targetAddr, proxyCA := caSignedTarget(t)
+	_, port, _ := net.SplitHostPort(targetAddr)
+	local := "https://127.0.0.1:" + port + "/"
+
+	offForPurpose := enabledFor(ClientPurposeInference, GlobalProxyTypeHTTP, "http://127.0.0.1:1")
+	offForPurpose.CACertPEM = proxyCA
+	onForPurpose := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, "http://127.0.0.1:1")
+	onForPurpose.CACertPEM = proxyCA
+	onForPurpose.NoProxy = "upstream.test"
+
+	for name, cfg := range map[string]*GlobalProxyConfig{"proxy off for the purpose": offForPurpose, "local target": onForPurpose} {
+		factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+		t.Run("fasthttp/"+name, func(t *testing.T) {
+			assertTLSOutcome(t, directFasthttpGet(factory.GetFasthttpClient(ClientPurposeAPI), local), "certificate")
+		})
+		t.Run("net/http/"+name, func(t *testing.T) {
+			assertTLSOutcome(t, directHTTPGet(t, factory.GetHTTPClient(ClientPurposeAPI).Transport, local), "certificate")
+		})
+	}
+
+	t.Run("policy transport/no_proxy host", func(t *testing.T) {
+		factory := NewHTTPClientFactory(onForPurpose, noopTestLogger{})
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		policy := NewDialPolicy(func(ctx context.Context, netw, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, netw, targetAddr)
+		}, func(context.Context, string) ([]net.IP, error) { return []net.IP{net.ParseIP("127.0.0.1")}, nil })
+		assertTLSOutcome(t, directHTTPGet(t, factory.PolicyTransport(ClientPurposeAPI, policy), "https://upstream.test:"+port+"/"), "certificate")
+	})
+}
+
+// TestProxyCAStopsBeingTrustedWhenThePurposeIsTurnedOff: a client handed out
+// while the proxy served its purpose stops trusting the proxy CA once an update
+// turns the proxy off for that purpose.
+func TestProxyCAStopsBeingTrustedWhenThePurposeIsTurnedOff(t *testing.T) {
+	targetAddr, proxyCA := caSignedTarget(t)
+	_, port, _ := net.SplitHostPort(targetAddr)
+	local := "https://127.0.0.1:" + port + "/"
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, "http://127.0.0.1:1")
+	cfg.CACertPEM = proxyCA
+	factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+	fast := factory.GetFasthttpClient(ClientPurposeAPI)
+	std := factory.GetHTTPClient(ClientPurposeAPI)
+
+	updated := *cfg
+	updated.EnableForAPI = false
+	updated.EnableForInference = true
+	factory.UpdateProxyConfig(&updated)
+	assertTLSOutcome(t, directFasthttpGet(fast, local), "certificate")
+	assertTLSOutcome(t, directHTTPGet(t, std.Transport, local), "certificate")
+}
+
+// TestDirectConnectionsKeepTheTargetsOwnRoots: a direct connection verified
+// against the roots its caller supplied still succeeds with a proxy CA
+// configured, with the proxy on or off for the purpose.
+func TestDirectConnectionsKeepTheTargetsOwnRoots(t *testing.T) {
+	targetAddr, targetCA := caSignedTarget(t)
+	_, otherCA := caSignedTarget(t)
+	_, port, _ := net.SplitHostPort(targetAddr)
+	local := "https://127.0.0.1:" + port + "/"
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM([]byte(targetCA)))
+
+	for name, purpose := range map[string]ClientPurpose{"proxy on for the purpose": ClientPurposeAPI, "proxy off for the purpose": ClientPurposeInference} {
+		t.Run(name, func(t *testing.T) {
+			cfg := enabledFor(purpose, GlobalProxyTypeHTTP, "http://127.0.0.1:1")
+			cfg.CACertPEM = otherCA
+			factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+			client := factory.HTTPClientWithTLS(ClientPurposeAPI, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots})
+			assertTLSOutcome(t, directHTTPGet(t, client.Transport, local), "")
+		})
+	}
+}
+
+// BenchmarkHTTPClientFactoryClientGet measures handing out factory clients,
+// picking the proxy URL, and the per-request route pick of a net/http client
+// whose proxy has a CA (routeSplitTransport) against a populated no_proxy list,
+// for a proxied host and a no_proxy host.
+func BenchmarkHTTPClientFactoryClientGet(b *testing.B) {
+	_, proxyCA := caSignedTarget(b)
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, "http://127.0.0.1:1")
+	cfg.NoProxy = "internal.example.com,.svc,*.corp.example,metadata.local"
+	cfg.CACertPEM = proxyCA
+	factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+	b.Run("fasthttp", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = factory.GetFasthttpClient(ClientPurposeAPI)
+		}
+	})
+	b.Run("net/http", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = factory.GetHTTPClient(ClientPurposeAPI)
+		}
+	})
+	b.Run("route", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = factory.ProxyURLForPurpose(ClientPurposeAPI)
+		}
+	})
+	split, ok := factory.currentHTTPClient(httpClientKey{purpose: ClientPurposeAPI}).Transport.(*routeSplitTransport)
+	if !ok {
+		b.Fatal("a proxy with a CA builds a route-split transport")
+	}
+	for name, target := range map[string]string{"proxied host": "https://api.example.com/v1", "no_proxy host": "https://svc.internal.example.com/v1"} {
+		req, _ := http.NewRequest(http.MethodGet, target, nil)
+		b.Run("route split/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = split.transportFor(req)
+			}
+		})
+	}
+}
+
+// TestFasthttpHostClientsTrustTheProxyCAOnlyOnTheirProxiedRoute: each per-host
+// fasthttp client gets the TLS config of its own route: a host reached through
+// the proxy trusts the proxy CA, a no_proxy, local or metadata host keeps the
+// client's default roots. The hook is set only when the proxy serves the
+// purpose and has a CA.
+func TestFasthttpHostClientsTrustTheProxyCAOnlyOnTheirProxiedRoute(t *testing.T) {
+	_, proxyCA := caSignedTarget(t)
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, "http://127.0.0.1:1")
+	cfg.CACertPEM = proxyCA
+	cfg.NoProxy = "upstream.test,.internal.example.com"
+	factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+
+	factory.mu.Lock()
+	client := factory.createFasthttpClient(ClientPurposeAPI)
+	off := factory.createFasthttpClient(ClientPurposeInference)
+	factory.mu.Unlock()
+	require.NotNil(t, client.ConfigureClient, "a proxied purpose with a CA decides TLS per host")
+	require.Nil(t, off.ConfigureClient, "a purpose the proxy does not serve never trusts the CA")
+	require.Nil(t, off.TLSConfig.RootCAs)
+
+	for addr, proxied := range map[string]bool{
+		"api.example.com:443":           true,
+		"upstream.test:443":             false,
+		"svc.internal.example.com:8443": false,
+		"127.0.0.1:443":                 false,
+		"169.254.169.254:80":            false,
+	} {
+		t.Run(addr, func(t *testing.T) {
+			hc := &fasthttp.HostClient{Addr: addr, TLSConfig: client.TLSConfig}
+			require.NoError(t, client.ConfigureClient(hc))
+			if proxied {
+				require.NotNil(t, hc.TLSConfig.RootCAs, "a proxied host trusts the proxy CA")
+			} else {
+				require.Same(t, client.TLSConfig, hc.TLSConfig, "a direct host keeps the default roots")
+				require.Nil(t, hc.TLSConfig.RootCAs)
+			}
+		})
+	}
+}
+
+// testCA is a certificate authority generated for one test.
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pem  string
+}
+
+// newTestCA generates a CA.
+func newTestCA(t testing.TB) testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "route test CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return testCA{cert: cert, key: key, pem: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))}
+}
+
+// serveSignedBy starts an HTTPS server for upstream.test and 127.0.0.1 whose
+// certificate ca signs, and returns its address.
+func serveSignedBy(t testing.TB, ca testCA, handler http.Handler) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "upstream.test"},
+		DNSNames: []string{"upstream.test"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature,
+	}, ca.cert, &key.PublicKey, ca.key)
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server.Listener.Addr().String()
+}
+
+// fixedTunnelProxy is a plain HTTP proxy that answers every CONNECT by tunneling
+// to target, whatever host the client named, and counts the tunnels it opened.
+func fixedTunnelProxy(t testing.TB, target string) (string, *atomic.Int32) {
+	t.Helper()
+	var tunnels atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		upstream, err := net.Dial("tcp", target)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		tunnels.Add(1)
+		w.WriteHeader(http.StatusOK)
+		client, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		go func() { _, _ = io.Copy(upstream, buffered); upstream.Close() }()
+		go func() { _, _ = io.Copy(client, upstream); client.Close() }()
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, &tunnels
+}
+
+// TestRetainedHandlesFollowARouteChange: handles that already reached a
+// non-local host through the proxy go direct for it once no_proxy names it, so
+// the proxy sees no new tunnel and the proxy CA no longer verifies it.
+func TestRetainedHandlesFollowARouteChange(t *testing.T) {
+	ca := newTestCA(t)
+	target := serveSignedBy(t, ca, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	proxyURL, tunnels := fixedTunnelProxy(t, target)
+	_, port, _ := net.SplitHostPort(target)
+	targetURL := "https://upstream.test:" + port + "/"
+
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxyURL)
+	cfg.CACertPEM = ca.pem
+	factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+	fast := factory.GetFasthttpClient(ClientPurposeAPI)
+	std := factory.GetHTTPClient(ClientPurposeAPI)
+
+	assertTLSOutcome(t, directFasthttpGet(fast, targetURL), "")
+	assertTLSOutcome(t, directHTTPGet(t, std.Transport, targetURL), "")
+	warm := tunnels.Load()
+	require.Positive(t, warm, "the warm requests went through the proxy")
+
+	updated := *cfg
+	updated.NoProxy = "upstream.test"
+	factory.UpdateProxyConfig(&updated)
+	require.Error(t, directFasthttpGet(fast, targetURL), "fasthttp still reached the host after it went direct")
+	require.Error(t, directHTTPGet(t, std.Transport, targetURL), "net/http still reached the host after it went direct")
+	require.Equal(t, warm, tunnels.Load(), "a request for a no_proxy host still went through the proxy")
+}
+
+// TestRedirectsAcrossRouteScopesKeepEachHopsTrust: a redirect from a proxied
+// host to a direct one is verified without the proxy CA, and one from a direct
+// host to a proxied one is verified with it, since every hop picks its own route.
+func TestRedirectsAcrossRouteScopesKeepEachHopsTrust(t *testing.T) {
+	proxyCA := newTestCA(t)
+	directCA := newTestCA(t)
+	directTarget := serveSignedBy(t, proxyCA, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	proxied := serveSignedBy(t, proxyCA, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/to-direct" {
+			http.Redirect(w, r, "https://"+directTarget+"/", http.StatusFound)
+			return
+		}
+		w.Header().Set("X-Served-By", "proxied")
+	}))
+	proxyURL, tunnels := fixedTunnelProxy(t, proxied)
+	_, proxiedPort, _ := net.SplitHostPort(proxied)
+	directStart := serveSignedBy(t, directCA, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://upstream.test:"+proxiedPort+"/landing", http.StatusFound)
+	}))
+
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxyURL)
+	cfg.CACertPEM = proxyCA.pem
+	factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+	roots := x509.NewCertPool()
+	roots.AddCert(directCA.cert)
+	client := factory.HTTPClientWithTLS(ClientPurposeAPI, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots})
+
+	t.Run("proxied to direct", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		r, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://upstream.test:"+proxiedPort+"/to-direct", nil)
+		resp, err := client.Do(r)
+		if err == nil {
+			resp.Body.Close()
+		}
+		assertTLSOutcome(t, err, "certificate")
+	})
+	t.Run("direct to proxied", func(t *testing.T) {
+		client.CloseIdleConnections() // so the proxied hop opens a tunnel of its own
+		before := tunnels.Load()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		r, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+directStart+"/", nil)
+		resp, err := client.Do(r)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, "proxied", resp.Header.Get("X-Served-By"))
+		require.Greater(t, tunnels.Load(), before, "the proxied hop did not go through the proxy")
+	})
+}
+
+// TestIsLocalOrMetadataHostKeepsIPLiteralsAndNames: IP literals are still
+// classified after the name precheck, and names are never parsed as IPs.
+func TestIsLocalOrMetadataHostKeepsIPLiteralsAndNames(t *testing.T) {
+	for host, want := range map[string]bool{
+		"127.0.0.1": true, "::1": true, "169.254.169.254": true, "fe80::1": true, "localhost": true,
+		"metadata.google.internal": true, "10.0.0.5": false, "8.8.8.8": false, "api.example.com": false,
+		"1example.com": false, "": false,
+	} {
+		require.Equal(t, want, IsLocalOrMetadataHost(host), host)
+	}
+}
+
+// tunnelProxy starts a CONNECT proxy that tunnels every target to targetAddr and
+// counts the tunnels it opened, so a test can send a request for any host name to a
+// local TLS server through it.
+func tunnelProxy(t *testing.T, targetAddr string) (*url.URL, *atomic.Int32) {
+	t.Helper()
+	var tunnels atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				req, err := http.ReadRequest(reader)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				upstream, err := net.Dial("tcp", targetAddr)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				tunnels.Add(1)
+				_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+				go func() { _, _ = io.Copy(upstream, reader) }()
+				_, _ = io.Copy(conn, upstream)
+			}(conn)
+		}
+	}()
+	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	return proxyURL, &tunnels
+}
+
+// TestProxiedTLSWithoutAProxyCAVerifiesAgainstTheTargetsRoots pins that with no proxy
+// CA configured, an HTTPS request tunnelled through the global proxy or through the
+// environment proxy is verified against the roots its caller supplied and succeeds:
+// the factory client, and a transport built elsewhere on DefaultProxyFunc (the MCP
+// client path), with the global proxy on, and that transport with the global proxy
+// off and an environment proxy set.
+func TestProxiedTLSWithoutAProxyCAVerifiesAgainstTheTargetsRoots(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(target.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(target.Certificate())
+	_, port, _ := net.SplitHostPort(target.Listener.Addr().String())
+	targetURL := "https://example.com:" + port + "/"
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(nil) })
+
+	get := func(t *testing.T, rt http.RoundTripper) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		require.NoError(t, err)
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err, "the target's own roots must verify it through the tunnel")
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "ok", string(body))
+	}
+	mcpStyle := func(purpose ClientPurpose) http.RoundTripper {
+		return &http.Transport{Proxy: DefaultProxyFunc(purpose), TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
+	}
+
+	t.Run("global proxy, factory client", func(t *testing.T) {
+		proxyURL, tunnels := tunnelProxy(t, target.Listener.Addr().String())
+		factory := NewHTTPClientFactory(enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxyURL.String()), noopTestLogger{})
+		get(t, factory.HTTPClientWithTLS(ClientPurposeAPI, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}).Transport)
+		require.Equal(t, int32(1), tunnels.Load(), "the request goes through the global proxy")
+	})
+	t.Run("global proxy, transport on DefaultProxyFunc", func(t *testing.T) {
+		proxyURL, tunnels := tunnelProxy(t, target.Listener.Addr().String())
+		SetDefaultHTTPClientFactory(NewHTTPClientFactory(enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxyURL.String()), noopTestLogger{}))
+		get(t, mcpStyle(ClientPurposeAPI))
+		require.Equal(t, int32(1), tunnels.Load(), "the request goes through the global proxy")
+	})
+	t.Run("environment proxy, global proxy off", func(t *testing.T) {
+		proxyURL, tunnels := tunnelProxy(t, target.Listener.Addr().String())
+		defaultTransport := http.DefaultTransport.(*http.Transport)
+		previous := defaultTransport.Proxy
+		defaultTransport.Proxy = http.ProxyURL(proxyURL)
+		t.Cleanup(func() { defaultTransport.Proxy = previous })
+		SetDefaultHTTPClientFactory(NewHTTPClientFactory(nil, noopTestLogger{}))
+		get(t, mcpStyle(ClientPurposeAPI))
+		require.Equal(t, int32(1), tunnels.Load(), "the request goes through the environment proxy")
+	})
+}
+
+// TestRouteSplitSendsAnInternationalizedNoProxyHostDirect: a no_proxy entry
+// in either spelling of an internationalized host takes the request off the
+// proxy: the route pick (from the URL's Unicode or ASCII host) and the direct
+// dialer (from the ASCII address net/http dials) agree, so the proxy is never
+// used for it.
+func TestRouteSplitSendsAnInternationalizedNoProxyHostDirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "target")
+	}))
+	defer target.Close()
+	var proxied atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.Header().Set("X-Served-By", "proxy")
+	}))
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	_, port, _ := net.SplitHostPort(target.Listener.Addr().String())
+
+	for _, tc := range []struct{ name, urlHost, noProxy string }{
+		{"unicode URL, ASCII entry", "bücher.example", "xn--bcher-kva.example"},
+		{"ASCII URL, unicode entry", "xn--bcher-kva.example", "bücher.example"},
+		{"mixed case URL with a trailing dot", "BÜCHER.example.", "xn--bcher-kva.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dialed []string
+			dial := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+				dialed = append(dialed, addr)
+				return (&net.Dialer{}).DialContext(ctx, netw, target.Listener.Addr().String())
+			}
+			rt := splitByRoute(&http.Transport{Proxy: http.ProxyURL(proxyURL)}, nil, dial, &GlobalProxyConfig{NoProxy: tc.noProxy})
+			defer rt.CloseIdleConnections()
+			req, _ := http.NewRequest(http.MethodGet, "http://"+tc.urlHost+":"+port+"/", nil)
+			resp, err := (&http.Client{Transport: rt}).Do(req)
+			if err != nil {
+				t.Fatalf("request: %v", err)
+			}
+			resp.Body.Close()
+			if got := resp.Header.Get("X-Served-By"); got != "target" || proxied.Load() != 0 {
+				t.Fatalf("served by %q, proxy used %d times: a no_proxy host went through the proxy", got, proxied.Load())
+			}
+			if len(dialed) != 1 || normalizeRouteHost(DialAddrHost(dialed[0])) != "xn--bcher-kva.example" {
+				t.Fatalf("direct dials = %v, want one to the ASCII host", dialed)
+			}
+		})
+	}
+}
+
+// TestAnIDNAEquivalentOfALocalNameConnectsDirectly: a host that the IDNA lookup maps
+// to a local or metadata name connects directly with an empty no_proxy list, on the
+// net/http route split (direct transport, direct trust) and in the fasthttp per-host
+// TLS hook (the proxy roots are not given to it), the same as its ASCII spelling.
+func TestAnIDNAEquivalentOfALocalNameConnectsDirectly(t *testing.T) {
+	cfg := installedProxyConfig(&GlobalProxyConfig{})
+	directTLS := &tls.Config{MinVersion: tls.VersionTLS12}
+	proxiedTLS := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "proxied"}
+	rt := splitByRoute(&http.Transport{}, directTLS, (&net.Dialer{}).DialContext, cfg)
+	defer rt.CloseIdleConnections()
+	hook := proxiedHostTLS(cfg, proxiedTLS)
+	for _, host := range []string{"ｌｏｃａｌｈｏｓｔ", "ＬＯＣＡＬＨＯＳＴ", "localhost。", "metadata．google．internal"} {
+		req, err := http.NewRequest(http.MethodGet, "https://"+host+":8443/", nil)
+		if err != nil {
+			t.Fatalf("%q: %v", host, err)
+		}
+		if got := rt.transportFor(req); got != rt.direct || got.TLSClientConfig != directTLS {
+			t.Errorf("%q: picked the proxied transport, want the direct one with the direct trust", host)
+		}
+		hc := &fasthttp.HostClient{Addr: host + ":8443"}
+		if err := hook(hc); err != nil {
+			t.Fatalf("%q: %v", host, err)
+		}
+		if hc.TLSConfig == proxiedTLS {
+			t.Errorf("%q: the per-host client was given the proxy roots", host)
+		}
+	}
+}
+
+// TestDirectDialsUseTheASCIIFormOfAnInternationalizedHost: a host that the IDNA
+// lookup maps to a local name connects directly behind a proxy, and the direct dial
+// goes to the ASCII form, as net/http dials it: a fasthttp request to
+// http://ｌｏｃａｌｈｏｓｔ:<port>/ reaches the local server, and so does a gRPC dial to
+// ｌｏｃａｌｈｏｓｔ:<port>. The proxy itself is unreachable, so neither can go through it.
+func TestDirectDialsUseTheASCIIFormOfAnInternationalizedHost(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("direct"))
+	}))
+	defer target.Close()
+	_, port, _ := net.SplitHostPort(target.Listener.Addr().String())
+	for _, purpose := range []ClientPurpose{ClientPurposeAPI, ClientPurposeInference} {
+		factory := NewHTTPClientFactory(enabledFor(purpose, GlobalProxyTypeHTTP, "http://127.0.0.1:1"), noopTestLogger{})
+		req := fasthttp.AcquireRequest()
+		resp := fasthttp.AcquireResponse()
+		req.SetRequestURI("http://ｌｏｃａｌｈｏｓｔ:" + port + "/")
+		err := factory.GetFasthttpClient(purpose).DoTimeout(req, resp, 5*time.Second)
+		if err != nil {
+			t.Errorf("%s: fasthttp request to the internationalized local name: %v", purpose, err)
+		} else if got := string(resp.Body()); got != "direct" {
+			t.Errorf("%s: body %q, want the local server's", purpose, got)
+		}
+		fasthttp.ReleaseRequest(req)
+		fasthttp.ReleaseResponse(resp)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := factory.GRPCDialer(purpose)(ctx, "ｌｏｃａｌｈｏｓｔ:"+port)
+		cancel()
+		if err != nil {
+			t.Errorf("%s: gRPC dial to the internationalized local name: %v", purpose, err)
+			continue
+		}
+		_ = conn.Close()
+	}
+}
+
+// TestFasthttpTLSNameIsTheASCIIFormOfAnInternationalizedHost: the per-host TLS
+// config names the server by the ASCII form of an internationalized host, the name
+// the connection is dialed by, on the direct route and on the proxied one (which
+// keeps the proxy's roots); an ASCII host keeps the config it was given.
+func TestFasthttpTLSNameIsTheASCIIFormOfAnInternationalizedHost(t *testing.T) {
+	cfg := installedProxyConfig(&GlobalProxyConfig{})
+	roots := x509.NewCertPool()
+	proxiedTLS := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	hook := proxiedHostTLS(cfg, proxiedTLS)
+	for _, tc := range []struct{ addr, want string }{
+		{"ｌｏｃａｌｈｏｓｔ:443", "localhost"},
+		{"bücher.example:443", "xn--bcher-kva.example"},
+	} {
+		hc := &fasthttp.HostClient{Addr: tc.addr}
+		if err := hook(hc); err != nil {
+			t.Fatalf("%s: %v", tc.addr, err)
+		}
+		if hc.TLSConfig == nil || hc.TLSConfig.ServerName != tc.want {
+			t.Errorf("%s: TLS server name %v, want %q", tc.addr, hc.TLSConfig, tc.want)
+		}
+	}
+	hc := &fasthttp.HostClient{Addr: "bücher.example:443"}
+	_ = hook(hc)
+	if hc.TLSConfig == nil || hc.TLSConfig.RootCAs != roots {
+		t.Error("the proxied route lost the proxy's roots")
+	}
+	plain := &fasthttp.HostClient{Addr: "api.example:443"}
+	_ = hook(plain)
+	if plain.TLSConfig != proxiedTLS {
+		t.Error("an ASCII proxied host did not keep the proxied config as given")
+	}
 }

@@ -1,6 +1,10 @@
 package network
 
-import "testing"
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
 
 func TestDialAddrHost(t *testing.T) {
 	tests := []struct {
@@ -50,5 +54,78 @@ func TestMatchesNoProxyList(t *testing.T) {
 	}
 	if MatchesNoProxy("anything.example", "") {
 		t.Error("an empty list must match nothing")
+	}
+}
+
+// TestMatchesNoProxyNormalizesTheHost: a host and a no_proxy entry are
+// compared in one form (the ASCII form of an internationalized name, lower
+// case, no trailing dot), so the route picked from a request URL (Unicode
+// host) and the route a dialer picks from the address net/http dials (ASCII
+// host) agree whichever spelling the entry uses.
+func TestMatchesNoProxyNormalizesTheHost(t *testing.T) {
+	for _, tc := range []struct{ host, noProxy string }{
+		{"bücher.example", "xn--bcher-kva.example"},
+		{"xn--bcher-kva.example", "bücher.example"},
+		{"bücher.example", "bücher.example"},
+		{"BÜCHER.example.", "xn--bcher-kva.example"},
+		{"api.bücher.example", ".xn--bcher-kva.example"},
+		{"api.xn--bcher-kva.example", "*.bücher.example"},
+		{"Example.COM.", "example.com"},
+		{"example.com", "EXAMPLE.com."},
+	} {
+		if !MatchesNoProxy(tc.host, tc.noProxy) {
+			t.Errorf("MatchesNoProxy(%q, %q) = false, want true", tc.host, tc.noProxy)
+		}
+	}
+	if MatchesNoProxy("bücher.example", "xn--bcher-kva.other") {
+		t.Error("an internationalized host matched another name's entry")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { MatchesNoProxy("api.example.com", "a.example,.vpce.amazonaws.com") }); allocs != 0 {
+		t.Errorf("a lowercase ASCII host and list allocate %v times per match, want 0", allocs)
+	}
+}
+
+// TestNoProxyPatternEndingInAUnicodeFullStopMatches: a no_proxy entry whose last
+// separator is a Unicode full stop is the same name as its ASCII spelling (the root
+// dot is removed after the IDNA conversion), as an exact and as a suffix entry.
+func TestNoProxyPatternEndingInAUnicodeFullStopMatches(t *testing.T) {
+	for _, tc := range []struct{ host, noProxy string }{
+		{"bücher.example", "bücher.example。"},
+		{"xn--bcher-kva.example", "bücher.example。"},
+		{"api.bücher.example", ".bücher.example。"},
+		{"api.example.com", "*.example．com。"},
+	} {
+		if !MatchesNoProxy(tc.host, tc.noProxy) {
+			t.Errorf("MatchesNoProxy(%q, %q) = false, want true", tc.host, tc.noProxy)
+		}
+		cfg := installedProxyConfig(&GlobalProxyConfig{NoProxy: tc.noProxy})
+		if !connectDirect(tc.host, cfg) {
+			t.Errorf("connectDirect(%q) with no_proxy %q = false, want true", tc.host, tc.noProxy)
+		}
+	}
+}
+
+// BenchmarkConnectDirectMiss measures the route pick for an ASCII host that matches
+// no entry, with an empty, a short and a long no_proxy list as the factory installs
+// them (ASCII and internationalized entries): no allocation per request.
+func BenchmarkConnectDirectMiss(b *testing.B) {
+	long := make([]string, 0, 64)
+	for i := 0; i < 32; i++ {
+		long = append(long, "svc"+strconv.Itoa(i)+".internal.corp", ".bücher"+strconv.Itoa(i)+".example")
+	}
+	for _, bc := range []struct{ name, noProxy string }{
+		{"empty", ""},
+		{"short", "localhost,.internal.corp,bücher.example"},
+		{"long", strings.Join(long, ",")},
+	} {
+		cfg := installedProxyConfig(&GlobalProxyConfig{NoProxy: bc.noProxy})
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if connectDirect("api.openai.com", cfg) {
+					b.Fatal("an unlisted host connected directly")
+				}
+			}
+		})
 	}
 }

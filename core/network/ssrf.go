@@ -750,7 +750,7 @@ func newGuardedHTTPClientWithPolicy(timeout time.Duration, dial func(ctx context
 		transport = &ProxyAwareTransport{
 			Proxy:    proxy,
 			Direct:   newTransport(nil, dial),
-			ViaProxy: newTransport(guardedProxySelectorWith(proxy, checkIP, resolver, deferUnresolved), PrivateNetworkDialContext(timeout)),
+			ViaProxy: newTransport(guardedProxySelectorWith(PinnedProxy(proxy), checkIP, resolver, deferUnresolved), PrivateNetworkDialContext(timeout)),
 		}
 	}
 	return &http.Client{
@@ -932,26 +932,144 @@ type ProxyAwareTransport struct {
 	// destination policy for the proxied path runs in ViaProxy.Proxy.
 	Proxy  func(*http.Request) (*url.URL, error)
 	Direct *http.Transport
-	// ViaProxy is used as is unless the global proxy is on for API traffic; then
-	// requests run on a copy that trusts the global proxy's TLS (see proxiedTransport).
+	// ViaProxy carries the requests Proxy sends through a proxy. The transport runs
+	// them on a copy whose Proxy func is bound to that decision: its own selector
+	// still runs (destination checks included), but the request goes to the proxy
+	// chosen for it, and a selector that now answers "direct" fails the request
+	// instead of dialing the destination. When the chosen proxy is the global proxy,
+	// the copy also trusts the global proxy's TLS settings of the same configuration
+	// the choice came from (see proxiedTransport).
 	ViaProxy *http.Transport
 
 	viaOnce sync.Once
 	via     *proxiedTransport
 }
 
-// RoundTrip implements http.RoundTripper.
+// RoundTrip implements http.RoundTripper. The proxy decision is made once per
+// request: the global proxy settings are read once, before the route is picked,
+// and a request routed to ViaProxy carries the chosen proxy on its context. The
+// proxied side can then only send it to that proxy (see pinnedRoute), with the
+// roots and hop TLS of the same settings snapshot, so a proxy configuration that
+// changes while the request is in flight can neither send it directly over the
+// proxied side nor pair one configuration's proxy with another's trust.
 func (t *ProxyAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.Proxy != nil {
-		proxyURL, err := t.Proxy(req)
+		// The one read of the global proxy settings for this request. It rides on the
+		// request's context, so DefaultProxyFunc answers from it here and in the proxied
+		// side's selector (destination checks included) instead of reading again.
+		snapshot := globalAPIProxySnapshot()
+		routed := req.WithContext(context.WithValue(req.Context(), proxySnapshotKey{}, snapshot))
+		proxyURL, err := t.Proxy(routed)
 		if err != nil {
 			return nil, err
 		}
 		if proxyURL != nil {
-			return t.proxied().transport().RoundTrip(req)
+			pinned := routed.WithContext(context.WithValue(routed.Context(), pinnedProxyKey{}, proxyURL))
+			return t.proxied().transportFor(snapshot, proxyURL).RoundTrip(pinned)
 		}
 	}
 	return t.Direct.RoundTrip(req)
+}
+
+// errProxyRouteChanged fails a request routed through a proxy whose proxied-side
+// selector now answers "direct": the request is not dialed directly.
+var errProxyRouteChanged = errors.New("the proxy route changed while the request was in flight; retry the request")
+
+// pinnedRoute binds a ViaProxy selector to the proxy RoundTrip chose for the
+// request. next, when set, still runs, so its destination checks apply; its
+// error is returned; when it answers no proxy the request fails with
+// errProxyRouteChanged; otherwise the chosen proxy is used. A request that
+// reaches the proxied side without a choice gets next's answer.
+func pinnedRoute(next func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		pinned, _ := req.Context().Value(pinnedProxyKey{}).(*url.URL)
+		if next == nil {
+			return pinned, nil
+		}
+		proxyURL, err := next(req)
+		if err != nil || pinned == nil {
+			return proxyURL, err
+		}
+		if proxyURL == nil {
+			return nil, errProxyRouteChanged
+		}
+		return pinned, nil
+	}
+}
+
+// globalProxySnapshot is one read of the global proxy settings for API traffic:
+// the proxy URL, the configuration it comes from and its roots. config is nil when
+// the global proxy is off for API traffic.
+type globalProxySnapshot struct {
+	proxyURL *url.URL
+	config   *GlobalProxyConfig
+	roots    *x509.CertPool
+}
+
+// proxySnapshotKey carries the global proxy snapshot ProxyAwareTransport took for a
+// request (see DefaultProxyFunc).
+type proxySnapshotKey struct{}
+
+// routeFromSnapshot answers the API proxy decision for req from snapshot, as
+// compatProxy answers it from the factory: the global proxy unless the host is a
+// no_proxy, local or metadata one, and the environment's proxy when the global proxy
+// is off for API traffic.
+func routeFromSnapshot(snapshot globalProxySnapshot, req *http.Request) (*url.URL, error) {
+	if snapshot.config == nil {
+		return defaultTransportProxy(req)
+	}
+	if connectDirect(req.URL.Hostname(), snapshot.config) {
+		return nil, nil
+	}
+	return snapshot.proxyURL, nil
+}
+
+// globalAPIProxySnapshot reads the registered factory's global proxy settings
+// for API traffic in one step.
+func globalAPIProxySnapshot() globalProxySnapshot {
+	factory := defaultFactory.Load()
+	if factory == nil {
+		return globalProxySnapshot{}
+	}
+	factory.mu.RLock()
+	defer factory.mu.RUnlock()
+	proxyURL := factory.proxyURLForPurpose(ClientPurposeAPI)
+	if proxyURL == nil {
+		return globalProxySnapshot{}
+	}
+	return globalProxySnapshot{proxyURL: proxyURL, config: factory.proxyConfig, roots: factory.proxyRoots}
+}
+
+// sameProxy reports whether a and b name the same proxy: scheme, host and
+// credentials.
+func sameProxy(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Scheme != b.Scheme || a.Host != b.Host || (a.User == nil) != (b.User == nil) {
+		return false
+	}
+	return a.User == nil || a.User.String() == b.User.String()
+}
+
+// pinnedProxyKey carries the proxy a ProxyAwareTransport chose for a request.
+type pinnedProxyKey struct{}
+
+// PinnedProxy returns a proxy selector for the ViaProxy side of a
+// ProxyAwareTransport: it answers the proxy the transport already chose for the
+// request, and asks next only for a request that carries no choice. Reading the
+// live configuration again could answer "direct" after a reload, which would
+// send the request directly over the proxied side.
+func PinnedProxy(next func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	if next == nil {
+		return nil
+	}
+	return func(req *http.Request) (*url.URL, error) {
+		if pinned, ok := req.Context().Value(pinnedProxyKey{}).(*url.URL); ok && pinned != nil {
+			return pinned, nil
+		}
+		return next(req)
+	}
 }
 
 // CloseIdleConnections closes idle connections on both transports.
@@ -960,8 +1078,14 @@ func (t *ProxyAwareTransport) CloseIdleConnections() {
 	t.proxied().closeIdleConnections()
 }
 
+// proxied returns the proxied side, built on first use from a copy of ViaProxy
+// whose selector is bound to each request's chosen proxy (pinnedRoute).
 func (t *ProxyAwareTransport) proxied() *proxiedTransport {
-	t.viaOnce.Do(func() { t.via = &proxiedTransport{base: t.ViaProxy} })
+	t.viaOnce.Do(func() {
+		base := t.ViaProxy.Clone()
+		base.Proxy = pinnedRoute(t.ViaProxy.Proxy)
+		t.via = &proxiedTransport{base: base}
+	})
 	return t.via
 }
 
@@ -981,18 +1105,14 @@ type proxiedTransport struct {
 	current *http.Transport
 }
 
-// transport returns the transport for the factory's current proxy config.
-func (p *proxiedTransport) transport() *http.Transport {
-	var config *GlobalProxyConfig
-	var roots *x509.CertPool
-	if factory := defaultFactory.Load(); factory != nil {
-		factory.mu.RLock()
-		if factory.proxyURLForPurpose(ClientPurposeAPI) != nil {
-			config, roots = factory.proxyConfig, factory.proxyRoots
-		}
-		factory.mu.RUnlock()
-	}
-	if config == nil {
+// transportFor returns the transport for a request routed to proxyURL under the
+// settings snapshot taken before the route was picked: the copy that trusts that
+// snapshot's global proxy TLS when proxyURL is its global proxy, else base, which
+// trusts no global CA (an environment proxy, or a route picked under settings the
+// snapshot no longer matches).
+func (p *proxiedTransport) transportFor(snapshot globalProxySnapshot, proxyURL *url.URL) *http.Transport {
+	config, roots := snapshot.config, snapshot.roots
+	if config == nil || !sameProxy(snapshot.proxyURL, proxyURL) {
 		return p.base
 	}
 	p.mu.Lock()
@@ -1035,6 +1155,6 @@ func withGlobalProxyTLS(base *http.Transport, config *GlobalProxyConfig, roots *
 			transport.TLSClientConfig.RootCAs = merged
 		}
 	}
-	DialHTTPSProxyWithHopTLS(transport, config.proxyTLS(roots))
+	dialHTTPSProxyWithHopTLS(transport, config.proxyTLS(roots), true)
 	return transport
 }

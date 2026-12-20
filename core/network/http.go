@@ -18,9 +18,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
+	"golang.org/x/net/idna"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -74,9 +76,11 @@ type GlobalProxyConfig struct {
 	// TLS through a TLS-inspecting proxy, on top of the system roots.
 	CACertPEM string `json:"ca_cert_pem,omitempty"`
 	// Entity enablement flags
-	EnableForSCIM      bool `json:"enable_for_scim"`      // Enable proxy for SCIM requests (enterprise only)
-	EnableForInference bool `json:"enable_for_inference"` // Enable proxy for inference requests
-	EnableForAPI       bool `json:"enable_for_api"`       // Enable proxy for API requests
+	EnableForSCIM      bool   `json:"enable_for_scim"`      // Enable proxy for SCIM requests (enterprise only)
+	EnableForInference bool   `json:"enable_for_inference"` // Enable proxy for inference requests
+	EnableForAPI       bool   `json:"enable_for_api"`       // Enable proxy for API requests
+	noProxyNormalized  string // NoProxy as normalizeNoProxyList gives it, set by installedProxyConfig
+	noProxyReady       bool   // noProxyNormalized is set
 }
 
 // HTTPClientFactory manages HTTP clients with centralized proxy configuration.
@@ -134,7 +138,7 @@ func WithFasthttpBufferSizes(read, write int) FactoryOption {
 // Pass nil for proxyConfig if proxy is not yet configured.
 func NewHTTPClientFactory(proxyConfig *GlobalProxyConfig, logger schemas.Logger, opts ...FactoryOption) *HTTPClientFactory {
 	f := &HTTPClientFactory{
-		proxyConfig:     proxyConfig,
+		proxyConfig:     installedProxyConfig(proxyConfig),
 		proxyRoots:      proxyRootPool(proxyConfig, logger),
 		liveFasthttp:    make(map[ClientPurpose]*fasthttp.Client, 3),
 		liveHTTP:        make(map[httpClientKey]*http.Client, 3),
@@ -156,7 +160,7 @@ func (f *HTTPClientFactory) UpdateProxyConfig(config *GlobalProxyConfig) {
 	f.mu.Lock()
 	oldFasthttp := f.fasthttpClients
 	oldHTTP := f.httpClients
-	f.proxyConfig = config
+	f.proxyConfig = installedProxyConfig(config)
 	f.proxyRoots = proxyRootPool(config, f.logger)
 	f.fasthttpClients = make(map[fasthttpClientKey]*fasthttp.Client, 3)
 	f.httpClients = make(map[httpClientKey]*http.Client, 3)
@@ -194,7 +198,8 @@ func (f *HTTPClientFactory) ApplyOptions(opts ...FactoryOption) {
 	}
 }
 
-// GetProxyConfig returns the current proxy configuration (thread-safe read)
+// GetProxyConfig returns the current proxy configuration (thread-safe read): the
+// factory's installed copy of the config it was given (see installedProxyConfig).
 func (f *HTTPClientFactory) GetProxyConfig() *GlobalProxyConfig {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -226,8 +231,12 @@ func (f *HTTPClientFactory) isProxyEnabledForPurpose(purpose ClientPurpose) bool
 //   - "*.example.com" matches subdomains of example.com only
 //   - exact host match
 func shouldBypassProxy(host, pattern string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	pattern = strings.ToLower(strings.TrimSpace(pattern))
+	return bypassNormalized(normalizeRouteHost(strings.TrimSpace(host)), normalizeNoProxyPattern(strings.TrimSpace(pattern)))
+}
+
+// bypassNormalized is shouldBypassProxy for a host and a pattern that are already
+// normalized (normalizeRouteHost, normalizeNoProxyPattern). O(len(host)), no allocation.
+func bypassNormalized(host, pattern string) bool {
 
 	if pattern == "*" {
 		return true
@@ -334,7 +343,14 @@ type liveFasthttpTransport struct {
 	purpose ClientPurpose
 }
 
+// RoundTrip sends req on the factory's current inner client. An internationalized host
+// in req's URI is first written in its ASCII form (asciiDialAddr), as net/http sends it:
+// fasthttp sends the host as written, in the Host header, the dial address and the TLS
+// server name, and none of them can carry a non-ASCII name. An ASCII host is left as is.
 func (t *liveFasthttpTransport) RoundTrip(outer *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response) (bool, error) {
+	if host := req.URI().Host(); !isASCII(host) {
+		req.URI().SetHost(asciiDialAddr(string(host)))
+	}
 	// A caller that set DisablePathNormalizing on a copy of the live client wants
 	// escaped path segments such as %2F kept; the inner client sending the request
 	// must carry the same setting or fasthttp resets it to the inner client's value.
@@ -534,9 +550,16 @@ func (f *HTTPClientFactory) proxyEnabledFor(purpose ClientPurpose) bool {
 // DefaultProxyFunc is a net/http Proxy func for transports built elsewhere (MCP clients,
 // OpenTelemetry exporters): the registered factory's global proxy for purpose, else
 // http.DefaultTransport's selector (the environment). It resolves the factory on every
-// request.
+// request, except an API request a ProxyAwareTransport is routing: that one carries
+// the settings snapshot the transport read once, and is answered from it, so the route,
+// its origin, the roots and the hop TLS all come from the same read.
 func DefaultProxyFunc(purpose ClientPurpose) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
+		if purpose == ClientPurposeAPI {
+			if snapshot, ok := req.Context().Value(proxySnapshotKey{}).(globalProxySnapshot); ok {
+				return routeFromSnapshot(snapshot, req)
+			}
+		}
 		if factory := defaultFactory.Load(); factory != nil {
 			return factory.compatProxy(purpose, req)
 		}
@@ -718,14 +741,53 @@ func (f *HTTPClientFactory) createFasthttpClient(purpose ClientPurpose) *fasthtt
 
 	f.configureFasthttpProxy(client, purpose)
 
-	// TLS to targets: always verified, against the system roots plus the proxy's CA
-	// (a TLS-inspecting proxy re-signs targets with it). skip_tls_verify covers only
-	// the https:// proxy's own certificate (see configureFasthttpProxy).
+	// TLS to targets: always verified. A target reached through the proxy is verified
+	// against the system roots plus the proxy's CA (a TLS-inspecting proxy re-signs
+	// targets with it); a target connected directly (the proxy off for purpose, or a
+	// no_proxy, local or metadata host) against the system roots only, so a certificate
+	// signed by the proxy CA alone is never accepted off the proxy. skip_tls_verify
+	// covers only the https:// proxy's own certificate (see configureFasthttpProxy).
 	if f.proxyConfig != nil {
-		client.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: f.proxyRoots}
+		client.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		if f.proxyURLForPurpose(purpose) != nil {
+			var proxiedTLS *tls.Config // nil: no proxy CA, so a proxied host keeps the default config
+			if f.proxyRoots != nil {
+				proxiedTLS = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: f.proxyRoots}
+			}
+			client.ConfigureClient = proxiedHostTLS(f.proxyConfig, proxiedTLS)
+		}
 	}
 
 	return client
+}
+
+// proxiedHostTLS returns a fasthttp ConfigureClient hook that gives each per-host
+// client the TLS config of its route, decided once per host by the same rule the
+// proxy dialer applies (connectDirect): a host reached through the proxy gets
+// proxiedTLS, which trusts the proxy's CA; a host connected directly keeps the
+// client's default config, which does not. proxyCfg and proxiedTLS come from the
+// same factory generation, so the route and the roots always agree. O(len(no_proxy))
+// once per host, nothing per request.
+//
+// fasthttp names the TLS server after the host as written, while the connection is
+// dialed by the host's ASCII form (asciiDialAddr), so an internationalized host's
+// config names the server by that ASCII form; an ASCII host keeps its config as given.
+func proxiedHostTLS(proxyCfg *GlobalProxyConfig, proxiedTLS *tls.Config) func(hc *fasthttp.HostClient) error {
+	return func(hc *fasthttp.HostClient) error {
+		host := DialAddrHost(hc.Addr)
+		if !connectDirect(host, proxyCfg) && proxiedTLS != nil {
+			hc.TLSConfig = proxiedTLS
+		}
+		if ascii := asciiHost(host); ascii != host {
+			cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+			if hc.TLSConfig != nil {
+				cfg = hc.TLSConfig.Clone()
+			}
+			cfg.ServerName = ascii
+			hc.TLSConfig = cfg
+		}
+		return nil
+	}
 }
 
 // newFasthttpBaseClient returns a fasthttp client with the factory's pool, timeout and
@@ -832,6 +894,8 @@ func (f *HTTPClientFactory) configureFasthttpProxy(client *fasthttp.Client, purp
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		// fasthttp dials the request's host as written; net/http dials its ASCII form.
+		addr = asciiDialAddr(addr)
 		if connectDirect(DialAddrHost(addr), proxyCfg) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		}
@@ -842,16 +906,130 @@ func (f *HTTPClientFactory) configureFasthttpProxy(client *fasthttp.Client, purp
 // MatchesNoProxy reports whether host matches any entry of a comma-separated
 // no_proxy list, using shouldBypassProxy's pattern rules per entry. An empty list
 // matches nothing.
+//
+// It walks the list in place, without splitting it, so the per-request route pick
+// allocates nothing for lowercase entries. O(len(noProxy)).
 func MatchesNoProxy(host, noProxy string) bool {
-	if strings.TrimSpace(noProxy) == "" {
+	if noProxy == "" {
 		return false
 	}
-	for _, pattern := range strings.Split(noProxy, ",") {
-		if strings.TrimSpace(pattern) != "" && shouldBypassProxy(host, pattern) {
+	return matchesNormalizedNoProxy(normalizeRouteHost(host), normalizeNoProxyList(noProxy))
+}
+
+// matchesNormalizedNoProxy is MatchesNoProxy for a normalized host and a list whose
+// entries are normalized (normalizeNoProxyList). It walks the list in place and
+// allocates nothing. O(len(noProxy)).
+func matchesNormalizedNoProxy(host, noProxy string) bool {
+	for rest := noProxy; rest != ""; {
+		var pattern string
+		pattern, rest, _ = strings.Cut(rest, ",")
+		if pattern = strings.TrimSpace(pattern); pattern != "" && bypassNormalized(host, pattern) {
 			return true
 		}
 	}
 	return false
+}
+
+// normalizeNoProxyList is a comma-separated no_proxy list with every entry normalized
+// (normalizeNoProxyPattern). A list whose entries are all in that form already is
+// returned as is, without allocating. O(len(noProxy)).
+func normalizeNoProxyList(noProxy string) string {
+	changed := false
+	for rest := noProxy; rest != "" && !changed; {
+		var pattern string
+		pattern, rest, _ = strings.Cut(rest, ",")
+		pattern = strings.TrimSpace(pattern)
+		changed = normalizeNoProxyPattern(pattern) != pattern
+	}
+	if !changed {
+		return noProxy
+	}
+	var b strings.Builder
+	for rest := noProxy; rest != ""; {
+		var pattern string
+		pattern, rest, _ = strings.Cut(rest, ",")
+		if pattern = strings.TrimSpace(pattern); pattern == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(normalizeNoProxyPattern(pattern))
+	}
+	return b.String()
+}
+
+// installedProxyConfig is the copy of config a factory keeps: config with its no_proxy
+// list normalized once, so a request's route pick never normalizes the entries. nil
+// stays nil; config is not modified.
+func installedProxyConfig(config *GlobalProxyConfig) *GlobalProxyConfig {
+	if config == nil {
+		return nil
+	}
+	installed := *config
+	installed.noProxyNormalized = normalizeNoProxyList(config.NoProxy)
+	installed.noProxyReady = true
+	return &installed
+}
+
+// normalizedNoProxy is c's no_proxy list with every entry normalized: the one computed
+// when the factory installed c, or computed now for a config that did not come from a
+// factory.
+func (c *GlobalProxyConfig) normalizedNoProxy() string {
+	if c.noProxyReady {
+		return c.noProxyNormalized
+	}
+	return normalizeNoProxyList(c.NoProxy)
+}
+
+// normalizeRouteHost is host in the one form every route decision compares: the ASCII
+// form of an internationalized name (IDNA lookup, as net/http converts a host before it
+// dials), lower case, without a trailing root dot (removed after the conversion). So the route picked from a request URL and
+// the route a dialer picks from the address net/http dials agree, whichever spelling the
+// URL or a no_proxy entry uses. A host already in that form is returned as is, without
+// allocating. O(len(host)).
+func normalizeRouteHost(host string) string {
+	canonical := true
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c >= utf8.RuneSelf || ('A' <= c && c <= 'Z') {
+			canonical = false
+			break
+		}
+	}
+	if canonical && !strings.HasSuffix(host, ".") {
+		return host
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+				host = ascii
+			}
+			break
+		}
+	}
+	// The root dot is removed after the conversion, which maps a Unicode full stop
+	// ("localhost。") to ".".
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+// normalizeNoProxyPattern is a no_proxy entry in the form normalizeRouteHost gives a
+// host: its name part normalized the same way, its "*." or "." prefix kept. An entry
+// already in that form is returned as is, without allocating.
+func normalizeNoProxyPattern(pattern string) string {
+	prefix := 0
+	switch {
+	case pattern == "*":
+		return pattern
+	case strings.HasPrefix(pattern, "*."):
+		prefix = 2
+	case strings.HasPrefix(pattern, "."):
+		prefix = 1
+	}
+	name := normalizeRouteHost(pattern[prefix:])
+	if name == pattern[prefix:] {
+		return pattern
+	}
+	return pattern[:prefix] + name
 }
 
 // DialAddrHost extracts the host from a dial target for no_proxy matching.
@@ -885,22 +1063,23 @@ func (f *HTTPClientFactory) createHTTPClient(key httpClientKey) *http.Client {
 		TLSNextProto: make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 	}
 
-	// TLS to targets: the caller's settings (HTTPClientWithTLS), always verified,
-	// with the proxy's CA added to the roots (a TLS-inspecting proxy re-signs targets
-	// with it). skip_tls_verify covers only the https:// proxy's own certificate.
+	// TLS to targets: the caller's settings (HTTPClientWithTLS), always verified.
+	// skip_tls_verify covers only the https:// proxy's own certificate. The proxy's CA
+	// is added to the roots only on the side of the client that reaches targets through
+	// the proxy (a TLS-inspecting proxy re-signs targets with it); see splitByRoute.
 	if key.tls != nil {
 		transport.TLSClientConfig = key.tls.Clone()
 	}
-	if f.proxyConfig != nil {
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		}
-		if f.proxyRoots != nil {
-			transport.TLSClientConfig.RootCAs = f.proxyRootsWith(transport.TLSClientConfig.RootCAs)
-		}
+	if f.proxyConfig != nil && transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
+	var directTLS *tls.Config // the target TLS without the proxy CA, for the direct side
 
 	proxyURL := f.proxyURLForPurpose(key.purpose)
+	if proxyURL != nil && f.proxyRoots != nil {
+		directTLS = transport.TLSClientConfig.Clone()
+		transport.TLSClientConfig.RootCAs = f.proxyRootsWith(transport.TLSClientConfig.RootCAs)
+	}
 	// net/http uses TLSClientConfig for the hop to an https:// proxy as well as for the
 	// target, so an https:// proxy is dialed here instead (DialViaProxyTLS with the hop's
 	// own TLS config) and the transport sees a ready tunnel.
@@ -914,6 +1093,7 @@ func (f *HTTPClientFactory) createHTTPClient(key httpClientKey) *http.Client {
 	if policy := key.policy; policy != nil {
 		directDial = policy.dial
 	}
+	plainDial := directDial
 	if tunnelHTTPS {
 		transport.DialContext = f.httpsProxyDial(proxyURL, directDial)
 	}
@@ -945,11 +1125,61 @@ func (f *HTTPClientFactory) createHTTPClient(key httpClientKey) *http.Client {
 			transport.DialContext = policyProxyDial(policy, proxyURL, f.proxyConfig, f.proxyConfig.proxyTLS(f.proxyRoots))
 		}
 	}
+	if directTLS != nil {
+		roundTripper = splitByRoute(transport, directTLS, plainDial, f.proxyConfig)
+	}
 
 	return &http.Client{
 		Transport: roundTripper,
 		Timeout:   timeout,
 	}
+}
+
+// routeSplitTransport sends each request on the transport of its route: proxied, whose
+// target roots include the proxy's CA, or direct, whose do not. The route is the one the
+// proxied transport's own Proxy func and dialer take (connectDirect), so a request that
+// connects directly is never verified against the proxy CA, redirects included, since
+// each hop is its own RoundTrip.
+type routeSplitTransport struct {
+	proxied  *http.Transport
+	direct   *http.Transport
+	proxyCfg *GlobalProxyConfig
+}
+
+// splitByRoute returns a transport that sends direct targets on a copy of proxied that
+// never uses the proxy, dials with dial and verifies with directTLS, and every other
+// target on proxied.
+func splitByRoute(proxied *http.Transport, directTLS *tls.Config, dial func(ctx context.Context, netw, addr string) (net.Conn, error), proxyCfg *GlobalProxyConfig) *routeSplitTransport {
+	direct := proxied.Clone()
+	direct.Proxy = nil
+	direct.ProxyConnectHeader = nil
+	direct.DialContext = dial
+	direct.TLSClientConfig = directTLS
+	return &routeSplitTransport{proxied: proxied, direct: direct, proxyCfg: proxyCfg}
+}
+
+// RoundTrip implements http.RoundTripper on the transport of the request's route.
+func (t *routeSplitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.transportFor(req).RoundTrip(req)
+}
+
+// transportFor picks the request's route: direct for a no_proxy, local or metadata
+// host, proxied otherwise. O(len(no_proxy)) per request, no allocation.
+func (t *routeSplitTransport) transportFor(req *http.Request) *http.Transport {
+	host := req.URL.Hostname()
+	if host == "" {
+		host = req.URL.Host
+	}
+	if connectDirect(host, t.proxyCfg) {
+		return t.direct
+	}
+	return t.proxied
+}
+
+// CloseIdleConnections closes the idle connections of both sides.
+func (t *routeSplitTransport) CloseIdleConnections() {
+	t.proxied.CloseIdleConnections()
+	t.direct.CloseIdleConnections()
 }
 
 // policyProxyDial is the dialer for a policy transport behind a proxy. no_proxy, local
@@ -1101,9 +1331,16 @@ func proxyRootPool(cfg *GlobalProxyConfig, logger schemas.Logger) *x509.CertPool
 }
 
 // connectDirect reports whether a request for host skips the proxy: a no_proxy match,
-// or a local or instance-metadata target.
+// or a local or instance-metadata target. host is normalized once (normalizeRouteHost)
+// and that one value is checked against both, so the route picked from a request URL
+// and the one a dialer picks from the address net/http dials agree. No allocation for
+// a host already in that form and a config installed by a factory.
 func connectDirect(host string, proxyCfg *GlobalProxyConfig) bool {
-	return MatchesNoProxy(host, proxyCfg.NoProxy) || IsLocalOrMetadataHost(host)
+	host = normalizeRouteHost(host)
+	if noProxy := proxyCfg.normalizedNoProxy(); noProxy != "" && matchesNormalizedNoProxy(host, noProxy) {
+		return true
+	}
+	return IsLocalOrMetadataHost(host)
 }
 
 // IsLocalOrMetadataHost reports whether host is loopback, link-local, or a named
@@ -1116,6 +1353,11 @@ func IsLocalOrMetadataHost(host string) bool {
 	case "localhost", "metadata.google.internal", "metadata":
 		return true
 	}
+	// A hostname is not parsed as an IP: a failed parse allocates its error, and
+	// this runs on every request's route pick.
+	if !mayBeIPLiteral(host) {
+		return false
+	}
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return false
@@ -1123,8 +1365,23 @@ func IsLocalOrMetadataHost(host string) bool {
 	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || IsMetadataEndpoint(ip)
 }
 
-// proxyDialAddr mirrors the host:port net/http dials for a proxy URL, defaulting the
-// port by scheme when the URL leaves it out.
+// mayBeIPLiteral reports whether host could be an IP address literal: an IPv6
+// form (it holds a colon) or only digits and dots. Any other host is a name.
+// O(len(host)), no allocation.
+func mayBeIPLiteral(host string) bool {
+	if strings.IndexByte(host, ':') >= 0 {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c != '.' && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return host != ""
+}
+
+// proxyDialAddr mirrors the host:port net/http dials for a proxy URL: the host in its
+// ASCII form (asciiHost), and the port by scheme when the URL leaves it out.
 func proxyDialAddr(proxyURL *url.URL) string {
 	port := proxyURL.Port()
 	if port == "" {
@@ -1137,7 +1394,47 @@ func proxyDialAddr(proxyURL *url.URL) string {
 			port = "80"
 		}
 	}
-	return net.JoinHostPort(proxyURL.Hostname(), port)
+	return net.JoinHostPort(asciiHost(proxyURL.Hostname()), port)
+}
+
+// isASCII reports whether b holds only ASCII bytes. O(len(b)), no allocation.
+func isASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiDialAddr is a dial address host:port, or a bare host, with its host in the form
+// net/http dials it (asciiHost). An address whose host is already ASCII is returned as
+// is, without allocating.
+func asciiDialAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return asciiHost(addr)
+	}
+	ascii := asciiHost(host)
+	if ascii == host {
+		return addr
+	}
+	return net.JoinHostPort(ascii, port)
+}
+
+// asciiHost is host in the form net/http dials it: an internationalized name converted
+// with the IDNA lookup profile, any other host as is (and as is when the conversion
+// fails). No allocation for an ASCII host.
+func asciiHost(host string) string {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+				return ascii
+			}
+			return host
+		}
+	}
+	return host
 }
 
 // GRPCDialer returns a context dialer for gRPC clients (grpc.WithContextDialer) that
@@ -1157,6 +1454,7 @@ func (f *HTTPClientFactory) GRPCDialer(purpose ClientPurpose) func(ctx context.C
 		roots := f.proxyRoots
 		f.mu.RUnlock()
 
+		addr = asciiDialAddr(addr)
 		if proxyURL == nil || connectDirect(DialAddrHost(addr), proxyCfg) {
 			return (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", addr)
 		}
@@ -1270,18 +1568,34 @@ func httpsProxyHopConfig(proxyURL *url.URL, proxyTLS *tls.Config) *tls.Config {
 // TLS to the proxy, reaching the proxy with the transport's own DialContext so its dial
 // policy still applies to the proxy address. net/http then speaks TLS to the target over
 // that tunnel with TLSClientConfig, as it would after its own CONNECT. The proxy picked
-// for each target host:port is kept until a later request picks another.
+// for each target host:port is kept until a later request picks another. A dial for an
+// address no request routed through an https:// proxy is a direct one.
 func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
+	dialHTTPSProxyWithHopTLS(transport, hopTLS, false)
+}
+
+// dialHTTPSProxyWithHopTLS is DialHTTPSProxyWithHopTLS. With proxiedOnly, for a
+// transport that must never reach a destination directly (the proxied side of a
+// ProxyAwareTransport), DialContext dials only a tunnel it recorded or the address of
+// a proxy a request was routed to (an http:// or socks5 proxy, which net/http dials
+// itself), and refuses anything else instead of dialing it directly. Tunnels are
+// recorded under the host:port net/http dials (canonicalTargetAddr, the ASCII form of
+// an internationalized host), so the lookup finds them.
+func dialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config, proxiedOnly bool) {
 	proxy := transport.Proxy
 	if proxy == nil {
 		return
 	}
-	var viaHTTPSProxy sync.Map // target host:port -> *url.URL
+	routes := &httpsProxyRoutes{}
+	viaHTTPSProxy, proxyAddrs := &routes.tunnels, &routes.proxies
 	transport.Proxy = func(req *http.Request) (*url.URL, error) {
 		proxyURL, err := proxy(req)
 		addr := canonicalTargetAddr(req.URL)
 		if err != nil || proxyURL == nil || proxyURL.Scheme != "https" {
 			viaHTTPSProxy.Delete(addr)
+			if proxiedOnly && err == nil && proxyURL != nil {
+				proxyAddrs.Store(proxyDialAddr(proxyURL), struct{}{})
+			}
 			return proxyURL, err
 		}
 		viaHTTPSProxy.Store(addr, proxyURL)
@@ -1294,6 +1608,11 @@ func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
 	transport.DialContext = func(ctx context.Context, netw, addr string) (net.Conn, error) {
 		value, ok := viaHTTPSProxy.Load(addr)
 		if !ok {
+			if proxiedOnly {
+				if _, isProxy := proxyAddrs.Load(addr); !isProxy {
+					return nil, errProxiedDialUnidentified
+				}
+			}
 			return direct(ctx, netw, addr)
 		}
 		proxyURL := value.(*url.URL)
@@ -1306,7 +1625,24 @@ func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
 	}
 }
 
-// canonicalTargetAddr is the host:port net/http dials for a direct request to u.
+// httpsProxyRoutes is what one transport's Proxy func records for its DialContext
+// (dialHTTPSProxyWithHopTLS), kept for the transport's life: a handle of that transport,
+// not data. Its keys are host:port values the proxy selector chose (targets routed
+// through an https:// proxy, and the other proxies requests were routed to), so it holds
+// at most one entry per target and per configured proxy.
+type httpsProxyRoutes struct {
+	tunnels sync.Map // target host:port -> *url.URL of the https:// proxy it tunnels through
+	proxies sync.Map // proxied only: host:port of the other proxies requests were routed to
+}
+
+// errProxiedDialUnidentified refuses a dial on a proxied-only transport for an address
+// that is neither a recorded tunnel nor a proxy: dialing it would reach a destination
+// directly.
+var errProxiedDialUnidentified = errors.New("refusing a direct dial on a proxied-only transport: no proxy route recorded for this address")
+
+// canonicalTargetAddr is the host:port net/http dials for a direct request to u: the
+// host in its ASCII form (net/http converts an internationalized host with IDNA before
+// dialing), and the scheme's default port when u names none.
 func canonicalTargetAddr(u *url.URL) string {
 	port := u.Port()
 	if port == "" {
@@ -1315,7 +1651,7 @@ func canonicalTargetAddr(u *url.URL) string {
 			port = "443"
 		}
 	}
-	return net.JoinHostPort(u.Hostname(), port)
+	return net.JoinHostPort(asciiHost(u.Hostname()), port)
 }
 
 // dialHTTPConnect opens a tunnel to addr through an HTTP proxy with CONNECT, reaching the
