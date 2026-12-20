@@ -152,6 +152,41 @@ func (o *Other) Direct() error { return o.Config.ConfigStore.DeleteThing(ctx, id
 	}
 }
 
+// TestManagerNamesReportsUnnamedStepsAndFlags checks a manager method named for no memory step and
+// a FromConfigStore reload are reported, and so is each bool parameter, a named one by name and an
+// unnamed one by position. Reload, Remove and Evict methods, reads and checks, and the methods of
+// an interface not named like a manager are not.
+func TestManagerNamesReportsUnnamedStepsAndFlags(t *testing.T) {
+	handlers := parseSource(t, `package handlers
+type ThingManager interface {
+	ReloadThing(ctx context.Context, id string) error
+	RemoveThing(ctx context.Context, id string) error
+	EvictThingCache(id string)
+	GetThing(id string) any
+	ValidateThing(thing any, enabled bool) error
+	RefreshThing(ctx context.Context, id string, removed bool) error
+	ReloadThingFromConfigStore(ctx context.Context) error
+	OnThingAdded(context.Context, bool) error
+}
+type ThingReader interface{ OnRead() error }
+`)
+	var got []string
+	for _, f := range ManagerNames("handlers", handlers) {
+		got = append(got, f.String())
+	}
+	want := []string{
+		"managerflag\thandlers\tThingManager.OnThingAdded(#1)",
+		"managerflag\thandlers\tThingManager.RefreshThing(removed)",
+		"managerflag\thandlers\tThingManager.ValidateThing(enabled)",
+		"managerverb\thandlers\tThingManager.OnThingAdded",
+		"managerverb\thandlers\tThingManager.RefreshThing",
+		"managerverb\thandlers\tThingManager.ReloadThingFromConfigStore",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("findings =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 // TestConstructorsWithoutErrorReportsAConstructorWithoutAnErrorResult checks an exported
 // New...Handler function is reported unless it returns exactly two results, the last of them error,
 // named or not: one with no result, only an error, or more than two results is reported. An
@@ -182,7 +217,7 @@ func NewJHandler() (a, b *J, err error) { return }
 // error and refuses a missing required dependency, so the server logs a wiring fault at boot and
 // goes on without that handler's routes.
 func TestRepositoryHandlerConstructorsReturnAnError(t *testing.T) {
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", "handlers"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +307,7 @@ func (h *NHandler) eleven() bool { return h.manager == nil }
 // guarantees it, so the check is dead. A dependency absent in some modes is accepted as nil by its
 // constructor, which keeps its check out of this rule.
 func TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency(t *testing.T) {
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", "handlers"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +372,7 @@ func (h *LHandler) use() { (h).store.Get() }
 // TestRepositoryHandlerConstructorsStoreNoUnreadDependency fails on a field a handler constructor
 // fills from one of its parameters that no handler method reads: the parameter and the field go.
 func TestRepositoryHandlerConstructorsStoreNoUnreadDependency(t *testing.T) {
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", "handlers"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,13 +412,14 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 
 // TestRepositoryKeepsHandlersAndManagersApart fails on a handler that refreshes the live store,
 // directly or through a configuration method that does, a manager method that writes the config
-// store and a core package that declares a store interface,
+// store, a manager method named for no memory step or taking a flag (see ManagerNames) and a core
+// package that declares a store interface,
 // when the allowlist does not name it, and on an allowlist entry that no longer names one. A handler
 // does the database work and calls its manager; a manager makes memory follow; a core runtime reads
 // configuration through the account. When a crossing cannot move, or a core store holds state the
 // runtime owns, add it to allowlist.txt with its group and reason.
 func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
-	repo := filepath.Join("..", "..")
+	repo := filepath.Join("..", "..", "..")
 	handlers, server, lib := parseTransport(t, "handlers"), parseTransport(t, "server"), parseTransport(t, "lib")
 	findings := HandlerRefreshes("handlers", handlers)
 	findings = append(findings, HandlerConfigRefreshes("handlers", handlers, LiveStoreRefreshers(lib, "Config"))...)
@@ -393,13 +429,18 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 		t.Fatal(err)
 	}
 	findings = append(findings, coreStores...)
-	unlisted, stale, err := Compare(findings, "allowlist.txt", HandlerRefresh, ManagerWrite, CoreStore)
+	findings = append(findings, ManagerNames("handlers", handlers)...)
+	unlisted, stale, err := Compare(findings, "allowlist.txt", HandlerRefresh, ManagerWrite, CoreStore, ManagerVerb, ManagerFlag)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range unlisted {
 		if f.Kind == CoreStore {
 			t.Errorf("store interface in core: %s; a core runtime reads configuration through the account, so remove it, or allowlist state the runtime owns with its reason", f)
+			continue
+		}
+		if f.Kind == ManagerVerb || f.Kind == ManagerFlag {
+			t.Errorf("manager method named for no memory step, or taking a flag: %s; name it Reload<X>, Remove<X> or Evict<X>, split a flag into a Reload and a Remove, or allowlist an action or an input with its reason", f)
 			continue
 		}
 		t.Errorf("crossing between handler and manager: %s; move the database work into the handler and the memory work into the manager, or allowlist it with its reason", f)
@@ -412,7 +453,7 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 // parseTransport parses the non-test files of one package of the HTTP transport.
 func parseTransport(t *testing.T, dir string) []*ast.File {
 	t.Helper()
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", dir))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", dir))
 	if err != nil {
 		t.Fatal(err)
 	}

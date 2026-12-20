@@ -1727,6 +1727,34 @@ func buildBedrockTokenUsage(usage *schemas.ResponsesResponseUsage) *BedrockToken
 	return out
 }
 
+// isTextlessReasoningItem reports a reasoning item with no text (e.g. Gemini's signature-only item), which opens no Converse block.
+func isTextlessReasoningItem(item *schemas.ResponsesMessage) bool {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning {
+		return false
+	}
+	if r := item.ResponsesReasoning; r != nil {
+		if len(r.Summary) > 0 && r.EncryptedContent != nil && *r.EncryptedContent != "" {
+			return false
+		}
+		for _, s := range r.Summary {
+			if s.Text != "" {
+				return false
+			}
+		}
+	}
+	if item.Content != nil {
+		if item.Content.ContentStr != nil && *item.Content.ContentStr != "" {
+			return false
+		}
+		for _, b := range item.Content.ContentBlocks {
+			if b.Text != nil && *b.Text != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ToBedrockConverseStreamResponse converts a Bifrost Responses stream response to Bedrock streaming format
 // Returns a BedrockStreamEvent that represents the streaming event in Bedrock's format
 func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStreamResponse) (*BedrockStreamEvent, error) {
@@ -1927,6 +1955,9 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		// Item done - emit contentBlockStop. Bedrock terminates every content block
 		// with a contentBlockStop event carrying the block's index; consumers that
 		// assemble the message on block boundaries never finalize a block without it.
+		if bifrostResp.ContentIndex == nil && isTextlessReasoningItem(bifrostResp.Item) {
+			return nil, nil
+		}
 		contentBlockIndex := 0
 		if bifrostResp.ContentIndex != nil {
 			contentBlockIndex = *bifrostResp.ContentIndex
@@ -2533,6 +2564,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	// capModel is the canonical model used only for Anthropic capability gating
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
@@ -2673,7 +2705,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						// Preserve a co-present effort — these models support effort,
 						// and the budget is otherwise dropped.
 						if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
-							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort))
+							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model())))
 						}
 					} else {
 						if tokenBudget < anthropic.MinimumReasoningMaxTokens {
@@ -2761,8 +2793,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
 					} else if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 						if caps.SupportsAdaptiveThinking(anthropic.DefaultSupportsAdaptiveThinking(caps.Model())) {
-							// Opus 4.6+: adaptive thinking + output_config.effort
-							effort := anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort)
+							// Opus 4.6+: adaptive thinking + output_config.effort, snapped onto the model's ladder
+							// (Opus 4.6 has no xhigh) as the Anthropic wire does in stripUnsupportedAnthropicFields.
+							effort := caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model()))
 							thinkingConfig := map[string]any{
 								"type": "adaptive",
 							}
@@ -2919,9 +2952,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				name := *tool.Name
 				toolSpecName := bedrockAliasToolName(ctx, name)
 
-				// Use the tool description if available, otherwise use a generic description
+				// Use the tool description if available, otherwise use a generic description.
+				// Converse rejects an empty one, so "" counts as missing.
 				description := "Function tool"
-				if tool.Description != nil {
+				if tool.Description != nil && *tool.Description != "" {
 					description = *tool.Description
 				}
 

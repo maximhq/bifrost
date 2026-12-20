@@ -338,7 +338,7 @@ func (s *ClickHouseLogStore) CreateIfNotExists(ctx context.Context, entry *Log) 
 		return nil
 	}
 	// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
-	return s.db.WithContext(ctx).Omit("inc_number").Create(entry).Error
+	return s.db.WithContext(ctx).Create(entry).Error
 }
 
 // BatchCreateIfNotExists inserts the log entries whose ids are not already
@@ -379,7 +379,7 @@ func (s *ClickHouseLogStore) BatchCreateIfNotExists(ctx context.Context, entries
 			return nil
 		}
 		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
-		return s.db.WithContext(ctx).Omit("inc_number").Create(&missing).Error
+		return s.db.WithContext(ctx).Create(&missing).Error
 	})
 }
 
@@ -415,6 +415,7 @@ func (s *ClickHouseLogStore) BatchCreateAgentLogsIfNotExists(ctx context.Context
 		if len(missing) == 0 {
 			return nil
 		}
+		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
 		if err := s.db.WithContext(ctx).Create(&missing).Error; err != nil {
 			return err
 		}
@@ -613,7 +614,7 @@ func (s *ClickHouseLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Conte
 			return nil
 		}
 		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
-		return s.db.WithContext(ctx).Omit("inc_number").Create(&missing).Error
+		return s.db.WithContext(ctx).Create(&missing).Error
 	})
 }
 
@@ -664,6 +665,13 @@ func (s *ClickHouseLogStore) idLookupContext(ctx context.Context) context.Contex
 		settings["ignore_data_skipping_indices"] = s.idLookupIgnoredIndexes
 	}
 	return clickhouse.Context(ctx, clickhouse.WithSettings(settings))
+}
+
+// ReadUsageRowsByID overrides the RDB read so its bare `WHERE id IN ?` uses the id bloom filters under FINAL
+// (see idLookupContext). Without them each catch-up that settles processing rows reads every granule of the
+// table, and a catch-up can run while counters are frozen.
+func (s *ClickHouseLogStore) ReadUsageRowsByID(ctx context.Context, table string, ids []string) ([]UsageRow, error) {
+	return s.RDBLogStore.ReadUsageRowsByID(s.idLookupContext(ctx), table, ids)
 }
 
 // FindByID overrides the RDB lookup. A bare `WHERE id = ?` cannot use the
@@ -2033,6 +2041,7 @@ func (s *ClickHouseLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context
 		if len(missing) == 0 {
 			return nil
 		}
+		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
 		if err := s.db.WithContext(ctx).Create(&missing).Error; err != nil {
 			return err
 		}
