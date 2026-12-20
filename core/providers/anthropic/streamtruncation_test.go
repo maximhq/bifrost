@@ -1601,3 +1601,84 @@ func TestAnthropicStreamEntryPointsReturnASmallErrorBodyParsed(t *testing.T) {
 		check(t, bifrostErr)
 	})
 }
+
+// warnCaptureLogger is a logger that keeps the text of every warning it is given.
+type warnCaptureLogger struct {
+	truncationTestLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+// Warn keeps the formatted warning.
+func (l *warnCaptureLogger) Warn(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, fmt.Sprintf(msg, args...))
+}
+
+// TestAnthropicStreamEventThatFailsToParseIsReportedWithoutItsPayload: on the chat
+// and Responses streams, an event whose data is not JSON is skipped with a warning
+// that names the parse failure by kind and length only, and neither that warning nor
+// any error chunk the caller receives quotes the event; the stream goes on to its
+// next event.
+func TestAnthropicStreamEventThatFailsToParseIsReportedWithoutItsPayload(t *testing.T) {
+	const marker = "malformed-payload-marker"
+	malformed := "event: content_block_delta\n" + `data: {"type": "content_block_delta", ` + marker + " not json\n\n"
+	body := anthropicMessageStart + malformed + anthropicTextDelta + anthropicMessageStop
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
+	cases := map[string]func(p *AnthropicProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError){
+		"chat": func(p *AnthropicProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			return p.ChatCompletionStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), truncationPassthroughPostHook, nil, key, truncationChatRequest())
+		},
+		"responses": func(p *AnthropicProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			return p.ResponsesStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), truncationPassthroughPostHook, nil, key, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-repro",
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				}},
+			})
+		},
+	}
+	for name, open := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := anthropicSSEServer(t, body, false)
+			defer server.Close()
+			logger := &warnCaptureLogger{}
+			provider := NewAnthropicProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL}}, logger)
+			stream, bifrostErr := open(provider)
+			if bifrostErr != nil {
+				t.Fatalf("stream setup failed: %v", bifrostErr)
+			}
+			chunks := collectTruncationChunks(t, stream)
+			delivered := chunksContainContent(chunks, anthropicPartialText)
+			for _, c := range chunks {
+				if c.BifrostError != nil {
+					wire, _ := json.Marshal(c.BifrostError)
+					if strings.Contains(string(wire), marker) {
+						t.Errorf("an error chunk quotes the event: %s", wire)
+					}
+				}
+				if r := c.BifrostResponsesStreamResponse; r != nil && r.Delta != nil && *r.Delta == anthropicPartialText {
+					delivered = true
+				}
+			}
+			if !delivered {
+				t.Error("the event after the one that failed to parse was not delivered")
+			}
+			logger.mu.Lock()
+			defer logger.mu.Unlock()
+			parseWarned := false
+			for _, w := range logger.warns {
+				if strings.Contains(w, marker) {
+					t.Errorf("a warning quotes the event: %s", w)
+				}
+				parseWarned = parseWarned || strings.Contains(w, "failed to parse a provider payload")
+			}
+			if !parseWarned {
+				t.Errorf("no warning named the parse failure; warnings: %q", logger.warns)
+			}
+		})
+	}
+}

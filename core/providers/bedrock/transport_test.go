@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2553,6 +2555,123 @@ func BenchmarkHoldConverseEvent(b *testing.B) {
 			for b.Loop() {
 				if isTextBlockEvent(&ev, blocks) {
 					holdConverseEventSink = holdConverseEvent(&ev, payload, sendRaw, true)
+				}
+			}
+		})
+	}
+}
+
+// captureLogger keeps every formatted log line, at every level.
+type captureLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+// record formats one log line and keeps it.
+func (l *captureLogger) record(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(msg, args...))
+}
+
+// Debug keeps a debug line.
+func (l *captureLogger) Debug(msg string, args ...any) { l.record(msg, args...) }
+
+// Info keeps an info line.
+func (l *captureLogger) Info(msg string, args ...any) { l.record(msg, args...) }
+
+// Warn keeps a warning line.
+func (l *captureLogger) Warn(msg string, args ...any) { l.record(msg, args...) }
+
+// Error keeps an error line.
+func (l *captureLogger) Error(msg string, args ...any) { l.record(msg, args...) }
+
+// Fatal keeps a fatal line.
+func (l *captureLogger) Fatal(msg string, args ...any) { l.record(msg, args...) }
+
+// SetLevel does nothing: every level is kept.
+func (l *captureLogger) SetLevel(schemas.LogLevel) {}
+
+// SetOutputType does nothing.
+func (l *captureLogger) SetOutputType(schemas.LoggerOutputType) {}
+
+// LogHTTPRequest returns a builder that records nothing.
+func (l *captureLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
+	return schemas.NoopLogEvent
+}
+
+// joined returns every kept line.
+func (l *captureLogger) joined() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+// TestBedrockStreamsNeverLogAMalformedEventPayload: an event whose payload is
+// not valid JSON ends the stream with an error, and no log line carries the
+// payload, on text completion, chat and responses streams.
+func TestBedrockStreamsNeverLogAMalformedEventPayload(t *testing.T) {
+	const marker = "zq91x"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		w.WriteHeader(http.StatusOK)
+		writeEventStreamEvent(t, w, "chunk", []byte(`{"bytes": `+marker+` not json`))
+	}))
+	defer ts.Close()
+
+	var mu sync.Mutex
+	var hookErrs []*schemas.BifrostError
+	capture := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if err != nil {
+			mu.Lock()
+			hookErrs = append(hookErrs, err)
+			mu.Unlock()
+		}
+		return result, err
+	}
+	for name, open := range map[string]func(p *BedrockProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError){
+		"text completion": func(p *BedrockProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			return p.TextCompletionStream(testBedrockCtx(), capture, nil, testBedrockKey(), testTextCompletionRequest())
+		},
+		"chat": func(p *BedrockProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			req := testChatRequest()
+			req.Model = testConverseStreamModel
+			return p.ChatCompletionStream(testBedrockCtx(), capture, nil, testBedrockKey(), req)
+		},
+		"responses": func(p *BedrockProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			req := testResponsesRequest()
+			req.Model = testConverseStreamModel
+			return p.ResponsesStream(testBedrockCtx(), capture, nil, testBedrockKey(), req)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			hookErrs = nil
+			mu.Unlock()
+			provider := newTestProviderWithServer(t, ts)
+			logs := &captureLogger{}
+			provider.logger = logs
+			stream, bifrostErr := open(provider)
+			require.Nil(t, bifrostErr)
+			var terminal *schemas.BifrostError
+			for chunk := range stream {
+				if chunk.BifrostError != nil {
+					terminal = chunk.BifrostError
+				}
+			}
+			require.NotNil(t, terminal, "a malformed event ends the stream with an error")
+			require.NotContains(t, logs.joined(), marker, "a log line carries the event payload")
+			require.Contains(t, terminal.Error.Message, "failed to parse a provider payload", "the terminal error describes the failure")
+			require.NotContains(t, terminal.Error.Message, marker, "the caller's error carries the event payload")
+			require.NotNil(t, terminal.Error.Error)
+			require.NotContains(t, terminal.Error.Error.Error(), marker, "the caller's wrapped error carries the event payload")
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, hookErrs, "the post-hooks see the error")
+			for _, hookErr := range hookErrs {
+				require.NotContains(t, hookErr.Error.Message, marker, "the post-hooks receive the event payload")
+				if hookErr.Error.Error != nil {
+					require.NotContains(t, hookErr.Error.Error.Error(), marker, "the post-hooks receive the event payload")
 				}
 			}
 		})

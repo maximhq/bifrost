@@ -227,3 +227,46 @@ func TestAnthropicHTTPErrorPreservesUpstreamErrorCode(t *testing.T) {
 		}
 	}
 }
+
+// batchResultsUpstream serves a completed batch whose result file holds one
+// good line and one malformed line carrying marker, logging every path it is asked for.
+func batchResultsUpstream(t *testing.T, marker string) *httptest.Server {
+	t.Helper()
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/content") || strings.HasSuffix(r.URL.Path, "/results"):
+			_, _ = w.Write([]byte(`{"id":"r1","custom_id":"a","response":{"status_code":200,"body":{}},"result":{"type":"succeeded"}}` + "\n" + `{"custom_id": ` + marker + ` not json` + "\n"))
+		case strings.Contains(r.URL.Path, "/batches/"):
+			_, _ = w.Write([]byte(`{"id":"b1","object":"batch","type":"message_batch","endpoint":"/v1/chat/completions","status":"completed","processing_status":"ended","output_file_id":"file-1","results_url":"` + server.URL + `/v1/messages/batches/b1/results","request_counts":{"total":2,"completed":2,"failed":0}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// requireParseErrorsNameNoPayload checks that a batch results response reports
+// the malformed line as a parse error whose message holds no part of it.
+func requireParseErrorsNameNoPayload(t *testing.T, resp *schemas.BifrostBatchResultsResponse, bifrostErr *schemas.BifrostError, marker string) {
+	t.Helper()
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, resp)
+	require.NotEmpty(t, resp.ExtraFields.ParseErrors, "the malformed line is reported")
+	for _, parseErr := range resp.ExtraFields.ParseErrors {
+		require.NotContains(t, parseErr.Message, marker, "the parse error returned to the caller and the post-hooks quotes the line")
+		require.Contains(t, parseErr.Message, "failed to parse a provider payload")
+	}
+}
+
+// TestAnthropicBatchResultsParseErrorsNameNoPayload: a malformed result line is
+// reported by its kind and length, never quoted.
+func TestAnthropicBatchResultsParseErrorsNameNoPayload(t *testing.T) {
+	const marker = "batch-marker-72"
+	server := batchResultsUpstream(t, marker)
+	provider := anthropic.NewAnthropicProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true}}, bifrost.NewNoOpLogger())
+	resp, bifrostErr := provider.BatchResults(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), []schemas.Key{{Value: *schemas.NewSecretVar("sk-ant-test")}}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Anthropic, BatchID: "b1"})
+	requireParseErrorsNameNoPayload(t, resp, bifrostErr, marker)
+}

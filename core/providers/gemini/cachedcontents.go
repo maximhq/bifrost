@@ -250,7 +250,7 @@ func (provider *GeminiProvider) CachedContentCreate(ctx *schemas.BifrostContext,
 
 	var geminiResp geminiCachedContent
 	if err := sonic.Unmarshal(respBody, &geminiResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(respBody))
 	}
 
 	return &schemas.BifrostCachedContentCreateResponse{
@@ -312,7 +312,7 @@ func (provider *GeminiProvider) cachedContentListByKey(ctx *schemas.BifrostConte
 
 	var geminiList geminiCachedContentList
 	if err := sonic.Unmarshal(respBody, &geminiList); err != nil {
-		return nil, latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, latency, providerUtils.NewPayloadUnmarshalError(err, len(respBody))
 	}
 
 	bifrostObjects := make([]schemas.CachedContentObject, 0, len(geminiList.CachedContents))
@@ -382,7 +382,7 @@ func (provider *GeminiProvider) cachedContentRetrieveByKey(ctx *schemas.BifrostC
 
 	var geminiResp geminiCachedContent
 	if err := sonic.Unmarshal(respBody, &geminiResp); err != nil {
-		return nil, latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, latency, providerUtils.NewPayloadUnmarshalError(err, len(respBody))
 	}
 
 	return &schemas.BifrostCachedContentRetrieveResponse{
@@ -483,7 +483,7 @@ func (provider *GeminiProvider) cachedContentUpdateByKey(ctx *schemas.BifrostCon
 
 	var geminiResp geminiCachedContent
 	if err := sonic.Unmarshal(respBody, &geminiResp); err != nil {
-		return nil, latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, latency, providerUtils.NewPayloadUnmarshalError(err, len(respBody))
 	}
 
 	return &schemas.BifrostCachedContentUpdateResponse{

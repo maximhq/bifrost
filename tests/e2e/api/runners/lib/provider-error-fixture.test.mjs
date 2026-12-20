@@ -9,8 +9,8 @@ import { fileURLToPath } from "node:url";
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "..", "provider-error-fixture.mjs");
 
 // startFixture boots the fixture on a random port and resolves once it listens. The returned post
-// sends one chat completion and, when the fixture does not answer, fails with what it printed on its
-// way out.
+// sends one request (a chat completion unless path and method say otherwise; a GET sends no body)
+// and, when the fixture does not answer, fails with what it printed on its way out.
 async function startFixture(t) {
   const port = 20000 + Math.floor(Math.random() * 20000);
   const child = spawn(process.execPath, [FIXTURE], {
@@ -27,12 +27,12 @@ async function startFixture(t) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
-  const post = async (body, path = "/v1/chat/completions", headers = {}) => {
+  const post = async (body, path = "/v1/chat/completions", headers = {}, method = "POST") => {
     try {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
-        method: "POST",
+        method,
         headers: { "Content-Type": "application/json", ...headers },
-        body: JSON.stringify(body),
+        body: method === "GET" ? undefined : JSON.stringify(body),
       });
     } catch (err) {
       assert.fail(`the fixture stopped answering (${err.cause?.code || err.message}): ${output}`);
@@ -52,6 +52,32 @@ test("a model that is not a string is an unknown model and the fixture keeps ser
   }
   const ok = await post({ model: "upstream-ok", messages: [{ role: "user", content: "hi" }] });
   assert.equal(ok.status, 200, "a valid request after the malformed ones");
+});
+
+// upstream-malformed-json answers with a body that is not JSON, streamed or not, and the fixture keeps serving.
+test("upstream-malformed-json answers its body on a streamed request and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const body = '{"id": "chatcmpl-x", malformed-payload-marker not json';
+  const streamed = await post({ model: "upstream-malformed-json", stream: true, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(streamed.status, 200);
+  assert.equal(await streamed.text(), body);
+  const unary = await post({ model: "upstream-malformed-json", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(unary.status, 200);
+  assert.equal(await unary.text(), body);
+  const ok = await post({ model: "upstream-ok", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(ok.status, 200, "a valid request after the streamed malformed one");
+});
+
+// The Anthropic batch msgbatch_malformed_line has one result line and one line that is not JSON.
+test("the malformed-line batch results answer one result line and one line that is not JSON", async (t) => {
+  const post = await startFixture(t);
+  const res = await post(undefined, "/v1/messages/batches/msgbatch_malformed_line/results", {}, "GET");
+  assert.equal(res.status, 200);
+  const lines = (await res.text()).split("\n");
+  assert.equal(lines.length, 3, "two lines and a final newline");
+  assert.equal(JSON.parse(lines[0]).custom_id, "r1");
+  assert.equal(lines[1], '{"custom_id": "r2", malformed-line-marker not json');
+  assert.equal(lines[2], "");
 });
 
 test("filtered Live create checks accounting events and unchanged command permissions", async (t) => {

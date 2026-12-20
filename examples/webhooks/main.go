@@ -197,7 +197,9 @@ func checkRequiredHeaders(h http.Header, required map[string]string) error {
 // "=" but not ",".
 func parseRequiredHeaders(s string) (map[string]string, error) {
 	required := map[string]string{}
+	entry := 0
 	for pair := range strings.SplitSeq(s, ",") {
+		entry++
 		pair = strings.TrimSpace(pair)
 		if pair == "" {
 			continue
@@ -205,7 +207,8 @@ func parseRequiredHeaders(s string) (map[string]string, error) {
 		name, value, ok := strings.Cut(pair, "=")
 		name = strings.TrimSpace(name)
 		if !ok || name == "" {
-			return nil, fmt.Errorf("malformed pair %q: want Name=Value", pair)
+			// The entry may hold a credential, so the error names its position only.
+			return nil, fmt.Errorf("malformed entry %d in REQUIRED_HEADERS: want Name=Value", entry)
 		}
 		required[name] = value
 	}

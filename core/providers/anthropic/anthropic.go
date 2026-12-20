@@ -1271,7 +1271,7 @@ func HandleAnthropicChatCompletionStreaming(
 			umErr := sonic.Unmarshal([]byte(eventData), &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse message_start event: %v", umErr)
+				logger.Warn("Failed to parse message_start event: %v", providerUtils.PayloadParseError(umErr, len(eventData)))
 				continue
 			}
 			if event.Type == AnthropicStreamEventTypeMessageStart && event.Message != nil && event.Message.ID != "" {
@@ -1959,7 +1959,7 @@ func HandleAnthropicResponsesStream(
 			umErr := sonic.Unmarshal([]byte(eventData), &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse message_start event: %v", umErr)
+				logger.Warn("Failed to parse message_start event: %v", providerUtils.PayloadParseError(umErr, len(eventData)))
 				continue
 			}
 			if event.Message != nil && modelName == "" {
@@ -2662,8 +2662,10 @@ func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, key
 		parseResult := providerUtils.ParseJSONL(body, func(line []byte) error {
 			var anthropicResult AnthropicBatchResultItem
 			if err := sonic.Unmarshal(line, &anthropicResult); err != nil {
-				provider.logger.Warn("failed to parse batch result line: %v", err)
-				return err
+				// The parser's text quotes the line; the logged and returned error carry only its kind and length.
+				parseErr := providerUtils.PayloadParseError(err, len(line))
+				provider.logger.Warn("failed to parse batch result line: %v", parseErr)
+				return parseErr
 			}
 
 			// Convert to Bifrost format

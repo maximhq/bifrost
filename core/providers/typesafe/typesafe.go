@@ -201,7 +201,7 @@ func (provider *TypesafeProvider) fetchNativeCatalog(ctx *schemas.BifrostContext
 	}
 	var listing TypesafeNativeListModelsResponse
 	if err := sonic.Unmarshal(body, &listing); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 	return listing.Models, nil
 }

@@ -267,12 +267,18 @@ func (s *Suggester) Suggest(ctx context.Context, cl *Cluster) (Suggestion, error
 		base.Nearest, base.NearestSim = s.live[i], sim
 	}
 	messages := buildPrompt(s.opts.Instructions, reps, cl.Weight)
+	// shown is every request whose text the model has seen: the representatives,
+	// then each member a coverage retry quotes, added when that retry is sent. A
+	// phrase pasted from any of them is refused, on every attempt, in the winning
+	// attempt's phrases and in the fallback.
+	shown := reps
 	if base.Template != "" {
 		messages[1].Content += "\n" + templateNote(base.Template)
 	}
 
+	const attempts = 2
 	var best *Suggestion
-	for attempt := 1; attempt <= 2; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
 		raw, err := s.llm.CompleteJSON(ctx, messages)
 		if err != nil {
 			return Suggestion{}, err
@@ -291,7 +297,7 @@ func (s *Suggester) Suggest(ctx context.Context, cl *Cluster) (Suggestion, error
 		cand.Attempts = attempt
 		cand.coherent = v.Coherent
 		kept, leaked := filterLeaks(v.Phrases)
-		kept, leaked = withoutPasted(kept, leaked, base.Template, reps)
+		kept, leaked = withoutPasted(kept, leaked, base.Template, shown, len(reps))
 		cand.Leaked = leaked
 		if !v.Coherent {
 			if best == nil || !best.coherent {
@@ -315,6 +321,10 @@ func (s *Suggester) Suggest(ctx context.Context, cl *Cluster) (Suggestion, error
 			// says this, so another attempt would only say it again.
 			break
 		}
+		if attempt == attempts {
+			// No attempt follows, so no feedback is written: the model never sees it.
+			break
+		}
 		messages = append(messages, Message{Role: "assistant", Content: raw})
 		if len(cand.Phrases) == 0 && len(leaked) > 0 {
 			messages = append(messages, Message{Role: "user", Content: leakFeedback(leaked)})
@@ -324,14 +334,24 @@ func (s *Suggester) Suggest(ctx context.Context, cl *Cluster) (Suggestion, error
 				return Suggestion{}, err
 			}
 			messages = append(messages, Message{Role: "user", Content: coverageFeedback(cand.Coverage, missed)})
+			// A full slice expression, so appending never writes into reps' backing array.
+			shown = append(shown[:len(shown):len(shown)], missed...)
+			// The current winner was checked before these requests were shown; checked
+			// again now, the next attempt is compared with what it would really keep.
+			s.dropPasted(best, shown, len(reps))
 		}
 	}
 
 	sg := *best
+	if len(shown) > len(reps) {
+		// The winner may be an earlier attempt, whose phrases were checked before the
+		// retry showed more requests.
+		s.dropPasted(&sg, shown, len(reps))
+	}
 	if sg.coherent && len(sg.Phrases) == 0 && len(sg.Leaked) > 0 {
 		var cleaned []string
 		for _, p := range sg.Leaked {
-			if c := sanitize(p); c != "" && !leaks(c) && !pastedFrom(c, sg.Template, reps) {
+			if c := sanitize(p); c != "" && !leaks(c) && !pastedFromShown(c, sg.Template, shown, len(reps)) {
 				cleaned = append(cleaned, c)
 			}
 		}
@@ -357,6 +377,33 @@ func (s *Suggester) Suggest(ctx context.Context, cl *Cluster) (Suggestion, error
 		sg.Category = CategoryTemplate
 	}
 	return sg, nil
+}
+
+// dropPasted moves the phrases of sg that copy one request's own material (see
+// pastedFromShown; the first reps members of shown are the representatives) to
+// Leaked, drops their vectors and recomputes coverage. It
+// copies before appending, so a slice sg shares with another candidate is not
+// written. O(phrases * shown) word scans.
+func (s *Suggester) dropPasted(sg *Suggestion, shown []Member, reps int) {
+	var phrases []string
+	var vectors [][]float32
+	dropped := false
+	for i, p := range sg.Phrases {
+		if pastedFromShown(p, sg.Template, shown, reps) {
+			sg.Leaked = append(sg.Leaked[:len(sg.Leaked):len(sg.Leaked)], p)
+			dropped = true
+			continue
+		}
+		phrases = append(phrases, p)
+		if i < len(sg.vectors) {
+			vectors = append(vectors, sg.vectors[i])
+		}
+	}
+	if !dropped {
+		return
+	}
+	sg.Phrases, sg.vectors = phrases, vectors
+	sg.Coverage = s.coverage(sg.Cluster, sg.vectors)
 }
 
 // withTexts fills in the text of members clustered without it, through

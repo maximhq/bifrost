@@ -1076,7 +1076,7 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 					}
 					if err != nil {
 						// If it's not valid JSON, log and skip
-						provider.logger.Warn("failed to parse speech stream response: %v", err)
+						provider.logger.Warn("failed to parse speech stream response: %v", providerUtils.PayloadParseError(err, len(audioData)))
 						continue
 					}
 
@@ -2864,8 +2864,10 @@ func (provider *AzureProvider) BatchResults(ctx *schemas.BifrostContext, keys []
 	parseResult := providerUtils.ParseJSONL(content, func(line []byte) error {
 		var resultItem schemas.BatchResultItem
 		if err := sonic.Unmarshal(line, &resultItem); err != nil {
-			provider.logger.Warn("failed to parse batch result line: %v", err)
-			return err
+			// The parser's text quotes the line; the logged and returned error carry only its kind and length.
+			parseErr := providerUtils.PayloadParseError(err, len(line))
+			provider.logger.Warn("failed to parse batch result line: %v", parseErr)
+			return parseErr
 		}
 		results = append(results, resultItem)
 		return nil
