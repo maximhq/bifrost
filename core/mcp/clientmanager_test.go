@@ -2220,6 +2220,54 @@ func TestBuildTLSHTTPClientRequirePublicTargetReachesPrivateProxy(t *testing.T) 
 	require.Contains(t, err.Error(), "blocked connection to non-public address")
 }
 
+// TestBuildTLSHTTPClientKeepsItsProxyDecisionAcrossAReload: a flagged MCP
+// client routed through the global proxy keeps that decision for the whole
+// request. When the proxy is turned off after the route is picked, the proxied
+// side and its destination check answer from the same settings read, so the
+// request still reaches the proxy and is never dialed directly with the proxied
+// side's dial policy. With no reload the same request reaches the proxy.
+func TestBuildTLSHTTPClientKeepsItsProxyDecisionAcrossAReload(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Served-By", "proxy")
+	}))
+	defer proxy.Close()
+	cfg := &network.GlobalProxyConfig{Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: proxy.URL, EnableForAPI: true}
+	factory := network.NewHTTPClientFactory(cfg, &MockLogger{})
+	previous := network.DefaultHTTPClientFactory()
+	network.SetDefaultHTTPClientFactory(factory)
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(previous) })
+
+	build := func(proxyFunc func(*http.Request) (*url.URL, error)) *http.Client {
+		httpClient, err := (&MCPManager{logger: &MockLogger{}}).buildTLSHTTPClientWithProxyAndResolver(
+			&schemas.MCPClientConfig{Name: "unauthenticated", RequirePublicTarget: true},
+			proxyFunc,
+			stubResolver{ips: []net.IP{net.ParseIP("93.184.216.34")}},
+		)
+		require.NoError(t, err)
+		return httpClient
+	}
+	live := network.DefaultProxyFunc(network.ClientPurposeAPI)
+
+	resp, err := build(live).Get("http://mcp.example/mcp")
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, "proxy", resp.Header.Get("X-Served-By"), "without a reload the request goes to the proxy")
+
+	var once sync.Once
+	turnOffAfterFirstRead := func(req *http.Request) (*url.URL, error) {
+		u, err := live(req)
+		once.Do(func() { factory.UpdateProxyConfig(&network.GlobalProxyConfig{}) })
+		return u, err
+	}
+	// The request was routed on the settings read before the proxy was turned off, and the
+	// proxied side (destination check included) answers from that same read, so the
+	// request still reaches the proxy and is never dialed directly.
+	resp, err = build(turnOffAfterFirstRead).Get("http://mcp.example/mcp")
+	require.NoError(t, err, "the request was not kept on the proxy it was routed to")
+	resp.Body.Close()
+	require.Equal(t, "proxy", resp.Header.Get("X-Served-By"))
+}
+
 // TestMCPProxySelectorAppliesPolicyToHostnames: on the proxied path the
 // selector is the only place that sees the MCP destination, so a hostname is
 // held to the same policy as a literal, against what the local resolver

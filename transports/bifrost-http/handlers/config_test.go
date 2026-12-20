@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -2608,4 +2609,44 @@ func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 			require.Equal(t, "openai/deep", global.Reviewer.QualifiedName())
 		}
 	}
+}
+
+// TestURLAccessibilityClientKeepsItsProxyDecisionAcrossAReload: the URL check's
+// client, routed through the global proxy, keeps that decision for the whole
+// request. When the proxy is turned off after the route is picked, the proxied
+// side answers from the same settings read, so the check still reaches the proxy
+// and is never dialed directly with the proxied side's dial policy. With no
+// reload the same request reaches the proxy.
+func TestURLAccessibilityClientKeepsItsProxyDecisionAcrossAReload(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Served-By", "proxy")
+	}))
+	defer proxy.Close()
+	cfg := &network.GlobalProxyConfig{Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: proxy.URL, EnableForAPI: true}
+	factory := network.NewHTTPClientFactory(cfg, bifrost.NewNoOpLogger())
+	previous := network.DefaultHTTPClientFactory()
+	network.SetDefaultHTTPClientFactory(factory)
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(previous) })
+	live := network.DefaultProxyFunc(network.ClientPurposeAPI)
+
+	resp, err := newURLAccessibilityClient(live).Get("http://catalog.example/models.json")
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, "proxy", resp.Header.Get("X-Served-By"), "without a reload the request goes to the proxy")
+
+	var turnedOff atomic.Bool
+	turnOffAfterFirstRead := func(req *http.Request) (*url.URL, error) {
+		u, err := live(req)
+		if turnedOff.CompareAndSwap(false, true) {
+			factory.UpdateProxyConfig(&network.GlobalProxyConfig{})
+		}
+		return u, err
+	}
+	// The check was routed on the settings read before the proxy was turned off, and the
+	// proxied side answers from that same read, so it still reaches the proxy and is
+	// never dialed directly.
+	resp, err = newURLAccessibilityClient(turnOffAfterFirstRead).Get("http://catalog.example/models.json")
+	require.NoError(t, err, "the check was not kept on the proxy it was routed to")
+	resp.Body.Close()
+	require.Equal(t, "proxy", resp.Header.Get("X-Served-By"))
 }
