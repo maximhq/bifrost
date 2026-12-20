@@ -1046,7 +1046,7 @@ RelaySessionRow:
     One per-user relay credential or pending sign-in: an OAuth token (`token`), a
     header credential (`header`), or a sign-in or header submission not finished
     yet (`flow`). It never carries a token or a header value.
-  required: [id, kind, auth_kind, auth_mode, relay, status, created_at, owned_by_caller]
+  required: [id, kind, auth_kind, auth_mode, relay, status, created_at, is_own]
   properties:
     id:
       type: string
@@ -1099,9 +1099,9 @@ RelaySessionRow:
         type: string
     has_refresh_token:
       type: boolean
-    owned_by_caller:
+    is_own:
       type: boolean
-      description: The row is the calling user's own
+      description: The row is the requesting user's own
 
 RelaySessionsListResponse:
   type: object

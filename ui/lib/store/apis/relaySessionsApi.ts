@@ -30,13 +30,13 @@ function buildRelaySessionsListParams(params?: RelaySessionsQueryParams) {
 
 export const relaySessionsApi = baseApi.injectEndpoints({
 	endpoints: (builder) => ({
-		// The relay credentials and pending sign-ins the caller may see.
+		// The relay credentials and pending sign-ins the requester may see.
 		getRelaySessions: builder.query<RelaySessionsListResponse, RelaySessionsQueryParams | void>({
 			query: (params) => ({ url: "/relay-sessions", params: buildRelaySessionsListParams(params ?? undefined) }),
 			providesTags: ["RelaySessions"],
 		}),
 
-		// Starts the caller's own sign-in or header submission for a relay they may call. The list
+		// Starts the user's own sign-in or header submission for a relay they may call. The list
 		// changes once it completes, which a later list query picks up.
 		connectRelaySession: builder.mutation<RelaySessionConnectResponse, RelaySessionConnectRequest>({
 			query: (body) => ({ url: "/relay-sessions/connect", method: "POST", body }),
@@ -65,7 +65,7 @@ export const relaySessionsApi = baseApi.injectEndpoints({
 			providesTags: (_result, _err, id) => [{ type: "RelaySessions", id }],
 		}),
 
-		// Stores the caller's header values for a relay and consumes the submission.
+		// Stores the submitted header values for a relay and consumes the submission.
 		submitRelayHeadersFlow: builder.mutation<RelayHeadersSubmitResponse, { flowId: string; headers: Record<string, string> }>({
 			query: ({ flowId, headers }) => ({ url: `/relay-sessions/header-flows/${flowId}`, method: "PUT", body: { headers } }),
 			invalidatesTags: ["RelaySessions"],

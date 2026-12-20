@@ -95579,10 +95579,10 @@
       "get": {
         "operationId": "listRelaySessions",
         "x-mint": {
-          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated caller - exempt from RBAC |\n| `Relays:View` | RBAC role or API key scope, to list other users' and virtual keys' credentials |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated user, for their own rows - exempt from RBAC |\n| `Relays:View` | RBAC role or API key scope, to list other users' and virtual keys' credentials |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List per-user relay credentials",
-        "description": "Lists the per-user relay credentials visible to the caller: OAuth tokens,\nheader credentials, and sign-ins and header submissions still pending, for\nrelays whose auth type is `per_user_oauth` or `per_user_headers`. No row\ncarries a token or a header value. When a credential and a pending flow\nexist for the same identity and relay, only the credential is listed.\n\nA caller lists their own user-mode rows. With `Relays:View` (Enterprise),\nor on a gateway without users, they list every row their data access\nallows. MCP client credentials are never listed here; they are on\nGET /api/mcp/sessions.\n",
+        "description": "Lists the per-user relay credentials visible to the requester: OAuth tokens,\nheader credentials, and sign-ins and header submissions still pending, for\nrelays whose auth type is `per_user_oauth` or `per_user_headers`. No row\ncarries a token or a header value. When a credential and a pending flow\nexist for the same identity and relay, only the credential is listed.\n\nA user lists their own user-mode rows. With `Relays:View` (Enterprise),\nor on a gateway without users, they list every row their data access\nallows. MCP client credentials are never listed here; they are on\nGET /api/mcp/sessions.\n",
         "tags": [
           "Relays"
         ],
@@ -95674,7 +95674,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Relay credentials visible to the caller",
+            "description": "Relay credentials visible to the requester",
             "content": {
               "application/json": {
                 "schema": {
@@ -95888,7 +95888,7 @@
       "delete": {
         "operationId": "revokeRelaySession",
         "x-mint": {
-          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated caller, for their own rows - exempt from RBAC |\n| `Relays:Delete` | RBAC role or API key scope, to revoke anyone else's |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated user, for their own rows - exempt from RBAC |\n| `Relays:Delete` | RBAC role or API key scope, to revoke anyone else's |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Revoke a per-user relay credential",
         "description": "Deletes a relay credential or pending sign-in by its ID: an OAuth token\n(with any pending sign-in of the same identity and relay), a header\ncredential (with any pending submission of the same identity and relay),\nor a pending flow. The relay's next call by that identity is told to sign\nin or submit its values again. Bifrost does not revoke the token at the\nprovider. An MCP client's credential ID answers 404.\n",
@@ -95929,7 +95929,7 @@
             }
           },
           "403": {
-            "description": "The row is someone else's and the caller may not revoke others' relay credentials"
+            "description": "The row is someone else's and the requester may not revoke others' relay credentials"
           },
           "404": {
             "description": "Resource not found",
@@ -96218,7 +96218,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Submit header values for a relay",
-        "description": "Stores the caller's values for the headers the relay declares and\nconsumes the flow. A declared header left out keeps the value already\nstored; any header the relay does not declare is dropped. Nothing is sent\nupstream until the identity's next call through the relay.\n",
+        "description": "Stores the submitted values for the headers the relay declares and\nconsumes the flow. A declared header left out keeps the value already\nstored; any header the relay does not declare is dropped. Nothing is sent\nupstream until the identity's next call through the relay.\n",
         "tags": [
           "Relays"
         ],
@@ -138747,7 +138747,7 @@
           "relay",
           "status",
           "created_at",
-          "owned_by_caller"
+          "is_own"
         ],
         "properties": {
           "id": {
@@ -138848,9 +138848,9 @@
           "has_refresh_token": {
             "type": "boolean"
           },
-          "owned_by_caller": {
+          "is_own": {
             "type": "boolean",
-            "description": "The row is the calling user's own"
+            "description": "The row is the requesting user's own"
           }
         }
       },

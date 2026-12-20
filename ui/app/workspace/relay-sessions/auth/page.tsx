@@ -78,7 +78,7 @@ function OAuthView({ flowId }: { flowId: string }) {
 	);
 }
 
-/** HeadersView takes the caller's values for the headers a relay declares and stores them. */
+/** HeadersView takes the user's own values for the headers a relay declares and stores them. */
 function HeadersView({ flowId }: { flowId: string }) {
 	const { t } = useTranslation("config");
 	const { t: tMcp } = useTranslation("mcp");

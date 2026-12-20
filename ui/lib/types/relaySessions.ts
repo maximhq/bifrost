@@ -32,8 +32,8 @@ export interface RelaySessionRow {
 	updated_at?: string | null;
 	scopes?: string[];
 	has_refresh_token?: boolean;
-	// The row is the calling user's own.
-	owned_by_caller: boolean;
+	// The row is the requesting user's own.
+	is_own: boolean;
 }
 
 export interface RelaySessionsListResponse {
@@ -90,7 +90,7 @@ export interface RelayHeadersFlowDetail {
 	expires_at: string;
 	created_at: string;
 	required_header_keys: string[];
-	// Names of the keys the caller's credential already holds, never values.
+	// Names of the keys the stored credential already holds, never values.
 	submitted_keys?: string[];
 	has_active_credential: boolean;
 }

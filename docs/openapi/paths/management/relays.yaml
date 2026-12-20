@@ -648,19 +648,19 @@ relay-sessions:
 
         | Permission | Granted via |
         | --- | --- |
-        | None | Any authenticated caller - exempt from RBAC |
+        | None | Any authenticated user, for their own rows - exempt from RBAC |
         | `Relays:View` | RBAC role or API key scope, to list other users' and virtual keys' credentials |
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List per-user relay credentials
     description: |
-      Lists the per-user relay credentials visible to the caller: OAuth tokens,
+      Lists the per-user relay credentials visible to the requester: OAuth tokens,
       header credentials, and sign-ins and header submissions still pending, for
       relays whose auth type is `per_user_oauth` or `per_user_headers`. No row
       carries a token or a header value. When a credential and a pending flow
       exist for the same identity and relay, only the credential is listed.
 
-      A caller lists their own user-mode rows. With `Relays:View` (Enterprise),
+      A user lists their own user-mode rows. With `Relays:View` (Enterprise),
       or on a gateway without users, they list every row their data access
       allows. MCP client credentials are never listed here; they are on
       GET /api/mcp/sessions.
@@ -721,7 +721,7 @@ relay-sessions:
       - BasicAuth: []
     responses:
       '200':
-        description: Relay credentials visible to the caller
+        description: Relay credentials visible to the requester
         content:
           application/json:
             schema:
@@ -822,7 +822,7 @@ relay-session-by-id:
 
         | Permission | Granted via |
         | --- | --- |
-        | None | Any authenticated caller, for their own rows - exempt from RBAC |
+        | None | Any authenticated user, for their own rows - exempt from RBAC |
         | `Relays:Delete` | RBAC role or API key scope, to revoke anyone else's |
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
@@ -852,7 +852,7 @@ relay-session-by-id:
       '401':
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '403':
-        description: The row is someone else's and the caller may not revoke others' relay credentials
+        description: The row is someone else's and the requester may not revoke others' relay credentials
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
@@ -1026,7 +1026,7 @@ relay-session-header-flow:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Submit header values for a relay
     description: |
-      Stores the caller's values for the headers the relay declares and
+      Stores the submitted values for the headers the relay declares and
       consumes the flow. A declared header left out keeps the value already
       stored; any header the relay does not declare is dropped. Nothing is sent
       upstream until the identity's next call through the relay.
