@@ -1428,7 +1428,11 @@ func GenerateKeyHash(key schemas.Key) (string, error) {
 		}
 		aliases = data
 	}
-	return generateKeyHash(key, aliases)
+	hash, err := generateKeyHash(key, aliases)
+	if err != nil {
+		return "", err
+	}
+	return BedrockProfileKeyHashForStorage(key, hash), nil
 }
 
 // LegacyAliasOrderKeyHash returns the config_hash a key had on builds that hashed aliases
@@ -1648,14 +1652,40 @@ func KeyHashMatchesLegacyBedrockProfile(key schemas.Key, storedHash string) (boo
 	return legacy == storedHash, nil
 }
 
-// BedrockProfileSourceHashMarker suffixes a stored config_hash upgraded from a legacy resolved
-// Bedrock profile hash when the profile is secret-backed. The marker makes a later mismatch
-// distinguishable from the one-time unverifiable upgrade, so subsequent config.json edits are
-// still detected normally.
+// LegacyBedrockProfileSourceKeyHash returns the unmarked source-based hash written by the first
+// revision of the Bedrock profile hashing fix. Reconciliation uses it to recognize that hash
+// and upgrade it to the marked form.
+func LegacyBedrockProfileSourceKeyHash(key schemas.Key) (string, error) {
+	var aliases []byte
+	if key.Aliases != nil {
+		data, err := providerUtils.MarshalSorted(key.Aliases)
+		if err != nil {
+			return "", err
+		}
+		aliases = data
+	}
+	return generateKeyHash(key, aliases)
+}
+
+// KeyHashMatchesLegacyBedrockProfileSource reports whether storedHash is this key's hash under
+// the unmarked source-based encoding.
+func KeyHashMatchesLegacyBedrockProfileSource(key schemas.Key, storedHash string) (bool, error) {
+	if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.Profile == nil {
+		return false, nil
+	}
+	source, err := LegacyBedrockProfileSourceKeyHash(key)
+	if err != nil {
+		return false, err
+	}
+	return source == storedHash, nil
+}
+
+// BedrockProfileSourceHashMarker suffixes every source-based config_hash for a secret-backed
+// Bedrock profile, so a later mismatch is always a real file edit rather than a legacy hash.
 const BedrockProfileSourceHashMarker = ":bedrock-profile-source"
 
-// BedrockProfileKeyHashForStorage returns the hash to store for a reconciled key. A secret-backed
-// Bedrock profile upgraded from a legacy hash carries BedrockProfileSourceHashMarker.
+// BedrockProfileKeyHashForStorage returns the hash to store for a key. A secret-backed Bedrock
+// profile carries BedrockProfileSourceHashMarker so all new and updated hashes are marked.
 func BedrockProfileKeyHashForStorage(key schemas.Key, hash string) string {
 	if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Profile != nil && key.BedrockKeyConfig.Profile.IsFromSecret() {
 		return hash + BedrockProfileSourceHashMarker
@@ -1663,30 +1693,28 @@ func BedrockProfileKeyHashForStorage(key schemas.Key, hash string) string {
 	return hash
 }
 
-// KeyHashLegacyBedrockProfileUnverifiable reports whether storedHash is an unmarked legacy
-// Bedrock profile hash that reconciliation cannot verify because the stored key no longer
-// reproduces it under the current environment value. That happens when an env/vault-backed
-// profile value rotated before the first restart on source-based hashing; treating the mismatch
-// as a file edit would overwrite dashboard edits, so callers keep the stored version and upgrade
-// the hash with BedrockProfileSourceHashMarker. If the stored key itself still reproduces the
-// legacy hash, the file changed and the normal file-edit path should win.
-func KeyHashLegacyBedrockProfileUnverifiable(fileKey, dbKey schemas.Key, storedHash string) (bool, error) {
+// KeyHashLegacyBedrockProfileAmbiguous reports whether storedHash is an unmarked legacy hash for
+// a secret-backed Bedrock profile whose baseline cannot be verified because the stored key no
+// longer reproduces it under the current environment value. This happens when an env/vault
+// profile value rotated before the first restart on source-based hashing. Callers apply the file
+// version but keep the stored hash unacknowledged so a later restart can retry.
+func KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey schemas.Key, storedHash string) (bool, error) {
 	if storedHash == "" || strings.HasSuffix(storedHash, BedrockProfileSourceHashMarker) {
 		return false, nil
 	}
 	if fileKey.BedrockKeyConfig == nil || fileKey.BedrockKeyConfig.Profile == nil || !fileKey.BedrockKeyConfig.Profile.IsFromSecret() {
 		return false, nil
 	}
-	if dbKey.BedrockKeyConfig != nil && dbKey.BedrockKeyConfig.Profile != nil {
-		legacyDB, err := LegacyBedrockProfileKeyHash(dbKey)
-		if err != nil {
-			return false, err
-		}
-		if legacyDB == storedHash {
-			return false, nil
-		}
+	if dbKey.BedrockKeyConfig == nil || dbKey.BedrockKeyConfig.Profile == nil ||
+		!dbKey.BedrockKeyConfig.Profile.IsFromSecret() ||
+		dbKey.BedrockKeyConfig.Profile.GetRawRef() != fileKey.BedrockKeyConfig.Profile.GetRawRef() {
+		return false, nil
 	}
-	return true, nil
+	legacyDB, err := LegacyBedrockProfileKeyHash(dbKey)
+	if err != nil {
+		return false, err
+	}
+	return legacyDB != storedHash, nil
 }
 
 func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCfg *schemas.BedrockKeyConfig) (string, error) {

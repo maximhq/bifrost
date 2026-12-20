@@ -252,6 +252,7 @@ func TestGenerateKeyHash_BedrockProfileHashesByReference(t *testing.T) {
 	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
 	before, err := GenerateKeyHash(build("env.HASH_TEST_BEDROCK_PROFILE"))
 	require.NoError(t, err)
+	require.True(t, strings.HasSuffix(before, BedrockProfileSourceHashMarker), "secret-backed profile hashes must carry the source marker")
 	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
 	after, err := GenerateKeyHash(build("env.HASH_TEST_BEDROCK_PROFILE"))
 	require.NoError(t, err)
@@ -305,12 +306,39 @@ func TestKeyHashMatchesLegacyBedrockProfile(t *testing.T) {
 	require.False(t, ok)
 }
 
-// TestKeyHashLegacyBedrockProfileUnverifiable pins the upgrade boot where an env-backed
-// Bedrock profile rotated before source-based hashing was deployed: the legacy hash cannot be
-// reproduced, so reconciliation must treat the mismatch as unverifiable instead of a file edit.
-// A key that still reproduces the legacy hash is a real file edit, and marked hashes are always
-// verifiable.
-func TestKeyHashLegacyBedrockProfileUnverifiable(t *testing.T) {
+// TestKeyHashMatchesLegacyBedrockProfileSource pins that the unmarked source-based hash from
+// the first revision of the profile hashing fix is recognised and upgraded.
+func TestKeyHashMatchesLegacyBedrockProfileSource(t *testing.T) {
+	build := func(profile string) schemas.Key {
+		return schemas.Key{ID: "k1", Name: "bedrock-profile", BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar(profile),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		}}
+	}
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+	key := build("env.HASH_TEST_BEDROCK_PROFILE")
+	sourceLegacy, err := LegacyBedrockProfileSourceKeyHash(key)
+	require.NoError(t, err)
+	current, err := GenerateKeyHash(key)
+	require.NoError(t, err)
+	require.NotEqual(t, current, sourceLegacy)
+
+	ok, err := KeyHashMatchesLegacyBedrockProfileSource(key, sourceLegacy)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = KeyHashMatchesLegacyBedrockProfileSource(key, current)
+	require.NoError(t, err)
+	require.False(t, ok)
+	ok, err = KeyHashMatchesLegacyBedrockProfileSource(schemas.Key{ID: "k1", Name: "no-profile"}, sourceLegacy)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+// TestKeyHashLegacyBedrockProfileAmbiguous pins when an unmarked legacy hash cannot be
+// verified: an env-backed profile value rotated before source-based hashing deployed. A stored
+// key that still reproduces the legacy hash is a real file edit, adding a profile to a key with
+// no profile is a file edit, and marked or literal-profile hashes are always verifiable.
+func TestKeyHashLegacyBedrockProfileAmbiguous(t *testing.T) {
 	build := func(profile, region string, weight float64) schemas.Key {
 		return schemas.Key{ID: "k1", Name: "bedrock-profile", Weight: weight, BedrockKeyConfig: &schemas.BedrockKeyConfig{
 			Profile: schemas.NewSecretVar(profile),
@@ -325,34 +353,38 @@ func TestKeyHashLegacyBedrockProfileUnverifiable(t *testing.T) {
 	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
 	fileKey := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
 	dbKey := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 0.25)
-	unverifiable, err := KeyHashLegacyBedrockProfileUnverifiable(fileKey, dbKey, legacy)
+	ambiguous, err := KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey, legacy)
 	require.NoError(t, err)
-	require.True(t, unverifiable, "a rotated env value makes the legacy hash unverifiable")
+	require.True(t, ambiguous, "a rotated env value makes the legacy baseline ambiguous")
 
-	// If the stored key still reproduces the legacy hash under the current env value, the file
-	// changed, so reconciliation must not suppress the file edit.
 	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
-	fileKeyV1 := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
+	fileV1 := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
 	editedV1 := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 2)
-	unverifiable, err = KeyHashLegacyBedrockProfileUnverifiable(editedV1, fileKeyV1, legacy)
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(editedV1, fileV1, legacy)
 	require.NoError(t, err)
-	require.False(t, unverifiable, "a stored key that reproduces the legacy hash means the file changed")
-	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
+	require.False(t, ambiguous, "a stored key that reproduces the legacy hash means the file changed")
 
-	// A literal profile is deterministic, so a mismatch is always a real edit.
+	noProfile := schemas.Key{ID: "k1", Name: "bedrock-profile", Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+		Region: schemas.NewSecretVar("us-east-1"),
+	}}
+	noProfileLegacy, err := LegacyBedrockProfileKeyHash(noProfile)
+	require.NoError(t, err)
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileV1, noProfile, noProfileLegacy)
+	require.NoError(t, err)
+	require.False(t, ambiguous, "adding a profile to a key without one is a file edit")
+
+	current, err := GenerateKeyHash(fileV1)
+	require.NoError(t, err)
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileV1, fileV1, current)
+	require.NoError(t, err)
+	require.False(t, ambiguous, "marked source hashes are always verifiable")
+
 	literal := build("team-a", "us-east-1", 1)
 	literalLegacy, err := LegacyBedrockProfileKeyHash(literal)
 	require.NoError(t, err)
-	unverifiable, err = KeyHashLegacyBedrockProfileUnverifiable(literal, literal, literalLegacy)
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(literal, literal, literalLegacy)
 	require.NoError(t, err)
-	require.False(t, unverifiable)
-
-	// A marked hash was already upgraded and is always verifiable.
-	current, err := GenerateKeyHash(fileKey)
-	require.NoError(t, err)
-	unverifiable, err = KeyHashLegacyBedrockProfileUnverifiable(fileKey, dbKey, BedrockProfileKeyHashForStorage(fileKey, current))
-	require.NoError(t, err)
-	require.False(t, unverifiable)
+	require.False(t, ambiguous, "literal profiles are deterministic")
 }
 
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is

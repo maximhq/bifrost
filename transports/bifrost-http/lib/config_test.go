@@ -27645,10 +27645,11 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 
 // TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits pins the upgrade path from
 // the legacy Bedrock profile hash that included the resolved env value. An unchanged file keeps
-// dashboard edits and upgrades the stored hash to the source-based form (marked for secret-backed
-// profiles). The same holds when the env value rotates before the first restart on the fixed
-// build: the old hash cannot be reproduced, so reconciliation preserves the stored key instead of
-// overwriting it. Once upgraded, a real file edit still replaces the stored key.
+// the stored profile and dashboard edits and upgrades ConfigHash to the marked source-based form.
+// When an env value rotates before the first restart, the legacy baseline is ambiguous: the file
+// version is applied but the old hash stays unacknowledged so a later restart retries. After
+// migration, consecutive file edits are applied normally because every stored source hash is
+// marked.
 func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testing.T) {
 	SetLogger(&testLogger{})
 	t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
@@ -27669,19 +27670,23 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 	require.NoError(t, err)
 	require.NotEqual(t, current, legacy)
 
-	t.Run("unchanged file keeps dashboard edit and upgrades hash", func(t *testing.T) {
+	t.Run("unchanged file keeps distinct stored profile and dashboard edit", func(t *testing.T) {
+		storedConfig := *file.BedrockKeyConfig // copy before editing so the file key stays untouched
+		storedConfig.Profile = schemas.NewSecretVar("stored-profile")
 		dbKey := file
 		dbKey.ID = "key-1"
 		dbKey.Weight = 0.25 // edited through the API after the last sync
+		dbKey.BedrockKeyConfig = &storedConfig
 		dbKey.ConfigHash = legacy
 		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash format change")
-		require.Equal(t, configstore.BedrockProfileKeyHashForStorage(file, current), merged[0].ConfigHash,
-			"the stored hash must be upgraded to the marked source-based form")
+		require.Equal(t, "stored-profile", merged[0].BedrockKeyConfig.Profile.GetValue(), "the stored profile must survive the hash format change")
+		require.Equal(t, "env.RECONCILE_TEST_BEDROCK_PROFILE", file.BedrockKeyConfig.Profile.GetRawRef(), "the file key must not be mutated")
+		require.Equal(t, current, merged[0].ConfigHash, "the stored hash must be upgraded to the marked source-based form")
 	})
 
-	t.Run("env rotation before first restart keeps dashboard edit and upgrades hash", func(t *testing.T) {
+	t.Run("env rotation before first restart applies file version without acknowledging hash", func(t *testing.T) {
 		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v2")
 		dbKey := fileKey(1) // loaded from DB now resolves the rotated env value
 		dbKey.ID = "key-1"
@@ -27694,18 +27699,33 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 
 		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
-		require.Equal(t, 0.25, merged[0].Weight, "the dashboard edit must not be overwritten when the env value rotated before upgrade")
-		require.Equal(t, "env.RECONCILE_TEST_BEDROCK_PROFILE", merged[0].BedrockKeyConfig.Profile.GetRawRef())
-		require.Equal(t, configstore.BedrockProfileKeyHashForStorage(fileV2, currentV2), merged[0].ConfigHash)
+		require.Equal(t, float64(1), merged[0].Weight, "the file version is applied when the legacy baseline is ambiguous")
+		require.Equal(t, legacy, merged[0].ConfigHash, "an ambiguous legacy hash must not be acknowledged as synced")
+	})
 
-		// Once the stored hash carries the marker, a real file edit still wins on the next boot.
-		edited := fileKey(2)
-		editedHash, err := configstore.GenerateKeyHash(edited)
+	t.Run("two consecutive file edits after migration are both applied", func(t *testing.T) {
+		first := fileKey(1)
+		firstHash, err := configstore.GenerateKeyHash(first)
 		require.NoError(t, err)
-		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{merged[0]})
+		dbKey := first
+		dbKey.ID = "key-1"
+		dbKey.ConfigHash = firstHash
+
+		second := fileKey(2)
+		secondHash, err := configstore.GenerateKeyHash(second)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{second}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
-		require.Equal(t, float64(2), merged[0].Weight, "a later file edit must replace the stored key")
-		require.Equal(t, editedHash, merged[0].ConfigHash)
+		require.Equal(t, float64(2), merged[0].Weight)
+		require.Equal(t, secondHash, merged[0].ConfigHash)
+
+		third := fileKey(3)
+		thirdHash, err := configstore.GenerateKeyHash(third)
+		require.NoError(t, err)
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{third}, []schemas.Key{merged[0]})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(3), merged[0].Weight, "a second file edit must not be treated as an ambiguous legacy hash")
+		require.Equal(t, thirdHash, merged[0].ConfigHash)
 	})
 
 	t.Run("edited file still replaces stored key", func(t *testing.T) {
