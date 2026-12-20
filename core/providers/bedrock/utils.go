@@ -1544,7 +1544,10 @@ func applyHeaderRequestMetadata(ctx *schemas.BifrostContext, bedrockReq *Bedrock
 	// Passthrough ingress keeps requestMetadata as json.RawMessage. Only now, with headers
 	// present, is it merged here; otherwise it stays in ExtraParams for the passthrough merge.
 	// ExtraParams is a per-request copy, so deleting from it is safe.
-	if raw, ok := bedrockReq.ExtraParams["requestMetadata"].(json.RawMessage); ok {
+	if v, exists := bedrockReq.ExtraParams["requestMetadata"]; exists && v == nil {
+		// An SDK nil acts like JSON null: drop it so the passthrough merge cannot erase header entries.
+		delete(bedrockReq.ExtraParams, "requestMetadata")
+	} else if raw, ok := v.(json.RawMessage); ok {
 		var decoded map[string]interface{}
 		if sonic.Unmarshal(raw, &decoded) == nil {
 			// A JSON null decodes to a nil map; dropping it keeps it from erasing header entries.

@@ -175,6 +175,28 @@ func TestConverseRequestsCarryHeaderMetadata(t *testing.T) {
 	}
 }
 
+// An SDK nil requestMetadata must not erase header entries through the passthrough merge.
+func TestNilRequestMetadataKeepsHeaderEntriesOnWire(t *testing.T) {
+	var sent []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"captured"}`))
+	}))
+	defer ts.Close()
+
+	req := testChatRequest()
+	req.Params = &schemas.ChatParameters{ExtraParams: map[string]interface{}{"requestMetadata": nil}}
+	ctx := headerMetadataCtx(map[string]string{"x-bf-bedrock-metadata-tenant_slug": "acme"})
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	_, _ = newTestProviderWithServer(t, ts).ChatCompletion(ctx, testBedrockKey(), req)
+
+	var wire map[string]any
+	require.NoError(t, json.Unmarshal(sent, &wire), "body sent: %s", sent)
+	assert.Equal(t, map[string]any{"tenant_slug": "acme"}, wire["requestMetadata"])
+}
+
 // Retries and fallbacks rebuild from the same Bifrost request, so conversion must leave its
 // ExtraParams as they were, and copy them only when it has a key to remove.
 func TestConverseConversionLeavesExtraParamsAlone(t *testing.T) {
