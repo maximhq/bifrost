@@ -80,3 +80,43 @@ run "cloud_run_keeps_connector_and_secret_manager" {
     error_message = "Cloud Run's service account needs cloudsql.client for the connector"
   }
 }
+
+# The Cloud Run cloudsql.client binding names the one instance the module
+# creates, so the service account cannot open any other instance in the
+# project. The suffix is fixed so the instance name is known at plan.
+run "cloud_run_cloudsql_client_is_bound_to_the_module_instance" {
+  command = plan
+  module { source = "./gcp" }
+  variables {
+    service = "cloud-run"
+  }
+  override_resource {
+    target          = random_id.database_suffix
+    values          = { hex = "abcd" }
+    override_during = plan
+  }
+
+  assert {
+    condition     = length(google_project_iam_member.bifrost_cloudsql_client[0].condition) == 1
+    error_message = "the cloudsql.client binding must carry an IAM condition limiting it to the module's instance"
+  }
+  assert {
+    condition     = google_project_iam_member.bifrost_cloudsql_client[0].condition[0].expression == "resource.name == \"projects/test-project/instances/test-db-abcd\" && resource.service == \"sqladmin.googleapis.com\""
+    error_message = "the cloudsql.client condition must be exactly: resource.name == \"projects/<project>/instances/<instance>\" && resource.service == \"sqladmin.googleapis.com\""
+  }
+}
+
+# Without a managed database Cloud Run gets no cloudsql.client binding at all.
+run "cloud_run_without_database_has_no_cloudsql_client" {
+  command = plan
+  module { source = "./gcp" }
+  variables {
+    service         = "cloud-run"
+    create_database = false
+  }
+
+  assert {
+    condition     = length(google_project_iam_member.bifrost_cloudsql_client) == 0
+    error_message = "no cloudsql.client binding without a managed database"
+  }
+}

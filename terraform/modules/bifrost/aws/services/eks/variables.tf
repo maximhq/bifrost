@@ -180,9 +180,21 @@ variable "service_type" {
 }
 
 variable "allowed_cidr" {
-  description = "CIDR allowed to reach a LoadBalancer Service; 0.0.0.0/0 or * leaves loadBalancerSourceRanges unset."
+  description = "Source range allowed to reach a LoadBalancer Service (loadBalancerSourceRanges) and the ALB Ingress (alb.ingress.kubernetes.io/inbound-cidrs; an IPv6 range needs ip-address-type dualstack in ingress_annotations). * and 0.0.0.0/0 mean no restriction; ::/0 stays an IPv6 source range on the Service and writes no inbound-cidrs on the Ingress; a bare address is written as a /32 or /128 and host bits are cleared. Service tags are refused."
   type        = string
   default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = var.allowed_cidr == "*" || can(cidrhost(var.allowed_cidr, 0)) || can(cidrnetmask("${var.allowed_cidr}/32")) || can(cidrhost("${var.allowed_cidr}/128", 0))
+    error_message = "allowed_cidr must be * or an IPv4 or IPv6 CIDR block or address; a service tag applies only on Azure."
+  }
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when allowed_cidr is narrow and you enforce it on the ALB yourself (for example with your own security groups in ingress_annotations). The module then writes no inbound-cidrs and accepts those annotations; without it such a plan fails."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "endpoint_public_access" {
@@ -205,4 +217,11 @@ variable "public_access_cidrs" {
     )
     error_message = "public_access_cidrs must be null or a non-empty list of IPv4 network CIDR blocks with a prefix length and no host bits set, such as 203.0.113.0/24 or 198.51.100.7/32."
   }
+}
+
+variable "ingress_annotations" {
+  description = "Annotations added to the ALB Ingress (create_load_balancer). The module's own ALB annotations win on a shared key. While allowed_cidr is narrow and ingress_cidr_enforced_by_caller is false, alb.ingress.kubernetes.io/inbound-cidrs and alb.ingress.kubernetes.io/security-groups are refused (with explicit security groups the controller ignores inbound-cidrs)."
+  type        = map(string)
+  default     = {}
+  nullable    = false
 }

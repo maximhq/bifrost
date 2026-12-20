@@ -205,6 +205,11 @@ module "aws" {
   ecs_enable_https              = var.ecs_enable_https
   ecs_https_hostname            = var.ecs_https_hostname
   restrict_load_balancer_egress = var.restrict_load_balancer_egress
+
+  # EKS: annotations for the ALB Ingress, and the caller's own enforcement of
+  # a narrow allowed_cidr on it.
+  ingress_annotations             = var.ingress_annotations
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 }
 
 # --- GCP ---
@@ -226,6 +231,11 @@ module "gcp" {
   cpu                          = var.cpu
   memory                       = var.memory
   allowed_cidr                 = var.allowed_cidr
+  gke_master_authorized_cidr   = var.gke_master_authorized_cidr
+
+  # A narrow allowed_cidr on the GKE Ingress is enforced by the caller.
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
+
   existing_vpc_id              = var.existing_vpc_id
   existing_subnet_ids          = var.existing_subnet_ids
   create_load_balancer         = var.create_load_balancer
@@ -298,6 +308,9 @@ module "azure" {
   image_registry_credentials       = var.image_registry_credentials
   service_type                     = var.service_type
   network_policy                   = var.network_policy
+
+  # AKS: the caller's own enforcement of a narrow allowed_cidr.
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 }
 
 # --- Generic Kubernetes ---
@@ -328,4 +341,9 @@ module "kubernetes" {
   storage_class_name           = var.storage_class_name
   ingress_class_name           = var.ingress_class_name
   ingress_annotations          = var.ingress_annotations
+
+  # Narrows the Ingress to allowed_cidr (nginx allowlist, or the caller's own
+  # annotations when ingress_cidr_enforced_by_caller is set).
+  allowed_cidr                    = var.allowed_cidr
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 }

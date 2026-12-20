@@ -103,7 +103,7 @@ resource "azurerm_network_security_group" "this" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_range     = tostring(var.container_port)
-    source_address_prefix      = var.allowed_cidr
+    source_address_prefix      = local.nsg_source_prefix
     destination_address_prefix = "*"
   }
 
@@ -119,9 +119,49 @@ resource "azurerm_network_security_group" "this" {
       protocol                   = "Tcp"
       source_port_range          = "*"
       destination_port_range     = "80"
-      source_address_prefix      = var.allowed_cidr
+      source_address_prefix      = local.nsg_source_prefix
       destination_address_prefix = "*"
     }
+  }
+
+  # In a caller-managed network this NSG is attached to nothing, and a
+  # service tag has no other place to apply on a LoadBalancer Service.
+  lifecycle {
+    precondition {
+      condition     = !local.allowed_cidr_tag_unapplied
+      error_message = "allowed_cidr is a service tag and existing_vpc_id is set, so the module's NSG is not associated with your subnet and the LoadBalancer Service cannot carry a tag: nothing would apply it. Associate an NSG that admits only that tag with your subnet and set ingress_cidr_enforced_by_caller = true, or use an IP range."
+    }
+  }
+}
+
+locals {
+  allowed_cidr_open = contains(["*", "0.0.0.0/0"], var.allowed_cidr)
+  # The NSG takes the value as given (::/0 stays the IPv6 range it names).
+  nsg_source_prefix   = var.allowed_cidr
+  allowed_cidr_is_tag = !local.allowed_cidr_open && !can(cidrhost(var.allowed_cidr, 0)) && !can(cidrnetmask("${var.allowed_cidr}/32")) && !can(cidrhost("${var.allowed_cidr}/128", 0))
+  allowed_cidr_tag_unapplied = (
+    var.service == "aks" && var.service_type == "LoadBalancer" && var.existing_vpc_id != null &&
+    local.allowed_cidr_is_tag && !var.ingress_cidr_enforced_by_caller
+  )
+}
+
+# allowed_cidr reaches AKS through this NSG only when the module creates the
+# subnet; in a caller-managed network it applies only through the
+# LoadBalancer Service's source ranges and the Ingress allowlist, unless the
+# caller states that its own NSG enforces the range.
+check "allowed_cidr_on_caller_network" {
+  assert {
+    condition     = local.allowed_cidr_open || var.service != "aks" || var.existing_vpc_id == null || var.ingress_cidr_enforced_by_caller
+    error_message = "allowed_cidr is narrow, but existing_vpc_id is set, so the module's network security group is not associated with your subnet. On AKS the range applies only through the LoadBalancer Service's source ranges and the Ingress allowlist; nodes and any other path into the subnet follow your own NSG."
+  }
+}
+
+# The ACI container group has a public IP outside the subnet, so nothing the
+# module writes narrows who reaches it.
+check "allowed_cidr_on_aci" {
+  assert {
+    condition     = local.allowed_cidr_open || var.service != "aci"
+    error_message = "allowed_cidr does not restrict Azure Container Instances: the container group has its own public address and the module's NSG covers only the subnet. A gateway or firewall placed in front does not change that: the public address stays reachable directly. To enforce who reaches Bifrost, deploy on AKS (service = \"aks\"), where allowed_cidr is applied."
   }
 }
 
@@ -203,8 +243,10 @@ module "aks" {
   source = "./services/aks"
   count  = var.service == "aks" ? 1 : 0
 
-  # Narrows the LoadBalancer Service (loadBalancerSourceRanges) to allowed_cidr.
-  allowed_cidr = var.allowed_cidr
+  # Narrows the LoadBalancer Service (loadBalancerSourceRanges) and the
+  # Ingress allowlist to allowed_cidr, unless the caller enforces it.
+  allowed_cidr                    = var.allowed_cidr
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 
   name_prefix                  = var.name_prefix
   region                       = var.region
