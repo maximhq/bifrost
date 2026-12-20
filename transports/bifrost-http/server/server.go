@@ -108,6 +108,12 @@ type MCPLogRedactionMappingResolverProvider interface {
 	GetMCPLogRedactionMappingResolver() handlers.MCPLogRedactionMappingResolver
 }
 
+// LogContentAccessCheckerProvider is implemented by servers that can withhold log content from some readers.
+type LogContentAccessCheckerProvider interface {
+	// GetLogContentAccessChecker returns the checker used by the logging handler.
+	GetLogContentAccessChecker() handlers.LogContentAccessChecker
+}
+
 // BifrostHTTPServer represents a HTTP server instance.
 type BifrostHTTPServer struct {
 	Ctx    *schemas.BifrostContext
@@ -3247,6 +3253,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			if resolverProvider, ok := managers.(MCPLogRedactionMappingResolverProvider); ok {
 				h.SetMCPLogRedactionMappingResolver(resolverProvider.GetMCPLogRedactionMappingResolver())
 			}
+			if checkerProvider, ok := managers.(LogContentAccessCheckerProvider); ok {
+				h.SetLogContentAccessChecker(checkerProvider.GetLogContentAccessChecker())
+			}
 			// Wire the sidekiq runner so cost recalculation runs as a durable background
 			// job. Registering the handler here (before RecoverIncomplete) lets a job
 			// interrupted by a restart resume on boot.
@@ -3354,6 +3363,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		CallerRestriction:    s.WarpCallerRestrictionResolver,
 	})); ok {
 		s.WarpHandler = h
+		if checkerProvider, ok := managers.(LogContentAccessCheckerProvider); ok {
+			h.SetLogContentAccessChecker(checkerProvider.GetLogContentAccessChecker())
+		}
 		if loggingHandler != nil {
 			loggingHandler.SetTopicLister(h.Service())
 		}

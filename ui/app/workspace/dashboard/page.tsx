@@ -126,6 +126,7 @@ export default function DashboardPage() {
 
 	const filters: LogFilters = useMemo(
 		() => ({
+			timezone,
 			...(urlState.period
 				? { period: urlState.period }
 				: {
@@ -171,6 +172,7 @@ export default function DashboardPage() {
 			...(urlState.topic_ids.length > 0 && { topic_ids: urlState.topic_ids }),
 		}),
 		[
+			timezone,
 			urlState.period,
 			urlState.start_time,
 			urlState.end_time,
@@ -208,6 +210,7 @@ export default function DashboardPage() {
 
 	const mcpFilters: MCPToolLogFilters = useMemo(
 		() => ({
+			timezone,
 			...(urlState.period
 				? { period: urlState.period }
 				: {
@@ -228,6 +231,7 @@ export default function DashboardPage() {
 			}),
 		}),
 		[
+			timezone,
 			urlState.period,
 			urlState.start_time,
 			urlState.end_time,
