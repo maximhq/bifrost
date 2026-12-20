@@ -395007,8 +395007,8 @@
       ]
     },
     {
-      "name": "128. Bedrock named AWS profile validation (bedrock-profile-auth)",
-      "description": "A Bedrock key must select exactly one AWS credential source. This management API probe combines a named profile with static credentials and requires a 400 before the key is saved. It needs no AWS login or inference call.",
+      "name": "599. Bedrock named AWS profile auth (bedrock-profile-auth)",
+      "description": "A Bedrock key may select one named AWS CLI/SSO profile per key. The rejected probe combines a profile with static credentials and requires a 400 before the key is saved. The positive sequence creates a profile-only key, GETs it and checks the profile is redacted, PUTs an unrelated weight change echoing the masked placeholder and checks the profile survives, then deletes the key. No AWS login or inference call is needed.",
       "item": [
         {
           "name": "[EXPECT-400] bedrock/us.amazon.nova-lite-v1:0 profile plus static credentials rejected - bedrock-profile-auth",
@@ -395052,8 +395052,214 @@
               ]
             }
           }
+        },
+        {
+          "name": "POST /api/providers/bedrock/keys - create a profile-only key - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('bedrockProfileKeyId');",
+                  "pm.collectionVariables.unset('bedrockProfileMasked');",
+                  "pm.collectionVariables.set('bedrockProfileKeyName', 'harness-bedrock-profile-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock profile-only key created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.id, 'missing key id: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.collectionVariables.set('bedrockProfileKeyId', j.id);",
+                  "  pm.expect(j.bedrock_key_config && j.bedrock_key_config.profile, 'profile missing on create: ' + pm.response.text()).to.be.an('object');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileKeyName}}\",\"models\":[\"us.amazon.nova-lite-v1:0\"],\"weight\":1,\"enabled\":false,\"bedrock_key_config\":{\"region\":\"us-east-1\",\"profile\":\"team-bedrock-sso-profile\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys"
+              ]
+            }
+          }
+        },
+        {
+          "name": "GET /api/providers/bedrock/keys/{id} - profile is redacted - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock profile is redacted on GET', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var p = j.bedrock_key_config && j.bedrock_key_config.profile;",
+                  "  pm.expect(p && p.value, 'profile missing on GET: ' + pm.response.text()).to.be.a('string');",
+                  "  pm.expect(p.value, 'profile returned in plaintext: ' + pm.response.text()).to.not.eql('team-bedrock-sso-profile');",
+                  "  var expected = 'team' + Array(25).join('*') + 'file';",
+                  "  pm.expect(p.value, 'unexpected profile redaction shape: ' + pm.response.text()).to.eql(expected);",
+                  "  pm.collectionVariables.set('bedrockProfileMasked', p.value);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/bedrock/keys/{id} - masked placeholder preserves profile - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock profile survives a masked-placeholder update', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.weight, 'weight not updated: ' + pm.response.text()).to.eql(0.5);",
+                  "  var p = j.bedrock_key_config && j.bedrock_key_config.profile;",
+                  "  var expected = 'team' + Array(25).join('*') + 'file';",
+                  "  pm.expect(p && p.value, 'profile dropped on update: ' + pm.response.text()).to.eql(expected);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileKeyName}}\",\"weight\":0.5,\"bedrock_key_config\":{\"region\":\"us-east-1\",\"profile\":\"{{bedrockProfileMasked}}\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/providers/bedrock/keys/{id} - cleanup the profile-only key - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('bedrockProfileKeyId')) {",
+                  "  var name = pm.collectionVariables.get('bedrockProfileKeyName');",
+                  "  if (!name) {",
+                  "    pm.execution.skipRequest();",
+                  "  } else {",
+                  "    pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/bedrock/keys', method: 'GET' }, function (err, res) {",
+                  "      var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "      if (err || !res || res.code !== 200 || !j || !Array.isArray(j.keys)) {",
+                  "        var why = err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response');",
+                  "        pm.test('cleanup finds the bedrock profile key by name', function () { throw new Error('key lookup failed, key ' + name + ' may be left behind: ' + why); });",
+                  "        pm.execution.skipRequest();",
+                  "        return;",
+                  "      }",
+                  "      var key = j.keys.filter(function (k) { return k.name === name; })[0];",
+                  "      if (key) { pm.collectionVariables.set('bedrockProfileKeyId', key.id); } else { pm.execution.skipRequest(); }",
+                  "    });",
+                  "  }",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cleanup deletes the bedrock profile key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.collectionVariables.unset('bedrockProfileKeyId');",
+                  "  pm.collectionVariables.unset('bedrockProfileKeyName');",
+                  "  pm.collectionVariables.unset('bedrockProfileMasked');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            }
+          }
         }
       ]
     }
+
   ]
 }

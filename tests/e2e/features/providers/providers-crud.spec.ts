@@ -861,6 +861,85 @@ test.describe("Providers", () => {
     });
   });
 
+    test("should switch an existing Bedrock API-key key to a profile and clear the stored key", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("bedrock"))) {
+        await providersPage.addKnownProviderFromDropdown("bedrock");
+        createdProviders.push("bedrock");
+      }
+      await expect(providersPage.getProviderItem("bedrock")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("bedrock");
+
+      const keyName = `Bedrock-Profile-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const profileName = "team-bedrock-sso-profile";
+      createdKeys.push({ provider: "bedrock", keyName });
+      const openKeyEditor = async (name: string) => {
+        await providersPage.dismissToasts();
+        const keyRow = providersPage.getKeyRow(name);
+        await keyRow.scrollIntoViewIfNeeded();
+        await keyRow.getByTestId("key-actions-trigger").click();
+        await page.getByRole("menuitem", { name: /Edit/i }).click();
+        await expect(providersPage.keyForm).toBeVisible();
+      };
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+      await page.getByLabel("Name").fill(keyName);
+      await page.getByTestId("apikey-bedrock-api-key-tab").click();
+      await page.getByTestId("apikey-bedrock-api-key-input").fill("e2e-bedrock-api-key");
+      await page.getByTestId("apikey-bedrock-region-input").fill("us-east-1");
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      // Switch the stored API-key key to the profile tab. The update API keeps an omitted
+      // top-level value, so the form must send an explicit empty one or the stored API key
+      // survives and the profile/API-key conflict rejects the save.
+      await openKeyEditor(keyName);
+      await expect(page.getByTestId("apikey-bedrock-api-key-tab")).toHaveAttribute("data-state", "active");
+      await page.getByTestId("apikey-bedrock-profile-tab").click();
+      await expect(page.getByTestId("apikey-bedrock-api-key-input")).toHaveCount(0);
+      const profileInput = page.getByTestId("apikey-bedrock-profile-input");
+      await expect(profileInput).toBeVisible();
+      await providersPage.keySaveBtn.click();
+      await expect(page.getByText("AWS Profile is required")).toBeVisible();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      await profileInput.fill(profileName);
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/bedrock/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: {
+          name: string;
+          value?: { value?: string; ref?: string };
+          bedrock_key_config?: { profile?: { value?: string }; region?: { value?: string } };
+        }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.value?.value ?? "").toBe("");
+      expect(saved?.value?.ref ?? "").toBe("");
+      expect(saved?.bedrock_key_config?.profile?.value).toBe("team************************file");
+      expect(saved?.bedrock_key_config?.region?.value).toBe("us-east-1");
+
+      await openKeyEditor(keyName);
+      await expect(page.getByTestId("apikey-bedrock-profile-tab")).toHaveAttribute("data-state", "active");
+      await expect(page.getByTestId("apikey-bedrock-profile-input")).toHaveValue("team************************file");
+      await providersPage.keyCancelBtn.click();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+    });
+
   test.describe("Custom Providers", () => {
     test("should open custom provider creation sheet", async ({
       providersPage,
@@ -1431,6 +1510,38 @@ test.describe("Providers", () => {
   });
 
   test.describe("Form Validation", () => {
+    test("should require a Bedrock AWS profile and clear it when switching auth methods", async ({
+      providersPage,
+    }) => {
+      if (!(await providersPage.providerExists("bedrock"))) {
+        await providersPage.addKnownProviderFromDropdown("bedrock");
+        createdProviders.push("bedrock");
+      }
+      await expect(providersPage.getProviderItem("bedrock")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("bedrock");
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      const page = providersPage.page;
+      const profileTab = page.getByTestId("apikey-bedrock-profile-tab");
+      const profileInput = page.getByTestId("apikey-bedrock-profile-input");
+      await profileTab.click();
+      await expect(profileInput).toBeVisible();
+
+      await providersPage.keySaveBtn.click();
+      await expect(page.getByText("AWS Profile is required")).toBeVisible();
+
+      await profileInput.fill("team-a");
+      await page.getByTestId("apikey-bedrock-iam-role-tab").click();
+      await expect(profileInput).not.toBeVisible();
+      await profileTab.click();
+      await expect(profileInput).toHaveValue("");
+
+      await providersPage.keyCancelBtn.click();
+    });
+
     test("should require name for custom provider", async ({
       providersPage,
     }) => {

@@ -2204,7 +2204,11 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							<FormItem>
 								<FormLabel>{t("providers.keys.regionRequired")}</FormLabel>
 								<FormControl>
-									<SecretVarInput placeholder={t("providers.keys.awsRegionPlaceholder")} {...field} />
+									<SecretVarInput
+										data-testid="apikey-bedrock-region-input"
+										placeholder={t("providers.keys.awsRegionPlaceholder")}
+										{...field}
+									/>
 								</FormControl>
 								<FormMessage />
 							</FormItem>
