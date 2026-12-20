@@ -316,6 +316,56 @@ func TestToGeminiResponsesStreamResponse_IncompleteCarriesFinishReason(t *testin
 	}
 }
 
+// TestToGeminiResponsesStreamResponse_ChatRefusal finishes the turn only on the terminal response.
+func TestToGeminiResponsesStreamResponse_ChatRefusal(t *testing.T) {
+	for _, test := range []struct {
+		finish string
+		want   FinishReason
+	}{
+		{"stop", FinishReasonStop},
+		{"length", FinishReasonMaxTokens},
+		{"content_filter", FinishReasonSafety},
+	} {
+		t.Run(test.finish, func(t *testing.T) {
+			chat := schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+					Delta: &schemas.ChatStreamResponseChoiceDelta{Refusal: schemas.Ptr("not available")},
+				},
+				FinishReason: &test.finish,
+			}}}
+			state := schemas.AcquireChatToResponsesStreamState()
+			defer schemas.ReleaseChatToResponsesStreamState(state)
+			stream := NewBifrostToGeminiStreamState()
+			var reasons []FinishReason
+			var text []string
+			for _, event := range chat.ToBifrostResponsesStreamResponse(state) {
+				// HandleOpenAIChatCompletionStreaming stamps each converted event.
+				event.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
+				if out := ToGeminiResponsesStreamResponse(event, stream); out != nil {
+					for _, candidate := range out.Candidates {
+						if candidate.FinishReason != "" {
+							reasons = append(reasons, candidate.FinishReason)
+						}
+						if candidate.Content != nil {
+							for _, part := range candidate.Content.Parts {
+								text = append(text, part.Text)
+							}
+						}
+					}
+				}
+			}
+			if !slices.Equal(text, []string{"not available"}) || !slices.Equal(reasons, []FinishReason{test.want}) {
+				t.Fatalf("content %q, finish reasons %v; want refusal and only %s", text, reasons, test.want)
+			}
+		})
+	}
+	native := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeRefusalDone, Refusal: schemas.Ptr("native")}
+	out := ToGeminiResponsesStreamResponse(native, NewBifrostToGeminiStreamState())
+	if out == nil || len(out.Candidates) != 1 || out.Candidates[0].FinishReason != FinishReasonSafety {
+		t.Fatalf("native refusal.done must keep its safety finish: %+v", out)
+	}
+}
+
 // Follow-up to #7601: when thinking consumes the whole output budget, Gemini's
 // streaming endpoint answers 200 with an empty SSE body -- no chunk, no finishReason.
 // The finalize path then synthesized a bare response.completed with no status, no

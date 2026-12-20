@@ -3,7 +3,6 @@ package schemas
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1146,6 +1145,9 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 					}
 
 					// Convert specific block types
+					if block.ResponsesOutputMessageContentRefusal != nil && block.Type == ResponsesOutputMessageContentTypeRefusal {
+						chatBlocks[i].Refusal = &block.Refusal
+					}
 					if block.ResponsesInputMessageContentBlockImage != nil {
 						chatBlocks[i].ImageURLStruct = &ChatInputImage{
 							Detail: block.ResponsesInputMessageContentBlockImage.Detail,
@@ -1983,6 +1985,11 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 	return chatResp
 }
 
+type closedChatMessage struct {
+	outputIndex int
+	item        ResponsesMessage
+}
+
 // ChatToResponsesStreamState tracks state during Chat-to-Responses streaming conversion
 type ChatToResponsesStreamState struct {
 	ToolArgumentBuffers   map[string]string   // Maps tool call ID to accumulated argument JSON
@@ -1998,6 +2005,10 @@ type ChatToResponsesStreamState struct {
 	TextItemClosed        bool                // Whether text item has been closed
 	TextItemHasContent    bool                // Whether text item has received any content deltas
 	TextBuffer            strings.Builder     // Accumulated text deltas for output_text.done/content_part.done
+	messageItemID         string              // Kept separate from user-provided tool call IDs
+	closedMessages        []closedChatMessage // Snapshots in output_item.done, including messages before tools
+	refusalBuffer         strings.Builder     // Refusal fragments belong to their own message part
+	refusalFirst          bool                // Content indexes follow the order parts first appear
 	TextOutputIndex       int                 // Output index assigned to the text/message item
 	ReasoningItemAdded    bool                // Whether the reasoning item has been opened
 	ReasoningItemClosed   bool                // Whether the reasoning item has been closed
@@ -2074,6 +2085,10 @@ func AcquireChatToResponsesStreamState() *ChatToResponsesStreamState {
 	state.TextItemClosed = false
 	state.TextItemHasContent = false
 	state.TextBuffer = strings.Builder{}
+	state.messageItemID = ""
+	state.closedMessages = nil
+	state.refusalBuffer.Reset()
+	state.refusalFirst = false
 	state.TextOutputIndex = 0
 	state.ReasoningItemAdded = false
 	state.ReasoningItemClosed = false
@@ -2116,6 +2131,10 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.TextItemClosed = false
 		state.TextItemHasContent = false
 		state.TextBuffer = strings.Builder{}
+		state.messageItemID = ""
+		state.closedMessages = nil
+		state.refusalBuffer.Reset()
+		state.refusalFirst = false
 		state.TextOutputIndex = 0
 		state.ReasoningItemAdded = false
 		state.ReasoningItemClosed = false
@@ -2218,6 +2237,17 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	hasContent := delta.Content != nil && *delta.Content != ""
 	hasReasoning := delta.Reasoning != nil && *delta.Reasoning != ""
 
+	// A tool opening first reserves slot zero. Whichever comes first, reasoning
+	// or an assistant message, fills that slot exactly once.
+	nextMessageIndex := func() int {
+		if state.CurrentOutputIndex > 0 && !state.ReasoningItemAdded && !state.TextItemAdded && len(state.closedMessages) == 0 {
+			return 0
+		}
+		index := state.CurrentOutputIndex
+		state.CurrentOutputIndex++
+		return index
+	}
+
 	// closeReasoningItem brackets the reasoning block with an output_item.done so the
 	// reverse converters emit a content_block_stop. Called before the text/tool blocks
 	// open and at finish, so reasoning is fully closed before any other block starts —
@@ -2259,8 +2289,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	// Skip once closed: a reasoning chunk resuming after text/tool would emit a delta past its stop.
 	if hasReasoning && !state.ReasoningItemClosed {
 		if !state.ReasoningItemAdded {
-			outputIndex := state.CurrentOutputIndex
-			state.CurrentOutputIndex++
+			outputIndex := nextMessageIndex()
 			var itemID string
 			if state.MessageID == nil {
 				itemID = fmt.Sprintf("item_%d_reasoning", outputIndex)
@@ -2307,15 +2336,34 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		state.SequenceNumber++
 	}
 
-	// Text content delta. Reasoning (if any) is closed first so blocks never overlap.
-	// Content that arrives after a tool call closed the text item is dropped: that item
-	// already sent output_item.done, so another delta on it is a malformed stream.
-	if hasContent && !state.TextItemClosed {
+	// Never append to a message that already emitted output_item.done. A refusal
+	// on either side of a tool can split the answer across two assistant items.
+	// Keep ignoring trailing text on ordinary text-to-tool streams.
+	hasRefusal := delta.Refusal != nil && *delta.Refusal != ""
+	if state.TextItemClosed && (hasRefusal || (hasContent && state.refusalBuffer.Len() > 0)) {
+		state.TextItemAdded = false
+		state.TextItemClosed = false
+		state.TextBuffer.Reset()
+		state.refusalBuffer.Reset()
+	}
+	emitPartEvent := func(kind ResponsesStreamResponseType, index int, itemID *string) *BifrostResponsesStreamResponse {
+		event := &BifrostResponsesStreamResponse{
+			Type:           kind,
+			SequenceNumber: state.SequenceNumber,
+			OutputIndex:    Ptr(state.TextOutputIndex),
+			ContentIndex:   Ptr(index),
+			ItemID:         itemID,
+			ExtraFields:    cr.ExtraFields,
+		}
+		responses = append(responses, event)
+		state.SequenceNumber++
+		return event
+	}
+	if (hasContent || hasRefusal) && !state.TextItemClosed {
 		closeReasoningItem()
 
 		if !state.TextItemAdded {
-			outputIndex := state.CurrentOutputIndex
-			state.CurrentOutputIndex++
+			outputIndex := nextMessageIndex()
 			state.TextOutputIndex = outputIndex
 			// Generate stable ID for text item
 			var itemID string
@@ -2324,7 +2372,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			} else {
 				itemID = fmt.Sprintf("msg_%s_item_%d", *state.MessageID, outputIndex)
 			}
-			state.ItemIDs["text"] = itemID
+			state.messageItemID = itemID
 
 			messageType := ResponsesMessageTypeMessage
 			role := ResponsesInputMessageRoleAssistant
@@ -2348,48 +2396,58 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			})
 			state.SequenceNumber++
 			state.TextItemAdded = true
-
-			// Emit content_part.added with empty output_text part
-			emptyText := ""
-			part := &ResponsesMessageContentBlock{
-				Type: ResponsesOutputMessageContentTypeText,
-				Text: &emptyText,
-				ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-					LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-					Annotations: []ResponsesOutputMessageContentTextAnnotation{},
-				},
-			}
-			responses = append(responses, &BifrostResponsesStreamResponse{
-				Type:           ResponsesStreamResponseTypeContentPartAdded,
-				SequenceNumber: state.SequenceNumber,
-				OutputIndex:    Ptr(outputIndex),
-				ContentIndex:   Ptr(0),
-				ItemID:         &itemID,
-				Part:           part,
-				ExtraFields:    cr.ExtraFields,
-			})
-			state.SequenceNumber++
+			state.refusalFirst = !hasContent
 		}
 
-		itemID := state.ItemIDs["text"]
-		contentDelta := *delta.Content
-		state.TextBuffer.WriteString(contentDelta)
+		itemID := Ptr(state.messageItemID)
+		textIndex, refusalIndex := state.messagePartIndexes()
+		if hasContent {
+			if state.TextBuffer.Len() == 0 {
+				emitPartEvent(ResponsesStreamResponseTypeContentPartAdded, textIndex, itemID).Part = Ptr(chatStreamTextPart(""))
+			}
+			state.TextBuffer.WriteString(*delta.Content)
+			event := emitPartEvent(ResponsesStreamResponseTypeOutputTextDelta, textIndex, itemID)
+			event.Delta = Ptr(*delta.Content)
+			event.LogProbs = []ResponsesOutputMessageContentTextLogProb{}
+		}
+		if hasRefusal {
+			if state.refusalBuffer.Len() == 0 {
+				emitPartEvent(ResponsesStreamResponseTypeContentPartAdded, refusalIndex, itemID).Part = Ptr(chatStreamRefusalPart(""))
+			}
+			state.refusalBuffer.WriteString(*delta.Refusal)
+			emitPartEvent(ResponsesStreamResponseTypeRefusalDelta, refusalIndex, itemID).Delta = Ptr(*delta.Refusal)
+		}
+		state.TextItemHasContent = true
+	}
 
-		response := &BifrostResponsesStreamResponse{
-			Type:           ResponsesStreamResponseTypeOutputTextDelta,
+	// Both tool transitions and terminal chunks close every open part before
+	// closing the message. Done events carry snapshots, not another delta.
+	closeMessage := func(status string) {
+		if !state.TextItemAdded || state.TextItemClosed {
+			return
+		}
+		item := state.messageOutput(status)
+		for index, part := range item.Content.ContentBlocks {
+			if part.Type == ResponsesOutputMessageContentTypeRefusal {
+				emitPartEvent(ResponsesStreamResponseTypeRefusalDone, index, item.ID).Refusal = Ptr(part.Refusal)
+			} else {
+				event := emitPartEvent(ResponsesStreamResponseTypeOutputTextDone, index, item.ID)
+				event.Text = part.Text
+				event.LogProbs = []ResponsesOutputMessageContentTextLogProb{}
+			}
+			emitPartEvent(ResponsesStreamResponseTypeContentPartDone, index, item.ID).Part = &part
+		}
+		responses = append(responses, &BifrostResponsesStreamResponse{
+			Type:           ResponsesStreamResponseTypeOutputItemDone,
 			SequenceNumber: state.SequenceNumber,
 			OutputIndex:    Ptr(state.TextOutputIndex),
 			ContentIndex:   Ptr(0),
-			Delta:          &contentDelta,
-			LogProbs:       []ResponsesOutputMessageContentTextLogProb{},
+			Item:           &item,
 			ExtraFields:    cr.ExtraFields,
-		}
-		if itemID != "" {
-			response.ItemID = &itemID
-		}
-		responses = append(responses, response)
+		})
 		state.SequenceNumber++
-		state.TextItemHasContent = true
+		state.TextItemClosed = true
+		state.closedMessages = append(state.closedMessages, closedChatMessage{state.TextOutputIndex, item})
 	}
 
 	if len(delta.ToolCalls) > 0 {
@@ -2417,80 +2475,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			if _, exists := state.ToolCallOutputIndices[toolCallID]; !exists {
 				// Close reasoning item so its thinking block is bracketed before the tool block.
 				closeReasoningItem()
-				// Close text item if still open and has content
-				if state.TextItemAdded && !state.TextItemClosed && state.TextItemHasContent {
-					outputIndex := state.TextOutputIndex
-					itemID := state.ItemIDs["text"]
-
-					finalText := state.TextBuffer.String()
-					responses = append(responses, &BifrostResponsesStreamResponse{
-						Type:           ResponsesStreamResponseTypeOutputTextDone,
-						SequenceNumber: state.SequenceNumber,
-						OutputIndex:    Ptr(outputIndex),
-						ContentIndex:   Ptr(0),
-						ItemID:         &itemID,
-						Text:           &finalText,
-						LogProbs:       []ResponsesOutputMessageContentTextLogProb{},
-						ExtraFields:    cr.ExtraFields,
-					})
-					state.SequenceNumber++
-
-					// Emit content_part.done
-					part := &ResponsesMessageContentBlock{
-						Type: ResponsesOutputMessageContentTypeText,
-						Text: &finalText,
-						ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-							LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-							Annotations: []ResponsesOutputMessageContentTextAnnotation{},
-						},
-					}
-					responses = append(responses, &BifrostResponsesStreamResponse{
-						Type:           ResponsesStreamResponseTypeContentPartDone,
-						SequenceNumber: state.SequenceNumber,
-						OutputIndex:    Ptr(outputIndex),
-						ContentIndex:   Ptr(0),
-						ItemID:         &itemID,
-						Part:           part,
-						ExtraFields:    cr.ExtraFields,
-					})
-					state.SequenceNumber++
-
-					// Emit output_item.done
-					statusCompleted := "completed"
-					messageType := ResponsesMessageTypeMessage
-					role := ResponsesInputMessageRoleAssistant
-					textType := ResponsesOutputMessageContentTypeText
-					doneItem := &ResponsesMessage{
-						Type:   &messageType,
-						Role:   &role,
-						Status: &statusCompleted,
-						Content: &ResponsesMessageContent{
-							ContentBlocks: []ResponsesMessageContentBlock{
-								{
-									Type: textType,
-									Text: &finalText,
-									ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-										LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-										Annotations: []ResponsesOutputMessageContentTextAnnotation{},
-									},
-								},
-							},
-						},
-					}
-					if itemID != "" {
-						doneItem.ID = &itemID
-					}
-					responses = append(responses, &BifrostResponsesStreamResponse{
-						Type:           ResponsesStreamResponseTypeOutputItemDone,
-						SequenceNumber: state.SequenceNumber,
-						OutputIndex:    Ptr(outputIndex),
-						ContentIndex:   Ptr(0),
-						Item:           doneItem,
-						ExtraFields:    cr.ExtraFields,
-					})
-					state.SequenceNumber++
-					state.TextItemClosed = true
-				}
+				closeMessage("completed")
 
 				// Assign new output index for tool call
 				outputIndex := state.CurrentOutputIndex
@@ -2558,19 +2543,6 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		}
 	}
 
-	if delta.Refusal != nil && *delta.Refusal != "" {
-		// Refusal delta
-		response := &BifrostResponsesStreamResponse{
-			Type:           ResponsesStreamResponseTypeRefusalDelta,
-			SequenceNumber: state.SequenceNumber,
-			OutputIndex:    Ptr(0),
-			Refusal:        delta.Refusal,
-			ExtraFields:    cr.ExtraFields,
-		}
-		responses = append(responses, response)
-		state.SequenceNumber++
-	}
-
 	// Check if this is a completion chunk with finish_reason
 	if choice.FinishReason != nil {
 		terminalEventType, terminalStatus, terminalIncompleteDetails := responsesTerminalFromChatFinishReason(choice.FinishReason)
@@ -2578,81 +2550,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		// Close reasoning item if the stream ends while it is still open (reasoning-only
 		// or reasoning cut short), so the thinking block is bracketed by a content_block_stop.
 		closeReasoningItem()
-
-		// Close text item if still open (regardless of whether it has content, to support reasoning-only responses)
-		if state.TextItemAdded && !state.TextItemClosed {
-			outputIndex := state.TextOutputIndex
-			itemID := state.ItemIDs["text"]
-
-			finalText := state.TextBuffer.String()
-			responses = append(responses, &BifrostResponsesStreamResponse{
-				Type:           ResponsesStreamResponseTypeOutputTextDone,
-				SequenceNumber: state.SequenceNumber,
-				OutputIndex:    Ptr(outputIndex),
-				ContentIndex:   Ptr(0),
-				ItemID:         &itemID,
-				Text:           &finalText,
-				LogProbs:       []ResponsesOutputMessageContentTextLogProb{},
-				ExtraFields:    cr.ExtraFields,
-			})
-			state.SequenceNumber++
-
-			// Emit content_part.done
-			part := &ResponsesMessageContentBlock{
-				Type: ResponsesOutputMessageContentTypeText,
-				Text: &finalText,
-				ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-					LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-					Annotations: []ResponsesOutputMessageContentTextAnnotation{},
-				},
-			}
-			responses = append(responses, &BifrostResponsesStreamResponse{
-				Type:           ResponsesStreamResponseTypeContentPartDone,
-				SequenceNumber: state.SequenceNumber,
-				OutputIndex:    Ptr(outputIndex),
-				ContentIndex:   Ptr(0),
-				ItemID:         &itemID,
-				Part:           part,
-				ExtraFields:    cr.ExtraFields,
-			})
-			state.SequenceNumber++
-
-			// Emit output_item.done
-			statusFinal := terminalStatus
-			messageType := ResponsesMessageTypeMessage
-			role := ResponsesInputMessageRoleAssistant
-			textType := ResponsesOutputMessageContentTypeText
-			doneItem := &ResponsesMessage{
-				Type:   &messageType,
-				Role:   &role,
-				Status: &statusFinal,
-				Content: &ResponsesMessageContent{
-					ContentBlocks: []ResponsesMessageContentBlock{
-						{
-							Type: textType,
-							Text: &finalText,
-							ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-								LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-								Annotations: []ResponsesOutputMessageContentTextAnnotation{},
-							},
-						},
-					},
-				},
-			}
-			if itemID != "" {
-				doneItem.ID = &itemID
-			}
-			responses = append(responses, &BifrostResponsesStreamResponse{
-				Type:           ResponsesStreamResponseTypeOutputItemDone,
-				SequenceNumber: state.SequenceNumber,
-				OutputIndex:    Ptr(outputIndex),
-				ContentIndex:   Ptr(0),
-				Item:           doneItem,
-				ExtraFields:    cr.ExtraFields,
-			})
-			state.SequenceNumber++
-			state.TextItemClosed = true
-		}
+		closeMessage(terminalStatus)
 
 		// Close any open tool call items and emit function_call_arguments.done
 		for toolCallID, args := range state.ToolArgumentBuffers {
@@ -2734,7 +2632,11 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		if state.Model != nil {
 			response.Model = *state.Model
 		}
-		var allOutput []ResponsesMessage
+		// Place each item at its streaming index, even when tools and messages alternate.
+		allOutput := make([]ResponsesMessage, state.CurrentOutputIndex)
+		for _, message := range state.closedMessages {
+			allOutput[message.outputIndex] = message.item
+		}
 
 		// Reasoning first (output index 0), mirroring the non-streaming converter's ordering.
 		if state.ReasoningItemAdded {
@@ -2754,55 +2656,10 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			if itemID != "" {
 				rMsg.ID = &itemID
 			}
-			allOutput = append(allOutput, rMsg)
+			allOutput[state.ReasoningOutputIndex] = rMsg
 		}
 
-		if state.TextItemAdded {
-			statusFinal := terminalStatus
-			messageType := ResponsesMessageTypeMessage
-			role := ResponsesInputMessageRoleAssistant
-			textType := ResponsesOutputMessageContentTypeText
-			finalText := state.TextBuffer.String()
-			itemID := state.ItemIDs["text"]
-
-			msg := ResponsesMessage{
-				Type:   &messageType,
-				Role:   &role,
-				Status: &statusFinal,
-				Content: &ResponsesMessageContent{
-					ContentBlocks: []ResponsesMessageContentBlock{
-						{
-							Type: textType,
-							Text: &finalText,
-							ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-								LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-								Annotations: []ResponsesOutputMessageContentTextAnnotation{},
-							},
-						},
-					},
-				},
-			}
-			if itemID != "" {
-				msg.ID = &itemID
-			}
-			allOutput = append(allOutput, msg)
-		}
-
-		// Collect tool call IDs sorted by outputIndex for deterministic order
-		type toolCallEntry struct {
-			toolCallID  string
-			outputIndex int
-		}
-		var toolCallEntries []toolCallEntry
 		for toolCallID, outputIndex := range state.ToolCallOutputIndices {
-			toolCallEntries = append(toolCallEntries, toolCallEntry{toolCallID: toolCallID, outputIndex: outputIndex})
-		}
-		sort.Slice(toolCallEntries, func(i, j int) bool {
-			return toolCallEntries[i].outputIndex < toolCallEntries[j].outputIndex
-		})
-
-		for _, entry := range toolCallEntries {
-			toolCallID := entry.toolCallID
 			statusFinal := terminalStatus
 			messageType := ResponsesMessageTypeFunctionCall
 			callName, hasName := state.ToolCallNames[toolCallID]
@@ -2824,7 +2681,11 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			if itemID != "" {
 				fcMsg.ID = &itemID
 			}
-			allOutput = append(allOutput, fcMsg)
+			allOutput[outputIndex] = fcMsg
+		}
+		if len(allOutput) > 0 && !state.TextItemAdded && !state.ReasoningItemAdded {
+			// A tool-only stream never used the reserved message slot.
+			allOutput = allOutput[1:]
 		}
 
 		if len(allOutput) > 0 {
@@ -2852,6 +2713,53 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	}
 
 	return responses
+}
+
+func chatStreamTextPart(text string) ResponsesMessageContentBlock {
+	return ResponsesMessageContentBlock{
+		Type: ResponsesOutputMessageContentTypeText,
+		Text: Ptr(text),
+		ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
+			LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
+			Annotations: []ResponsesOutputMessageContentTextAnnotation{},
+		},
+	}
+}
+
+func chatStreamRefusalPart(refusal string) ResponsesMessageContentBlock {
+	return ResponsesMessageContentBlock{
+		Type:                                 ResponsesOutputMessageContentTypeRefusal,
+		ResponsesOutputMessageContentRefusal: &ResponsesOutputMessageContentRefusal{Refusal: refusal},
+	}
+}
+
+func (state *ChatToResponsesStreamState) messagePartIndexes() (text, refusal int) {
+	if state.refusalFirst {
+		return 1, 0
+	}
+	return 0, 1
+}
+
+func (state *ChatToResponsesStreamState) messageOutput(status string) ResponsesMessage {
+	count := 1
+	if state.TextBuffer.Len() != 0 && state.refusalBuffer.Len() != 0 {
+		count++
+	}
+	parts := make([]ResponsesMessageContentBlock, count)
+	textIndex, refusalIndex := state.messagePartIndexes()
+	if state.TextBuffer.Len() != 0 {
+		parts[textIndex] = chatStreamTextPart(state.TextBuffer.String())
+	}
+	if state.refusalBuffer.Len() != 0 {
+		parts[refusalIndex] = chatStreamRefusalPart(state.refusalBuffer.String())
+	}
+	return ResponsesMessage{
+		ID:      Ptr(state.messageItemID),
+		Type:    Ptr(ResponsesMessageTypeMessage),
+		Role:    Ptr(ResponsesInputMessageRoleAssistant),
+		Status:  &status,
+		Content: &ResponsesMessageContent{ContentBlocks: parts},
+	}
 }
 
 // chatToolCallIndex maps a Responses output index to a chat tool call index, the way the
@@ -2920,12 +2828,17 @@ func (rsr *BifrostResponsesStreamResponse) ToBifrostChatResponse() *BifrostChatR
 		return resp
 
 	case ResponsesStreamResponseTypeRefusalDelta:
+		refusal := rsr.Delta
+		if refusal == nil {
+			// Older gateways sent the fragment in the done event's field.
+			refusal = rsr.Refusal
+		}
 		resp.Choices = []BifrostResponseChoice{
 			{
 				Index: 0,
 				ChatStreamResponseChoice: &ChatStreamResponseChoice{
 					Delta: &ChatStreamResponseChoiceDelta{
-						Refusal: rsr.Refusal,
+						Refusal: refusal,
 					},
 				},
 			},

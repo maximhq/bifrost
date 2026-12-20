@@ -165,6 +165,69 @@ func TestBuildResponsesMessageConcatenatesTextDeltas(t *testing.T) {
 	}
 }
 
+func textAndRefusalChunks(delta, refusal *string) []*ResponsesStreamChunk {
+	item := &schemas.ResponsesMessage{
+		ID:   schemas.Ptr("msg_1"),
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+	}
+	outputIndex := schemas.Ptr(0)
+	return []*ResponsesStreamChunk{
+		{ChunkIndex: 0, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: outputIndex, Item: item,
+		}},
+		{ChunkIndex: 1, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: outputIndex,
+			ItemID: item.ID, ContentIndex: schemas.Ptr(0), Delta: schemas.Ptr("hello"),
+		}},
+		{ChunkIndex: 2, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeRefusalDelta, OutputIndex: outputIndex,
+			ItemID: item.ID, ContentIndex: schemas.Ptr(1), Delta: delta, Refusal: refusal,
+		}},
+	}
+}
+
+// TestBuildResponsesMessagesFromChunksKeepsTextAndRefusal checks both parts of one assistant
+// item without relying on a final snapshot to supply the refusal.
+func TestBuildResponsesMessagesFromChunksKeepsTextAndRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		delta   *string
+		refusal *string
+		want    string
+	}{
+		{"standard delta", schemas.Ptr("cannot help"), nil, "cannot help"},
+		{"legacy refusal", nil, schemas.Ptr("cannot help"), "cannot help"},
+		{"delta wins", schemas.Ptr("cannot help"), schemas.Ptr("legacy"), "cannot help"},
+		{"empty delta wins", schemas.Ptr(""), schemas.Ptr("legacy"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			messages := BuildResponsesMessagesFromChunks(textAndRefusalChunks(tc.delta, tc.refusal))
+
+			require.Len(t, messages, 1)
+			require.Equal(t, schemas.Ptr("msg_1"), messages[0].ID)
+			require.NotNil(t, messages[0].Content)
+			blocks := messages[0].Content.ContentBlocks
+			require.Len(t, blocks, 2)
+			require.Equal(t, schemas.ResponsesOutputMessageContentTypeText, blocks[0].Type)
+			require.Equal(t, schemas.Ptr("hello"), blocks[0].Text)
+			require.Equal(t, schemas.ResponsesOutputMessageContentTypeRefusal, blocks[1].Type)
+			require.NotNil(t, blocks[1].ResponsesOutputMessageContentRefusal)
+			require.Equal(t, tc.want, blocks[1].Refusal)
+		})
+	}
+}
+
+// BenchmarkBuildResponsesMessagesFromChunksTextAndRefusal measures an assistant
+// item whose two content blocks are assembled from standard deltas.
+func BenchmarkBuildResponsesMessagesFromChunksTextAndRefusal(b *testing.B) {
+	chunks := textAndRefusalChunks(schemas.Ptr("cannot help"), nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		BuildResponsesMessagesFromChunks(chunks)
+	}
+}
+
 // TestBuildResponsesMessageRoutesParallelToolArgs verifies that interleaved
 // function-call argument deltas are routed to the correct item by ItemID and
 // concatenated independently.

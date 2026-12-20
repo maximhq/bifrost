@@ -5467,6 +5467,10 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 		}
 
 	case ResponsesStreamResponseTypeContentPartAdded, ResponsesStreamResponseTypeContentPartDone:
+		// A refusal is its own part type, without text annotations or logprobs.
+		if result.Part != nil && result.Part.Type == ResponsesOutputMessageContentTypeRefusal {
+			break
+		}
 		// Ensure part has proper structure
 		if result.Part == nil {
 			result.Part = &ResponsesMessageContentBlock{

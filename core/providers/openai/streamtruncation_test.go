@@ -15,6 +15,9 @@ import (
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 	"net"
 	"sync"
@@ -1298,6 +1301,45 @@ func chatChunkNullDeltaFinish(finishReason string) string {
 	return `data: {"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model",` +
 		`"choices":[{"index":0,"delta":null,"finish_reason":"` + finishReason + `"}],` +
 		`"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}` + "\n\n"
+}
+
+// A client can replay a previous Responses output as the next turn's input.
+// Check the Chat request that actually leaves the fallback, not just its Go value.
+func TestResponsesStreamFallbackReplaysRefusalHistory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.True(t, strings.HasSuffix(r.URL.Path, "/chat/completions"), "unexpected path: %s", r.URL.Path)
+		assert.JSONEq(t, `[{"type":"refusal","refusal":"Not available."}]`, gjson.GetBytes(body, "messages.0.content").Raw)
+		assert.JSONEq(t, `[{"type":"text","text":"A"},{"type":"refusal","refusal":"不能"},{"type":"text","text":"B"}]`,
+			gjson.GetBytes(body, "messages.2.content").Raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, err = io.WriteString(w, chatChunk("ok", nil)+chatChunkNullDeltaFinish("stop")+"data: [DONE]\n\n")
+		assert.NoError(t, err)
+	}))
+	defer server.Close()
+
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL},
+		CustomProviderConfig: &schemas.CustomProviderConfig{
+			AllowedRequests: &schemas.AllowedRequests{ChatCompletionStream: true, ResponsesStream: false},
+		},
+	}, testNoopLogger{})
+	request := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "repro-model"}
+	require.NoError(t, schemas.Unmarshal([]byte(`[
+		{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Not available."}]},
+		{"role":"user","content":"another question"},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A"},{"type":"refusal","refusal":"不能"},{"type":"output_text","text":"B"}]},
+		{"role":"user","content":"continue"}
+	]`), &request.Input))
+
+	stream, bifrostErr := provider.ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), request)
+	require.Nil(t, bifrostErr)
+	chunks := collectChunks(t, stream)
+	require.NotEmpty(t, chunks)
+	for _, chunk := range chunks {
+		require.Nil(t, chunk.BifrostError)
+	}
 }
 
 // A Responses request that falls back to Chat Completions (because the custom

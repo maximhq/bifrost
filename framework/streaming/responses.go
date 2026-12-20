@@ -996,8 +996,12 @@ func BuildResponsesMessagesFromChunks(chunks []*ResponsesStreamChunk) []schemas.
 			if len(messages) == 0 {
 				messages = append(messages, createNewMessage())
 			}
-			// Accumulate refusal delta into the most recent message
-			if resp.Refusal != nil && resp.ContentIndex != nil && len(messages) > 0 {
+			refusal := resp.Delta
+			if refusal == nil {
+				// Older streams carry the fragment in Refusal.
+				refusal = resp.Refusal
+			}
+			if refusal != nil && resp.ContentIndex != nil && len(messages) > 0 {
 				idx := len(messages) - 1
 				ensureContentBlock(&messages[idx], *resp.ContentIndex, schemas.ResponsesOutputMessageContentTypeRefusal)
 				block := &messages[idx].Content.ContentBlocks[*resp.ContentIndex]
@@ -1005,7 +1009,7 @@ func BuildResponsesMessagesFromChunks(chunks []*ResponsesStreamChunk) []schemas.
 				if block.ResponsesOutputMessageContentRefusal != nil {
 					seed = &block.ResponsesOutputMessageContentRefusal.Refusal
 				}
-				builderFor(getAccum(idx).cbRefusal, *resp.ContentIndex, seed).WriteString(*resp.Refusal)
+				builderFor(getAccum(idx).cbRefusal, *resp.ContentIndex, seed).WriteString(*refusal)
 			}
 
 		case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
