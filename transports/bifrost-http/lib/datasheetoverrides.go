@@ -124,6 +124,14 @@ func loadDatasheetOverridesFromFile(ctx context.Context, config *Config, configD
 		logger.Warn("failed to read datasheet overrides, config.json entries not applied: %v", err)
 		return
 	}
+	reconcileStoredDatasheetOverrides(ctx, config, rows, stored, inFile, prune)
+	if err := config.ModelCatalog.ReloadDatasheetOverrides(ctx); err != nil {
+		logger.Warn("failed to reload datasheet overrides after applying config.json: %v", err)
+	}
+}
+
+// reconcileStoredDatasheetOverrides writes changed file entries and prunes when asked.
+func reconcileStoredDatasheetOverrides(ctx context.Context, config *Config, rows, stored []tables.TableDatasheetOverride, inFile map[string]bool, prune bool) {
 	storedByTarget := make(map[string]tables.TableDatasheetOverride, len(stored))
 	for _, row := range stored {
 		storedByTarget[datasheetOverrideTargetKey(row)] = row
