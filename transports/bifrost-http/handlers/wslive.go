@@ -74,7 +74,7 @@ func (h *WSLiveHandler) upgrade(ctx *fasthttp.RequestCtx, up *liveRequest, serve
 		WriteBufferSize: 4096,
 		CheckOrigin: func(ctx *fasthttp.RequestCtx) bool {
 			origin := string(ctx.Request.Header.Peek("Origin"))
-			return origin == "" || IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return origin == "" || IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	err := upgrader.Upgrade(ctx, func(conn *ws.Conn) {

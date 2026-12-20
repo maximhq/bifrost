@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 func testCredential(id string, headers map[string]string) cachedHeaderCredential {
@@ -115,20 +116,26 @@ func TestHeaderCredentialCache_EvictByMCPClient(t *testing.T) {
 	assert.Equal(t, 1, c.Len())
 }
 
-func TestHeaderCredentialCache_EvictByVirtualKey(t *testing.T) {
-	c := newTestCredentialCache(t)
+// TestHeaderCredentialCache_CallerLabelDropsAVirtualKeysCredentials checks that the virtual key's
+// caller label reaches its credentials on every client and nothing filed under another caller or mode.
+func TestHeaderCredentialCache_CallerLabelDropsAVirtualKeysCredentials(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	c, err := newHeaderCredentialCache(live)
+	require.NoError(t, err)
 	keyVK1A := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", "client-a")
 	keyVK1B := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk1", "client-b")
 	keyVK2 := headerCredentialCacheKey(schemas.MCPAuthModeVK, "vk2", "client-a")
 	// A user-mode identity that happens to equal the VK ID must survive:
-	// the eviction is scoped to vk-mode entries only.
+	// the label is scoped to vk-mode entries only.
 	keyUser := headerCredentialCacheKey(schemas.MCPAuthModeUser, "vk1", "client-a")
 	for i, k := range []string{keyVK1A, keyVK1B, keyVK2, keyUser} {
 		_, err := c.Fill(context.Background(), k, fillWithCredential(testCredential(fmt.Sprintf("vc%d", i), nil)))
 		require.NoError(t, err)
 	}
 
-	c.EvictByVirtualKey("vk1")
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk1"))
 	_, ok := c.Get(keyVK1A)
 	assert.False(t, ok)
 	_, ok = c.Get(keyVK1B)
@@ -138,26 +145,31 @@ func TestHeaderCredentialCache_EvictByVirtualKey(t *testing.T) {
 	_, ok = c.Get(keyUser)
 	assert.True(t, ok, "a user-mode identity equal to the VK ID must survive")
 
-	// Empty and unknown VK IDs are no-ops.
-	c.EvictByVirtualKey("")
-	c.EvictByVirtualKey("vk-x")
+	// An unknown VK's label is a no-op.
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk-x"))
 	assert.Equal(t, 2, c.Len())
 }
 
-func TestHeaderCredentialCache_EvictByUser(t *testing.T) {
-	c := newTestCredentialCache(t)
+// TestHeaderCredentialCache_CallerLabelDropsAUsersCredentials checks that the user's caller label
+// reaches the user's credentials on every client and nothing filed under another caller or mode.
+func TestHeaderCredentialCache_CallerLabelDropsAUsersCredentials(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	c, err := newHeaderCredentialCache(live)
+	require.NoError(t, err)
 	keyU1A := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", "client-a")
 	keyU1B := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u1", "client-b")
 	keyU2 := headerCredentialCacheKey(schemas.MCPAuthModeUser, "u2", "client-a")
 	// A vk-mode identity that happens to equal the user ID must survive:
-	// the eviction is scoped to user-mode entries only.
+	// the label is scoped to user-mode entries only.
 	keyVK := headerCredentialCacheKey(schemas.MCPAuthModeVK, "u1", "client-a")
 	for i, k := range []string{keyU1A, keyU1B, keyU2, keyVK} {
 		_, err := c.Fill(context.Background(), k, fillWithCredential(testCredential(fmt.Sprintf("uc%d", i), nil)))
 		require.NoError(t, err)
 	}
 
-	c.EvictByUser("u1")
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "u1"))
 	_, ok := c.Get(keyU1A)
 	assert.False(t, ok)
 	_, ok = c.Get(keyU1B)
@@ -167,25 +179,9 @@ func TestHeaderCredentialCache_EvictByUser(t *testing.T) {
 	_, ok = c.Get(keyVK)
 	assert.True(t, ok, "a vk-mode identity equal to the user ID must survive")
 
-	// Empty and unknown user IDs are no-ops.
-	c.EvictByUser("")
-	c.EvictByUser("u-x")
+	// An unknown user's label is a no-op.
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "u-x"))
 	assert.Equal(t, 2, c.Len())
-}
-
-func TestHeaderCredentialCache_Flush(t *testing.T) {
-	c := newTestCredentialCache(t)
-	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), fmt.Sprintf("k%d", i), fillWithCredential(testCredential(fmt.Sprintf("c%d", i), nil)))
-		require.NoError(t, err)
-	}
-
-	c.Flush()
-	assert.Equal(t, 0, c.Len())
-	for i := 1; i <= 3; i++ {
-		_, ok := c.Get(fmt.Sprintf("k%d", i))
-		assert.False(t, ok)
-	}
 }
 
 func TestHeaderCredentialCache_InflightDedup(t *testing.T) {

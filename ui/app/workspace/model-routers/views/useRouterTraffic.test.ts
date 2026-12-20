@@ -1,16 +1,16 @@
-import type { DimensionRankingEntry } from "@/lib/types/logs";
+import type { DimensionRankingEntry, ModelRankingEntry } from "@/lib/types/logs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
-	customRangeLabel,
-	routerRequests,
+	targetSplit,
 	tierSplit,
 	toRouterTraffic,
 	trafficLogsSearch,
 	trafficSelection,
 	type TrafficWindow,
 	trafficWindow,
+	useRouterTargetSplit,
 	useRouterTierSplit,
 	useRouterTraffic,
 } from "./useRouterTraffic";
@@ -18,11 +18,14 @@ import {
 const mocks = vi.hoisted(() => ({
 	// Stands in for the rankings read: called with the query argument, answers with the query's state.
 	rankings: vi.fn(),
+	// Stands in for the model rankings read, the same way.
+	modelRankings: vi.fn(),
 }));
 
 vi.mock("@/lib/store/apis/logsApi", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@/lib/store/apis/logsApi")>()),
 	useGetDimensionRankingsQuery: (arg: unknown) => mocks.rankings(arg),
+	useGetModelRankingsQuery: (arg: unknown, options: unknown) => mocks.modelRankings(arg, options),
 }));
 
 // readHook runs a hook through one render and returns what it gave.
@@ -118,30 +121,6 @@ describe("tierSplit", () => {
 	});
 });
 
-describe("routerRequests", () => {
-	const loaded = new Map([["support", { requests: 12, cost: 1, costTrend: null }]]);
-
-	test("shows nothing until the read has answered", () => {
-		expect(routerRequests(undefined, "support")).toBeUndefined();
-	});
-
-	test("shows a router's count once loaded", () => {
-		expect(routerRequests(loaded, "support")).toBe(12);
-	});
-
-	test("shows zero for a router the loaded read does not list", () => {
-		expect(routerRequests(loaded, "billing")).toBe(0);
-	});
-
-	test("shows zero for a router that took no requests", () => {
-		expect(routerRequests(new Map([["support", { requests: 0, cost: 0, costTrend: null }]]), "support")).toBe(0);
-	});
-
-	test("shows zero for every router when the read answered with none", () => {
-		expect(routerRequests(new Map(), "support")).toBe(0);
-	});
-});
-
 describe("trafficSelection", () => {
 	test("is the last seven days when the URL names no period", () => {
 		expect(trafficSelection(null, null, null)).toEqual({ period: "7d" });
@@ -187,24 +166,6 @@ describe("trafficLogsSearch", () => {
 	});
 });
 
-describe("customRangeLabel", () => {
-	// The formatter sets its dash between thin spaces; the label is compared with plain ones.
-	const plain = (label: string) => label.replace(/\s+/g, " ");
-
-	test("names a range by its two dates", () => {
-		const label = customRangeLabel(Date.UTC(2026, 2, 3, 12) / 1000, Date.UTC(2026, 2, 10, 12) / 1000, "en", "UTC");
-		expect(plain(label)).toBe("Mar 3 – 10, 2026");
-	});
-
-	test("reads the dates in the picker's timezone, so a range across its midnight names both days", () => {
-		// 23:30 on March 3 to 00:30 on March 4 in Los Angeles, which is all March 4 in UTC.
-		const start = Date.UTC(2026, 2, 4, 7, 30) / 1000;
-		const end = Date.UTC(2026, 2, 4, 8, 30) / 1000;
-		expect(plain(customRangeLabel(start, end, "en", "America/Los_Angeles"))).toBe("Mar 3 – 4, 2026");
-		expect(plain(customRangeLabel(start, end, "en", "UTC"))).toBe("Mar 4, 2026");
-	});
-});
-
 describe("useRouterTraffic", () => {
 	const window: TrafficWindow = { start_time: "2026-03-03T12:30:00.000Z", end_time: "2026-03-10T12:30:00.000Z" };
 	const answered = (rankings: DimensionRankingEntry[] | null) => ({ data: { rankings, dimension: "model_router" }, isLoading: false });
@@ -224,7 +185,6 @@ describe("useRouterTraffic", () => {
 		mocks.rankings.mockReturnValue({ data: undefined, isLoading: true });
 		const read = readHook(() => useRouterTraffic(window));
 		expect(read).toEqual({ byRouter: undefined, state: "pending" });
-		expect(routerRequests(read.byRouter, "support"), "the list shows no count yet").toBeUndefined();
 	});
 
 	test("has no figures, and says so, when the read failed with nothing to show", () => {
@@ -247,12 +207,11 @@ describe("useRouterTraffic", () => {
 		});
 	});
 
-	test("is ready with no figures when no router took a request, so each shows zero", () => {
+	test("is ready with no figures when no router took a request", () => {
 		mocks.rankings.mockReturnValue(answered([]));
 		const read = readHook(() => useRouterTraffic(window));
 		expect(read.state).toBe("ready");
 		expect(read.byRouter?.size).toBe(0);
-		expect(routerRequests(read.byRouter, "support")).toBe(0);
 	});
 
 	test("reads an answer that lists no rankings at all as no traffic", () => {
@@ -267,7 +226,7 @@ describe("useRouterTraffic", () => {
 		mocks.rankings.mockReturnValue({ ...answered([entry({ id: "support", total_requests: 17 })]), error: { status: 500 } });
 		const read = readHook(() => useRouterTraffic(window));
 		expect(read.state).toBe("ready");
-		expect(routerRequests(read.byRouter, "support")).toBe(17);
+		expect(read.byRouter?.get("support")?.requests).toBe(17);
 	});
 });
 
@@ -312,5 +271,42 @@ describe("useRouterTierSplit", () => {
 	test("shows every tier at zero when the router took nothing", () => {
 		mocks.rankings.mockReturnValue({ data: { rankings: null, dimension: "complexity_tier" } });
 		expect(readHook(() => useRouterTierSplit("support", window))?.map((count) => count.requests)).toEqual([0, 0, 0]);
+	});
+});
+
+describe("a router's requests by provider and model", () => {
+	const window: TrafficWindow = { start_time: "2026-03-03T12:30:00.000Z", end_time: "2026-03-10T12:30:00.000Z" };
+	const model = (provider: string, name: string, requests: number) =>
+		({ provider, model: name, total_requests: requests }) as unknown as ModelRankingEntry;
+
+	beforeEach(() => {
+		mocks.modelRankings.mockReset();
+	});
+
+	test("lists the pairs busiest first and leaves out those that took nothing", () => {
+		expect(targetSplit([model("openai", "gpt-4o-mini", 30), model("openai", "gpt-4o", 70), model("anthropic", "claude", 0)])).toEqual([
+			{ provider: "openai", model: "gpt-4o", requests: 70 },
+			{ provider: "openai", model: "gpt-4o-mini", requests: 30 },
+		]);
+	});
+
+	test("asks the model rankings for this router alone, over the same window, every pair, so each share is of all its requests", () => {
+		mocks.modelRankings.mockReturnValue({ data: undefined });
+		expect(readHook(() => useRouterTargetSplit("eu-azure", window))).toBeUndefined();
+		expect(mocks.modelRankings).toHaveBeenCalledWith(
+			{ filters: { ...window, model_router_ids: ["eu-azure"] }, all: true },
+			{ skip: false },
+		);
+	});
+
+	test("is not read for a router that does not need it", () => {
+		mocks.modelRankings.mockReturnValue({ data: undefined });
+		readHook(() => useRouterTargetSplit("support", window, true));
+		expect(mocks.modelRankings).toHaveBeenCalledWith(expect.anything(), { skip: true });
+	});
+
+	test("reads an answer that lists no rankings as no split", () => {
+		mocks.modelRankings.mockReturnValue({ data: { rankings: null } });
+		expect(readHook(() => useRouterTargetSplit("eu-azure", window))).toEqual([]);
 	});
 });

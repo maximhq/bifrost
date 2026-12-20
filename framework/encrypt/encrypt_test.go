@@ -1,6 +1,8 @@
 package encrypt
 
 import (
+	"encoding/base64"
+	"errors"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -216,7 +218,7 @@ func TestKDFDeterministic(t *testing.T) {
 
 	// Re-initialize with same passphrase (simulating restart)
 	Init(passphrase, bifrost.NewDefaultLogger(schemas.LogLevelInfo))
-	
+
 	// Should be able to decrypt the previously encrypted data
 	decrypted, err := Decrypt(encrypted1)
 	if err != nil {
@@ -241,5 +243,100 @@ func TestKDFDeterministic(t *testing.T) {
 
 	if decrypted2 != plaintext {
 		t.Errorf("Second decryption does not match original.\nExpected: %s\nGot: %s", plaintext, decrypted2)
+	}
+}
+
+// TestEncryptStrictRefusesWithoutKey pins the strict contract: with no key
+// configured, EncryptStrict returns ErrEncryptionKeyNotInitialized and no
+// values at all, never the plaintext that Encrypt passes through.
+func TestEncryptStrictRefusesWithoutKey(t *testing.T) {
+	keys.Store(nil)
+	got, err := EncryptStrict("callback-token", "callback-credentials")
+	if !errors.Is(err, ErrEncryptionKeyNotInitialized) {
+		t.Fatalf("EncryptStrict without a key: error = %v, want ErrEncryptionKeyNotInitialized", err)
+	}
+	if got != nil {
+		t.Fatalf("EncryptStrict without a key returned %q, want nil so no value can be persisted", got)
+	}
+}
+
+// TestEncryptStrictRoundTrip pins that every value comes back as ciphertext
+// that Decrypt opens to the exact input bytes, in input order, and that an
+// empty value stays empty.
+func TestEncryptStrictRoundTrip(t *testing.T) {
+	useKeySet(t, "strict-encryption-passphrase-for-tests", false)
+	inputs := []string{"env.GATEWAY_SECRET", `"quoted"`, "", "vault.bifrost/config_agent_push_configs/a/token"}
+	got, err := EncryptStrict(inputs...)
+	if err != nil {
+		t.Fatalf("EncryptStrict: %v", err)
+	}
+	if len(got) != len(inputs) {
+		t.Fatalf("EncryptStrict returned %d values, want %d", len(got), len(inputs))
+	}
+	for i, input := range inputs {
+		if input == "" {
+			if got[i] != "" {
+				t.Fatalf("value %d: empty input encrypted to %q, want empty", i, got[i])
+			}
+			continue
+		}
+		if got[i] == input {
+			t.Fatalf("value %d: returned the plaintext", i)
+		}
+		plain, err := Decrypt(got[i])
+		if err != nil {
+			t.Fatalf("value %d: Decrypt: %v", i, err)
+		}
+		if plain != input {
+			t.Fatalf("value %d: round trip = %q, want %q", i, plain, input)
+		}
+	}
+}
+
+// TestEncryptStrictUsesOneKeySnapshot pins that all values of one call are
+// sealed under the same key even while the key is replaced concurrently, so a
+// row never holds one column under the old key and its sibling under the new.
+func TestEncryptStrictUsesOneKeySnapshot(t *testing.T) {
+	logger = bifrost.NewDefaultLogger(schemas.LogLevelError)
+	setA := &keySet{passphrase: "snapshot-a", write: deriveLegacyKey("snapshot-a"), deriveOther: deriveApprovedKey}
+	setB := &keySet{passphrase: "snapshot-b", write: deriveLegacyKey("snapshot-b"), deriveOther: deriveApprovedKey}
+	keys.Store(setA)
+	t.Cleanup(func() { keys.Store(nil) })
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				keys.Store(setB)
+			} else {
+				keys.Store(setA)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	sealedUnder := func(key []byte, value string) bool {
+		data, err := base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			return false
+		}
+		_, err = open(key, data)
+		return err == nil
+	}
+	for i := 0; i < 2000; i++ {
+		got, err := EncryptStrict("token-value", "credentials-value")
+		if err != nil {
+			t.Fatalf("EncryptStrict: %v", err)
+		}
+		bothA := sealedUnder(setA.write, got[0]) && sealedUnder(setA.write, got[1])
+		bothB := sealedUnder(setB.write, got[0]) && sealedUnder(setB.write, got[1])
+		if !bothA && !bothB {
+			t.Fatalf("iteration %d: values of one call were sealed under different keys", i)
+		}
 	}
 }

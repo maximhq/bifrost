@@ -157,7 +157,7 @@ func (p *OAuth2Provider) bindAuthorizationServerOnce(ctx context.Context, oauthC
 		if fields.RegistrationURL == "" {
 			return false, fmt.Errorf("%w from %q to %q, which offers no dynamic client registration: enter a client_id registered with %q", ErrAuthorizationServerChanged, config.Issuer, metadata.Issuer, metadata.Issuer)
 		}
-		fields.ClientID, fields.ClientSecret, err = registerDynamicClient(ctx, fields.RegistrationURL, redirectURI, scopes)
+		fields.ClientID, fields.ClientSecret, err = registerDynamicClient(ctx, fields.RegistrationURL, redirectURI, scopes, p.ClientIdentity())
 		if err != nil {
 			return false, fmt.Errorf("%w from %q to %q, and registering with it failed: %w", ErrAuthorizationServerChanged, config.Issuer, metadata.Issuer, err)
 		}

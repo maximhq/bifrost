@@ -29,7 +29,7 @@ const sseKeepAlive = 15 * time.Second
 // is known to reach that tool. Only then does a well-formed exchange reach the
 // protocol layer.
 func (s *Server) ServeStreamableHTTP(w http.ResponseWriter, r *http.Request) {
-	s.counters.request()
+	s.counters.request(r.Header)
 
 	switch r.Method {
 	case http.MethodPost:
@@ -72,6 +72,13 @@ func (s *Server) failRequest(w http.ResponseWriter, f Faults) bool {
 		// once something is accepting on the port but nothing is serving.
 		s.counters.faulted()
 		hijackClose(w)
+		return true
+	case f.RedirectTo != "":
+		// Before Status, since a redirect is the more specific answer: it
+		// names where the client should go instead.
+		s.counters.faulted()
+		w.Header().Set("Location", f.RedirectTo)
+		w.WriteHeader(f.redirectStatus())
 		return true
 	case f.Status != 0:
 		s.counters.faulted()
@@ -181,7 +188,7 @@ func (s *Server) servePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res := s.Handle(&req, sessionID, identity, f)
+	res := s.HandleWithHeaders(&req, sessionID, identity, f, r.Header)
 
 	if res.NewSession != nil {
 		w.Header().Set(HeaderSessionID, res.NewSession.ID)

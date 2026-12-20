@@ -173,16 +173,22 @@ export function scriptDependencies(item, producerIndex) {
 // that already carries guards replaces them instead of stacking a second copy.
 const GUARD_MARKER = "// [chained-var-guard]";
 
+// A pre-request script that opens with `if (pm.variables.get('x') !== '1') { pm.execution.skipRequest(); }`.
+const FIXTURE_GATE_RE = /^\s*if \(pm\.variables\.get\(['"]([A-Za-z0-9_]+)['"]\) !== ['"]1['"]\) \{\s*pm\.execution\.skipRequest\(\);\s*\}/;
+
 // The guard itself. It cannot live in the body or URL (both are dumb string substitutions with
 // no failure mode), so it runs as a pre-request script: if any variable the request needs is
 // still missing or still template-shaped, record ONE clearly-named failed assertion naming the
 // producer, then skip the request instead of shipping "{{var}}" to a provider as if it were a
 // real value. Asserting rather than silently skipping is deliberate - a chain that never ran
 // must not let the suite go green.
-function guardScript(deps, itemName) {
+function guardScript(deps, itemName, gateVar) {
   const vars = JSON.stringify(deps.map((d) => d.variable));
   const producers = JSON.stringify(deps.map((d) => `${d.variable} <- "${d.producer}"`).join("; "));
   const label = JSON.stringify(`${itemName}: skipped - prerequisite request did not set its chained variable`);
+  // A request that skips itself unless a fixture variable is "1" has producers gated the same way,
+  // so with the gate closed a missing variable is expected and the request skips on its own.
+  const gate = gateVar ? ` && pm.variables.get(${JSON.stringify(gateVar)}) === "1"` : "";
   return [
     GUARD_MARKER,
     `var __cbgMissing = ${vars}.filter(function (name) {`,
@@ -191,7 +197,7 @@ function guardScript(deps, itemName) {
     // unresolved - either way the request cannot be well formed.
     '  return v === undefined || v === null || v === "" || /^\\s*\\{\\{/.test(String(v));',
     "});",
-    "if (__cbgMissing.length) {",
+    `if (__cbgMissing.length${gate}) {`,
     `  pm.test(${label}, function () {`,
     `    pm.expect(__cbgMissing, "unresolved chained variable(s); produced by: " + ${producers}).to.eql([]);`,
     "  });",
@@ -221,7 +227,8 @@ export function injectChainedVarGuards(collection) {
       (e) => !(e.listen === "prerequest" && (e.script?.exec || []).some((l) => l.includes(GUARD_MARKER)))
     );
     const existing = events.find((e) => e.listen === "prerequest");
-    const lines = guardScript(deps, item.name);
+    const gate = (existing?.script?.exec || []).join("\n").match(FIXTURE_GATE_RE);
+    const lines = guardScript(deps, item.name, gate ? gate[1] : "");
     if (existing) {
       existing.script = { ...existing.script, type: existing.script?.type || "text/javascript", exec: [...lines, ...(existing.script?.exec || [])] };
       item.event = events;

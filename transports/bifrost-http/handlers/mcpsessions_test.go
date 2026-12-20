@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -187,12 +188,197 @@ func TestFlowStart_ExpiredOAuthFlowIsGone(t *testing.T) {
 	assert.Contains(t, body, "OAuth flow is no longer pending; restart authentication")
 }
 
+// staleFlowSnapshotStore answers the flow lookup by ID with an earlier snapshot of the row, whose
+// expiry has passed, as when the row was renewed between that read and the binding.
+type staleFlowSnapshotStore struct {
+	configstore.ConfigStore
+}
+
+func (s staleFlowSnapshotStore) GetOauthUserSessionByID(ctx context.Context, id string) (*tables.TableMCPOauthFlow, error) {
+	flow, err := s.ConfigStore.GetOauthUserSessionByID(ctx, id)
+	if flow != nil {
+		snapshot := *flow
+		snapshot.ExpiresAt = time.Now().Add(-time.Hour)
+		return &snapshot, err
+	}
+	return flow, err
+}
+
+// TestFlowStart_BindingCookieExpiresWithTheFlowItBinds: the cookie lives as long as the flow row it
+// was bound to, not an earlier read of that row. A cookie that expired first would turn away the
+// browser that started the sign-in.
+func TestFlowStart_BindingCookieExpiresWithTheFlowItBinds(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	real := h.store.ConfigStore
+	require.NoError(t, real.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+		ID: "cfg-bind", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending",
+	}))
+	vk := "vk-1"
+	expires := time.Now().Add(10 * time.Minute).Truncate(time.Second)
+	require.NoError(t, real.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-bind", MCPClientID: "client-1", OauthConfigID: "cfg-bind", State: "state-bind", CodeVerifier: "verifier",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", VirtualKeyID: &vk, FlowMode: "vk", Status: "pending", ExpiresAt: expires,
+	}))
+	h.store.OAuthProvider = newTestOAuthProvider(t, real, &mockLogger{})
+	h.store.ConfigStore = staleFlowSnapshotStore{real}
+	sessions := newMCPSessionsHandler(t, h.store, &evictionLog{})
+
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodGet)
+	start := initCtx(&req)
+	start.SetUserValue("id", "flow-bind")
+	sessions.flowStart(start)
+	require.Equal(t, fasthttp.StatusOK, start.Response.StatusCode(), string(start.Response.Body()))
+
+	seen := 0
+	start.Response.Header.VisitAllCookie(func(key, value []byte) {
+		if !strings.HasPrefix(string(key), oauthFlowCookiePrefix) {
+			return
+		}
+		seen++
+		c := fasthttp.AcquireCookie()
+		defer fasthttp.ReleaseCookie(c)
+		require.NoError(t, c.ParseBytes(value))
+		assert.WithinDuration(t, expires, c.Expire(), time.Second, "the cookie expires with the flow row it was bound to")
+	})
+	assert.Equal(t, 1, seen)
+}
+
 // newMCPSessionsHandler builds the sessions handler over cfg, failing the test on an error.
 func newMCPSessionsHandler(t *testing.T, cfg *lib.Config, manager MCPManager) *MCPSessionsHandler {
 	t.Helper()
 	h, err := NewMCPSessionsHandler(cfg, manager)
 	require.NoError(t, err)
 	return h
+}
+
+// TestFlowStart_OnlyTheAuthenticationPageMayStartAFlow: starting a flow sets the cookie the
+// callback later asks for, so it marks the browser as the one that chose to sign in. A link or a
+// form on another site can send a signed-in browser to this route with its dashboard cookie
+// (the cookie is SameSite=Lax, which a top-level navigation carries). If that were enough, the
+// owner of a flow could plant the cookie in someone else's browser and then have them finish the
+// sign-in for the owner's virtual key or session. The route is called by Bifrost's own page with
+// fetch, so a navigation is refused wherever it comes from, and a fetch follows the same rule as a
+// cookie-authenticated write: same-origin fetch metadata, the gateway's own origin, or an origin
+// the operator listed exactly. Other localhost ports and wildcard patterns name no trusted page
+// (the development UI reaches the gateway through its own origin's proxy). A client that sends no
+// fetch metadata is not a browser sent here by another page.
+func TestFlowStart_OnlyTheAuthenticationPageMayStartAFlow(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	vk := "vk-1"
+	expired := time.Now().Add(-time.Minute)
+	require.NoError(t, h.store.ConfigStore.CreateOauthUserSession(context.Background(), &tables.TableMCPOauthFlow{
+		ID: "flow-expired", MCPClientID: "client-1", OauthConfigID: "oauth-config-1", State: "state-expired",
+		VirtualKeyID: &vk, FlowMode: "vk", Status: "pending",
+		ExpiresAt: expired, CreatedAt: expired.Add(-15 * time.Minute), UpdatedAt: expired,
+	}))
+	h.store.OAuthProvider = newTestOAuthProvider(t, h.store.ConfigStore, &mockLogger{})
+	// The bare "*" is the default and names nobody, so it does not make an origin trusted here.
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) {
+		s.AllowedOrigins = []string{"*", "https://console.example.com", "https://*.corp.example"}
+	})
+	sessions := newMCPSessionsHandler(t, h.store, &evictionLog{})
+	start := func(headers map[string]string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodGet)
+		req.Header.SetHost("localhost:8080")
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+		ctx := initCtx(&req)
+		ctx.SetUserValue("id", "flow-expired")
+		sessions.flowStart(ctx)
+		return ctx
+	}
+
+	for name, headers := range map[string]map[string]string{
+		"a link on another site":                   {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
+		"the address typed or bookmarked":          {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
+		"a navigation from Bifrost's own page":     {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"},
+		"a form posted from a named origin":        {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "navigate", "Origin": "https://console.example.com"},
+		"a fetch from an origin nobody named":      {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Origin": "https://other.example.com"},
+		"an image or script on another site":       {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "no-cors"},
+		"a sibling site without an origin":         {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "no-cors"},
+		"a page on another localhost port":         {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Origin": "http://localhost:3000"},
+		"an origin only a wildcard pattern covers": {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "cors", "Origin": "https://wiki.corp.example"},
+		"an opaque origin":                         {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Origin": "null"},
+		"a user-typed request without an origin":   {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "cors"},
+	} {
+		ctx := start(headers)
+		assert.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
+		assert.Empty(t, ctx.Response.Header.Peek("Set-Cookie"), "%s: no cookie is set", name)
+	}
+	// The flow in this test is past its expiry, so a request that gets past the check answers 410.
+	for name, headers := range map[string]map[string]string{
+		"the authentication page's fetch":      {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"},
+		"the development UI through its proxy": {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Origin": "http://localhost:3000"},
+		"the gateway's own origin":             {"Sec-Fetch-Mode": "cors", "Origin": "http://localhost:8080"},
+		"a UI on an origin listed by name":     {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "cors", "Origin": "https://console.example.com"},
+		"a client with no fetch metadata":      {},
+	} {
+		ctx := start(headers)
+		assert.Equal(t, fasthttp.StatusGone, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
+	}
+}
+
+// TestFlowStart_RoutedRefusalLeavesTheBrowserBindingAlone drives GET
+// /api/oauth/per-user/flows/{id}/start through the router with a live pending flow. A start the
+// cookie write rule refuses (another localhost port here) must answer 403 before the flow's
+// browser binding changes and must set no cookie; the same start from the gateway's own origin
+// binds the browser and sets the binding cookie.
+func TestFlowStart_RoutedRefusalLeavesTheBrowserBindingAlone(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	store := h.store.ConfigStore
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+		ID: "cfg-routed", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending",
+	}))
+	vk := "vk-1"
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-routed", MCPClientID: "client-1", OauthConfigID: "cfg-routed", State: "state-routed", CodeVerifier: "verifier",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", VirtualKeyID: &vk, FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(10 * time.Minute),
+	}))
+	h.store.OAuthProvider = newTestOAuthProvider(t, store, &mockLogger{})
+	r := router.New()
+	newMCPSessionsHandler(t, h.store, &evictionLog{}).RegisterRoutes(r)
+
+	start := func(origin, site string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodGet)
+		req.SetRequestURI("/api/oauth/per-user/flows/flow-routed/start")
+		req.Header.SetHost("localhost:8080")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Site", site)
+		rc := initCtx(&req)
+		r.Handler(rc)
+		return rc
+	}
+	binding := func() string {
+		flow, err := store.GetOauthUserSessionByID(ctx, "flow-routed")
+		require.NoError(t, err)
+		require.NotNil(t, flow)
+		return flow.BrowserBindingHash
+	}
+
+	refused := start("http://localhost:5173", "same-site")
+	assert.Equal(t, fasthttp.StatusForbidden, refused.Response.StatusCode(), string(refused.Response.Body()))
+	assert.Empty(t, refused.Response.Header.Peek("Set-Cookie"), "a refused start sets no cookie")
+	assert.Empty(t, binding(), "a refused start leaves the flow's browser binding unset")
+
+	allowed := start("http://localhost:8080", "same-origin")
+	require.Equal(t, fasthttp.StatusOK, allowed.Response.StatusCode(), string(allowed.Response.Body()))
+	assert.NotEmpty(t, binding(), "the page's own start binds the browser")
+	seen := false
+	allowed.Response.Header.VisitAllCookie(func(key, _ []byte) {
+		if strings.HasPrefix(string(key), oauthFlowCookiePrefix) {
+			seen = true
+		}
+	})
+	assert.True(t, seen, "the page's own start sets the binding cookie")
 }
 
 // evictionLog records every cache eviction a handler asks for, one line per call.
@@ -1142,6 +1328,12 @@ func newConnectConfig(t *testing.T, clients ...*schemas.MCPClientConfig) (*lib.C
 	cfg, store := newSignInConfig(t)
 	createOAuthConfig(t, store, "alice-token")
 	for _, client := range clients {
+		if client.AuthType == schemas.MCPAuthTypePerUserHeaders {
+			// A headers client serves callers once an admin verified it and its tools were stored.
+			client.PerUserDiscovery = schemas.Ptr(false)
+			require.NoError(t, store.CreateMCPClientConfig(context.Background(), client, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}}))
+			continue
+		}
 		createSignInClient(t, store, client, false)
 	}
 	libtest.MCPClients(t, cfg, clients...)
@@ -1194,8 +1386,12 @@ func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 
 	require.Equal(t, fasthttp.StatusOK, status, answer)
 	assert.Equal(t, "oauth", answer["kind"])
-	assert.True(t, strings.HasPrefix(answer["authorize_url"].(string), "https://idp.example/authorize?"), answer["authorize_url"])
 	flowID := answer["flow_id"].(string)
+	// The link opens Bifrost's authentication page, which starts the flow in the browser that
+	// opens it, so the callback finds that browser bound. The upstream URL is never handed out:
+	// an API client's cookie would not reach the browser that finishes the sign-in.
+	assert.True(t, strings.HasSuffix(answer["authorize_url"].(string), "/workspace/mcp-sessions/auth?flow="+flowID), answer["authorize_url"])
+	assert.NotContains(t, answer["authorize_url"], "idp.example", "the upstream authorize URL is not handed out")
 	flow, err := store.GetOauthUserSessionByID(context.Background(), flowID)
 	require.NoError(t, err)
 	require.NotNil(t, flow)
@@ -1203,7 +1399,7 @@ func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 	require.NotNil(t, flow.UserID)
 	assert.Equal(t, "alice", *flow.UserID)
 	assert.Equal(t, tables.MCPOauthFlowOriginHome, flow.Origin)
-	assert.Contains(t, answer["authorize_url"], "state="+url.QueryEscape(flow.State))
+	assert.NotContains(t, answer["authorize_url"], url.QueryEscape(flow.State), "the state stays out of the link")
 
 	status, again := callConnect(t, h, `{"mcp_client_id":"client-notes"}`, "alice")
 
@@ -1212,6 +1408,85 @@ func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 	flow, err = store.GetOauthUserSessionByID(context.Background(), flowID)
 	require.NoError(t, err)
 	assert.Empty(t, flow.Origin, "a connect without an origin returns to the default page")
+}
+
+// TestMCPSessionsConnect_RecordsAnAllowedReturnURL: connect stores a return_url whose origin is on
+// mcp_oauth_return_url_allowlist on the flow, refuses any other before a flow exists, and a later
+// connect without one clears it.
+func TestMCPSessionsConnect_RecordsAnAllowedReturnURL(t *testing.T) {
+	cfg, store := newConnectConfig(t, oauthNotesClient())
+	h := newMCPSessionsHandler(t, cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {"notes"}}}, &evictionLog{}))
+
+	status, refused := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"https://app.example.com/done"}`, "alice")
+	require.Equal(t, fasthttp.StatusBadRequest, status, refused)
+	flows, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeUser, "alice", "client-notes")
+	require.NoError(t, err)
+	assert.Nil(t, flows, "a refused return_url starts no flow")
+
+	status, home := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"/workspace/home?tab=access"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, home)
+	flow, err := store.GetOauthUserSessionByID(context.Background(), home["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "/workspace/home?tab=access", flow.ReturnURL, "a dashboard page needs no allowlist entry")
+
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+	})
+	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"https://app.example.com/done?tenant=acme"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, answer)
+	flow, err = store.GetOauthUserSessionByID(context.Background(), answer["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "https://app.example.com/done?tenant=acme", flow.ReturnURL)
+
+	status, again := callConnect(t, h, `{"mcp_client_id":"client-notes"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, again)
+	flow, err = store.GetOauthUserSessionByID(context.Background(), again["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Empty(t, flow.ReturnURL, "a connect without a return_url returns to the Bifrost page")
+}
+
+// TestMCPSessionsReauth_RecordsAnAllowedReturnURL: re-authenticating an OAuth session stores an
+// allowed return_url on the new flow and refuses any other before a flow exists.
+func TestMCPSessionsReauth_RecordsAnAllowedReturnURL(t *testing.T) {
+	cfg, store := newRefreshConfig(t)
+	client, rowID := refreshCases[1].seed(t, store, schemas.MCPAuthModeVK, "vk-1")
+	h := newMCPSessionsHandler(t, cfg, withEvictions(&signInMCPManager{}, &evictionLog{}))
+	reauth := func(body string) (int, string) {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.Header.SetHost("localhost:8080")
+		req.SetBodyString(body)
+		var ctx fasthttp.RequestCtx
+		ctx.Init(&req, nil, nil)
+		ctx.SetUserValue("id", rowID)
+		h.reauth(&ctx)
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+	pending := func() *tables.TableMCPOauthFlow {
+		flow, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeVK, "vk-1", client.ID)
+		require.NoError(t, err)
+		return flow
+	}
+
+	status, raw := reauth(`{"return_url":"https://app.example.com/done"}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, raw)
+	assert.Contains(t, raw, "mcp_oauth_return_url_allowlist")
+	assert.Nil(t, pending(), "a refused return_url starts no flow")
+
+	status, raw = reauth(`{not json`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, raw)
+
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+	})
+	status, raw = reauth(`{"return_url":"https://app.example.com/done"}`)
+	require.Equal(t, fasthttp.StatusOK, status, raw)
+	require.NotNil(t, pending())
+	assert.Equal(t, "https://app.example.com/done", pending().ReturnURL)
+
+	status, raw = reauth("")
+	require.Equal(t, fasthttp.StatusOK, status, raw)
+	assert.Empty(t, pending().ReturnURL, "a reauth without a body returns to the Bifrost page")
 }
 
 // TestMCPSessionsConnect_StartsTheCallersOwnHeaderSubmission: connecting to a per_user_headers

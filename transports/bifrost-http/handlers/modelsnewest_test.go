@@ -26,10 +26,7 @@ func newestTestHandler(t testing.TB) *ProviderHandler {
 		{ID: "mistral/synthetic-a", Created: schemas.Ptr(int64(9999))},
 	}})
 	return &ProviderHandler{
-		config: libtest.FileOnly(t, &lib.Config{
-			ClientConfig: &configstore.ClientConfig{},
-			ModelCatalog: catalog,
-		}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		config: libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI:  {},
 			schemas.Mistral: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -133,7 +130,7 @@ func BenchmarkListNewestModels(b *testing.B) {
 		keys[provider] = []schemas.Key{{ID: keyID}}
 	}
 	h := &ProviderHandler{
-		config:  libtest.FileOnly(b, &lib.Config{ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog}, configs, keys),
+		config:  libtest.FileOnly(b, libtest.WithSettings(b, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}}), configs, keys),
 		manager: &mockProviderManager{filtered: filtered},
 	}
 	ctx := &fasthttp.RequestCtx{}

@@ -29,9 +29,10 @@ import {
 import { DottedSeparator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useSheetNavigation } from "@/hooks/useSheetNavigation";
 import { logAppDisplayName, mapAppToClientApp, mapUserAgentToApp, type Status } from "@/lib/constants/logs";
-import { useGetRelayLogQuery, useGetRelayLogsQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
+import { useGetRelayLogQuery, useGetRelayLogsQuery } from "@/lib/store";
 import type { RelayLog } from "@/lib/types/relays";
 import { cn } from "@/lib/utils";
 import { downloadAsJson } from "@/lib/utils/browser-download";
@@ -256,16 +257,7 @@ export function RelayLogDetailSheet({
 	const requestLine = display ? (display.kind === "job" ? (display.job_id ?? "—") : `${display.method} ${pathOnly}`) : "";
 
 	// Client app, mapped the same way the LLM sheet maps it: the backend-detected app first, then the User-Agent.
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery(undefined, { skip: !open });
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons({ skip: !open });
 	const detectedApp = display?.app ? mapAppToClientApp(display.app) : display?.user_agent ? mapUserAgentToApp(display.user_agent) : null;
 	const detectedAppIcon = display?.app && detectedApp ? customAppIcons[display.app] || detectedApp.icon : detectedApp?.icon;
 	const detectedAppLabel = detectedApp ? logAppDisplayName(detectedApp, display?.user_agent) : "";

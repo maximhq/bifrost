@@ -1,0 +1,67 @@
+---
+title: "Verify the Chart"
+description: "Check that a Bifrost Helm chart was built and signed by the Bifrost release workflow before you install it"
+icon: "shield-check"
+---
+
+Each Bifrost Helm chart release from version 2.1.53 on is signed with [Sigstore cosign](https://docs.sigstore.dev/) by the release workflow, using the workflow's GitHub identity (keyless signing). Two signatures are published:
+
+- a Sigstore bundle of the chart archive, attached to the GitHub release as `bifrost-<version>.tgz.sigstore.json`;
+- a signature of the chart's OCI manifest in `ghcr.io/maximhq/helm-charts/bifrost`.
+
+The archive in the GitHub release, the archive the Helm repository index points to, and the OCI copy are the same bytes, so one check covers every way you install the chart. The signing job checks this before it signs: the OCI manifest is signed only when its chart layer is the release archive.
+
+Only charts released from `main` are signed. A chart published from a maintenance branch (for example `v1.5.0`) carries no signature.
+
+You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.6.6 or newer, or 3.1.6 or newer in the 3.x line (2.6.6 is the version the release workflow itself runs). The archive's bundle is in the Sigstore bundle format, which cosign reads from 2.4.0; versions 2.4.0 to 2.6.4 and 3.0.0 to 3.1.2 can accept a forged bundle without checking the signer's identity (GHSA-fx35-mq7g-6g98), so do not verify with them; 2.6.6 and 3.1.6 also carry the cosign fixes published on 2026-12-03.
+
+## What a valid signature proves
+
+A signature verifies only when the signing certificate names:
+
+| Field | Value |
+|---|---|
+| Issuer | `https://token.actions.githubusercontent.com` |
+| Identity | `https://github.com/maximhq/bifrost/.github/workflows/helm-release.yml@refs/heads/main` |
+
+So a chart that verifies was signed by the Helm release workflow of `maximhq/bifrost` running on `main`, and has not changed since.
+
+## Verify the chart archive
+
+Download the archive and its bundle from the GitHub release, then check the archive against the bundle:
+
+```bash
+VERSION=2.1.53
+curl -fsSLO "https://github.com/maximhq/bifrost/releases/download/helm-chart-v${VERSION}/bifrost-${VERSION}.tgz"
+curl -fsSLO "https://github.com/maximhq/bifrost/releases/download/helm-chart-v${VERSION}/bifrost-${VERSION}.tgz.sigstore.json"
+
+cosign verify-blob \
+  --bundle "bifrost-${VERSION}.tgz.sigstore.json" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/maximhq/bifrost/.github/workflows/helm-release.yml@refs/heads/main \
+  "bifrost-${VERSION}.tgz"
+```
+
+`Verified OK` means the archive is the one the workflow signed. Install that file directly:
+
+```bash
+helm install bifrost "./bifrost-${VERSION}.tgz" -f my-values.yaml
+```
+
+The Helm repository index (`https://maximhq.github.io/bifrost/helm-charts`) lists the SHA-256 of each archive as its `digest`. After `helm pull bifrost/bifrost --version ${VERSION}`, `sha256sum bifrost-${VERSION}.tgz` matches that digest and the archive verifies with the command above.
+
+## Verify the OCI chart
+
+```bash
+VERSION=2.1.53
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/maximhq/bifrost/.github/workflows/helm-release.yml@refs/heads/main \
+  "ghcr.io/maximhq/helm-charts/bifrost:${VERSION}"
+```
+
+The output names the manifest digest that was verified. `helm pull oci://ghcr.io/maximhq/helm-charts/bifrost --version ${VERSION}` prints the digest it pulled; install only when the two match.
+
+## When a signature is missing
+
+Versions released before 2.1.53, and charts published from a maintenance branch, are not signed. If a later release lacks its bundle or OCI signature, signing failed during the release and the chart itself was still published; the maintainers add the signature by rerunning the signing job, from the same archive bytes. Until then, do not treat that version as verified.

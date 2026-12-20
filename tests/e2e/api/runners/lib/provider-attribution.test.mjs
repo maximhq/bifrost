@@ -2,7 +2,7 @@
 // No test framework needed (the tests/e2e/api dir has no test runner configured), same shape as
 // chained-vars.test.mjs next door.
 import assert from "node:assert";
-import { makeMatchProvider, providerOfFolder, providerOfItem, providerOfLogLine } from "./provider-attribution.mjs";
+import { makeMatchProvider, providerOfFolder, providerOfItem, providerOfLogLine, providerOfRowTag } from "./provider-attribution.mjs";
 
 let passed = 0;
 function test(name, fn) {
@@ -103,6 +103,52 @@ test("Baseten rows stay with baseten and Hugging Face Baseten rows with huggingf
   assert.strictEqual(providerOfLogLine("post http://localhost:8080/anthropic/v1/messages [200 ok]", folder, withBaseten), "baseten");
   assert.strictEqual(withBaseten("/v1/chat/completions - openai-only fields are dropped - baseten/zai-org/glm-5.3"), "baseten");
   assert.strictEqual(providerOfFolder("61. Hugging Face Baseten model discovery (#6631)", withBaseten), "huggingface");
+});
+
+// A [PROVIDER:x] folder is attributed to x alone, the same way filter-collection selects it, even when
+// its rows name other providers; an inactive tagged provider stays unattributed rather than falling to
+// a keyword owner.
+test("a [PROVIDER:x] folder is attributed to its tag", () => {
+  const folder = "440.D bedrock_mantle (disable store) [SERIAL] [PROVIDER:bedrock_mantle]";
+  const withMantle = makeMatchProvider((p) => ["openai", "bedrock", "bedrock_mantle"].includes(p));
+  const row = { name: "440.15 bedrock_mantle/openai.gpt-5.6-terra /v1/responses store true", request: { url: { raw: "{{baseUrl}}/v1/responses" } } };
+  assert.strictEqual(providerOfItem(row, ["440. openai_config.disable_store", folder], withMantle), "bedrock_mantle");
+  assert.strictEqual(providerOfLogLine("post http://localhost/v1/responses [200 ok]", folder, withMantle), "bedrock_mantle");
+  const fireworksFolder = "440.B fireworks (disable store) [SERIAL] [PROVIDER:fireworks]";
+  assert.strictEqual(providerOfFolder(fireworksFolder, withMantle), null, "an inactive tagged provider must not fall to openai");
+  assert.strictEqual(providerOfItem({ name: "fireworks setup: turn on openai_config.disable_store", request: { url: { raw: "{{baseUrl}}/api/providers/fireworks" } } }, [fireworksFolder], withMantle), null);
+});
+
+test("a tag resolves by exact identity against the active providers", () => {
+  const withFireworks = makeMatchProvider((p) => ["openai", "fireworks"].includes(p));
+  const fwFolder = "440.B fireworks (disable store) [SERIAL] [PROVIDER:fireworks]";
+  const fwRow = { name: "440.6 fireworks setup: turn on openai_config.disable_store", request: { url: { raw: "{{baseUrl}}/api/providers/fireworks" } } };
+  assert.strictEqual(providerOfItem(fwRow, [fwFolder], withFireworks), "fireworks", "an active tag outside MATCH_ORDER still owns its rows");
+  assert.strictEqual(providerOfFolder(fwFolder, withFireworks), "fireworks");
+  const bedrockOnly = makeMatchProvider((p) => ["openai", "bedrock"].includes(p));
+  const mantleFolder = "440.D bedrock_mantle (disable store) [SERIAL] [PROVIDER:bedrock_mantle]";
+  const mantleRow = { name: "440.15 bedrock_mantle/openai.gpt-5.6-terra", request: { url: { raw: "{{baseUrl}}/v1/responses" } } };
+  assert.strictEqual(providerOfFolder(mantleFolder, bedrockOnly), null, "an inactive mantle tag must not fall to bedrock by keyword");
+  assert.strictEqual(providerOfItem(mantleRow, [mantleFolder], bedrockOnly), null);
+});
+
+test("a row's own tag outranks its folder's on both the item and the log side", () => {
+  const m = makeMatchProvider((p) => ["openai", "vertex"].includes(p));
+  const folder = "mixed (x) [PROVIDER:openai]";
+  const row = { name: "vertex row [PROVIDER:vertex]", request: { url: { raw: "{{baseUrl}}/v1/responses" } } };
+  const denominator = providerOfItem(row, [folder], m);
+  const numerator = providerOfRowTag(row.name, m) || providerOfLogLine("post http://localhost/v1/responses [200 ok]", folder, m);
+  assert.strictEqual(denominator, "vertex");
+  assert.strictEqual(numerator, denominator, "the log side must credit the row's tag, not the folder's");
+  assert.strictEqual(providerOfRowTag("untagged row", m), undefined, "an untagged row falls through to the folder");
+  assert.strictEqual(providerOfRowTag("row [PROVIDER:fireworks]", m), null, "an inactive row tag is unattributed");
+});
+
+test("a log line under an untracked tagged folder is no one's, even when its URL names a tracked provider", () => {
+  const bedrockOnly = makeMatchProvider((p) => ["openai", "bedrock"].includes(p));
+  const folder = "455.D bedrock_mantle (disable store) [SERIAL] [PROVIDER:bedrock_mantle]";
+  assert.strictEqual(providerOfLogLine("post http://localhost/bedrock/v1/responses [200 ok]", folder, bedrockOnly), null);
+  assert.strictEqual(providerOfLogLine("post http://localhost/bedrock/v1/responses [200 ok]", "bedrock rows", bedrockOnly), "bedrock", "an untagged folder still falls back to the URL");
 });
 
 console.log(`\n${passed} passed`);

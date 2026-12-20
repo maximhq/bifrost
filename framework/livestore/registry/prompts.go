@@ -11,15 +11,60 @@ import (
 	"gorm.io/gorm"
 )
 
-// Prompt is one saved prompt as the prompts plugin reads it: its ID and its name. Its versions are
-// PromptVersion records.
+// Prompt is one saved prompt as the prompts plugin reads it: its ID, its name and the folder it is
+// in, "" for none. Its versions are PromptVersion records.
 type Prompt struct {
-	ID   string
-	Name string
+	ID       string
+	Name     string
+	FolderID string
 }
 
 // PromptID is a prompt record's primary key.
 func PromptID(p *Prompt) string { return p.ID }
+
+// PromptFolders lists the folder a prompt is in, none when it is in no folder. Deleting a folder
+// deletes its prompts.
+func PromptFolders(p *Prompt) []string {
+	if p.FolderID == "" {
+		return nil
+	}
+	return []string{p.FolderID}
+}
+
+// Folder is one prompt folder. Memory holds it so that removing it removes the prompts in it.
+type Folder struct {
+	ID string
+}
+
+// FolderID is a folder record's primary key.
+func FolderID(f *Folder) string { return f.ID }
+
+// FoldersPage reads up to limit folders with IDs after the cursor, in ID order.
+func FoldersPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*Folder, string, error) {
+	rows, err := readFolders(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where("id > ?", after).Order("id").Limit(limit) })
+	if err != nil || len(rows) < limit {
+		return rows, "", err
+	}
+	return rows, rows[len(rows)-1].ID, nil
+}
+
+// FoldersByID reads the folders with these IDs; one with no row is left out.
+func FoldersByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Folder, error) {
+	return readFolders(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
+}
+
+// readFolders reads the folders where selects.
+func readFolders(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Folder, error) {
+	var ids []string
+	if err := where(db.WithContext(ctx).Model(&tables.TableFolder{}).Select("id")).Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	out := make([]*Folder, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, &Folder{ID: id})
+	}
+	return out, nil
+}
 
 // PromptsPage reads up to limit prompts with IDs after the cursor, in ID order.
 func PromptsPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*Prompt, string, error) {
@@ -38,12 +83,16 @@ func PromptsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Prompt, err
 // readPrompts reads the prompts where selects.
 func readPrompts(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Prompt, error) {
 	var rows []tables.TablePrompt
-	if err := where(db.WithContext(ctx).Select("id", "name")).Find(&rows).Error; err != nil {
+	if err := where(db.WithContext(ctx).Select("id", "name", "folder_id")).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]*Prompt, 0, len(rows))
 	for i := range rows {
-		out = append(out, &Prompt{ID: rows[i].ID, Name: rows[i].Name})
+		p := &Prompt{ID: rows[i].ID, Name: rows[i].Name}
+		if rows[i].FolderID != nil {
+			p.FolderID = *rows[i].FolderID
+		}
+		out = append(out, p)
 	}
 	return out, nil
 }
@@ -52,7 +101,9 @@ func readPrompts(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB
 // messages, as the prompts plugin injects it. Records are shared: readers never change them. A
 // version stored in a form this version cannot read fails every read of it with
 // configstore.ErrConfigUnreadable naming it: the boot load and a refresh of the whole kind fail,
-// and a refresh of it or of its prompt by ID fails and keeps the records there.
+// and a refresh of it or of its prompt by ID fails and keeps the records there. Its Prompt and each
+// message's Version are never filled, since no association is read: the version's prompt is the
+// Prompt record under PromptID.
 type PromptVersion struct {
 	tables.TablePromptVersion
 }

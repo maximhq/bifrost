@@ -211,6 +211,7 @@ func (account *ComprehensiveTestAccount) GetConfiguredProviders() ([]schemas.Mod
 		schemas.BytePlus,
 		schemas.Baseten,
 		schemas.Kimchi,
+		schemas.CoreWeaveForge,
 		schemas.Databricks,
 		schemas.Cloudflare,
 		schemas.GithubCopilot,
@@ -581,6 +582,15 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 		return []schemas.Key{
 			{
 				Value:          *schemas.NewSecretVar("env.KIMCHI_API_KEY"),
+				Models:         []string{"*"},
+				Weight:         1.0,
+				UseForBatchAPI: bifrost.Ptr(true), // lets the Batch/File unsupported checks reach the provider
+			},
+		}, nil
+	case schemas.CoreWeaveForge:
+		return []schemas.Key{
+			{
+				Value:          *schemas.NewSecretVar("env.COREWEAVE_FORGE_API_KEY"),
 				Models:         []string{"*"},
 				Weight:         1.0,
 				UseForBatchAPI: bifrost.Ptr(true), // lets the Batch/File unsupported checks reach the provider
@@ -1074,6 +1084,19 @@ func (account *ComprehensiveTestAccount) GetConfigForProvider(providerKey schema
 				BufferSize:  10,
 			},
 		}, nil
+	case schemas.CoreWeaveForge:
+		return &schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{
+				DefaultRequestTimeoutInSeconds: 120,
+				MaxRetries:                     10,
+				RetryBackoffInitial:            5 * time.Second,
+				RetryBackoffMax:                3 * time.Minute,
+			},
+			ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{
+				Concurrency: Concurrency,
+				BufferSize:  10,
+			},
+		}, nil
 	case schemas.Databricks:
 		return &schemas.ProviderConfig{
 			NetworkConfig: schemas.NetworkConfig{
@@ -1277,6 +1300,26 @@ func (account *ComprehensiveTestAccount) GetConfigForMCPClient(string) (*schemas
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (account *ComprehensiveTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (account *ComprehensiveTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (account *ComprehensiveTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (account *ComprehensiveTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (account *ComprehensiveTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 

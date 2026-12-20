@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
@@ -59,6 +60,8 @@ type updateFlagRequest struct {
 	Enabled *bool `json:"enabled"`
 }
 
+// updateFlag handles PUT /api/feature-flags/{id}: it toggles a flag in the database first, then in
+// memory, which announces the toggle to peers through the store's sync delegate.
 func (h *FeatureFlagsHandler) updateFlag(ctx *fasthttp.RequestCtx) {
 	id, ok := ctx.UserValue("id").(string)
 	if !ok || id == "" {
@@ -77,16 +80,9 @@ func (h *FeatureFlagsHandler) updateFlag(ctx *fasthttp.RequestCtx) {
 	}
 	enabled := *req.Enabled
 
-	// Capture prior in-memory state verbatim so a failed DB write below
-	// can be rolled back without corrupting metadata. Snapshot's second
-	// return distinguishes "had an override" from "was at code default";
-	// Restore uses that to delete vs. write-back, preserving the original
-	// source (default / db / file) and timestamps exactly.
-	priorSnap, priorHad := h.store.Snapshot(id)
-	priorEnabled := h.store.IsEnabled(id)
-
-	status, err := h.store.Set(ctx, id, enabled)
-	switch {
+	// The toggle is checked, written to the database, and only then put in memory and announced
+	// to peers: a refused or failed write leaves memory as it was and tells no peer anything.
+	switch err := h.store.Validate(id); {
 	case errors.Is(err, featureflags.ErrFlagLocked):
 		SendError(ctx, fasthttp.StatusConflict, "Feature flag is locked by config.json / Helm")
 		return
@@ -100,23 +96,26 @@ func (h *FeatureFlagsHandler) updateFlag(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to update feature flag: "+err.Error())
 		return
 	}
-
-	// Persist after the in-memory toggle succeeds. If the DB write fails
-	// we roll back the in-memory change to keep the two layers consistent;
-	// otherwise a subsequent restart would silently revert the operator's
-	// toggle and they would have no way to know.
+	priorEnabled := h.store.IsEnabled(id)
+	writtenAt := time.Now().UnixNano()
 	if h.configStore != nil {
-		if err := h.configStore.UpsertFeatureFlag(ctx, id, enabled, status.UpdatedAt); err != nil {
-			h.store.Restore(id, priorSnap, priorHad)
+		if err := h.configStore.UpsertFeatureFlag(ctx, id, enabled, writtenAt); err != nil {
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to persist feature flag: "+err.Error())
 			return
 		}
 	}
-
-	targetName := status.DisplayName
-	if targetName == "" {
-		targetName = id
+	targetName := id
+	if def, ok := featureflags.LookupDef(id); ok && def.DisplayName != "" {
+		targetName = def.DisplayName
 	}
-	lib.RecordAuditChange(ctx, "feature_flag.updated", "feature_flag", id, targetName, map[string]any{"enabled": priorEnabled}, map[string]any{"enabled": status.Enabled})
+	lib.RecordAuditChange(ctx, "feature_flag.updated", "feature_flag", id, targetName, map[string]any{"enabled": priorEnabled}, map[string]any{"enabled": enabled})
+	// Validate passed, and registrations and config.json pins change only at boot, so Set refuses
+	// nothing here; should it, the toggle is saved and memory did not take it.
+	status, err := h.store.Set(ctx, id, enabled, writtenAt)
+	if err != nil {
+		logger.Error("feature flag %s was saved but not applied in memory: %v", id, err)
+		SendReloadFailure(ctx, "Feature flag updated")
+		return
+	}
 	SendJSON(ctx, status)
 }

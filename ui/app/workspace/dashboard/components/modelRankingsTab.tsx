@@ -1,15 +1,19 @@
 import { StartTruncatedLabel } from "@/components/ui/truncatedLabel";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip as HoverTooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import ProviderIcons, { type ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
-import type { ModelHistogramResponse, ModelRankingEntry, ModelRankingsResponse } from "@/lib/types/logs";
+import { getProviderLabel } from "@/lib/constants/logs";
+import type { ModelGroupBy, ModelHistogramResponse, ModelRankingEntry, ModelRankingsResponse } from "@/lib/types/logs";
 import { COMPACT_NUMBER_FORMAT, formatCompactNumber as formatNumber } from "@/lib/utils/numbers";
 import NumberFlow from "@number-flow/react";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, type ReactNode, useCallback, useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
 	displayModelLabel,
+	formatBucketRange,
 	formatFullTimestamp,
 	formatTimestamp,
 	formatTokensPerSecond,
@@ -37,6 +41,100 @@ interface ModelRankingsTabProps {
 	loadingModels: boolean;
 	startTime: number;
 	endTime: number;
+	groupBy: ModelGroupBy;
+	onGroupByChange: (groupBy: ModelGroupBy) => void;
+}
+
+const MAX_STACKED_PROVIDER_ICONS = 4;
+const STACK_ICON_PX = 16;
+const STACK_STEP_PX = 12;
+const STACK_OVERFLOW_PX = 24;
+
+// Width of the provider stack column: the widest row's icons, plus the +N label when any row overflows.
+function providerStackWidth(rankings: ModelRankingEntry[]): number {
+	const most = Math.max(1, ...rankings.map((r) => r.providers?.length ?? 1));
+	const slots = Math.min(MAX_STACKED_PROVIDER_ICONS, most);
+	return STACK_ICON_PX + (slots - 1) * STACK_STEP_PX + (most > MAX_STACKED_PROVIDER_ICONS ? STACK_OVERFLOW_PX : 0);
+}
+
+function ModelGroupByToggle({ groupBy, onChange }: { groupBy: ModelGroupBy; onChange: (groupBy: ModelGroupBy) => void }) {
+	const { t } = useTranslation("observability");
+	const options: { value: ModelGroupBy; label: string }[] = [
+		{ value: "model_provider", label: t("dashboard.rankings.groupByModelProvider") },
+		{ value: "model", label: t("dashboard.rankings.groupByModel") },
+	];
+	return (
+		<div
+			className="flex items-center gap-1"
+			role="group"
+			aria-label={t("dashboard.rankings.groupBy")}
+			data-testid="dashboard-model-group-by"
+		>
+			<span className="text-muted-foreground pr-1 text-xs">{t("dashboard.rankings.groupBy")}</span>
+			{options.map((option) => (
+				<Button
+					key={option.value}
+					variant={groupBy === option.value ? "secondary" : "ghost"}
+					size="sm"
+					className="h-7 px-2 text-xs"
+					onClick={() => onChange(option.value)}
+					aria-pressed={groupBy === option.value}
+					data-testid={`dashboard-model-group-by-${option.value}`}
+				>
+					{option.label}
+				</Button>
+			))}
+		</div>
+	);
+}
+
+// compact renders a provider without an icon as a fixed-size initial, so it fits a stack slot.
+function ProviderBadge({ provider, compact = false }: { provider: string; compact?: boolean }) {
+	if (Object.hasOwn(ProviderIcons, provider)) {
+		return <RenderProviderIcon provider={provider as ProviderIconType} size="xs" className="h-4 w-4 shrink-0" />;
+	}
+	if (compact) {
+		return (
+			<span className="bg-muted text-muted-foreground flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] font-medium uppercase">
+				{provider.charAt(0)}
+			</span>
+		);
+	}
+	return <span className="text-muted-foreground shrink-0 text-xs">{provider}</span>;
+}
+
+// Overlapping icons for every provider behind a merged row, with the full list on hover.
+// width is shared by every row (providerStackWidth), so model names line up.
+function ProviderIconStack({ providers, width }: { providers: string[]; width: number }) {
+	const { t } = useTranslation("observability");
+	const label = t("dashboard.rankings.servedBy", { providers: providers.map(getProviderLabel).join(", ") });
+	const shown = providers.slice(0, MAX_STACKED_PROVIDER_ICONS);
+	const hidden = providers.length - shown.length;
+	return (
+		<HoverTooltip>
+			<TooltipTrigger asChild>
+				<span
+					className="flex shrink-0 items-center -space-x-1"
+					style={{ width }}
+					tabIndex={0}
+					aria-label={label}
+					data-testid="dashboard-model-rankings-providers"
+				>
+					{shown.map((provider) => (
+						<span key={provider} className="bg-card ring-card flex rounded-full ring-2">
+							<ProviderBadge provider={provider} compact />
+						</span>
+					))}
+					{hidden > 0 && (
+						<span className="text-muted-foreground shrink-0 pl-2 text-xs tabular-nums" style={{ width: STACK_OVERFLOW_PX }}>
+							+{hidden}
+						</span>
+					)}
+				</span>
+			</TooltipTrigger>
+			<TooltipContent>{label}</TooltipContent>
+		</HoverTooltip>
+	);
 }
 
 function formatLatency(ms: number): string {
@@ -52,7 +150,7 @@ function UsageShareTooltip({ active, payload, models, modelLabels }: any) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel ?? formatFullTimestamp(data.timestamp)}</div>
 			<div className="space-y-1 text-sm">
 				{models.map((model: string, idx: number) => {
 					const val = data[`model_${idx}`];
@@ -84,6 +182,7 @@ function TopModelsChart({
 	modelLabels,
 	startTime,
 	endTime,
+	controls,
 }: {
 	modelData: ModelHistogramResponse | null;
 	loadingModels: boolean;
@@ -91,8 +190,10 @@ function TopModelsChart({
 	modelLabels: Record<string, string>;
 	startTime: number;
 	endTime: number;
+	controls?: ReactNode;
 }) {
 	const { t } = useTranslation("observability");
+	const locale = getLocale();
 	const { chartData, displayModels } = useMemo(() => {
 		if (!modelData?.buckets || !modelData.bucket_size_seconds) {
 			return { chartData: [], displayModels: [] };
@@ -112,6 +213,11 @@ function TopModelsChart({
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, modelData.bucket_size_seconds),
+				rangeLabel: formatBucketRange(modelData.buckets, index, modelData.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 			let otherTotal = 0;
 			if (hasOther && bucket.by_model) {
@@ -126,7 +232,7 @@ function TopModelsChart({
 		});
 
 		return { chartData: processed, displayModels: models };
-	}, [modelData]);
+	}, [modelData, startTime, endTime, locale]);
 
 	const grandTotal = useMemo(() => {
 		if (!modelData?.buckets) return null;
@@ -169,6 +275,7 @@ function TopModelsChart({
 			testId="dashboard-rankings-top-models"
 			className="z-[1]"
 			autoHeight
+			controls={controls}
 			totalLabel={t("labels.total")}
 			total={grandTotal !== null ? <NumberFlow value={grandTotal} format={COMPACT_NUMBER_FORMAT} /> : undefined}
 			totalTooltip={grandTotal !== null ? grandTotal.toLocaleString(getLocale()) : undefined}
@@ -243,7 +350,16 @@ function TopModelsChart({
 	);
 }
 
-function ModelRankingsTabImpl({ rankingsData, loading, modelData, loadingModels, startTime, endTime }: ModelRankingsTabProps) {
+function ModelRankingsTabImpl({
+	rankingsData,
+	loading,
+	modelData,
+	loadingModels,
+	startTime,
+	endTime,
+	groupBy,
+	onGroupByChange,
+}: ModelRankingsTabProps) {
 	const { t } = useTranslation("observability");
 	const [sortField, setSortField] = useState<SortField>("total_requests");
 	const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
@@ -269,13 +385,16 @@ function ModelRankingsTabImpl({ rankingsData, loading, modelData, loadingModels,
 		});
 	}, [rankingsData, sortField, sortOrder]);
 
+	const providerWidth = useMemo(() => providerStackWidth(rankingsData?.rankings ?? []), [rankingsData]);
+
 	const modelLabels = useMemo(() => {
-		const labels: Record<string, string> = {};
+		// The histogram names models that fall outside the ranked rows.
+		const labels: Record<string, string> = { ...modelData?.canonical_model_names };
 		for (const r of rankingsData?.rankings ?? []) {
 			if (r.canonical_model_name) labels[r.model] = r.canonical_model_name;
 		}
 		return labels;
-	}, [rankingsData]);
+	}, [rankingsData, modelData]);
 
 	return (
 		<div className="flex flex-col gap-4">
@@ -287,6 +406,7 @@ function ModelRankingsTabImpl({ rankingsData, loading, modelData, loadingModels,
 				modelLabels={modelLabels}
 				startTime={startTime}
 				endTime={endTime}
+				controls={<ModelGroupByToggle groupBy={groupBy} onChange={onGroupByChange} />}
 			/>
 
 			{/* Rankings table */}
@@ -367,17 +487,17 @@ function ModelRankingsTabImpl({ rankingsData, loading, modelData, loadingModels,
 						</TableHeader>
 						<TableBody>
 							{sortedRankings.map((entry: ModelRankingEntry, index: number) => (
-								<TableRow key={`${entry.provider}:${entry.model}`}>
+								<TableRow key={entry.providers ? entry.model : `${entry.provider}:${entry.model}`}>
 									<TableCell className="text-muted-foreground font-mono text-xs">{index + 1}</TableCell>
 									<TableCell>
 										<div className="flex items-center gap-2">
-											{entry.provider in ProviderIcons ? (
-												<RenderProviderIcon provider={entry.provider as ProviderIconType} size="xs" className="h-4 w-4 shrink-0" />
+											{entry.providers ? (
+												<ProviderIconStack providers={entry.providers} width={providerWidth} />
 											) : (
-												<span className="text-muted-foreground shrink-0 text-xs">{entry.provider}</span>
+												<ProviderBadge provider={entry.provider} />
 											)}
 											<span className="font-medium">{displayModelLabel(entry.model, modelLabels)}</span>
-											{entry.canonical_model_name && entry.canonical_model_name !== entry.model && (
+											{!entry.providers && entry.canonical_model_name && entry.canonical_model_name !== entry.model && (
 												<span className="text-muted-foreground truncate font-mono text-xs">{entry.model}</span>
 											)}
 										</div>

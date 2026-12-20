@@ -1,6 +1,64 @@
 import { expect, test } from '../../core/fixtures/base.fixture'
 import { ObservabilityState } from './pages/observability.page'
 
+test('preserves omitted and explicit OTLP timeouts and clears explicit values', async ({ observabilityPage }) => {
+  const { page } = observabilityPage
+  const profile = {
+    protocol: 'http',
+    traces_enabled: false,
+    metrics_enabled: true,
+    metrics_endpoint: 'http://127.0.0.1:4318/v1/metrics',
+  }
+  const plugin = {
+    name: 'otel',
+    enabled: true,
+    isCustom: false,
+    path: '',
+    config: {
+      profiles: [
+        { ...profile, service_name: 'default timeout' },
+        { ...profile, service_name: 'explicit timeout', export_timeout: 17 },
+      ],
+    },
+  }
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { plugins: [plugin] } }))
+  await page.route('**/api/plugins/otel', (route) => {
+    if (route.request().method() !== 'PUT') return route.fulfill({ json: plugin })
+    const data = route.request().postDataJSON() as Pick<typeof plugin, 'config' | 'enabled'>
+    return route.fulfill({ json: { plugin: { ...plugin, ...data } } })
+  })
+
+  await observabilityPage.goto()
+  await observabilityPage.selectConnector('otel')
+  await observabilityPage.expandOtelProfile(0)
+  await observabilityPage.expandOtelProfile(1)
+  const omitted = page.getByTestId('otel-profile-0-export-timeout')
+  const explicit = page.getByTestId('otel-profile-1-export-timeout')
+  await expect(omitted).toHaveValue('')
+  await expect(explicit).toHaveValue('17')
+
+  const saveButton = page.getByRole('button', { name: 'Save OTEL Configuration' })
+  const save = async () => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/api/plugins/otel') && response.request().method() === 'PUT'),
+      saveButton.click(),
+    ])
+    expect(response.ok()).toBe(true)
+    await expect(saveButton).toBeDisabled()
+    return (response.request().postDataJSON() as Pick<typeof plugin, 'config'>).config.profiles
+  }
+
+  await observabilityPage.getConnectorToggle('otel').click()
+  const untouched = await save()
+  expect(untouched[0]).not.toHaveProperty('export_timeout')
+  expect(untouched[1]).toHaveProperty('export_timeout', 17)
+
+  await explicit.clear()
+  const cleared = await save()
+  expect(cleared[0]).not.toHaveProperty('export_timeout')
+  expect(cleared[1]).not.toHaveProperty('export_timeout')
+})
+
 test.describe('Observability', () => {
   let originalState: ObservabilityState
 
@@ -58,6 +116,25 @@ test.describe('Observability', () => {
       expect(hasMetrics).toBe(true)
     })
 
+    test('should offer the virtual key and user label toggles on a new profile, off by default', async ({ observabilityPage }) => {
+      await observabilityPage.selectConnector('otel')
+      // A new, unsaved profile shows the defaults; a stored one may have had the labels turned on.
+      const page = observabilityPage.page
+      await page.getByTestId('otel-profile-0').waitFor()
+      const index = await page.getByTestId(/^otel-profile-\d+$/).count()
+      await page.getByTestId('otel-add-profile-btn').click()
+      await observabilityPage.expandOtelProfile(index)
+      await page.getByTestId(`otel-profile-${index}-tab-metrics`).click()
+
+      for (const name of ['virtual-key-labels-toggle', 'user-labels-toggle']) {
+        const toggle = page.getByTestId(`otel-profile-${index}-${name}`)
+        await expect(toggle).toBeVisible()
+        await expect(toggle).toHaveAttribute('data-state', 'unchecked')
+        await toggle.click()
+        await expect(toggle).toHaveAttribute('data-state', 'checked')
+      }
+    })
+
     test('should toggle OTel connector', async ({ observabilityPage }) => {
       await observabilityPage.selectConnector('otel')
 
@@ -113,6 +190,44 @@ test.describe('Observability', () => {
 
       const value = await endpointInput.inputValue()
       expect(value).toBe(testEndpoint)
+    })
+
+    test('should persist OTel custom labels across reload', async ({ observabilityPage }) => {
+      const page = observabilityPage.page
+      await observabilityPage.selectConnector('otel')
+      await observabilityPage.expandOtelProfile(0)
+
+      // A traces-enabled profile needs a collector URL before it can be saved; a
+      // metrics-only profile hides the input.
+      const collectorInput = page.getByPlaceholder(/otel-collector/i).first()
+      if ((await collectorInput.isVisible().catch(() => false)) && (await collectorInput.inputValue()) === '') {
+        await collectorInput.fill('http://test-otel-collector:4318/v1/traces')
+      }
+
+      await observabilityPage.enableMetricsExport()
+      const metricsInput = page.getByPlaceholder(/v1\/metrics|otel-collector.*metrics/i).first()
+      if ((await metricsInput.inputValue()) === '') {
+        await metricsInput.fill('http://test-otel-collector:4318/v1/metrics')
+      }
+
+      const labelsInput = page.getByTestId('otel-custom-labels-textarea-0')
+      const originalLabels = await labelsInput.inputValue()
+      try {
+        await labelsInput.fill('app_id, environment')
+        await observabilityPage.saveConfiguration()
+
+        await page.reload()
+        await observabilityPage.enableMetricsExport()
+        await expect(page.getByTestId('otel-custom-labels-textarea-0')).toHaveValue('app_id, environment')
+      } finally {
+        // Put the profile's labels back even when the assertion fails.
+        await observabilityPage.enableMetricsExport()
+        const restoreInput = page.getByTestId('otel-custom-labels-textarea-0')
+        if ((await restoreInput.inputValue()) !== originalLabels) {
+          await restoreInput.fill(originalLabels)
+          await observabilityPage.saveConfiguration()
+        }
+      }
     })
   })
 
@@ -216,6 +331,44 @@ test.describe('Observability', () => {
 
       const newState = await observabilityPage.isConnectorEnabled('prometheus')
       expect(newState).toBe(!initialState)
+    })
+
+    test('should save the virtual key labels setting and show it after a reload', async ({ observabilityPage }) => {
+      const isAvailable = await observabilityPage.isConnectorAvailable('prometheus')
+
+      if (!isAvailable) {
+        test.skip(true, 'Prometheus connector not available')
+        return
+      }
+
+      await observabilityPage.selectConnector('prometheus')
+
+      const toggle = observabilityPage.page.getByTestId('prometheus-virtual-key-labels-toggle')
+      const saveBtn = observabilityPage.page.getByTestId('prometheus-save-btn')
+      await expect(toggle).toBeVisible()
+      await expect(toggle).toHaveAccessibleName('Virtual key labels')
+      const initial = (await toggle.getAttribute('data-state')) ?? 'unchecked'
+      const flipped = initial === 'checked' ? 'unchecked' : 'checked'
+
+      try {
+        await toggle.click()
+        await expect(toggle).toHaveAttribute('data-state', flipped)
+        await saveBtn.click()
+        await observabilityPage.waitForSuccessToast()
+
+        await observabilityPage.goto()
+        await observabilityPage.selectConnector('prometheus')
+        await expect(toggle).toHaveAttribute('data-state', flipped)
+      } finally {
+        // Put the setting back so the gateway's metric labels are left as they were.
+        await observabilityPage.goto()
+        await observabilityPage.selectConnector('prometheus')
+        if ((await toggle.getAttribute('data-state')) !== initial) {
+          await toggle.click()
+          await saveBtn.click()
+          await observabilityPage.waitForSuccessToast()
+        }
+      }
     })
 
     test('should display Prometheus delete button when connector is configured', async ({ observabilityPage }) => {

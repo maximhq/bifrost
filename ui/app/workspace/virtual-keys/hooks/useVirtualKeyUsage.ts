@@ -1,4 +1,5 @@
-import { Budget, RateLimit, VirtualKey } from "@/lib/types/governance";
+import type { BudgetDisplayLine } from "@/components/budgetDisplay";
+import { RateLimit, VirtualKey } from "@/lib/types/governance";
 import { getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useGetUserAccessProfilesQuery } from "@enterprise/lib/store/apis/accessProfileApi";
@@ -49,7 +50,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	/** The active profiles that list the key; any of them can pay for its requests. */
 	managingProfiles: UserAccessProfile[];
 	hasApRateLimit: boolean;
-	displayBudgets: (Budget & { label?: string })[] | undefined;
+	displayBudgets: BudgetDisplayLine[] | undefined;
 	displayRateLimit: RateLimit | undefined;
 	isExhausted: boolean;
 } {
@@ -86,7 +87,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	// governs is still the owner's to edit, unassign and delete (see virtualKeyManagement).
 	const { isOwnerGoverned, isUserProfileManaged } = virtualKeyManagement(vk);
 
-	const displayBudgets: (Budget & { label?: string })[] | undefined = managingProfile
+	const displayBudgets: BudgetDisplayLine[] | undefined = managingProfile
 		? profileBudgetLines(managingProfiles.length > 0 ? managingProfiles : [managingProfile])
 		: vk?.budgets;
 

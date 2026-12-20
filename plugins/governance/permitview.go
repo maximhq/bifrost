@@ -23,7 +23,7 @@ type permitView struct {
 	providers         []schemas.ProviderPermit
 	mcp               []schemas.MCPPermit
 	agents            []string
-	relays            []string
+	relays            []schemas.RelayPermit
 	allowAllProviders bool
 	// unnamedClients are the MCP clients the set grants tools of that have no configured name. Each
 	// permit built from the view warns about them under its own key's name.
@@ -114,7 +114,7 @@ func (gs *LocalGovernanceStore) buildPermitView(set *registry.GrantSet) *permitV
 
 	v.agents = make([]string, 0, len(set.Agents))
 	v.agents = append(v.agents, set.Agents...)
-	v.relays = make([]string, 0, len(set.Relays))
+	v.relays = make([]schemas.RelayPermit, 0, len(set.Relays))
 	v.relays = append(v.relays, set.Relays...)
 	return v
 }

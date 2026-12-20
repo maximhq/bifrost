@@ -177,7 +177,8 @@ func TestResourcesAndPrompts_FailedListKeepsPrevious(t *testing.T) {
 	requireResourcesAndPrompts(t, installedOf(t, m, config.ID), "docs")
 }
 
-// After a restart, a persistent client's first connect that fails a list keeps the saved list.
+// After a restart, a persistent client's first connect that fails a list keeps the saved list the
+// discovery store holds.
 func TestResourcesAndPrompts_FailedFirstListKeepsSaved(t *testing.T) {
 	var failResources atomic.Bool
 	failResources.Store(true)
@@ -187,16 +188,16 @@ func TestResourcesAndPrompts_FailedFirstListKeepsSaved(t *testing.T) {
 	config := &schemas.MCPClientConfig{
 		ID: "restarted", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
-		DiscoveredResources: saved,
 	}
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Resources: saved}))
 	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	assert.Equal(t, saved, installedOf(t, m, config.ID).Resources)
 }
 
-// After a restart the store holds the lists each client's row saved and the client's record carries
-// none: a persistent client's first connect that fails its resources and prompts lists keeps the
-// saved ones, and the discovery written back holds them.
+// After a restart the store holds the lists each client's row saved: a persistent client's first
+// connect that fails its resources and prompts lists keeps the saved ones, and the discovery written
+// back holds them.
 func TestResourcesAndPrompts_FailedFirstListKeepsStoreRestoredLists(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
@@ -392,6 +393,76 @@ func TestResourcesAndPrompts_PerListBudgetOutlivesSpentDeadline(t *testing.T) {
 	requireResourcesAndPrompts(t, discovery, "docs")
 }
 
+// TestCleanupCancelsPendingDiscoveryLists ensures fresh per-list budgets do not
+// keep ephemeral resource, template, or prompt requests alive after cleanup.
+func TestCleanupCancelsPendingDiscoveryLists(t *testing.T) {
+	for _, method := range []string{"resources/list", "resources/templates/list", "prompts/list"} {
+		t.Run(method, func(t *testing.T) {
+			upstream := server.NewStreamableHTTPServer(newResourcesPromptsUpstream())
+			started, stopped, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var startedOnce, stoppedOnce sync.Once
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var request struct {
+					Method string `json:"method"`
+				}
+				_ = json.Unmarshal(body, &request)
+				if request.Method == method {
+					startedOnce.Do(func() { close(started) })
+					select {
+					case <-r.Context().Done():
+						stoppedOnce.Do(func() { close(stopped) })
+					case <-release:
+					}
+					return
+				}
+				upstream.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			m := NewMCPManager(callerCtx, schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			config := &schemas.MCPClientConfig{
+				ID: "pending-discovery-list", Name: "docs", AuthType: schemas.MCPAuthTypeHeaders,
+				ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(ts.URL),
+				NeedsSessionStickiness: schemas.Ptr(false),
+			}
+			done := make(chan struct{})
+			t.Cleanup(func() {
+				cancelRequest()
+				cancelCaller()
+				close(release)
+				<-done
+				_ = m.Cleanup()
+			})
+			go func() {
+				defer close(done)
+				_, _ = m.performAdminToolDiscovery(requestCtx, config, time.Minute)
+			}()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("discovery never started the requested list")
+			}
+
+			require.NoError(t, m.Cleanup())
+			assert.NoError(t, callerCtx.Err(), "cleanup must not cancel the manager's caller")
+			assert.NoError(t, requestCtx.Err(), "cleanup must not cancel the discovery caller")
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Fatal("cleanup must cancel the pending list before its per-list timeout")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("discovery did not exit after cleanup")
+			}
+		})
+	}
+}
+
 // A server offering only prompts has no tools/list to probe, so its prompts list is the liveness check:
 // once the upstream dies, the checker marks the client unstable instead of keeping it healthy.
 func TestResourcesAndPrompts_PromptsOnlyServerLivenessFollowsPromptsList(t *testing.T) {
@@ -572,7 +643,6 @@ func TestResourcesAndPrompts_SetClientDiscoveryCarriesLists(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, stored, state.Prompts)
 	assert.Equal(t, stored, installedOf(t, m, config.ID).Prompts, "the discovery store holds the installed prompts")
-	assert.Nil(t, m.config(config.ID).DiscoveredPrompts, "the client's record is read-only: the discovery is the store's")
 	require.Equal(t, 1, recorder.count())
 	assert.Equal(t, stored, recorder.calls[0].Prompts)
 
@@ -818,9 +888,9 @@ func TestResourcesAndPrompts_FollowsPagination(t *testing.T) {
 	assert.Len(t, listed.Prompts, total)
 }
 
-// A per-call client with no tools still restores its saved resources and prompts at startup, so an
-// unreachable upstream does not wipe them.
-func TestResourcesAndPrompts_ZeroToolPerCallClientRestoresSavedLists(t *testing.T) {
+// A per-call client with no tools keeps the saved resources and prompts the discovery store holds at
+// startup, so an unreachable upstream does not wipe them.
+func TestResourcesAndPrompts_ZeroToolPerCallClientKeepsSavedLists(t *testing.T) {
 	down := httptest.NewServer(http.NotFoundHandler())
 	down.Close()
 	saved := []mcpgo.Prompt{mcpgo.NewPrompt("docs-review")}
@@ -829,8 +899,10 @@ func TestResourcesAndPrompts_ZeroToolPerCallClientRestoresSavedLists(t *testing.
 	config := &schemas.MCPClientConfig{
 		ID: "zero-tools", Name: "docs", AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(down.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(false),
-		DiscoveredTools: map[string]schemas.ChatTool{}, DiscoveredPrompts: saved, DiscoveredResources: savedResources,
 	}
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{}, Prompts: saved, Resources: savedResources,
+	}))
 	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 

@@ -19,7 +19,7 @@ func TestCreateMCPClientConfig_WritesBackDerivedSlug(t *testing.T) {
 		ID: "c1", Name: "My Client", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
 	}
-	require.NoError(t, s.CreateMCPClientConfig(context.Background(), cfg))
+	require.NoError(t, s.CreateMCPClientConfig(context.Background(), cfg, nil))
 	assert.Equal(t, "my-client", cfg.EndpointSlug, "the derived slug is written back to the caller's config")
 }
 
@@ -30,7 +30,7 @@ func TestCreateMCPClientConfig_RejectsUnderivableSlug(t *testing.T) {
 	err := s.CreateMCPClientConfig(context.Background(), &schemas.MCPClientConfig{
 		ID: "c1", Name: "***",
 		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://x.invalid/mcp"),
-	})
+	}, nil)
 	assert.ErrorIs(t, err, ErrMCPEndpointSlugInvalid)
 }
 
@@ -81,7 +81,7 @@ func TestCreateMCPClientConfig_RejectsSlugTakenByVirtualMCP(t *testing.T) {
 	err := s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "c1", Name: "Shared Client", EndpointSlug: "shared",
 		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://x.invalid/mcp"),
-	})
+	}, nil)
 	assert.ErrorIs(t, err, ErrMCPEndpointSlugExists)
 }
 
@@ -93,7 +93,7 @@ func TestCreateVirtualMCP_RejectsSlugTakenByMCPClient(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "c1", Name: "Alpha", EndpointSlug: "alpha",
 		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://x.invalid/mcp"),
-	}))
+	}, nil))
 
 	err := s.CreateVirtualMCP(ctx, &tables.TableVirtualMCP{Name: "Alpha Group", EndpointSlug: "alpha", Enabled: true})
 	assert.ErrorIs(t, err, ErrMCPEndpointSlugExists)

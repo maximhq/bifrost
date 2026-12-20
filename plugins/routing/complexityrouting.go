@@ -27,15 +27,50 @@ type complexityProposal struct {
 	SemanticMiss *complexity.SemanticResult
 	LogLevel     schemas.LogLevel
 	LogMessage   string
+	// Reused marks an answer a router took from an earlier router's
+	// classification of the same request (see classifyRouterInput). Its log
+	// line is the earlier router's and is already in the routing log, so it
+	// is not written again: the log shows one classification, then what each
+	// router did with it.
+	Reused bool
 }
 
-// computeComplexity classifies the request for a routing rule's complexity_tier, with the
-// Complexity Router page's config.
-func (p *RoutingPlugin) computeComplexity(
-	ctx *schemas.BifrostContext,
-	req *schemas.BifrostRequest,
-) *complexity.ComplexityResult {
-	return p.computeRouterComplexity(ctx, req, p.complexityRuntime())
+// sharedClassificationsKey keys the per-request record of what classifiers
+// answered: a list of sharedClassification, one for each classifier key the
+// request met. Routers whose classifier settings are the same would each get
+// the same answer for one request, so the first one's is kept and the others
+// reuse it: the request is embedded, or sent to the decision or llm model,
+// once. A request meets one or two kinds of classifier, so the list is
+// searched in order.
+type sharedClassificationsKey struct{}
+
+// sharedClassification is one classifier's answer for a request, under the
+// key of the settings that produced it.
+type sharedClassification struct {
+	key      string
+	proposal complexityProposal
+}
+
+// sharedClassificationFor returns what a classifier with the same settings
+// already answered for this request, marked as reused.
+func sharedClassificationFor(ctx *schemas.BifrostContext, key string) (complexityProposal, bool) {
+	answers, _ := ctx.Value(sharedClassificationsKey{}).([]sharedClassification)
+	for i := range answers {
+		if answers[i].key == key {
+			proposal := answers[i].proposal
+			proposal.Reused = true
+			return proposal, true
+		}
+	}
+	return complexityProposal{}, false
+}
+
+// shareClassification keeps a classifier's answer for the routers after it. A
+// classification that produced no tier is kept as well: the next router with
+// the same settings would only fail, or time out, the same way.
+func shareClassification(ctx *schemas.BifrostContext, key string, proposal complexityProposal) {
+	answers, _ := ctx.Value(sharedClassificationsKey{}).([]sharedClassification)
+	ctx.SetValue(sharedClassificationsKey{}, append(answers, sharedClassification{key: key, proposal: proposal}))
 }
 
 // computeRouterComplexity classifies the request with one classifier, at most once per
@@ -63,6 +98,11 @@ func (p *RoutingPlugin) classifyRouterRequest(
 	input, disposition := complexity.BuildInputWithDisposition(ctx, req)
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
 	sessionActive := rt.sessionEnabled.Load() && sessionID != "" && p.sessions != nil
+	if sessionID != "" {
+		if role := complexityRequestRoleOf(ctx, req); role != complexityTurnRequest {
+			return p.classifySideRequest(ctx, input, disposition, rt, role, sessionActive)
+		}
+	}
 
 	if disposition == complexity.InputContinuation {
 		if sessionID != "" && p.sessions != nil {
@@ -212,13 +252,82 @@ func (p *RoutingPlugin) classifyRouterRequest(
 	return result
 }
 
-// classifyComplexityInput classifies with the Complexity Router page's classifiers.
-func (p *RoutingPlugin) classifyComplexityInput(ctx *schemas.BifrostContext, input complexity.ComplexityInput) complexityProposal {
-	return p.classifyRouterInput(ctx, input, p.complexityRuntime())
+// classifySideRequest routes a side request without changing the tier state of the agent that sent
+// it. A forked side request follows the agent's tier when one is kept; otherwise, and for a
+// standalone side request, the request's own text is classified as it would be outside a session.
+func (p *RoutingPlugin) classifySideRequest(
+	ctx *schemas.BifrostContext,
+	input complexity.ComplexityInput,
+	disposition complexity.InputDisposition,
+	rt *modelRouterRuntime,
+	role complexityRequestRole,
+	sessionActive bool,
+) *complexity.ComplexityResult {
+	requestClass := claudeCodeRequestClass(ctx)
+	if role == complexityForkedSideRequest {
+		if tier := p.agentComplexityTier(ctx, rt, sessionActive); tier != "" {
+			result := &complexity.ComplexityResult{Tier: tier}
+			publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
+			ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+				"Complexity followed the conversation's tier for a side request that shares its prompt: tier="+tier+" request_class="+requestClass)
+			return result
+		}
+	}
+	if disposition == complexity.InputBypass || (disposition == complexity.InputContinuation && input.LastUserText == "") {
+		publishComplexityDecision(ctx, nil, complexity.MechanismSkipped, nil)
+		ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo, noClassifiableComplexityInputLog)
+		return nil
+	}
+	ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+		"Complexity classified a side request on its own, outside the conversation's tier state: request_class="+requestClass)
+	proposal := p.classifyRouterInput(ctx, input, rt)
+	rt.publishProposal(ctx, proposal)
+	return proposal.Result
 }
 
-// classifyRouterInput selects the router's configured primary classifier and fallback chain.
+// agentComplexityTier returns the tier the request's agent holds in this router, without writing
+// or refreshing it: the higher of its turn tier and, with session-aware routing on, its session
+// tier. It returns "" when neither is kept.
+func (p *RoutingPlugin) agentComplexityTier(ctx *schemas.BifrostContext, rt *modelRouterRuntime, sessionActive bool) string {
+	tier := ""
+	if p.sessions != nil {
+		turnTier, found, err := p.loadTurnTier(complexityTurnTierKeyFor(ctx, rt.id))
+		if err != nil {
+			p.logComplexitySessionError("load continuation tier", err)
+		} else if found {
+			tier = turnTier
+		}
+	}
+	if sessionActive {
+		sessionTier, found, err := p.loadSessionTier(complexitySessionKeyFor(ctx, rt.id), false)
+		if err != nil {
+			p.logComplexitySessionError("inspect", err)
+		} else if found && !complexityTierAtLeast(tier, sessionTier) {
+			tier = sessionTier
+		}
+	}
+	return tier
+}
+
+// classifyRouterInput classifies the input with the router's classifiers, or
+// reuses the answer an earlier router with the same classifier settings got
+// for this request. Only the classifier's own answer is reused: session
+// memory is applied by the caller, per router.
 func (p *RoutingPlugin) classifyRouterInput(ctx *schemas.BifrostContext, input complexity.ComplexityInput, rt *modelRouterRuntime) complexityProposal {
+	key := rt.classifierKey()
+	if key == "" {
+		return p.runRouterClassifier(ctx, input, rt)
+	}
+	if proposal, ok := sharedClassificationFor(ctx, key); ok {
+		return proposal
+	}
+	proposal := p.runRouterClassifier(ctx, input, rt)
+	shareClassification(ctx, key, proposal)
+	return proposal
+}
+
+// runRouterClassifier selects the router's configured primary classifier and fallback chain.
+func (p *RoutingPlugin) runRouterClassifier(ctx *schemas.BifrostContext, input complexity.ComplexityInput, rt *modelRouterRuntime) complexityProposal {
 	config := rt.config.Load()
 	if config != nil {
 		switch config.Classifier {
@@ -383,14 +492,6 @@ func (p *RoutingPlugin) logComplexitySessionError(operation string, err error) {
 	}
 }
 
-// publishComplexityProposal publishes a classifier result and its routing log.
-func publishComplexityProposal(ctx *schemas.BifrostContext, proposal complexityProposal) {
-	publishComplexityDecision(ctx, proposal.Result, proposal.Mechanism, proposal.Score)
-	if proposal.LogMessage != "" {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, proposal.LogLevel, proposal.LogMessage)
-	}
-}
-
 // publishComplexityDecision updates the request context with the selected tier and mechanism.
 func publishComplexityDecision(
 	ctx *schemas.BifrostContext,
@@ -421,6 +522,9 @@ func formatSessionProposalLog(event, effectiveTier, previousTier string, proposa
 		message += fmt.Sprintf(" previous=%s", previousTier)
 	}
 	message += fmt.Sprintf(" proposed=%s source=%s", proposal.Result.Tier, proposal.Mechanism)
+	if proposal.Reused {
+		message += " reused=true"
+	}
 	if proposal.Score != nil {
 		message += fmt.Sprintf(" proposed_similarity=%.2f", *proposal.Score)
 	}

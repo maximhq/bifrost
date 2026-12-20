@@ -34,7 +34,7 @@ jobs:
         with:
           node-version-file: ".nvmrc"
 
-      # The check only needs the typescript package, but npm ci keeps it pinned to the lockfile.
+      # The checks below need typescript and vitest; npm ci keeps them pinned to the lockfile.
       - name: Install UI dependencies
         working-directory: ./ui
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -42,3 +42,9 @@ jobs:
       - name: Run i18n check
         working-directory: ./ui
         run: npm run i18n:check
+
+      # Only the deep-equal helper's suite runs here: it decides whether the governance
+      # sheets offer to save. The rest of the UI unit suite is not run in CI.
+      - name: Run the deep-equal helper tests
+        working-directory: ./ui
+        run: npx vitest run lib/utils/deepEqual.test.ts

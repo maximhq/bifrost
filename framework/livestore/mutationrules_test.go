@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,8 +181,8 @@ func TestRetryErrorsWithinNeverRetriesOnceTheContextEnds(t *testing.T) {
 }
 
 // TestRetryErrorsWithinComposesWithTheOtherRetries checks that a missing row read after a failed
-// read is still kept and reported under RetryMissing, whichever order the two come in, and that of
-// RetryErrors and RetryErrorsWithin the one given last applies.
+// read is still kept and reported under KeepMissing, whichever order the options come in, and that
+// of RetryErrors and RetryErrorsWithin the one given last applies.
 func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -190,8 +191,8 @@ func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 
 	f.mustExec(t, f.db.Delete(&groupRow{ID: "g2"}))
 	for _, opts := range [][]RefreshOption{
-		{RetryErrorsWithin(time.Minute, time.Millisecond), RetryMissing(1, time.Millisecond)},
-		{RetryMissing(1, time.Millisecond), RetryErrorsWithin(time.Minute, time.Millisecond)},
+		{RetryErrorsWithin(time.Minute, time.Millisecond), KeepMissing(), RetryMissing(1, time.Millisecond)},
+		{KeepMissing(), RetryMissing(1, time.Millisecond), RetryErrorsWithin(time.Minute, time.Millisecond)},
 	} {
 		failReads(f, 1, nil)
 		err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2"}}, opts...)
@@ -200,7 +201,7 @@ func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 			t.Fatalf("a missing row read after a failed read = %v, want a MissingError", err)
 		}
 		if _, ok := f.groups.Get("g2"); !ok {
-			t.Fatal("RetryMissing must still keep the record when RetryErrorsWithin is given too")
+			t.Fatal("KeepMissing must still keep the record when RetryErrorsWithin is given too")
 		}
 	}
 
@@ -223,19 +224,15 @@ func TestRetryErrorsWithinComposesWithTheOtherRetries(t *testing.T) {
 // pin is a record on a SetNull link to a group: deleting the group clears its reference.
 type pin struct{ ID, GroupID string }
 
-// TestRemovePublishesBeforeItsHoldersAreReread checks that a Remove ref drops its record and its
-// Cascade children even when the re-read of its SetNull children fails, returning that read's
-// error, and that those children are re-read with the call's retry options. A read of another row
-// in the same call that fails does not hold the removal back either.
-func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
-	ctx := context.Background()
-	f := newFixture(t)
-	f.seed(t)
+// registerPins registers pins on f's store beside the fixture's kinds, on a SetNull link to groups,
+// over rows p1 and p2 in g1 and p3 in g2. read runs before each pins ByID read with the IDs it
+// reads; an error it returns fails the read.
+func registerPins(t *testing.T, f *fixture, read func(ids []string) error) *Collection[pin] {
+	t.Helper()
 	execAll(t, f.db,
 		"CREATE TABLE pins (id TEXT PRIMARY KEY, group_id TEXT)",
 		"INSERT INTO pins (id, group_id) VALUES ('p1', 'g1'), ('p2', 'g1'), ('p3', 'g2')",
 	)
-	var pinFailures, pinReads atomic.Int32
 	scan := func(ctx context.Context, db *gorm.DB, where string, args ...any) ([]*pin, error) {
 		var rows []struct {
 			ID      string
@@ -256,9 +253,8 @@ func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
 	}
 	load := rowsLoader(func(p *pin) string { return p.ID }, scan)
 	load.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*pin, error) {
-		pinReads.Add(1)
-		if pinFailures.Add(-1) >= 0 {
-			return nil, errors.New("pin read failed")
+		if err := read(ids); err != nil {
+			return nil, err
 		}
 		return scan(ctx, db, "id IN ?", ids)
 	}
@@ -269,14 +265,38 @@ func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return pins
+}
+
+// deleteGroupWithPins deletes group id's row as the database's foreign keys would: its pins keep
+// their rows with the group cleared, and its items go with it.
+func deleteGroupWithPins(t *testing.T, db *gorm.DB, id string) {
+	t.Helper()
+	execAll(t, db,
+		"UPDATE pins SET group_id = NULL WHERE group_id = '"+id+"'",
+		"DELETE FROM items WHERE group_id = '"+id+"'",
+		"DELETE FROM groups WHERE id = '"+id+"'",
+	)
+}
+
+// TestRemovePublishesBeforeItsHoldersAreReread checks that a Remove ref drops its record and its
+// Cascade children even when the re-read of its SetNull children fails, returning that read's
+// error, and that those children are re-read with the call's retry options. A read of another row
+// in the same call that fails does not hold the removal back either.
+func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.seed(t)
+	var pinFailures, pinReads atomic.Int32
+	pins := registerPins(t, f, func([]string) error {
+		pinReads.Add(1)
+		if pinFailures.Add(-1) >= 0 {
+			return errors.New("pin read failed")
+		}
+		return nil
+	})
 	f.load(t)
-	deleteGroup := func(id string) {
-		execAll(t, f.db,
-			"UPDATE pins SET group_id = NULL WHERE group_id = '"+id+"'",
-			"DELETE FROM items WHERE group_id = '"+id+"'",
-			"DELETE FROM groups WHERE id = '"+id+"'",
-		)
-	}
+	deleteGroup := func(id string) { deleteGroupWithPins(t, f.db, id) }
 	held := func(kind Kind, id string) bool {
 		switch kind {
 		case "group":
@@ -293,7 +313,7 @@ func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
 	// Every read of the holders fails: the group and its items go anyway, and the error is returned.
 	deleteGroup("g1")
 	pinFailures.Store(math.MaxInt32)
-	err = f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1", Remove: true}})
+	err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1", Remove: true}})
 	if err == nil || !strings.Contains(err.Error(), "pin read failed") {
 		t.Fatalf("Refresh = %v, want the holder read's error", err)
 	}
@@ -335,6 +355,58 @@ func TestRemovePublishesBeforeItsHoldersAreReread(t *testing.T) {
 	}
 	if held("group", "g3") {
 		t.Fatal("a failed read of another row kept the removal of g3 back")
+	}
+}
+
+// TestARemovedRecordsSetNullChildTheCallerNamesIsReadOnce checks that a ref passed beside a Remove
+// ref, for a record memory holds as a SetNull child of the removed one, is read once, with the
+// removed record's other SetNull children: a row still there is published with the reference
+// cleared, and a row that is gone removes its record and is not reported missing, as for any
+// SetNull child whose row is gone.
+func TestARemovedRecordsSetNullChildTheCallerNamesIsReadOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.seed(t)
+	var mu sync.Mutex
+	reads := make(map[string]int)
+	pins := registerPins(t, f, func(ids []string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, id := range ids {
+			reads[id]++
+		}
+		return nil
+	})
+	f.load(t)
+	readsOf := func(id string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return reads[id]
+	}
+
+	deleteGroupWithPins(t, f.db, "g1")
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1", Remove: true}, {Kind: "pin", ID: "p1"}}, RetryMissing(1, time.Millisecond)); err != nil {
+		t.Fatalf("Refresh = %v", err)
+	}
+	if n := readsOf("p1"); n != 1 {
+		t.Fatalf("p1 was read %d times, want once", n)
+	}
+	for _, id := range []string{"p1", "p2"} {
+		if p, ok := pins.Get(id); !ok || p.GroupID != "" {
+			t.Fatalf("%s = %+v, %v; want it kept with the removed group cleared", id, p, ok)
+		}
+	}
+
+	deleteGroupWithPins(t, f.db, "g2")
+	execAll(t, f.db, "DELETE FROM pins WHERE id = 'p3'")
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2", Remove: true}, {Kind: "pin", ID: "p3"}}, RetryMissing(1, time.Millisecond)); err != nil {
+		t.Fatalf("Refresh = %v, want p3's row gone to remove its record without reporting it missing", err)
+	}
+	if n := readsOf("p3"); n != 1 {
+		t.Fatalf("p3 was read %d times, want once", n)
+	}
+	if p, ok := pins.Get("p3"); ok {
+		t.Fatalf("p3 = %+v; want it removed, its row is gone", p)
 	}
 }
 

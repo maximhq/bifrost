@@ -576,6 +576,7 @@ func appendCostAttributes(attrs map[string]any, cost *BifrostCost) {
 		setIfNonZero(attrs, AttrBifrostCostOutputReasoning, d.ReasoningCost)
 		setIfNonZero(attrs, AttrBifrostCostOutputCitation, d.CitationCost)
 		setIfNonZero(attrs, AttrBifrostCostOutputSearch, d.SearchQueriesCost)
+		setIfNonZero(attrs, AttrBifrostCostOutputAvatar, d.AvatarCost)
 	}
 	if d := cost.AdditionalCostDetails; d != nil {
 		setIfNonZero(attrs, AttrBifrostCostGuardrail, d.GuardrailCost)

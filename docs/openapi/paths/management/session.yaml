@@ -63,7 +63,8 @@ logout:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Logout
     description: |
-      Logs out the current user and invalidates the session token.
+      Logs out the current user and invalidates the session token. WebSocket tickets issued
+      for the session and not used yet stop working as well.
     tags:
       - Session
     # Authenticated like every management endpoint (management API key), and the

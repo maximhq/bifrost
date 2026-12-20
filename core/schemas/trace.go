@@ -1065,6 +1065,7 @@ const (
 	AttrBifrostCostOutputReasoning = "bifrost.cost.output.reasoning"
 	AttrBifrostCostOutputCitation  = "bifrost.cost.output.citation"
 	AttrBifrostCostOutputSearch    = "bifrost.cost.output.search_queries"
+	AttrBifrostCostOutputAvatar    = "bifrost.cost.output.avatar"
 
 	// Sidecar spend that maps to no token category, and is billed to the request
 	// without being produced by the model. Not reconcilable against a provider
@@ -1335,8 +1336,8 @@ const (
 	AttrBifrostVirtualKeyName      = "bifrost.virtual_key.name"
 	AttrBifrostSelectedKeyID       = "bifrost.selected_key.id"
 	AttrBifrostSelectedKeyName     = "bifrost.selected_key.name"
-	AttrBifrostRoutingRuleID       = "bifrost.routing_rule.id"
-	AttrBifrostRoutingRuleName     = "bifrost.routing_rule.name"
+	AttrBifrostModelRouterID       = "bifrost.model_router.id"
+	AttrBifrostModelRouterName     = "bifrost.model_router.name"
 	AttrBifrostTeamID              = "bifrost.team.id"
 	AttrBifrostTeamName            = "bifrost.team.name"
 	AttrBifrostCustomerID          = "bifrost.customer.id"

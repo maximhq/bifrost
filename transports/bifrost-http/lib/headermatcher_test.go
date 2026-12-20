@@ -249,3 +249,23 @@ func TestHeaderMatcher_HasAllowlist(t *testing.T) {
 		t.Error("should not have allowlist")
 	}
 }
+
+func TestHeaderMatcher_NamesAllow(t *testing.T) {
+	m := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{
+		Allowlist: []string{"X-Exact", "x-prefix-*"},
+	})
+	if !m.NamesAllow("x-exact") {
+		t.Error("should name x-exact")
+	}
+	if m.NamesAllow("x-prefix-one") {
+		t.Error("a prefix entry should not name x-prefix-one")
+	}
+	star := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"*"}})
+	if star.NamesAllow("x-exact") {
+		t.Error("a * entry should not name x-exact")
+	}
+	var none *HeaderMatcher
+	if none.NamesAllow("x-exact") {
+		t.Error("a nil matcher should name nothing")
+	}
+}

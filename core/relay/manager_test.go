@@ -18,11 +18,34 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// upsert compiles cfg and makes it live under its name, as a reload of an account serving it does.
+func upsert(m *Manager, cfg *schemas.RelayConfig) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	return m.install(cfg)
+}
+
+// replaceAll swaps the whole set for cfgs, as a reload of an account serving them does.
+func replaceAll(m *Manager, cfgs []*schemas.RelayConfig) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	return m.replace(cfgs)
+}
+
+// removeEndpoint takes the named endpoint out of service, as a reload of an account serving no relay
+// of that name does.
+func removeEndpoint(m *Manager, name string) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.remove(name)
+}
 
 func testCtx(t testing.TB) *schemas.BifrostContext {
 	t.Helper()
@@ -82,7 +105,7 @@ func newTestManager(t testing.TB, cfg *schemas.RelayConfig) (*Manager, *fakePipe
 	m.SetPluginPipeline(func() PluginPipeline { return pipeline }, func(PluginPipeline) {})
 	// Every job id was started unless a test says otherwise.
 	m.SetJobLookup(func(context.Context, string, string, string) (bool, error) { return true, nil })
-	require.NoError(t, m.Upsert(cfg))
+	require.NoError(t, upsert(m, cfg))
 	return m, pipeline
 }
 
@@ -178,7 +201,7 @@ func TestRelayProxyConfigFollowsProviderRule(t *testing.T) {
 			cfg := bearerConfig(name, upstream.URL)
 			cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/**"}}
 			cfg.ProxyConfig = tc.proxy
-			require.NoError(t, m.Upsert(cfg))
+			require.NoError(t, upsert(m, cfg))
 			beforeGlobal, beforeOwn := len(globalHits()), len(ownHits())
 			res, bErr := m.Serve(testCtx(t), Request{Endpoint: name, Method: "POST", Path: "/x", Headers: map[string]string{}})
 			require.Nil(t, bErr)
@@ -191,6 +214,47 @@ func TestRelayProxyConfigFollowsProviderRule(t *testing.T) {
 			if tc.viaGlobal {
 				assert.Equal(t, upstreamHost, globalHits()[len(globalHits())-1])
 			}
+		})
+	}
+}
+
+// Relay requests go through providerUtils.DoHTTPRequest, so a call whose caller sends no
+// User-Agent carries the Bifrost User-Agent, a caller's own User-Agent is forwarded as is, and
+// turning the Bifrost User-Agent off leaves the HTTP library default.
+func TestRelayBifrostUserAgent(t *testing.T) {
+	var got atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
+
+	cases := []struct {
+		name    string
+		enabled bool
+		headers map[string]string
+		want    string
+	}{
+		{name: "no caller User-Agent gets the Bifrost User-Agent", enabled: true, headers: map[string]string{}, want: "bifrost/v9.9.9"},
+		{name: "a caller User-Agent is forwarded as is", enabled: true, headers: map[string]string{"user-agent": "sdk/1.0"}, want: "sdk/1.0"},
+		{name: "a caller sending Go's default gets the Bifrost User-Agent", enabled: true, headers: map[string]string{"user-agent": "Go-http-client/1.1"}, want: "bifrost/v9.9.9"},
+		{name: "turned off sends the library default", enabled: false, headers: map[string]string{}, want: "Go-http-client/1.1"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			network.SetBifrostUserAgent("v9.9.9", tc.enabled)
+			name := fmt.Sprintf("ua-%d", i)
+			cfg := bearerConfig(name, upstream.URL)
+			cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/**"}}
+			m, _ := newTestManager(t, cfg)
+			got.Store("")
+			res, bErr := m.Serve(testCtx(t), Request{Endpoint: name, Method: "POST", Path: "/x", Headers: tc.headers})
+			require.Nil(t, bErr)
+			require.NotNil(t, res.Response)
+			require.Equal(t, http.StatusOK, res.Response.StatusCode)
+			assert.Equal(t, tc.want, got.Load())
 		})
 	}
 }
@@ -393,35 +457,129 @@ func TestRelaySpanTimingAndClassification(t *testing.T) {
 	})
 }
 
-func TestUpsertValidatesEndpoint(t *testing.T) {
+// relayAccount serves the relays it was last given, by name. Its other Account methods are the
+// embedded nil interface's: the relay runtime never calls them.
+type relayAccount struct {
+	schemas.Account
+	mu     sync.Mutex
+	relays []*schemas.RelayConfig
+}
+
+// set replaces the relays the account serves.
+func (a *relayAccount) set(relays ...*schemas.RelayConfig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.relays = relays
+}
+
+// GetConfiguredRelays returns the names of the relays the account serves.
+func (a *relayAccount) GetConfiguredRelays() ([]string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	names := make([]string, 0, len(a.relays))
+	for _, cfg := range a.relays {
+		names = append(names, cfg.Name)
+	}
+	return names, nil
+}
+
+// GetConfigForRelay returns the relay named, nil when the account serves none.
+func (a *relayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, cfg := range a.relays {
+		if cfg.Name == name {
+			return cfg, nil
+		}
+	}
+	return nil, nil
+}
+
+// TestManagerBuildsEndpointsFromTheAccount checks that Reload serves every relay the account serves;
+// that each endpoint keeps the account's value itself and leaves it unchanged (an unset auth type
+// stays unset and reads as bearer); that ReloadRelay rebuilds one relay from the account's new
+// value, keeps the endpoint built before when the new value does not compile, and removes it once
+// the account serves none; that Reload reports a relay that does not compile and keeps the endpoint
+// built before for it, if any; and that a manager with no account serves none.
+func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
+	account := &relayAccount{}
+	first := bearerConfig("search", "https://search.example.com")
+	first.Auth.Type = ""
+	docs := bearerConfig("docs", "https://docs.example.com")
+	account.set(first, docs)
+	m := NewManager(account, nil)
+	require.NoError(t, m.Reload())
+	assert.Equal(t, []string{"docs", "search"}, m.Names())
+	assert.Same(t, first, m.get("search").cfg, "the endpoint keeps the account's value, not a copy")
+	assert.Empty(t, first.Auth.Type, "building the endpoint leaves the account's value as it was")
+	assert.Equal(t, "Authorization", m.get("search").authHeader(), "an unset auth type reads as bearer")
+
+	second := bearerConfig("search", "https://search-eu.example.com")
+	account.set(second, docs)
+	require.NoError(t, m.ReloadRelay("search"))
+	assert.Same(t, second, m.get("search").cfg, "a reload rebuilds the relay from the account's new value")
+	assert.Same(t, docs, m.get("docs").cfg, "the other relay keeps its endpoint")
+
+	bad := bearerConfig("search", "/relative")
+	account.set(bad, docs)
+	require.ErrorIs(t, m.ReloadRelay("search"), ErrInvalidConfig)
+	assert.Same(t, second, m.get("search").cfg, "a value that does not compile leaves the endpoint built before")
+
+	account.set(docs)
+	require.NoError(t, m.ReloadRelay("search"))
+	assert.Equal(t, []string{"docs"}, m.Names(), "a relay the account no longer serves is removed")
+
+	account.set(bad, docs)
+	require.ErrorContains(t, m.Reload(), "search", "a relay that does not compile is reported")
+	assert.Equal(t, []string{"docs"}, m.Names(), "the others go live")
+
+	account.set(second, docs)
+	require.NoError(t, m.Reload())
+	account.set(bad, docs)
+	require.ErrorContains(t, m.Reload(), "search", "a relay that does not compile is reported")
+	kept := m.get("search")
+	require.NotNil(t, kept, "a relay that does not compile keeps the endpoint built before")
+	assert.Same(t, second, kept.cfg)
+	assert.Same(t, docs, m.get("docs").cfg)
+
+	none := NewManager(nil, nil)
+	require.NoError(t, upsert(none, docs))
+	require.NoError(t, none.Reload())
+	assert.Empty(t, none.Names(), "a manager with no account serves none")
+}
+
+// TestAnEndpointIsValidatedBeforeItGoesLive checks that an endpoint whose name, credential, signing
+// settings or base URL is invalid is refused before it goes live, and that a removed endpoint is no
+// longer served.
+func TestAnEndpointIsValidatedBeforeItGoesLive(t *testing.T) {
 	m := NewManager(nil, nil)
 	cfg := bearerConfig("tavily", "https://search.example.com")
-	require.NoError(t, m.Upsert(cfg))
+	require.NoError(t, upsert(m, cfg))
 	assert.Equal(t, []string{"tavily"}, m.Names())
 
 	bad := bearerConfig("bad name", "https://search.example.com")
-	assert.ErrorContains(t, m.Upsert(bad), "name")
+	assert.ErrorContains(t, upsert(m, bad), "name")
 	for _, dot := range []string{".", ".."} {
-		assert.ErrorContains(t, m.Upsert(bearerConfig(dot, "https://search.example.com")), "name", "%q is a dot segment no route can reach", dot)
+		assert.ErrorContains(t, upsert(m, bearerConfig(dot, "https://search.example.com")), "name", "%q is a dot segment no route can reach", dot)
 	}
 
 	noCred := bearerConfig("nocred", "https://search.example.com")
 	noCred.Credential = nil
-	assert.ErrorContains(t, m.Upsert(noCred), "credential.value is required")
+	assert.ErrorContains(t, upsert(m, noCred), "credential.value is required")
 
 	keyless := bearerConfig("keyless", "https://search.example.com")
 	keyless.Auth.Type, keyless.Credential = schemas.RelayAuthNone, nil
-	require.NoError(t, m.Upsert(keyless), "auth none needs no credential")
+	require.NoError(t, upsert(m, keyless), "auth none needs no credential")
 
 	sigv4 := bearerConfig("textract", "https://textract.example.com")
 	sigv4.Auth = schemas.RelayAuthConfig{Type: schemas.RelayAuthAWSSigV4, AWS: &schemas.RelayAWSAuthConfig{Service: "textract"}}
 	sigv4.Credential = &schemas.RelayCredential{AWS: &schemas.RelayAWSCredential{}}
-	assert.ErrorContains(t, m.Upsert(sigv4), "credential.aws.region")
+	assert.ErrorContains(t, upsert(m, sigv4), "credential.aws.region")
 
 	relative := bearerConfig("rel", "/v1")
-	assert.ErrorContains(t, m.Upsert(relative), "base_url")
+	assert.ErrorContains(t, upsert(m, relative), "base_url")
 
-	m.RemoveRuntime("tavily")
+	removeEndpoint(m, "tavily")
 	assert.Equal(t, []string{"keyless"}, m.Names())
 }
 
@@ -1207,7 +1365,7 @@ func TestServeStatusCheckStartsNoJob(t *testing.T) {
 	m := NewManager(nil, nil)
 	m.SetPluginPipeline(func() PluginPipeline { return &fakePipeline{} }, func(PluginPipeline) {})
 	m.SetJobLookup(func(context.Context, string, string, string) (bool, error) { return true, nil })
-	require.NoError(t, m.Replace([]*schemas.RelayConfig{cfg}))
+	require.NoError(t, replaceAll(m, []*schemas.RelayConfig{cfg}))
 	res, bErr := m.Serve(testCtx(t), Request{Endpoint: "textract", Method: "POST", Path: "/", Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"JobId":"j-1"}`)})
 	require.Nil(t, bErr)
 	require.NotNil(t, res.Response.JobStatusCheck)
@@ -1434,8 +1592,8 @@ func TestServeWithoutBodyOverridesForwardsTheBodyUnchanged(t *testing.T) {
 		{Method: "POST", Path: "/raw"},
 	}
 	m := NewManager(nil, nil)
-	require.NoError(t, m.Upsert(plain))
-	require.NoError(t, m.Upsert(mixed))
+	require.NoError(t, upsert(m, plain))
+	require.NoError(t, upsert(m, mixed))
 
 	for _, body := range []string{
 		`query=x`,
@@ -1780,17 +1938,17 @@ func TestGlobalProxyErrorRefusesEndpoint(t *testing.T) {
 	m := NewManager(nil, nil)
 	m.SetGlobalProxy(func() (*schemas.ProxyConfig, error) { return nil, errors.New("proxy URL names no host") })
 
-	err := m.Upsert(bearerConfig("tavily", "https://search.example.com"))
+	err := upsert(m, bearerConfig("tavily", "https://search.example.com"))
 	assert.ErrorIs(t, err, ErrInvalidConfig)
 	assert.ErrorContains(t, err, "global proxy")
 	assert.Empty(t, m.Names(), "an endpoint that would go direct must not go live")
 
-	assert.ErrorContains(t, m.Replace([]*schemas.RelayConfig{bearerConfig("tavily", "https://search.example.com")}), "global proxy")
+	assert.ErrorContains(t, replaceAll(m, []*schemas.RelayConfig{bearerConfig("tavily", "https://search.example.com")}), "global proxy")
 	assert.Empty(t, m.Names())
 
 	own := bearerConfig("own", "https://search.example.com")
 	own.ProxyConfig = &schemas.ProxyConfig{Type: schemas.EnvProxy}
-	require.NoError(t, m.Upsert(own), "an endpoint with its own proxy_config never reads the global proxy")
+	require.NoError(t, upsert(m, own), "an endpoint with its own proxy_config never reads the global proxy")
 }
 
 // TestLargeBufferedReplyIsForwardedAsStream pins the large-payload response threshold on the relay,
@@ -2215,7 +2373,7 @@ func TestServeRefusesACreatedBodyUnderARelayNonJSONContentType(t *testing.T) {
 
 	// A JSON relay content type is kept for the created body, as before.
 	cfg.ExtraHeaders = map[string]schemas.SecretVar{"Content-Type": *schemas.NewSecretVar("application/x-amz-json-1.1")}
-	require.NoError(t, m.Upsert(cfg))
+	require.NoError(t, upsert(m, cfg))
 	_, bErr = m.Serve(testCtx(t), Request{Endpoint: "forced", Method: "POST", Path: "/search", Headers: map[string]string{}})
 	require.Nil(t, bErr)
 	assert.Equal(t, 1, hits)
@@ -2398,7 +2556,7 @@ func TestStartRouteEditKeepsRunningJobs(t *testing.T) {
 		{Method: "POST", Path: "/v2/start", Headers: map[string]string{"X-Op": "start*"}, Usage: &schemas.RelayUsageConfig{CostPerRequest: schemas.Ptr(0.2)}, Job: job},
 		cfg.Routes[1],
 	}
-	require.NoError(t, m.Upsert(&edited))
+	require.NoError(t, upsert(m, &edited))
 	res := check()
 	require.NotNil(t, res.Response.JobStatusCheck, "the running job's status check stays free after the start route is edited")
 	assert.Nil(t, res.Response.Usage, "and the priced catch-all does not charge it")
@@ -2410,7 +2568,7 @@ func TestStartRouteEditKeepsRunningJobs(t *testing.T) {
 	newJob := *job
 	newJob.Poll = schemas.RelayJobPoll{Method: "GET", Path: "/v2/jobs/{{job.id}}"}
 	pollEdited.Routes[0].Job = &newJob
-	require.NoError(t, m.Upsert(&pollEdited))
+	require.NoError(t, upsert(m, &pollEdited))
 	assert.NotEqual(t, handle.RouteKey, start("/v2/start", map[string]string{"x-op": "start"}).RouteKey)
 }
 

@@ -1,6 +1,7 @@
 package chaosmock
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -50,6 +51,8 @@ type ProxyMode struct {
 	Stall         []string `json:"stall,omitempty"`           // hosts never answered, like dropped traffic
 	Intercept     bool     `json:"intercept,omitempty"`       // decrypt CONNECT with a certificate from the proxy's CA
 	IdleTimeoutMs int      `json:"idle_timeout_ms,omitempty"` // cut client connections quiet this long
+	Forward       []string `json:"forward,omitempty"`         // hosts outside ProxyDomain also forwarded to the fleet (an address a client checks as public)
+	RefuseConnect bool     `json:"refuse_connect,omitempty"`  // answer CONNECT with 403, as a proxy that only forwards plain http does
 }
 
 // forwardProxy is an HTTP forward proxy: absolute-form requests for plain http and CONNECT tunnels.
@@ -215,7 +218,7 @@ func (p *forwardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
-	if !strings.HasSuffix(host, ProxyDomain) {
+	if !strings.HasSuffix(host, ProxyDomain) && !slices.Contains(mode.Forward, host) {
 		p.record(r, http.StatusBadGateway)
 		http.Error(w, "proxy: cannot resolve "+host, http.StatusBadGateway)
 		return
@@ -234,6 +237,11 @@ func (p *forwardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, conn)
 			p.release(conn)
 		}
+		return
+	}
+	if r.Method == http.MethodConnect && mode.RefuseConnect {
+		p.record(r, http.StatusForbidden)
+		http.Error(w, "proxy: CONNECT is refused by policy", http.StatusForbidden)
 		return
 	}
 	if r.Method == http.MethodConnect {
@@ -437,13 +445,47 @@ func (l *proxyListener) Accept() (net.Conn, error) {
 		down := l.proxy.mode.Down
 		l.proxy.mu.Unlock()
 		if !down {
-			ac := &activityConn{Conn: conn}
+			ac := &activityConn{Conn: &sniffConn{Conn: conn, proxy: l.proxy}}
 			ac.touch()
 			return ac, nil
 		}
 		conn.Close()
 	}
 }
+
+// sniffConn lets one listener serve the proxy over plain TCP and over TLS: a
+// connection whose first byte opens a TLS handshake is served behind TLS with a
+// certificate for the requested name from the proxy's CA, so https://localhost:<port>
+// names the same proxy as http://127.0.0.1:<port>.
+type sniffConn struct {
+	net.Conn
+	proxy *forwardProxy
+	once  sync.Once
+	rw    net.Conn // what Read and Write use once the first byte is known
+}
+
+// init decides, on first use, whether the connection speaks TLS.
+func (c *sniffConn) init() {
+	c.once.Do(func() {
+		reader := bufio.NewReader(c.Conn)
+		peeked := &peekedConn{Conn: c.Conn, reader: reader}
+		c.rw = peeked
+		if first, err := reader.Peek(1); err == nil && first[0] == 0x16 {
+			c.rw = tls.Server(peeked, &tls.Config{GetCertificate: c.proxy.leafFor, NextProtos: []string{"http/1.1"}})
+		}
+	})
+}
+
+func (c *sniffConn) Read(b []byte) (int, error)  { c.init(); return c.rw.Read(b) }
+func (c *sniffConn) Write(b []byte) (int, error) { c.init(); return c.rw.Write(b) }
+
+// peekedConn reads through the reader that peeked at its first byte.
+type peekedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *peekedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
 
 // activityConn records when it last read or wrote.
 type activityConn struct {

@@ -780,6 +780,25 @@ func (s *Store) withParamsEntryOverrides(paramsData map[string]json.RawMessage) 
 		}
 		out[model] = patched
 	}
+	// The provider's own "<provider>/<model>" row gets the same patch, so a
+	// provider-qualified lookup sees the saved flags too. A patch saved on the
+	// qualified name itself already owns that row.
+	for _, key := range keys {
+		p := patches[key]
+		qualified := p.provider + "/" + p.model
+		raw, exists := paramsData[qualified]
+		if !exists || !paramsRowMatchesProvider(gjson.GetBytes(raw, "provider").String(), p.provider) {
+			continue
+		}
+		if _, own := patches[paramsPatchKey(p.provider, qualified)]; own {
+			continue
+		}
+		if patched, err := patchParamsBlob(raw, p.provider, p.patches...); err == nil {
+			out[qualified] = patched
+		} else if s.logger != nil {
+			s.logger.Warn("datasheet override: failed to patch model parameters for %s: %v", qualified, err)
+		}
+	}
 	s.entryOverridesMu.Lock()
 	s.paramsUpstream.store(upstream)
 	s.entryOverridesMu.Unlock()
@@ -850,20 +869,6 @@ func (s *Store) patchedCapabilities(raw []byte, provider string, names ...string
 		return nil, false
 	}
 	return &caps, true
-}
-
-// FindEntryOverride returns the persisted override for an exact target.
-func (s *Store) FindEntryOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
-	s.entryOverridesMu.RLock()
-	defer s.entryOverridesMu.RUnlock()
-	target := entryOverrideTarget(provider, model, mode)
-	for _, o := range s.entryOverrides.load() {
-		if entryOverrideTarget(o.Provider, o.Model, o.Mode) == target {
-			row := o.Row
-			return &row
-		}
-	}
-	return nil
 }
 
 // --- Management API views ---

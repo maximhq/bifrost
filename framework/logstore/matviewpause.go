@@ -37,6 +37,9 @@ type MatViewPauseOptions struct {
 	// cancelling its REFRESH statements. Zero or negative never cancels: the
 	// pause then waits for the pass to finish on its own.
 	CancelAfter time.Duration
+	// OnCancel, when set, is called each time the pause cancels a running REFRESH, so the caller can
+	// refresh the views again once it releases.
+	OnCancel func()
 }
 
 // cancelRefreshSQL cancels the given backend only while it is still running a
@@ -123,6 +126,9 @@ func PauseMatViewMaintenance(ctx context.Context, db *gorm.DB, logger schemas.Lo
 			cancelStmt()
 			switch {
 			case cErr == nil && cancelled:
+				if opts.OnCancel != nil {
+					opts.OnCancel()
+				}
 				if logger != nil {
 					logger.Warn("[logstore] cancelled a materialized-view refresh (pid %d, %s) that blocked migrations for %s; the view keeps its previous contents and is refreshed again after migrations",
 						holder.PID, holder.ClientAddr, waited.Round(time.Second))

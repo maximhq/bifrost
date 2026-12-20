@@ -104,14 +104,16 @@ type ClientConfig struct {
 	EnableLogging                           *bool                                 `json:"enable_logging"`                             // Enable logging of requests and responses
 	DisableContentLogging                   bool                                  `json:"disable_content_logging"`                    // Disable logging of content
 	RetainContentInObjectStorage            bool                                  `json:"retain_content_in_object_storage"`           // When content logging is disabled (config or header), still offload content to object storage as hidden instead of dropping it
+	ObjectStorageTags                       tables.ObjectStorageTags              `json:"object_storage_tags,omitempty"`              // Tags on stored log objects per log table; a table left out keeps the default tags
 	AllowPerRequestContentStorageOverride   bool                                  `json:"allow_per_request_content_storage_override"` // Allow per-request override of content storage via x-bf-disable-content-logging header/context
 	AllowPerRequestRawOverride              bool                                  `json:"allow_per_request_raw_override"`             // Allow per-request override of raw request/response visibility via x-bf-send-back-raw-request and x-bf-send-back-raw-response headers
 	AllowDirectKeys                         bool                                  `json:"allow_direct_keys"`                          // Allow callers to bypass the registered key pool via x-bf-direct-key: true header
 	VKRotationCooldown                      schemas.Duration                      `json:"vk_rotation_cooldown,omitempty"`             // Grace period during which a rotated virtual key's previous value still authenticates (e.g. "5m"); 0 = old value stops working immediately
 	DisableDBPingsInHealth                  bool                                  `json:"disable_db_pings_in_health"`
-	LogRetentionDays                        int                                   `json:"log_retention_days" validate:"min=1"`           // Number of days to retain logs (minimum 1 day)
-	EnforceAuthOnInference                  bool                                  `json:"enforce_auth_on_inference"`                     // Require auth (VK, API key, or user token) on inference endpoints
-	DualCredentialConflictBehavior          tables.DualCredentialConflictBehavior `json:"dual_credential_conflict_behavior,omitempty"`   // Behavior when both an IDP token and a VK are present on an inference request
+	LogRetentionDays                        int                                   `json:"log_retention_days" validate:"min=1"`         // Number of days to retain logs (minimum 1 day)
+	EnforceAuthOnInference                  bool                                  `json:"enforce_auth_on_inference"`                   // Require auth (VK, API key, or user token) on inference endpoints
+	DualCredentialConflictBehavior          tables.DualCredentialConflictBehavior `json:"dual_credential_conflict_behavior,omitempty"` // Behavior when both an IDP token and a VK are present on an inference request
+	SafeguardsClassifier                    *schemas.SafeguardsClassifier         `json:"safeguards_classifier,omitempty"`
 	ExtraFieldsPlacement                    tables.ExtraFieldsPlacement           `json:"extra_fields_placement,omitempty"`              // Where inference responses carry extra_fields: "body" (default) or "headers"
 	EnforceGovernanceHeader                 bool                                  `json:"enforce_governance_header,omitempty"`           // Deprecated: use EnforceAuthOnInference
 	EnforceSCIMAuth                         bool                                  `json:"enforce_scim_auth,omitempty"`                   // Deprecated: use EnforceAuthOnInference
@@ -128,6 +130,7 @@ type ClientConfig struct {
 	MCPCodeModeLimits                       *schemas.MCPCodeModeLimits            `json:"mcp_code_mode_limits,omitempty"`                // Per-execution code mode limits; nil or zero fields use the defaults
 	MCPOAuthPrivateAllowlist                []string                              `json:"mcp_oauth_private_allowlist,omitempty"`         // Private hosts, IPs and CIDRs the MCP OAuth chain may reach for clients registered with admin auth
 	A2APrivateAllowlist                     []string                              `json:"a2a_private_allowlist,omitempty"`               // Private hosts, IPs and CIDRs the Agent Gateway may reach for clients registered with admin auth
+	MCPOAuthReturnURLAllowlist              []string                              `json:"mcp_oauth_return_url_allowlist,omitempty"`      // Origins (scheme://host[:port]) an MCP OAuth callback may return the browser to
 	MCPToolExecutionTimeout                 int                                   `json:"mcp_tool_execution_timeout"`                    // The timeout for individual tool execution in seconds
 	MCPCodeModeBindingLevel                 string                                `json:"mcp_code_mode_binding_level"`                   // Code mode binding level: "server" or "tool"
 	MCPToolSyncInterval                     int                                   `json:"mcp_tool_sync_interval"`                        // Global tool sync interval in minutes (default: 10, 0 = built-in default)
@@ -135,6 +138,7 @@ type ClientConfig struct {
 	MCPServerMaxProtocolVersion             string                                `json:"mcp_server_max_protocol_version,omitempty"`     // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
 	MCPDisableAutoToolInject                bool                                  `json:"mcp_disable_auto_tool_inject"`                  // When true, MCP tools are not injected into requests by default
 	MCPEnableTempTokenAuth                  bool                                  `json:"mcp_enable_temp_token_auth"`                    // When true, scoped temp tokens can authorize MCP per-user OAuth and per-user-headers auth pages. User-mode flows never mint regardless.
+	MCPLastUserCredential                   bool                                  `json:"mcp_last_user_credential"`                      // Default for per_user_oauth MCP clients' last_user_credential
 	HeaderFilterConfig                      *tables.GlobalHeaderFilterConfig      `json:"header_filter_config,omitempty"`                // Global header filtering configuration for x-bf-eh-* headers
 	AsyncJobResultTTL                       int                                   `json:"async_job_result_ttl"`                          // Default TTL for async job results in seconds (default: 3600 = 1 hour)
 	RequiredHeaders                         []string                              `json:"required_headers,omitempty"`                    // Headers that must be present on every request (case-insensitive)
@@ -148,9 +152,12 @@ type ClientConfig struct {
 	EntityAccessProfileMode                 tables.EntityAccessProfileMode        `json:"entity_access_profile_mode,omitempty"`          // Enterprise: "union" (default) or "intersect" combination of team, business unit and customer access profiles with a caller's own access
 	HiddenRequestTypes                      []string                              `json:"hidden_request_types,omitempty"`                // Request types excluded from dashboard and log API reads; logs are still written
 	UsageEstimationTokenizers               []string                              `json:"usage_estimation_tokenizers,omitempty"`         // Embedded tokenizer families ("anthropic", "deepseek", "llama2", "llama3", "all") used to estimate a cancelled stream's usage; empty uses only o200k_base/cl100k_base
-	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
+	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for chained model router evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
+	MCPOAuthClientName                      string                                `json:"mcp_oauth_client_name,omitempty"`               // client_name Bifrost presents to upstream MCP authorization servers; empty uses the default
+	MCPOAuthClientURI                       string                                `json:"mcp_oauth_client_uri,omitempty"`                // client_uri Bifrost presents; empty uses the MCP external client URL
+	MCPOAuthLogoURI                         string                                `json:"mcp_oauth_logo_uri,omitempty"`                  // logo_uri Bifrost presents; empty sends none
 	SkillsExternalClientURL                 *schemas.SecretVar                    `json:"skills_external_client_url,omitempty"`          // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                                  `json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    *schemas.SecretVar                    `json:"a2a_external_client_url,omitempty"` // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs. Supports env var syntax ("env.MY_VAR") and vault refs
@@ -158,6 +165,7 @@ type ClientConfig struct {
 	OAuth2ServerConfig                      *tables.OAuth2ServerConfig            `json:"oauth2_server_config,omitempty"`    // OAuth2 AS-specific settings (IssuerURL, token TTLs). Only relevant when MCPServerAuthMode is both or oauth.
 	ConfigHash                              string                                `json:"-"`                                 // Config hash for reconciliation (not serialized)
 	DumpErrorsInConsoleLogs                 bool                                  `json:"dump_errors_in_console_logs"`       // Dump error details in console logs
+	DisableBifrostUserAgent                 bool                                  `json:"disable_bifrost_user_agent"`        // Send the HTTP library's default User-Agent to providers instead of bifrost/<version>; takes a restart
 	WebhookConfig                           *tables.WebhookConfig                 `json:"webhook_config,omitempty"`          // Global webhook delivery settings; nil means all defaults
 }
 
@@ -242,6 +250,10 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	}
 
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.SafeguardsClassifier != nil {
+		writeLengthPrefixed(hash, "safeguardsClassifier:", c.SafeguardsClassifier.Classifier.QualifiedName())
+		writeLengthPrefixed(hash, "safeguardsReviewer:", c.SafeguardsClassifier.Reviewer.QualifiedName())
+	}
 	if c.ExtraFieldsPlacement != "" && c.ExtraFieldsPlacement != tables.ExtraFieldsPlacementBody {
 		hash.Write([]byte("extraFieldsPlacement:" + string(c.ExtraFieldsPlacement)))
 	}
@@ -344,6 +356,11 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	}
 
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.MCPLastUserCredential {
+		hash.Write([]byte("mcpLastUserCredential:true"))
+	}
+
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
 	if c.AllowPerRequestContentStorageOverride {
 		hash.Write([]byte("allowPerRequestContentStorageOverride:true"))
 	}
@@ -377,6 +394,10 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	if c.DumpErrorsInConsoleLogs {
 		hash.Write([]byte("dumpErrorsInConsoleLogs:true"))
 	}
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.DisableBifrostUserAgent {
+		hash.Write([]byte("disableBifrostUserAgent:true"))
+	}
 
 	// Only hash when present to avoid legacy config hash churn on upgrade.
 	if c.MCPCodeModeLimits != nil {
@@ -396,6 +417,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			return "", err
 		}
 		hash.Write([]byte("mcpOAuthPrivateAllowlist:"))
+		hash.Write(data)
+	}
+	if c.MCPOAuthReturnURLAllowlist != nil {
+		data, err := sortedStringsJSON(c.MCPOAuthReturnURLAllowlist)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("mcpOAuthReturnURLAllowlist:"))
 		hash.Write(data)
 	}
 	if c.A2APrivateAllowlist != nil {
@@ -499,6 +528,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		hash.Write(data)
 	}
 
+	// Only hashed when set so existing config hashes do not churn on upgrade.
+	if c.ObjectStorageTags != nil {
+		data, err := objectStorageTagsHashJSON(c.ObjectStorageTags)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("objectStorageTags:"))
+		hash.Write(data)
+	}
+
 	// Hash UsageEstimationTokenizers (sorted for deterministic hashing). Only
 	// hashed when set so existing config hashes do not churn on upgrade.
 	if len(c.UsageEstimationTokenizers) > 0 {
@@ -580,6 +619,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		} else {
 			hash.Write([]byte("clientMetadataURL:val:" + c.MCPClientMetadataURL.GetValue()))
 		}
+	}
+	// Only hashed when set to avoid hash churn on existing configs that predate the fields.
+	if c.MCPOAuthClientName != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientName:", c.MCPOAuthClientName)
+	}
+	if c.MCPOAuthClientURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientURI:", c.MCPOAuthClientURI)
+	}
+	if c.MCPOAuthLogoURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthLogoURI:", c.MCPOAuthLogoURI)
 	}
 	if c.SkillsExternalClientURL != nil {
 		if c.SkillsExternalClientURL.IsFromSecret() {
@@ -753,7 +802,64 @@ func (c *ClientConfig) Redacted() ClientConfig {
 		out.BifrostURL = c.BifrostURL.Redacted()
 	}
 	out.OAuth2ServerConfig = c.OAuth2ServerConfig.Redacted()
+	out.ObjectStorageTags = redactObjectStorageTags(c.ObjectStorageTags)
 	return out
+}
+
+// redactObjectStorageTags copies tags with env-backed values masked.
+func redactObjectStorageTags(in tables.ObjectStorageTags) tables.ObjectStorageTags {
+	if in == nil {
+		return nil
+	}
+	out := make(tables.ObjectStorageTags, len(in))
+	for table, specs := range in {
+		copied := make([]tables.ObjectStorageTagSpec, len(specs))
+		for i, spec := range specs {
+			copied[i] = spec
+			if spec.Value != nil && spec.Value.IsFromSecret() {
+				copied[i].Value = spec.Value.Redacted()
+			}
+		}
+		out[table] = copied
+	}
+	return out
+}
+
+// ObjectStorageTagsEqual reports whether two tag configs are the same, comparing env refs rather than their values.
+func ObjectStorageTagsEqual(a, b tables.ObjectStorageTags) bool {
+	left, errA := objectStorageTagsHashJSON(a)
+	right, errB := objectStorageTagsHashJSON(b)
+	return errA == nil && errB == nil && string(left) == string(right)
+}
+
+// objectStorageTagsHashJSON encodes tags for hashing, using env refs rather than their resolved values.
+func objectStorageTagsHashJSON(in tables.ObjectStorageTags) ([]byte, error) {
+	type hashedSpec struct {
+		Key   string `json:"k"`
+		Field string `json:"f,omitempty"`
+		Value string `json:"v,omitempty"`
+	}
+	tableNames := make([]string, 0, len(in))
+	for table := range in {
+		tableNames = append(tableNames, table)
+	}
+	sort.Strings(tableNames)
+	ordered := make([][]any, 0, len(in))
+	for _, table := range tableNames {
+		specs := make([]hashedSpec, len(in[table]))
+		for i, spec := range in[table] {
+			specs[i] = hashedSpec{Key: spec.Key, Field: spec.Field}
+			if spec.Value != nil {
+				if spec.Value.IsFromSecret() {
+					specs[i].Value = "ref:" + spec.Value.GetRawRef()
+				} else {
+					specs[i].Value = "val:" + spec.Value.GetValue()
+				}
+			}
+		}
+		ordered = append(ordered, []any{table, specs})
+	}
+	return sonic.Marshal(ordered)
 }
 
 // ProviderConfig is a provider's configuration: network, concurrency, proxy and the rest of its
@@ -768,15 +874,18 @@ type ProviderConfig struct {
 	SendBackRawResponse      bool                              `json:"send_back_raw_response"`                // Include raw response in BifrostResponse
 	StoreRawRequestResponse  bool                              `json:"store_raw_request_response"`            // Capture raw request/response for internal logging only; strip from API responses returned to clients
 	IgnoreProviderCost       bool                              `json:"ignore_provider_cost"`                  // Ignore provider-reported usage.cost and price from Bifrost's catalog
+	RawRequestResponseMode   schemas.RawRequestResponseMode    `json:"raw_request_response_mode,omitempty"`   // Which requests the raw toggles apply to: "all" (default) or "errors_only"
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
-	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`                // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`              // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`                 // Routes the HTTP relays may forward
-	ConfigHash               string                            `json:"config_hash,omitempty"`                 // Hash of config.json version, used for change detection
-	Status                   string                            `json:"status,omitempty"`                      // Model discovery status for keyless providers
-	Description              string                            `json:"description,omitempty"`                 // Model discovery error message for keyless providers
-	Keys                     []schemas.Key                     `json:"keys,omitempty"`                        // Provider keys; used for in-memory provider lookup and alias resolution
+	SafeguardsClassifier     *schemas.SafeguardsClassifier     `json:"safeguards_classifier,omitempty"`
+	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP relays may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	ConfigHash               string                            `json:"config_hash,omitempty"`          // Hash of config.json version, used for change detection
+	Status                   string                            `json:"status,omitempty"`               // Model discovery status for keyless providers
+	Description              string                            `json:"description,omitempty"`          // Model discovery error message for keyless providers
+	Keys                     []schemas.Key                     `json:"keys,omitempty"`                 // Provider keys; used for in-memory provider lookup and alias resolution
 }
 
 // Redacted returns a redacted copy of the provider configuration: network and proxy secrets
@@ -793,11 +902,14 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		SendBackRawResponse:      p.SendBackRawResponse,
 		StoreRawRequestResponse:  p.StoreRawRequestResponse,
 		IgnoreProviderCost:       p.IgnoreProviderCost,
+		RawRequestResponseMode:   p.RawRequestResponseMode,
 		CustomProviderConfig:     p.CustomProviderConfig,
 		OpenAIConfig:             p.OpenAIConfig,
+		SafeguardsClassifier:     p.SafeguardsClassifier,
 		PromptCache:              p.PromptCache,
 		InjectedTools:            p.InjectedTools,
 		Passthrough:              p.Passthrough,
+		OnClientDisconnect:       p.OnClientDisconnect,
 		ConfigHash:               p.ConfigHash,
 		Status:                   p.Status,
 		Description:              p.Description,
@@ -897,7 +1009,12 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		vertexConfig.AuthCredentials = *key.VertexKeyConfig.AuthCredentials.Redacted()
 		vertexConfig.ForceSingleRegion = key.VertexKeyConfig.ForceSingleRegion
 		vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
+		vertexConfig.UseNativeStructuredOutput = key.VertexKeyConfig.UseNativeStructuredOutput
 		vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
+		// Add back gcs config
+		if key.VertexKeyConfig.BatchGCSConfig != nil {
+			vertexConfig.BatchGCSConfig = key.VertexKeyConfig.BatchGCSConfig
+		}
 		redacted.VertexKeyConfig = vertexConfig
 	}
 
@@ -1028,6 +1145,12 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		// The account ID is an identifier, not a credential: surface it in plaintext.
 		cloudflareConfig.AccountID = *key.CloudflareKeyConfig.AccountID.RedactedIfSecret()
 		redacted.CloudflareKeyConfig = cloudflareConfig
+	}
+
+	if key.CoreWeaveForgeKeyConfig != nil {
+		redacted.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{
+			Project: key.CoreWeaveForgeKeyConfig.Project,
+		}
 	}
 
 	if key.AnthropicKeyConfig != nil {
@@ -1220,6 +1343,10 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 		hash.Write(data)
 	}
 
+	if p.SafeguardsClassifier != nil {
+		writeLengthPrefixed(hash, "safeguardsClassifier:", p.SafeguardsClassifier.Classifier.QualifiedName())
+		writeLengthPrefixed(hash, "safeguardsReviewer:", p.SafeguardsClassifier.Reviewer.QualifiedName())
+	}
 	// Hash PromptCache
 	if p.PromptCache != nil {
 		data, err := sonic.Marshal(p.PromptCache)
@@ -1247,6 +1374,15 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 		hash.Write(data)
 	}
 
+	// Hash OnClientDisconnect
+	if p.OnClientDisconnect != nil {
+		data, err := sonic.Marshal(p.OnClientDisconnect)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
 	// Hash SendBackRawRequest
 	if p.SendBackRawRequest {
 		hash.Write([]byte("sendBackRawRequest"))
@@ -1265,6 +1401,11 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 	// Hash IgnoreProviderCost
 	if p.IgnoreProviderCost {
 		hash.Write([]byte("ignoreProviderCost"))
+	}
+
+	// Hash RawRequestResponseMode; "all" hashes like unset so existing hashes stay stable
+	if p.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly {
+		hash.Write([]byte("rawRequestResponseMode:errors_only"))
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -1576,6 +1717,14 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 		}
 		hash.Write(data)
 	}
+	// Hash CoreWeaveForgeKeyConfig
+	if key.CoreWeaveForgeKeyConfig != nil && key.CoreWeaveForgeKeyConfig.Project != "" {
+		data, err := sonic.Marshal(key.CoreWeaveForgeKeyConfig)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
 	// Hash AnthropicKeyConfig by source, as OAuthKeyConfig below.
 	if key.AnthropicKeyConfig != nil {
 		data, err := providerUtils.MarshalSorted(anthropicKeyConfigHashView(key.AnthropicKeyConfig))
@@ -1719,15 +1868,15 @@ func GenerateVirtualKeyHash(vk tables.TableVirtualKey) (string, error) {
 		hash.Write([]byte("metadata:"))
 		hash.Write(data)
 	}
-	// Hash relay grants only when the key declares them, so every key that predates
-	// relays keeps its hash. Grant names are sorted so file order cannot move it.
-	if vk.RelayGrants != nil {
-		names := make([]string, 0, len(vk.RelayGrants))
-		for _, g := range vk.RelayGrants {
-			names = append(names, g.RelayName)
+	// Hash relay access only when the key declares it, so every key that predates relays keeps its
+	// hash, and by what it grants: whole relays hash as relay_grants did before routes existed.
+	if configs := vk.DeclaredRelayConfigs(); configs != nil {
+		prefix := "relayConfigs:"
+		entries, wholeRelays := RelayAccessHashEntries(configs)
+		if wholeRelays {
+			prefix = "relayGrants:"
 		}
-		sort.Strings(names)
-		hash.Write([]byte("relayGrants:" + strings.Join(names, ",")))
+		hash.Write([]byte(prefix + strings.Join(entries, ",")))
 	}
 	// Hash ExpiresAt only when set, so rows created before expiry existed keep their hash
 	if vk.ExpiresAt != nil {
@@ -1919,6 +2068,12 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 		hash.Write([]byte(*rl.RequestResetDuration))
 	}
 
+	// Hash ExcludeCachedReadTokens only when set, under its own tag, so a limit
+	// that leaves it off keeps the hash it had before the flag existed.
+	if rl.ExcludeCachedReadTokens {
+		hash.Write([]byte("exclude_cached_read_tokens:true"))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -2098,10 +2253,6 @@ func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (C
 		return ComplexityAnalyzerConfigHashes{}, err
 	}
 
-	tierHash, err := hashComplexityValue(normalized.TierBoundaries)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash tier boundaries: %w", err)
-	}
 	simpleHash, err := hashComplexityValue(normalized.Keywords.SimpleKeywords)
 	if err != nil {
 		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash simple keywords: %w", err)
@@ -2116,7 +2267,6 @@ func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (C
 	}
 
 	hashes := ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  tierHash,
 		SimpleKeywords:  simpleHash,
 		MediumKeywords:  mediumHash,
 		ComplexKeywords: complexHash,
@@ -2465,6 +2615,11 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	if m.MaxProtocolVersion != "" {
 		hash.Write([]byte("max_protocol_version:" + m.MaxProtocolVersion))
 	}
+	// Only a set value contributes, so existing hashes are unchanged. The length frames the text, so a
+	// description cannot end in what a later flag writes and hash like that flag being on.
+	if m.Description != "" {
+		hash.Write([]byte("description:" + strconv.Itoa(len(m.Description)) + ":" + m.Description))
+	}
 	// Only true contributes, so a file edit of this flag syncs while clients without code mode keep their hash.
 	if m.IsCodeModeClient {
 		hash.Write([]byte("is_code_mode_client:true"))
@@ -2525,6 +2680,28 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		hash.Write([]byte(*m.TokenExchangeJSON))
 	} else if m.TokenExchange != nil {
 		data, err := json.Marshal(m.TokenExchange)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Same for the client_credentials block.
+	if m.ClientCredentialsJSON != nil && *m.ClientCredentialsJSON != "" {
+		hash.Write([]byte(*m.ClientCredentialsJSON))
+	} else if m.ClientCredentials != nil {
+		data, err := json.Marshal(m.ClientCredentials)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Same for the aws_sigv4 block.
+	if m.AWSSigV4JSON != nil && *m.AWSSigV4JSON != "" {
+		hash.Write([]byte(*m.AWSSigV4JSON))
+	} else if m.AWSSigV4 != nil {
+		data, err := json.Marshal(m.AWSSigV4)
 		if err != nil {
 			return "", err
 		}
@@ -2607,6 +2784,10 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	// that time must keep matching a file that still omits the field.
 	if m.PerUserDiscovery != nil && *m.PerUserDiscovery {
 		hash.Write([]byte("per_user_discovery:true"))
+	}
+	// Inherit contributes nothing, so existing hashes are unchanged.
+	if m.LastUserCredential != schemas.MCPLastUserCredentialInherit {
+		hash.Write([]byte("last_user_credential:" + m.LastUserCredential.String()))
 	}
 
 	// Hash tool_pricing in tool order, so a price edited in config.json drifts the hash and syncs like any
@@ -2807,6 +2988,32 @@ func GenerateAgentRegistrationHash(r *schemas.AgentRegistration) (string, error)
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+// RelayAccessHashEntries renders a holder's relay access for a config hash, sorted, by what it
+// grants. When every relay is granted on every route it renders the relay names alone, as
+// relay_grants hashed before routes existed, so those declarations keep their hash whether they
+// move to relay_configs or not; otherwise each relay renders with its sorted routes.
+func RelayAccessHashEntries[G tables.RelayGrant](configs []G) (entries []string, wholeRelays bool) {
+	wholeRelays = true
+	for _, g := range configs {
+		if !g.GetRoutes().IsUnrestricted() {
+			wholeRelays = false
+			break
+		}
+	}
+	entries = make([]string, 0, len(configs))
+	for _, g := range configs {
+		if wholeRelays {
+			entries = append(entries, g.GetRelayName())
+			continue
+		}
+		ids := slices.Clone([]string(g.GetRoutes()))
+		sort.Strings(ids)
+		entries = append(entries, g.GetRelayName()+"="+strings.Join(ids, "|"))
+	}
+	sort.Strings(entries)
+	return entries, wholeRelays
+}
+
 // GenerateRelayHash generates a SHA256 hash of a relay as config.json declares it, the way
 // ProviderConfig.GenerateConfigHash hashes a provider: each field is written on its own and each
 // optional block only when set, so a field added to RelayConfig does not move the hash of every
@@ -2897,7 +3104,7 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 		hash.Write(data)
 	}
 
-	// Hash Routes in file order (the first match wins); route headers are a map, so sort keys
+	// Hash Routes in file order (order still breaks ties between equally specific routes); route headers are a map, so sort keys
 	if len(cfg.Routes) > 0 {
 		data, err := providerUtils.MarshalSorted(cfg.Routes)
 		if err != nil {
@@ -2915,6 +3122,16 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 	// Hash IgnoreUpstreamCost
 	if cfg.IgnoreUpstreamCost {
 		hash.Write([]byte("ignoreUpstreamCost"))
+	}
+
+	// Hash BodyOverrides; a map, so sort keys
+	if len(cfg.BodyOverrides) > 0 {
+		data, err := providerUtils.MarshalSorted(cfg.BodyOverrides)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("bodyOverrides:"))
+		hash.Write(data)
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -3089,10 +3306,10 @@ type GovernanceConfig struct {
 	RateLimits               []tables.TableRateLimit       `json:"rate_limits"`
 	ModelConfigs             []tables.TableModelConfig     `json:"model_configs"`
 	Providers                []tables.TableProvider        `json:"providers"`
-	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules"`
+	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules,omitempty"` // read from config.json only so the loader can drop it with a warning (ignoreRemovedRoutingConfig)
 	PricingOverrides         []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
 	AuthConfig               *AuthConfig                   `json:"auth_config,omitempty"`
-	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"`
+	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"` // read from config.json only so the loader can drop it with a warning
 }
 
 // MaxOpenAPIURLLength bounds the framework config's openapi_url, matching config.schema.json.

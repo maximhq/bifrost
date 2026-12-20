@@ -1,0 +1,217 @@
+---
+title: "Dash Security"
+description: "Use Dash Security interaction policies with Bifrost Enterprise to monitor or block LLM prompts, responses, and MCP tool calls, and to redact prompt and response text."
+icon: "/media/dash-logo-nav.svg"
+---
+
+## Overview
+
+Bifrost Enterprise supports **Dash Security** as a third-party guardrail provider for LLM prompts, model responses, and MCP tool calls.
+
+Dash owns the policy. You set up detectors, scope, and response actions in **Interactions policies** in the Dash console, and they apply to traffic from your Bifrost integration. Attach a Dash profile to a Bifrost rule to choose which traffic Dash checks. Bifrost then enforces Dash's decision inline.
+
+| Dash outcome | Bifrost behavior |
+|--------------|------------------|
+| **No match** or **Monitor** | The request or response continues unchanged. Monitor policies raise runtime alerts in Dash. |
+| **Redact data** | Bifrost replaces the prompt or response text with the masked text Dash returns, for example `john****.com`. |
+| **Block interaction** | Bifrost rejects the request, or replaces the response, with a guardrail intervention that carries Dash's block message. |
+
+**Notify** and **Task** actions send alerts to your channels and create tickets from Dash. They don't change the request.
+
+<Note>
+  If Bifrost can't map Dash's masked text back onto the content it sent, it blocks the request instead of forwarding the original content.
+</Note>
+
+## Prerequisites
+
+- Bifrost Enterprise with guardrails enabled
+- A Dash Security account with access to **Integrations** and **Governance Policies**
+- Network egress from Bifrost to your Dash base URL over HTTPS
+
+## Set Up Dash
+
+### Create the Bifrost Integration
+
+1. In the Dash console, open **Integrations** in the left navigation, then **AI Gateways**.
+2. Select **Bifrost** and create an integration.
+3. Copy the integration's base URL and API key into Bifrost. The base URL ends in the integration ID, for example `https://ddc.dashruntime.com/api/v1/bifrost/<integration_id>`.
+
+### Create an Interactions Policy
+
+1. Open **Governance Policies** and create an **Interactions policy**.
+2. Under **General**, name and describe the policy.
+3. Under **When**, choose the **Trigger stages** the policy runs on and add the **Detectors** it looks for, such as PII, exposed credentials, or prompt injection.
+4. Under **Scope**, choose the **Users** and **Platforms** the policy applies to. **All Platforms** includes your Bifrost integration.
+5. Under **Then**, keep **Monitor** to raise runtime alerts, or choose an **Enforce** action. Each action lists the platforms it's available on. Bifrost is listed under **AI Gateways**, which support **Redact data** and **Block interaction**. You can also add **Notify** and **Task** actions.
+6. Save and enable the policy.
+
+<Tip>
+  Create one policy per scenario, such as redacting PII in prompts or blocking leaked credentials, so you can enable, tune, and review each one on its own.
+</Tip>
+
+## How It Works
+
+1. Create a Bifrost provider configuration with `provider_name: "dash-security"`.
+2. Attach it to a guardrail rule that applies to `input`, `output`, or `both`, or to an MCP rule.
+3. Bifrost sends Dash a check at each stage the rule covers:
+   - **Prompt:** before the model call, Bifrost sends the conversation within the rule's history setting, including tool calls, tool results, and the tools the request declares.
+   - **Response:** after the model call, Bifrost sends the completed response text and its tool calls.
+   - **MCP tool call:** before an MCP tool runs, Bifrost sends the tool name, its MCP server, and its arguments.
+4. Dash evaluates its enabled policies and returns a decision. Bifrost applies it to the matching prompt, response, or tool call.
+
+When Dash blocks, Bifrost returns HTTP `400` with `type: "guardrail_intervention"` and Dash's block message, for example `The following interaction was blocked by your Organization Policy.` An input rule stops the request before it reaches the model. A blocked stream ends with the same error.
+
+### Streaming Responses
+
+For streaming requests, an output rule with Dash holds the response until generation completes. Dash checks the complete response once. Bifrost then releases the allowed or redacted response, or ends the stream with the guardrail intervention. See [Streaming Output Guardrails](/enterprise/guardrails#streaming-output-guardrails).
+
+### Users and Sessions
+
+Dash links activity to a user's Dash profile through the user's email, and the **Users** scope of a policy applies to identified users.
+
+- **Users:** Bifrost sends the email of the authenticated Bifrost user behind the request, for example a user signed in through SSO or the owner of a user-owned virtual key. When requests come from your own application, set the request's `user` field to the end user's email. Bifrost forwards it to Dash as the end user.
+- **Sessions:** Bifrost sends the session it resolves for the request: the `x-bf-session-id` header, or else the client's own session header (for example, Claude Code's `x-claude-code-session-id`). Dash groups related requests into one session in **AI Interactions**. Without a session header, each request is its own session.
+
+Each check also carries the virtual key, team, and customer, the model and provider, and the Bifrost request ID.
+
+## Configuration Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `base_url` | string | Yes | - | Base URL of your Dash Bifrost integration, ending in the integration ID: `https://ddc.dashruntime.com/api/v1/bifrost/<integration_id>`. Bifrost sends checks to `<base_url>/guardrail`. A URL copied with `/guardrail` at the end also works. Supports `env.DASH_BASE_URL`. Changing it on a saved profile requires re-entering `api_key`. |
+| `api_key` | string | Yes | - | API key of the Dash integration. Supports `env.DASH_API_KEY`. |
+| `timeout` | integer | No | `30` | Seconds Bifrost waits for each Dash check. The rule's timeout still bounds the whole evaluation. |
+
+## Configure Bifrost
+
+<Tabs group="dash-security-config">
+<Tab title="Web UI">
+
+<Frame>
+  <img src="/media/guardrails/dash-security-configuration.png" alt="Dash Security configuration in the Bifrost Guardrails Providers screen" />
+</Frame>
+
+1. Go to **Guardrails** > **Providers**.
+2. Select **Dash Security** and click **Add new configuration**.
+3. Enter a descriptive **Name**.
+4. Paste the **Base URL** and **API Key** of your Dash Bifrost integration.
+5. Optionally change **Timeout (seconds)**. It defaults to `30`.
+6. Turn on **Enabled** and click **Verify and Save**. Verification sends a sample check to Dash with the base URL and API key.
+7. Under **Guardrails** > **Rules**, attach the saved Dash profile to an input, output, or both-phase rule, or to an MCP rule.
+
+</Tab>
+<Tab title="API">
+
+Create the Dash provider configuration with the management API:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/dash-security \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "dash-production",
+    "enabled": true,
+    "config": {
+      "base_url": "env.DASH_BASE_URL",
+      "api_key": "env.DASH_API_KEY",
+      "timeout": 30
+    }
+  }'
+```
+
+Fetch the generated configuration ID:
+
+```bash
+curl -X GET http://localhost:8080/api/guardrails/dash-security
+```
+
+Attach it to a rule by referencing `dash-security:<id>` in `selectedGuardrailProfiles`:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/rules \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "dash-all-traffic",
+    "description": "Apply Dash Security policies to prompts and responses",
+    "enabled": true,
+    "celExpression": "true",
+    "applyTo": "both",
+    "samplingRate": 100,
+    "timeout": 60,
+    "selectedGuardrailProfiles": ["dash-security:27"]
+  }'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 27,
+        "provider_name": "dash-security",
+        "policy_name": "dash-production",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "base_url": "env.DASH_BASE_URL",
+          "api_key": "env.DASH_API_KEY"
+        }
+      }
+    ],
+    "guardrail_rules": [
+      {
+        "id": 271,
+        "name": "dash-all-traffic",
+        "description": "Apply Dash Security policies to prompts and responses",
+        "enabled": true,
+        "cel_expression": "true",
+        "apply_to": "both",
+        "sampling_rate": 100,
+        "timeout": 60,
+        "provider_config_ids": [27]
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab title="Helm">
+
+```yaml
+bifrost:
+  guardrails:
+    providers:
+      - id: 27
+        provider_name: "dash-security"
+        policy_name: "dash-production"
+        enabled: true
+        timeout: 30
+        config:
+          base_url: "env.DASH_BASE_URL"
+          api_key: "env.DASH_API_KEY"
+
+    rules:
+      - id: 271
+        name: "dash-all-traffic"
+        description: "Apply Dash Security policies to prompts and responses"
+        enabled: true
+        cel_expression: "true"
+        apply_to: "both"
+        sampling_rate: 100
+        timeout: 60
+        provider_config_ids: [27]
+```
+
+</Tab>
+</Tabs>
+
+## Supported Content
+
+- **Prompts and responses:** Redact data rewrites prompt and response text. Tool-call arguments can be blocked but are not rewritten.
+- **Tool results:** Shell output, MCP tool results, and other tool results that an agent sends back to the model are checked with the next prompt, within the rule's history setting.
+- **MCP tool calls:** To check MCP tool executions before they run, attach the Dash profile to a separate rule with the `mcp` target (see [MCP Guardrails](/enterprise/guardrails#mcp-guardrails)). A Dash decision to redact a tool call blocks it.
+
+For shared rule behavior, CEL scoping, and audit logging, see [Guardrails](/enterprise/guardrails). For how provider-managed rewrites combine with other guardrails, see [Guardrail Redaction](/enterprise/guardrails/redaction).

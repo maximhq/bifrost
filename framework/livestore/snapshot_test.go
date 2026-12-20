@@ -243,6 +243,39 @@ func TestSnapshotSizeGrowsWithEntries(t *testing.T) {
 	}
 }
 
+// TestSnapshotCountsALabeledTablesLabelIndex checks that a table's estimate includes its label
+// index: two tables hold the same entries and differ only by their labels, and the labeled one
+// reports the same count and at least the label strings' memory more.
+func TestSnapshotCountsALabeledTablesLabelIndex(t *testing.T) {
+	ctx := context.Background()
+	s := newStore()
+	t.Cleanup(s.Close)
+	plain, err := s.NewTable[string, string](ctx, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labeled, err := s.NewTable[string, string](ctx, "labeled", WithLabels(func(k, _ string) []string {
+		return []string{"caller=" + k, "client=" + k[:2]}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1000 {
+		key := fmt.Sprintf("k%06d", i)
+		plain.Put(key, "v")
+		labeled.Put(key, "v")
+	}
+	got := snapshotByName(t, s)
+	if got["labeled"].Entries != got["plain"].Entries {
+		t.Fatalf("labeled table reports %d entries, want %d: labels add none", got["labeled"].Entries, got["plain"].Entries)
+	}
+	// Each entry has a label of its own, so the index holds at least those 1000 strings.
+	atLeast := int64(1000) * int64(stringHeader+uintptr(len("caller=k000000")))
+	if extra := got["labeled"].Bytes - got["plain"].Bytes; extra < atLeast {
+		t.Fatalf("labeled table reports %d bytes more than plain, want at least %d: the label index is not counted", extra, atLeast)
+	}
+}
+
 // benchProvider is a nested part of benchRecord, shaped like a key's provider config.
 type benchProvider struct {
 	Name   string

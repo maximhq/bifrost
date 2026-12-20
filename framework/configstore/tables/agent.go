@@ -1,6 +1,8 @@
 package tables
 
 import (
+	"database/sql/driver"
+	"fmt"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -129,28 +131,72 @@ type TableVirtualKeyAgentGrant struct {
 // governance because it is an authorization record rather than agent configuration.
 func (TableVirtualKeyAgentGrant) TableName() string { return "governance_virtual_key_agent_grants" }
 
+// Push callback secret storage modes recorded in TableAgentPushConfig.SecretStorage.
+const (
+	// PushSecretStorageLiteral marks secrets stored as the caller's exact bytes,
+	// on a deployment with no encryption key and no vault writes.
+	PushSecretStorageLiteral = "literal"
+	// PushSecretStorageEncrypted marks secrets stored as authenticated
+	// ciphertext of the caller's exact bytes.
+	PushSecretStorageEncrypted = "encrypted"
+)
+
+// PushCallbackSecret is one downstream push callback secret column. It stores
+// and scans the column's exact bytes: unlike schemas.SecretVar it never
+// resolves "env." or "vault." prefixes and never trims quotes, because the
+// value belongs to the caller and is sent back to the caller's callback. It is
+// not a SecretVar, so the generic vault callbacks never store or remove it.
+type PushCallbackSecret string
+
+// Scan copies the column's bytes verbatim. NULL is handled by the pointer
+// field that holds the value.
+func (s *PushCallbackSecret) Scan(value any) error {
+	switch v := value.(type) {
+	case nil:
+		*s = ""
+	case string:
+		*s = PushCallbackSecret(v)
+	case []byte:
+		*s = PushCallbackSecret(v)
+	default:
+		return fmt.Errorf("push callback secret: unsupported column type %T", value)
+	}
+	return nil
+}
+
+// Value stores the secret's bytes as they are.
+func (s PushCallbackSecret) Value() (driver.Value, error) {
+	return string(s), nil
+}
+
 // TableAgentPushConfig stores one downstream push callback registration and the
 // hash of the independent gateway-minted credential the upstream agent presents
-// on Bifrost's push ingress. Downstream secrets are encrypted at rest when
-// encryption is enabled and are never returned by any read API.
+// on Bifrost's push ingress. Downstream secrets are the caller's own values and
+// are never resolved as gateway env or vault references; the config store
+// encrypts and decrypts them explicitly (SecretStorage records how). They are
+// never returned by any read API. The table has no VaultPathKey: nothing is
+// written to, read from or removed from a vault for it.
 type TableAgentPushConfig struct {
 	AgentName string `gorm:"primaryKey;type:varchar(255);not null"`
 	TaskID    string `gorm:"primaryKey;type:varchar(255);not null"`
 	ConfigID  string `gorm:"primaryKey;type:varchar(255);not null"`
 
-	URL             string             `gorm:"type:text;not null"`
-	Tenant          string             `gorm:"type:varchar(255)"`
-	Token           *schemas.SecretVar `gorm:"type:text"`
-	AuthScheme      string             `gorm:"type:varchar(64)"`
-	AuthCredentials *schemas.SecretVar `gorm:"type:text"`
+	URL             string              `gorm:"type:text;not null"`
+	Tenant          string              `gorm:"type:varchar(255)"`
+	Token           *PushCallbackSecret `gorm:"type:text"`
+	AuthScheme      string              `gorm:"type:varchar(64)"`
+	AuthCredentials *PushCallbackSecret `gorm:"type:text"`
 	// IngressTokenHash is a SHA-256 hex digest; the raw ingress token is never
 	// persisted, so a database read cannot forge an upstream push.
 	IngressTokenHash string `gorm:"type:varchar(64);not null;index:idx_agent_push_configs_ingress_hash"`
 	// EncryptionStatus records whether the persisted secrets are ciphertext, so
 	// rows written before encryption was enabled remain readable.
-	EncryptionStatus string    `gorm:"type:varchar(20);default:'plain_text'"`
-	CreatedAt        time.Time `gorm:"not null"`
-	UpdatedAt        time.Time `gorm:"not null"`
+	EncryptionStatus string `gorm:"type:varchar(20);default:'plain_text'"`
+	// SecretStorage is one of the PushSecretStorage* modes, or "" (NULL) on rows
+	// an earlier release wrote; readers classify those from their values.
+	SecretStorage string    `gorm:"type:varchar(16)"`
+	CreatedAt     time.Time `gorm:"not null"`
+	UpdatedAt     time.Time `gorm:"not null"`
 
 	// AgentRegistration declares the cascade so deleting an agent removes its
 	// push configurations; it is never serialized.
@@ -159,45 +205,6 @@ type TableAgentPushConfig struct {
 
 // TableName pins the physical table name.
 func (TableAgentPushConfig) TableName() string { return "config_agent_push_configs" }
-
-// VaultPathKey scopes this row's secrets in an external vault by its owning agent.
-func (c *TableAgentPushConfig) VaultPathKey() string { return c.AgentName }
-
-// BeforeSave encrypts literal downstream callback secrets, mirroring
-// TableAgentRegistration's handling of upstream credentials.
-func (c *TableAgentPushConfig) BeforeSave(*gorm.DB) error {
-	if !encrypt.IsEnabled() {
-		return nil
-	}
-	for _, ref := range []*schemas.SecretVar{c.Token, c.AuthCredentials} {
-		if ref != nil && !ref.IsFromSecret() && ref.GetValue() != "" {
-			value, err := encrypt.Encrypt(ref.Val)
-			if err != nil {
-				return err
-			}
-			ref.Val = value
-		}
-	}
-	c.EncryptionStatus = EncryptionStatusEncrypted
-	return nil
-}
-
-// AfterFind decrypts callback secrets only for rows marked encrypted.
-func (c *TableAgentPushConfig) AfterFind(*gorm.DB) error {
-	if c.EncryptionStatus != EncryptionStatusEncrypted {
-		return nil
-	}
-	for _, ref := range []*schemas.SecretVar{c.Token, c.AuthCredentials} {
-		if ref != nil && !ref.IsFromSecret() && ref.GetValue() != "" {
-			value, err := encrypt.Decrypt(ref.Val)
-			if err != nil {
-				return err
-			}
-			ref.Val = value
-		}
-	}
-	return nil
-}
 
 // TableAgentPushDelivery is the durable push outbox. A row is created when a
 // verified upstream push is accepted at the ingress and survives restarts until

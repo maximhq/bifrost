@@ -2,7 +2,6 @@ package logging
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"net/url"
@@ -14,11 +13,11 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/overhead"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 var _ schemas.RelayPlugin = (*LoggerPlugin)(nil)
@@ -56,6 +55,8 @@ type relayInjectEntry struct {
 	entry           *logstore.RelayLog
 	reconcile       bool
 	dropRequestBody bool
+	// claim is the request's usage claim, held until the row is handed to the writer.
+	claim *usageticket.Claim
 }
 
 // PreRelayHook records the request side of a relay call. The row is completed and written by the
@@ -139,6 +140,8 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	if ctx == nil {
 		return resp, bifrostErr, nil
 	}
+	// A row parked for its trace keeps the usage sync's hold until it is written (see storeOrEnqueueRelayEntry).
+	defer usageticket.End(ctx)
 	requestID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyRequestID)
 	// The claim is serialized with the stale sweep, as for LLM rows: either this hook takes the
 	// pending entry, or the sweep has persisted it and left its marker, never neither.
@@ -399,6 +402,8 @@ func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[s
 // writeRelayEntry hands a completed row to the writer: an insert, or the reconciling update of a
 // row persisted at eviction.
 func (p *LoggerPlugin) writeRelayEntry(item relayInjectEntry) {
+	// Released after the send, queued or dropped, as for LLM rows.
+	defer item.claim.Unpark()
 	if !item.reconcile {
 		p.enqueueEndpointLogEntry(item.entry)
 		return
@@ -468,6 +473,8 @@ func (p *LoggerPlugin) persistEvictedRelayPartial(key any, pending *pendingRelay
 // breakdown from the completed trace, as storeOrEnqueueAgentEntry does for A2A rows. A row with
 // no trace, or whose trace has already ended, is written as it is.
 func (p *LoggerPlugin) storeOrEnqueueRelayEntry(ctx *schemas.BifrostContext, item relayInjectEntry) {
+	item.claim = usageticket.ClaimOf(ctx)
+	item.claim.Park()
 	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
 	if traceID == "" || p.traceAlreadyEnded(ctx, traceID) {
 		p.writeRelayEntryUntraced(ctx, item)
@@ -475,8 +482,9 @@ func (p *LoggerPlugin) storeOrEnqueueRelayEntry(ctx *schemas.BifrostContext, ite
 	}
 	existing, loaded := p.pendingRelayLogsToInject.LoadOrStore(traceID, &pendingRelayInjectEntries{entries: []relayInjectEntry{item}, createdAt: time.Now()})
 	if !loaded {
-		// The trace may have ended between the check above and this store; reclaim the slot.
-		if p.traceAlreadyEnded(ctx, traceID) {
+		// The trace may have ended between the check above and this store; reclaim the slot. So is one stored
+		// after Cleanup dropped the parked rows, whose write then releases the row's usage claim.
+		if p.traceAlreadyEnded(ctx, traceID) || p.closed.Load() {
 			if val, ok := p.pendingRelayLogsToInject.LoadAndDelete(traceID); ok {
 				orphaned := val.(*pendingRelayInjectEntries)
 				orphaned.mu.Lock()
@@ -686,25 +694,14 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 		relayName = entry.RelayName
 	}
 	kind := tables.ProviderJobKindRelay
-	var scoped, id string
-	for gen := 1; ; gen++ {
-		if gen > jobaccounting.MaxRelayJobGenerations {
-			// Keyed by this call's own row id: two starts sharing a caller's x-request-id must not collide.
-			scoped = schemas.RelayScopedJobID(cmp.Or(entry.ID, entry.RequestID), job.ID)
-			id = tables.ProviderJobID(kind, relayName, scoped)
-			break
-		}
-		id, scoped = jobaccounting.RelayJobRowID(relayName, job.RouteKey, job.ID, gen)
-		existing, err := p.batchStore.GetProviderJob(p.ctx, id)
-		if errors.Is(err, configstore.ErrNotFound) || (err == nil && existing == nil) {
-			break // a free slot
-		}
-		if err != nil {
-			// Recording on a lookup error could open a second row for an idempotent retry.
-			p.logger.Warn("failed to look up relay job endpoint=%s job_id=%s: %v", relayName, job.ID, err)
-			return
-		}
-		if existing.AccountingStatus != tables.ProviderJobAccountingStatusAccounted && existing.AccountingStatus != tables.ProviderJobAccountingStatusUnpriceable {
+	gen, newest, err := jobaccounting.NewestRelayJob(p.ctx, p.batchStore, relayName, job.RouteKey, job.ID)
+	if err != nil {
+		// Recording on a lookup error could open a second row for an idempotent retry.
+		p.logger.Warn("failed to look up relay job endpoint=%s job_id=%s: %v", relayName, job.ID, err)
+		return
+	}
+	if newest != nil {
+		if newest.AccountingStatus != tables.ProviderJobAccountingStatusAccounted && newest.AccountingStatus != tables.ProviderJobAccountingStatusUnpriceable {
 			return // an idempotent retry of a start whose job is still open
 		}
 		if !job.ReusedIDIsNewJob {
@@ -713,6 +710,7 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 			return
 		}
 	}
+	id, scoped := jobaccounting.RelayJobRowID(relayName, job.RouteKey, job.ID, gen+1)
 	next := time.Now().UTC().Add(time.Duration(max(job.IntervalSeconds, 1)) * time.Second)
 	// Only the start call's x-bf-dim-* values travel with the job, for its settlement's metrics
 	// labels; its names come from the start call's own row when it settles, as for an LLM job.

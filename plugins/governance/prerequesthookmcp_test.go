@@ -63,10 +63,8 @@ func newPluginForMCPStamping(t *testing.T, vk *configstoreTables.TableVirtualKey
 	}, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{
-		IsVkMandatory:         boolPtr(false),
-		DisableAutoToolInject: boolPtr(disableAutoToolInject),
-	}, logger, store, nil, nil, nil, store.live)
+	saveClientSettings(t, store.live, configstore.ClientConfig{MCPDisableAutoToolInject: disableAutoToolInject})
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin
@@ -551,9 +549,7 @@ func TestPreMCPHookEvaluatesCodemodeToolsLikeAnyTool(t *testing.T) {
 
 	t.Run("no credential where one is required", func(t *testing.T) {
 		plugin := newAccessTestPlugin(t, buildVKForMCPStamping([]string{"read_file"}), nil)
-		plugin.cfgMutex.Lock()
-		plugin.isVkMandatory = boolPtr(true)
-		plugin.cfgMutex.Unlock()
+		saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceAuthOnInference: true})
 		bifrostErr := refusal(t, plugin, emptyCtx())
 		assert.Equal(t, "virtual_key_required", *bifrostErr.Type)
 	})
@@ -587,10 +583,7 @@ func newPluginForMCPStampingWithDefaults(t *testing.T, vk *configstoreTables.Tab
 	}, nil, &liveFixture{allowedByDefaultClients: allowedByDefault})
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{
-		IsVkMandatory:         boolPtr(false),
-		DisableAutoToolInject: boolPtr(false),
-	}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin

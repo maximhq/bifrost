@@ -44,6 +44,12 @@ func TestBifrostChatResponseRequiredNullableFieldsMarshalAsNull(t *testing.T) {
 	if choice["logprobs"] != nil {
 		t.Fatalf("logprobs = %#v, want nil", choice["logprobs"])
 	}
+	// Stop metadata is Bifrost-only, so OpenAI-shaped clients must not see the keys on a natural stop.
+	for _, key := range []string{"stop_sequence", "stop_details", "stop_reason", "stop"} {
+		if _, ok := choice[key]; ok {
+			t.Fatalf("%s present on a choice without stop metadata: %#v", key, choice)
+		}
+	}
 
 	message := choice["message"].(map[string]any)
 	if _, ok := message["content"]; !ok {

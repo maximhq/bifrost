@@ -13,6 +13,15 @@ type BifrostRelayRequest struct {
 	Model      string            // read where the usage mapping says, "" for none
 	RoutePath  string            // the matched route's path glob, "" when none matched
 	RouteIndex int               // index into routes[], -1 when none matched
+	RouteID    string            // the matched route's stable ID, "" when none matched
+	// ShadowRouteIDs are the routes a variant of the path would match instead (a trailing or doubled
+	// slash, ;params, letter case), which an upstream may serve as the same resource. A grant
+	// limited to some routes must cover these too, so a broad route cannot reach a narrower one.
+	ShadowRouteIDs []string
+	// StatusJob, set only on a caller's status check for a job Bifrost started, names that job and
+	// the poll templates the call matched, so access to the route that started the job covers
+	// checking on it. Finding that route reads the job's row, which access does only when it needs to.
+	StatusJob *RelayStatusJob
 	// RouteHeaders holds, by lower-cased name, the value of each header the matched route matches
 	// on: the one that selected the route (the relay's own extra header when it sets one, else the
 	// caller's). A value the relay reads from a secret is already redacted. The logging plugin keeps
@@ -79,6 +88,20 @@ type RelayJobHandle struct {
 }
 
 // RelayJobMatch is one job route whose poll template a caller's status check matched.
+// RelayStatusJob is the job a caller's status check reads.
+type RelayStatusJob struct {
+	JobID     string                // the upstream job id the call names
+	Templates []RelayStatusTemplate // one per poll template the call matched
+}
+
+// RelayStatusTemplate is one poll template a status check matched: the key the job's row is stored
+// under, and the routes that start jobs with it, which stand for the start route when the row
+// predates recording it.
+type RelayStatusTemplate struct {
+	RouteKey         string
+	FallbackRouteIDs []string
+}
+
 type RelayJobMatch struct {
 	RouteKey string       // the job's status check, as RelayJobHandle.RouteKey names it
 	Poll     RelayJobPoll // a copy of its poll template

@@ -659,7 +659,7 @@ func newAccessTestPluginWithFixture(t testing.TB, vk *configstoreTables.TableVir
 		store = wrap
 	}
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, store, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -853,7 +853,7 @@ func TestResolveAccessCompletesTheIdentity(t *testing.T) {
 		Customers:   []configstoreTables.TableCustomer{*customer},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -901,7 +901,7 @@ func TestResolveAccessStampsContentLoggingDecision(t *testing.T) {
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -920,6 +920,54 @@ func TestResolveAccessStampsContentLoggingDecision(t *testing.T) {
 			assert.Equal(t, *tc.decision, stamped)
 		})
 	}
+}
+
+// Resolving access to a virtual key marks the request as one whose caller may not name storage
+// locations a provider key does not list (the bucket rule providers apply before signing). Only
+// the settled grant sets it: an unresolvable credential and a request with no key leave it unset.
+func TestResolveAccessStampsCallerStorageRestriction(t *testing.T) {
+	// Mirrors schemas.BifrostContextKeyRestrictCallerStorageLocations (same string value).
+	restrictKey := schemas.BifrostContextKey("bifrost-restrict-caller-storage-locations")
+
+	t.Run("a resolved virtual key is restricted", func(t *testing.T) {
+		vk := buildVKForMCPStamping(nil)
+		plugin := newAccessTestPlugin(t, vk, &permitStore{})
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		require.Equal(t, vk.ID, ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID), "the key resolved")
+		assert.Equal(t, true, ctx.Value(restrictKey), "a virtual-key caller must carry the storage restriction")
+	})
+	// Core runs the pre-request hooks, where access is first resolved, with reserved writes
+	// blocked, so the mark must land through that block.
+	t.Run("a resolved virtual key is restricted while reserved writes are blocked", func(t *testing.T) {
+		vk := buildVKForMCPStamping(nil)
+		plugin := newAccessTestPlugin(t, vk, &permitStore{})
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+		ctx.BlockRestrictedWrites()
+		defer ctx.UnblockRestrictedWrites()
+
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, true, ctx.Value(restrictKey), "the storage restriction was dropped by the reserved-write block")
+	})
+	t.Run("an unresolvable credential is not marked", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, buildVKForMCPStamping(nil), &permitStore{})
+		ctx := presentCtx("sk-bf-unknown")
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, ctx.Value(restrictKey))
+	})
+	t.Run("a request with no key is not marked", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, buildVKForMCPStamping(nil), &permitStore{})
+		ctx := emptyCtx()
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, ctx.Value(restrictKey))
+	})
 }
 
 // A key that turns content off also marks the request's root span, which is how connectors that
@@ -945,7 +993,7 @@ func TestResolveAccessMarksTraceWhenContentLoggingOff(t *testing.T) {
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -999,7 +1047,7 @@ func TestResolveAccessStampsTeamContentLogging(t *testing.T) {
 			Teams:       []configstoreTables.TableTeam{team},
 		}, &liveFixture{})
 		local := h.mustGovernanceStore(logger, nil)
-		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin, h, team
@@ -1063,7 +1111,7 @@ func TestResolveAccessMarksCallerContentLoggingResolved(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1199,7 +1247,7 @@ func benchStore(b *testing.B, vk *configstoreTables.TableVirtualKey) *LocalGover
 // benchPlugin builds a plugin over store for the benchmarks, cleaned up when the benchmark ends.
 func benchPlugin(b *testing.B, store *LocalGovernanceStore) *GovernancePlugin {
 	b.Helper()
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		NewMockLogger(), store, nil, nil, nil, store.live)
 	if err != nil {
 		b.Fatal(err)
@@ -1478,7 +1526,8 @@ func TestMandatoryAuthAcceptsAnAuthenticatedIdentity(t *testing.T) {
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(true)},
+	saveClientSettings(t, local.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -1543,7 +1592,7 @@ func TestEvaluateAdmitsAnUngrantedUserOnlyWhenAsked(t *testing.T) {
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -1868,7 +1917,7 @@ func newSettlingErrorTestPlugin(t *testing.T, err error) *GovernancePlugin {
 	}, nil, &liveFixture{})
 	require.NoError(t, localErr)
 
-	plugin, initErr := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, initErr := InitFromStore(context.Background(), &Config{},
 		logger, &settlingErrorStore{GovernanceStore: local, err: err}, nil, nil, nil, local.live)
 	require.NoError(t, initErr)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })

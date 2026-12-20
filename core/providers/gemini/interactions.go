@@ -592,7 +592,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	out.Background = params.Background
 	if params.ServiceTier != nil {
 		switch *params.ServiceTier {
-		case schemas.BifrostServiceTierFlex, schemas.BifrostServiceTierPriority:
+		case schemas.BifrostServiceTierFlex, schemas.BifrostServiceTierPriority, schemas.BifrostServiceTierDeferred:
 			tier := string(*params.ServiceTier)
 			out.ServiceTier = &tier
 		case schemas.BifrostServiceTierDefault:
@@ -847,7 +847,11 @@ func toGeminiInteractionsTools(tools []schemas.ResponsesTool) ([]GeminiInteracti
 		case schemas.ResponsesToolTypeFunction:
 			native := GeminiInteractionsTool{Type: "function", Name: tool.Name, Description: tool.Description, DeferLoading: tool.DeferLoading}
 			if tool.ResponsesToolFunction != nil {
-				native.Parameters = tool.ResponsesToolFunction.Parameters
+				params, err := boundGeminiInteractionsParameters(withoutEmptyRootRequired(tool.ResponsesToolFunction.Parameters))
+				if err != nil {
+					return nil, err
+				}
+				native.Parameters = params
 			}
 			out = append(out, native)
 		case schemas.ResponsesToolTypeToolSearch:
@@ -1183,12 +1187,12 @@ func toGeminiInteractionsContentBlocks(content *schemas.ResponsesMessageContent)
 			}
 			blocks = append(blocks, item)
 		case schemas.ResponsesInputMessageContentBlockTypeAudio:
-			if block.Audio == nil || block.Audio.Data == "" {
-				return nil, providerUtils.InvalidRequestErrorf("input_audio block has no data")
+			data, format, ok := block.InlineAudio()
+			if !ok || data == "" {
+				return nil, providerUtils.InvalidRequestErrorf("input_audio block has no inline data the interactions API can take; send the nested input_audio object or a base64 audio_url data URL in a format other than raw PCM")
 			}
-			data := block.Audio.Data
-			mime := "audio/" + strings.TrimPrefix(block.Audio.Format, "audio/")
-			if block.Audio.Format == "" {
+			mime := "audio/" + strings.TrimPrefix(format, "audio/")
+			if format == "" {
 				mime = "audio/wav"
 			}
 			blocks = append(blocks, GeminiInteractionsItem{Type: GeminiContentTypeAudio, Data: &data, MimeType: &mime})
@@ -1355,6 +1359,8 @@ func (r *GeminiInteractionsRequest) ToBifrostResponsesRequest() (*schemas.Bifros
 			tier = schemas.BifrostServiceTierFlex
 		case "priority":
 			tier = schemas.BifrostServiceTierPriority
+		case "deferred":
+			tier = schemas.BifrostServiceTierDeferred
 		default:
 			tier = schemas.BifrostServiceTierDefault
 		}

@@ -1702,7 +1702,7 @@ func (provider *ReplicateProvider) ResponsesStream(ctx *schemas.BifrostContext, 
 						fmt.Errorf("stream error: %s", errorMsg))
 
 					// The error event is the stream's last raw payload; earlier events already rode on their deltas.
-					if sendBackRawResponse {
+					if providerUtils.ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 						bifrostErr.ExtraFields.RawResponse = []interface{}{currentEvent}
 					}
 
@@ -2172,7 +2172,7 @@ func (provider *ReplicateProvider) ImageGenerationStream(ctx *schemas.BifrostCon
 					},
 				}
 				// Include accumulated raw responses in error
-				if sendBackRawResponse {
+				if providerUtils.ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 					rawResponseChunks = append(rawResponseChunks, ReplicateSSEEvent{Event: eventType, Data: eventData})
 					bifrostErr.ExtraFields.RawResponse = rawResponseChunks
 				}
@@ -2579,7 +2579,7 @@ func (provider *ReplicateProvider) ImageEditStream(ctx *schemas.BifrostContext, 
 				bifrostErr := providerUtils.NewBifrostOperationError(
 					"stream error",
 					fmt.Errorf("%s", errorData.Detail))
-				if sendBackRawResponse {
+				if providerUtils.ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 					rawResponseChunks = append(rawResponseChunks, ReplicateSSEEvent{Event: eventType, Data: eventData})
 					bifrostErr.ExtraFields.RawResponse = rawResponseChunks
 				}

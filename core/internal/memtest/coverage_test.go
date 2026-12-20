@@ -222,7 +222,12 @@ var reviewedSites = map[string]siteReview{
 		reason: "one-time startup migration; each iteration rewrites that row's own small pricing_patch_json, " +
 			"never a request body",
 	},
-	"logstore.moveErrorRawBodiesToObject": {
+	"configstore.migrationAddRelayRoutesTable": {
+		status: elementSized,
+		reason: "one-time migration rollback; each iteration rewrites that relay's own small config_json, " +
+			"never a request body",
+	},
+	"logstore.withoutErrorRawBodies": {
 		status: bounded,
 		reason: "loops over the fixed 2-element errorRawBodyPaths package var",
 	},

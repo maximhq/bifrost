@@ -3,6 +3,7 @@ package chaosmock
 import (
 	"fmt"
 	"math/rand"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -29,6 +30,13 @@ type Faults struct {
 	StatusOnce bool   `json:"status_once,omitempty"` // clear Status after it fires once
 	RetryAfter string `json:"retry_after,omitempty"` // Retry-After header, paired with 429/503
 	WWWAuth    string `json:"www_auth,omitempty"`    // WWW-Authenticate header, paired with 401
+
+	// RedirectTo answers every request with a redirect to this URL, which may
+	// point at another fleet server, another listener or another host, so a
+	// client's redirect policy is testable. RedirectStatus is the 3xx status
+	// it uses, 307 when unset, so a POST keeps its method and body.
+	RedirectTo     string `json:"redirect_to,omitempty"`
+	RedirectStatus int    `json:"redirect_status,omitempty"`
 
 	// Protocol layer: valid HTTP, but the MCP exchange is wrong.
 	InitFail    bool   `json:"init_fail,omitempty"`    // initialize returns a JSON-RPC error
@@ -79,6 +87,26 @@ func (f Faults) text(def string) string {
 	return def
 }
 
+// validate rejects a redirect the server could not send: a status outside
+// 3xx, or a status with no URL to send the client to.
+func (f Faults) validate() error {
+	if f.RedirectStatus != 0 && (f.RedirectStatus < 300 || f.RedirectStatus > 399) {
+		return fmt.Errorf("redirect_status must be a 3xx status, got %d", f.RedirectStatus)
+	}
+	if f.RedirectStatus != 0 && f.RedirectTo == "" {
+		return fmt.Errorf("redirect_status needs redirect_to")
+	}
+	return nil
+}
+
+// redirectStatus returns RedirectStatus, or 307 when it is unset.
+func (f Faults) redirectStatus() int {
+	if f.RedirectStatus != 0 {
+		return f.RedirectStatus
+	}
+	return http.StatusTemporaryRedirect
+}
+
 // validateForTool rejects the fields a per-tool fault cannot honour. Each acts
 // on the handshake, the listing, the session or the stream, none of which
 // belongs to one tool, so accepting them would mean ignoring them.
@@ -99,7 +127,7 @@ func (f Faults) validateForTool() error {
 		}
 	}
 	if len(bad) == 0 {
-		return nil
+		return f.validate()
 	}
 	sort.Strings(bad)
 	return fmt.Errorf("a tool's fault cannot set %s", strings.Join(bad, ", "))

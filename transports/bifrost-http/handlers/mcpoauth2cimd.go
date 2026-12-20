@@ -272,9 +272,7 @@ func clientMetadataTTL(cacheControl string) time.Duration {
 // clientMetadataDocumentsAllowed reports whether /mcp's protocol version cap still offers Client ID
 // Metadata Documents (2025-11-25 and later).
 func clientMetadataDocumentsAllowed(store *lib.Config) bool {
-	store.Mu.RLock()
-	defer store.Mu.RUnlock()
-	return store.ClientConfig == nil || schemas.MCPAllowsClientMetadataDocuments(store.ClientConfig.MCPServerMaxProtocolVersion)
+	return schemas.MCPAllowsClientMetadataDocuments(store.ClientSettings().MCPServerMaxProtocolVersion)
 }
 
 // lookupOAuth2Client resolves clientID as a Client ID Metadata Document URL or a registered client.

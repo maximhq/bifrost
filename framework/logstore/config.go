@@ -4,6 +4,9 @@ package logstore
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/framework/objectstore"
 )
@@ -21,7 +24,57 @@ type Config struct {
 	ObjectStorageExcludeFields []string `json:"object_storage_exclude_fields,omitempty"`
 	// ObjectStorageExcludeRequestTypes lists request types (log object_type values) whose logs stay fully in the database and are never offloaded.
 	ObjectStorageExcludeRequestTypes []string `json:"object_storage_exclude_request_types,omitempty"`
-	CaptureClientIP                  bool     `json:"capture_client_ip,omitempty"` // records client_ip on LLM, MCP and relay logs; off by default
+	// ObjectStoragePeers are other nodes' buckets this node reads and deletes from but never writes to, picked per row by object_store_id.
+	ObjectStoragePeers  []*objectstore.Config `json:"object_storage_peers,omitempty"`
+	CaptureClientIP     bool                  `json:"capture_client_ip,omitempty"`     // records client_ip on LLM, MCP and relay logs; off by default
+	ObjectStorageRoutes []ObjectStorageRoute  `json:"object_storage_routes,omitempty"` // extra buckets that copy matching logs
+}
+
+// ObjectStorageRoute names a bucket that receives a copy of the complete
+// payload of each log its match selects, on top of the normal storage.
+// Bifrost only writes these copies: it never reads or deletes them, so the
+// bucket's own lifecycle policy owns their retention.
+type ObjectStorageRoute struct {
+	Name          string                  `json:"name"`
+	Match         ObjectStorageRouteMatch `json:"match"`
+	ObjectStorage *objectstore.Config     `json:"object_storage"`
+}
+
+// routeNamePattern keeps route names usable as log and metric labels.
+var routeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+// ValidateRoutes rejects unnamed, duplicate or malformed routes, and routes
+// without a bucket or a known store type, so a bad route fails startup
+// instead of silently mirroring nothing.
+func (c *Config) ValidateRoutes() error {
+	seen := make(map[string]struct{}, len(c.ObjectStorageRoutes))
+	for i, route := range c.ObjectStorageRoutes {
+		if !routeNamePattern.MatchString(route.Name) {
+			return fmt.Errorf("object_storage_routes[%d]: name %q must match %s", i, route.Name, routeNamePattern)
+		}
+		if _, dup := seen[route.Name]; dup {
+			return fmt.Errorf("object_storage_routes[%d]: duplicate name %q", i, route.Name)
+		}
+		seen[route.Name] = struct{}{}
+		if err := route.Match.Validate(); err != nil {
+			return fmt.Errorf("object_storage_routes %q: %w", route.Name, err)
+		}
+		if route.ObjectStorage == nil {
+			return fmt.Errorf("object_storage_routes %q: object_storage is required", route.Name)
+		}
+		switch route.ObjectStorage.Type {
+		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeAzure:
+		default:
+			return fmt.Errorf("object_storage_routes %q: object_storage type %q must be s3, gcs or azure", route.Name, route.ObjectStorage.Type)
+		}
+		if route.ObjectStorage.Bucket.GetValue() == "" {
+			return fmt.Errorf("object_storage_routes %q: object_storage bucket is required", route.Name)
+		}
+		if err := route.ObjectStorage.Validate(); err != nil {
+			return fmt.Errorf("object_storage_routes %q: %w", route.Name, err)
+		}
+	}
+	return nil
 }
 
 const (
@@ -69,15 +122,17 @@ func (c *WriterConfig) WithDefaults() WriterConfig {
 func (c *Config) UnmarshalJSON(data []byte) error {
 	// First, unmarshal into a temporary struct to get the basic fields
 	type TempConfig struct {
-		Enabled                          bool                `json:"enabled"`
-		Type                             LogStoreType        `json:"type"`
-		Config                           json.RawMessage     `json:"config"` // Keep as raw JSON
-		RetentionDays                    int                 `json:"retention_days"`
-		Writer                           *WriterConfig       `json:"writer,omitempty"`
-		ObjectStorage                    *objectstore.Config `json:"object_storage,omitempty"`
-		ObjectStorageExcludeFields       []string            `json:"object_storage_exclude_fields,omitempty"`
-		ObjectStorageExcludeRequestTypes []string            `json:"object_storage_exclude_request_types,omitempty"`
-		CaptureClientIP                  bool                `json:"capture_client_ip,omitempty"`
+		Enabled                          bool                  `json:"enabled"`
+		Type                             LogStoreType          `json:"type"`
+		Config                           json.RawMessage       `json:"config"` // Keep as raw JSON
+		RetentionDays                    int                   `json:"retention_days"`
+		Writer                           *WriterConfig         `json:"writer,omitempty"`
+		ObjectStorage                    *objectstore.Config   `json:"object_storage,omitempty"`
+		ObjectStorageExcludeFields       []string              `json:"object_storage_exclude_fields,omitempty"`
+		ObjectStorageExcludeRequestTypes []string              `json:"object_storage_exclude_request_types,omitempty"`
+		ObjectStoragePeers               []*objectstore.Config `json:"object_storage_peers,omitempty"`
+		CaptureClientIP                  bool                  `json:"capture_client_ip,omitempty"`
+		ObjectStorageRoutes              []ObjectStorageRoute  `json:"object_storage_routes,omitempty"`
 	}
 
 	var temp TempConfig
@@ -93,7 +148,9 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	c.ObjectStorage = temp.ObjectStorage
 	c.ObjectStorageExcludeFields = temp.ObjectStorageExcludeFields
 	c.ObjectStorageExcludeRequestTypes = temp.ObjectStorageExcludeRequestTypes
+	c.ObjectStoragePeers = temp.ObjectStoragePeers
 	c.CaptureClientIP = temp.CaptureClientIP
+	c.ObjectStorageRoutes = temp.ObjectStorageRoutes
 	if !temp.Enabled {
 		c.Config = nil
 		return nil
@@ -125,6 +182,50 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		c.Config = &clickhouseConfig
 	default:
 		return fmt.Errorf("unknown log store type: %s", temp.Type)
+	}
+	return nil
+}
+
+// maxObjectStoreIDLen is the width of the object_store_id column.
+const maxObjectStoreIDLen = 64
+
+// ValidateObjectStoragePeers checks that peers come with a local store and that every store has its own id.
+func (c *Config) ValidateObjectStoragePeers() error {
+	if c.ObjectStorage != nil && utf8.RuneCountInString(c.ObjectStorage.ID) > maxObjectStoreIDLen {
+		return fmt.Errorf("logstore: object_storage.id is longer than %d characters", maxObjectStoreIDLen)
+	}
+	if len(c.ObjectStoragePeers) == 0 {
+		return nil
+	}
+	if c.ObjectStorage == nil {
+		return fmt.Errorf("logstore: object_storage_peers needs object_storage")
+	}
+	if c.ObjectStorage.ID == "" {
+		return fmt.Errorf("logstore: object_storage.id is required when object_storage_peers is set")
+	}
+	seen := map[string]struct{}{c.ObjectStorage.ID: {}}
+	for i, peer := range c.ObjectStoragePeers {
+		if peer == nil || peer.ID == "" {
+			return fmt.Errorf("logstore: object_storage_peers[%d].id is required", i)
+		}
+		if utf8.RuneCountInString(peer.ID) > maxObjectStoreIDLen {
+			return fmt.Errorf("logstore: object_storage_peers[%d].id is longer than %d characters", i, maxObjectStoreIDLen)
+		}
+		if _, dup := seen[peer.ID]; dup {
+			return fmt.Errorf("logstore: object store id %q is used more than once", peer.ID)
+		}
+		seen[peer.ID] = struct{}{}
+		switch peer.Type {
+		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeAzure:
+		default:
+			return fmt.Errorf("logstore: object_storage_peers[%d]: unsupported type %q", i, peer.Type)
+		}
+		if err := peer.Validate(); err != nil {
+			return fmt.Errorf("logstore: object_storage_peers[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(peer.Bucket.GetValue()) == "" {
+			return fmt.Errorf("logstore: object_storage_peers[%d]: bucket is required", i)
+		}
 	}
 	return nil
 }

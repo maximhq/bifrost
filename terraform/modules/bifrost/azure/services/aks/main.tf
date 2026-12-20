@@ -2,6 +2,19 @@
 # AKS Service Module - Azure Kubernetes Service for Bifrost
 # =============================================================================
 
+# Versions come from the parent module; this block only names each provider's
+# source, so it adds no constraint of its own.
+terraform {
+  required_providers {
+    azurerm = {
+      source = "hashicorp/azurerm"
+    }
+    kubernetes = {
+      source = "hashicorp/kubernetes"
+    }
+  }
+}
+
 locals {
   service_name    = "${var.name_prefix}-service"
   vm_size         = var.node_machine_type != null ? var.node_machine_type : "Standard_D2s_v3"
@@ -17,6 +30,10 @@ locals {
 # AKS Cluster (optional)
 # =============================================================================
 
+# No network policy unless network_policy is set. Turning one on for a cluster
+# that has none is an in-place update; changing or removing a policy the
+# cluster already has replaces the cluster, so it stays an opt-in input.
+#trivy:ignore:AZU-0043
 resource "azurerm_kubernetes_cluster" "this" {
   count               = var.create_cluster ? 1 : 0
   name                = local.cluster_name
@@ -35,7 +52,7 @@ resource "azurerm_kubernetes_cluster" "this" {
     name           = "default"
     node_count     = var.node_count
     vm_size        = local.vm_size
-    vnet_subnet_id = var.subnet_ids[0]
+    vnet_subnet_id = try(var.subnet_ids[0], null)
   }
 
   identity {
@@ -45,9 +62,33 @@ resource "azurerm_kubernetes_cluster" "this" {
 
   network_profile {
     network_plugin = "azure"
+    network_policy = var.network_policy
     service_cidr   = "10.1.0.0/16"
     dns_service_ip = "10.1.0.10"
   }
+
+  # The cluster identity needs Network Contributor on the subnet before the
+  # cluster can program load-balancer rules and node NICs.  Without this edge,
+  # Terraform may try to create the cluster before the role assignment exists.
+  depends_on = [azurerm_role_assignment.aks_subnet_network_contributor]
+}
+
+# AKS needs Network Contributor on the subnet to program load-balancer rules
+# and node network interfaces. Without it, Service creation fails because the
+# cluster identity cannot modify subnet route tables.
+resource "azurerm_role_assignment" "aks_subnet_network_contributor" {
+  # Use a plan-time-known bool rather than try(var.subnet_ids[0], null) != null:
+  # when subnets are created by the module their IDs are computed (unknown until
+  # apply) and an unknown count causes Terraform to refuse the plan.
+  count = var.create_cluster && var.create_subnet_role ? 1 : 0
+
+  scope                = var.subnet_ids[0]
+  role_definition_name = "Network Contributor"
+  # principal_id must be the Object ID (UUID), not the ARM resource path.
+  # var.identity_id is the ARM resource path (/subscriptions/…); the UUID is
+  # exposed as principal_id on azurerm_user_assigned_identity and must be
+  # passed separately via var.identity_principal_id.
+  principal_id = var.identity_principal_id
 }
 
 # =============================================================================
@@ -82,11 +123,33 @@ resource "kubernetes_secret" "bifrost_config" {
   type = "Opaque"
 }
 
+# Runtime secrets injected as environment variables (database password,
+# encryption key, setup token) when the platform module manages them.
+resource "kubernetes_secret" "bifrost_runtime" {
+  count = length(var.extra_secret_environment) > 0 ? 1 : 0
+
+  metadata {
+    name      = "${var.name_prefix}-runtime"
+    namespace = kubernetes_namespace.this.metadata[0].name
+    labels    = { app = local.service_name }
+  }
+
+  data = var.extra_secret_environment
+  type = "Opaque"
+}
+
 # =============================================================================
 # Managed Disk + Persistent Volume + PVC for SQLite storage
 # =============================================================================
 
 resource "azurerm_managed_disk" "bifrost_disk" {
+  # Only when SQLite persistence is needed.  When PostgreSQL is configured,
+  # the caller passes volume_size_gb = 0 and this resource is skipped.
+  # (An always-created disk in the deployment resource group cannot be
+  # attached by the AKS kubelet identity, which only has access to the
+  # auto-generated MC_* node resource group by default.)
+  count = var.volume_size_gb > 0 ? 1 : 0
+
   name                 = "${var.name_prefix}-disk"
   location             = var.region
   resource_group_name  = var.resource_group_name
@@ -101,6 +164,8 @@ resource "azurerm_managed_disk" "bifrost_disk" {
 }
 
 resource "kubernetes_persistent_volume" "bifrost_volume" {
+  count = var.volume_size_gb > 0 ? 1 : 0
+
   metadata {
     name = "${var.name_prefix}-volume"
   }
@@ -115,8 +180,8 @@ resource "kubernetes_persistent_volume" "bifrost_volume" {
 
     persistent_volume_source {
       azure_disk {
-        disk_name     = azurerm_managed_disk.bifrost_disk.name
-        data_disk_uri = azurerm_managed_disk.bifrost_disk.id
+        disk_name     = azurerm_managed_disk.bifrost_disk[0].name
+        data_disk_uri = azurerm_managed_disk.bifrost_disk[0].id
         kind          = "Managed"
         caching_mode  = "None"
       }
@@ -131,6 +196,8 @@ resource "kubernetes_persistent_volume" "bifrost_volume" {
 }
 
 resource "kubernetes_persistent_volume_claim" "bifrost_volume_claim" {
+  count = var.volume_size_gb > 0 ? 1 : 0
+
   metadata {
     name      = "${var.name_prefix}-volume-claim"
     namespace = kubernetes_namespace.this.metadata[0].name
@@ -144,7 +211,7 @@ resource "kubernetes_persistent_volume_claim" "bifrost_volume_claim" {
       }
     }
     storage_class_name = "managed-premium"
-    volume_name        = kubernetes_persistent_volume.bifrost_volume.metadata[0].name
+    volume_name        = kubernetes_persistent_volume.bifrost_volume[0].metadata[0].name
   }
 }
 
@@ -175,6 +242,21 @@ resource "kubernetes_deployment" "bifrost" {
         labels = {
           app = local.service_name
         }
+        annotations = merge(
+          {
+            # A hash (not the content) of config.json. The file is a subPath
+            # mount, which Kubernetes never refreshes in a running pod, so a
+            # configuration change has to roll the pods through the template.
+            "bifrost.getbifrost.ai/config-hash" = sha256(var.config_json)
+          },
+          length(var.extra_secret_environment) > 0 ? {
+            # A hash (not the values) of the runtime Secret: when the database
+            # password or a generated secret rotates, the template changes and
+            # the pods restart with the new environment. Running containers do
+            # not see Secret updates otherwise.
+            "bifrost.getbifrost.ai/runtime-secret-hash" = nonsensitive(sha256(jsonencode(var.extra_secret_environment)))
+          } : {}
+        )
       }
 
       spec {
@@ -183,19 +265,22 @@ resource "kubernetes_deployment" "bifrost" {
           fs_group_change_policy = "OnRootMismatch"
         }
 
-        # Init container to fix volume permissions
-        init_container {
-          name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+        # Init container to fix volume permissions (SQLite only; skipped when PostgreSQL is used)
+        dynamic "init_container" {
+          for_each = var.volume_size_gb > 0 ? [1] : []
+          content {
+            name    = "fix-permissions"
+            image   = "busybox:latest"
+            command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
 
-          security_context {
-            run_as_user = 0
-          }
+            security_context {
+              run_as_user = 0
+            }
 
-          volume_mount {
-            name       = "bifrost-volume"
-            mount_path = "/app/data"
+            volume_mount {
+              name       = "bifrost-volume"
+              mount_path = "/app/data"
+            }
           }
         }
 
@@ -203,6 +288,30 @@ resource "kubernetes_deployment" "bifrost" {
         container {
           name  = "bifrost"
           image = var.image
+
+          # Managed database and generated secrets (plain values and
+          # Secret-backed values), see the platform module.
+          dynamic "env" {
+            for_each = var.extra_environment
+            content {
+              name  = env.key
+              value = env.value
+            }
+          }
+
+          # The map is sensitive, so iterate over its key names only.
+          dynamic "env" {
+            for_each = toset(nonsensitive(keys(var.extra_secret_environment)))
+            content {
+              name = env.value
+              value_from {
+                secret_key_ref {
+                  name = kubernetes_secret.bifrost_runtime[0].metadata[0].name
+                  key  = env.value
+                }
+              }
+            }
+          }
 
           port {
             container_port = var.container_port
@@ -227,10 +336,13 @@ resource "kubernetes_deployment" "bifrost" {
             }
           }
 
-          # Data volume
-          volume_mount {
-            name       = "bifrost-volume"
-            mount_path = "/app/data"
+          # Data volume (SQLite only; skipped when PostgreSQL is used)
+          dynamic "volume_mount" {
+            for_each = var.volume_size_gb > 0 ? [1] : []
+            content {
+              name       = "bifrost-volume"
+              mount_path = "/app/data"
+            }
           }
 
           # Config file mounted via subPath
@@ -263,10 +375,13 @@ resource "kubernetes_deployment" "bifrost" {
           }
         }
 
-        volume {
-          name = "bifrost-volume"
-          persistent_volume_claim {
-            claim_name = kubernetes_persistent_volume_claim.bifrost_volume_claim.metadata[0].name
+        dynamic "volume" {
+          for_each = var.volume_size_gb > 0 ? [1] : []
+          content {
+            name = "bifrost-volume"
+            persistent_volume_claim {
+              claim_name = kubernetes_persistent_volume_claim.bifrost_volume_claim[0].metadata[0].name
+            }
           }
         }
 
@@ -282,7 +397,7 @@ resource "kubernetes_deployment" "bifrost" {
 
   depends_on = [
     kubernetes_secret.bifrost_config,
-    kubernetes_persistent_volume_claim.bifrost_volume_claim,
+    kubernetes_persistent_volume_claim.bifrost_volume_claim, # count=0 when PostgreSQL; Terraform still tracks the dependency
   ]
 }
 
@@ -311,7 +426,10 @@ resource "kubernetes_service" "bifrost" {
       protocol    = "TCP"
     }
 
-    type = "ClusterIP"
+    type = var.service_type
+
+    # Narrow the cloud load balancer itself, not only the node security rules.
+    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !contains(["0.0.0.0/0", "*"], var.allowed_cidr) ? [var.allowed_cidr] : null
   }
 }
 

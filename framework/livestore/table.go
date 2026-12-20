@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"hash/maphash"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +15,7 @@ import (
 const tableShards = 64
 
 // TableOption configures a table at creation: WithTTL, WithGeneration, HoldsHandles,
-// WithWriteTimes, KeyedBy and Interns make one.
+// WithWriteTimes, KeyedBy, Interns and WithLabels make one.
 type TableOption interface{ applyTable(*tableOptions) }
 
 // tableOptionFunc is a TableOption that sets fields of a table's options.
@@ -31,6 +33,7 @@ type tableOptions struct {
 	keyed      bool          // KeyedBy was given
 	keyedBy    Kind          // the kind whose IDs key the table, when keyed
 	interns    []tableBinder // the Interns declarations, bound to the value type at creation
+	labels     any           // the WithLabels function, bound to the key and value types at creation
 }
 
 // WithTTL gives every entry Put stores an expiry of ttl. Expired entries read as missing and
@@ -82,16 +85,19 @@ type Table[K comparable, V any] struct {
 	onSet    atomic.Pointer[func(k K, v V, writtenAt, expiresAt int64)] // the observer OnSet installs
 	onDelete atomic.Pointer[func(k K, deletedAt int64)]                 // the observer OnDelete installs
 	interns  []tableIntern[V]                                           // the Interns declarations, fixed before the table is shared
+	labels   func(K, V) []string                                        // the WithLabels function; nil when the table files no labels
 }
 
 // tableShard is one lock and its part of the table. An entry that neither expires nor carries a
 // stamp is kept in plain as its value alone, so a table whose entries never expire pays nothing
 // per entry for either; every other entry is in m. A key is in at most one of the two, and
-// each map is made by the first write that needs it.
+// each map is made by the first write that needs it. In a table created WithLabels, labeled lists the
+// shard's keys under each label of their entries.
 type tableShard[K comparable, V any] struct {
-	mu    sync.RWMutex
-	plain map[K]V
-	m     map[K]tableEntry[V]
+	mu      sync.RWMutex
+	plain   map[K]V
+	m       map[K]tableEntry[V]
+	labeled map[string]map[K]struct{}
 }
 
 // get returns the entry under k from whichever map holds it. The caller holds mu.
@@ -167,8 +173,13 @@ func (s *Store) NewTable[K comparable, V any](ctx context.Context, name string, 
 	if err != nil {
 		return nil, err
 	}
+	labels, err := bindLabels[K, V](name, o.labels)
+	if err != nil {
+		return nil, err
+	}
 	t := newTable[K, V](name, o)
 	t.interns = interns
+	t.labels = labels
 	if err := s.addTable(name, t, o.keyedBy); err != nil {
 		return nil, err
 	}
@@ -334,13 +345,19 @@ func (t *Table[K, V]) putEntry(k K, e tableEntry[V]) tableEntry[V] {
 
 // sharedLocked returns e with the shared copies of its interned parts, counting their uses, and
 // gives back the uses of the entry under k it replaces, live or expired; a table without Interns
-// gets e back as it is. Every write calls it right before sh.set, so no write skips the count, and
-// it inlines, so a table without Interns pays one branch. The caller holds sh.mu.
+// gets e back as it is. In a table created WithLabels it then moves k in the label index from the
+// labels of the entry it replaces to those of the value returned, the one the table stores, so a
+// label read from an interned part names the shared copy. Every write calls it right before sh.set,
+// so no write skips the count or the index, and it inlines, so a table with neither pays two
+// branches. The caller holds sh.mu.
 func (t *Table[K, V]) sharedLocked(sh *tableShard[K, V], k K, e tableEntry[V]) tableEntry[V] {
-	if len(t.interns) == 0 {
-		return e
+	if len(t.interns) > 0 {
+		e = t.shareLocked(sh, k, e)
 	}
-	return t.shareLocked(sh, k, e)
+	if t.labels != nil {
+		t.reindexLocked(sh, k, e.v)
+	}
+	return e
 }
 
 // shareLocked puts the shared copies of e's interned parts in e, counting their uses, and gives
@@ -355,9 +372,13 @@ func (t *Table[K, V]) shareLocked(sh *tableShard[K, V], k K, e tableEntry[V]) ta
 	return e
 }
 
-// releaseLocked gives back the uses of the entry under k, live or expired. Every delete calls it
-// right before sh.del, and it inlines as sharedLocked does. The caller holds sh.mu.
+// releaseLocked gives back the uses of the entry under k, live or expired, and takes k out of the
+// label index. Every delete calls it right before sh.del, and it inlines as sharedLocked does. The
+// caller holds sh.mu.
 func (t *Table[K, V]) releaseLocked(sh *tableShard[K, V], k K) {
+	if t.labels != nil {
+		t.unindexLocked(sh, k)
+	}
 	if len(t.interns) > 0 {
 		t.releaseKey(sh, k)
 	}
@@ -577,7 +598,7 @@ func (t *Table[K, V]) Range(fn func(k K, v V) bool) {
 }
 
 // sweep removes entries that are expired at the given time or from an older generation, giving
-// back their uses.
+// back their uses and taking them out of the label index.
 func (t *Table[K, V]) sweep(at int64) {
 	for i := range t.shards {
 		sh := &t.shards[i]
@@ -587,6 +608,7 @@ func (t *Table[K, V]) sweep(at int64) {
 			for k, v := range sh.plain {
 				if !t.live(tableEntry[V]{v: v}, at) {
 					t.release(v)
+					t.unindexValueLocked(sh, k, v)
 					delete(sh.plain, k)
 				}
 			}
@@ -594,6 +616,7 @@ func (t *Table[K, V]) sweep(at int64) {
 		for k, e := range sh.m {
 			if !t.live(e, at) {
 				t.release(e.v)
+				t.unindexValueLocked(sh, k, e.v)
 				delete(sh.m, k)
 			}
 		}
@@ -601,7 +624,8 @@ func (t *Table[K, V]) sweep(at int64) {
 	}
 }
 
-// clear removes every entry, giving back their uses. A table without Interns drops its maps whole.
+// clear removes every entry, giving back their uses, and empties the label index. A table without
+// Interns drops its maps whole.
 func (t *Table[K, V]) clear() {
 	for i := range t.shards {
 		sh := &t.shards[i]
@@ -614,7 +638,7 @@ func (t *Table[K, V]) clear() {
 				t.release(e.v)
 			}
 		}
-		sh.plain, sh.m = nil, nil
+		sh.plain, sh.m, sh.labeled = nil, nil, nil
 		sh.mu.Unlock()
 	}
 }
@@ -624,4 +648,160 @@ func (t *Table[K, V]) deleteKey(id string) {
 	if k, ok := any(id).(K); ok {
 		t.Delete(k)
 	}
+}
+
+// WithLabels makes the table file each entry under the labels labels returns for its key and value,
+// so DeleteByLabel drops every entry filed under one label without a scan: a token keyed by itself
+// is cleared when the caller it was issued to goes. A label is a plain string, not a key=value pair.
+// labels runs under the entry's lock on every write and delete, so it must be fast and pure: the
+// same key and value always give the same labels. Store.DeleteByLabel reaches every table created
+// WithLabels, so a label names what it is (EncodeKey("vk", id), not the bare ID), and two tables use
+// the same label only when the same removal clears both.
+func WithLabels[K comparable, V any](labels func(K, V) []string) TableOption {
+	return tableOptionFunc(func(o *tableOptions) { o.labels = labels })
+}
+
+// bindLabels returns a table's WithLabels function for its key and value types, nil when it was
+// created without one, and names the table when the function takes other types.
+func bindLabels[K comparable, V any](name string, labels any) (func(K, V) []string, error) {
+	if labels == nil {
+		return nil, nil
+	}
+	fn, ok := labels.(func(K, V) []string)
+	if !ok {
+		return nil, fmt.Errorf("livestore: table %q: WithLabels takes %T, not a function of the table's key and value types", name, labels)
+	}
+	return fn, nil
+}
+
+// DeleteByLabel removes every entry filed under label, expired or not, and reports how many it
+// removed. The delete observer hears each removed key, as it hears Delete, so a table others follow
+// tells them. Each shard's deletes are reported at a time taken under that shard's lock, after every
+// write it removes, the observer's own writes into shards not yet visited included. A table created
+// without WithLabels files no labels and removes nothing.
+func (t *Table[K, V]) DeleteByLabel(label string) int {
+	if t.labels == nil {
+		return 0
+	}
+	fn := t.onDelete.Load()
+	removed := 0
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.Lock()
+		var at int64
+		if fn != nil {
+			at = now().UnixNano()
+		}
+		held := sh.labeled[label]
+		keys := make([]K, 0, len(held))
+		for k := range held {
+			keys = append(keys, k)
+		}
+		gone := keys[:0]
+		for _, k := range keys {
+			t.releaseLocked(sh, k)
+			if sh.del(k) {
+				gone = append(gone, k)
+			}
+		}
+		sh.mu.Unlock()
+		removed += len(gone)
+		if fn != nil {
+			for _, k := range gone {
+				(*fn)(k, at)
+			}
+		}
+	}
+	return removed
+}
+
+// reindexLocked moves k in sh's label index from the labels of the entry it holds, if any, to the
+// labels of v, the value about to replace it. The caller holds sh.mu.
+func (t *Table[K, V]) reindexLocked(sh *tableShard[K, V], k K, v V) {
+	t.unindexLocked(sh, k)
+	for _, label := range t.labels(k, v) {
+		keys := sh.labeled[label]
+		if keys == nil {
+			if sh.labeled == nil {
+				sh.labeled = make(map[string]map[K]struct{})
+			}
+			keys = make(map[K]struct{})
+			sh.labeled[label] = keys
+		}
+		keys[k] = struct{}{}
+	}
+}
+
+// held returns the entry under k, live or expired, for a removal that must also reach an entry the
+// sweep has not taken yet.
+func (t *Table[K, V]) held(k K) (V, bool) {
+	sh := t.shard(k)
+	sh.mu.RLock()
+	e, ok := sh.get(k)
+	sh.mu.RUnlock()
+	return e.v, ok
+}
+
+// keysWithLabel lists the keys filed under label, live or expired.
+func (t *Table[K, V]) keysWithLabel(label string) []K {
+	var keys []K
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.RLock()
+		for k := range sh.labeled[label] {
+			keys = append(keys, k)
+		}
+		sh.mu.RUnlock()
+	}
+	return keys
+}
+
+// unindexLocked takes k out of sh's label index, if the shard holds an entry under it. The caller
+// holds sh.mu.
+func (t *Table[K, V]) unindexLocked(sh *tableShard[K, V], k K) {
+	if old, had := sh.get(k); had {
+		t.unindexValueLocked(sh, k, old.v)
+	}
+}
+
+// unindexValueLocked takes k, whose entry holds v, out of sh's label index under each label of v,
+// dropping a label no key is filed under any more. A table without WithLabels has no index. The caller
+// holds sh.mu.
+func (t *Table[K, V]) unindexValueLocked(sh *tableShard[K, V], k K, v V) {
+	if t.labels == nil {
+		return
+	}
+	for _, label := range t.labels(k, v) {
+		keys := sh.labeled[label]
+		delete(keys, k)
+		if len(keys) == 0 {
+			delete(sh.labeled, label)
+		}
+	}
+}
+
+// DeleteByLabel removes the entries filed under label from every table created WithLabels and every
+// cache created WithCacheLabels, and reports how many it removed. It is how a removal reaches what
+// components hold for a caller without knowing which components hold anything: a caller's verified
+// tokens. Each table's delete observer hears its keys, as Table.DeleteByLabel says. A cache is reached
+// through its handle's Cache.EvictByLabel, never its own tables, which are internal and skipped, so
+// its generation moves as for any eviction.
+func (s *Store) DeleteByLabel(label string) int {
+	s.tablesMu.RLock()
+	tables := make([]tableHandle, 0, len(s.tables))
+	for name, t := range s.tables {
+		if !strings.HasPrefix(name, internalPrefix) {
+			tables = append(tables, t)
+		}
+	}
+	caches := slices.Clone(s.caches)
+	s.tablesMu.RUnlock()
+	removed := 0
+	for _, t := range tables {
+		removed += t.DeleteByLabel(label)
+	}
+	for _, c := range caches {
+		removed += c.EvictByLabel(label)
+	}
+	return removed
 }

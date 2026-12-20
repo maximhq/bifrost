@@ -181,6 +181,10 @@ func (p *OAuth2Provider) mintClientCredentialsToken(ctx context.Context, cfg *sc
 	if resource := cfg.ResourceFor(serverURL); resource != "" {
 		form.Set("resource", resource)
 	}
+	// Auth0 picks the API from audience; resource stands in only under its compatibility profile.
+	if audience := strings.TrimSpace(cfg.Audience); audience != "" {
+		form.Set("audience", audience)
+	}
 	clientID := strings.TrimSpace(cfg.ClientID.GetValue())
 	opts, err := upstreamClientAuthForm(form, cfg.ClientAuth(), clientID, cfg.TokenURL, nil)
 	if err != nil {
@@ -207,7 +211,7 @@ func clientCredentialsCacheKey(clientID, serverURL string, cfg *schemas.MCPClien
 	return clientID + ":" + tokencache.CacheKey(clientCredentialsCacheKeyVersion,
 		serverURL, cfg.TokenURL, cfg.ClientID.GetValue(), cfg.ClientSecret.GetValue(), cfg.AuthMethod,
 		cfg.PrivateKey.GetValue(), cfg.KeyID, cfg.SigningAlgorithm, cfg.AssertionAudience,
-		strings.Join(cfg.Scopes, " "), cfg.ResourceFor(serverURL))
+		strings.Join(cfg.Scopes, " "), cfg.ResourceFor(serverURL), strings.TrimSpace(cfg.Audience))
 }
 
 // clientCredentialsEntry turns a token response into a cache entry; a response

@@ -506,3 +506,20 @@ func TestBifrostLLMUsageAddTokenCounts(t *testing.T) {
 	require.Equal(t, 55, total.PromptTokensDetails.AudioTokens, "details it already had")
 	require.Equal(t, 250, total.PromptTokens)
 }
+
+func TestAvatarUsageSurvivesUsageConversionsAndCopy(t *testing.T) {
+	ru := &ResponsesResponseUsage{Avatar: &AvatarUsage{Seconds: 308, Tier: AvatarTierStandard}}
+
+	lu := ru.ToBifrostLLMUsage()
+	require.NotNil(t, lu.Avatar, "the LLM-shaped usage a log row stores keeps the avatar time")
+	require.Equal(t, AvatarUsage{Seconds: 308, Tier: AvatarTierStandard}, *lu.Avatar)
+
+	back := lu.ToResponsesResponseUsage()
+	require.NotNil(t, back.Avatar)
+	require.Equal(t, AvatarUsage{Seconds: 308, Tier: AvatarTierStandard}, *back.Avatar)
+
+	copied := lu.DeepCopy()
+	require.NotNil(t, copied.Avatar)
+	require.NotSame(t, lu.Avatar, copied.Avatar, "a deep copy does not share the avatar usage")
+	require.Equal(t, *lu.Avatar, *copied.Avatar)
+}

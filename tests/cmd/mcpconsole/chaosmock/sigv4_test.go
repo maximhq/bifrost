@@ -1,9 +1,12 @@
 package chaosmock
 
 import (
+	"bufio"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -319,5 +322,193 @@ func TestFleet_SigV4VerifierEdges(t *testing.T) {
 	rec := httptest.NewRecorder()
 	if _, ok := s.authenticate(rec, httptest.NewRequest(http.MethodPost, "/s/gateway/mcp", nil)); ok || rec.Code != http.StatusUnauthorized {
 		t.Fatalf("a request with no verified identity: ok %v, status %d", ok, rec.Code)
+	}
+}
+
+// TestFakeAWS_RotationExpiredKeysAndSSEEndpointBase: a rotation makes the next credential
+// fetch issue a new pod key that the servers accept, reset goes back to the first key, a
+// key in ExpiredKeys is refused as expired, SSEEndpointBase moves the SSE endpoint event
+// to another origin, and reset forgets the rotated keys but keeps the first one.
+func TestFakeAWS_RotationExpiredKeysAndSSEEndpointBase(t *testing.T) {
+	f := NewFleet()
+	ts := httptest.NewServer(f.Handler())
+	t.Cleanup(ts.Close)
+	do := func(r *http.Request) (*http.Response, string) {
+		t.Helper()
+		r.RequestURI = ""
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("reading the response body: %v", err)
+		}
+		return resp, string(body)
+	}
+	podKey := func() string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, ts.URL+"/aws/credentials", nil)
+		r.Header.Set("Authorization", AWSContainerToken)
+		_, body := do(r)
+		var creds map[string]string
+		if err := json.Unmarshal([]byte(body), &creds); err != nil {
+			t.Fatalf("credentials: %v (%s)", err, body)
+		}
+		return creds["AccessKeyId"]
+	}
+	t.Cleanup(func() { do(httptest.NewRequest(http.MethodPost, ts.URL+"/aws/reset", nil)) })
+	do(httptest.NewRequest(http.MethodPost, ts.URL+"/aws/reset", nil))
+	if got := podKey(); got != AWSPodAccessKeyID {
+		t.Fatalf("first pod key = %q", got)
+	}
+	do(httptest.NewRequest(http.MethodPost, ts.URL+"/aws/rotate", nil))
+	rotated := podKey()
+	if rotated != AWSPodAccessKeyID+"1" {
+		t.Fatalf("rotated pod key = %q", rotated)
+	}
+
+	s := f.Add("gateway")
+	s.auth.set(Auth{SigV4: &SigV4Auth{Region: "us-east-1", Service: "bedrock-agentcore", Allow: []string{AWSPodIdentity}, ExpiredKeys: []string{AWSPodAccessKeyID}}})
+	signed := func(key string) (*http.Response, string) {
+		req := httptest.NewRequest(http.MethodGet, ts.URL+"/s/gateway/rest/pets", nil)
+		testSign(req, nil, key, "us-east-1", "bedrock-agentcore")
+		return do(req)
+	}
+	if resp, body := signed(AWSPodAccessKeyID); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "The security token included in the request is expired") {
+		t.Fatalf("an expired key: status %d, body %q", resp.StatusCode, body)
+	}
+	if resp, body := signed(rotated); resp.StatusCode != http.StatusOK {
+		t.Fatalf("the rotated key is the pod's: status %d, body %q", resp.StatusCode, body)
+	}
+
+	s.auth.set(Auth{SigV4: &SigV4Auth{Region: "us-east-1", Service: "bedrock-agentcore", SSEEndpointBase: "http://elsewhere.test:8080/"}})
+	req := httptest.NewRequest(http.MethodGet, ts.URL+"/s/gateway/sse", nil)
+	testSign(req, nil, rotated, "us-east-1", "bedrock-agentcore")
+	req.RequestURI = ""
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	event, _ := stream.ReadString('\n')
+	data, _ := stream.ReadString('\n')
+	if resp.StatusCode != http.StatusOK || event != "event: endpoint\n" || !strings.HasPrefix(data, "data: http://elsewhere.test:8080/s/gateway/sse/message?session=") {
+		t.Fatalf("SSE stream: status %d, event %q, data %q", resp.StatusCode, event, data)
+	}
+	do(httptest.NewRequest(http.MethodPost, ts.URL+"/aws/reset", nil))
+	if _, _, _, ok := awsAccount.lookup(rotated); ok {
+		t.Fatalf("the rotated key %q is still known after reset", rotated)
+	}
+	if _, identity, _, ok := awsAccount.lookup(AWSPodAccessKeyID); !ok || identity != AWSPodIdentity {
+		t.Fatalf("the first pod key must stay known after reset: ok %t, identity %q", ok, identity)
+	}
+	if resp, _ := signed(rotated); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("a request signed with a key forgotten at reset: status %d, want 403", resp.StatusCode)
+	}
+	if got := podKey(); got != AWSPodAccessKeyID {
+		t.Fatalf("pod key after reset = %q", got)
+	}
+}
+
+// TestFakeAWS_FailCredentials: fail-credentials answers the next n credential fetches 500,
+// counting them, then serves credentials again.
+func TestFakeAWS_FailCredentials(t *testing.T) {
+	ts := httptest.NewServer(NewFleet().Handler())
+	t.Cleanup(ts.Close)
+	post := func(path, body string) int {
+		t.Helper()
+		resp, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	fetch := func() int {
+		t.Helper()
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/aws/credentials", nil)
+		r.Header.Set("Authorization", AWSContainerToken)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	t.Cleanup(func() { post("/aws/reset", "{}") })
+	post("/aws/reset", "{}")
+	if got := post("/aws/fail-credentials", `{"count":0}`); got != http.StatusBadRequest {
+		t.Fatalf("count 0: status %d, want 400", got)
+	}
+	if got := post("/aws/fail-credentials", `{"count":2}`); got != http.StatusOK {
+		t.Fatalf("fail-credentials: status %d", got)
+	}
+	for i := 0; i < 2; i++ {
+		if got := fetch(); got != http.StatusInternalServerError {
+			t.Fatalf("failing fetch %d: status %d, want 500", i, got)
+		}
+	}
+	if got := fetch(); got != http.StatusOK {
+		t.Fatalf("the fetch after the failures: status %d, want 200", got)
+	}
+	resp, err := http.Get(ts.URL + "/aws/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state AWSState
+	_ = json.NewDecoder(resp.Body).Decode(&state)
+	resp.Body.Close()
+	if state.CredentialFetches != 3 || state.CredentialFailures != 2 {
+		t.Fatalf("state = %+v, want 3 fetches and 2 failures", state)
+	}
+}
+
+// TestFakeAWS_CredentialLife: credential-life sets how long the pod credentials last, and
+// reset goes back to the default life.
+func TestFakeAWS_CredentialLife(t *testing.T) {
+	ts := httptest.NewServer(NewFleet().Handler())
+	t.Cleanup(ts.Close)
+	expiry := func() time.Duration {
+		t.Helper()
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/aws/credentials", nil)
+		r.Header.Set("Authorization", AWSContainerToken)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var creds map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&creds)
+		at, err := time.Parse(time.RFC3339, creds["Expiration"])
+		if err != nil {
+			t.Fatalf("expiration %q: %v", creds["Expiration"], err)
+		}
+		return time.Until(at)
+	}
+	post := func(path, body string) int {
+		t.Helper()
+		resp, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	t.Cleanup(func() { post("/aws/reset", "{}") })
+	if got := post("/aws/credential-life", `{"seconds":0}`); got != http.StatusBadRequest {
+		t.Fatalf("seconds 0: status %d, want 400", got)
+	}
+	post("/aws/credential-life", `{"seconds":2}`)
+	if d := expiry(); d > 3*time.Second {
+		t.Fatalf("credentials last %s, want about 2s", d)
+	}
+	post("/aws/reset", "{}")
+	if d := expiry(); d < 50*time.Minute {
+		t.Fatalf("after reset credentials last %s, want about an hour", d)
 	}
 }

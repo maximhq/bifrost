@@ -67,7 +67,22 @@ func MCPUserDiscoveryKey(mode, identity, mcpClientID string) string {
 // AppendMCPUserDiscoveryKey appends MCPUserDiscoveryKey's bytes to dst, for a lookup that builds
 // the key in a buffer of its own.
 func AppendMCPUserDiscoveryKey(dst []byte, mode, identity, mcpClientID string) []byte {
-	for _, part := range [...]string{mode, identity, mcpClientID} {
+	return appendKeyParts(dst, mode, identity, mcpClientID)
+}
+
+// CallerLabel is the live-store label of what is held for one caller, a user or a virtual key, in a
+// table created with livestore.WithLabels or a cache created with livestore.WithCacheLabels: an MCP
+// OAuth token, Cross App Access grant or header credential cached for it, a gateway token verified for
+// it, a response built for it. Removing the caller or changing its access clears all of them with one
+// Store.DeleteByLabel.
+func CallerLabel(mode schemas.MCPAuthMode, identity string) string {
+	return string(appendKeyParts(nil, "caller", string(mode), identity))
+}
+
+// appendKeyParts appends parts to dst, each prefixed by its length and a colon, as
+// livestore.EncodeKey builds a key, so no part can run into the next.
+func appendKeyParts(dst []byte, parts ...string) []byte {
+	for _, part := range parts {
 		dst = strconv.AppendInt(dst, int64(len(part)), 10)
 		dst = append(dst, ':')
 		dst = append(dst, part...)
@@ -100,6 +115,12 @@ func parseMCPUserDiscoveryKey(key string) (mode, identity, mcpClientID string, o
 
 // MCPUserDiscoveryCaller is a caller's key in MCPUserDiscoveryByCaller.
 func MCPUserDiscoveryCaller(mode, identity string) string { return mode + ":" + identity }
+
+// MCPUserDiscoveryVirtualKeyCaller is a virtual key's key in MCPUserDiscoveryByCaller: the caller its
+// vk-mode bindings are kept under, so the key's removal finds them in the index.
+func MCPUserDiscoveryVirtualKeyCaller(virtualKeyID string) string {
+	return MCPUserDiscoveryCaller(string(schemas.MCPAuthModeVK), virtualKeyID)
+}
 
 // MCPUserDiscoveryCallers is a binding's key in MCPUserDiscoveryByCaller.
 func MCPUserDiscoveryCallers(d *MCPUserDiscovery) []string {

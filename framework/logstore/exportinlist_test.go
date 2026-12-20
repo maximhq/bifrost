@@ -90,6 +90,46 @@ func TestRankingsExport_PreviousPeriodInListOverParamLimit(t *testing.T) {
 	assertExportRankingsCoverAllIDs(t, ctx, store, filters, exportInListUsersSQLite)
 }
 
+// TestModelRankingsExport_ByModelPreviousPeriodOverParamLimit pins the same for
+// model rankings grouped by model: with more distinct models than SQLite accepts
+// as bind parameters, the previous-period model filter binds as one list, so the
+// export still answers and every model keeps its trend.
+func TestModelRankingsExport_ByModelPreviousPeriodOverParamLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("inserts 65k rows")
+	}
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "export.db")}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+
+	const models = exportInListUsersSQLite
+	end := time.Now().UTC().Truncate(time.Second)
+	start := end.Add(-time.Hour)
+	entries := make([]*Log, 0, 2*models)
+	for i := 0; i < models; i++ {
+		for period, ts := range []time.Time{start.Add(30 * time.Minute), start.Add(-30 * time.Minute)} {
+			entries = append(entries, &Log{
+				ID:        fmt.Sprintf("model-log-%05d-%d", i, period),
+				Timestamp: ts,
+				Provider:  "openai",
+				Model:     fmt.Sprintf("model-%05d", i),
+				Status:    "success",
+				Object:    "chat.completion",
+			})
+		}
+	}
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, entries))
+
+	unlimited := 0
+	res, err := store.GetModelRankings(ctx, SearchFilters{StartTime: &start, EndTime: &end, RankingLimit: &unlimited, ModelGroupBy: ModelGroupByModel})
+	require.NoError(t, err)
+	require.Len(t, res.Rankings, models)
+	for _, r := range res.Rankings {
+		require.True(t, r.Trend.HasPreviousPeriod, "model %s missing previous period", r.Model)
+	}
+}
+
 // TestRankingsExport_PreviousPeriodInListOverParamLimitPostgres is the Postgres
 // counterpart: above 65,535 ids the old per-id binding failed with "extended
 // protocol limited to 65535 parameters". Skips when Postgres is unavailable.

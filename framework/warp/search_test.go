@@ -916,7 +916,7 @@ func TestWarpSemanticFiltersClassifyEveryField(t *testing.T) {
 		"VirtualKeyIDs": true, "UserIDs": true, "Apps": true, "TeamIDs": true, "CustomerIDs": true,
 		"BusinessUnitIDs": true, "MinLatency": true, "MaxLatency": true, "MinCost": true, "MaxCost": true,
 		"ContentSearch": true, "SessionID": true,
-		"RankingLimit": true, // a ranking option, not a filter
+		"RankingLimit": true, "ModelGroupBy": true,
 	}
 	typ := reflect.TypeOf(logstore.SearchFilters{})
 	for i := 0; i < typ.NumField(); i++ {

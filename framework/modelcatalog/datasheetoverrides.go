@@ -2,12 +2,15 @@ package modelcatalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
+	"gorm.io/gorm"
 )
 
 type (
@@ -28,12 +31,6 @@ func (mc *ModelCatalog) GetDatasheetEntry(ctx context.Context, provider, model, 
 	return mc.datasheet.GetDatasheetEntry(ctx, provider, model, mode)
 }
 
-// FindDatasheetOverride returns the override saved for an exact
-// (provider, model, mode) target, or nil.
-func (mc *ModelCatalog) FindDatasheetOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
-	return mc.datasheet.FindEntryOverride(provider, model, mode)
-}
-
 // ValidateDatasheetOverride checks an override without persisting it.
 func ValidateDatasheetOverride(row *configstoreTables.TableDatasheetOverride) error {
 	_, err := datasheet.ParseEntryOverride(row)
@@ -42,7 +39,10 @@ func ValidateDatasheetOverride(row *configstoreTables.TableDatasheetOverride) er
 
 // SaveDatasheetOverride validates the override, baselines the upstream values
 // it replaces, persists it by (provider, model, mode) target and applies it.
-// Peers reload through the after-sync hook.
+// The stored override for the target, read in the write's transaction, gives
+// the row its stored spelling and, when row carries no config hash, the stored
+// hash, so a save never takes either from memory. Peers reload through the
+// after-sync hook.
 func (mc *ModelCatalog) SaveDatasheetOverride(ctx context.Context, row *configstoreTables.TableDatasheetOverride) error {
 	if mc.configStore == nil {
 		return fmt.Errorf("datasheet overrides require a config store")
@@ -52,12 +52,6 @@ func (mc *ModelCatalog) SaveDatasheetOverride(ctx context.Context, row *configst
 		return err
 	}
 	row.Provider, row.Model, row.Mode = parsed.Provider, parsed.Model, parsed.Mode
-	// A spelling that differs only by case names the same pricing target: write
-	// under the stored row's spelling so the store updates that row, while parsed
-	// keeps the normalized spelling the matching and baseline lookups use.
-	if existing := mc.datasheet.FindEntryOverride(row.Provider, row.Model, row.Mode); existing != nil {
-		row.Provider, row.Model, row.Mode = existing.Provider, existing.Model, existing.Mode
-	}
 	// The shared store enforces one pricing patch per folded pricing row through
 	// a unique index on pricing_claim, so a save on another node cannot race it.
 	row.PricingClaim = datasheet.PricingClaimKey(&parsed)
@@ -74,7 +68,24 @@ func (mc *ModelCatalog) SaveDatasheetOverride(ctx context.Context, row *configst
 	if row.ID == "" {
 		row.ID = uuid.NewString()
 	}
-	if err := mc.configStore.UpsertDatasheetOverride(ctx, row); err != nil {
+	if err := mc.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		// A spelling that differs only by case names the same pricing target:
+		// write under the stored row's spelling so the store updates that row,
+		// while parsed keeps the normalized spelling the matching and baseline
+		// lookups use. A UI edit of a config.json-managed entry keeps the
+		// stored hash, so it stands until the file entry changes.
+		stored, err := mc.configStore.GetDatasheetOverrideByTarget(ctx, row.Provider, row.Model, row.Mode, tx)
+		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return err
+		}
+		if stored != nil {
+			row.Provider, row.Model, row.Mode = stored.Provider, stored.Model, stored.Mode
+			if row.ConfigHash == "" {
+				row.ConfigHash = stored.ConfigHash
+			}
+		}
+		return mc.configStore.UpsertDatasheetOverride(ctx, row, tx)
+	}); err != nil {
 		return err
 	}
 	if err := mc.datasheet.UpsertEntryOverride(ctx, *row); err != nil {

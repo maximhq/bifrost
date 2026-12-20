@@ -1,0 +1,130 @@
+name: Terraform CI
+
+# Static checks for the Terraform module and the one-click examples. Everything
+# here runs offline against mocked providers, so it needs no cloud credentials.
+#
+# Only the test files that target a platform module directly run here. The
+# wrapper-based suite (tests/setup) carries the root module's own azurerm
+# provider block into a nested module where mock_provider cannot replace it,
+# so those runs need an Azure CLI login and stay a local `terraform test`.
+on:
+  pull_request:
+    paths:
+      - "terraform/**"
+      - "deploy/config.postgres.json"
+      - ".github/workflows/terraform-ci.yml"
+
+permissions:
+  contents: read
+
+env:
+  CHECKPOINT_DISABLE: "1"
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  terraform:
+    name: Format, validate and test
+    # Pull requests from outside contributors (forks, or authors who are not members
+    # or owners of maximhq) cannot get a runner until @maximhq/bifrost-admin approves
+    # the run through Review deployments. Everyone else lands on ci-trusted-branch,
+    # an environment with no protection rules that only gives the job a name.
+    environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
+    runs-on: builder-8-32
+    timeout-minutes: 30
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            registry.terraform.io:443
+            releases.hashicorp.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Provider binaries downloaded by terraform init run in this job;
+          # they must not inherit the checkout credential.
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.1"
+          terraform_wrapper: false
+
+      # The examples are new and formatted; the module carries legacy files that
+      # `terraform fmt` would rewrite, so the check stays scoped to the examples
+      # and the test files.
+      - name: Check formatting
+        run: |
+          terraform fmt -check -recursive terraform/examples
+          terraform fmt -check terraform/modules/bifrost/tests/*.tftest.hcl
+
+      - name: Validate the module
+        working-directory: terraform/modules/bifrost
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Validate every example
+        run: |
+          for dir in terraform/examples/*/; do
+            echo "::group::${dir}"
+            terraform -chdir="${dir}" init -backend=false -input=false
+            terraform -chdir="${dir}" validate
+            echo "::endgroup::"
+          done
+
+      # Every service module names the providers it uses, never more strictly
+      # than its parent, and the providers each example requires match the
+      # recorded baseline. It reads the directories the step above initialized
+      # and validated, and runs neither init nor validate itself.
+      - name: Check the provider declarations
+        run: PROVIDERS_TEST_INITIALIZED=1 bash terraform/examples/providers.test.sh
+
+      # A run block cannot read a resource inside a nested module, so this
+      # script compares the planned resources of tests/nested_plan.tftest.hcl
+      # with tests/nested_plan.expect, on a scratch copy of the module.
+      # The script's own checks (provider preflight, report comparison, the
+      # environment it gives terraform) are checked first, on small fixtures.
+      - name: Check the nested plan checks
+        run: bash terraform/modules/bifrost/tests/nested_plan_selftest.test.sh
+
+      - name: Check resources planned inside nested modules
+        run: bash terraform/modules/bifrost/tests/nested_plan.test.sh
+
+      # The tfvars samples set no image_tag, so copying one keeps the example's
+      # default image, and they show the pinned form as a comment.
+      - name: Check the example tfvars samples
+        run: bash terraform/examples/examples.test.sh
+
+      - name: Run the platform-module tests
+        working-directory: terraform/modules/bifrost
+        run: |
+          terraform test \
+            -filter=tests/network_inputs.tftest.hcl \
+            -filter=tests/aws_database.tftest.hcl \
+            -filter=tests/aws_load_balancer.tftest.hcl \
+            -filter=tests/aws_eks_endpoint.tftest.hcl \
+            -filter=tests/aws_ecs_https.tftest.hcl \
+            -filter=tests/azure_database.tftest.hcl \
+            -filter=tests/azure_aci_container.tftest.hcl \
+            -filter=tests/azure_aks_network_policy.tftest.hcl \
+            -filter=tests/gcp_database.tftest.hcl \
+            -filter=tests/kubernetes_services.tftest.hcl
+
+      # Examples that call a platform module directly plan offline against
+      # mocked providers; the ones that go through the root module need cloud
+      # logins (see the note at the top) and carry no tests directory.
+      - name: Run the example tests
+        run: |
+          for dir in terraform/examples/*/; do
+            [ -d "${dir}tests" ] || continue
+            echo "::group::${dir}"
+            terraform -chdir="${dir}" init -backend=false -input=false
+            terraform -chdir="${dir}" test
+            echo "::endgroup::"
+          done
