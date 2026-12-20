@@ -739,7 +739,7 @@ func TestBuildRequest_UnresolvedOperationServerIsNotReplaced(t *testing.T) {
 	require.NoError(t, err)
 	_, err = exec.BuildRequest(context.Background(), findTool(t, syn, "a"), map[string]any{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "/v2")
+	assert.EqualError(t, err, errOperationServerUnresolved.Error(), "the error names no server")
 
 	explicit, err := NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: ts.URL, BaseURLExplicit: true, HTTPClient: ts.Client()})
 	require.NoError(t, err)
@@ -1018,4 +1018,147 @@ func TestExecute_SignerRefusalNamesNoURL(t *testing.T) {
 	assert.Contains(t, text, "request to upstream failed: "+mcputils.ErrAWSSigV4Redirect.Error())
 	assert.NotContains(t, text, "path-marker-7")
 	assert.NotContains(t, text, strings.TrimPrefix(ts.URL, "http://"))
+}
+
+// querystringCredentialSpec is a 3.2 document with a query API key credential
+// and one operation, b, that takes a raw querystring argument q.
+const querystringCredentialSpec = `{"openapi":"3.2.0","info":{"title":"t","version":"1"},"components":{"securitySchemes":{"Q":{"type":"apiKey","in":"query","name":"api_key"}}},"security":[{"Q":[]}],"paths":{"/b":{"get":{"operationId":"b","parameters":[{"name":"q","in":"querystring","schema":{"type":"string"}}],"responses":{"200":{"description":"ok"}}}}}}`
+
+// queryCredentialExecutor builds an executor for querystringCredentialSpec whose
+// query credential holds secret.
+func queryCredentialExecutor(t *testing.T, ts *httptest.Server, secret string) (*Executor, *Synthesis) {
+	t.Helper()
+	return inlineExecutor(t, ts, querystringCredentialSpec, func(o *ServerOptions) {
+		o.Credentials = map[string]schemas.MCPOpenAPICredential{"Q": {Value: schemas.NewSecretVar(secret)}}
+	})
+}
+
+// TestBuildRequest_InvalidRequestURLNamesNoCredential: a raw querystring
+// argument that makes the request URL unparsable is refused with an error that
+// carries neither the query credential nor the argument text.
+func TestBuildRequest_InvalidRequestURLNamesNoCredential(t *testing.T) {
+	ts, cap := newCaptureServer(t, nil)
+	exec, syn := queryCredentialExecutor(t, ts, "cred-marker-41")
+	tool := findTool(t, syn, "b")
+
+	for _, q := range []string{"x=1\x7f", "x=arg-marker-9\n", "x=\x00"} {
+		_, err := exec.BuildRequest(context.Background(), tool, map[string]any{"q": q})
+		require.Error(t, err, "querystring %q", q)
+		assert.NotContains(t, err.Error(), "cred-marker-41", "querystring %q", q)
+		assert.NotContains(t, err.Error(), "arg-marker-9", "querystring %q", q)
+
+		res, err := exec.Execute(context.Background(), tool, map[string]any{"q": q})
+		text := ""
+		if err != nil {
+			text = err.Error()
+		} else {
+			require.True(t, res.IsError)
+			text = fmt.Sprint(res.Content)
+		}
+		assert.NotContains(t, text, "cred-marker-41", "tool result for querystring %q", q)
+	}
+	assert.Empty(t, cap.method, "nothing is sent upstream")
+}
+
+// TestNewExecutor_BaseURLErrorNamesNoCredential: a base URL that is not an
+// absolute http(s) URL is refused without echoing its userinfo or query.
+func TestNewExecutor_BaseURLErrorNamesNoCredential(t *testing.T) {
+	syn := synthesizeSpec(t, querystringCredentialSpec)
+	_, err := NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: "ftp://user:pass-marker-3@api.example.com/v1?token=tok-marker-5", BaseURLExplicit: true, HTTPClient: http.DefaultClient})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "pass-marker-3")
+	assert.NotContains(t, err.Error(), "tok-marker-5")
+	assert.Contains(t, err.Error(), "api.example.com", "the host still identifies the base URL")
+}
+
+// TestBuildRequest_EncodedControlCharactersInQuerystringAreSent: a raw
+// querystring whose control characters are percent-encoded is valid and is
+// sent as given, next to the credential.
+func TestBuildRequest_EncodedControlCharactersInQuerystringAreSent(t *testing.T) {
+	ts, _ := newCaptureServer(t, nil)
+	exec, syn := queryCredentialExecutor(t, ts, "secret")
+	req, err := exec.BuildRequest(context.Background(), findTool(t, syn, "b"), map[string]any{"q": "x=%0A&y=%7F"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"secret"}, req.URL.Query()["api_key"])
+	assert.Equal(t, "\n", req.URL.Query().Get("x"))
+	assert.Equal(t, "\x7f", req.URL.Query().Get("y"))
+}
+
+// templatedQueryBenchSetup builds an executor and tool for a templated query
+// parameter and an argument map with n entries.
+func templatedQueryBenchSetup(b *testing.B, n int) (*Executor, *Tool, map[string]any) {
+	b.Helper()
+	spec := `{"openapi":"3.0.3","info":{"title":"t","version":"1"},"paths":{"/logs":{"get":{"operationId":"getLogs","parameters":[
+{"name":"metadata_<key>","in":"query","schema":{"type":"string"}}],"responses":{"200":{"description":"ok"}}}}}}`
+	doc, err := Parse([]byte(spec), ParseOptions{})
+	require.NoError(b, err)
+	syn, err := Synthesize(doc, SynthesizeOptions{ClientName: "t", TemplateParams: true})
+	require.NoError(b, err)
+	exec, err := NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: "https://api.example.com", BaseURLExplicit: true, HTTPClient: http.DefaultClient})
+	require.NoError(b, err)
+	var tool *Tool
+	for i := range syn.Tools {
+		if syn.Tools[i].Name == "getLogs" {
+			tool = &syn.Tools[i]
+		}
+	}
+	require.NotNil(b, tool)
+	entries := make(map[string]any, n)
+	for i := range n {
+		entries[fmt.Sprintf("k%05d", i)] = "v"
+	}
+	return exec, tool, map[string]any{"metadata": entries}
+}
+
+// BenchmarkBuildRequestTemplatedQuery measures building a request whose
+// templated query argument has few (sparse) and many (wide) entries.
+func BenchmarkBuildRequestTemplatedQuery(b *testing.B) {
+	for _, n := range []int{4, 256, 2048} {
+		b.Run(fmt.Sprintf("entries=%d", n), func(b *testing.B) {
+			exec, tool, args := templatedQueryBenchSetup(b, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := exec.BuildRequest(context.Background(), tool, args); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestExecute_ServerErrorsQuoteNoURL: the whole result a tool invocation returns
+// for an operation whose server cannot be used quotes neither that server nor
+// the base URL, whose query or userinfo can hold a credential; and a base URL
+// refused at configuration time is named by scheme, host and path only.
+func TestExecute_ServerErrorsQuoteNoURL(t *testing.T) {
+	ts, cap := newCaptureServer(t, nil)
+	syn := synthesizeSpec(t, `{"openapi":"3.0.3","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"operationId":"a","responses":{"200":{"description":"ok"}}}}}}`)
+	exec, err := NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: ts.URL + "/?token=base-marker-12", HTTPClient: ts.Client()})
+	require.NoError(t, err)
+	tool := *findTool(t, syn, "a")
+	for name, op := range map[string]Operation{
+		"relative operation server":   {Method: "GET", Path: "/a", Servers: []string{"relative/v2?token=server-marker-11"}},
+		"unresolved operation server": {Method: "GET", Path: "/a", ServersUnresolved: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tool.Operation = op
+			res, err := exec.Execute(context.Background(), &tool, map[string]any{})
+			text := ""
+			if err != nil {
+				text = err.Error()
+			} else {
+				require.True(t, res.IsError)
+				text = fmt.Sprint(res.Content)
+			}
+			assert.Contains(t, text, "relative and could not be resolved")
+			assert.NotContains(t, text, "server-marker-11")
+			assert.NotContains(t, text, "base-marker-12")
+		})
+	}
+	assert.Empty(t, cap.method, "nothing is sent upstream")
+
+	_, err = NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: "http:opaque-marker-13?token=tok-marker-14", BaseURLExplicit: true, HTTPClient: http.DefaultClient})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "opaque-marker-13", "opaque data is not quoted")
+	assert.NotContains(t, err.Error(), "tok-marker-14")
 }

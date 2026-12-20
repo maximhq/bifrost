@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -498,4 +500,181 @@ func TestParse_OperationExtensions(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, doc.Operations, 1)
 	assert.Equal(t, map[string]any{"x-bifrost-destructive": false}, doc.Operations[0].Extensions)
+}
+
+// serverVariablesSpec builds a 3.0 document whose only server has the given URL
+// and variables, with one GET operation named listItems.
+func serverVariablesSpec(url string, variables map[string]string) string {
+	vars := make([]string, 0, len(variables))
+	for name, def := range variables {
+		encoded, _ := json.Marshal(def)
+		vars = append(vars, fmt.Sprintf("%q:{\"default\":%s}", name, encoded))
+	}
+	return fmt.Sprintf(`{"openapi":"3.0.3","info":{"title":"t","version":"1"},"servers":[{"url":%q,"variables":{%s}}],"paths":{"/items":{"get":{"operationId":"listItems","responses":{"200":{"description":"ok"}}}}}}`,
+		url, strings.Join(vars, ","))
+}
+
+// TestParse_ServerVariableDefaultsAreNotReExpanded: a variable's default is
+// inserted as text; a "{name}" inside it is not expanded again by a later
+// variable, and the server is kept with the braces as written.
+func TestParse_ServerVariableDefaultsAreNotReExpanded(t *testing.T) {
+	doc, err := Parse([]byte(serverVariablesSpec("https://api.example.com/{a}/{b}", map[string]string{"a": "{b}{b}", "b": "x"})), ParseOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://api.example.com/{b}{b}/x"}, doc.Servers, "the default of a is inserted as text and the server is kept")
+}
+
+// TestParse_ChainedServerVariablesCannotGrowTheURL: defaults that name other
+// variables cannot multiply the server URL: each default is inserted once, as
+// text, and the server is kept.
+func TestParse_ChainedServerVariablesCannotGrowTheURL(t *testing.T) {
+	vars := map[string]string{
+		"a": strings.Repeat("{b}", 4),
+		"b": strings.Repeat("{c}", 4),
+		"c": strings.Repeat("{d}", 4),
+		"d": strings.Repeat("{e}", 4),
+		"e": strings.Repeat("x", 100),
+	}
+	doc, err := Parse([]byte(serverVariablesSpec("https://api.example.com/{a}", vars)), ParseOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://api.example.com/" + strings.Repeat("{b}", 4)}, doc.Servers, "only a's default is inserted, as text, and the server is kept")
+}
+
+// TestParse_OversizedServerURLIsRefusedWithAShortWarning: a server whose
+// expanded URL is longer than 8 KiB is not used, and the warning naming it is
+// short.
+func TestParse_OversizedServerURLIsRefusedWithAShortWarning(t *testing.T) {
+	doc, err := Parse([]byte(serverVariablesSpec("https://api.example.com/{a}", map[string]string{"a": strings.Repeat("x", 9000)})), ParseOptions{})
+	require.NoError(t, err)
+	for _, s := range doc.Servers {
+		assert.LessOrEqual(t, len(s), 8*1024, "an oversized server URL was kept (%d bytes)", len(s))
+	}
+	require.NotEmpty(t, doc.Warnings, "an oversized server URL is reported")
+	for _, w := range doc.Warnings {
+		assert.LessOrEqual(t, len(w), 200, "warning is %d bytes", len(w))
+	}
+}
+
+// TestParse_ServerVariablesWithPlainDefaultsExpand: ordinary variables (no
+// braces in their defaults, enum fallback) expand as before.
+func TestParse_ServerVariablesWithPlainDefaultsExpand(t *testing.T) {
+	doc, err := Parse([]byte(serverVariablesSpec("https://{region}.example.com/{version}", map[string]string{"region": "eu", "version": "v2"})), ParseOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://eu.example.com/v2"}, doc.Servers)
+	assert.Empty(t, doc.Warnings)
+
+	enumSpec := `{"openapi":"3.0.3","info":{"title":"t","version":"1"},"servers":[{"url":"https://{env}.example.com","variables":{"env":{"enum":["prod","dev"]}}}],"paths":{"/items":{"get":{"operationId":"listItems","responses":{"200":{"description":"ok"}}}}}}`
+	doc, err = Parse([]byte(enumSpec), ParseOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://prod.example.com"}, doc.Servers, "no default: the first enum value")
+}
+
+// TestParse_UnusableOperationServerNeverFallsBackToTheDocumentServer: an
+// operation or path item that declares servers is never sent to the document's
+// server in their place. A declaration whose entries are all blank, without a
+// url or oversized gets no tool and a warning; a sibling without servers still
+// works against the document's server; and an operation whose only server is
+// relative and unresolved keeps a tool that refuses to run without an explicit
+// base URL.
+func TestParse_UnusableOperationServerNeverFallsBackToTheDocumentServer(t *testing.T) {
+	spec := `{"openapi":"3.0.3","info":{"title":"t","version":"1"},"servers":[{"url":"https://parent.example.com"}],"paths":{
+"/oversized":{"get":{"operationId":"oversized","servers":[{"url":"https://child.example.com/{a}","variables":{"a":{"default":"` + strings.Repeat("x", 9000) + `"}}}],"responses":{"200":{"description":"ok"}}}},
+"/blank":{"get":{"operationId":"blank","servers":[{"url":"  "}],"responses":{"200":{"description":"ok"}}}},
+"/nourl":{"get":{"operationId":"nourl","servers":[{"description":"no url"}],"responses":{"200":{"description":"ok"}}}},
+"/pathblank":{"servers":[{"url":""}],"get":{"operationId":"pathblank","responses":{"200":{"description":"ok"}}}},
+"/relative":{"get":{"operationId":"relative","servers":[{"url":"/v2?token=rel-marker-4"}],"responses":{"200":{"description":"ok"}}}},
+"/sibling":{"get":{"operationId":"sibling","responses":{"200":{"description":"ok"}}}}}}`
+	doc, err := Parse([]byte(spec), ParseOptions{})
+	require.NoError(t, err)
+	syn, err := Synthesize(doc, SynthesizeOptions{ClientName: "t"})
+	require.NoError(t, err)
+	names := make([]string, 0, len(syn.Tools))
+	for i := range syn.Tools {
+		names = append(names, syn.Tools[i].Name)
+	}
+	assert.ElementsMatch(t, []string{"relative", "sibling"}, names, "only operations a destination can serve get a tool")
+	assert.Len(t, doc.Warnings, 5, "every unusable or unresolved server is reported: %v", doc.Warnings)
+
+	exec, err := NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: "https://parent.example.com", HTTPClient: http.DefaultClient})
+	require.NoError(t, err)
+	req, err := exec.BuildRequest(t.Context(), findTool(t, syn, "sibling"), map[string]any{})
+	require.NoError(t, err)
+	assert.Equal(t, "parent.example.com", req.URL.Host, "a sibling without servers is served by the document's server")
+	_, err = exec.BuildRequest(t.Context(), findTool(t, syn, "relative"), map[string]any{})
+	require.EqualError(t, err, errOperationServerUnresolved.Error(), "an unresolved operation server is not replaced by the document's server")
+
+	explicit, err := NewExecutor(ServerOptions{ClientName: "t", Synthesis: syn, BaseURL: "https://explicit.example.com", BaseURLExplicit: true, HTTPClient: http.DefaultClient})
+	require.NoError(t, err)
+	req, err = explicit.BuildRequest(t.Context(), findTool(t, syn, "relative"), map[string]any{})
+	require.NoError(t, err)
+	assert.Equal(t, "explicit.example.com", req.URL.Host, "an explicit base URL serves it")
+}
+
+// TestParse_ServerWarningsAreAtMost200Bytes: a warning naming an unusable
+// server stays within 200 bytes, the quoted URL included, whatever escapes or
+// multibyte characters the URL holds.
+func TestParse_ServerWarningsAreAtMost200Bytes(t *testing.T) {
+	for name, url := range map[string]string{
+		"escaped":   "https://api.example.com/{a}" + strings.Repeat(`\"\t`, 60),
+		"multibyte": "https://api.example.com/{a}" + strings.Repeat("é€😀", 60),
+		"control":   "https://api.example.com/{a}" + strings.Repeat("\t\n", 60),
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := Parse([]byte(serverVariablesSpec(url, map[string]string{"a": strings.Repeat("x", 9000)})), ParseOptions{})
+			require.NoError(t, err)
+			require.NotEmpty(t, doc.Warnings)
+			for _, w := range doc.Warnings {
+				assert.LessOrEqual(t, len(w), 200, "warning is %d bytes: %s", len(w), w)
+				assert.True(t, utf8.ValidString(w), "warning cut a character: %q", w)
+			}
+		})
+	}
+}
+
+// TestParse_ServerWarningsNameNoCredential: a warning about an unresolved or
+// oversized server is a fixed text naming the operation and the reason, and
+// quotes no part of the URL, in the parsed document, the synthesis and the
+// preview, even when its userinfo runs past any length a warning could keep.
+func TestParse_ServerWarningsNameNoCredential(t *testing.T) {
+	spec := `{"openapi":"3.0.3","info":{"title":"t","version":"1"},"servers":[{"url":"https://parent.example.com"}],"paths":{
+"/relative":{"get":{"operationId":"relative","servers":[{"url":"/v2?token=rel-marker-4#frag-marker-5"}],"responses":{"200":{"description":"ok"}}}},
+"/oversized":{"get":{"operationId":"oversized","servers":[{"url":"https://user:pw-marker-6` + strings.Repeat("p", 1200) + `@child.example.com/{a}?key=q-marker-7#f-marker-8","variables":{"a":{"default":"` + strings.Repeat("x", 9000) + `"}}}],"responses":{"200":{"description":"ok"}}}}}}`
+	preview, syn, err := Preview([]byte(spec), ParseOptions{}, SynthesizeOptions{ClientName: "t"}, nil)
+	require.NoError(t, err)
+	for source, warnings := range map[string][]string{"document": syn.Document.Warnings, "synthesis": syn.Warnings, "preview": preview.Warnings} {
+		require.NotEmpty(t, warnings, source)
+		joined := strings.Join(warnings, "\n")
+		for _, marker := range []string{"rel-marker-4", "frag-marker-5", "pw-marker-6", "q-marker-7", "f-marker-8"} {
+			assert.NotContains(t, joined, marker, "%s warnings quote a credential-bearing URL part", source)
+		}
+		for _, part := range []string{"child.example.com", "/v2", "https://", "user"} {
+			assert.NotContains(t, joined, part, "%s warnings quote part of a server URL", source)
+		}
+		assert.Contains(t, joined, "a server of operation GET /oversized is longer than 8192 bytes", "%s warnings name the operation and the reason", source)
+		assert.Contains(t, joined, "a server of operation GET /relative is relative and could not be resolved", "%s warnings name the operation and the reason", source)
+	}
+}
+
+// allocatedBytes reports the bytes fn allocates.
+func allocatedBytes(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestServerWarningAndExpansionWorkStaysBounded: expanding a template that names
+// one variable does not size its cache for every declared variable.
+func TestServerWarningAndExpansionWorkStaysBounded(t *testing.T) {
+	variables := make(map[string]any, 20000)
+	for i := range 20000 {
+		variables[fmt.Sprintf("v%d", i)] = map[string]any{"default": "x"}
+	}
+	got := allocatedBytes(func() {
+		if _, ok := expandServerVariables("https://api.example.com/{v1}", variables); !ok {
+			t.Error("a short template was refused")
+		}
+	})
+	assert.Less(t, got, uint64(4<<10), "expanding one token among 20000 declared variables allocated %d bytes", got)
 }

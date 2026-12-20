@@ -4,10 +4,11 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/internal/mcpvouch"
+	"github.com/maximhq/bifrost/core/internal/toolfanout"
+	"github.com/maximhq/bifrost/core/mcp"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/toolsearch"
@@ -442,6 +443,7 @@ func remapResponsesToolChoice(choice *schemas.ResponsesToolChoice, replaced map[
 // an assistant turn to be answered and only the client can answer its own. The model
 // re-issues them in a later turn, which comes back to the client untouched.
 func runInjectedChatLoop(
+	ctx context.Context,
 	original *schemas.BifrostChatRequest,
 	set *injectedToolSet,
 	dispatch func(*schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError),
@@ -490,7 +492,7 @@ func runInjectedChatLoop(
 		next.Input = make([]schemas.ChatMessage, 0, len(turn.Input)+1+len(injected))
 		next.Input = append(next.Input, turn.Input...)
 		next.Input = append(next.Input, assistant)
-		for _, result := range executeInjectedCalls(injected, exec) {
+		for _, result := range executeInjectedCalls(ctx, set, injected, exec) {
 			next.Input = append(next.Input, *result)
 		}
 		turn = &next
@@ -501,6 +503,7 @@ func runInjectedChatLoop(
 // output item of an intermediate turn except the client's function calls is replayed as
 // input, so reasoning items and their signatures reach the next turn intact.
 func runInjectedResponsesLoop(
+	ctx context.Context,
 	original *schemas.BifrostResponsesRequest,
 	set *injectedToolSet,
 	dispatch func(*schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError),
@@ -536,7 +539,7 @@ func runInjectedResponsesLoop(
 		}
 		usage = schemas.MergeBifrostLLMUsage(usage, resp.Usage.ToBifrostLLMUsage())
 
-		results := executeInjectedCalls(injected, exec)
+		results := executeInjectedCalls(ctx, set, injected, exec)
 		next := *turn
 		next.Params = relaxForcedResponsesChoice(nextResponsesTools(original, turn, set, depth+1).Params)
 		next.Input = make([]schemas.ResponsesMessage, 0, len(turn.Input)+len(resp.Output)+len(injected))
@@ -668,19 +671,38 @@ func topLevelCall(item schemas.ResponsesMessage) bool {
 }
 
 // executeInjectedCalls runs the calls in parallel and returns their results in call
-// order, which is the order providers expect tool results in.
-func executeInjectedCalls(calls []schemas.ChatAssistantMessageToolCall, exec func(schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage) []*schemas.ChatMessage {
-	results := make([]*schemas.ChatMessage, len(calls))
-	var wg sync.WaitGroup
-	for i, call := range calls {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results[i] = exec(call)
-		}()
+// order, which is the order providers expect tool results in. At most
+// toolfanout.MaxConcurrentCalls ordinary calls run at once; a call that runs a code
+// mode tool never waits for a slot. A call still queued when ctx is done is answered
+// with a cancelled tool result, so every call keeps its result. Time is O(N) beyond
+// the calls; space is the N results.
+func executeInjectedCalls(ctx context.Context, set *injectedToolSet, calls []schemas.ChatAssistantMessageToolCall, exec func(schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage) []*schemas.ChatMessage {
+	return toolfanout.Run(ctx, calls, set.runsCodeMode, exec, cancelledToolResult)
+}
+
+// runsCodeMode reports whether call runs a code mode tool: the MCP tool it is
+// executed as when the set maps it to one, else its own name.
+func (s *injectedToolSet) runsCodeMode(call schemas.ChatAssistantMessageToolCall) bool {
+	if call.Function.Name == nil {
+		return false
 	}
-	wg.Wait()
-	return results
+	if s != nil {
+		if target, ok := s.targets[*call.Function.Name]; ok {
+			return mcp.IsCodeModeTool(target.toolName)
+		}
+	}
+	return mcp.IsCodeModeTool(*call.Function.Name)
+}
+
+// cancelledToolResult answers a tool call that was not run because its request
+// ended while the call waited for a slot.
+func cancelledToolResult(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+	message := "tool call cancelled: the request ended before it ran"
+	return &schemas.ChatMessage{
+		Role:            schemas.ChatMessageRoleTool,
+		Content:         &schemas.ChatMessageContent{ContentStr: &message},
+		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: call.ID, IsError: new(true)},
+	}
 }
 
 func isFunctionCall(item schemas.ResponsesMessage) bool {
@@ -945,7 +967,7 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 	switch req.RequestType {
 	case schemas.ChatCompletionRequest:
 		original := req.BifrostRequest.ChatRequest
-		resp, bifrostErr := runInjectedChatLoop(original, set, func(turn *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+		resp, bifrostErr := runInjectedChatLoop(ctx, original, set, func(turn *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 			return bifrost.dispatchChat(ctx, provider, config, key, turn, original)
 		}, exec)
 		if bifrostErr != nil {
@@ -954,7 +976,7 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 		return &schemas.BifrostResponse{ChatResponse: resp}, nil
 	case schemas.ResponsesRequest:
 		original := req.BifrostRequest.ResponsesRequest
-		resp, bifrostErr := runInjectedResponsesLoop(original, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		resp, bifrostErr := runInjectedResponsesLoop(ctx, original, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 			return bifrost.dispatchResponses(ctx, provider, config, key, turn, original)
 		}, exec)
 		if bifrostErr != nil {

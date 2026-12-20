@@ -92,8 +92,11 @@ type Operation struct {
 	Security    []SecurityRequirement // op-level requirements; meaningful when HasSecurity
 	HasSecurity bool                  // op declared its own security (even if empty)
 	Servers     []string              // op/path-level server override
-	Unsupported string                // non-empty: reason the operation cannot become a tool
-	Extensions  map[string]any        // the operation object's x-* keys, as decoded
+	// ServersUnresolved: the op/path-level servers are relative and could not be resolved, so
+	// only an explicit base URL can serve the operation; it never falls back to a parent server.
+	ServersUnresolved bool
+	Unsupported       string         // non-empty: reason the operation cannot become a tool
+	Extensions        map[string]any // the operation object's x-* keys, as decoded
 }
 
 // Parameter is one path/query/header/cookie/querystring parameter.

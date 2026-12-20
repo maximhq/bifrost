@@ -278,6 +278,8 @@ graph TD
     style Collect fill:#E8F5E9,stroke:#1B5E20,stroke-width:2.5px,color:#1A1A1A
 ```
 
+At most **16** ordinary tool calls of one iteration run at the same time. When the model asks for 16 ordinary calls or fewer they all start together; past 16, the rest wait and start in order as earlier calls finish, so nothing is rejected and only latency grows. Code Mode tools (`executeToolCode`, `listToolFiles`, `readToolFile`, `getToolDocs`) never wait and do not count toward the 16, and neither do the tool calls a Code Mode script makes. Results always come back in the order of the calls. If the request is cancelled while calls are still waiting, those calls are not run and each is answered with an error tool result, so every call keeps its result. The same bound applies to the tools a provider injects (`injected_tools`).
+
 ### Mixed Auto/Non-Auto Tools
 
 When a response contains both auto-executable and non-auto-executable tools:
@@ -426,6 +428,8 @@ Iteration N:
         ↓
   Collect results → Feed to next iteration
 ```
+
+At most 16 ordinary calls run at once per iteration; further calls wait for a free slot. Code Mode tools never wait.
 
 **Non-auto-executable tools** return immediately:
 ```

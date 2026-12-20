@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	yaml "go.yaml.in/yaml/v3"
 )
@@ -149,7 +150,7 @@ func parseV3(tree map[string]any, version Version, res *resolver, doc *Document,
 	if version.HasSelf() {
 		doc.Self = strings.TrimSpace(asString(tree["$self"]))
 	}
-	doc.Servers = parseServers(tree["servers"], doc, opts)
+	doc.Servers = parseServers(tree["servers"], doc, opts, false, "the document").servers
 
 	components := asMap(tree["components"])
 	for _, name := range sortedKeys(asMap(components["securitySchemes"])) {
@@ -177,7 +178,7 @@ func parseV3(tree map[string]any, version Version, res *resolver, doc *Document,
 		}
 		item := asMap(itemRaw)
 		pathParams, pathParamErr := parseParametersV3(asSlice(item["parameters"]), res)
-		pathServers := parseServers(item["servers"], doc, opts)
+		pathServers := parseServers(item["servers"], doc, opts, true, "path "+p)
 		methods := methodsV3
 		if version.HasQueryMethod() {
 			methods = append(append([]string(nil), methodsV3...), "query")
@@ -199,7 +200,15 @@ func parseV3(tree map[string]any, version Version, res *resolver, doc *Document,
 	return nil
 }
 
-func buildOperationV3(method, path string, op map[string]any, pathParams []Parameter, pathParamErr error, pathServers []string, version Version, res *resolver, doc *Document, opts ParseOptions) Operation {
+// buildOperationV3 builds one operation of a path item. Its servers come from
+// the operation's own servers list when it declares one, else from the path
+// item's, else they are left empty for the document's servers or base URL: a
+// scope that declares servers decides them, so the operation is never sent to a
+// parent server in their place. A declared scope with no usable entry makes the
+// operation Unsupported (no tool); one with only unresolved relative entries
+// sets ServersUnresolved, which only an explicit base URL serves. Parameters and
+// the request body are parsed after, and their failures also set Unsupported.
+func buildOperationV3(method, path string, op map[string]any, pathParams []Parameter, pathParamErr error, pathServers serverScope, version Version, res *resolver, doc *Document, opts ParseOptions) Operation {
 	operation := Operation{
 		ID:          strings.TrimSpace(asString(op["operationId"])),
 		Method:      method,
@@ -210,10 +219,11 @@ func buildOperationV3(method, path string, op map[string]any, pathParams []Param
 		Tags:        asStringSlice(op["tags"]),
 		Extensions:  operationExtensions(op),
 	}
-	if servers := parseServers(op["servers"], doc, opts); len(servers) > 0 {
-		operation.Servers = servers
-	} else if len(pathServers) > 0 {
-		operation.Servers = pathServers
+	// An operation (or its path item) that declares servers is sent only to
+	// them: when none of them can be used the operation gets no tool rather
+	// than reaching a parent server, which may be a different endpoint.
+	if !parseServers(op["servers"], doc, opts, true, "operation "+method+" "+path).apply(&operation, "operation") {
+		pathServers.apply(&operation, "path")
 	}
 	if _, has := op["security"]; has {
 		operation.HasSecurity = true
@@ -507,38 +517,187 @@ func mergeParameters(pathParams, opParams []Parameter) []Parameter {
 	return append(out, opParams...)
 }
 
+// maxServerURLBytes bounds a server URL after its variables are expanded and
+// it is resolved: 8 KiB. A longer server is not used.
+const maxServerURLBytes = 8 << 10
+
+// maxWarningURLBytes is the most a warning about an unusable server takes: 200 bytes.
+const maxWarningURLBytes = 200
+
 // parseServers expands server variables and resolves relative URLs against
-// $self, then the spec URL. Unresolvable relative entries are kept (so the
-// preview can show them) with a warning; ResolveBaseURL insists on an override.
-func parseServers(raw any, doc *Document, opts ParseOptions) []string {
-	var out []string
+// $self, then the spec URL. A server longer than maxServerURLBytes is left out
+// with a warning (serverWarning) that names where, the scope the list belongs to,
+// and never quotes the URL. At document scope an
+// unresolvable relative entry is kept (so the preview can show it) with a
+// warning, and ResolveBaseURL insists on an override. At operation or path scope
+// (overrides true) such an entry, a blank one and one without a url are left out
+// with a warning: those servers are what the operation would be sent to, and it
+// cannot be sent to them. unusable reports that the list declared at least one
+// entry and none was kept, so the caller refuses the operation instead of falling
+// back to a parent server.
+func parseServers(raw any, doc *Document, opts ParseOptions, overrides bool, where string) serverScope {
+	var scope serverScope
+	list := asSlice(raw)
 	seen := map[string]bool{}
-	for _, item := range asSlice(raw) {
+	for _, item := range list {
 		srv := asMap(item)
 		u := strings.TrimSpace(asString(srv["url"]))
 		if u == "" {
+			if overrides {
+				doc.Warnings = append(doc.Warnings, serverWarning(where, "has no url and is not used"))
+			}
 			continue
 		}
-		for _, name := range sortedKeys(asMap(srv["variables"])) {
-			v := asMap(asMap(srv["variables"])[name])
-			def := asString(v["default"])
-			if def == "" {
-				if enum := asStringSlice(v["enum"]); len(enum) > 0 {
-					def = enum[0]
-				}
+		expanded, ok := expandServerVariables(u, asMap(srv["variables"]))
+		if ok {
+			expanded = resolveRelativeURL(expanded, doc.Self, opts.SpecURL)
+			ok = len(expanded) <= maxServerURLBytes
+		}
+		if !ok {
+			doc.Warnings = append(doc.Warnings, serverWarning(where, fmt.Sprintf("is longer than %d bytes once expanded and is not used", maxServerURLBytes)))
+			continue
+		}
+		if !isAbsoluteHTTPURL(expanded) {
+			if overrides {
+				doc.Warnings = append(doc.Warnings, serverWarning(where, "is relative and could not be resolved; only an explicit openapi_config.base_url serves its operations"))
+				scope.unresolved = true
+				continue
 			}
-			u = strings.ReplaceAll(u, "{"+name+"}", def)
+			doc.Warnings = append(doc.Warnings, serverWarning(where, "is relative and could not be resolved; set openapi_config.base_url"))
 		}
-		u = resolveRelativeURL(u, doc.Self, opts.SpecURL)
-		if !isAbsoluteHTTPURL(u) {
-			doc.Warnings = append(doc.Warnings, fmt.Sprintf("server url %q is relative and could not be resolved; set openapi_config.base_url", u))
-		}
-		if !seen[u] {
-			seen[u] = true
-			out = append(out, u)
+		if !seen[expanded] {
+			seen[expanded] = true
+			scope.servers = append(scope.servers, expanded)
 		}
 	}
-	return out
+	scope.unusable = len(list) > 0 && len(scope.servers) == 0 && !scope.unresolved
+	return scope
+}
+
+// serverScope is what one servers list resolved to: the usable servers, and
+// when there are none although entries were declared, whether that is because
+// they are relative and unresolved (an explicit base URL can still serve the
+// operation) or because none can be used at all.
+type serverScope struct {
+	servers    []string
+	unresolved bool // only unresolved relative entries were declared
+	unusable   bool // entries were declared and none can be used, even with an explicit base URL
+}
+
+// apply sets operation's servers from the scope and reports whether the scope
+// decided them (it declared entries); an undecided scope leaves them to the parent.
+func (scope serverScope) apply(operation *Operation, level string) bool {
+	switch {
+	case len(scope.servers) > 0:
+		operation.Servers = scope.servers
+	case scope.unresolved:
+		operation.ServersUnresolved = true
+	case scope.unusable:
+		operation.Unsupported = "none of the " + level + "'s servers can be used"
+	default:
+		return false
+	}
+	return true
+}
+
+// expandServerVariables replaces each {name} token of the template with its
+// variable's default (or its first enum value when there is no default), in
+// one pass over the template: inserted text is never scanned again, so a
+// default that itself holds {other} stays literal. A token that names no
+// variable is kept as written. Each variable is resolved once, however often
+// it appears. ok is false when the result would pass maxServerURLBytes; the
+// literal text before a token and the token's value are each checked against
+// the remaining room before they are written, so nothing past the bound is
+// ever built, and the work is O(len(template) + maxServerURLBytes).
+func expandServerVariables(template string, variables map[string]any) (string, bool) {
+	if len(variables) == 0 || !strings.Contains(template, "{") {
+		return template, len(template) <= maxServerURLBytes
+	}
+	var b strings.Builder
+	var resolved map[string]string
+	write := func(part string) bool {
+		if b.Len()+len(part) > maxServerURLBytes {
+			return false
+		}
+		b.WriteString(part)
+		return true
+	}
+	rest := template
+	for rest != "" {
+		open := strings.IndexByte(rest, '{')
+		if open < 0 {
+			break
+		}
+		closing := strings.IndexByte(rest[open:], '}')
+		if closing < 0 {
+			break
+		}
+		closing += open
+		name := rest[open+1 : closing]
+		v, declared := variables[name]
+		if !declared {
+			if !write(rest[:closing+1]) {
+				return "", false
+			}
+			rest = rest[closing+1:]
+			continue
+		}
+		value, done := resolved[name]
+		if !done {
+			if resolved == nil {
+				// Sized by the tokens the template holds, not by every declared variable.
+				resolved = make(map[string]string, min(len(variables), strings.Count(rest, "{")))
+			}
+			value = serverVariableValue(asMap(v))
+			resolved[name] = value
+		}
+		if !write(rest[:open]) || !write(value) {
+			return "", false
+		}
+		rest = rest[closing+1:]
+	}
+	if !write(rest) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// serverVariableValue returns a server variable's default, or its first
+// non-empty enum value when it declares no default, without copying the enum.
+func serverVariableValue(v map[string]any) string {
+	if def := asString(v["default"]); def != "" {
+		return def
+	}
+	for _, item := range asSlice(v["enum"]) {
+		if value := asString(item); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// serverWarning is the warning about an unusable server of scope ("the document",
+// "path <p>" or "operation <METHOD> <p>"): a fixed text naming the scope and the
+// reason, at most maxWarningURLBytes. It quotes no part of the server URL, whose
+// userinfo, query or fragment can hold a credential, and which the warning would
+// carry into the synthesis, the preview and the logs.
+func serverWarning(scope, reason string) string {
+	room := maxWarningURLBytes - len("a server of  ") - len(reason)
+	if len(scope) > room {
+		scope = cutOnRune(scope, max(room-3, 0)) + "..."
+	}
+	return "a server of " + scope + " " + reason
+}
+
+// cutOnRune returns at most limit bytes of s, ending on a rune boundary.
+func cutOnRune(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
 }
 
 func resolveRelativeURL(u, self, specURL string) string {
