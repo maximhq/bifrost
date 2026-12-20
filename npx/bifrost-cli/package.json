@@ -1,6 +1,6 @@
 {
     "name": "@maximhq/bifrost-cli",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "description": "Bifrost CLI - Use any harness + any models through Bifrost gateway with full observability and governance",
     "keywords": [
         "ai",
@@ -26,6 +26,12 @@
     },
     "bin": {
         "bifrost": "bin.js"
+    },
+    "files": [
+        "bin.js"
+    ],
+    "scripts": {
+        "test": "node --test test/bin.test.js"
     },
     "type": "module",
     "dependencies": {}
