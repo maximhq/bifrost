@@ -1,12 +1,15 @@
 package gemini
 
 import (
+	"math"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 // IsInteractionsPassthroughPath reports whether a Gemini passthrough path targets the
@@ -616,18 +619,125 @@ func (o *InteractionsStreamObserver) Finalize(resp *schemas.BifrostPassthroughRe
 
 // ---- :predictLongRunning (Veo video generation) ----
 
+// extractGeminiVeoUsage reports the video seconds a Veo request asks for: its duration
+// (parameters.durationSeconds, else schemas.DefaultVideoDuration) once per requested video
+// (veoParameters). Duration and count are multiplied in int64 with an overflow check; a
+// product past int's range counts veoMaxVideosPerRequest videos when that fits, never fewer.
 func extractGeminiVeoUsage(reqBody []byte) *schemas.BifrostPassthroughUsage {
 	// Default matches the native Gemini/Vertex path (schemas.DefaultVideoDuration).
-	secs := 8
-	if d, err := strconv.Atoi(schemas.DefaultVideoDuration); err == nil {
+	var secs int64 = 8
+	if d, err := strconv.ParseInt(schemas.DefaultVideoDuration, 10, 64); err == nil {
 		secs = d
 	}
 	if len(reqBody) > 0 {
-		if d := providerUtils.GetJSONField(reqBody, "parameters.durationSeconds"); d.Exists() && d.Int() > 0 {
-			secs = int(d.Int())
+		duration, n := veoParameters(reqBody)
+		if duration > 0 {
+			secs = duration
+		}
+		// Every requested video is generated and billed, so the duration counts once per video.
+		// The passthrough sees the request, not the finished operation, so this is the requested
+		// quantity, as the Imagen path reports its requested sampleCount.
+		switch {
+		case n <= 1:
+		case n <= math.MaxInt64/secs && secs*n <= math.MaxInt:
+			secs *= n
+		case secs <= math.MaxInt/veoMaxVideosPerRequest:
+			secs *= veoMaxVideosPerRequest
 		}
 	}
-	return &schemas.BifrostPassthroughUsage{VideoSeconds: &secs}
+	if secs > math.MaxInt {
+		// Only on a 32-bit build: a duration past int's range is no real request, so
+		// the default duration is reported.
+		secs = 8
+	}
+	out := int(secs)
+	return &schemas.BifrostPassthroughUsage{VideoSeconds: &out}
+}
+
+// veoMaxVideosPerRequest is the most videos one Veo request can generate (sampleCount 1 to 4).
+const veoMaxVideosPerRequest = 4
+
+// veoParameters reads a Veo request's duration (parameters.durationSeconds, 0 when absent or
+// not positive) and how many videos it asks for: the larger of parameters.sampleCount (the
+// Vertex name) and parameters.numberOfVideos (the Gemini API name), else 1.
+//
+// The upstream reads parameters as a protobuf Value, where a JSON number is a double, so a count
+// is read as a number: any positive whole value is that many videos however it is written (4,
+// 4.0, 4e0), and so is a string of digits, bounded to the provider's range (a value above
+// veoMaxVideosPerRequest counts veoMaxVideosPerRequest). A plain integer is parsed from its
+// digits, without a float and without allocating. JSON null means the count is not set and
+// counts as absent. A count that is present but cannot be read as a positive whole number (zero,
+// negative, a fraction, another string, a value past int64) counts veoMaxVideosPerRequest, so an
+// unreadable count is never the cheapest answer: usage is read after the upstream accepted the
+// request, so it cannot be refused here.
+//
+// JSON parsers disagree on a duplicated key (gjson keeps the first, protobuf JSON the last), so
+// every "parameters" object and every duplicate of a key in it is read, each bounded first, and
+// the largest is used: the recorded usage is never below what the upstream used.
+func veoParameters(reqBody []byte) (duration, count int64) {
+	var sampleCount, numberOfVideos int64
+	// A string view of the body, not a copy: the results are read here and never retained.
+	gjson.Parse(unsafe.String(unsafe.SliceData(reqBody), len(reqBody))).ForEach(func(key, params gjson.Result) bool {
+		if key.Str != "parameters" || !params.IsObject() {
+			return true
+		}
+		params.ForEach(func(k, v gjson.Result) bool {
+			switch k.Str {
+			case "durationSeconds":
+				duration = max(duration, v.Int())
+			case "sampleCount":
+				sampleCount = max(sampleCount, veoCount(v))
+			case "numberOfVideos":
+				numberOfVideos = max(numberOfVideos, veoCount(v))
+			}
+			return true
+		})
+		return true
+	})
+	if n := max(sampleCount, numberOfVideos); n > 0 {
+		return duration, n
+	}
+	return duration, 1
+}
+
+// veoCount is the number of videos one count value asks for (see veoParameters): the value when
+// it is a positive whole number or a string of digits, at most veoMaxVideosPerRequest; 0 for
+// null (not set); else veoMaxVideosPerRequest.
+func veoCount(v gjson.Result) int64 {
+	switch v.Type {
+	case gjson.Null:
+		return 0
+	case gjson.Number:
+		if n, ok := digitsToInt64(v.Raw); ok {
+			return min(n, veoMaxVideosPerRequest)
+		}
+		// 2^63 is exactly representable, so a value below it converts without overflow.
+		if v.Num >= 1 && v.Num < math.MaxInt64 && v.Num == math.Trunc(v.Num) {
+			return min(int64(v.Num), veoMaxVideosPerRequest)
+		}
+	case gjson.String:
+		if n, ok := digitsToInt64(v.Str); ok {
+			return min(n, veoMaxVideosPerRequest)
+		}
+	}
+	return veoMaxVideosPerRequest
+}
+
+// digitsToInt64 parses s when it is only ASCII digits, positive and within int64.
+func digitsToInt64(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
 }
 
 // ---- :predict dispatch (Vertex/Gemini prediction endpoint) ----

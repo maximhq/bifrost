@@ -395007,6 +395007,1105 @@
       ]
     },
     {
+      "name": "599. ElevenLabs voice ids stay one path segment (elevenlabs voice segment)",
+      "description": "The ElevenLabs speech URL is built from the caller's voice id (/v1/text-to-speech/<voice>, /stream and /with-timestamps). A voice carrying path separators, dot segments, a query, a fragment, percent signs or control characters could leave the text-to-speech path while the xi-api-key header is still attached, so the shared speech URL builder in core/providers/elevenlabs refuses any voice that is not one path segment with a 400 before ElevenLabs is called. 599.1 to 599.4 are refused on /v1/audio/speech unary and with stream_format sse (no provider call is made, so they are free); 599.5 pins that an ordinary voice id still speaks. The /elevenlabs/v1/text-to-speech/{voice_id} drop-in route takes the voice from one path segment that the router has already split, so it is not repeated here.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 599.1 elevenlabs eleven_v4_turbo /v1/audio/speech a voice with ../ segments is refused before ElevenLabs is called (elevenlabs voice segment)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"599.1 a voice with dot segments is a 400 invalid_request_error\", function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error.type, 'error.type: ' + pm.response.text().slice(0, 300)).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error.message, 'error.message: ' + pm.response.text().slice(0, 300)).to.include(\"voice\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_v4_turbo\",\n  \"input\": \"Hello from the harness.\",\n  \"voice\": \"../../v1/user\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 599.2 elevenlabs eleven_v4_turbo /v1/audio/speech stream_format sse with a voice holding a slash is refused (elevenlabs voice segment)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"599.2 a streamed voice with a slash is a 400 invalid_request_error\", function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error.type, 'error.type: ' + pm.response.text().slice(0, 300)).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error.message, 'error.message: ' + pm.response.text().slice(0, 300)).to.include(\"voice\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_v4_turbo\",\n  \"input\": \"Hello from the harness.\",\n  \"voice\": \"21m00Tcm4TlvDq8ikWAM/../../../v1/voices\",\n  \"stream_format\": \"sse\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 599.3 elevenlabs eleven_v4_turbo /v1/audio/speech a voice carrying a query is refused (elevenlabs voice segment)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"599.3 a voice with a query is a 400 invalid_request_error\", function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error.type, 'error.type: ' + pm.response.text().slice(0, 300)).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error.message, 'error.message: ' + pm.response.text().slice(0, 300)).to.include(\"voice\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_v4_turbo\",\n  \"input\": \"Hello from the harness.\",\n  \"voice\": \"21m00Tcm4TlvDq8ikWAM?output_format=pcm_44100\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 599.4 elevenlabs eleven_v4_turbo /v1/audio/speech a percent-encoded voice is refused (elevenlabs voice segment)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"599.4 a percent-encoded voice is a 400 invalid_request_error\", function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error.type, 'error.type: ' + pm.response.text().slice(0, 300)).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error.message, 'error.message: ' + pm.response.text().slice(0, 300)).to.include(\"voice\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_v4_turbo\",\n  \"input\": \"Hello from the harness.\",\n  \"voice\": \"..%2F..%2Fv1%2Fuser\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "599.5 elevenlabs eleven_v4_turbo /v1/audio/speech an ordinary voice id still speaks (elevenlabs voice segment)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('599.5 an ordinary voice returns audio', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('content-type') || '', 'content-type').to.include('audio/');",
+                  "  pm.expect(pm.response.stream.length, 'empty audio').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_v4_turbo\",\n  \"input\": \"Hi.\",\n  \"voice\": \"21m00Tcm4TlvDq8ikWAM\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "600. Azure SSML whose voices are billed under different models is refused (azure ssml mixed tiers)",
+      "description": "Azure AI Speech bills a document's characters under the model its voice names (a standard neural voice, an HD voice such as :DragonHDLatestNeural, a MAI voice). Bifrost read only the first <voice> of caller SSML and attributed every character to it, so an expensive voice after a cheap one was billed at the cheap rate. Each voice is now resolved to the model it is billed under and a document mixing models is refused with 400 before Azure is dialed; routing still follows the first voice. 600.1 and 600.2 pin the refusal on /v1/audio/speech and on the native /azure/tts/cognitiveservices/v1 route; 600.3 pins that a document whose voices share one model still synthesizes.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 600.1 azure speech-neural alias /v1/audio/speech SSML with a standard and an HD voice is refused (azure ssml mixed tiers)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.1 a document mixing billing models is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal names the voices: ' + pm.response.text().slice(0, 300)).to.include('voice');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/speech-neural\",\n  \"input\": \"<speak version=\\\"1.0\\\" xmlns=\\\"http://www.w3.org/2001/10/synthesis\\\" xml:lang=\\\"en-US\\\"><voice name=\\\"en-US-AvaNeural\\\">Harness mixed voice probe.</voice><voice name=\\\"en-US-Andrew:DragonHDLatestNeural\\\">Harness mixed voice probe.</voice></speak>\",\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 600.2 azure neural and DragonHDLatestNeural voices /azure/tts/cognitiveservices/v1 SSML with a standard and an HD voice is refused (azure ssml mixed tiers)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.2 a document mixing billing models is a 400 on the native route', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/ssml+xml"
+              },
+              {
+                "key": "X-Microsoft-OutputFormat",
+                "value": "audio-24khz-48kbitrate-mono-mp3"
+              },
+              {
+                "key": "Ocp-Apim-Subscription-Key",
+                "value": "sk-bf-test-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"en-US\"><voice name=\"en-US-AvaMultilingualNeural\">Harness mixed voice probe.</voice><voice name=\"en-US-Ava:DragonHDLatestNeural\">Harness mixed voice probe.</voice></speak>"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure/tts/cognitiveservices/v1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "tts",
+                "cognitiveservices",
+                "v1"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "600.3 azure DragonHDLatestNeural voices /azure/tts/cognitiveservices/v1 two HD voices in one document still synthesize (azure ssml mixed tiers)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.3 voices of one billing model synthesize together', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  pm.expect(pm.response.stream.slice(0, 4).toString(), 'not a RIFF body').to.equal('RIFF');",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-original-model'), 'model taken from the voices').to.equal('DragonHDLatestNeural');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/ssml+xml"
+              },
+              {
+                "key": "X-Microsoft-OutputFormat",
+                "value": "riff-24khz-16bit-mono-pcm"
+              },
+              {
+                "key": "Ocp-Apim-Subscription-Key",
+                "value": "sk-bf-test-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"en-US\"><voice name=\"en-US-Ava:DragonHDLatestNeural\">Harness mixed voice probe.</voice><voice name=\"en-US-Andrew:DragonHDLatestNeural\">Harness mixed voice probe.</voice></speak>"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure/tts/cognitiveservices/v1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "tts",
+                "cognitiveservices",
+                "v1"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "601. Veo passthrough is billed for every requested video (veo sample count)",
+      "description": "A Veo :predictLongRunning request sent through /genai_passthrough is billed at request time from its parameters (core/providers/gemini/passthrough_usage.go extractGeminiVeoUsage). Only parameters.durationSeconds was read, so a request for several videos (parameters.sampleCount, or numberOfVideos) was billed as one. The billed seconds are now durationSeconds times the requested count. Each provider sends one request for one video and one for two, and the second must cost exactly twice the first. These start paid video generations; the passthrough never sees the finished operation, so the requested count is what is billed.",
+      "item": [
+        {
+          "name": "601.1 gemini veo-3.1-lite-generate-preview passthrough :predictLongRunning with sampleCount 1 is billed for one video (veo sample count)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('one video: the job started', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 300)).to.equal(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"601.1: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"601.1: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      pm.test(\"601.1 one video is billed\", function () { pm.expect(j.status, 'the request succeeded, so its log row is a success: ' + JSON.stringify({ status: j.status, cost: j.cost })).to.equal('success'); pm.expect(j.cost || 0, JSON.stringify({ cost: j.cost, status: j.status, model: j.model })).to.be.above(0); });",
+                  "      pm.collectionVariables.set(\"veoSampleCost_gemini\", String(j.cost || 0));",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"601.1: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"instances\": [\n    {\n      \"prompt\": \"A calm harness test pattern.\"\n    }\n  ],\n  \"parameters\": {\n    \"durationSeconds\": 4,\n    \"sampleCount\": 1\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1beta/models/veo-3.1-lite-generate-preview:predictLongRunning",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1beta",
+                "models",
+                "veo-3.1-lite-generate-preview:predictLongRunning"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "601.2 gemini veo-3.1-lite-generate-preview passthrough :predictLongRunning with sampleCount 2 is billed for two videos (veo sample count)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('two videos: the job started', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 300)).to.equal(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"601.2: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"601.2: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      var one = Number(pm.collectionVariables.get(\"veoSampleCost_gemini\") || 0);",
+                  "      pm.test(\"601.2 two videos cost twice one video\", function () { pm.expect(j.status, 'the request succeeded, so its log row is a success: ' + JSON.stringify({ status: j.status, cost: j.cost })).to.equal('success'); pm.expect(one, 'the one-video cost from the previous case').to.be.above(0); pm.expect(Math.abs((j.cost || 0) - 2 * one), JSON.stringify({ cost: j.cost, one: one })).to.be.below(1e-9); });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"601.2: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"instances\": [\n    {\n      \"prompt\": \"A calm harness test pattern.\"\n    }\n  ],\n  \"parameters\": {\n    \"durationSeconds\": 4,\n    \"sampleCount\": 2\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1beta/models/veo-3.1-lite-generate-preview:predictLongRunning",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1beta",
+                "models",
+                "veo-3.1-lite-generate-preview:predictLongRunning"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "601.3 vertex veo-3.0-fast-generate-001 passthrough :predictLongRunning with sampleCount 1 is billed for one video (veo sample count)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('one video: the job started', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 300)).to.equal(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"601.3: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"601.3: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      pm.test(\"601.3 one video is billed\", function () { pm.expect(j.status, 'the request succeeded, so its log row is a success: ' + JSON.stringify({ status: j.status, cost: j.cost })).to.equal('success'); pm.expect(j.cost || 0, JSON.stringify({ cost: j.cost, status: j.status, model: j.model })).to.be.above(0); });",
+                  "      pm.collectionVariables.set(\"veoSampleCost_vertex\", String(j.cost || 0));",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"601.3: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"instances\": [\n    {\n      \"prompt\": \"A calm harness test pattern.\"\n    }\n  ],\n  \"parameters\": {\n    \"durationSeconds\": 4,\n    \"sampleCount\": 1\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/{{vertexLocation}}/publishers/google/models/veo-3.0-fast-generate-001:predictLongRunning",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "{{vertexLocation}}",
+                "publishers",
+                "google",
+                "models",
+                "veo-3.0-fast-generate-001:predictLongRunning"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "601.4 vertex veo-3.0-fast-generate-001 passthrough :predictLongRunning with sampleCount 2 is billed for two videos (veo sample count)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('two videos: the job started', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 300)).to.equal(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"601.4: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"601.4: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      var one = Number(pm.collectionVariables.get(\"veoSampleCost_vertex\") || 0);",
+                  "      pm.test(\"601.4 two videos cost twice one video\", function () { pm.expect(j.status, 'the request succeeded, so its log row is a success: ' + JSON.stringify({ status: j.status, cost: j.cost })).to.equal('success'); pm.expect(one, 'the one-video cost from the previous case').to.be.above(0); pm.expect(Math.abs((j.cost || 0) - 2 * one), JSON.stringify({ cost: j.cost, one: one })).to.be.below(1e-9); });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"601.4: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"instances\": [\n    {\n      \"prompt\": \"A calm harness test pattern.\"\n    }\n  ],\n  \"parameters\": {\n    \"durationSeconds\": 4,\n    \"sampleCount\": 2\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/{{vertexLocation}}/publishers/google/models/veo-3.0-fast-generate-001:predictLongRunning",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "{{vertexLocation}}",
+                "publishers",
+                "google",
+                "models",
+                "veo-3.0-fast-generate-001:predictLongRunning"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "602. ElevenLabs sound effects are billed per generated second (elevenlabs sound seconds)",
+      "description": "ElevenLabs sound effects (eleven_text_to_sound_*) are priced per generated second. The speech usage reported the requested duration as whole seconds (SpeechUsage.AudioSeconds, rounded) and the model catalog never read it for speech responses (framework/modelcatalog/datasheet/cost.go passed only tokens and characters), so a sound effect was not billed for its seconds. The catalog now prices speech and speech stream responses by their audio seconds, using the exact duration (SpeechUsage.AudioSecondsExact) when it is set. 602.1 pins that a 1.5 second effect is billed; 602.2 that a 3 second effect costs exactly twice as much, which a rounded duration (2 then 3 seconds) does not give.",
+      "item": [
+        {
+          "name": "602.1 elevenlabs eleven_text_to_sound_v2 /v1/audio/speech a 1.5 second sound effect is billed per generated second (elevenlabs sound seconds)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"602.1 the sound effect is generated\", function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 300)).to.equal(200); pm.expect(pm.response.stream.length, 'empty audio').to.be.above(0); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"602.1: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"602.1: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      pm.test(\"602.1 the generated seconds are billed\", function () { pm.expect(j.status, 'the request succeeded, so its log row is a success: ' + JSON.stringify({ status: j.status, cost: j.cost })).to.equal('success'); pm.expect(j.cost || 0, JSON.stringify({ cost: j.cost, model: j.model, object: j.object })).to.be.above(0); });",
+                  "      pm.collectionVariables.set('soundSecondsCost', String(j.cost || 0));",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"602.1: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_text_to_sound_v2\",\n  \"input\": \"A short soft chime.\",\n  \"duration_seconds\": 1.5\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "602.2 elevenlabs eleven_text_to_sound_v2 /v1/audio/speech a 3 second sound effect is billed per generated second (elevenlabs sound seconds)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"602.2 the sound effect is generated\", function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 300)).to.equal(200); pm.expect(pm.response.stream.length, 'empty audio').to.be.above(0); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"602.2: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"602.2: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      var short = Number(pm.collectionVariables.get('soundSecondsCost') || 0);",
+                  "      pm.test(\"602.2 twice the seconds cost twice as much, to the fraction of a second\", function () { pm.expect(j.status, 'the request succeeded, so its log row is a success: ' + JSON.stringify({ status: j.status, cost: j.cost })).to.equal('success'); pm.expect(short, 'the 1.5 second cost from the previous case').to.be.above(0); pm.expect(Math.abs((j.cost || 0) - 2 * short), JSON.stringify({ cost: j.cost, short: short })).to.be.below(1e-9); });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"602.2: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_text_to_sound_v2\",\n  \"input\": \"A short soft chime.\",\n  \"duration_seconds\": 3\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "603. BytePlus multi-item embedding failure still bills the items that were embedded (byteplus partial embedding usage)",
+      "description": "BytePlus embeds each input item as its own call to Ark's /embeddings/multimodal (core/providers/byteplus/embedding.go). When one item failed, the request failed with the first error and the usage every other call reported was dropped, so tokens Ark charged for were never billed. The usage of every call that reported it (a call that returned no vector included) is now summed onto the returned error's extra_fields.billed_usage, which governance and the log row read. 603.1 sends one valid text item and one image item Ark refuses; the request fails and its log row carries the cost of the text item.",
+      "item": [
+        {
+          "name": "[EXPECT-4XX] 603.1 byteplus skylark-embedding-vision-251215 /v1/embeddings one valid item and one refused image item bills the valid item (byteplus partial embedding usage)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('603.1 the refused item fails the request with a 4xx', function () { pm.expect(pm.response.code, 'got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.be.within(400, 499); });",
+                  "pm.test('603.1 the error carries the usage of the embedded item', function () { var j = pm.response.json(); var b = (j.extra_fields || {}).billed_usage || {}; pm.expect(b.prompt_tokens || 0, 'billed_usage: ' + JSON.stringify(j.extra_fields || {}).slice(0, 300)).to.be.above(0); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test(\"603.1: x-bifrost-request-id echoed\", function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test(\"603.1: the log lookup answers 200 or 404\", function () { pm.expect.fail('log lookup failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && (j.status === 'success' || j.status === 'error')) {",
+                  "      pm.test('603.1 the failed row is billed for the embedded item', function () { pm.expect(j.status, JSON.stringify({ cost: j.cost, status: j.status, model: j.model })).to.equal('error'); pm.expect(j.cost || 0, JSON.stringify({ cost: j.cost, status: j.status, model: j.model })).to.be.above(0); });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test(\"603.1: log row settled\", function () { pm.expect.fail('log ' + reqId + ' never settled: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"byteplus/skylark-embedding-vision-251215\",\n  \"input\": [\n    [\n      {\n        \"type\": \"text\",\n        \"text\": \"a small red square\"\n      }\n    ],\n    [\n      {\n        \"type\": \"image\",\n        \"image\": {\n          \"data\": \"data:image/png;base64,AAAA\"\n        }\n      }\n    ]\n  ],\n  \"dimensions\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/embeddings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "embeddings"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "604. Azure SSML that cannot be read to its end or names no voice is refused (azure ssml unreadable)",
+      "description": "Azure AI Speech bills a document's characters under the model of the voices it names, and Bifrost prices caller SSML from the voices it reads. A document the XML decoder stops on before its end (an encoding declaration other than UTF-8, or a construct it rejects such as an undefined entity) was priced from what had been read so far, and a document with no voice was priced at the requested model. Both are now refused with 400 before Azure is dialed. 604.1 to 604.3 pin the unreadable document on /v1/audio/speech (unary and SSE) and on the native /azure/tts/cognitiveservices/v1 route; 604.4 pins a rejected construct after a standard voice; 604.5 and 604.6 pin the document with no voice on both routes.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 604.1 azure speech-neural alias /v1/audio/speech SSML declaring a non-UTF-8 encoding (azure ssml unreadable)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('604.1 SSML declaring a non-UTF-8 encoding is a 400 before Azure is dialed', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal says why: ' + pm.response.text().slice(0, 300)).to.include('the SSML document could not be read');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/speech-neural\",\n  \"input\": \"<?xml version=\\\"1.0\\\" encoding=\\\"ISO-8859-1\\\"?><speak version=\\\"1.0\\\" xmlns=\\\"http://www.w3.org/2001/10/synthesis\\\" xml:lang=\\\"en-US\\\"><voice name=\\\"en-US-Andrew:DragonHDLatestNeural\\\">Harness unreadable SSML probe.</voice></speak>\",\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 604.2 azure speech-neural alias /v1/audio/speech SSE stream of SSML declaring a non-UTF-8 encoding (azure ssml unreadable)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('604.2 SSE stream of SSML declaring a non-UTF-8 encoding is a 400 before Azure is dialed', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal says why: ' + pm.response.text().slice(0, 300)).to.include('the SSML document could not be read');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/speech-neural\",\n  \"input\": \"<?xml version=\\\"1.0\\\" encoding=\\\"ISO-8859-1\\\"?><speak version=\\\"1.0\\\" xmlns=\\\"http://www.w3.org/2001/10/synthesis\\\" xml:lang=\\\"en-US\\\"><voice name=\\\"en-US-Andrew:DragonHDLatestNeural\\\">Harness unreadable SSML probe.</voice></speak>\",\n  \"response_format\": \"mp3\",\n  \"stream_format\": \"sse\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 604.3 azure DragonHDLatestNeural voice /azure/tts/cognitiveservices/v1 SSML declaring a non-UTF-8 encoding (azure ssml unreadable)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('604.3 SSML declaring a non-UTF-8 encoding is a 400 on the native route', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal says why: ' + pm.response.text().slice(0, 300)).to.include('the SSML document could not be read');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/ssml+xml"
+              },
+              {
+                "key": "X-Microsoft-OutputFormat",
+                "value": "audio-24khz-48kbitrate-mono-mp3"
+              },
+              {
+                "key": "Ocp-Apim-Subscription-Key",
+                "value": "sk-bf-test-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"en-US\"><voice name=\"en-US-Andrew:DragonHDLatestNeural\">Harness unreadable SSML probe.</voice></speak>"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure/tts/cognitiveservices/v1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "tts",
+                "cognitiveservices",
+                "v1"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 604.4 azure neural and DragonHDLatestNeural voices /azure/tts/cognitiveservices/v1 SSML with an undefined entity after a standard voice (azure ssml unreadable)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('604.4 SSML with an undefined entity after a standard voice is a 400 on the native route', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal says why: ' + pm.response.text().slice(0, 300)).to.include('the SSML document could not be read');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/ssml+xml"
+              },
+              {
+                "key": "X-Microsoft-OutputFormat",
+                "value": "audio-24khz-48kbitrate-mono-mp3"
+              },
+              {
+                "key": "Ocp-Apim-Subscription-Key",
+                "value": "sk-bf-test-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"en-US\"><voice name=\"en-US-AvaMultilingualNeural\">Harness&nbsp;probe.</voice><voice name=\"en-US-Ava:DragonHDLatestNeural\">Harness unreadable SSML probe.</voice></speak>"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure/tts/cognitiveservices/v1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "tts",
+                "cognitiveservices",
+                "v1"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 604.5 azure speech-neural alias /v1/audio/speech SSML with no voice (azure ssml unreadable)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('604.5 SSML with no voice is a 400 before Azure is dialed', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal says why: ' + pm.response.text().slice(0, 300)).to.include('the SSML document names no voice');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/speech-neural\",\n  \"input\": \"<speak version=\\\"1.0\\\" xmlns=\\\"http://www.w3.org/2001/10/synthesis\\\" xml:lang=\\\"en-US\\\">Harness SSML probe with no voice.</speak>\",\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 604.6 azure neural default model /azure/tts/cognitiveservices/v1 SSML with no voice (azure ssml unreadable)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('604.6 SSML with no voice is a 400 on the native route', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'the refusal says why: ' + pm.response.text().slice(0, 300)).to.include('the SSML document names no voice');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/ssml+xml"
+              },
+              {
+                "key": "X-Microsoft-OutputFormat",
+                "value": "audio-24khz-48kbitrate-mono-mp3"
+              },
+              {
+                "key": "Ocp-Apim-Subscription-Key",
+                "value": "sk-bf-test-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"en-US\">Harness SSML probe with no voice.</speak>"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure/tts/cognitiveservices/v1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "tts",
+                "cognitiveservices",
+                "v1"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "605. Streamed request error body that cannot be bounded is replaced by a fixed message (provider error fixture)",
       "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs and an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, as for folder 154, and run with providerErrorFixture=1; every case is skipped otherwise. A streamed request's error body is read with a bound: at most 512 KiB of decoded bytes, each read ended by the stream idle timeout, and only gzip, deflate, br and zstd are decoded. A body the gateway cannot read within that bound is replaced by a fixed message, so the client gets the upstream status and that message, never the upstream bytes. The fixture model upstream-error-encoding answers 502 with an error body declared as Content-Encoding: compress; 605.1 pins the streamed chat answer.",
       "item": [

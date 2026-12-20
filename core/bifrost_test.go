@@ -13243,3 +13243,68 @@ func TestExecuteRequestWithRetries_StreamErrorEventRetryNamesTheUpstreamRequest(
 		t.Errorf("warnings = %q, want one drop_block warning ending in %q", logger.warns, want)
 	}
 }
+
+// billedUsageRecorder is an LLM plugin that records every error its PostLLMHook
+// receives.
+type billedUsageRecorder struct {
+	fakeRoutingPlugin
+	mu   sync.Mutex
+	errs []*schemas.BifrostError
+}
+
+// PostLLMHook records the error, if any, and passes both values on.
+func (p *billedUsageRecorder) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if bifrostErr != nil {
+		p.mu.Lock()
+		p.errs = append(p.errs, bifrostErr)
+		p.mu.Unlock()
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestEmbeddingRequestPartialFailureBillsTheEmbeddedItemsOnce: a multi-item
+// BytePlus embedding whose second item fails returns an error carrying the usage
+// the other upstream calls reported, and the post-hooks (where governance and
+// logging charge it) receive that billed usage exactly once.
+func TestEmbeddingRequestPartialFailureBillsTheEmbeddedItemsOnce(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch gjson.GetBytes(body, "input.0.text").String() {
+		case "second":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"code":"InternalServiceError","message":"boom"}}`)
+		default:
+			_, _ = io.WriteString(w, `{"id":"e1","model":"skylark-embedding-vision-250615","object":"list","data":{"embedding":[0.1,0.2],"object":"embedding"},"usage":{"prompt_tokens":4,"total_tokens":4,"prompt_tokens_details":{"text_tokens":4,"image_tokens":0}}}`)
+		}
+	}))
+	defer upstream.Close()
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.BytePlus, 1, 10, upstream.URL)
+	account.mu.Lock()
+	account.configs[schemas.BytePlus].NetworkConfig.AllowPrivateNetwork = true
+	account.configs[schemas.BytePlus].NetworkConfig.MaxRetries = 0
+	account.mu.Unlock()
+	account.SetKeysForProvider(schemas.BytePlus, []schemas.Key{{ID: "byteplus-key", Name: "byteplus", Value: *schemas.NewSecretVar("ark-test"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	recorder := &billedUsageRecorder{fakeRoutingPlugin: fakeRoutingPlugin{name: "billed-usage-recorder"}}
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder}})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+
+	item := func(text string) schemas.EmbeddingInputItem {
+		return schemas.EmbeddingInputItem{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr(text)}}}
+	}
+	_, bifrostErr := client.EmbeddingRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostEmbeddingRequest{
+		Provider: schemas.BytePlus, Model: "skylark-embedding-vision-250615", Input: []schemas.EmbeddingInputItem{item("first"), item("second"), item("third")},
+	})
+	require.NotNil(t, bifrostErr, "a failed item fails the request")
+	require.NotNil(t, bifrostErr.ExtraFields.BilledUsage, "the caller's error carries the billed usage")
+	require.Equal(t, 8, bifrostErr.ExtraFields.BilledUsage.PromptTokens)
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	require.Len(t, recorder.errs, 1, "the post-hooks ran once for the failed request")
+	require.NotNil(t, recorder.errs[0].ExtraFields.BilledUsage)
+	require.Equal(t, 8, recorder.errs[0].ExtraFields.BilledUsage.PromptTokens, "the post-hooks receive the billed usage of the two embedded items")
+}

@@ -1012,10 +1012,12 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 	case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
 		input.usage = speechUsageToBifrostUsage(result.SpeechResponse.Usage)
 		input.audioTextInputChars = result.SpeechResponse.Usage.InputChars
+		input.audioSeconds = speechAudioSeconds(result.SpeechResponse.Usage)
 
 	case result.SpeechStreamResponse != nil && result.SpeechStreamResponse.Usage != nil:
 		input.usage = speechUsageToBifrostUsage(result.SpeechStreamResponse.Usage)
 		input.audioTextInputChars = result.SpeechStreamResponse.Usage.InputChars
+		input.audioSeconds = speechAudioSeconds(result.SpeechStreamResponse.Usage)
 
 	case result.TranscriptionResponse != nil && result.TranscriptionResponse.Usage != nil:
 		input.usage, input.audioSeconds, input.audioTokenDetails = extractTranscriptionUsage(result.TranscriptionResponse.Usage)
@@ -1707,6 +1709,20 @@ func newInputOutputCostWithDetails(inputCost, outputCost float64, inputDetails *
 		OutputCostDetails: outputDetails,
 		TotalCost:         total,
 	}
+}
+
+// speechAudioSeconds is the generated audio a speech response reports, for
+// per-second output pricing: the exact seconds when the provider set them, else
+// the whole seconds, nil when it reported none.
+func speechAudioSeconds(u *schemas.SpeechUsage) *float64 {
+	if u.AudioSecondsExact != nil && *u.AudioSecondsExact > 0 {
+		return u.AudioSecondsExact
+	}
+	if u.AudioSeconds > 0 {
+		seconds := float64(u.AudioSeconds)
+		return &seconds
+	}
+	return nil
 }
 
 // computeSpeechCost handles speech (TTS) requests.

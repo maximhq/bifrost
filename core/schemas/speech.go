@@ -174,6 +174,9 @@ type SpeechUsage struct {
 	// duration-based audio models (e.g. ElevenLabs sound effects) so per-second
 	// pricing can be applied; zero for token/character-billed TTS.
 	AudioSeconds int `json:"audio_seconds,omitempty"`
+	// AudioSecondsExact is the same duration unrounded, set when the provider
+	// reports a fractional length; per-second pricing reads it when present.
+	AudioSecondsExact *float64 `json:"audio_seconds_exact,omitempty"`
 	// Cost is the per-category cost breakdown, populated when pricing is available.
 	Cost *BifrostCost `json:"cost,omitempty"`
 }

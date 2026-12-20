@@ -358,8 +358,9 @@ resp, err := client.SpeechRequest(schemas.NewBifrostContext(ctx, schemas.NoDeadl
 ## Response
 
 Returns binary audio (same delivery as text-to-speech). When `duration_seconds` is
-provided, the response usage carries `audio_seconds` (the requested duration) for
-observability and future duration-based pricing.
+provided, the response usage carries `audio_seconds` (the requested duration in
+whole seconds, rounded) and `audio_seconds_exact` (the same duration unrounded, for
+example `1.49`). Per-second pricing uses `audio_seconds_exact`.
 
 ## Notes
 
@@ -377,14 +378,12 @@ dollar cost is only computed when the model catalog has a pricing entry for it:
 - The default pricing datasheet (`getbifrost.ai/datasheet`) does **not** currently
   include `eleven_text_to_sound_v2`, so without extra configuration the request is
   recorded with `cost = 0`.
-- To bill it today, add a **pricing override** for the model (works with any
-  config store, e.g. SQLite — no Postgres required). The speech cost path
-  currently bills on input characters, so an override that sets
-  `input_cost_per_character` takes effect immediately, e.g.
-  `{"input_cost_per_character":0.00018}`.
-- `output_cost_per_second` is the field that will reflect ElevenLabs' real
-  per-second pricing, but it only takes effect once the `audio_seconds` wiring
-  lands; until then it is recorded but not applied.
+- To bill it, add a **pricing override** for the model (works with any config
+  store, e.g. SQLite; no Postgres required) that sets `output_cost_per_second`,
+  e.g. `{"output_cost_per_second":0.01}`. A request with `duration_seconds` is
+  charged for its exact seconds (1.49 seconds at $0.01 per second costs $0.0149).
+- A request without `duration_seconds` reports no seconds, so only a character
+  price (`input_cost_per_character`) applies to it.
 
 ---
 
@@ -590,7 +589,7 @@ Character-level timing when `timestamps_granularity: "character"`:
 
 <Accordion title="Voice ID Required">
 **Severity**: High
-**Behavior**: Voice ID must be provided for TTS requests
+**Behavior**: Voice ID must be provided for TTS requests: a request without a voice is refused with `400` on every path. On the default text to speech path the voice must also be a single voice ID: an empty one, one containing `/`, `\`, `?`, `#`, `%` or a control character, or one made only of dots, is refused with `400` before anything is sent. When a custom path or a complete URL replaces the default path, this check is skipped and the request is sent as configured
 **Impact**: Request fails without voice configuration
 **Code**: `elevenlabs.go:198-208`
 </Accordion>

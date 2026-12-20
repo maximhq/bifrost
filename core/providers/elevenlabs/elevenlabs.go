@@ -209,20 +209,11 @@ func (provider *ElevenlabsProvider) Speech(ctx *schemas.BifrostContext, key sche
 		return provider.soundGeneration(ctx, key, request)
 	}
 
-	// Create request
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	// Set any extra headers from network config
-	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-
 	withTimestampsRequest := request.Params != nil && request.Params.WithTimestamps != nil && *request.Params.WithTimestamps
 
-	var endpoint string
+	var endpoint, voice string
 	if request.Params != nil && request.Params.VoiceConfig != nil && request.Params.VoiceConfig.Voice != nil {
-		voice := *request.Params.VoiceConfig.Voice
+		voice = *request.Params.VoiceConfig.Voice
 		// Determine if timestamps are requested
 		if withTimestampsRequest {
 			endpoint = "/v1/text-to-speech/" + voice + "/with-timestamps"
@@ -232,8 +223,20 @@ func (provider *ElevenlabsProvider) Speech(ctx *schemas.BifrostContext, key sche
 	} else {
 		return nil, providerUtils.NewBifrostBadRequestError("voice parameter is required")
 	}
+	requestURL, err := provider.buildBaseSpeechRequestURL(ctx, endpoint, &voice, schemas.SpeechRequest, request)
+	if err != nil {
+		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
+	}
 
-	requestURL := provider.buildBaseSpeechRequestURL(ctx, endpoint, schemas.SpeechRequest, request)
+	// Create request
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	// Set any extra headers from network config
+	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+
 	req.SetRequestURI(requestURL)
 
 	req.Header.SetMethod(http.MethodPost)
@@ -379,6 +382,17 @@ func (provider *ElevenlabsProvider) SpeechStream(ctx *schemas.BifrostContext, po
 		return nil, bifrostErr
 	}
 
+	// The request is checked and its URL built before any pooled object is acquired,
+	// so a refused request leaves nothing to release.
+	if request.Params == nil || request.Params.VoiceConfig == nil || request.Params.VoiceConfig.Voice == nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostBadRequestError("voice parameter is required"), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse)
+	}
+	voice := *request.Params.VoiceConfig.Voice
+	requestURL, urlErr := provider.buildBaseSpeechRequestURL(ctx, "/v1/text-to-speech/"+voice+"/stream", &voice, schemas.SpeechStreamRequest, request)
+	if urlErr != nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostBadRequestError(urlErr.Error()), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse)
+	}
+
 	// Create HTTP request for streaming
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -388,11 +402,7 @@ func (provider *ElevenlabsProvider) SpeechStream(ctx *schemas.BifrostContext, po
 	// Set any extra headers from network config
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 
-	if request.Params == nil || request.Params.VoiceConfig == nil || request.Params.VoiceConfig.Voice == nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostBadRequestError("voice parameter is required"), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse)
-	}
-
-	req.SetRequestURI(provider.buildBaseSpeechRequestURL(ctx, "/v1/text-to-speech/"+*request.Params.VoiceConfig.Voice+"/stream", schemas.SpeechStreamRequest, request))
+	req.SetRequestURI(requestURL)
 
 	req.Header.SetMethod(http.MethodPost)
 	req.Header.SetContentType("application/json")
@@ -881,10 +891,50 @@ func (provider *ElevenlabsProvider) VideoRemix(_ *schemas.BifrostContext, _ sche
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.VideoRemixRequest, provider.GetProviderKey())
 }
 
+// checkVoicePathSegment refuses a voice id that is not exactly one URL path
+// segment: one holding a slash, a backslash, a query or fragment marker, a
+// percent sign (an escape the URL would decode), a control character, or made
+// only of dots ("." and ".." name the current or parent path). Any other id,
+// non-ASCII included, is left to url.URL to percent-encode once. O(len(voice)),
+// no allocation on success.
+func checkVoicePathSegment(voice string) error {
+	if voice == "" {
+		return errors.New("voice parameter is required")
+	}
+	onlyDots := true
+	for i := 0; i < len(voice); i++ {
+		c := voice[i]
+		switch {
+		case c == '/' || c == '\\' || c == '?' || c == '#' || c == '%':
+			return errors.New("voice must be a single voice id: it cannot contain '/', '\\', '?', '#' or '%'")
+		case c < 0x20 || c == 0x7f:
+			return errors.New("voice must be a single voice id: it cannot contain control characters")
+		}
+		if c != '.' {
+			onlyDots = false
+		}
+	}
+	if onlyDots {
+		return errors.New("voice must be a single voice id, not a relative path")
+	}
+	return nil
+}
+
 // buildSpeechRequestURL constructs the full request URL using the provider's configuration for speech.
-func (provider *ElevenlabsProvider) buildBaseSpeechRequestURL(ctx *schemas.BifrostContext, defaultPath string, requestType schemas.RequestType, request *schemas.BifrostSpeechRequest) string {
+//
+// voice points at the voice id defaultPath interpolates, and is nil for a path
+// that holds no voice (sound generation). A voice, an empty one included, is
+// checked (checkVoicePathSegment) only when defaultPath is the path used: a
+// complete custom URL or a custom path replaces it, so the voice never reaches the
+// URL and any id is accepted.
+func (provider *ElevenlabsProvider) buildBaseSpeechRequestURL(ctx *schemas.BifrostContext, defaultPath string, voice *string, requestType schemas.RequestType, request *schemas.BifrostSpeechRequest) (string, error) {
 	baseURL := provider.networkConfig.BaseURL
 	requestPath, isCompleteURL := providerUtils.GetRequestPath(ctx, defaultPath, provider.customProviderConfig, requestType)
+	if voice != nil && !isCompleteURL && requestPath == defaultPath {
+		if err := checkVoicePathSegment(*voice); err != nil {
+			return "", err
+		}
+	}
 
 	var finalURL string
 	if isCompleteURL {
@@ -902,7 +952,7 @@ func (provider *ElevenlabsProvider) buildBaseSpeechRequestURL(ctx *schemas.Bifro
 	// Parse the final URL to add query parameters
 	u, parseErr := url.Parse(finalURL)
 	if parseErr != nil {
-		return finalURL
+		return finalURL, nil
 	}
 
 	q := u.Query()
@@ -927,7 +977,7 @@ func (provider *ElevenlabsProvider) buildBaseSpeechRequestURL(ctx *schemas.Bifro
 	}
 
 	u.RawQuery = q.Encode()
-	return u.String()
+	return u.String(), nil
 }
 
 // BatchCreate is not supported by Elevenlabs provider.
