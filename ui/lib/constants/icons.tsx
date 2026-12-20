@@ -1027,6 +1027,35 @@ export const ProviderIcons = {
 			</svg>
 		);
 	},
+	thegrid: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+
+		return (
+			<svg
+				width={resolvedSize}
+				height={resolvedSize}
+				viewBox="0 0 180 180"
+				fill="none"
+				xmlns="http://www.w3.org/2000/svg"
+				className={className}
+			>
+				<title>The Grid AI</title>
+				<rect width="180" height="180" fill="#0A0D0F" />
+				<path d="M14.3779 7.54004L50.0018 38.7114V56.5236H14.3779V7.54004Z" fill="#F0F3F5" />
+				<path d="M14.3779 172.302L50.0018 141.13V123.318H14.3779V172.302Z" fill="#F0F3F5" />
+				<path d="M165.782 7.54004L130.158 38.7114V56.5236H165.782V7.54004Z" fill="#F0F3F5" />
+				<path d="M165.782 172.302L130.158 141.13V123.318H165.782V172.302Z" fill="#F0F3F5" />
+				<path d="M63.3643 7.54004L81.1762 38.7115V56.5236H63.3643V7.54004Z" fill="#F0F3F5" />
+				<path d="M63.3643 172.302L81.1762 141.13V123.318H63.3643V172.302Z" fill="#F0F3F5" />
+				<path d="M116.798 7.54004L98.9859 38.7115V56.5236H116.798V7.54004Z" fill="#F0F3F5" />
+				<path d="M116.798 172.302L98.9859 141.13V123.318H116.798V172.302Z" fill="#F0F3F5" />
+				<path d="M14.3779 58.7482L50.0018 76.5603V103.279L14.3779 121.091V108.823V78.6101V58.7482Z" fill="#F0F3F5" />
+				<path d="M63.3643 58.7481L81.1762 76.5603V103.279L63.3643 121.091V108.823V78.61V58.7481Z" fill="#F0F3F5" />
+				<path d="M116.798 58.7481L98.9859 76.5603V103.279L116.798 121.091V108.823V78.61V58.7481Z" fill="#F0F3F5" />
+				<path d="M165.782 58.7482L130.158 76.5603V103.279L165.782 121.091V108.823V78.6101V58.7482Z" fill="#F0F3F5" />
+			</svg>
+		);
+	},
 	databricks: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 

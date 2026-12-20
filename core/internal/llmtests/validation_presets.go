@@ -544,6 +544,15 @@ func ModifyExpectationsForProvider(expectations ResponseExpectations, provider s
 		expectations.ShouldHaveModel = false      // Parasail does not return model field
 		expectations.ShouldHaveLatency = true
 
+	case schemas.TheGrid:
+		// The Grid AI returns usage, a created timestamp and a model field. The
+		// model names the supplier model that served the request, not the
+		// instrument that was asked for, and it can differ between calls.
+		expectations.ShouldHaveUsageStats = true
+		expectations.ShouldHaveTimestamps = true
+		expectations.ShouldHaveModel = true
+		expectations.ShouldHaveLatency = true
+
 	case schemas.Elevenlabs:
 		// Elevenlabs is primarily audio — usage/timestamps may not apply to all calls
 		expectations.ShouldHaveUsageStats = false

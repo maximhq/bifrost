@@ -45,6 +45,7 @@ ModelProvider:
     - kimchi
     - soniox
     - coreweave_forge
+    - thegrid
 
 Fallback:
   type: object

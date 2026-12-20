@@ -1,0 +1,179 @@
+---
+title: "The Grid AI"
+description: "The Grid AI API conversion guide - OpenAI-compatible format, market instruments, native Responses API, streaming, and tool calling"
+icon: "t"
+---
+
+## Overview
+
+[The Grid AI](https://thegrid.ai) is a spot market for AI inference with an **OpenAI-compatible API**. Instead of picking a fixed model, a caller picks a market instrument, and each request is filled by whichever supplier is competitive at the time. Bifrost delegates to the OpenAI implementation with standard parameter handling. Key characteristics:
+- **Market instruments, not fixed models** - a model id names an instrument: a task family (`text`, `code`, `agent`) and a quality tier (`standard`, `prime`, `max`), or a lab-pinned market such as `claude-opus-latest`
+- **Full streaming support** - Server-Sent Events with usage tracking
+- **Tool calling** - Function definitions and tool choice in the OpenAI schema
+- **Native Responses API** - `/v1/responses` is served upstream, so Bifrost calls it directly instead of converting to Chat Completions
+
+<Note>
+**The `model` field of a response names the model that served the request**, not the instrument that was requested, and it can change from one call to the next. A request for `text-prime` may be answered by one supplier model now and by another later. This is expected, not a bug.
+</Note>
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌): Text Completions, Embeddings, Image Generation, Speech, Transcriptions, Files, and Batch return `UnsupportedOperationError`. The Grid AI does not serve `/v1/completions` or `/v1/embeddings`.
+</Note>
+
+### Instruments
+
+`/v1/models` is the source of truth for instruments and needs no API key. Each entry reports the instrument's context length, input modalities, limits and pricing.
+
+| Family | Instruments |
+|--------|-------------|
+| Text | `text-standard`, `text-prime`, `text-max` |
+| Code | `code-standard`, `code-prime`, `code-max` |
+| Agent | `agent-standard`, `agent-prime`, `agent-max` |
+| Lab-pinned | for example `claude-opus-latest`, `kimi-latest`, `glm-latest` |
+
+Instruments are market-backed, so the list can change without a Bifrost release. Image input depends on the instrument: check `architecture.input_modalities` on its `/v1/models` entry.
+
+## Setup & Configuration
+
+Bifrost calls `https://api.thegrid.ai` by default and sends the API key as a bearer token. Bifrost appends the `/v1/...` paths itself.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **The Grid AI** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **The Grid AI**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.THEGRID_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific instrument allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "thegrid": {
+      "keys": [
+        {
+          "name": "thegrid-key-1",
+          "value": "env.THEGRID_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.TheGrid:
+    return []schemas.Key{{
+        Name:   "thegrid-key-1",
+        Value:  *schemas.NewSecretVar("env.THEGRID_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+The Grid AI supports the standard OpenAI chat completion parameters. For the full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "thegrid/text-prime",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+The Grid AI supports all standard OpenAI message types, tools, responses, and streaming formats. For details on message handling, tool conversion, responses, and streaming, refer to [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+---
+
+# 2. Responses API
+
+Unlike providers that convert Responses requests to Chat Completions, The Grid AI serves `/v1/responses` natively, so Bifrost forwards the request to that endpoint, streamed or not:
+
+```
+BifrostResponsesRequest
+  → HandleOpenAIResponsesRequest → /v1/responses
+```
+
+---
+
+# 3. List Models
+
+Lists the instruments from The Grid AI's `/v1/models`, prefixed with `thegrid/`.
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Text Completions | Not offered by The Grid AI API |
+| Embeddings | Not offered by The Grid AI API |
+| Image Generation | Not offered by The Grid AI API |
+| Speech/TTS | Not offered by The Grid AI API |
+| Transcription/STT | Not offered by The Grid AI API |
+| Batch Operations | Not offered by The Grid AI API |
+| File Management | Not offered by The Grid AI API |
+
+---
+
+## Caveats
+
+<Accordion title="Responses name the serving model, not the instrument">
+**Severity**: Low
+**Behavior**: `model` in a response reports the supplier model that filled the request (for example `deepseek/deepseek-v4.1-flash-1017`), not the requested instrument (`text-prime`), and it can differ between calls
+**Impact**: Logging, cost attribution and dashboards keyed on the response's model name will not match the instrument that was requested
+**Reason**: Instruments are market-backed and each request is routed on its own
+</Accordion>
+
+<Accordion title="Parameters every supplier must accept">
+**Severity**: Low
+**Behavior**: A parameter value that not every supplier of an instrument accepts is rejected with a `400` `invalid_request_error`; for example `n` greater than 1
+**Impact**: Requests that rely on such values fail instead of being served by one supplier
+**Reason**: Any supplier behind the instrument may receive the request
+</Accordion>
+
+<Accordion title="Pricing">
+**Severity**: Low
+**Behavior**: Costs are computed from Bifrost's model catalog
+**Impact**: An instrument without a catalog price is not costed
+**Fix**: Add the instrument's price as a [pricing override](/providers/custom-pricing)
+</Accordion>

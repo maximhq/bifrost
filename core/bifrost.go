@@ -65,6 +65,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/sarvam"
 	"github.com/maximhq/bifrost/core/providers/sgl"
 	"github.com/maximhq/bifrost/core/providers/soniox"
+	"github.com/maximhq/bifrost/core/providers/thegrid"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
@@ -5440,6 +5441,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return kimchi.NewKimchiProvider(config, bifrost.logger)
 	case schemas.CoreWeaveForge:
 		return coreweaveforge.NewCoreWeaveForgeProvider(config, bifrost.logger)
+	case schemas.TheGrid:
+		return thegrid.NewTheGridProvider(config, bifrost.logger)
 	case schemas.Cloudflare:
 		return cloudflare.NewCloudflareProvider(config, bifrost.logger)
 	case schemas.Gemini:

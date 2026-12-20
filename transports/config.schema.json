@@ -1033,6 +1033,9 @@
         "parasail": {
           "$ref": "#/$defs/provider"
         },
+        "thegrid": {
+          "$ref": "#/$defs/provider"
+        },
         "perplexity": {
           "$ref": "#/$defs/provider"
         },
