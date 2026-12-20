@@ -45,7 +45,7 @@ func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 			umErr = fmt.Errorf("invalid JSON in stream response")
 		}
 		if skipMalformed {
-			getLogger().Warn("Failed to parse stream response: %v", umErr)
+			logSkippedStreamFrame(umErr, responseBody)
 			return rawRequest, rawResponse, nil
 		}
 		return rawRequest, rawResponse, NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr)
@@ -57,7 +57,7 @@ func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 			rawRequest = compactRawJSON(requestBody)
 		}
 		if skipMalformed {
-			getLogger().Warn("Failed to parse stream response: %v", err)
+			logSkippedStreamFrame(err, responseBody)
 			return rawRequest, rawResponse, nil
 		}
 		return rawRequest, rawResponse, NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
@@ -72,13 +72,18 @@ func contentArrayStreamResponseHandler(responseBody []byte, response *schemas.Bi
 				cause = bifrostErr.Error.Message
 			}
 		}
-		getLogger().Warn("Failed to parse stream response: %v", cause)
+		logSkippedStreamFrame(cause, responseBody)
 		if response != nil {
 			*response = schemas.BifrostChatResponse{}
 		}
 		return rawRequest, rawResponse, nil
 	}
 	return rawRequest, rawResponse, bifrostErr
+}
+
+func logSkippedStreamFrame(cause interface{}, responseBody []byte) {
+	getLogger().Warn("Failed to parse stream response: %v", cause)
+	getLogger().Debug("Skipped stream response chunk: %s", string(responseBody))
 }
 
 func normalizeContentArrayStreamContent(body []byte) ([]byte, error) {

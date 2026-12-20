@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strings"
 	"testing"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -188,6 +189,42 @@ func TestLenientContentArrayStreamResponseHandler(t *testing.T) {
 		}
 		if len(resp.Choices) != 0 {
 			t.Fatalf("expected empty choices for thinking-after-text frame, got %+v", resp.Choices)
+		}
+	})
+
+	t.Run("concatenates content and reasoning across malformed frame sequence", func(t *testing.T) {
+		frames := [][]byte{
+			[]byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"step 1"}]},{"type":"text","text":"ALFA"}]}}]}`),
+			[]byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":123}]}}]}`),
+			[]byte(`{"choices":[{"index":0,"delta":{"content":" BETA"}}]}`),
+		}
+
+		var content, reasoning strings.Builder
+		for i, frame := range frames {
+			var resp schemas.BifrostChatResponse
+			_, _, bifrostErr := LenientContentArrayStreamResponseHandler(frame, &resp, nil, false, false)
+			if bifrostErr != nil {
+				t.Fatalf("frame %d unexpected error: %v", i, bifrostErr)
+			}
+			for _, choice := range resp.Choices {
+				if choice.ChatStreamResponseChoice == nil || choice.ChatStreamResponseChoice.Delta == nil {
+					continue
+				}
+				delta := choice.ChatStreamResponseChoice.Delta
+				if delta.Content != nil {
+					content.WriteString(*delta.Content)
+				}
+				if delta.Reasoning != nil {
+					reasoning.WriteString(*delta.Reasoning)
+				}
+			}
+		}
+
+		if got := content.String(); got != "ALFA BETA" {
+			t.Fatalf("expected concatenated delta.content %q, got %q", "ALFA BETA", got)
+		}
+		if got := reasoning.String(); got != "step 1" {
+			t.Fatalf("expected concatenated delta.reasoning %q, got %q", "step 1", got)
 		}
 	})
 }
