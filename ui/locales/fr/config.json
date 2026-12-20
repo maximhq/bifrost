@@ -1823,6 +1823,33 @@
 			"blockChar_other": "{{price}} $ pour {{count}} caractères",
 			"withMinimum": "{{pricing}}, min. {{min}}",
 			"reportedCost": "coût signalé"
+		},
+		"sessions": {
+			"title": "Identifiants de relais",
+			"description": "La connexion ou les valeurs d'en-tête propres à chaque utilisateur et clé virtuelle pour les relais par utilisateur, ainsi que les connexions encore en attente.",
+			"viewCredentials": "Identifiants",
+			"searchPlaceholder": "Rechercher un relais, un utilisateur ou une clé virtuelle...",
+			"loadFailed": "Échec du chargement des identifiants de relais : {{message}}",
+			"empty": "Aucun identifiant de relais pour l'instant. Ils apparaissent lorsqu'un utilisateur ou une clé virtuelle se connecte à un relais par utilisateur ou soumet ses valeurs d'en-tête.",
+			"relay": "Relais",
+			"revoke": "Révoquer",
+			"revokeTitle": "Révoquer cet identifiant de relais ?",
+			"revokeBody": "Bifrost le supprime : le prochain appel via le relais sera invité à se reconnecter ou à soumettre à nouveau ses valeurs.",
+			"revoked": "Identifiant de relais révoqué",
+			"completed": "Connecté. Les appels via le relais envoient désormais le jeton de ce compte.",
+			"callbackFailed": "Échec de la connexion : {{message}}",
+			"previous": "Précédent",
+			"next": "Suivant"
+		},
+		"auth": {
+			"signInTitle": "Se connecter à {{name}}",
+			"signInBody": "Vous serez redirigé vers le fournisseur pour vous connecter. Bifrost envoie ensuite votre propre jeton lors de vos appels via ce relais.",
+			"headersTitle": "Vos valeurs d'en-tête pour {{name}}",
+			"headersBody": "Ce relais a besoin de vos propres valeurs pour ces en-têtes. Elles sont stockées chiffrées et envoyées uniquement lors de vos propres appels via ce relais.",
+			"savedTitle": "Valeurs enregistrées",
+			"savedBody": "Bifrost a enregistré vos valeurs pour {{name}}. Vous pouvez fermer cet onglet et relancer la requête d'origine.",
+			"successBody": "Bifrost a enregistré votre jeton pour {{name}}. Vous pouvez fermer cet onglet et relancer la requête d'origine.",
+			"retryHint": "Appelez à nouveau le relais pour obtenir un nouveau lien."
 		}
 	},
 	"skillsSettings": {

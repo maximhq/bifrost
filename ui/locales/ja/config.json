@@ -1812,6 +1812,33 @@
 			"blockChar_other": "${{price}} / {{count}} 文字",
 			"withMinimum": "{{pricing}}、最小 {{min}}",
 			"reportedCost": "報告されたコスト"
+		},
+		"sessions": {
+			"title": "リレーの認証情報",
+			"description": "ユーザー単位のリレーに対する、各ユーザーと仮想キー固有のサインインまたはヘッダー値、および保留中のサインイン。",
+			"viewCredentials": "認証情報",
+			"searchPlaceholder": "リレー、ユーザー、仮想キーを検索...",
+			"loadFailed": "リレーの認証情報を読み込めませんでした: {{message}}",
+			"empty": "リレーの認証情報はまだありません。ユーザーまたは仮想キーがユーザー単位のリレーにサインインするか、ヘッダー値を送信すると表示されます。",
+			"relay": "リレー",
+			"revoke": "取り消す",
+			"revokeTitle": "このリレーの認証情報を取り消しますか？",
+			"revokeBody": "Bifrost はこれを削除するため、次にリレーを呼び出すとサインインまたは値の再送信を求められます。",
+			"revoked": "リレーの認証情報を取り消しました",
+			"completed": "サインインしました。リレー経由の呼び出しでこのアカウントのトークンが送信されます。",
+			"callbackFailed": "サインインに失敗しました: {{message}}",
+			"previous": "前へ",
+			"next": "次へ"
+		},
+		"auth": {
+			"signInTitle": "{{name}} にサインイン",
+			"signInBody": "サインインのためプロバイダーに移動します。その後、Bifrost はこのリレー経由の呼び出しであなた自身のトークンを送信します。",
+			"headersTitle": "{{name}} のヘッダー値",
+			"headersBody": "このリレーには、これらのヘッダーにあなた自身の値が必要です。値は暗号化して保存され、あなた自身の呼び出しでのみ送信されます。",
+			"savedTitle": "値を保存しました",
+			"savedBody": "Bifrost は {{name}} の値を保存しました。このタブを閉じて、元のリクエストを再試行できます。",
+			"successBody": "Bifrost は {{name}} のトークンを保存しました。このタブを閉じて、元のリクエストを再試行できます。",
+			"retryHint": "新しいリンクを取得するには、もう一度リレーを呼び出してください。"
 		}
 	},
 	"skillsSettings": {

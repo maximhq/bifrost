@@ -1818,6 +1818,33 @@
 			"blockChar_other": "${{price}} / {{count}}자",
 			"withMinimum": "{{pricing}}, 최소 {{min}}",
 			"reportedCost": "보고된 비용"
+		},
+		"sessions": {
+			"title": "릴레이 자격 증명",
+			"description": "사용자별 릴레이에 대한 각 사용자와 가상 키 고유의 로그인 또는 헤더 값, 그리고 아직 대기 중인 로그인.",
+			"viewCredentials": "자격 증명",
+			"searchPlaceholder": "릴레이, 사용자 또는 가상 키 검색...",
+			"loadFailed": "릴레이 자격 증명을 불러오지 못했습니다: {{message}}",
+			"empty": "아직 릴레이 자격 증명이 없습니다. 사용자나 가상 키가 사용자별 릴레이에 로그인하거나 헤더 값을 제출하면 표시됩니다.",
+			"relay": "릴레이",
+			"revoke": "취소",
+			"revokeTitle": "이 릴레이 자격 증명을 취소할까요?",
+			"revokeBody": "Bifrost가 이를 삭제하므로 다음 릴레이 호출 시 다시 로그인하거나 값을 다시 제출하라는 안내를 받습니다.",
+			"revoked": "릴레이 자격 증명이 취소되었습니다",
+			"completed": "로그인했습니다. 이제 릴레이를 통한 호출에 이 계정의 토큰이 전송됩니다.",
+			"callbackFailed": "로그인 실패: {{message}}",
+			"previous": "이전",
+			"next": "다음"
+		},
+		"auth": {
+			"signInTitle": "{{name}}에 로그인",
+			"signInBody": "로그인을 위해 제공자에게 이동합니다. 이후 Bifrost는 이 릴레이를 통한 호출에 사용자 본인의 토큰을 보냅니다.",
+			"headersTitle": "{{name}}의 헤더 값",
+			"headersBody": "이 릴레이에는 이 헤더들에 대한 본인의 값이 필요합니다. 값은 암호화되어 저장되며 본인의 호출에만 전송됩니다.",
+			"savedTitle": "값이 저장되었습니다",
+			"savedBody": "Bifrost가 {{name}}의 값을 저장했습니다. 이 탭을 닫고 원래 요청을 다시 시도할 수 있습니다.",
+			"successBody": "Bifrost가 {{name}}의 토큰을 저장했습니다. 이 탭을 닫고 원래 요청을 다시 시도할 수 있습니다.",
+			"retryHint": "새 링크를 받으려면 릴레이를 다시 호출하세요."
 		}
 	},
 	"skillsSettings": {

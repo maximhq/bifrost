@@ -203,7 +203,7 @@ export default function SessionsTable({
 					<Table>
 						<TableHeader className="bg-muted sticky top-0 z-20">
 							<TableRow>
-								<TableHead>{t("sessions.columns.target")}</TableHead>
+								<TableHead>{t("sessions.columns.mcpServer")}</TableHead>
 								<TableHead>
 									<HeaderWithTooltip label={t("sessions.columns.type")} tooltip={t("sessions.tooltips.type")} />
 								</TableHead>
@@ -248,9 +248,7 @@ export default function SessionsTable({
 							) : (
 								sessions.map((row) => (
 									<TableRow key={`${row.kind}-${row.id}`} className="group">
-										<TableCell className="font-medium">
-											<TargetCell row={row} />
-										</TableCell>
+										<TableCell className="font-medium">{row.mcp_client?.name || row.mcp_client?.client_id || "-"}</TableCell>
 										<TableCell>
 											<TypeBadge authKind={row.auth_kind} />
 										</TableCell>
@@ -357,22 +355,6 @@ function HeaderWithTooltip({ label, tooltip }: { label: string; tooltip: string 
 			</Tooltip>
 		</TooltipProvider>
 	);
-}
-
-// The MCP server or relay a row's credential is held for; a relay is marked so the two read apart.
-function TargetCell({ row }: { row: MCPSessionRow }) {
-	const { t } = useTranslation("mcp");
-	if (row.relay) {
-		return (
-			<div className="flex items-center gap-2" data-testid={`mcp-session-relay-${row.id}`}>
-				<span>{row.relay.name}</span>
-				<Badge variant="outline" className="text-xs font-normal">
-					{t("sessions.relayBadge")}
-				</Badge>
-			</div>
-		);
-	}
-	return <>{row.mcp_client?.name || row.mcp_client?.client_id || "-"}</>;
 }
 
 function BindingCell({ row }: { row: MCPSessionRow }) {

@@ -1826,6 +1826,33 @@
 			"blockChar_other": "${{price}} / {{count}} 字元",
 			"withMinimum": "{{pricing}}，最少 {{min}}",
 			"reportedCost": "回報成本"
+		},
+		"sessions": {
+			"title": "中繼憑證",
+			"description": "每位使用者與虛擬金鑰在逐使用者中繼上的登入或標頭值，以及仍在等待中的登入。",
+			"viewCredentials": "憑證",
+			"searchPlaceholder": "搜尋中繼、使用者或虛擬金鑰...",
+			"loadFailed": "無法載入中繼憑證：{{message}}",
+			"empty": "尚無中繼憑證。當使用者或虛擬金鑰登入逐使用者中繼或提交其標頭值時，憑證會顯示於此。",
+			"relay": "中繼",
+			"revoke": "撤銷",
+			"revokeTitle": "要撤銷此中繼憑證嗎？",
+			"revokeBody": "Bifrost 會刪除它，之後透過此中繼的呼叫將被要求重新登入或重新提交值。",
+			"revoked": "已撤銷中繼憑證",
+			"completed": "已登入。透過此中繼的呼叫現在會傳送此帳號的權杖。",
+			"callbackFailed": "登入失敗：{{message}}",
+			"previous": "上一頁",
+			"next": "下一頁"
+		},
+		"auth": {
+			"signInTitle": "登入 {{name}}",
+			"signInBody": "您將被導向提供者進行登入。之後 Bifrost 會在您透過此中繼的呼叫中傳送您自己的權杖。",
+			"headersTitle": "您在 {{name}} 的標頭值",
+			"headersBody": "此中繼需要您為這些標頭提供自己的值。它們會加密儲存，且只在您自己的呼叫中傳送。",
+			"savedTitle": "已儲存值",
+			"savedBody": "Bifrost 已儲存您在 {{name}} 的值。您可以關閉此分頁並重試原始請求。",
+			"successBody": "Bifrost 已儲存您在 {{name}} 的權杖。您可以關閉此分頁並重試原始請求。",
+			"retryHint": "再次呼叫此中繼以取得新連結。"
 		}
 	},
 	"claudeCode": {

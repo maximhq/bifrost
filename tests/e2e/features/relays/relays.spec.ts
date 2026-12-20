@@ -328,7 +328,7 @@ test.describe("Relays", () => {
     await expect(page.page.getByTestId("relay-oauth-client-replace-warning")).toBeVisible();
   });
 
-  test("a key's own header values for a relay are submitted on the link its 401 names, and listed as a relay session", async ({
+  test("a key's own header values for a relay are submitted on the relay page its 401 names, and listed among relay credentials only", async ({
     page,
     request,
   }) => {
@@ -360,18 +360,24 @@ test.describe("Relays", () => {
     expect(required?.relay_name).toBe(relayName);
     const submit = new URL(required?.submit_url ?? "");
 
-    await page.goto(`${submit.pathname}${submit.search}${submit.hash}`);
-    await expect(page.getByTestId("mcp-auth-relay-name")).toHaveText(relayName);
-    await expect(page.getByText("This relay requires you to supply your own API keys")).toBeVisible();
-    await page.getByTestId("mcp-headers-submit-input-x-user-key").fill("user-key-1");
-    await page.getByTestId("mcp-headers-submit-submit-btn").click();
-    await expect(page.getByRole("heading", { name: "Headers saved" })).toBeVisible();
-    await expect(page.getByText(`Bifrost stored your values for ${relayName}.`)).toBeVisible();
+    expect(submit.pathname).toBe("/workspace/relay-sessions/auth");
 
-    await page.goto("/workspace/mcp-sessions");
-    const relayRows = page.locator('[data-testid^="mcp-session-relay-"]').filter({ hasText: relayName });
+    await page.goto(`${submit.pathname}${submit.search}${submit.hash}`);
+    await expect(page.getByRole("heading", { name: `Your header values for ${relayName}` })).toBeVisible();
+    await page.getByTestId("relay-auth-headers-input-x-user-key").fill("user-key-1");
+    await page.getByTestId("relay-auth-headers-submit-btn").click();
+    await expect(page.getByTestId("relay-auth-headers-saved")).toHaveText(
+      `Bifrost stored your values for ${relayName}. You can close this tab and retry the original request.`,
+    );
+
+    // The credential is on the relay credentials page and not on the MCP sessions page.
+    await page.goto("/workspace/relay-sessions");
+    const relayRows = page.locator('[data-testid^="relay-session-row-"]').filter({ hasText: relayName });
     await expect(relayRows.first()).toBeVisible({ timeout: 10000 });
-    await expect(relayRows.first()).toContainText("Relay");
+    await expect(relayRows.first()).toContainText("Headers");
+    const mcpSessions = await request.get("/api/mcp/sessions?limit=500");
+    expect(mcpSessions.ok(), await mcpSessions.text()).toBeTruthy();
+    expect(JSON.stringify(await mcpSessions.json())).not.toContain(relayName);
   });
 
   // ---------------------------------------------------------------------------------------------

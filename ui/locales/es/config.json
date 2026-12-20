@@ -1117,11 +1117,35 @@
 		"quickStartGuide": "Guía de inicio rápido",
 		"readMore": "Leer más",
 		"items": {
-			"quickStart": ["Configuración del transporte HTTP", "Uso del paquete de Go", "Guía de Docker"],
-			"architecture": ["Visión general del sistema", "Flujo de solicitudes", "Modelo de concurrencia", "Decisiones de diseño"],
-			"usageGuides": ["Configuración de proveedores", "Administración de claves", "Manejo de errores", "Memoria y red"],
-			"contributing": ["Guía de contribución", "Cómo agregar proveedores", "Desarrollo de plugins", "Convenciones de código"],
-			"integrationExamples": ["Integración con OpenAI", "Integración con Anthropic", "Integración con GenAI", "Guías de migración"],
+			"quickStart": [
+				"Configuración del transporte HTTP",
+				"Uso del paquete de Go",
+				"Guía de Docker"
+			],
+			"architecture": [
+				"Visión general del sistema",
+				"Flujo de solicitudes",
+				"Modelo de concurrencia",
+				"Decisiones de diseño"
+			],
+			"usageGuides": [
+				"Configuración de proveedores",
+				"Administración de claves",
+				"Manejo de errores",
+				"Memoria y red"
+			],
+			"contributing": [
+				"Guía de contribución",
+				"Cómo agregar proveedores",
+				"Desarrollo de plugins",
+				"Convenciones de código"
+			],
+			"integrationExamples": [
+				"Integración con OpenAI",
+				"Integración con Anthropic",
+				"Integración con GenAI",
+				"Guías de migración"
+			],
 			"benchmarks": [
 				"Resultados de la prueba de 5K RPS",
 				"Métricas de rendimiento",
@@ -1799,6 +1823,33 @@
 			"blockChar_other": "${{price}} por {{count}} caracteres",
 			"withMinimum": "{{pricing}}, mín. {{min}}",
 			"reportedCost": "coste informado"
+		},
+		"sessions": {
+			"title": "Credenciales de relay",
+			"description": "El inicio de sesión o los valores de encabezado propios de cada usuario y clave virtual para relays por usuario, y los inicios de sesión aún pendientes.",
+			"viewCredentials": "Credenciales",
+			"searchPlaceholder": "Buscar relay, usuario o clave virtual...",
+			"loadFailed": "No se pudieron cargar las credenciales de relay: {{message}}",
+			"empty": "Aún no hay credenciales de relay. Aparecen cuando un usuario o una clave virtual inicia sesión en un relay por usuario o envía sus valores de encabezado.",
+			"relay": "Relay",
+			"revoke": "Revocar",
+			"revokeTitle": "¿Revocar esta credencial de relay?",
+			"revokeBody": "Bifrost la elimina, así que la siguiente llamada a través del relay recibirá la indicación de iniciar sesión o enviar sus valores de nuevo.",
+			"revoked": "Credencial de relay revocada",
+			"completed": "Sesión iniciada. Las llamadas a través del relay ahora envían el token de esta cuenta.",
+			"callbackFailed": "El inicio de sesión falló: {{message}}",
+			"previous": "Anterior",
+			"next": "Siguiente"
+		},
+		"auth": {
+			"signInTitle": "Iniciar sesión en {{name}}",
+			"signInBody": "Se te enviará al proveedor para iniciar sesión. Después, Bifrost envía tu propio token en tus llamadas a través de este relay.",
+			"headersTitle": "Tus valores de encabezado para {{name}}",
+			"headersBody": "Este relay necesita tus propios valores para estos encabezados. Se guardan cifrados y solo se envían en tus propias llamadas a través de él.",
+			"savedTitle": "Valores guardados",
+			"savedBody": "Bifrost guardó tus valores para {{name}}. Puedes cerrar esta pestaña y reintentar la solicitud original.",
+			"successBody": "Bifrost guardó tu token para {{name}}. Puedes cerrar esta pestaña y reintentar la solicitud original.",
+			"retryHint": "Vuelve a llamar al relay para obtener un enlace nuevo."
 		}
 	},
 	"skillsSettings": {

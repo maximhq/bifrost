@@ -1117,12 +1117,41 @@
 		"quickStartGuide": "Guida introduttiva",
 		"readMore": "Leggi di più",
 		"items": {
-			"quickStart": ["Configurazione HTTP Transport", "Utilizzo del pacchetto Go", "Guida Docker"],
-			"architecture": ["Panoramica del sistema", "Flusso delle richieste", "Modello di concorrenza", "Scelte progettuali"],
-			"usageGuides": ["Configurazione provider", "Gestione delle chiavi", "Gestione degli errori", "Memoria e rete"],
-			"contributing": ["Guida ai contributi", "Aggiungere provider", "Sviluppo plugin", "Convenzioni del codice"],
-			"integrationExamples": ["Integrazione OpenAI", "Integrazione Anthropic", "Integrazione GenAI", "Guide alla migrazione"],
-			"benchmarks": ["Risultati test 5K RPS", "Metriche di prestazione", "Ottimizzazione della configurazione", "Confronti hardware"]
+			"quickStart": [
+				"Configurazione HTTP Transport",
+				"Utilizzo del pacchetto Go",
+				"Guida Docker"
+			],
+			"architecture": [
+				"Panoramica del sistema",
+				"Flusso delle richieste",
+				"Modello di concorrenza",
+				"Scelte progettuali"
+			],
+			"usageGuides": [
+				"Configurazione provider",
+				"Gestione delle chiavi",
+				"Gestione degli errori",
+				"Memoria e rete"
+			],
+			"contributing": [
+				"Guida ai contributi",
+				"Aggiungere provider",
+				"Sviluppo plugin",
+				"Convenzioni del codice"
+			],
+			"integrationExamples": [
+				"Integrazione OpenAI",
+				"Integrazione Anthropic",
+				"Integrazione GenAI",
+				"Guide alla migrazione"
+			],
+			"benchmarks": [
+				"Risultati test 5K RPS",
+				"Metriche di prestazione",
+				"Ottimizzazione della configurazione",
+				"Confronti hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1794,6 +1823,33 @@
 			"blockChar_other": "${{price}} per {{count}} caratteri",
 			"withMinimum": "{{pricing}}, min. {{min}}",
 			"reportedCost": "costo riportato"
+		},
+		"sessions": {
+			"title": "Credenziali relay",
+			"description": "L'accesso o i valori di intestazione propri di ogni utente e chiave virtuale per i relay per utente, e gli accessi ancora in sospeso.",
+			"viewCredentials": "Credenziali",
+			"searchPlaceholder": "Cerca relay, utente o chiave virtuale...",
+			"loadFailed": "Impossibile caricare le credenziali relay: {{message}}",
+			"empty": "Nessuna credenziale relay. Compaiono quando un utente o una chiave virtuale accede a un relay per utente o invia i propri valori di intestazione.",
+			"relay": "Relay",
+			"revoke": "Revoca",
+			"revokeTitle": "Revocare questa credenziale relay?",
+			"revokeBody": "Bifrost la elimina, quindi alla prossima chiamata tramite il relay verrà chiesto di accedere o inviare di nuovo i valori.",
+			"revoked": "Credenziale relay revocata",
+			"completed": "Accesso effettuato. Le chiamate tramite il relay ora inviano il token di questo account.",
+			"callbackFailed": "Accesso non riuscito: {{message}}",
+			"previous": "Precedente",
+			"next": "Successivo"
+		},
+		"auth": {
+			"signInTitle": "Accedi a {{name}}",
+			"signInBody": "Verrai indirizzato al provider per accedere. Poi Bifrost invia il tuo token nelle tue chiamate tramite questo relay.",
+			"headersTitle": "I tuoi valori di intestazione per {{name}}",
+			"headersBody": "Questo relay richiede i tuoi valori per queste intestazioni. Sono salvati cifrati e inviati solo nelle tue chiamate tramite il relay.",
+			"savedTitle": "Valori salvati",
+			"savedBody": "Bifrost ha salvato i tuoi valori per {{name}}. Puoi chiudere questa scheda e riprovare la richiesta originale.",
+			"successBody": "Bifrost ha salvato il tuo token per {{name}}. Puoi chiudere questa scheda e riprovare la richiesta originale.",
+			"retryHint": "Chiama di nuovo il relay per ottenere un nuovo link."
 		}
 	},
 	"skillsSettings": {

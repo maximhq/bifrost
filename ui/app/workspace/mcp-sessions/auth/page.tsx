@@ -35,7 +35,7 @@ import {
 	useStartMCPFlowMutation,
 	useSubmitMCPPerUserHeadersFlowMutation,
 } from "@/lib/store";
-import { MCPClientSummary, MCPFlowDetail, RelaySummary } from "@/lib/types/mcpSessions";
+import { MCPFlowDetail } from "@/lib/types/mcpSessions";
 import { MCPHeadersFlowDetail } from "@/lib/types/mcpPerUserHeaders";
 import { missingHeaderKeys } from "@/lib/utils/mcpCredential";
 import { Link } from "@tanstack/react-router";
@@ -167,8 +167,7 @@ function OAuthAuthView() {
 		}
 	};
 
-	const target = flowTarget(flow, t("sessions.auth.fallbackServer"));
-	const mcpClientName = target.name;
+	const mcpClientName = flow.mcp_client?.name || flow.mcp_client?.client_id || t("sessions.auth.fallbackServer");
 	const isReauth = flow.has_active_token === true;
 
 	return (
@@ -190,7 +189,7 @@ function OAuthAuthView() {
 			</p>
 
 			<dl className="bg-muted/40 mt-6 space-y-3 rounded-sm border p-4 text-sm">
-				<TargetRow target={target} />
+				<DetailRow label={t("sessions.auth.mcpClient")} value={mcpClientName} mono={!flow.mcp_client?.name} />
 				<DetailRow label={t("sessions.columns.boundTo")} value={<BindingValue flow={flow} />} />
 				<DetailRow label={t("sessions.auth.flowExpires")} value={formatExpiry(flow.expires_at)} />
 			</dl>
@@ -225,8 +224,6 @@ function HeadersAuthView({ flowId }: { flowId: string }) {
 	const { toast } = useToast();
 	const { data: authState } = useIsAuthEnabledQuery();
 	const [submitted, setSubmitted] = useQueryState("submitted");
-	// Set with submitted for a relay's flow, since the flow row is gone once the submit succeeds.
-	const [submittedRelay, setSubmittedRelay] = useQueryState("relay");
 	// Skip the GET once the submit has completed — the backend deletes the
 	// flow row on success, so any refetch returns 404 and we'd render the
 	// "expired" view on top of a freshly successful submission.
@@ -243,9 +240,7 @@ function HeadersAuthView({ flowId }: { flowId: string }) {
 					<CheckCircle2 className="size-6 text-emerald-600" />
 				</div>
 				<h1 className="text-xl font-semibold tracking-tight">{t("sessions.auth.headersSaved")}</h1>
-				<p className="text-muted-foreground mt-2 text-sm">
-					{submittedRelay ? t("sessions.auth.relayHeadersSavedBody", { name: submittedRelay }) : t("sessions.auth.headersSavedBody")}
-				</p>
+				<p className="text-muted-foreground mt-2 text-sm">{t("sessions.auth.headersSavedBody")}</p>
 				{toolsPending && <ToolsPendingNotice clientName={toolsPending.clientName} error={toolsPending.error} className="mt-6" />}
 				<div className="mt-6 flex gap-3">
 					<SessionsTabLink />
@@ -303,8 +298,7 @@ function HeadersAuthView({ flowId }: { flowId: string }) {
 		);
 	}
 
-	const target = flowTarget(detail, t("sessions.auth.fallbackServer"));
-	const mcpClientName = target.name;
+	const mcpClientName = detail.mcp_client?.name || detail.mcp_client?.client_id || t("sessions.auth.fallbackServer");
 
 	const handleSubmit = async (values: Record<string, string>) => {
 		try {
@@ -312,7 +306,6 @@ function HeadersAuthView({ flowId }: { flowId: string }) {
 			if (result.discovery_error) {
 				setToolsPending({ clientName: mcpClientName, error: result.discovery_error });
 			}
-			if (target.relay) void setSubmittedRelay(target.name);
 			void setSubmitted("true");
 		} catch (err) {
 			toast({
@@ -337,15 +330,13 @@ function HeadersAuthView({ flowId }: { flowId: string }) {
 			<p className="text-muted-foreground mt-2 text-sm">
 				{isEdit ? (
 					<Trans t={t} i18nKey="sessions.auth.replaceHeaders" components={{ strong: <strong /> }} />
-				) : target.relay ? (
-					t("sessions.auth.relaySupplyKeys")
 				) : (
 					t("sessions.auth.supplyKeys")
 				)}
 			</p>
 
 			<dl className="bg-muted/40 mt-6 space-y-3 rounded-sm border p-4 text-sm">
-				<TargetRow target={target} />
+				<DetailRow label={t("sessions.auth.mcpClient")} value={mcpClientName} mono={!detail.mcp_client?.name} />
 				<DetailRow label={t("sessions.columns.boundTo")} value={<HeadersBindingValue flow={detail} />} />
 				<DetailRow label={t("sessions.auth.flowExpires")} value={formatExpiry(detail.expires_at)} />
 			</dl>
@@ -408,8 +399,7 @@ function HeadersBindingValue({ flow }: { flow: MCPHeadersFlowDetail }) {
 
 function CompletedFlowView({ flow }: { flow: MCPFlowDetail }) {
 	const { t } = useTranslation("mcp");
-	const target = flowTarget(flow, t("sessions.auth.fallbackThisServer"));
-	const mcpClientName = target.name;
+	const mcpClientName = flow.mcp_client?.name || flow.mcp_client?.client_id || t("sessions.auth.fallbackThisServer");
 	// has_active_token wins over the flow's row status: a pending flow with an
 	// existing active token means OAuth was re-initiated unnecessarily.
 	const effectivelyAuthorized = flow.status === "authorized" || flow.has_active_token;
@@ -424,37 +414,13 @@ function CompletedFlowView({ flow }: { flow: MCPFlowDetail }) {
 			<h1 className="text-xl font-semibold tracking-tight">{title}</h1>
 			<p className="text-muted-foreground mt-2 text-sm">{body}</p>
 			<dl className="bg-muted/40 mt-6 space-y-3 rounded-sm border p-4 text-sm">
-				<TargetRow target={target} />
+				<DetailRow label={t("sessions.auth.mcpClient")} value={mcpClientName} mono={!flow.mcp_client?.name} />
 				<DetailRow label={t("sessions.columns.boundTo")} value={<BindingValue flow={flow} />} />
 			</dl>
 			<div className="mt-6">
 				<SessionsTabLink />
 			</div>
 		</CenteredCard>
-	);
-}
-
-interface FlowTarget {
-	name: string;
-	relay: boolean;
-	// The name is a raw ID, shown in a monospace font.
-	mono: boolean;
-}
-
-// The MCP client or relay a flow is for, named for display; fallback stands in when the flow names neither.
-function flowTarget(flow: { mcp_client?: MCPClientSummary | null; relay?: RelaySummary | null }, fallback: string): FlowTarget {
-	if (flow.relay?.name) return { name: flow.relay.name, relay: true, mono: false };
-	return { name: flow.mcp_client?.name || flow.mcp_client?.client_id || fallback, relay: false, mono: !flow.mcp_client?.name };
-}
-
-function TargetRow({ target }: { target: FlowTarget }) {
-	const { t } = useTranslation("mcp");
-	return (
-		<DetailRow
-			label={target.relay ? t("sessions.auth.relay") : t("sessions.auth.mcpClient")}
-			value={<span data-testid={target.relay ? "mcp-auth-relay-name" : "mcp-auth-client-name"}>{target.name}</span>}
-			mono={target.mono}
-		/>
 	);
 }
 

@@ -102,11 +102,6 @@ describe("mcpPerUserDiscovery", () => {
 			expect(sessionDiscoveryCell(row({ mcp_client: null, kind: "flow" }))).toEqual({ text: "Shared", muted: true });
 		});
 
-		test("a relay row has no discovery", () => {
-			expect(sessionDiscoveryCell(row({ mcp_client: null, relay: { name: "crm" } }))).toEqual({ text: "-", muted: true });
-			expect(sessionDiscoveryCell(row({ mcp_client: null, relay: { name: "crm" }, kind: "flow" }))).toEqual({ text: "-", muted: true });
-		});
-
 		test("a held discovery lists what it holds and when it was made", () => {
 			expect(sessionDiscoveryCell(row({ discovery: discovery(3, 1, 2) }))).toEqual({
 				text: "3 tools · 1 prompt · 2 resources",

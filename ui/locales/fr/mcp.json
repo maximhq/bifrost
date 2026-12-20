@@ -980,8 +980,7 @@
 			"accessTokenExpiry": "Expiration du jeton d’accès",
 			"discovery": "Découverte",
 			"discoveryHelp": "Ce que Bifrost a découvert avec cet identifiant sur un serveur où la découverte par appelant est activée : ses outils, prompts et ressources, et quand. Pas encore : l'appelant ne s'est pas reconnecté depuis qu'il s'est authentifié, ou la découverte a échoué ; elle s'exécute à sa prochaine connexion. Partagé : le serveur conserve une découverte que tous les appelants utilisent. Un tiret : l'identifiant nécessite d'abord une action, ou il est lié à une session.",
-			"created": "Créé",
-			"target": "Serveur MCP ou relay"
+			"created": "Créé"
 		},
 		"discoveryCell": {
 			"shared": "Partagé",
@@ -1116,12 +1115,8 @@
 			"fallbackThisServer": "ce serveur MCP",
 			"signInRequiredTitle": "Connectez-vous pour continuer",
 			"signInRequiredBody": "Pour terminer cette authentification, vous devez être connecté à un compte Bifrost. Redirection vers la connexion ; vous reviendrez ici pour terminer.",
-			"signInRequiredAction": "Se connecter à Bifrost",
-			"relay": "Relay",
-			"relayHeadersSavedBody": "Bifrost a enregistré vos valeurs pour {{name}}. Vous pouvez fermer cet onglet et relancer la requête d'origine.",
-			"relaySupplyKeys": "Ce relay exige que vous fournissiez vos propres clés d'API / jetons. Les valeurs soumises sont stockées chiffrées et servent uniquement à authentifier vos propres requêtes."
-		},
-		"relayBadge": "Relay"
+			"signInRequiredAction": "Se connecter à Bifrost"
+		}
 	},
 	"oauthGrants": {
 		"title": "Autorisations OAuth MCP",

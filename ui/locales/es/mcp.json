@@ -980,8 +980,7 @@
 			"accessTokenExpiry": "Acceso a la caducidad",
 			"discovery": "Descubrimiento",
 			"discoveryHelp": "Lo que Bifrost descubrió con esta credencial en un servidor con el descubrimiento por solicitante activado: sus herramientas, prompts y recursos, y cuándo. Todavía no: el solicitante no se ha conectado desde que inició sesión, o el descubrimiento falló; se ejecuta en su próxima conexión. Compartido: el servidor guarda un descubrimiento que usan todos los solicitantes. Un guion: la credencial necesita una acción primero, o está vinculada a una sesión.",
-			"created": "Creado",
-			"target": "Servidor MCP o relay"
+			"created": "Creado"
 		},
 		"discoveryCell": {
 			"shared": "Compartido",
@@ -1116,12 +1115,8 @@
 			"fallbackThisServer": "este servidor MCP",
 			"signInRequiredTitle": "Inicia sesión para continuar",
 			"signInRequiredBody": "Para completar esta autenticación se necesita una cuenta de Bifrost con sesión iniciada. Te llevamos a iniciar sesión; volverás aquí directamente para terminar.",
-			"signInRequiredAction": "Iniciar sesión en Bifrost",
-			"relay": "Relay",
-			"relayHeadersSavedBody": "Bifrost guardó tus valores para {{name}}. Puedes cerrar esta pestaña y reintentar la solicitud original.",
-			"relaySupplyKeys": "Este relay requiere que proporciones tus propias claves de API / tokens. Los valores que envíes se almacenan cifrados y solo se usan para autenticar tus propias solicitudes."
-		},
-		"relayBadge": "Relay"
+			"signInRequiredAction": "Iniciar sesión en Bifrost"
+		}
 	},
 	"oauthGrants": {
 		"title": "Concesiones OAuth",

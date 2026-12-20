@@ -1823,6 +1823,33 @@
 			"blockChar_other": "${{price}} pro {{count}} Zeichen",
 			"withMinimum": "{{pricing}}, mind. {{min}}",
 			"reportedCost": "gemeldete Kosten"
+		},
+		"sessions": {
+			"title": "Relay-Anmeldedaten",
+			"description": "Die eigenen Anmeldungen oder Header-Werte jedes Benutzers und virtuellen Schlüssels für benutzerbezogene Relays sowie noch ausstehende Anmeldungen.",
+			"viewCredentials": "Anmeldedaten",
+			"searchPlaceholder": "Relay, Benutzer oder virtuellen Schlüssel suchen...",
+			"loadFailed": "Relay-Anmeldedaten konnten nicht geladen werden: {{message}}",
+			"empty": "Noch keine Relay-Anmeldedaten. Sie erscheinen, sobald sich ein Benutzer oder virtueller Schlüssel bei einem benutzerbezogenen Relay anmeldet oder dessen Header-Werte übermittelt.",
+			"relay": "Relay",
+			"revoke": "Widerrufen",
+			"revokeTitle": "Diese Relay-Anmeldedaten widerrufen?",
+			"revokeBody": "Bifrost löscht sie, sodass der nächste Aufruf über das Relay aufgefordert wird, sich erneut anzumelden oder die Werte erneut zu übermitteln.",
+			"revoked": "Relay-Anmeldedaten widerrufen",
+			"completed": "Angemeldet. Aufrufe über das Relay senden jetzt das Token dieses Kontos.",
+			"callbackFailed": "Anmeldung fehlgeschlagen: {{message}}",
+			"previous": "Zurück",
+			"next": "Weiter"
+		},
+		"auth": {
+			"signInTitle": "Bei {{name}} anmelden",
+			"signInBody": "Sie werden zur Anmeldung an den Anbieter weitergeleitet. Danach sendet Bifrost Ihr eigenes Token bei Ihren Aufrufen über dieses Relay.",
+			"headersTitle": "Ihre Header-Werte für {{name}}",
+			"headersBody": "Dieses Relay benötigt Ihre eigenen Werte für diese Header. Sie werden verschlüsselt gespeichert und nur bei Ihren eigenen Aufrufen darüber gesendet.",
+			"savedTitle": "Werte gespeichert",
+			"savedBody": "Bifrost hat Ihre Werte für {{name}} gespeichert. Sie können diesen Tab schließen und die ursprüngliche Anfrage wiederholen.",
+			"successBody": "Bifrost hat Ihr Token für {{name}} gespeichert. Sie können diesen Tab schließen und die ursprüngliche Anfrage wiederholen.",
+			"retryHint": "Rufen Sie das Relay erneut auf, um einen neuen Link zu erhalten."
 		}
 	},
 	"skillsSettings": {

@@ -5,7 +5,7 @@
 // (see CreateMCPClientRequest.user_headers); this module only carries the
 // end-user submission types.
 import { MCPHeadersUserCredentialStatus } from "./mcp";
-import { AuthMode, MCPClientSummary, RelaySummary, UserSummary, VirtualKeySummary } from "./mcpSessions";
+import { AuthMode, MCPClientSummary, UserSummary, VirtualKeySummary } from "./mcpSessions";
 
 // MCPHeadersUserCredentialStatus is exported from mcp.ts so the sessions
 // table can switch on it. Re-exported here for clarity from the headers-
@@ -41,7 +41,6 @@ export interface MCPHeadersFlowDetail {
 	flow_mode: AuthMode;
 	status: "pending" | "completed" | "expired";
 	mcp_client?: MCPClientSummary | null;
-	relay?: RelaySummary | null;
 	user_id?: string | null;
 	user?: UserSummary | null;
 	virtual_key?: VirtualKeySummary | null;
