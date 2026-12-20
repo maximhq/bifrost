@@ -1859,3 +1859,23 @@ func BenchmarkSonioxSpeechSessionFrame(b *testing.B) {
 		})
 	}
 }
+
+// TestSonioxSpeechStreamReturnsASmallErrorBodyParsed pins that a short, complete error
+// reply to a streamed speech request reaches the caller with its status and the
+// provider's own message.
+func TestSonioxSpeechStreamReturnsASmallErrorBodyParsed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"status_code":400,"error_type":"invalid_request","message":"voice 'nobody' is not available"}`))
+	}))
+	defer server.Close()
+
+	_, bifrostErr := newTestProvider(t, server.URL).SpeechStream(newTestContext(t), passThroughPostHook, func(context.Context) {}, testKey(), speechRequest(&schemas.SpeechParameters{ResponseFormat: "pcm"}))
+	require.NotNil(t, bifrostErr, "a 400 reply must fail the call")
+	require.NotNil(t, bifrostErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.Error)
+	assert.Contains(t, bifrostErr.Error.Message, "voice 'nobody' is not available")
+}

@@ -79,7 +79,7 @@ Every relayed call is listed under **Observability → Relay Logs**, a log page 
 
 Each row shows the relay, the method and path, the route that matched, the status, how long the call took, the units billed and the cost. Use the filters on the left to narrow by relay, status, method, billable or not, cost, virtual key, team or customer. **Export CSV** downloads the current view. Bodies and headers are left out of the export.
 
-Select a row to open its details, including how the cost was worked out. Request and response bodies, including streamed replies, are kept in full, unless [content logging](/features/observability/content-logging) is turned off for that request; a binary body (audio, images) is not kept. To query the same data over the API, see the [API reference](/api-reference/relays/get-relay-logs).
+Select a row to open its details, including how the cost was worked out. Request and response bodies are kept in full (a streamed reply keeps its first 1 MiB, with a note that the rest was forwarded), unless [content logging](/features/observability/content-logging) is turned off for that request; a binary body (audio, images) is not kept. To query the same data over the API, see the [API reference](/api-reference/relays/get-relay-logs).
 
 ---
 

@@ -55,6 +55,16 @@ const tierVector = (text) => {
 	return vector;
 };
 
+// upstream-error-encoding answers 502 with an error body declared in an encoding the gateway does not decode
+// ("compress"), so the gateway cannot bound the decoded size of a streamed request's error body and replaces it
+// with its fixed text.
+behaviours["upstream-error-encoding"] = () => ({ status: 502, headers: { "Content-Encoding": "compress" }, body: errorBody("upstream error body marker", "server_error", "bad_gateway") });
+// upstream-error-stalled answers 502 declaring a 1000-byte error body, sends its first bytes and then stops
+// sending, so the gateway gives the body up at its stream idle timeout.
+behaviours["upstream-error-stalled"] = () => ({ status: 502, headers: {}, body: '{"error":{"message":"stalled upstream error body marker', stall: true });
+// upstream-error-oversized answers 400 with an error body of more than 600 KiB of decoded bytes, past the 512 KiB the
+// gateway reads of a streamed request's error body.
+behaviours["upstream-error-oversized"] = () => ({ status: 400, headers: {}, body: errorBody("oversized-error-marker " + "x".repeat(600 * 1024), "invalid_request_error", "oversized") });
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
 // upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,
@@ -376,6 +386,11 @@ const server = http.createServer((req, res) => {
 		}
 		const r = behaviour();
 		const answer = () => {
+			if (r.stall) {
+				res.writeHead(r.status, { "Content-Type": "application/json", "Content-Length": "1000", ...r.headers });
+				res.write(r.body);
+				return setTimeout(() => req.socket.destroy(), 15000);
+			}
 			if (r.cut) {
 				if (parsed.stream !== true) {
 					return req.socket.destroy();

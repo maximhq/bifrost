@@ -36,6 +36,7 @@
             "upstream-429",
             "upstream-429-ms",
             "upstream-ok",
+            "upstream-error-encoding",
             "upstream-usage-truncated",
             "upstream-fixed-length-short",
             "upstream-fixed-length-ok",
@@ -71,6 +72,28 @@
       "network_config": {
         "max_retries": 0,
         "default_request_timeout_in_seconds": 10
+      }
+    },
+    "idle_fixture": {
+      "keys": [
+        {
+          "name": "local-error-fixture-idle",
+          "value": "test-key",
+          "models": [
+            "upstream-error-stalled",
+            "upstream-error-oversized"
+          ],
+          "weight": 1
+        }
+      ],
+      "custom_provider_config": {
+        "base_provider_type": "openai"
+      },
+      "network_config": {
+        "base_url": "http://127.0.0.1:8791",
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10,
+        "stream_idle_timeout_in_seconds": 1
       }
     },
     "voyage_fixture": {

@@ -2072,3 +2072,42 @@ func TestToReplicateResponsesRequest_PerMessageEffortInEffect(t *testing.T) {
 	require.Len(t, out.Input.Messages, 1)
 	assert.Equal(t, schemas.ChatMessageRoleUser, out.Input.Messages[0].Role)
 }
+
+// TestReplicateResponsesStreamReturnsASmallErrorBodyParsed pins that a short, complete
+// error reply on the prediction's stream URL reaches the caller with its status and
+// the provider's own message.
+func TestReplicateResponsesStreamReturnsASmallErrorBodyParsed(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"p1","status":"starting","urls":{"get":"` + srv.URL + `/v1/predictions/p1","stream":"` + srv.URL + `/stream/p1"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"detail":"prediction p1 could not be streamed","status":422,"title":"Unprocessable Entity"}`))
+	}))
+	defer srv.Close()
+
+	provider, err := replicate.NewReplicateProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: srv.URL, AllowPrivateNetwork: true}}, &testLogger{})
+	require.NoError(t, err)
+	passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	_, bifrostErr := provider.ResponsesStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, schemas.Key{Value: *schemas.NewSecretVar("r8-test")}, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Replicate,
+		Model:    "meta/meta-llama-3-8b-instruct",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}},
+	})
+	require.NotNil(t, bifrostErr, "a 422 reply on the stream URL must fail the call")
+	require.NotNil(t, bifrostErr.StatusCode)
+	assert.Equal(t, http.StatusUnprocessableEntity, *bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.Error)
+	assert.Contains(t, bifrostErr.Error.Message, "prediction p1 could not be streamed")
+}

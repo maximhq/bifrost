@@ -139,7 +139,8 @@ Token counts never change the cost. They are only recorded on the row.
 - **No rows at all:** Relay Logs need a log store. Without one, the page shows an error.
 - **A call has no row:** the call was refused before access checks (unknown relay, no route, a `400` above). Fix the call, and the next one gets a row.
 - **No bodies on a row:** content logging is off for that call, by the global setting, the virtual key or the project. The row says *Content logging has been disabled for this request*. The `x-bf-disable-content-logging` request header only has this effect when `client.allow_per_request_content_storage_override` is turned on (off by default) — with it off, a caller sending that header has no effect, and content is still stored. See [Content logging](/features/observability/content-logging).
-- **A body is missing:** a binary body (audio, images) is not kept; text bodies are kept in full.
+- **A body is missing:** a binary body (audio, images) is not kept; text bodies of normal replies are kept in full.
+- **A streamed body ends early:** the row keeps the first 1 MiB of a streamed reply and ends it with *response truncated: first N of M bytes kept*. The caller still received every byte, and the call is billed for all of them.
 
 ---
 

@@ -614,3 +614,58 @@ func BenchmarkToGeminiDecisionRequest(b *testing.B) {
 		}
 	}
 }
+
+// TestGeminiStreamEntryPointsReturnASmallErrorBodyParsed pins that a short, complete
+// error reply to a streaming request reaches the caller with its status and the
+// provider's own message, on the chat, responses and transcription streams.
+func TestGeminiStreamEntryPointsReturnASmallErrorBodyParsed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"temprature\"","status":"INVALID_ARGUMENT"}}`))
+	}))
+	defer server.Close()
+
+	provider := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL + "/v1beta"}}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("gm-test")}
+	passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	check := func(t *testing.T, bifrostErr *schemas.BifrostError) {
+		t.Helper()
+		require.NotNil(t, bifrostErr, "a 400 reply must fail the call")
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+		require.NotNil(t, bifrostErr.Error)
+		assert.Contains(t, bifrostErr.Error.Message, `Unknown name "temprature"`)
+	}
+	t.Run("chat", func(t *testing.T) {
+		_, bifrostErr := provider.ChatCompletionStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, key, &schemas.BifrostChatRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		})
+		check(t, bifrostErr)
+	})
+	t.Run("responses", func(t *testing.T) {
+		_, bifrostErr := provider.ResponsesStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, key, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+		})
+		check(t, bifrostErr)
+	})
+	t.Run("transcription", func(t *testing.T) {
+		_, bifrostErr := provider.TranscriptionStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, key, &schemas.BifrostTranscriptionRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash",
+			Input:    &schemas.TranscriptionInput{File: []byte("RIFF0000WAVE"), Filename: "a.wav"},
+		})
+		check(t, bifrostErr)
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/elevenlabs"
@@ -314,4 +315,55 @@ func TestPassthroughKeepsAVoiceInsideItsPathSegment(t *testing.T) {
 
 	assert.Equal(t, "/v1/text-to-speech/a%3Fb%23c%25d", gotPath)
 	assert.Equal(t, "output_format=mp3_44100_128", gotQuery, "only the client's own query is the query")
+}
+
+// TestElevenlabsSpeechStreamErrorBodyIsBoundedByTheIdleTimeout: a non-200 speech
+// stream reply whose body stops arriving is given up at the stream idle timeout
+// instead of being read until the upstream closes or the total deadline of three
+// idle periods.
+func TestElevenlabsSpeechStreamErrorBodyIsBoundedByTheIdleTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"detail":{"message":"slow`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); server.Close() })
+
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 400*time.Millisecond)
+	voice := "21m00Tcm4TlvDq8ikWAM"
+	request := &schemas.BifrostSpeechRequest{
+		Provider: schemas.Elevenlabs,
+		Model:    "eleven_v4_turbo",
+		Input:    &schemas.SpeechInput{Input: "hi"},
+		Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: &voice}},
+	}
+	done := make(chan *schemas.BifrostError, 1)
+	go func() {
+		_, bifrostErr := passthroughProvider(t, server.URL).SpeechStream(ctx, func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			return r, e
+		}, nil, schemas.Key{Value: *schemas.NewSecretVar("xi-test")}, request)
+		done <- bifrostErr
+	}()
+	select {
+	case bifrostErr := <-done:
+		if bifrostErr == nil {
+			t.Fatal("a 429 reply must fail the call")
+		}
+	case <-time.After(time.Second):
+		// The total deadline would end the read at 1.2s (three idle periods), so
+		// returning within 1s shows the 400ms per-read idle timeout ended it.
+		t.Fatal("the stalled error body held SpeechStream past the 400ms idle timeout")
+	}
 }

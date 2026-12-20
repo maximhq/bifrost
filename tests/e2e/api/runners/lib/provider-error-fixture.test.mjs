@@ -164,3 +164,32 @@ test("a rerank body that is not a JSON object is refused and the fixture keeps s
   assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
   assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
 });
+
+// The error-body models answer their status with the body each declares: an encoding
+// the gateway does not decode, a body past 600 KiB, and a body that stops arriving.
+test("the error-body models answer their status and body, and the stalled one stops sending", async (t) => {
+  const post = await startFixture(t);
+  const encoded = await post({ model: "upstream-error-encoding", stream: true, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(encoded.status, 502);
+  assert.equal(encoded.headers.get("content-encoding"), "compress");
+  await encoded.body.cancel();
+
+  const oversized = await post({ model: "upstream-error-oversized", stream: true, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(oversized.status, 400);
+  const message = (await oversized.json()).error.message;
+  assert.ok(message.startsWith("oversized-error-marker "), message.slice(0, 40));
+  assert.ok(message.length > 600 * 1024, `message is ${message.length} bytes`);
+
+  const stalled = await post({ model: "upstream-error-stalled", stream: true, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(stalled.status, 502);
+  assert.equal(stalled.headers.get("content-length"), "1000");
+  const reader = stalled.body.getReader();
+  const first = await reader.read();
+  assert.equal(new TextDecoder().decode(first.value), '{"error":{"message":"stalled upstream error body marker');
+  const next = await Promise.race([reader.read().then(() => "more"), new Promise((resolve) => setTimeout(() => resolve("stalled"), 500))]);
+  assert.equal(next, "stalled", "the body went on arriving");
+  await reader.cancel();
+
+  const ok = await post({ model: "upstream-ok", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(ok.status, 200, "a valid request after the error-body models");
+});

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -207,6 +208,9 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 		// a copy of its reply that is dropped a few lines below.
 		if len(resp.Body) > 0 && policy.storeContent {
 			entry.ResponseBody = textBody(resp.Body)
+			if resp.BodyTruncated {
+				entry.ResponseBody = withTruncationNote(entry.ResponseBody, len(resp.Body), resp.BytesOut)
+			}
 		}
 		applyEndpointUsage(entry, resp.Usage)
 	}
@@ -771,6 +775,15 @@ func redactQuery(raw string) string {
 func textBody(body []byte) *string {
 	s := omitBinaryBody(string(body))
 	return &s
+}
+
+// withTruncationNote appends to a stored body a note that it holds only the first kept bytes of a
+// reply of total bytes, the way textBody notes a binary body; a reader of the row then knows the
+// body is a prefix. The note is under 100 bytes.
+func withTruncationNote(body *string, kept int, total int64) *string {
+	// One concatenation: the body is copied once, not formatted.
+	noted := *body + "\n<response truncated: first " + strconv.Itoa(kept) + " of " + strconv.FormatInt(total, 10) + " bytes kept>"
+	return &noted
 }
 
 // relayMatchedHeaders keeps the request headers the matched route matches on, since they are what
