@@ -1214,9 +1214,10 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			OpenAIResponsesRequestInputArray: messages,
 		},
 	}
-	// Vertex returns meta/muse-* but its /publishers/meta/ endpoint rejects
-	// the redundant publisher in the request body. Keep the caller's ID intact.
-	if baseProvider == schemas.Vertex && strings.HasPrefix(req.Model, "meta/muse-") {
+	switch {
+	case (baseProvider == schemas.Vertex || baseProvider == "") && schemas.IsVertexPublisher(ctx):
+		req.Model = schemas.VertexPublisherModel(req.Model)
+	case baseProvider == schemas.Vertex && strings.HasPrefix(req.Model, "meta/muse-"):
 		req.Model = strings.TrimPrefix(req.Model, "meta/")
 	}
 

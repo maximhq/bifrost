@@ -25,6 +25,7 @@ func cloneBifrostReq(req *schemas.BifrostRequest) *schemas.BifrostRequest {
 	}
 	if req.ChatRequest != nil {
 		chatReq := *req.ChatRequest
+		chatReq.ParamsBeforeCompat = nil
 		cloned.ChatRequest = &chatReq
 		if req.ChatRequest.Params != nil {
 			cloned.ChatRequest.Params = cloneChatParameters(req.ChatRequest.Params)

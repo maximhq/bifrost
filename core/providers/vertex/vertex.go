@@ -758,6 +758,18 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 // Returns a BifrostResponse containing the completion results or an error if the request fails.
 func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
+			request, restore, err := PreparePublisherChat(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			defer restore()
+			response, err := provider.Responses(ctx, key, request.ToResponsesRequest())
+			if err != nil {
+				return nil, err
+			}
+			return PublisherChatResponse(response)
+		}
 		return provider.openAIChatCompletion(ctx, key, request, endpoint)
 	}
 	var jsonBody []byte
@@ -1086,6 +1098,15 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 // Returns a channel of BifrostStreamChunk objects for streaming results or an error if the request fails.
 func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
+			request, restore, err := PreparePublisherChat(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			defer restore()
+			hook := providerUtils.WrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest, schemas.VertexPublisherModel(request.Model))
+			return provider.ResponsesStream(ctx, hook, postHookSpanFinalizer, key, request.ToResponsesRequest())
+		}
 		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request, endpoint)
 	}
 	providerName := provider.GetProviderKey()
@@ -1366,6 +1387,9 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 // Responses performs a responses request to the Vertex API.
 func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
+			return provider.openAIPublisherResponses(ctx, key, endpoint.Publisher, request)
+		}
 		response, err := provider.openAIChatCompletion(ctx, key, request.ToChatRequest(), endpoint)
 		if err != nil {
 			return nil, err
@@ -1688,6 +1712,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 // ResponsesStream performs a streaming responses request to the Vertex API.
 func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		if endpoint.Format == schemas.VertexEndpointOpenAIResponses {
+			return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, endpoint.Publisher, request)
+		}
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest(), endpoint)
 	}
@@ -1914,6 +1941,9 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 // All Vertex AI embedding models use the same response format regardless of the model type.
 // Returns a BifrostResponse containing the embedding(s) and any error that occurred.
 func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+	if schemas.IsVertexPublisher(ctx) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.EmbeddingRequest, provider.GetProviderKey())
+	}
 	projectID := resolveVertexProjectID(ctx, key)
 	if projectID == "" {
 		return nil, providerUtils.NewConfigurationError("project ID is not set")
@@ -5418,6 +5448,9 @@ func (provider *VertexProvider) setAnthropicBetaHeader(ctx *schemas.BifrostConte
 // CountTokens counts the number of tokens in the provided content using Vertex AI's countTokens endpoint.
 // Supports Gemini models with both text and image content.
 func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
+	if schemas.IsVertexPublisher(ctx) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
+	}
 	var (
 		jsonBody   []byte
 		bifrostErr *schemas.BifrostError
@@ -5629,6 +5662,9 @@ func (provider *VertexProvider) ModelRetrieve(ctx *schemas.BifrostContext, key s
 
 // Compaction is served for openai publisher models only; Gemini and Claude have no compact endpoint on Vertex.
 func (provider *VertexProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
+	if schemas.IsVertexPublisher(ctx) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.CompactionRequest, provider.GetProviderKey())
+	}
 	if request != nil && isOpenAIPublisherModel(ctx, request.Model) {
 		return provider.openAIPublisherCompaction(ctx, key, request)
 	}

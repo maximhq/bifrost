@@ -466,6 +466,22 @@ func TestDispatchChat_ReplayDoesNotCoverARetryOnAnotherModel(t *testing.T) {
 	}
 }
 
+func TestDispatchChat_ReplaysFilteredCustomProviderRequest(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+		req := toolReasoningChatRequest()
+		req.Provider = "custom-openai"
+		req.ParamsBeforeCompat = &schemas.ChatParameters{Seed: new(7)}
+		provider := &chatRejectingProvider{stubProvider: stubProvider{key: req.Provider}, chatErr: badRequestError(responsesRequiredMessage)}
+		client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+		converted, err := dispatchChatRequest(t, client, provider, ctx, req, stream)
+		require.Nil(t, err)
+		require.True(t, converted)
+		require.Len(t, provider.responsesReqs, 1)
+	}
+}
+
 // Every ChatParameters field is either one ToResponsesRequest carries, which a
 // sample value shows converts, or it keeps the request on chat. A field added to
 // ChatParameters later takes the second branch until it is added to the allowlist.

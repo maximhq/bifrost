@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -556,4 +557,453 @@ func CheckFirstStreamChunkForError(
 		}
 	}()
 	return wrapped, done, nil
+}
+
+// WrapConvertedStreamPostHookRunner converts events to the caller's format before running its post-hook.
+// The fallback model identifies Chat chunks until a Responses event supplies the served model.
+func WrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType, fallbackModel string) schemas.PostHookRunner {
+	roleSent := false
+	identity := chatStreamIdentity{model: fallbackModel}
+	var streamedInput map[string]struct{}
+	var toolIndexes map[int]uint16
+	var commentary *commentaryHold
+	var heldOutputMark map[string]interface{}
+	holdsOutput := false
+	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if result != nil {
+			switch targetType {
+			case schemas.ChatCompletionRequest:
+				if result.ChatResponse != nil {
+					if converted := result.ChatResponse.ToBifrostTextCompletionResponse(); converted != nil {
+						converted.ExtraFields.ConvertedRequestType = targetType
+						result = &schemas.BifrostResponse{TextCompletionResponse: converted}
+					}
+				}
+			case schemas.ResponsesRequest:
+				if event := result.ResponsesStreamResponse; event != nil {
+					event, streamedInput = normalizeChatStreamDelta(ctx, event, streamedInput)
+					if converted := event.ToBifrostChatResponse(); converted != nil {
+						commentary = holdCommentaryText(converted, event, commentary, &heldOutputMark)
+						toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
+						roleSent = setAssistantRoleOnce(converted, roleSent)
+						identity.apply(converted)
+						converted.ExtraFields.ConvertedRequestType = targetType
+						result = &schemas.BifrostResponse{ChatResponse: converted}
+					}
+				}
+			}
+		}
+		if commentary != nil && (bifrostErr != nil || ctx != nil && ctx.Value(schemas.BifrostContextKeyStreamEndIndicator) == true) {
+			settleCommentaryAtStreamEnd(result, bifrostErr, commentary)
+			commentary = nil
+		}
+		if held := commentary != nil; held != holdsOutput {
+			SetStreamHoldsOutput(ctx, held)
+			holdsOutput = held
+		}
+		return postHookRunner(ctx, result, bifrostErr)
+	}
+}
+
+func settleCommentaryAtStreamEnd(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, hold *commentaryHold) {
+	if bifrostErr != nil || result == nil || result.ChatResponse == nil {
+		releaseCommentaryHold(hold)
+		return
+	}
+	if hold.comparing {
+		finishCommentaryComparison(result.ChatResponse, hold)
+		return
+	}
+	flushCommentaryText(result.ChatResponse, hold)
+	releaseCommentaryHold(hold)
+}
+
+func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, indexes map[int]uint16) map[int]uint16 {
+	if event.OutputIndex == nil || len(chunk.Choices) == 0 {
+		return indexes
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil || len(choice.Delta.ToolCalls) == 0 {
+		return indexes
+	}
+	index, ok := indexes[*event.OutputIndex]
+	if !ok {
+		if event.Type != schemas.ResponsesStreamResponseTypeOutputItemAdded {
+			return indexes
+		}
+		if indexes == nil {
+			indexes = make(map[int]uint16)
+		}
+		index = uint16(len(indexes))
+		indexes[*event.OutputIndex] = index
+	}
+	choice.Delta.ToolCalls[0].Index = index
+	return indexes
+}
+
+type commentaryHold struct {
+	itemID      string
+	outputIndex int
+	text        []byte
+	logprobs    []schemas.ContentLogProb
+
+	comparing        bool
+	finalItemID      string
+	finalOutputIndex int
+	matched          int
+	finalText        []byte
+	finalLogprobs    []schemas.ContentLogProb
+}
+
+const (
+	maxPooledCommentaryTextBytes = 64 * 1024
+	maxPooledCommentaryLogprobs  = 1024
+)
+
+var commentaryHoldPool = sync.Pool{
+	New: func() interface{} {
+		return &commentaryHold{outputIndex: -1, finalOutputIndex: -1}
+	},
+}
+
+func acquireCommentaryHold() *commentaryHold {
+	hold := commentaryHoldPool.Get().(*commentaryHold)
+	hold.reset()
+	return hold
+}
+
+func releaseCommentaryHold(hold *commentaryHold) {
+	if hold == nil {
+		return
+	}
+	hold.reset()
+	commentaryHoldPool.Put(hold)
+}
+
+func (hold *commentaryHold) reset() {
+	hold.itemID = ""
+	hold.outputIndex = -1
+	hold.text = reusableCommentaryText(hold.text)
+	hold.logprobs = reusableCommentaryLogprobs(hold.logprobs)
+	hold.comparing = false
+	hold.finalItemID = ""
+	hold.finalOutputIndex = -1
+	hold.matched = 0
+	hold.finalText = reusableCommentaryText(hold.finalText)
+	hold.finalLogprobs = reusableCommentaryLogprobs(hold.finalLogprobs)
+}
+
+func reusableCommentaryText(buf []byte) []byte {
+	if cap(buf) > maxPooledCommentaryTextBytes {
+		return nil
+	}
+	return buf[:0]
+}
+
+func takeCommentaryText(buf *[]byte) string {
+	text := string(*buf)
+	if cap(*buf) > maxPooledCommentaryTextBytes {
+		*buf = nil
+	}
+	return text
+}
+
+func reusableCommentaryLogprobs(lp []schemas.ContentLogProb) []schemas.ContentLogProb {
+	if cap(lp) > maxPooledCommentaryLogprobs {
+		return nil
+	}
+	clear(lp)
+	return lp[:0]
+}
+
+func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold, heldOutputMark *map[string]interface{}) *commentaryHold {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+		if hold != nil {
+			if messageHasPhase(event.Item, "final_answer") {
+				beginFinalComparison(hold, event)
+			} else {
+				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
+				hold = nil
+			}
+		}
+		if hold == nil && messageHasPhase(event.Item, "commentary") {
+			hold = acquireCommentaryHold()
+			if event.Item.ID != nil {
+				hold.itemID = *event.Item.ID
+			}
+			if event.OutputIndex != nil {
+				hold.outputIndex = *event.OutputIndex
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+		if hold == nil {
+			break
+		}
+		if hold.comparing {
+			if finalOwnsDelta(hold, event) {
+				hold = compareFinalDelta(chunk, hold, event, heldOutputMark)
+			}
+			break
+		}
+		if commentaryOwnsDelta(hold, event) {
+			if event.Delta != nil {
+				hold.text = append(hold.text, *event.Delta...)
+			}
+			if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
+				hold.logprobs = append(hold.logprobs, lp...)
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		if hold != nil {
+			if hold.comparing {
+				hold = finishCommentaryComparison(chunk, hold)
+			} else {
+				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
+				hold = nil
+			}
+		}
+	}
+	return hold
+}
+
+func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) {
+	hold.comparing = true
+	hold.finalOutputIndex = -1
+	if event.Item != nil && event.Item.ID != nil {
+		hold.finalItemID = *event.Item.ID
+	}
+	if event.OutputIndex != nil {
+		hold.finalOutputIndex = *event.OutputIndex
+	}
+}
+
+func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse, heldOutputMark *map[string]interface{}) *commentaryHold {
+	delta := ""
+	if event.Delta != nil {
+		delta = *event.Delta
+	}
+	if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
+		hold.finalLogprobs = append(hold.finalLogprobs, lp...)
+	}
+	hold.finalText = append(hold.finalText, delta...)
+	remaining := hold.text[hold.matched:]
+
+	if len(delta) <= len(remaining) && string(remaining[:len(delta)]) == delta {
+		hold.matched += len(delta)
+		return hold
+	}
+	if len(delta) >= len(remaining) && delta[:len(remaining)] == string(remaining) {
+		hold.matched = len(hold.text)
+		writeFinalText(chunk, hold)
+	} else {
+		deliverCommentaryThenFinal(chunk, hold)
+	}
+	releaseCommentaryHold(hold)
+	return nil
+}
+
+func finishCommentaryComparison(chunk *schemas.BifrostChatResponse, hold *commentaryHold) *commentaryHold {
+	switch {
+	case hold.matched == len(hold.text) && len(hold.finalText) == len(hold.text):
+		writeFinalText(chunk, hold)
+	case len(hold.text) > 0 && len(hold.finalText) == 0 && len(hold.finalLogprobs) > 0:
+		deliverCommentaryThenFinal(chunk, hold)
+	default:
+		flushCommentaryText(chunk, hold)
+	}
+	releaseCommentaryHold(hold)
+	return nil
+}
+
+func finalOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.finalItemID != "" {
+		return *event.ItemID == hold.finalItemID
+	}
+	if event.OutputIndex != nil && hold.finalOutputIndex >= 0 {
+		return *event.OutputIndex == hold.finalOutputIndex
+	}
+	return true
+}
+
+const heldStreamOutputParam = "held_output"
+
+func takeChatDeltaText(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) []schemas.ContentLogProb {
+	if chunk == nil || len(chunk.Choices) == 0 {
+		return nil
+	}
+	var lp []schemas.ContentLogProb
+	countsAsOutput := false
+	if probs := chunk.Choices[0].LogProbs; probs != nil {
+		lp = probs.Content
+		chunk.Choices[0].LogProbs = nil
+		countsAsOutput = true
+	}
+	if choice := chunk.Choices[0].ChatStreamResponseChoice; choice != nil && choice.Delta != nil {
+		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+			countsAsOutput = true
+		}
+		choice.Delta.Content = nil
+	}
+	if countsAsOutput {
+		noteHeldStreamOutput(chunk, heldOutputMark)
+	}
+	return lp
+}
+
+func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) {
+	if *heldOutputMark == nil {
+		*heldOutputMark = map[string]interface{}{heldStreamOutputParam: true}
+	}
+	chunk.ExtraParams = *heldOutputMark
+}
+
+func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	var sb strings.Builder
+	sb.Grow(len(hold.text) + len(hold.finalText))
+	sb.Write(hold.text)
+	sb.Write(hold.finalText)
+	text := sb.String()
+	choice.Delta.Content = &text
+	if len(hold.logprobs) == 0 && len(hold.finalLogprobs) == 0 {
+		return
+	}
+	merged := append(hold.logprobs, hold.finalLogprobs...)
+	hold.logprobs = nil
+	chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: merged}
+}
+
+func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	if len(hold.finalText) > 0 {
+		text := takeCommentaryText(&hold.finalText)
+		choice.Delta.Content = &text
+	}
+	if len(hold.finalLogprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.finalLogprobs}
+		hold.finalLogprobs = nil
+	}
+}
+
+func messageHasPhase(item *schemas.ResponsesMessage, phase string) bool {
+	return item != nil && item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMessage &&
+		item.Phase != nil && *item.Phase == phase
+}
+
+func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.itemID != "" {
+		return *event.ItemID == hold.itemID
+	}
+	if event.OutputIndex != nil && hold.outputIndex >= 0 {
+		return *event.OutputIndex == hold.outputIndex
+	}
+	return true
+}
+
+func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	if len(hold.text) > 0 {
+		text := takeCommentaryText(&hold.text)
+		choice.Delta.Content = &text
+	}
+	if len(hold.logprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
+		hold.logprobs = nil
+	}
+}
+
+func normalizeChatStreamDelta(ctx *schemas.BifrostContext, event *schemas.BifrostResponsesStreamResponse, streamed map[string]struct{}) (*schemas.BifrostResponsesStreamResponse, map[string]struct{}) {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeRefusalDelta:
+		if event.Delta != nil && schemas.IsVertexPublisher(ctx) {
+			delta := *event
+			delta.Refusal = event.Delta
+			return &delta, streamed
+		}
+	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta:
+		if event.ItemID != nil {
+			if streamed == nil {
+				streamed = make(map[string]struct{})
+			}
+			streamed[*event.ItemID] = struct{}{}
+		}
+	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDone:
+		if event.Input == nil {
+			break
+		}
+		if event.ItemID != nil {
+			if _, ok := streamed[*event.ItemID]; ok {
+				break
+			}
+		}
+		delta := *event
+		delta.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+		delta.Delta = event.Input
+		return &delta, streamed
+	}
+	return event, streamed
+}
+
+type chatStreamIdentity struct {
+	id      string
+	model   string
+	created int
+}
+
+func (s *chatStreamIdentity) apply(resp *schemas.BifrostChatResponse) {
+	if resp.ID == "" {
+		resp.ID = s.id
+	} else {
+		s.id = resp.ID
+	}
+	if resp.Model == "" {
+		resp.Model = s.model
+	} else {
+		s.model = resp.Model
+	}
+	if resp.Created == 0 {
+		resp.Created = s.created
+	} else {
+		s.created = resp.Created
+	}
+}
+
+func setAssistantRoleOnce(resp *schemas.BifrostChatResponse, roleSent bool) bool {
+	if len(resp.Choices) == 0 || resp.Choices[0].ChatStreamResponseChoice == nil || resp.Choices[0].Delta == nil {
+		return roleSent
+	}
+	if roleSent {
+		resp.Choices[0].Delta.Role = nil
+	} else {
+		resp.Choices[0].Delta.Role = schemas.Ptr(string(schemas.ChatMessageRoleAssistant))
+	}
+	return true
 }

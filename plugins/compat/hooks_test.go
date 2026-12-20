@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -527,6 +528,83 @@ func newAliasDropTestPlugin(t *testing.T, supported map[string][]string, aliases
 		t.Fatalf("Init: %v", err)
 	}
 	return p
+}
+
+func TestVertexPublisherChatAfterCompat(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{"model": {"temperature"}})
+	alias := &schemas.ResolvedAlias{Config: &schemas.AliasConfig{ModelID: "meta/model", VertexAliasCfg: &schemas.VertexAliasCfg{
+		VertexEndpoint: &schemas.VertexEndpoint{Format: schemas.VertexEndpointOpenAIResponses, Publisher: "meta"},
+	}}}
+	for _, tc := range []struct {
+		name   string
+		params schemas.ChatParameters
+		reject bool
+	}{
+		{"seed", schemas.ChatParameters{Seed: new(1)}, true},
+		{"bias", schemas.ChatParameters{LogitBias: &map[string]float64{"1": 1}}, true},
+		{"empty bias", schemas.ChatParameters{LogitBias: &map[string]float64{}, LogProbs: new(false)}, false},
+		{"logprobs", schemas.ChatParameters{LogProbs: new(true), TopLogProbs: new(2), ServiceTier: new(schemas.BifrostServiceTierPriority)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestContext()
+			req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.Vertex, Model: "model", Params: &tc.params,
+			}}
+			out, _, err := p.PreLLMHook(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dropped, _ := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+			if len(dropped) == 0 || out.ChatRequest.Params.Seed != nil || out.ChatRequest.Params.LogProbs != nil {
+				t.Fatal("expected compat to filter the ordinary Vertex request")
+			}
+			if req.ChatRequest.ParamsBeforeCompat != nil || out.ChatRequest.ParamsBeforeCompat != req.ChatRequest.Params {
+				t.Fatal("only the filtered copy should reference the original parameters")
+			}
+			next, _, err := p.PreLLMHook(newTestContext(), out)
+			if err != nil || next.ChatRequest.ParamsBeforeCompat != nil {
+				t.Fatalf("a new attempt with no drops inherited the previous controls: %v", err)
+			}
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, alias)
+			prepared, restore, failure := vertex.PreparePublisherChat(ctx, out.ChatRequest)
+			if restore != nil {
+				defer restore()
+			}
+			if tc.reject {
+				if failure == nil || failure.EffectiveHTTPStatus() != 400 {
+					t.Fatalf("expected a 400 for a filtered parameter, got %v", failure)
+				}
+				return
+			}
+			if failure != nil {
+				t.Fatal(failure)
+			}
+			if tc.name == "logprobs" {
+				params := prepared.ToResponsesRequest().Params
+				if !slices.Contains(params.Include, schemas.ResponsesIncludeOutputTextLogProbs) || params.TopLogProbs == nil || *params.TopLogProbs != 2 {
+					t.Fatalf("missing logprobs on the publisher wire: %+v", params)
+				}
+				if out.ChatRequest.Params.LogProbs != nil || out.ChatRequest.Params.TopLogProbs != nil {
+					t.Fatal("publisher attempt mutated the filtered request")
+				}
+				response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+				response.ChatResponse.ExtraFields.ConvertedRequestType = schemas.ResponsesRequest
+				_, _, err = p.PostLLMHook(ctx, response, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				remaining := response.ChatResponse.ExtraFields.DroppedCompatPluginParams
+				if !slices.Equal(remaining, []string{"service_tier"}) {
+					t.Fatalf("unexpected drops on the publisher attempt: %v", remaining)
+				}
+				ctx.ClearValue(schemas.BifrostContextKeyResolvedAlias)
+				_, _, err = p.PostLLMHook(ctx, response, nil)
+				if err != nil || !slices.Equal(response.ChatResponse.ExtraFields.DroppedCompatPluginParams, dropped) {
+					t.Fatalf("lost the original drops for the next key: %v, %v", response.ChatResponse.ExtraFields.DroppedCompatPluginParams, err)
+				}
+			}
+		})
+	}
 }
 
 func newStopChatRequest(provider schemas.ModelProvider, model string) *schemas.BifrostRequest {
