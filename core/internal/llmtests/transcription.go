@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -148,18 +146,8 @@ func RunTranscriptionTest(t *testing.T, client *bifrost.Bifrost, ctx context.Con
 						t.Fatal("❌ TTS returned invalid or empty audio for round-trip test after retries")
 					}
 
-					// Save temp audio file
-					tempDir := os.TempDir()
-					audioFileName := filepath.Join(tempDir, "roundtrip_"+tc.name+"."+tc.format)
-					writeErr := os.WriteFile(audioFileName, ttsResponse.Audio, 0644)
-					require.NoError(t, writeErr, "Failed to save temp audio file")
-
-					// Register cleanup
-					t.Cleanup(func() {
-						os.Remove(audioFileName)
-					})
-
-					t.Logf("Generated TTS audio for round-trip: %s (%d bytes)", audioFileName, len(ttsResponse.Audio))
+					// The audio stays in memory; the transcription request below reads it from there.
+					t.Logf("Generated TTS audio for round-trip: %s (%d bytes)", tc.name+"."+tc.format, len(ttsResponse.Audio))
 
 					// Step 2: Transcribe the generated audio
 					transcriptionRequest = &schemas.BifrostTranscriptionRequest{

@@ -10,6 +10,8 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=../lib/curl-config.sh
+source "$SCRIPT_DIR/../lib/curl-config.sh"
 API_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$API_DIR"
 
@@ -95,10 +97,20 @@ fi
 # Create report directory
 mkdir -p "$REPORT_DIR"
 
+# OSS locks /api behind the setup token while dashboard auth is not active, and
+# this suite reads and writes client config through that API. The token is
+# written into curl config lines, which cannot carry a line break, so it is
+# checked before anything is created.
+SETUP_TOKEN="${BIFROST_E2E_SETUP_TOKEN:-${BIFROST_SETUP_TOKEN:-bifrost-e2e-setup-token}}"
+curl_config_single_line SETUP_TOKEN "$SETUP_TOKEN" || exit 1
+
 # Load provider capabilities into globals (for consistency with v1 runner)
 GLOBALS_TMP=""
 if [ -f "$PROVIDER_CAPABILITIES_JSON" ] && command -v jq &>/dev/null; then
     GLOBALS_TMP=$(mktemp)
+    # Removes the file on any exit until the cleanup trap below takes over, so a
+    # run stopped by an option or environment error leaves nothing behind.
+    trap 'rm -f "$GLOBALS_TMP"' EXIT
     jq -n --rawfile cap "$PROVIDER_CAPABILITIES_JSON" '{id: "bifrost-provider-capabilities", name: "Provider capabilities", values: [{key: "provider_capabilities", value: $cap, type: "default", enabled: true}]}' > "$GLOBALS_TMP"
 fi
 
@@ -159,12 +171,14 @@ if [ -z "$SINGLE_JSON_ENV" ]; then
 fi
 
 # Build Newman command
-# OSS locks /api behind the setup token while dashboard auth is not active, and
-# this suite reads and writes client config through that API.
-SETUP_TOKEN="${BIFROST_E2E_SETUP_TOKEN:-${BIFROST_SETUP_TOKEN:-bifrost-e2e-setup-token}}"
 SETUP_COLLECTION="$REPORT_DIR/$(basename "$COLLECTION" .postman_collection.json)-setup-token.postman_collection.json"
 node "$SCRIPT_DIR/../add-setup-token-header.mjs" "$COLLECTION" "$SETUP_COLLECTION"
 
+# Credentials reach newman through ../lib/newman-env.mjs exec, which reads them on
+# stdin and hands them over in a private environment file (merged over any -e
+# file), never on a command line any local user can read, and cleans every report
+# newman exports before publishing it 0600.
+private_pairs=()
 cmd=(newman run "$SETUP_COLLECTION")
 [ -n "$GLOBALS_TMP" ] && [ -f "$GLOBALS_TMP" ] && cmd+=(-g "$GLOBALS_TMP")
 [ -n "$SINGLE_JSON_ENV" ] && [ -f "$SINGLE_JSON_ENV" ] && cmd+=(-e "$SINGLE_JSON_ENV")
@@ -181,11 +195,13 @@ cmd+=(--env-var "base_url=$base_url")
 # 30, which the PUT requires.
 restore_placement() {
     local cfg
-    cfg=$(curl -sf -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" "$base_url/api/config?from_db=true") || return 0
+    # The setup token reaches curl as config on a pipe (-K), never on its command line,
+    # escaped so curl sends it exactly.
+    cfg=$(curl -sf -K <(printf 'header = "X-Bifrost-Setup-Token: %s"\n' "$(curl_config_quote "$SETUP_TOKEN")") "$base_url/api/config?from_db=true") || return 0
     [ "$(jq -r '.client_config.extra_fields_placement // "body"' <<<"$cfg")" = "body" ] && return 0
     echo -e "${YELLOW}Restoring extra_fields_placement to body (newman stopped before Teardown)${NC}"
     jq '{client_config: (.client_config | .extra_fields_placement = "body" | if (.log_retention_days // 0) < 1 then .log_retention_days = 30 else . end)}' <<<"$cfg" |
-        curl -sf -X PUT -H "X-Bifrost-Setup-Token: $SETUP_TOKEN" -H "Content-Type: application/json" --data-binary @- "$base_url/api/config" >/dev/null ||
+        curl -sf -X PUT -K <(printf 'header = "X-Bifrost-Setup-Token: %s"\n' "$(curl_config_quote "$SETUP_TOKEN")") -H "Content-Type: application/json" --data-binary @- "$base_url/api/config" >/dev/null ||
         echo -e "${RED}Could not restore extra_fields_placement; set it back to body by hand${NC}"
 }
 cleanup() {
@@ -194,7 +210,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-cmd+=(--env-var "setup_token=$SETUP_TOKEN")
+private_pairs+=("secret:setup_token=$SETUP_TOKEN")
 
 cmd+=(-r "$REPORTERS")
 
@@ -219,7 +235,7 @@ echo -e "${GREEN}Running tests...${NC}"
 echo ""
 
 set +e
-"${cmd[@]}"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
 EXIT_CODE=$?
 set -e
 

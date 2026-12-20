@@ -3,7 +3,7 @@
 // script's pure shell helpers are extracted and run on their own.
 import assert from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -95,6 +95,36 @@ ${inserts}
   assert.ok(ran.some((c) => c.startsWith("iptables -D OUTPUT")), `the installed IPv4 rule was left on the host; sudo ran: ${JSON.stringify(ran)}`);
   assert.ok(!ran.some((c) => c.startsWith("ip6tables -D OUTPUT")), `cleanup tried to remove an IPv6 rule that was never installed; sudo ran: ${JSON.stringify(ran)}`);
   rmSync(dir, { recursive: true, force: true });
+});
+
+// The egress check writes the proxy credentials to a file in the kept work
+// directory; the exit cleanup removes it whatever ended the run.
+await test("the exit cleanup removes the egress check's credential file", () => {
+  const cleanup = source.match(/^cleanup\(\) \{[\s\S]*?\n\}/m);
+  assert.ok(cleanup, "cleanup() not found in run-proxy-matrix.sh");
+  const preamble = source
+    .split("\n")
+    .slice(0, source.split("\n").findIndex((l) => /^cleanup\(\) \{/.test(l)))
+    .filter((l) => /^[A-Z0-9_]+=/.test(l))
+    .join("\n");
+  const dir = mkdtempSync(path.join(tmpdir(), "egress-curlrc-"));
+  const rc = path.join(dir, "egress-check.curlrc");
+  const script = `set -euo pipefail
+harness_stop_gateway() { :; }
+proxy_stop() { :; }
+${preamble}
+${cleanup[0]}
+trap cleanup EXIT
+EGRESS_CURLRC=${JSON.stringify(rc)}
+printf 'proxy-user = "u:p"\\n' > "$EGRESS_CURLRC"
+false
+`;
+  try {
+    spawnSync("bash", ["-c", script], { stdio: ["ignore", "pipe", "pipe"] });
+    assert.ok(!existsSync(rc), "the credential file was left in the work directory");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // shellFunction returns the source of a top-level bash function in the script, or "".
@@ -229,16 +259,142 @@ await test("the test-proxy-e2e job passes every env credential the proxy pillars
 
 // The fresh gateway boots the python profile, which sets setup_token and has no admin
 // account, so SetupLockMiddleware answers every /api call without the token with 401.
-await test("api_curl sends the setup token on management calls", () => {
+// The token and any admin credential reach curl as config read from a pipe (-K), so
+// they are sent without appearing on curl's command line.
+await test("api_curl sends the setup token on management calls, never on curl's command line", () => {
   const fn = shellFunction("api_curl");
   assert.ok(fn, "api_curl() not found");
+  const headers = shellFunction("api_curl_headers");
+  assert.ok(headers, "api_curl_headers() not found");
   const script = `set -euo pipefail
-curl() { printf '%s\\n' "$@"; }
+curl() {
+  printf 'argv: %s\\n' "$@"
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-K" ]; then sed 's/^/config: /' "$2"; shift; fi
+    shift
+  done
+}
+${readFileSync(path.join(REPO_ROOT, "tests/e2e/api/runners/lib/curl-config.sh"), "utf8")}
+${headers}
 ${fn}
 api_curl http://127.0.0.1:1/api/proxy-config
 `;
-  const out = execFileSync("bash", ["-c", script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BIFROST_SETUP_TOKEN: "" } });
-  assert.match(out, /^X-Bifrost-Setup-Token: bifrost-e2e-setup-token$/m, `api_curl sent no setup token: ${out}`);
+  const out = execFileSync("bash", ["-c", script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BIFROST_SETUP_TOKEN: "", PROXY_E2E_ADMIN_AUTH: "Basic YWRtaW46cHc=" } });
+  assert.match(out, /^config: header = "X-Bifrost-Setup-Token: bifrost-e2e-setup-token"$/m, `api_curl sent no setup token: ${out}`);
+  assert.match(out, /^config: header = "Authorization: Basic YWRtaW46cHc="$/m, `api_curl sent no admin credential: ${out}`);
+  assert.ok(!/^argv: .*(bifrost-e2e-setup-token|YWRtaW46cHc=)/m.test(out), `a credential is on curl's command line: ${out}`);
+});
+
+// curl reads a double-quoted config value with backslash escapes, so the management
+// headers and the proxy credentials are escaped before they are written: curl then
+// sends each value exactly as given. A local server echoes the headers it receives.
+await test("curl sends the management headers and proxy credentials exactly, backslashes and quotes included", () => {
+  const helperPath = path.join(REPO_ROOT, "tests/e2e/api/runners/lib/curl-config.sh");
+  const helper = existsSync(helperPath) ? readFileSync(helperPath, "utf8") : "";
+  const lib = readFileSync(path.join(REPO_ROOT, "tests/e2e/api/runners/proxy/proxy-lib.sh"), "utf8");
+  const auth = lib.match(/^proxy_curl_auth\(\) \{[\s\S]*?\n\}/m)?.[0];
+  assert.ok(auth, "proxy_curl_auth() not found in proxy-lib.sh");
+  const headers = shellFunction("api_curl_headers");
+  assert.ok(headers, "api_curl_headers() not found");
+  const dir = mkdtempSync(path.join(tmpdir(), "curl-config-"));
+  const server = path.join(dir, "server.cjs");
+  writeFileSync(
+    server,
+    `const http = require("http");
+const s = http.createServer((req, res) => { res.end(JSON.stringify(req.headers) + "\\n"); });
+s.listen(0, "127.0.0.1", () => { require("fs").writeFileSync(process.argv[2], String(s.address().port)); });
+setTimeout(() => process.exit(0), 20000);
+`,
+  );
+  const portFile = path.join(dir, "port");
+  const script = `set -euo pipefail
+node ${JSON.stringify(server)} ${JSON.stringify(portFile)} &
+server=$!
+trap 'kill $server 2>/dev/null' EXIT
+for _ in $(seq 100); do [ -s ${JSON.stringify(portFile)} ] && break; sleep 0.05; done
+port=$(cat ${JSON.stringify(portFile)})
+${helper}
+${headers}
+${auth}
+curl -sS --noproxy '*' -K <(api_curl_headers) "http://127.0.0.1:$port/api"
+curl -sS --noproxy '' -K <(proxy_curl_auth) -x "http://127.0.0.1:$port" "http://upstream.invalid/"
+`;
+  const values = {
+    BIFROST_SETUP_TOKEN: 'tok\\en"one\\\\',
+    PROXY_E2E_ADMIN_AUTH: 'Basic a\\"b\\\\',
+    PROXY_USER: 'us\\er"',
+    PROXY_PASS: 'p"a\\ss',
+  };
+  let out;
+  try {
+    out = execFileSync("bash", ["-c", script], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: process.env.PATH, HOME: dir, ...values },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const [management, proxied] = out.trim().split("\n").map((l) => JSON.parse(l));
+  assert.strictEqual(management["x-bifrost-setup-token"], values.BIFROST_SETUP_TOKEN);
+  assert.strictEqual(management.authorization, values.PROXY_E2E_ADMIN_AUTH);
+  assert.strictEqual(
+    proxied["proxy-authorization"],
+    "Basic " + Buffer.from(`${values.PROXY_USER}:${values.PROXY_PASS}`).toString("base64"),
+  );
+});
+
+// Every curl config line a runner writes escapes its value with curl_config_quote.
+// A line break would end a curl config line early and turn the rest of the value
+// into another option, so a value holding CR or LF is never written into one, and
+// every runner checks the values it writes before it starts.
+await test("a curl config value with a line break is refused, and every runner checks its values first", () => {
+  const helper = readFileSync(path.join(REPO_ROOT, "tests/e2e/api/runners/lib/curl-config.sh"), "utf8");
+  const run = (body, env) =>
+    spawnSync("bash", ["-c", `${helper}\n${body}`], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  for (const value of ["tok\nurl = http://127.0.0.1:1/other", "tok\rurl = x", "tok\n"]) {
+    const quoted = run('curl_config_quote "$V"', { V: value });
+    assert.notStrictEqual(quoted.status, 0, `curl_config_quote accepted ${JSON.stringify(value)}`);
+    assert.strictEqual(quoted.stdout, "", `curl_config_quote printed ${JSON.stringify(quoted.stdout)}`);
+    const checked = run('curl_config_single_line TOKEN "$V"', { V: value });
+    assert.notStrictEqual(checked.status, 0, `curl_config_single_line accepted ${JSON.stringify(value)}`);
+    assert.match(checked.stderr, /TOKEN/);
+  }
+  assert.strictEqual(run('curl_config_single_line TOKEN "$V"', { V: 'a\\b"c' }).status, 0);
+  const headers = shellFunction("api_curl_headers");
+  const config = run(`${headers}\napi_curl_headers`, { BIFROST_SETUP_TOKEN: "tok\nurl = http://127.0.0.1:1/other" }).stdout;
+  assert.ok(!/^url/m.test(config), `a line break in the token wrote another option: ${config}`);
+  const lib = readFileSync(path.join(REPO_ROOT, "tests/e2e/api/runners/proxy/proxy-lib.sh"), "utf8");
+  const extra = readFileSync(path.join(REPO_ROOT, "tests/e2e/api/runners/individual/run-newman-extra-fields-placement-tests.sh"), "utf8");
+  const checks = [
+    [source, "BIFROST_SETUP_TOKEN"],
+    [source, "PROXY_E2E_ADMIN_AUTH"],
+    [lib, "PROXY_USER"],
+    [lib, "PROXY_PASS"],
+    [extra, "SETUP_TOKEN"],
+  ];
+  const missing = checks.filter(([text, name]) => !new RegExp(`curl_config_single_line ${name} `).test(text)).map(([, name]) => name);
+  assert.deepStrictEqual(missing, [], "values written into curl config without a line-break check");
+});
+
+await test("every curl config value a runner writes is escaped", () => {
+  const runners = path.join(REPO_ROOT, "tests/e2e/api/runners");
+  const files = execFileSync("grep", ["-rlE", "--include=*.sh", `printf '[a-z-]+ = "`, runners], { encoding: "utf8" })
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  assert.ok(files.length >= 3, `only ${files.length} runner files write curl config`);
+  const bare = [];
+  for (const file of files) {
+    readFileSync(file, "utf8")
+      .split("\n")
+      .forEach((line, i) => {
+        if (/printf '[a-z-]+ = "/.test(line) && !/curl_config_quote/.test(line)) {
+          bare.push(`${path.relative(REPO_ROOT, file)}:${i + 1}: ${line.trim()}`);
+        }
+      });
+  }
+  assert.deepStrictEqual(bare, []);
 });
 
 // Squid writes a CONNECT record when the tunnel closes, and the gateway keeps idle

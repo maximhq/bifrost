@@ -272,14 +272,14 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Create VK Rotation 1m returns 200 or 201', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.oneOf([200, 201]); });",
+                  "pm.test('Create VK Rotation 1m returns 200 or 201', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.be.oneOf([200, 201]); });",
                   "if (code === 200 || code === 201) {",
                   "  var jsonData = pm.response.json();",
                   "  var vk = (jsonData && (jsonData.virtual_key || jsonData)) || null;",
                   "  pm.test('VK Rotation 1m has id and value', function() {",
                   "    pm.expect(vk).to.be.an('object');",
                   "    pm.expect(vk.id).to.be.a('string').and.not.be.empty;",
-                  "    pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  });",
                   "  pm.collectionVariables.set('vk_a_id', vk.id);",
                   "  pm.collectionVariables.set('vk_a_value', vk.value);",
@@ -335,14 +335,14 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Create VK Rotation 3m returns 200 or 201', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.oneOf([200, 201]); });",
+                  "pm.test('Create VK Rotation 3m returns 200 or 201', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.be.oneOf([200, 201]); });",
                   "if (code === 200 || code === 201) {",
                   "  var jsonData = pm.response.json();",
                   "  var vk = (jsonData && (jsonData.virtual_key || jsonData)) || null;",
                   "  pm.test('VK Rotation 3m has id and value', function() {",
                   "    pm.expect(vk).to.be.an('object');",
                   "    pm.expect(vk.id).to.be.a('string').and.not.be.empty;",
-                  "    pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  });",
                   "  pm.collectionVariables.set('vk_b_id', vk.id);",
                   "  pm.collectionVariables.set('vk_b_value', vk.value);",
@@ -398,14 +398,14 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Create VK Rotation Re-rotate returns 200 or 201', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.oneOf([200, 201]); });",
+                  "pm.test('Create VK Rotation Re-rotate returns 200 or 201', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.be.oneOf([200, 201]); });",
                   "if (code === 200 || code === 201) {",
                   "  var jsonData = pm.response.json();",
                   "  var vk = (jsonData && (jsonData.virtual_key || jsonData)) || null;",
                   "  pm.test('VK Rotation Re-rotate has id and value', function() {",
                   "    pm.expect(vk).to.be.an('object');",
                   "    pm.expect(vk.id).to.be.a('string').and.not.be.empty;",
-                  "    pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  });",
                   "  pm.collectionVariables.set('vk_c_id', vk.id);",
                   "  pm.collectionVariables.set('vk_c_value', vk.value);",
@@ -461,14 +461,14 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Create VK Rotation Zero returns 200 or 201', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.oneOf([200, 201]); });",
+                  "pm.test('Create VK Rotation Zero returns 200 or 201', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.be.oneOf([200, 201]); });",
                   "if (code === 200 || code === 201) {",
                   "  var jsonData = pm.response.json();",
                   "  var vk = (jsonData && (jsonData.virtual_key || jsonData)) || null;",
                   "  pm.test('VK Rotation Zero has id and value', function() {",
                   "    pm.expect(vk).to.be.an('object');",
                   "    pm.expect(vk.id).to.be.a('string').and.not.be.empty;",
-                  "    pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  });",
                   "  pm.collectionVariables.set('vk_d_id', vk.id);",
                   "  pm.collectionVariables.set('vk_d_value', vk.value);",
@@ -524,7 +524,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Create VK E returns 200 or 201', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.oneOf([200, 201]); });",
+                  "pm.test('Create VK E returns 200 or 201', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.be.oneOf([200, 201]); });",
                   "if (code !== 200 && code !== 201) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "pm.collectionVariables.set('vk_e_id', vk.id);",
@@ -580,7 +580,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Create VK F returns 200 or 201', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.oneOf([200, 201]); });",
+                  "pm.test('Create VK F returns 200 or 201', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.be.oneOf([200, 201]); });",
                   "if (code !== 200 && code !== 201) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "pm.collectionVariables.set('vk_f_id', vk.id);",
@@ -727,13 +727,13 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Rotate VK F returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Rotate VK F returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "var oldValue = pm.collectionVariables.get('vk_f_value');",
                   "pm.test('A fresh value is issued', function() {",
-                  "  pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
-                  "  pm.expect(vk.value).to.not.equal(oldValue);",
+                  "  pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
+                  "  pm.expect(vk.value !== oldValue, 'rotation returned the old key value').to.be.true;",
                   "});",
                   "// The heart of the default-state contract: no grace window at all.",
                   "pm.test('No grace window is opened by default', function() {",
@@ -988,7 +988,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Second rotate returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Second rotate returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "pm.test('Still no grace window on a repeat rotation', function() {",
@@ -1468,25 +1468,25 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Rotate VK B opens a 3m grace window returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Rotate VK B opens a 3m grace window returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "var oldValue = pm.collectionVariables.get('vk_b_value');",
                   "var rotateEpoch = Number(pm.collectionVariables.get('vk_b_rotate_epoch') || 0);",
                   "pm.test('Rotated value is a fresh sk-bf- secret', function() {",
-                  "  pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  pm.expect(vk.value.indexOf('sk-bf-')).to.equal(0);",
-                  "  pm.expect(vk.value).to.not.equal(oldValue);",
+                  "  pm.expect(vk.value !== oldValue, 'rotation returned the old key value').to.be.true;",
                   "});",
                   "pm.test('rotated_at is set', function() { pm.expect(vk.rotated_at).to.be.a('string').and.not.be.empty; });",
                   "pm.test('previous_value_expires_at lands 3m after rotation', function() {",
                   "  pm.expect(vk.previous_value_expires_at).to.be.a('string').and.not.be.empty;",
                   "  var exp = Date.parse(vk.previous_value_expires_at);",
-                  "  pm.expect(Math.abs(exp - (rotateEpoch + 180000)), 'expiry drift ms (body: ' + pm.response.text() + ')').to.be.below(15000);",
+                  "  pm.expect(Math.abs(exp - (rotateEpoch + 180000)), 'expiry drift ms (expected ' + (rotateEpoch + 180000) + ', observed ' + exp + ', drift ' + Math.abs(exp - (rotateEpoch + 180000)) + ')').to.be.below(15000);",
                   "});",
                   "pm.test('previous_value is never serialized', function() {",
                   "  pm.expect(Object.prototype.hasOwnProperty.call(vk, 'previous_value')).to.be.false;",
-                  "  pm.expect(pm.response.text().indexOf(oldValue)).to.equal(-1);",
+                  "  pm.expect(JSON.stringify(pm.response.json()).indexOf(oldValue) === -1, 'the answer still carries the old key value').to.be.true;",
                   "});",
                   "pm.collectionVariables.set('vk_b_new_value', vk.value);",
                   "pm.collectionVariables.set('vk_b_prev_expires_iso', vk.previous_value_expires_at || '');",
@@ -1596,25 +1596,25 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Rotate VK A opens a 1m grace window returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Rotate VK A opens a 1m grace window returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "var oldValue = pm.collectionVariables.get('vk_a_value');",
                   "var rotateEpoch = Number(pm.collectionVariables.get('vk_a_rotate_epoch') || 0);",
                   "pm.test('Rotated value is a fresh sk-bf- secret', function() {",
-                  "  pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  pm.expect(vk.value.indexOf('sk-bf-')).to.equal(0);",
-                  "  pm.expect(vk.value).to.not.equal(oldValue);",
+                  "  pm.expect(vk.value !== oldValue, 'rotation returned the old key value').to.be.true;",
                   "});",
                   "pm.test('rotated_at is set', function() { pm.expect(vk.rotated_at).to.be.a('string').and.not.be.empty; });",
                   "pm.test('previous_value_expires_at lands 1m after rotation', function() {",
                   "  pm.expect(vk.previous_value_expires_at).to.be.a('string').and.not.be.empty;",
                   "  var exp = Date.parse(vk.previous_value_expires_at);",
-                  "  pm.expect(Math.abs(exp - (rotateEpoch + 60000)), 'expiry drift ms (body: ' + pm.response.text() + ')').to.be.below(15000);",
+                  "  pm.expect(Math.abs(exp - (rotateEpoch + 60000)), 'expiry drift ms (expected ' + (rotateEpoch + 60000) + ', observed ' + exp + ', drift ' + Math.abs(exp - (rotateEpoch + 60000)) + ')').to.be.below(15000);",
                   "});",
                   "pm.test('previous_value is never serialized', function() {",
                   "  pm.expect(Object.prototype.hasOwnProperty.call(vk, 'previous_value')).to.be.false;",
-                  "  pm.expect(pm.response.text().indexOf(oldValue)).to.equal(-1);",
+                  "  pm.expect(JSON.stringify(pm.response.json()).indexOf(oldValue) === -1, 'the answer still carries the old key value').to.be.true;",
                   "});",
                   "pm.collectionVariables.set('vk_a_new_value', vk.value);",
                   "pm.collectionVariables.set('vk_a_prev_expires_iso', vk.previous_value_expires_at || '');",
@@ -1722,25 +1722,25 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Rotate VK C opens its first grace window returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Rotate VK C opens its first grace window returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "var oldValue = pm.collectionVariables.get('vk_c_value');",
                   "var rotateEpoch = Number(pm.collectionVariables.get('vk_c_rotate_epoch') || 0);",
                   "pm.test('Rotated value is a fresh sk-bf- secret', function() {",
-                  "  pm.expect(vk.value).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(typeof vk.value === 'string' && vk.value.length > 0, 'the answer carries no key value').to.be.true;",
                   "  pm.expect(vk.value.indexOf('sk-bf-')).to.equal(0);",
-                  "  pm.expect(vk.value).to.not.equal(oldValue);",
+                  "  pm.expect(vk.value !== oldValue, 'rotation returned the old key value').to.be.true;",
                   "});",
                   "pm.test('rotated_at is set', function() { pm.expect(vk.rotated_at).to.be.a('string').and.not.be.empty; });",
                   "pm.test('previous_value_expires_at lands 1m after rotation', function() {",
                   "  pm.expect(vk.previous_value_expires_at).to.be.a('string').and.not.be.empty;",
                   "  var exp = Date.parse(vk.previous_value_expires_at);",
-                  "  pm.expect(Math.abs(exp - (rotateEpoch + 60000)), 'expiry drift ms (body: ' + pm.response.text() + ')').to.be.below(15000);",
+                  "  pm.expect(Math.abs(exp - (rotateEpoch + 60000)), 'expiry drift ms (expected ' + (rotateEpoch + 60000) + ', observed ' + exp + ', drift ' + Math.abs(exp - (rotateEpoch + 60000)) + ')').to.be.below(15000);",
                   "});",
                   "pm.test('previous_value is never serialized', function() {",
                   "  pm.expect(Object.prototype.hasOwnProperty.call(vk, 'previous_value')).to.be.false;",
-                  "  pm.expect(pm.response.text().indexOf(oldValue)).to.equal(-1);",
+                  "  pm.expect(JSON.stringify(pm.response.json()).indexOf(oldValue) === -1, 'the answer still carries the old key value').to.be.true;",
                   "});",
                   "pm.collectionVariables.set('vk_c_new_value', vk.value);",
                   "pm.collectionVariables.set('vk_c_prev_expires_iso', vk.previous_value_expires_at || '');",
@@ -1787,8 +1787,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Empty ids returns 400', function() { pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(400); });",
-                  "pm.test('Error requires at least one id', function() { pm.expect(pm.response.text()).to.include('At least one virtual key ID is required'); });"
+                  "pm.test('Empty ids returns 400', function() { pm.expect(pm.response.code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(400); });",
+                  "pm.test('Error requires at least one id', function() { pm.expect(JSON.stringify(pm.response.json()).indexOf('At least one virtual key ID is required') !== -1, 'answer does not say: At least one virtual key ID is required (' + 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })() + ')').to.be.true; });"
                 ]
               }
             }
@@ -1827,8 +1827,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Blank id returns 400', function() { pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(400); });",
-                  "pm.test('Error rejects the empty id', function() { pm.expect(pm.response.text()).to.include('Virtual key ID cannot be empty'); });"
+                  "pm.test('Blank id returns 400', function() { pm.expect(pm.response.code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(400); });",
+                  "pm.test('Error rejects the empty id', function() { pm.expect(JSON.stringify(pm.response.json()).indexOf('Virtual key ID cannot be empty') !== -1, 'answer does not say: Virtual key ID cannot be empty (' + 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })() + ')').to.be.true; });"
                 ]
               }
             }
@@ -1867,8 +1867,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('All-unknown bulk rotate returns 500', function() { pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(500); });",
-                  "pm.test('Error reports the failure', function() { pm.expect(pm.response.text()).to.include('Failed to rotate virtual keys'); });"
+                  "pm.test('All-unknown bulk rotate returns 500', function() { pm.expect(pm.response.code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(500); });",
+                  "pm.test('Error reports the failure', function() { pm.expect(JSON.stringify(pm.response.json()).indexOf('Failed to rotate virtual keys') !== -1, 'answer does not say: Failed to rotate virtual keys (' + 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })() + ')').to.be.true; });"
                 ]
               }
             }
@@ -1919,7 +1919,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Partial bulk rotate returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Partial bulk rotate returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var jsonData = pm.response.json();",
                   "pm.test('Known VK rotated', function() {",
@@ -2081,8 +2081,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Unknown VK rotate returns 404', function() { pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(404); });",
-                  "pm.test('Error names the missing key', function() { pm.expect(pm.response.text()).to.include('Virtual key not found'); });"
+                  "pm.test('Unknown VK rotate returns 404', function() { pm.expect(pm.response.code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(404); });",
+                  "pm.test('Error names the missing key', function() { pm.expect(JSON.stringify(pm.response.json()).indexOf('Virtual key not found') !== -1, 'answer does not say: Virtual key not found (' + 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })() + ')').to.be.true; });"
                 ]
               }
             }
@@ -2949,7 +2949,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Rotate VK D returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Rotate VK D returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "pm.test('Zero cooldown leaves no grace window', function() {",
@@ -3218,7 +3218,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Rotate VK E returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Rotate VK E returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "pm.test('Grace window is open', function() { pm.expect(vk.previous_value_expires_at).to.be.a('string').and.not.be.empty; });",
@@ -3407,7 +3407,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var code = pm.response.code;",
-                  "pm.test('Re-rotate VK E returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Re-rotate VK E returns 200', function() { pm.expect(code, 'status ' + pm.response.code + ', error code ' + (function () { try { var j = pm.response.json(); return (j && j.error && (j.error.code || j.error.type)) || 'none'; } catch (e) { return 'none (body is not JSON)'; } })()).to.equal(200); });",
                   "if (code !== 200) { return; }",
                   "var vk = pm.response.json().virtual_key || {};",
                   "pm.test('No grace window is opened', function() {",

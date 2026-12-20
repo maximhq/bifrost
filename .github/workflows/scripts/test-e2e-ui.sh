@@ -17,4 +17,4 @@ trap 'node tests/e2e/scripts/run-e2e.mjs --down || true' EXIT
 echo "📦 Installing Playwright dependencies..."
 (cd tests/e2e && npm ci && npx playwright install --with-deps chromium)
 
-CI=true MCP_SSE_HEADERS="${MCP_SSE_HEADERS:-}" node tests/e2e/scripts/run-e2e.mjs "$@"
+CI=true node tests/e2e/scripts/run-e2e.mjs "$@"

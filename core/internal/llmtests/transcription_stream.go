@@ -3,8 +3,6 @@ package llmtests
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -120,20 +118,9 @@ func RunTranscriptionStreamTest(t *testing.T, client *bifrost.Bifrost, ctx conte
 					t.Fatal("❌ TTS returned invalid or empty audio for stream round-trip test after retries")
 				}
 
-				// Save temp audio file
-				tempDir := os.TempDir()
-				audioFileName := filepath.Join(tempDir, "stream_roundtrip_"+tc.name+"."+tc.format)
-				writeErr := os.WriteFile(audioFileName, ttsResponse.Audio, 0644)
-				if writeErr != nil {
-					t.Fatalf("Failed to save temp audio file: %v", writeErr)
-				}
+				// The audio stays in memory; the transcription request below reads it from there.
 
-				// Register cleanup
-				t.Cleanup(func() {
-					os.Remove(audioFileName)
-				})
-
-				t.Logf("Generated TTS audio for stream round-trip: %s (%d bytes)", audioFileName, len(ttsResponse.Audio))
+				t.Logf("Generated TTS audio for stream round-trip: %s (%d bytes)", tc.name+"."+tc.format, len(ttsResponse.Audio))
 
 				// Step 2: Test streaming transcription
 				streamRequest := &schemas.BifrostTranscriptionRequest{

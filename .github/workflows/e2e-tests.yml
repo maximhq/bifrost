@@ -57,8 +57,6 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Optional: for SSE MCP tests (e.g. remote proxy). Set in repo secrets.
-          MCP_SSE_HEADERS: ${{ secrets.MCP_SSE_HEADERS }}
         run: ./.github/workflows/scripts/test-e2e-ui.sh
 
       - name: Upload Playwright artifacts

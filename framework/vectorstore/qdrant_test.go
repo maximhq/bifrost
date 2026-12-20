@@ -3,6 +3,7 @@ package vectorstore
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,21 +14,28 @@ import (
 )
 
 const (
-	QdrantTestTimeout     = 30 * time.Second
-	QdrantTestCollection  = "bifrost-test-collection"
-	QdrantTestDefaultHost = "localhost"
-	QdrantTestDefaultPort = "6334"
-	QdrantTestDimension   = 384
+	QdrantTestTimeout          = 30 * time.Second
+	QdrantTestCollectionPrefix = "bifrost-test-collection"
+	QdrantTestDefaultHost      = "localhost"
+	QdrantTestDefaultPort      = "6334"
+	QdrantTestDimension        = 384
 )
 
+// QdrantTestSetup holds a store and the collections one test created. Every
+// collection name carries a suffix made for this setup, so two runs against the
+// same Qdrant never share or delete each other's collections.
 type QdrantTestSetup struct {
-	Store  *QdrantStore
-	Logger schemas.Logger
-	Config QdrantConfig
-	ctx    context.Context
-	cancel context.CancelFunc
+	Store      *QdrantStore
+	Logger     schemas.Logger
+	Config     QdrantConfig
+	Collection string // the main collection of this setup
+	created    []string
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
+// NewQdrantTestSetup connects to the Qdrant named by QDRANT_HOST and QDRANT_PORT
+// and creates a main collection only this setup uses.
 func NewQdrantTestSetup(t *testing.T) *QdrantTestSetup {
 	host := schemas.NewSecretVar(getEnvWithDefault("QDRANT_HOST", QdrantTestDefaultHost))
 	port := schemas.NewSecretVar(getEnvWithDefault("QDRANT_PORT", QdrantTestDefaultPort))
@@ -58,23 +66,40 @@ func NewQdrantTestSetup(t *testing.T) *QdrantTestSetup {
 		cancel: cancel,
 	}
 
+	setup.Collection = setup.newCollectionName(QdrantTestCollectionPrefix)
 	setup.ensureCollectionExists(t)
 
 	return setup
 }
 
+// newCollectionName returns base with a suffix unique to this call and records
+// it, so Cleanup deletes it and nothing else.
+func (ts *QdrantTestSetup) newCollectionName(base string) string {
+	name := base + "-" + generateUUID()
+	ts.created = append(ts.created, name)
+	return name
+}
+
+// Cleanup deletes every collection this setup named, and only those, then
+// closes the store.
 func (ts *QdrantTestSetup) Cleanup(t *testing.T) {
 	defer ts.cancel()
 
-	if !testing.Short() {
-		ts.cleanupTestData(t)
+	ctx, cancel := context.WithTimeout(context.Background(), QdrantTestTimeout)
+	defer cancel()
+	for _, name := range ts.created {
+		if err := ts.Store.DeleteNamespace(ctx, name); err != nil {
+			t.Logf("Warning: Failed to delete test collection %s: %v", name, err)
+		}
 	}
 
-	if err := ts.Store.Close(ts.ctx, QdrantTestCollection); err != nil {
+	if err := ts.Store.Close(ctx, ts.Collection); err != nil {
 		t.Logf("Warning: Failed to close store: %v", err)
 	}
 }
 
+// ensureCollectionExists creates the setup's main collection with the
+// properties the tests filter on.
 func (ts *QdrantTestSetup) ensureCollectionExists(t *testing.T) {
 	properties := map[string]VectorStoreProperties{
 		"key": {
@@ -115,28 +140,11 @@ func (ts *QdrantTestSetup) ensureCollectionExists(t *testing.T) {
 		},
 	}
 
-	err := ts.Store.CreateNamespace(ts.ctx, QdrantTestCollection, QdrantTestDimension, properties)
+	err := ts.Store.CreateNamespace(ts.ctx, ts.Collection, QdrantTestDimension, properties)
 	if err != nil {
-		t.Fatalf("Failed to create collection %q: %v", QdrantTestCollection, err)
+		t.Fatalf("Failed to create collection %q: %v", ts.Collection, err)
 	}
-	t.Logf("Created test collection: %s", QdrantTestCollection)
-}
-
-func (ts *QdrantTestSetup) cleanupTestData(t *testing.T) {
-	allTestKeys, _, err := ts.Store.GetAll(ts.ctx, QdrantTestCollection, []Query{}, []string{}, nil, 1000)
-	if err != nil {
-		t.Logf("Warning: Failed to get all test keys: %v", err)
-		return
-	}
-
-	for _, key := range allTestKeys {
-		err := ts.Store.Delete(ts.ctx, QdrantTestCollection, key.ID)
-		if err != nil {
-			t.Logf("Warning: Failed to delete test key %s: %v", key.ID, err)
-		}
-	}
-
-	t.Logf("Cleaned up test collection: %s", QdrantTestCollection)
+	t.Logf("Created test collection: %s", ts.Collection)
 }
 
 func TestQdrantConfig_Validation(t *testing.T) {
@@ -328,20 +336,20 @@ func TestQdrantStore_Integration(t *testing.T) {
 	require.NoError(t, err)
 
 	key := generateUUID()
-	err = setup.Store.Add(setup.ctx, QdrantTestCollection, key, generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "document"})
+	err = setup.Store.Add(setup.ctx, setup.Collection, key, generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "document"})
 	require.NoError(t, err)
 
-	result, err := setup.Store.GetChunk(setup.ctx, QdrantTestCollection, key)
+	result, err := setup.Store.GetChunk(setup.ctx, setup.Collection, key)
 	require.NoError(t, err)
 	assert.Equal(t, "document", result.Properties["type"])
 
 	keys := []string{generateUUID(), generateUUID()}
 	for i, k := range keys {
-		err = setup.Store.Add(setup.ctx, QdrantTestCollection, k, generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": i})
+		err = setup.Store.Add(setup.ctx, setup.Collection, k, generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": i})
 		require.NoError(t, err)
 	}
 
-	results, err := setup.Store.GetChunks(setup.ctx, QdrantTestCollection, keys)
+	results, err := setup.Store.GetChunks(setup.ctx, setup.Collection, keys)
 	require.NoError(t, err)
 	assert.Len(t, results, 2)
 }
@@ -360,12 +368,12 @@ func TestQdrantStore_Filtering(t *testing.T) {
 			metadata["type"] = "docx"
 			metadata["public"] = false
 		}
-		err := setup.Store.Add(setup.ctx, QdrantTestCollection, generateUUID(), generateTestEmbedding(QdrantTestDimension), metadata)
+		err := setup.Store.Add(setup.ctx, setup.Collection, generateUUID(), generateTestEmbedding(QdrantTestDimension), metadata)
 		require.NoError(t, err)
 	}
 
 	queries := []Query{{Field: "type", Operator: QueryOperatorEqual, Value: "pdf"}}
-	results, _, err := setup.Store.GetAll(setup.ctx, QdrantTestCollection, queries, []string{"type"}, nil, 10)
+	results, _, err := setup.Store.GetAll(setup.ctx, setup.Collection, queries, []string{"type"}, nil, 10)
 	require.NoError(t, err)
 	assert.Len(t, results, 2)
 
@@ -373,7 +381,7 @@ func TestQdrantStore_Filtering(t *testing.T) {
 		{Field: "type", Operator: QueryOperatorEqual, Value: "pdf"},
 		{Field: "public", Operator: QueryOperatorEqual, Value: true},
 	}
-	results, _, err = setup.Store.GetAll(setup.ctx, QdrantTestCollection, multiQuery, []string{"type"}, nil, 10)
+	results, _, err = setup.Store.GetAll(setup.ctx, setup.Collection, multiQuery, []string{"type"}, nil, 10)
 	require.NoError(t, err)
 	assert.Len(t, results, 2)
 }
@@ -387,19 +395,19 @@ func TestQdrantStore_VectorSearch(t *testing.T) {
 	defer setup.Cleanup(t)
 
 	emb := generateTestEmbedding(QdrantTestDimension)
-	err := setup.Store.Add(setup.ctx, QdrantTestCollection, generateUUID(), emb, map[string]interface{}{"type": "tech"})
+	err := setup.Store.Add(setup.ctx, setup.Collection, generateUUID(), emb, map[string]interface{}{"type": "tech"})
 	require.NoError(t, err)
 
-	err = setup.Store.Add(setup.ctx, QdrantTestCollection, generateUUID(), generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "sports"})
+	err = setup.Store.Add(setup.ctx, setup.Collection, generateUUID(), generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "sports"})
 	require.NoError(t, err)
 
-	results, err := setup.Store.GetNearest(setup.ctx, QdrantTestCollection, emb, nil, []string{"type"}, 0.1, 10)
+	results, err := setup.Store.GetNearest(setup.ctx, setup.Collection, emb, nil, []string{"type"}, 0.1, 10)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(results), 1)
 	require.NotNil(t, results[0].Score)
 
 	queries := []Query{{Field: "type", Operator: QueryOperatorEqual, Value: "tech"}}
-	results, err = setup.Store.GetNearest(setup.ctx, QdrantTestCollection, emb, queries, []string{"type"}, 0.1, 10)
+	results, err = setup.Store.GetNearest(setup.ctx, setup.Collection, emb, queries, []string{"type"}, 0.1, 10)
 	require.NoError(t, err)
 	for _, result := range results {
 		assert.Equal(t, "tech", result.Properties["type"])
@@ -435,7 +443,7 @@ func TestVectorStoreFactory_Qdrant(t *testing.T) {
 	if err != nil {
 		t.Skipf("Could not create Qdrant store: %v", err)
 	}
-	defer store.Close(context.Background(), QdrantTestCollection)
+	defer store.Close(context.Background(), QdrantTestCollectionPrefix)
 
 	qdrantStore, ok := store.(*QdrantStore)
 	assert.True(t, ok)
@@ -450,7 +458,7 @@ func TestQdrantStore_DimensionHandling(t *testing.T) {
 	setup := NewQdrantTestSetup(t)
 	defer setup.Cleanup(t)
 
-	testCollection := "TestDim"
+	testCollection := setup.newCollectionName("TestDim")
 	props := map[string]VectorStoreProperties{"type": {DataType: VectorStorePropertyTypeString}}
 
 	err := setup.Store.CreateNamespace(setup.ctx, testCollection, 512, props)
@@ -484,23 +492,23 @@ func TestQdrantStore_ErrorHandling(t *testing.T) {
 	setup := NewQdrantTestSetup(t)
 	defer setup.Cleanup(t)
 
-	_, err := setup.Store.GetChunk(setup.ctx, QdrantTestCollection, generateUUID())
+	_, err := setup.Store.GetChunk(setup.ctx, setup.Collection, generateUUID())
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 
-	err = setup.Store.Add(setup.ctx, QdrantTestCollection, "", generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "test"})
+	err = setup.Store.Add(setup.ctx, setup.Collection, "", generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "test"})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "id is required")
 
-	err = setup.Store.Add(setup.ctx, QdrantTestCollection, "not-a-uuid", generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "test"})
+	err = setup.Store.Add(setup.ctx, setup.Collection, "not-a-uuid", generateTestEmbedding(QdrantTestDimension), map[string]interface{}{"type": "test"})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid id format")
 
-	err = setup.Store.Delete(setup.ctx, QdrantTestCollection, "")
+	err = setup.Store.Delete(setup.ctx, setup.Collection, "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "id is required")
 
-	err = setup.Store.Delete(setup.ctx, QdrantTestCollection, "not-a-uuid")
+	err = setup.Store.Delete(setup.ctx, setup.Collection, "not-a-uuid")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid id format")
 }
@@ -515,10 +523,8 @@ func TestQdrantStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	setup := NewQdrantTestSetup(t)
 	defer setup.Cleanup(t)
 
-	collection := "TestDimGuard"
+	collection := setup.newCollectionName("TestDimGuard")
 	props := map[string]VectorStoreProperties{"type": {DataType: VectorStorePropertyTypeString}}
-	_ = setup.Store.DeleteNamespace(setup.ctx, collection)
-	defer func() { _ = setup.Store.DeleteNamespace(setup.ctx, collection) }()
 
 	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, collection, 512, props))
 	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, collection, 512, props))
@@ -539,10 +545,8 @@ func TestQdrantStore_GetNearestScoresCosineSimilarity(t *testing.T) {
 	setup := NewQdrantTestSetup(t)
 	defer setup.Cleanup(t)
 
-	collection := "TestCosineScore"
+	collection := setup.newCollectionName("TestCosineScore")
 	props := map[string]VectorStoreProperties{"label": {DataType: VectorStorePropertyTypeString}}
-	_ = setup.Store.DeleteNamespace(setup.ctx, collection)
-	defer func() { _ = setup.Store.DeleteNamespace(setup.ctx, collection) }()
 	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, collection, 2, props))
 
 	require.NoError(t, setup.Store.Add(setup.ctx, collection, generateUUID(), unitVectorAtCosine(2, 0.9), map[string]interface{}{"label": "close"}))
@@ -567,8 +571,8 @@ func TestQdrantStore_DeleteMissingIDSucceeds(t *testing.T) {
 	defer setup.Cleanup(t)
 
 	props := map[string]VectorStoreProperties{"type": {DataType: VectorStorePropertyTypeString}}
-	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, QdrantTestCollection, QdrantTestDimension, props))
-	assert.NoError(t, setup.Store.Delete(setup.ctx, QdrantTestCollection, generateUUID()))
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, setup.Collection, QdrantTestDimension, props))
+	assert.NoError(t, setup.Store.Delete(setup.ctx, setup.Collection, generateUUID()))
 }
 
 // TestQdrantStore_DeleteFromMissingCollectionSucceeds pins deleting from a collection that does not
@@ -581,7 +585,24 @@ func TestQdrantStore_DeleteFromMissingCollectionSucceeds(t *testing.T) {
 	setup := NewQdrantTestSetup(t)
 	defer setup.Cleanup(t)
 
-	collection := "TestDeleteFromMissingCollection"
-	_ = setup.Store.DeleteNamespace(setup.ctx, collection)
+	// A name no run has created, so the collection is missing without deleting anything.
+	collection := setup.newCollectionName("TestDeleteFromMissingCollection")
 	assert.NoError(t, setup.Store.Delete(setup.ctx, collection, generateUUID()))
+}
+
+// TestQdrantTestSetupNamesCollectionsPerSetup pins that each setup names its
+// collections with a suffix of its own and that Cleanup's list holds only the
+// names that setup made, so parallel runs against one Qdrant never delete each
+// other's collections. Needs no Qdrant.
+func TestQdrantTestSetupNamesCollectionsPerSetup(t *testing.T) {
+	a, b := &QdrantTestSetup{}, &QdrantTestSetup{}
+	aMain, bMain := a.newCollectionName(QdrantTestCollectionPrefix), b.newCollectionName(QdrantTestCollectionPrefix)
+	aDim := a.newCollectionName("TestDim")
+
+	assert.NotEqual(t, aMain, bMain, "two setups must never share a collection")
+	assert.NotEqual(t, QdrantTestCollectionPrefix, aMain, "the shared fixed name must never be used")
+	assert.True(t, strings.HasPrefix(aMain, QdrantTestCollectionPrefix+"-"), aMain)
+	assert.True(t, strings.HasPrefix(aDim, "TestDim-"), aDim)
+	assert.Equal(t, []string{aMain, aDim}, a.created, "a deletes only what it named")
+	assert.Equal(t, []string{bMain}, b.created, "b deletes only what it named")
 }
