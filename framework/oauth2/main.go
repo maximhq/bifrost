@@ -198,7 +198,7 @@ func (p *OAuth2Provider) cleanupFlow(ctx context.Context, sessionID string) {
 // scope minted for it: a relay's sign-in has its own page and routes, apart from MCP's.
 func userSignInPage(target schemas.CredentialTarget) (path, tempTokenScope string) {
 	if target.Kind == schemas.CredentialTargetRelay {
-		return "/workspace/relays/auth", temptoken.RelayAuthScopeName
+		return "/workspace/relay-sessions/auth", temptoken.RelayAuthScopeName
 	}
 	return "/workspace/mcp-sessions/auth", temptoken.MCPAuthScopeName
 }

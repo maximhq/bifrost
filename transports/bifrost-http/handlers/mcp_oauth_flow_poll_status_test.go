@@ -117,8 +117,8 @@ func TestPerUserCallbackRedirect_SendsARelaySignInToTheRelayPages(t *testing.T) 
 		success         bool
 		want            string
 	}{
-		{success: true, want: "/workspace/relays/auth?status=success&relay=crm"},
-		{userMsg: "denied", want: "/workspace/relays/auth?status=failed&relay=crm&error=denied"},
+		{success: true, want: "/workspace/relay-sessions/auth?status=success&relay=crm"},
+		{userMsg: "denied", want: "/workspace/relay-sessions/auth?status=failed&relay=crm&error=denied"},
 		{origin: "home", success: true, want: "/workspace/home?tab=access&sign_in=connected&relay=crm"},
 		{userMsg: "denied", origin: "home", want: "/workspace/home?tab=access&sign_in=failed&relay=crm&error=denied"},
 	} {

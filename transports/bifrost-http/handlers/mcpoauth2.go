@@ -415,7 +415,7 @@ func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigS
 }
 
 // relaySignInRedirect is perUserCallbackRedirect for a relay's sign-in: the Home page it was
-// started from, naming the relay, else the relay sessions page for a dashboard visitor, else the
+// started from, naming the relay, else the relay credentials page for a dashboard visitor, else the
 // relay sign-in page showing the outcome to a temp-token visitor.
 func relaySignInRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool, origin, relayName string) string {
 	if origin == configstoreTables.MCPOauthFlowOriginHome {
@@ -428,13 +428,13 @@ func relaySignInRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore
 	authenticated := cookieToken != "" && validateSession(ctx, store, cookieToken)
 	switch {
 	case success && authenticated:
-		return lib.WithBasePath("/workspace/relays/sessions?completed=1")
+		return lib.WithBasePath("/workspace/relay-sessions?completed=1")
 	case success:
-		return lib.WithBasePath("/workspace/relays/auth?status=success&relay=" + url.QueryEscape(relayName))
+		return lib.WithBasePath("/workspace/relay-sessions/auth?status=success&relay=" + url.QueryEscape(relayName))
 	case authenticated:
-		return lib.WithBasePath("/workspace/relays/sessions?error=" + url.QueryEscape(userMsg))
+		return lib.WithBasePath("/workspace/relay-sessions?error=" + url.QueryEscape(userMsg))
 	}
-	return lib.WithBasePath("/workspace/relays/auth?status=failed&relay=" + url.QueryEscape(relayName) + "&error=" + url.QueryEscape(userMsg))
+	return lib.WithBasePath("/workspace/relay-sessions/auth?status=failed&relay=" + url.QueryEscape(relayName) + "&error=" + url.QueryEscape(userMsg))
 }
 
 // withToolsPending marks a per-user sign-in success redirect to say clientName's

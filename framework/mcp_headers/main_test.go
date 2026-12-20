@@ -279,7 +279,7 @@ func TestInitiateUserSubmissionFlowKeepsTheTargetsKind(t *testing.T) {
 
 	assert.NotEqual(t, mcpFlow.FlowID, relayFlow.FlowID, "a relay submission must not reuse an MCP client's pending flow")
 	assert.Equal(t, "http://localhost:8080/workspace/mcp-sessions/auth?flow="+mcpFlow.FlowID+"&kind=headers", mcpFlow.FrontendURL)
-	assert.Equal(t, "http://localhost:8080/workspace/relays/auth?flow="+relayFlow.FlowID+"&kind=headers", relayFlow.FrontendURL, "a relay's submission opens the relay page")
+	assert.Equal(t, "http://localhost:8080/workspace/relay-sessions/auth?flow="+relayFlow.FlowID+"&kind=headers", relayFlow.FrontendURL, "a relay's submission opens the relay page")
 	assert.Equal(t, schemas.CredentialTargetRelay, store.headerFlows[relayFlow.FlowID].TargetKind)
 	assert.Equal(t, schemas.CredentialTargetMCPClient, store.headerFlows[mcpFlow.FlowID].TargetKind)
 

@@ -479,7 +479,7 @@ export const perUserOAuth = folder("Per-user OAuth: each virtual key signs in to
     r: "puoRelay", vk: "puoAliceValue", tag: "puo2",
     test: [
       ...authRequiredLines("no credential", "puoRelay", "oauth"),
-      "pm.test('no credential: the URL to visit is the relay sign-in page for the flow', function () { var ar = authRequired() || {}; pm.expect(ar.authorize_url, pm.response.text()).to.include('/workspace/relays/auth?flow=' + ar.session_id); pm.expect(ar.authorize_url, pm.response.text()).to.not.include('mcp-sessions'); });",
+      "pm.test('no credential: the URL to visit is the relay sign-in page for the flow', function () { var ar = authRequired() || {}; pm.expect(ar.authorize_url, pm.response.text()).to.include('/workspace/relay-sessions/auth?flow=' + ar.session_id); pm.expect(ar.authorize_url, pm.response.text()).to.not.include('mcp-sessions'); });",
       "pm.collectionVariables.set('puoAliceFlow', (authRequired() || {}).session_id || '');",
       "var flow = encodeURIComponent((authRequired() || {}).session_id || '');",
       "api('GET', '/api/relay-sessions/oauth-flows/' + flow, undefined, function (err, res, j) { pm.test('no credential: the relay sign-in route names the relay and no MCP client', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); pm.expect((j.relay || {}).name, res.text()).to.eql(pm.collectionVariables.get('puoRelay')); pm.expect(j.mcp_client, res.text()).to.equal(undefined); pm.expect(j.flow_mode, res.text()).to.eql('vk'); }); });",
@@ -771,7 +771,7 @@ export const perUserHeaders = folder("Per-user headers: each virtual key submits
     r: "puhRelay", vk: "puhAliceValue", tag: "puh2", path: "/v1/echo",
     test: [
       ...authRequiredLines("no values", "puhRelay", "headers"),
-      "pm.test('no values: the header to submit is named', function () { var ar = authRequired() || {}; pm.expect(ar.required_header_keys, pm.response.text()).to.eql(['x-user-key']); pm.expect(ar.submit_url, pm.response.text()).to.include('/workspace/relays/auth?flow=' + ar.session_id + '&kind=headers'); pm.expect(ar.submit_url, pm.response.text()).to.not.include('mcp-sessions'); });",
+      "pm.test('no values: the header to submit is named', function () { var ar = authRequired() || {}; pm.expect(ar.required_header_keys, pm.response.text()).to.eql(['x-user-key']); pm.expect(ar.submit_url, pm.response.text()).to.include('/workspace/relay-sessions/auth?flow=' + ar.session_id + '&kind=headers'); pm.expect(ar.submit_url, pm.response.text()).to.not.include('mcp-sessions'); });",
       "pm.collectionVariables.set('puhAliceFlow', (authRequired() || {}).session_id || '');",
     ],
   }),

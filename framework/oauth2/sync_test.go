@@ -1428,7 +1428,7 @@ func TestInitiateUserOAuthFlow_KeepsTheTargetsKind(t *testing.T) {
 	relayFlow, relayFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, relay, "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
 	require.NoError(t, err)
 	assert.Equal(t, "http://localhost/workspace/mcp-sessions/auth?flow="+mcpFlowID, mcpFlow.AuthorizeURL, "an MCP client's sign-in opens the MCP sign-in page")
-	assert.Equal(t, "http://localhost/workspace/relays/auth?flow="+relayFlowID, relayFlow.AuthorizeURL, "a relay's sign-in opens the relay sign-in page")
+	assert.Equal(t, "http://localhost/workspace/relay-sessions/auth?flow="+relayFlowID, relayFlow.AuthorizeURL, "a relay's sign-in opens the relay sign-in page")
 
 	assert.NotEqual(t, mcpFlowID, relayFlowID, "a relay sign-in must not reuse an MCP client's pending flow")
 	assert.Equal(t, schemas.CredentialTargetRelay, store.oauthFlows[relayFlowID].TargetKind)

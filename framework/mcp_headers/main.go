@@ -496,7 +496,7 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 // temp-token scope minted for it: a relay's submission has its own page and routes, apart from MCP's.
 func headersSubmissionPage(target schemas.CredentialTarget) (path, tempTokenScope string) {
 	if target.Kind == schemas.CredentialTargetRelay {
-		return "/workspace/relays/auth", temptoken.RelayHeadersAuthScopeName
+		return "/workspace/relay-sessions/auth", temptoken.RelayHeadersAuthScopeName
 	}
 	return "/workspace/mcp-sessions/auth", temptoken.MCPHeadersAuthScopeName
 }
