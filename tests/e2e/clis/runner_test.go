@@ -29,6 +29,59 @@ var killedCommands sync.Map // *exec.Cmd -> struct{}
 // own subprocess.
 var errSubprocessKilled = errors.New("harness killed this cell's subprocess")
 
+// cliEnvNames lists the variables of the harness's own environment a CLI
+// process inherits: what any process needs to run (search path, home, temp
+// directory, user, shell, locale, terminal, time zone), proxy settings and the
+// extra CA bundle. The job's provider and cloud secrets are not among them; a
+// CLI reaches providers only through the gateway, with the URL and key the
+// cell puts in its own environment.
+var cliEnvNames = map[string]bool{
+	"PATH": true, "HOME": true, "TMPDIR": true, "TMP": true, "TEMP": true,
+	"USER": true, "LOGNAME": true, "SHELL": true, "LANG": true, "LANGUAGE": true,
+	"TERM": true, "TZ": true, "NO_COLOR": true, "CI": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "no_proxy": true,
+	"NODE_EXTRA_CA_CERTS": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+	"SYSTEMROOT": true, "APPDATA": true, "LOCALAPPDATA": true, "USERPROFILE": true,
+}
+
+// cliEnvPrefixes lists the prefixes of inherited variables that carry locale
+// and directory settings (LC_ALL, XDG_CONFIG_HOME, ...).
+var cliEnvPrefixes = []string{"LC_", "XDG_"}
+
+// cliEnv builds a CLI process's environment from the allowed variables of the
+// harness's environment (cliEnvNames, cliEnvPrefixes) followed by the cell's
+// own variables, which win over an inherited one of the same name. Runs in
+// O(n) in the number of variables.
+func cliEnv(cell []string) []string {
+	return filterCLIEnv(os.Environ(), cell)
+}
+
+// filterCLIEnv keeps the allowed entries of inherited and appends cell.
+func filterCLIEnv(inherited, cell []string) []string {
+	out := make([]string, 0, len(cliEnvNames)+len(cell))
+	for _, kv := range inherited {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if cliEnvNames[name] || hasAnyPrefix(name, cliEnvPrefixes) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, cell...)
+}
+
+// hasAnyPrefix reports whether s starts with one of prefixes.
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // markKilled records that the signal handler killed cmd.
 func markKilled(cmd *exec.Cmd) { killedCommands.Store(cmd, struct{}{}) }
 
@@ -250,7 +303,7 @@ func runSingleTurn(ctx context.Context, t *testing.T, cli CLI, model string, tur
 
 	args := cli.SingleTurnArgs(model, turn.Send, extra)
 	cmd := prepareCmd(exec.CommandContext(cctx, cli.Binary, args...))
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = cliEnv(env)
 
 	var combined bytes.Buffer
 	cmd.Stdout = teeWriter(&combined, mirror)
@@ -314,7 +367,7 @@ func (d *claudeStreamJSON) Start(ctx context.Context, t *testing.T, cli CLI, mod
 	}
 
 	cmd := prepareCmd(exec.CommandContext(cctx, cli.Binary, args...))
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = cliEnv(env)
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -684,7 +737,7 @@ func (d *codexResume) Send(t *testing.T, prompt string, timeout time.Duration) (
 	d.turnIndex++
 
 	cmd := prepareCmd(exec.CommandContext(cctx, d.cli.Binary, args...))
-	cmd.Env = append(os.Environ(), d.envBase...)
+	cmd.Env = cliEnv(d.envBase)
 
 	var stdout bytes.Buffer
 	cmd.Stdout = teeWriter(&stdout, d.mirror)
@@ -765,7 +818,7 @@ func (d *opencodeResume) Send(t *testing.T, prompt string, timeout time.Duration
 	d.turnIndex++
 
 	cmd := prepareCmd(exec.CommandContext(cctx, d.cli.Binary, args...))
-	cmd.Env = append(os.Environ(), d.envBase...)
+	cmd.Env = cliEnv(d.envBase)
 
 	var stdout bytes.Buffer
 	cmd.Stdout = teeWriter(&stdout, d.mirror)

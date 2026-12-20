@@ -231,7 +231,8 @@ cleanup_ports() {
 install_vegeta() {
   if ! command -v vegeta &> /dev/null; then
     log_info "Installing Vegeta load testing tool..."
-    go install github.com/tsenart/vegeta/v12@latest
+    # One reviewed release, never whatever is newest when the job runs.
+    go install github.com/tsenart/vegeta/v12@v12.13.0
     export PATH="$PATH:$(go env GOPATH)/bin"
     if ! command -v vegeta &> /dev/null; then
       log_error "Failed to install Vegeta"
@@ -269,20 +270,44 @@ build_bifrost_http() {
   cd "${WORK_DIR}"
 }
 
-# Clone and setup mocker from bifrost-benchmarking
-setup_mocker() {
-  if [ -d "${BENCHMARK_DIR}" ]; then
-    log_info "Updating bifrost-benchmarking repository..."
-    cd "${BENCHMARK_DIR}"
-    git pull --quiet || true
-    cd "${WORK_DIR}"
-  else
-    log_info "Cloning bifrost-benchmarking repository..."
+# check_benchmark_checkout: in CI (CI or GITHUB_ACTIONS set) the workflow checks
+# out the reviewed commit of bifrost-benchmarking, named by BENCHMARK_SHA; the
+# checkout is run as it is and is never pulled or cloned, and a missing checkout
+# or one at another commit stops the run before anything is built. Outside CI a
+# missing checkout is cloned, and when BENCHMARK_SHA is set the checkout must be
+# at it too.
+check_benchmark_checkout() {
+  local in_ci=0
+  if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
+    in_ci=1
+  fi
+  if [ "${in_ci}" = "1" ]; then
+    if [[ ! "${BENCHMARK_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "BENCHMARK_SHA must name the reviewed bifrost-benchmarking commit in CI (got '${BENCHMARK_SHA:-}')" >&2
+      exit 1
+    fi
+    if [ ! -d "${BENCHMARK_DIR}" ]; then
+      echo "no bifrost-benchmarking checkout at ${BENCHMARK_DIR}; CI checks out ${BENCHMARK_SHA} there" >&2
+      exit 1
+    fi
+  elif [ ! -d "${BENCHMARK_DIR}" ]; then
+    echo "cloning bifrost-benchmarking into ${BENCHMARK_DIR}" >&2
     mkdir -p "$(dirname "${BENCHMARK_DIR}")"
     git clone --depth 1 https://github.com/maximhq/bifrost-benchmarking.git "${BENCHMARK_DIR}"
-    cd "${WORK_DIR}"
   fi
+  if [ -n "${BENCHMARK_SHA:-}" ]; then
+    local head
+    head="$(git -C "${BENCHMARK_DIR}" rev-parse HEAD 2>/dev/null || true)"
+    if [ "${head}" != "${BENCHMARK_SHA}" ]; then
+      echo "bifrost-benchmarking at ${BENCHMARK_DIR} is at '${head}', not the reviewed commit BENCHMARK_SHA=${BENCHMARK_SHA}" >&2
+      exit 1
+    fi
+  fi
+}
 
+# Set up the mocker from the bifrost-benchmarking checkout
+setup_mocker() {
+  check_benchmark_checkout
   log_success "Mocker setup complete"
 }
 
@@ -1237,9 +1262,10 @@ main() {
   log_info "Phase 2: Stress test — non-streaming + streaming, ${STRESS_MOCKER_LATENCY_MS}ms mocker, ${STRESS_DURATION}s each"
 
   check_dependencies
+  # The benchmark checkout is validated before anything is installed or built.
+  setup_mocker
   install_vegeta
   build_bifrost_http
-  setup_mocker
   patch_mocker_for_load_test
   build_mocker
   initialize_results

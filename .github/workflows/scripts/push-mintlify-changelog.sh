@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
+# Publishes the changelog page of a release on the release branch.
+#
+# The release inputs (each module's changelog.md and version file) are read from
+# the checkout the script runs in, the release's own commit. The output is
+# written in a separate worktree at the tip of origin's branch, fetched before
+# anything is written: the page, docs.json, and each module changelog.md cleared
+# when the tip still holds the content this page publishes. The commit is pushed
+# as a plain fast-forward of that tip. When the tip already has the page (a
+# rerun after the push), nothing changes. Any failure stops the script.
+set -eo pipefail
 
-VERSION=$1
+VERSION=${1:-}
 
 if [ -z "$VERSION" ]; then
   echo "Usage: $0 <version>"
@@ -10,8 +20,21 @@ fi
 
 VERSION="v$VERSION"
 
-# Check if this page already exists in docs/changelogs/
-if [ -f "docs/changelogs/$VERSION.mdx" ]; then
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [ "$CURRENT_BRANCH" = "HEAD" ]; then
+  # In detached HEAD state (common in CI), use GITHUB_REF_NAME or default to main
+  CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
+fi
+
+echo "Fetching the tip of origin/$CURRENT_BRANCH..."
+git fetch --quiet origin "$CURRENT_BRANCH"
+DEST="$(mktemp -d "${TMPDIR:-/tmp}/bifrost-changelog.XXXXXX")"
+cleanup_dest() { git worktree remove --force "$DEST" >/dev/null 2>&1 || rm -rf "$DEST"; }
+trap cleanup_dest EXIT
+git worktree add --quiet --detach "$DEST" FETCH_HEAD
+
+# Check if this page already exists on the branch
+if [ -f "$DEST/docs/changelogs/$VERSION.mdx" ]; then
   echo "✅ Changelog for $VERSION already exists"
   exit 0
 fi
@@ -167,10 +190,12 @@ append_section () {
     version_body=$(get_file_content "$version_file_path")
     # Build the changelog section
     CHANGELOG_BODY+=$'\n'"<Update label=\"$label\" description=\"$version_body\">"$'\n'"$content"$'\n\n'"</Update>"
-    # Clear the changelog file after processing
-    printf '' > "$path"
-    # Track this file for git commit
-    CLEANED_CHANGELOG_FILES+=("$path")
+    # Clear the changelog file on the branch when it still holds what this page
+    # publishes; a newer entry added on the branch since the release stays.
+    if cmp -s "$path" "$DEST/$path"; then
+      printf '' > "$DEST/$path"
+      CLEANED_CHANGELOG_FILES+=("$path")
+    fi
   fi
 }
 
@@ -189,9 +214,10 @@ for plugin in plugins/*; do
   append_section "$name" "$plugin/changelog.md"
 done
 
-# Write to file
+# Write to file, in the destination worktree from here on
+cd "$DEST"
 mkdir -p docs/changelogs
-echo "$CHANGELOG_BODY" > docs/changelogs/$VERSION.mdx
+echo "$CHANGELOG_BODY" > "docs/changelogs/$VERSION.mdx"
 
 # Update docs.json to include this new changelog route in the Changelogs tab pages array
 # Uses month-based grouping: current month at top level, older months in groups
@@ -364,21 +390,8 @@ if ! grep -q "\"$route\"" docs/docs.json; then
   "
 fi
 
-# Pulling again before committing
-CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-if [ "$CURRENT_BRANCH" = "HEAD" ]; then
-  # In detached HEAD state (common in CI), use GITHUB_REF_NAME or default to main
-  CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
-fi
-
-echo "Pulling latest changes from origin/$CURRENT_BRANCH..."
-if ! git pull origin "$CURRENT_BRANCH"; then
-  echo "❌ Error: git pull origin $CURRENT_BRANCH failed"
-  exit 1
-fi
-
 # Commit and push changes
-git add docs/changelogs/$VERSION.mdx
+git add "docs/changelogs/$VERSION.mdx"
 git add docs/docs.json
 # Add all cleaned changelog files
 for file in "${CLEANED_CHANGELOG_FILES[@]}"; do
@@ -387,4 +400,4 @@ done
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 git commit -m "Adds changelog for $VERSION --skip-ci"
-git push origin "$CURRENT_BRANCH"
+git push origin "HEAD:refs/heads/$CURRENT_BRANCH"

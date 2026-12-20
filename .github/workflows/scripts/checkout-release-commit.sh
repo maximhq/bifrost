@@ -5,15 +5,16 @@
 #
 # Usage: checkout-release-commit.sh <commit> <branch>
 #
-# With an empty <commit> (the release commit could not be resolved) the tip of
-# <branch> is pulled and a warning says so. Prints the commit now checked out.
+# An empty <commit> (the release commit could not be resolved) fails the job:
+# building whatever the branch holds now would include commits nobody approved.
+# Prints the commit now checked out.
 set -euo pipefail
 
 COMMIT="${1:-}"
 BRANCH="${2:?branch is required}"
 if [[ -z "$COMMIT" ]]; then
-  echo "::warning title=Release commit unknown::building from the tip of ${BRANCH}" >&2
-  git pull origin "$BRANCH" >&2
+  echo "::error title=Release commit unknown::the release commit was not resolved; refusing to build the tip of ${BRANCH}" >&2
+  exit 1
 elif [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
   echo "::error::release commit '${COMMIT}' is not a full commit SHA" >&2
   exit 1

@@ -34,9 +34,12 @@ if [ "$CURRENT_BRANCH" = "HEAD" ]; then
   CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
 fi
 
-echo "Pulling latest changes from origin/$CURRENT_BRANCH..."
-if ! git pull origin "$CURRENT_BRANCH"; then
-  echo "❌ Error: git pull origin $CURRENT_BRANCH failed"
+# HEAD is the commit this plugin's release starts from (RELEASE_START_SHA): the
+# checkout the workflow made, or the previous plugin's release commit when
+# release-all-plugins.sh releases several. Nothing is pulled.
+: "${RELEASE_START_SHA:?RELEASE_START_SHA is required (the commit this release starts from)}"
+if [[ "$(git rev-parse HEAD)" != "$RELEASE_START_SHA" ]]; then
+  echo "❌ Error: HEAD is not the release start commit $RELEASE_START_SHA"
   exit 1
 fi
 
@@ -101,11 +104,16 @@ if ! git diff --cached --quiet; then
   git config user.name "github-actions[bot]"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   echo "🔧 Committing and pushing changes..."
-  git commit -m "plugins/${PLUGIN_NAME}: bump core to $CORE_VERSION and framework to $FRAMEWORK_VERSION --skip-ci"
-  git push -u origin HEAD
+  git commit -m "plugins/${PLUGIN_NAME}: bump core to $CORE_VERSION and framework to $FRAMEWORK_VERSION --skip-ci" \
+    -m "$("$(dirname "$0")/release-push-commit.sh" --trailer)"
 else
   echo "ℹ️ No staged changes to commit"
 fi
+# Publishes the bump (if any) as a fast-forward of the start commit, fails when
+# the branch moved after it, and writes sha=. The tag below goes on that commit.
+CONTINUED_FLAG=()
+[[ "${RELEASE_MORE_COMMITS:-0}" == 1 ]] && CONTINUED_FLAG=(--continued)
+"$(dirname "$0")/release-push-commit.sh" "$RELEASE_START_SHA" "$CURRENT_BRANCH" "${CONTINUED_FLAG[@]}" >/dev/null
 
 # Capturing changelog
 CHANGELOG_BODY=$(cat $PLUGIN_DIR/changelog.md)
@@ -147,12 +155,9 @@ fi
 # Create and push tag
 echo "🏷️ Creating tag: $TAG_NAME"
 
-if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
-  echo "ℹ️ Tag already exists: $TAG_NAME (skipping creation)"
-else
-  git tag "$TAG_NAME" -m "Release plugin $PLUGIN_NAME v$PLUGIN_VERSION" -m "$CHANGELOG_BODY"
-  git push origin "$TAG_NAME"
-fi
+# Tags HEAD, the module's release commit; a rerun finds an existing tag on it and
+# goes on, and a tag on another commit fails the job (release-tag.sh).
+"$(dirname "$0")/release-tag.sh" "$TAG_NAME" "Release plugin $PLUGIN_NAME v$PLUGIN_VERSION" "$CHANGELOG_BODY"
 
 # Create GitHub release
 TITLE="Plugin $PLUGIN_NAME v$PLUGIN_VERSION"
