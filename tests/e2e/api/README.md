@@ -1194,6 +1194,9 @@ CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 The retry scenarios point a provider at a scripted upstream, `runners/provider-error-fixture.mjs`,
 which answers by model name. The runner starts it on `PROVIDER_ERROR_FIXTURE_PORT` (default 8791)
 and stops it afterwards, so that port must be free and the server must reach it on 127.0.0.1.
+If the server cannot reach the runner's loopback address, set `PROVIDER_ERROR_FIXTURE_URL` to a
+running fixture that both Newman and the server can reach; the runner then skips the local start
+and the port check.
 
 ```bash
 ./runners/individual/run-newman-routing-wiring-tests.sh --binary /path/to/bifrost-http  # --port, default 8094

@@ -125,7 +125,7 @@ With the defaults of `retry_backoff_initial = 500ms` and `retry_backoff_max = 50
 |-----------|----------|---------------|-------------------------------|
 | Network error (DNS, connection refused) | Yes | No - same key reused | Yes |
 | `5xx` server errors (500, 502, 503, 504, 520-523, 529) | Yes | No - same key reused | Yes |
-| Cloudflare `524` (origin accepted the request but did not answer in time) | No | - | - |
+| Cloudflare `524` (origin accepted the request but did not answer in time) | No, unless the error message matches another row (such as a rate limit) | - | - |
 | Rate limit (`429` or rate-limit message pattern) | Yes | Yes - rate-limited key may be retried later in the cycle | Yes - account-level quotas may be shared across keys |
 | Rejected credential (`401`, bare `403`, or the provider's own code for a bad key) | Yes | Yes - failing key marked **permanently dead** for this request | No - waiting can't revive a bad credential |
 | Exhausted quota (`402`, OpenAI `insufficient_quota`, Anthropic "credit balance") | Yes | Yes - failing key marked **permanently dead** for this request | No - waiting can't refill an account |
