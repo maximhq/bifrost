@@ -18,6 +18,7 @@ type TableMCPClient struct {
 	ID                      uint               `gorm:"primaryKey;autoIncrement" json:"id"` // ID is used as the internal primary key and is also accessed by public methods, so it must be present.
 	ClientID                string             `gorm:"type:varchar(255);uniqueIndex;not null" json:"client_id"`
 	Name                    string             `gorm:"type:varchar(255);uniqueIndex;not null" json:"name"`
+	Description             string             `gorm:"type:varchar(255);default:''" json:"description,omitempty"` // One-line summary shown to models in the code mode catalogue ("" = unset)
 	EndpointSlug            string             `gorm:"column:endpoint_slug;type:varchar(255);uniqueIndex" json:"endpoint_slug"`
 	IsCodeModeClient        bool               `gorm:"default:false" json:"is_code_mode_client"`         // Whether the client is a code mode client
 	ConnectionType          string             `gorm:"type:varchar(20);not null" json:"connection_type"` // schemas.MCPConnectionType
@@ -57,6 +58,8 @@ type TableMCPClient struct {
 	// schema field: NULL reads as off, and an update that leaves it nil keeps
 	// the stored value.
 	PerUserDiscovery *bool `json:"per_user_discovery"`
+	// LastUserCredential: a caller's sign-in stands in for a dead admin discovery credential; empty inherits mcp_last_user_credential.
+	LastUserCredential schemas.MCPLastUserCredential `gorm:"column:last_user_credential;type:varchar(16);default:''" json:"last_user_credential,omitempty"`
 	// PendingVerification: the client was created before its one-time admin
 	// step (an OAuth sign-in, or verification of per-user headers or a token
 	// exchange) and is parked in pending_verification until that step passes.

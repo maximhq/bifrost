@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/overhead"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 var _ schemas.RelayPlugin = (*LoggerPlugin)(nil)
@@ -54,6 +55,8 @@ type relayInjectEntry struct {
 	entry           *logstore.RelayLog
 	reconcile       bool
 	dropRequestBody bool
+	// claim is the request's usage claim, held until the row is handed to the writer.
+	claim *usageticket.Claim
 }
 
 // PreRelayHook records the request side of a relay call. The row is completed and written by the
@@ -136,6 +139,8 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	if ctx == nil {
 		return resp, bifrostErr, nil
 	}
+	// A row parked for its trace keeps the usage sync's hold until it is written (see storeOrEnqueueRelayEntry).
+	defer usageticket.End(ctx)
 	requestID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyRequestID)
 	// The claim is serialized with the stale sweep, as for LLM rows: either this hook takes the
 	// pending entry, or the sweep has persisted it and left its marker, never neither.
@@ -396,6 +401,8 @@ func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[s
 // writeRelayEntry hands a completed row to the writer: an insert, or the reconciling update of a
 // row persisted at eviction.
 func (p *LoggerPlugin) writeRelayEntry(item relayInjectEntry) {
+	// Released after the send, queued or dropped, as for LLM rows.
+	defer item.claim.Unpark()
 	if !item.reconcile {
 		p.enqueueEndpointLogEntry(item.entry)
 		return
@@ -465,6 +472,8 @@ func (p *LoggerPlugin) persistEvictedRelayPartial(key any, pending *pendingRelay
 // breakdown from the completed trace, as storeOrEnqueueAgentEntry does for A2A rows. A row with
 // no trace, or whose trace has already ended, is written as it is.
 func (p *LoggerPlugin) storeOrEnqueueRelayEntry(ctx *schemas.BifrostContext, item relayInjectEntry) {
+	item.claim = usageticket.ClaimOf(ctx)
+	item.claim.Park()
 	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
 	if traceID == "" || p.traceAlreadyEnded(ctx, traceID) {
 		p.writeRelayEntryUntraced(ctx, item)
@@ -472,8 +481,9 @@ func (p *LoggerPlugin) storeOrEnqueueRelayEntry(ctx *schemas.BifrostContext, ite
 	}
 	existing, loaded := p.pendingRelayLogsToInject.LoadOrStore(traceID, &pendingRelayInjectEntries{entries: []relayInjectEntry{item}, createdAt: time.Now()})
 	if !loaded {
-		// The trace may have ended between the check above and this store; reclaim the slot.
-		if p.traceAlreadyEnded(ctx, traceID) {
+		// The trace may have ended between the check above and this store; reclaim the slot. So is one stored
+		// after Cleanup dropped the parked rows, whose write then releases the row's usage claim.
+		if p.traceAlreadyEnded(ctx, traceID) || p.closed.Load() {
 			if val, ok := p.pendingRelayLogsToInject.LoadAndDelete(traceID); ok {
 				orphaned := val.(*pendingRelayInjectEntries)
 				orphaned.mu.Lock()

@@ -13,6 +13,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,7 +59,7 @@ func TestRelayGatewayHandlerRelays(t *testing.T) {
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 	}))
-	router := NewRelayGatewayHandler(manager, nil, nil)
+	router := NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
 
 	var ctx fasthttp.RequestCtx
 	ctx.Request.SetRequestURI("/relay/tavily/search?q=1")
@@ -115,7 +116,7 @@ func TestRelayGatewayHeadersErrorsAndExtraHeaders(t *testing.T) {
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 	}))
-	h := NewRelayGatewayHandler(manager, nil, nil)
+	h := NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
 
 	var ok fasthttp.RequestCtx
 	ok.Request.SetRequestURI("/relay/tavily/search")
@@ -149,6 +150,124 @@ func TestRelayGatewayHeadersErrorsAndExtraHeaders(t *testing.T) {
 	var body schemas.BifrostError
 	require.NoError(t, json.Unmarshal(missing.Response.Body(), &body))
 	assert.Equal(t, schemas.RelayRequest, body.ExtraFields.RequestType, "the shared error envelope")
+}
+
+// Caller headers follow the global header_filter_config the way x-bf-eh-* headers do, except the
+// baseline headers that describe the request, which always reach the upstream.
+func TestRelayGatewayHonoursHeaderFilter(t *testing.T) {
+	var got http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	manager := relay.NewManager(nil, nil)
+	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+		Name: "tavily", BaseURL: upstream.URL, SkipRouteCheck: true,
+		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
+	}))
+
+	send := func(t *testing.T, filter *configstoreTables.GlobalHeaderFilterConfig, headers map[string]string) http.Header {
+		t.Helper()
+		got = nil
+		h := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetRequestURI("/relay/tavily/search")
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		for k, v := range headers {
+			ctx.Request.Header.Set(k, v)
+		}
+		ctx.Request.SetBodyString(`{}`)
+		h.handle(&ctx)
+		require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.NotNil(t, got)
+		return got
+	}
+	baseline := map[string]string{
+		"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "relay-test/1.0",
+		"Accept-Language": "en", "Cache-Control": "no-cache", "If-None-Match": `"v1"`,
+	}
+	withBaseline := func(extra map[string]string) map[string]string {
+		out := map[string]string{}
+		for k, v := range baseline {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+	assertBaseline := func(t *testing.T, h http.Header) {
+		t.Helper()
+		for k, v := range baseline {
+			assert.Equal(t, v, h.Get(k), "baseline header %s always reaches the upstream", k)
+		}
+	}
+
+	t.Run("no filter forwards every header", func(t *testing.T) {
+		h := send(t, nil, withBaseline(map[string]string{"X-Custom": "kept"}))
+		assert.Equal(t, "kept", h.Get("X-Custom"))
+		assertBaseline(t, h)
+	})
+
+	t.Run("allowlist forwards only listed headers plus the baseline", func(t *testing.T) {
+		filter := &configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-allowed", "anthropic-*"}}
+		h := send(t, filter, withBaseline(map[string]string{
+			"X-Allowed": "yes", "Anthropic-Beta": "tools", "X-Blocked": "no", "x-bf-eh-x-blocked-eh": "no",
+		}))
+		assert.Equal(t, "yes", h.Get("X-Allowed"))
+		assert.Equal(t, "tools", h.Get("Anthropic-Beta"), "a wildcard allowlist entry matches")
+		assert.Empty(t, h.Get("X-Blocked"), "a header outside the allowlist is dropped")
+		assert.Empty(t, h.Get("X-Blocked-Eh"), "x-bf-eh-* headers follow the same allowlist")
+		assertBaseline(t, h)
+	})
+
+	t.Run("denylist drops listed headers but never the baseline", func(t *testing.T) {
+		filter := &configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-blocked", "user-agent", "content-type"}}
+		h := send(t, filter, withBaseline(map[string]string{"X-Blocked": "no", "X-Other": "yes"}))
+		assert.Empty(t, h.Get("X-Blocked"))
+		assert.Equal(t, "yes", h.Get("X-Other"))
+		assertBaseline(t, h)
+	})
+
+	t.Run("credentials stay dropped even when allowlisted", func(t *testing.T) {
+		filter := &configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"*"}}
+		h := send(t, filter, map[string]string{"Cookie": "session=1", "Authorization": "Bearer sk-bf-caller"})
+		assert.Empty(t, h.Get("Cookie"))
+		assert.Equal(t, "Bearer sk-endpoint", h.Get("Authorization"))
+	})
+}
+
+// A route that matches on a header the allowlist drops never matches, since routes see only what
+// the upstream receives.
+func TestRelayGatewayRouteHeaderMatcherFollowsHeaderFilter(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	manager := relay.NewManager(nil, nil)
+	require.NoError(t, manager.Upsert(&schemas.RelayConfig{
+		Name: "tenanted", BaseURL: upstream.URL,
+		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
+		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/search", Headers: map[string]string{"X-Tenant": "acme"}}},
+	}))
+	call := func(filter *configstoreTables.GlobalHeaderFilterConfig) int {
+		h := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetRequestURI("/relay/tenanted/search")
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.Header.Set("X-Tenant", "acme")
+		ctx.Request.SetBodyString(`{}`)
+		h.handle(&ctx)
+		return ctx.Response.StatusCode()
+	}
+	assert.Equal(t, 200, call(nil), "without a filter the header matcher sees X-Tenant")
+	assert.Equal(t, 200, call(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-tenant"}}))
+	assert.Equal(t, 404, call(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-other"}}), "a dropped header cannot select a route")
 }
 
 func TestRelayStreamRunsDeferredTransportPostHooks(t *testing.T) {
@@ -187,7 +306,7 @@ func streamingRelay(t *testing.T, name, upstreamURL string) *RelayGatewayHandler
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/s", Stream: schemas.Ptr(true)}},
 	}))
-	return NewRelayGatewayHandler(manager, nil, nil)
+	return NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
 }
 
 // A relayed SSE stream carries the comment heartbeat a passthrough SSE stream carries while the
@@ -311,7 +430,7 @@ func BenchmarkRelayStreamForward(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	gateway := NewRelayGatewayHandler(manager, nil, nil)
+	gateway := NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
 	// Publishes the transport post-hook completer after the handler returns, as
 	// TransportInterceptorMiddleware does, so the stream does not wait out the bounded poll.
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
@@ -336,5 +455,76 @@ func BenchmarkRelayStreamForward(b *testing.B) {
 		if len(body) != len(payload) {
 			b.Fatalf("got %d bytes, want %d", len(body), len(payload))
 		}
+	}
+}
+
+// BenchmarkRelayGatewayHeaderFilter measures a relay call with 15 caller headers, with no header
+// filter configured and with an allowlist, to pin what the filter adds per request.
+func BenchmarkRelayGatewayHeaderFilter(b *testing.B) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	manager := relay.NewManager(nil, nil)
+	require.NoError(b, manager.Upsert(&schemas.RelayConfig{
+		Name: "tavily", BaseURL: upstream.URL, SkipRouteCheck: true,
+		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
+	}))
+	headers := map[string]string{
+		"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "bench/1.0",
+		"Accept-Language": "en", "Cache-Control": "no-cache", "X-Request-Id": "req-1", "X-Tenant": "acme",
+		"X-Trace": "t", "X-Region": "us", "X-Client": "sdk", "X-Feature": "f", "X-Version": "2",
+		"X-Allowed": "yes", "X-Other": "no", "Anthropic-Beta": "tools",
+	}
+	for _, bc := range []struct {
+		name   string
+		filter *configstoreTables.GlobalHeaderFilterConfig
+	}{
+		{"no-filter", nil},
+		{"allowlist", &configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-allowed", "x-request-id", "anthropic-*"}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			h := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(bc.filter)}, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				var ctx fasthttp.RequestCtx
+				ctx.Request.SetRequestURI("/relay/tavily/search")
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				for k, v := range headers {
+					ctx.Request.Header.Set(k, v)
+				}
+				ctx.Request.SetBodyString(`{}`)
+				h.handle(&ctx)
+				if ctx.Response.StatusCode() != 200 {
+					b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+			}
+		})
+	}
+}
+
+// TestRelayHeaderAllowed pins the nil-matcher fast path and the baseline exemption under a filter.
+func TestRelayHeaderAllowed(t *testing.T) {
+	allow := lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-allowed"}})
+	deny := lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-denied", "content-type"}})
+	for _, tc := range []struct {
+		name    string
+		matcher *lib.HeaderMatcher
+		header  string
+		want    bool
+	}{
+		{"nil matcher allows a custom header", nil, "x-custom", true},
+		{"nil matcher allows a baseline header", nil, "content-type", true},
+		{"allowlist keeps a listed header", allow, "x-allowed", true},
+		{"allowlist drops an unlisted header", allow, "x-custom", false},
+		{"allowlist keeps an unlisted baseline header", allow, "accept", true},
+		{"denylist drops a listed header", deny, "x-denied", false},
+		{"denylist never drops a baseline header", deny, "content-type", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, relayHeaderAllowed(tc.matcher, tc.header))
+		})
 	}
 }

@@ -21,6 +21,7 @@ func ToPerplexityResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) *
 	if bifrostReq == nil {
 		return nil
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	perplexityReq := &PerplexityChatRequest{
 		Model: bifrostReq.Model,

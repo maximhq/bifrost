@@ -3,6 +3,9 @@
 # Variables
 HOST ?= localhost
 PORT ?= 8080
+UI_PORT ?= 3000
+# Prints every descendant pid of $1, so cleanup reaches Vite under npm and the server under air.
+DESCENDANTS_FN = descendants() { for c in $$(pgrep -P "$$1" 2>/dev/null); do echo "$$c"; descendants "$$c"; done; };
 APP_DIR ?=
 PROMETHEUS_LABELS ?=
 LOG_STYLE ?= json
@@ -89,6 +92,7 @@ help: ## Show this help message
 	@$(ECHO) "$(YELLOW)Environment Variables:$(NC)"
 	@$(ECHO) "  HOST              Server host (default: localhost)"
 	@$(ECHO) "  PORT              Server port (default: 8080)"
+	@$(ECHO) "  UI_PORT           Vite dev server port for make dev (default: 3000)"
 	@$(ECHO) "  PROMETHEUS_LABELS Labels for Prometheus metrics"
 	@$(ECHO) "  LOG_STYLE         Logger output format: json|pretty (default: json)"
 	@$(ECHO) "  LOG_LEVEL         Logger level: debug|info|warn|error (default: info)"
@@ -192,24 +196,23 @@ install-stunnel: ## Install stunnel (TLS in front of squid for https:// proxies)
 dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Start complete development environment (UI + API with proxy)
 	@$(EXPOSE_ENV); \
 	set +m; \
+	$(DESCENDANTS_FN) \
 	ui_pid=""; \
 	api_pid=""; \
 	cleanup() { \
 		$(ECHO) "$(YELLOW)[make dev] cleanup started; ui_pid=$$ui_pid api_pid=$$api_pid$(NC)"; \
 		trap - EXIT INT TERM HUP; \
+		tree=""; \
 		for pid in "$$ui_pid" "$$api_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev] sending TERM to pid $$pid and children: $${children:-none}$(NC)"; \
-				kill -TERM $$children "$$pid" 2>/dev/null || true; \
-			fi; \
+			if [ -n "$$pid" ]; then tree="$$tree $$pid $$(descendants "$$pid" | tr '\n' ' ')"; fi; \
 		done; \
+		$(ECHO) "$(YELLOW)[make dev] sending TERM to process trees:$${tree:- none}$(NC)"; \
+		kill -TERM $$tree 2>/dev/null || true; \
 		sleep 1; \
-		for pid in "$$ui_pid" "$$api_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev] sending KILL to pid $$pid and remaining children: $${children:-none}$(NC)"; \
-				kill -KILL $$children "$$pid" 2>/dev/null || true; \
+		for pid in $$tree; do \
+			if kill -0 "$$pid" 2>/dev/null; then \
+				$(ECHO) "$(YELLOW)[make dev] sending KILL to remaining pid $$pid$(NC)"; \
+				kill -KILL "$$pid" 2>/dev/null || true; \
 			fi; \
 		done; \
 		$(ECHO) "$(YELLOW)[make dev] waiting for background jobs to exit...$(NC)"; \
@@ -225,7 +228,7 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 	trap stop_dev INT TERM HUP; \
 	$(ECHO) "$(GREEN)Starting Bifrost complete development environment...$(NC)"; \
 	$(ECHO) "$(YELLOW)This will start:$(NC)"; \
-	$(ECHO) "  1. UI development server (localhost:3000)"; \
+	$(ECHO) "  1. UI development server (localhost:$(UI_PORT))"; \
 	$(ECHO) "  2. API server with UI proxy (localhost:$(PORT))"; \
 	$(ECHO) "$(CYAN)Access everything at: http://localhost:$(PORT)$(NC)"; \
 	if [ -n "$(DEBUG)" ]; then \
@@ -240,9 +243,9 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 	$(ECHO) "$(YELLOW)Starting UI development server...$(NC)"; \
 	$(USE_NODE); if [ -n "$(DISABLE_PROFILER)" ]; then \
 		$(ECHO) "$(CYAN)DevProfiler disabled for testing$(NC)"; \
-		(cd ui && BIFROST_PORT=$(PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
 	else \
-		(cd ui && BIFROST_PORT=$(PORT) npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) npm run dev) & \
 	fi; \
 	ui_pid="$$!"; \
 	$(ECHO) "$(YELLOW)[make dev] UI dev server started with pid $$ui_pid$(NC)"; \
@@ -252,7 +255,7 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 	if [ -n "$(DEBUG)" ]; then \
 		$(ECHO) "$(CYAN)Starting with air + delve debugger on port 2345...$(NC)"; \
 		$(ECHO) "$(YELLOW)Attach your debugger to localhost:2345$(NC)"; \
-		(cd transports/bifrost-http && BIFROST_UI_DEV=true air -c .air.debug.toml -- \
+		(cd transports/bifrost-http && BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) air -c .air.debug.toml -- \
 			-host "$(HOST)" \
 			-port "$(PORT)" \
 			-log-style "$(LOG_STYLE)" \
@@ -261,7 +264,7 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 			$(if $(BASE_PATH),-base-path "$(BASE_PATH)") \
 			$(if $(APP_DIR),-app-dir "$(abspath $(APP_DIR))")) & \
 	else \
-		(cd transports/bifrost-http && BIFROST_UI_DEV=true air -c .air.toml -- \
+		(cd transports/bifrost-http && BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) air -c .air.toml -- \
 			-host "$(HOST)" \
 			-port "$(PORT)" \
 			-log-style "$(LOG_STYLE)" \
@@ -280,24 +283,23 @@ dev: install-ui install-air setup-workspace $(if $(DEBUG),install-delve) ## Star
 dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve) ## Start complete development environment using pulse for hot reloading
 	@$(EXPOSE_ENV); \
 	set +m; \
+	$(DESCENDANTS_FN) \
 	ui_pid=""; \
 	pulse_pid=""; \
 	cleanup() { \
 		$(ECHO) "$(YELLOW)[make dev-pulse] cleanup started; ui_pid=$$ui_pid pulse_pid=$$pulse_pid$(NC)"; \
 		trap - EXIT INT TERM HUP; \
+		tree=""; \
 		for pid in "$$ui_pid" "$$pulse_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev-pulse] sending TERM to pid $$pid and children: $${children:-none}$(NC)"; \
-				kill -TERM $$children "$$pid" 2>/dev/null || true; \
-			fi; \
+			if [ -n "$$pid" ]; then tree="$$tree $$pid $$(descendants "$$pid" | tr '\n' ' ')"; fi; \
 		done; \
+		$(ECHO) "$(YELLOW)[make dev-pulse] sending TERM to process trees:$${tree:- none}$(NC)"; \
+		kill -TERM $$tree 2>/dev/null || true; \
 		sleep 1; \
-		for pid in "$$ui_pid" "$$pulse_pid"; do \
-			if [ -n "$$pid" ]; then \
-				children="$$(pgrep -P "$$pid" 2>/dev/null || true)"; \
-				$(ECHO) "$(YELLOW)[make dev-pulse] sending KILL to pid $$pid and remaining children: $${children:-none}$(NC)"; \
-				kill -KILL $$children "$$pid" 2>/dev/null || true; \
+		for pid in $$tree; do \
+			if kill -0 "$$pid" 2>/dev/null; then \
+				$(ECHO) "$(YELLOW)[make dev-pulse] sending KILL to remaining pid $$pid$(NC)"; \
+				kill -KILL "$$pid" 2>/dev/null || true; \
 			fi; \
 		done; \
 		$(ECHO) "$(YELLOW)[make dev-pulse] waiting for background jobs to exit...$(NC)"; \
@@ -313,7 +315,7 @@ dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve)
 	trap stop_dev INT TERM HUP; \
 	$(ECHO) "$(GREEN)Starting Bifrost complete development environment (pulse)...$(NC)"; \
 	$(ECHO) "$(YELLOW)This will start:$(NC)"; \
-	$(ECHO) "  1. UI development server (localhost:3000)"; \
+	$(ECHO) "  1. UI development server (localhost:$(UI_PORT))"; \
 	$(ECHO) "  2. API server with UI proxy (localhost:$(PORT))"; \
 	$(ECHO) "$(CYAN)Access everything at: http://localhost:$(PORT)$(NC)"; \
 	if [ -n "$(DEBUG)" ]; then \
@@ -328,9 +330,9 @@ dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve)
 	$(ECHO) "$(YELLOW)Starting UI development server...$(NC)"; \
 	$(USE_NODE); if [ -n "$(DISABLE_PROFILER)" ]; then \
 		$(ECHO) "$(CYAN)DevProfiler disabled for testing$(NC)"; \
-		(cd ui && BIFROST_PORT=$(PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) BIFROST_DISABLE_PROFILER=1 npm run dev) & \
 	else \
-		(cd ui && BIFROST_PORT=$(PORT) npm run dev) & \
+		(cd ui && BIFROST_PORT=$(PORT) BIFROST_UI_PORT=$(UI_PORT) npm run dev) & \
 	fi; \
 	ui_pid="$$!"; \
 	$(ECHO) "$(YELLOW)[make dev-pulse] UI dev server started with pid $$ui_pid$(NC)"; \
@@ -340,10 +342,10 @@ dev-pulse: install-ui install-pulse setup-workspace $(if $(DEBUG),install-delve)
 	if [ -n "$(DEBUG)" ]; then \
 		$(ECHO) "$(CYAN)Starting with pulse + delve debugger on port 2345...$(NC)"; \
 		$(ECHO) "$(YELLOW)Attach your debugger to localhost:2345$(NC)"; \
-		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true \
+		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) \
 			$(if $(APP_DIR),APP_DIR="$(abspath $(APP_DIR))") pulse & \
 	else \
-		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true \
+		PORT="$(PORT)" HOST="$(HOST)" LOG_STYLE="$(LOG_STYLE)" LOG_LEVEL="$(LOG_LEVEL)" BIFROST_UI_DEV=true BIFROST_UI_PORT=$(UI_PORT) \
 			$(if $(APP_DIR),APP_DIR="$(abspath $(APP_DIR))") pulse & \
 	fi; \
 	pulse_pid="$$!"; \
@@ -2940,6 +2942,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${BEDROCK_GUARDRAIL_IDENTIFIER:+--env-var "bedrockGuardrailIdentifier=$$BEDROCK_GUARDRAIL_IDENTIFIER"} \
 				$${BEDROCK_GUARDRAIL_VERSION:+--env-var "bedrockGuardrailVersion=$$BEDROCK_GUARDRAIL_VERSION"} \
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
@@ -3213,6 +3216,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${BEDROCK_GUARDRAIL_IDENTIFIER:+--env-var "bedrockGuardrailIdentifier=$$BEDROCK_GUARDRAIL_IDENTIFIER"} \
 				$${BEDROCK_GUARDRAIL_VERSION:+--env-var "bedrockGuardrailVersion=$$BEDROCK_GUARDRAIL_VERSION"} \
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
@@ -3278,6 +3282,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
 				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
 				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
@@ -3334,6 +3339,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
 				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
 				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \

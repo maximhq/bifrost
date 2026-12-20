@@ -58,6 +58,7 @@ import {
 	RotateCcwKey,
 	Search,
 	Trash2,
+	UserRoundCheck,
 	X,
 } from "lucide-react";
 import { ReactNode, useEffect, useMemo, useState } from "react";
@@ -1298,7 +1299,24 @@ export default function MCPClientsTable({
 												    caller traffic. Any state with a recorded reason (or a
 												    per-instance breakdown) gets a drill-down, see StateBadge in
 												    mcpConnectionFailure.tsx. */}
-												<StateBadge client={c} />
+												<div className="flex items-center gap-1.5">
+													<StateBadge client={c} />
+													{c.last_user_credential_in_use && (
+														<Tooltip>
+															<TooltipTrigger asChild>
+																<button
+																	type="button"
+																	className="inline-flex cursor-help"
+																	aria-label={t("registry.view.lastUserCredentialInUseMarker")}
+																	data-testid={`mcp-client-last-user-credential-in-use-${c.config.client_id}`}
+																>
+																	<UserRoundCheck className="text-muted-foreground size-3.5" />
+																</button>
+															</TooltipTrigger>
+															<TooltipContent className="max-w-xs">{t("registry.view.lastUserCredentialInUseMarker")}</TooltipContent>
+														</Tooltip>
+													)}
+												</div>
 											</TableCell>
 											<TableCell onClick={(e) => e.stopPropagation()}>
 												<Switch

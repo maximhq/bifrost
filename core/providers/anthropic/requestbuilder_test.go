@@ -58,6 +58,9 @@ func TestSafeguardsRequestBuilders(t *testing.T) {
 						if !slices.Contains(betas, beta) {
 							t.Errorf("missing required beta: %v", betas)
 						}
+						if sent, _ := ctx.Value(schemas.BifrostContextKeySafeguardsSent).(bool); !sent {
+							t.Error("safeguards went upstream but the context does not record it")
+						}
 						if provider == schemas.Bedrock {
 							if !strings.Contains(providerUtils.GetJSONField(out, "anthropic_beta").Raw, beta) {
 								t.Errorf("missing body beta: %s", out)
@@ -67,6 +70,41 @@ func TestSafeguardsRequestBuilders(t *testing.T) {
 						}
 					})
 				}
+			}
+		}
+	}
+}
+
+// TestSafeguardsSentFlagNotSetWhenStripped checks a model outside the auto-mode set gets no
+// safeguards on the wire and the context records none went upstream.
+func TestSafeguardsSentFlagNotSetWhenStripped(t *testing.T) {
+	const model = "claude-haiku-4-5"
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex, schemas.Azure} {
+		for _, raw := range []bool{false, true} {
+			for _, chat := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/raw=%v/chat=%v", provider, raw, chat), func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, raw)
+					extra := map[string]interface{}{"safeguards": json.RawMessage(`[{"type":"dangerous_tool_use"}]`)}
+					body := []byte(`{"model":"` + model + `","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"safeguards":[{"type":"dangerous_tool_use"}]}`)
+					cfg := AnthropicRequestBuildConfig{Provider: provider, Model: model}
+					var out []byte
+					var err *schemas.BifrostError
+					if chat {
+						out, err = BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model, RawRequestBody: body, Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}, Params: &schemas.ChatParameters{ExtraParams: extra}}, cfg)
+					} else {
+						out, err = BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: model, RawRequestBody: body, Input: makeSimpleInput("hi"), Params: &schemas.ResponsesParameters{ExtraParams: extra}}, cfg)
+					}
+					if err != nil {
+						t.Fatalf("build: %v", err)
+					}
+					if providerUtils.JSONFieldExists(out, "safeguards") {
+						t.Fatalf("safeguards must be stripped for %s: %s", model, out)
+					}
+					if ctx.Value(schemas.BifrostContextKeySafeguardsSent) != nil {
+						t.Error("context records safeguards sent, but the body carries none")
+					}
+				})
 			}
 		}
 	}
@@ -1803,6 +1841,130 @@ func TestBuildAnthropicRequestBody_DefaultEagerInputStreaming(t *testing.T) {
 	}
 }
 
+// Anthropic rejects the fine-grained-tool-streaming beta beside a computer_toolset_20260801
+// entry with a 400, and accepts eager_input_streaming there without it. So a request that
+// carries the toolset keeps the flag on its tools and gets no derived beta. The same request
+// without the toolset still gets the beta.
+func TestComputerToolset_NoFineGrainedBetaDerived(t *testing.T) {
+	const (
+		toolset    = `{"type":"computer_toolset_20260801"}`
+		browser    = `{"type":"browser_toolset_20260801"}`
+		eagerTool  = `{"name":"Eager","input_schema":{"type":"object"},"eager_input_streaming":true}`
+		toolChange = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":`
+	)
+	rawBody := func(model, tools, system string) []byte {
+		messages := `{"role":"user","content":"take a screenshot"}`
+		if system != "" {
+			messages += `,{"role":"system","content":[` + system + `]}`
+		}
+		return []byte(`{"model":"` + model + `","max_tokens":1024,"tools":[` + tools + `],"messages":[` + messages + `]}`)
+	}
+	hosts := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{"bedrock opus 5.5", schemas.Bedrock, "us.anthropic.claude-opus-5-5"},
+		{"bedrock sonnet 5.5", schemas.Bedrock, "global.anthropic.claude-sonnet-5-5"},
+		{"vertex opus 5.5", schemas.Vertex, "claude-opus-5-5"},
+		{"anthropic opus 5.5", schemas.Anthropic, "claude-opus-5-5"},
+	}
+	type testCase struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		raw      []byte
+		chat     bool
+		toolset  bool
+		browser  bool
+		wantBeta bool
+	}
+	var cases []testCase
+	for _, h := range hosts {
+		cases = append(cases,
+			testCase{name: h.name + "/responses/toolset", provider: h.provider, model: h.model, toolset: true},
+			testCase{name: h.name + "/responses/no toolset", provider: h.provider, model: h.model, wantBeta: true},
+			testCase{name: h.name + "/messages/toolset", provider: h.provider, model: h.model, raw: rawBody(h.model, toolset+`,`+eagerTool, ""), toolset: true},
+			testCase{name: h.name + "/messages/no toolset", provider: h.provider, model: h.model, raw: rawBody(h.model, eagerTool, ""), wantBeta: true},
+		)
+	}
+	const opus = "claude-opus-5-5"
+	cases = append(cases,
+		testCase{name: "chat completions/toolset", provider: schemas.Anthropic, model: opus, chat: true, toolset: true},
+		testCase{name: "chat completions/no toolset", provider: schemas.Anthropic, model: opus, chat: true, wantBeta: true},
+		testCase{name: "inline definition beside the toolset", provider: schemas.Anthropic, model: opus,
+			raw: rawBody(opus, toolset, toolChange+eagerTool+`}}`), toolset: true},
+		testCase{name: "toolset defined by value", provider: schemas.Anthropic, model: opus,
+			raw: rawBody(opus, eagerTool, toolChange+toolset+`}}`), toolset: true},
+		testCase{name: "browser toolset/messages", provider: schemas.Anthropic, model: opus,
+			raw: rawBody(opus, browser+`,`+eagerTool, ""), toolset: true, browser: true},
+		testCase{name: "browser toolset/bedrock messages", provider: schemas.Bedrock, model: "us.anthropic.claude-opus-5-5",
+			raw: rawBody("us.anthropic.claude-opus-5-5", browser+`,`+eagerTool, ""), toolset: true, browser: true},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			cfg := AnthropicRequestBuildConfig{Provider: tc.provider, IsStreaming: true}
+			if tc.provider != schemas.Anthropic {
+				cfg.Model = tc.model
+			}
+			toolsetType := AnthropicToolTypeComputerToolset20260801
+			if tc.browser {
+				toolsetType = AnthropicToolTypeBrowserToolset20260801
+			}
+			var body []byte
+			var bErr *schemas.BifrostError
+			if tc.chat {
+				tools := []schemas.ChatTool{{
+					Type:                schemas.ChatToolTypeFunction,
+					Function:            &schemas.ChatToolFunction{Name: "Eager", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+					EagerInputStreaming: schemas.Ptr(true),
+				}}
+				if tc.toolset {
+					tools = append(tools, schemas.ChatTool{Type: schemas.ChatToolType(toolsetType)})
+				}
+				body, bErr = BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{
+					Provider: tc.provider, Model: tc.model,
+					Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("take a screenshot")}}},
+					Params: &schemas.ChatParameters{Tools: tools},
+				}, cfg)
+			} else {
+				request := &schemas.BifrostResponsesRequest{Provider: tc.provider, Model: tc.model, Input: makeSimpleInput("take a screenshot")}
+				if tc.raw != nil {
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+					request.RawRequestBody = tc.raw
+				} else {
+					request.Params = &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{
+						responsesToolFromJSON(t, `{"type":"function","name":"Eager","parameters":{"type":"object"},"eager_input_streaming":true}`),
+					}}
+					if tc.toolset {
+						request.Params.Tools = append(request.Params.Tools, responsesToolFromJSON(t, `{"type":"computer"}`))
+					}
+				}
+				body, bErr = BuildAnthropicResponsesRequestBody(ctx, request, cfg)
+			}
+			if bErr != nil {
+				t.Fatalf("building request body: %v", bErr.Error.Message)
+			}
+
+			if got := strings.Contains(string(body), string(toolsetType)); got != tc.toolset {
+				t.Fatalf("toolset in body = %v, want %v: %s", got, tc.toolset, body)
+			}
+			if !strings.Contains(string(body), `"eager_input_streaming":true`) {
+				t.Errorf("the tool lost eager_input_streaming: %s", body)
+			}
+			betas := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), tc.provider)
+			for _, b := range providerUtils.GetJSONField(body, "anthropic_beta").Array() {
+				betas = append(betas, b.String())
+			}
+			if got := slices.Contains(betas, AnthropicEagerInputStreamingBetaHeader); got != tc.wantBeta {
+				t.Errorf("betas %v, fine-grained beta present = %v, want %v", betas, got, tc.wantBeta)
+			}
+		})
+	}
+}
+
 func TestDefaultEagerInputStreaming(t *testing.T) {
 	cases := []struct {
 		provider schemas.ModelProvider
@@ -2195,6 +2357,36 @@ func TestExplicitNeutralReasoningChangesWin(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			assertWire(t, c.p, c.want)
+		})
+	}
+}
+
+// A binding edited after ingress (a plugin) is an instruction like any other reasoning edit, so
+// the native restore must not put the caller's original binding back over it. An untouched native
+// request still keeps its own thinking and binding.
+func TestNativeRestoreKeepsAnEditedBinding(t *testing.T) {
+	thinking := func() *AnthropicThinking {
+		th := enabledWithBudget()
+		th.BlockBinding = &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("error")}
+		return th
+	}
+	for _, c := range []struct {
+		name, wantType, wantBinding string
+		mutate                      func(*schemas.ResponsesParameters)
+	}{
+		{"untouched native request keeps its own", "enabled", "error", nil},
+		{"binding edited downstream is kept", "", "drop_block", func(p *schemas.ResponsesParameters) {
+			p.Reasoning.BlockBinding = &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new("drop_block")}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body, _ := surfaceProbe{model: "claude-sonnet-5-5", thinking: thinking(), mutateNeutral: c.mutate}.build(t)
+			if got := providerUtils.GetJSONField(body, "thinking.block_binding.prefix_mismatch_behavior").String(); got != c.wantBinding {
+				t.Fatalf("block_binding = %q, want %q; body=%s", got, c.wantBinding, body)
+			}
+			if got := providerUtils.GetJSONField(body, "thinking.type").String(); c.wantType != "" && got != c.wantType {
+				t.Fatalf("thinking.type = %q, want %q; body=%s", got, c.wantType, body)
+			}
 		})
 	}
 }
@@ -4082,6 +4274,43 @@ func TestMoveCachePrefixKeysLast(t *testing.T) {
 	}
 }
 
+func BenchmarkBuildAnthropicResponsesRequestBody_EagerTools(b *testing.B) {
+	for _, toolset := range []bool{false, true} {
+		name := "no toolset"
+		if toolset {
+			name = "computer toolset"
+		}
+		b.Run(name, func(b *testing.B) {
+			var tools []schemas.ResponsesTool
+			for _, raw := range []string{
+				`{"type":"function","name":"Read","parameters":{"type":"object"},"eager_input_streaming":true}`,
+				`{"type":"function","name":"Write","parameters":{"type":"object"},"eager_input_streaming":true}`,
+				`{"type":"computer"}`,
+			} {
+				var tool schemas.ResponsesTool
+				if err := json.Unmarshal([]byte(raw), &tool); err != nil {
+					b.Fatal(err)
+				}
+				if tool.Type != schemas.ResponsesToolTypeComputer || toolset {
+					tools = append(tools, tool)
+				}
+			}
+			request := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic, Model: "claude-opus-5-5", Input: makeSimpleInput("take a screenshot"),
+				Params: &schemas.ResponsesParameters{Tools: tools},
+			}
+			cfg := AnthropicRequestBuildConfig{Provider: schemas.Anthropic, IsStreaming: true}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				if _, bErr := BuildAnthropicResponsesRequestBody(ctx, request, cfg); bErr != nil {
+					b.Fatal(bErr.Error.Message)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkMoveCachePrefixKeysLast measures the Vertex-only reorder on a long
 // multi-turn body (the case it exists for) and the already-ordered fast path.
 func BenchmarkMoveCachePrefixKeysLast(b *testing.B) {
@@ -4282,6 +4511,95 @@ func TestThinkingBlockBindingPassthroughExtraParamsDerivesBeta(t *testing.T) {
 	}
 }
 
+// TestReasoningBlockBindingNeutralField pins the neutral reasoning.block_binding on both
+// converters: it reaches thinking.block_binding with its beta on every Anthropic-body host,
+// whatever the passthrough setting, wins over the thinking extra param, and is filled from a
+// native Anthropic body. A host without the beta, or a thinking mode that takes no binding,
+// gets none.
+func TestReasoningBlockBindingNeutralField(t *testing.T) {
+	const model = "claude-sonnet-5-5"
+	binding := func(v string) *schemas.ReasoningBlockBinding {
+		return &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(v)}
+	}
+	responses := func(t *testing.T, provider schemas.ModelProvider, passthrough bool, reasoning *schemas.ResponsesParametersReasoning) ([]byte, []string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+		out, err := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: makeSimpleInput("hi"),
+			Params: &schemas.ResponsesParameters{Reasoning: reasoning}}, AnthropicRequestBuildConfig{Provider: provider, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		return out, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider)
+	}
+	chat := func(t *testing.T, provider schemas.ModelProvider, passthrough bool, params *schemas.ChatParameters) ([]byte, []string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+		out, err := BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model,
+			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params: params}, AnthropicRequestBuildConfig{Provider: provider, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		return out, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider)
+	}
+	check := func(t *testing.T, out []byte, betas []string, want string) {
+		t.Helper()
+		if got := providerUtils.GetJSONField(out, "thinking.block_binding.prefix_mismatch_behavior").String(); got != want {
+			t.Fatalf("prefix_mismatch_behavior = %q, want %q; body=%s", got, want, out)
+		}
+		if has := slices.Contains(betas, AnthropicThinkingBindingControlsBetaHeader); has != (want != "") {
+			t.Errorf("beta %s present = %v, want %v: %v", AnthropicThinkingBindingControlsBetaHeader, has, want != "", betas)
+		}
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.Vertex, schemas.BedrockMantle, schemas.Bedrock} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s passthrough=%v", provider, passthrough), func(t *testing.T) {
+				out, betas := responses(t, provider, passthrough, &schemas.ResponsesParametersReasoning{Effort: new("high"), BlockBinding: binding("error")})
+				check(t, out, betas, "error")
+				out, betas = chat(t, provider, passthrough, &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: new("high"), BlockBinding: binding("error")}})
+				check(t, out, betas, "error")
+			})
+		}
+	}
+	t.Run("host without the beta gets none", func(t *testing.T) {
+		out, betas := responses(t, schemas.DeepSeek, false, &schemas.ResponsesParametersReasoning{Effort: new("high"), BlockBinding: binding("error")})
+		check(t, out, betas, "")
+	})
+	t.Run("thinking off gets none", func(t *testing.T) {
+		out, betas := responses(t, schemas.Anthropic, false, &schemas.ResponsesParametersReasoning{Effort: new("none"), BlockBinding: binding("error")})
+		check(t, out, betas, "")
+	})
+	t.Run("chat: the neutral field wins over the thinking extra param", func(t *testing.T) {
+		out, betas := chat(t, schemas.Anthropic, false, &schemas.ChatParameters{
+			Reasoning:   &schemas.ChatReasoning{Effort: new("high"), BlockBinding: binding("error")},
+			ExtraParams: map[string]interface{}{"thinking": map[string]interface{}{"block_binding": map[string]interface{}{"prefix_mismatch_behavior": "drop_block"}}},
+		})
+		check(t, out, betas, "error")
+	})
+	t.Run("native body fills the neutral field", func(t *testing.T) {
+		for thinking, want := range map[string]string{
+			`{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`:                "drop_block",
+			`{"type":"enabled","budget_tokens":2048,"block_binding":{"prefix_mismatch_behavior":"error"}}`: "error",
+			`{"type":"adaptive"}`: "",
+			`{"type":"disabled","block_binding":{"prefix_mismatch_behavior":"error"}}`: "",
+		} {
+			var req AnthropicMessageRequest
+			if uerr := schemas.Unmarshal([]byte(`{"model":"`+model+`","max_tokens":4096,"thinking":`+thinking+`,"messages":[{"role":"user","content":"hi"}]}`), &req); uerr != nil {
+				t.Fatalf("unmarshal: %v", uerr)
+			}
+			got := ""
+			if r := req.ToBifrostResponsesRequest(schemas.NewBifrostContext(context.Background(), time.Time{})).Params.Reasoning; r != nil && r.BlockBinding != nil && r.BlockBinding.PrefixMismatchBehavior != nil {
+				got = *r.BlockBinding.PrefixMismatchBehavior
+			}
+			if got != want {
+				t.Errorf("thinking %s: reasoning.block_binding = %q, want %q", thinking, got, want)
+			}
+		}
+	})
+}
+
 // After a "bound to a different conversation" 400, core retries once with the drop-block flag
 // on the context, and the builders then send thinking.block_binding "drop_block" with its beta
 // on every host that takes the binding and every route that reaches it, so the host drops only
@@ -4467,11 +4785,119 @@ func TestThinkingBlockBindingDropBlockOnRetry(t *testing.T) {
 				t.Fatalf("unmarshal: %v", uerr)
 			}
 			req.ToBifrostResponsesRequest(ctx)
-			if got := CallerSetThinkingBlockBinding(ctx, nil, nil); got != c.want {
+			if got := CallerSetThinkingBlockBinding(ctx, nil, nil, nil); got != c.want {
 				t.Errorf("thinking %s: CallerSetThinkingBlockBinding = %v, want %v", c.thinking, got, c.want)
 			}
 		}
 	})
+}
+
+// TestThinkingDropBlockNoopRecordedOnFirstAttempt pins the verdict the typed builders leave for
+// core's drop_block retry: set exactly when the thinking config they built takes no binding
+// (disabled, between_tools), so core returns the binding 400 instead of resending the same body,
+// absent when the retry could add one, and cleared when an earlier attempt left it set.
+func TestThinkingDropBlockNoopRecordedOnFirstAttempt(t *testing.T) {
+	const sonnet55, sonnet45 = "claude-sonnet-5-5", "claude-sonnet-4-5"
+	build := func(t *testing.T, provider schemas.ModelProvider, model string, request func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest, stale bool) (bool, string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		if stale {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+		}
+		req := request(ctx, model)
+		req.Provider, req.Model = provider, model
+		out, err := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: provider, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool)
+		return noop, providerUtils.GetJSONField(out, "thinking.type").String()
+	}
+	native := func(thinking string) func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest {
+		return func(ctx *schemas.BifrostContext, model string) *schemas.BifrostResponsesRequest {
+			var req AnthropicMessageRequest
+			if err := schemas.Unmarshal([]byte(`{"model":"`+model+`","max_tokens":4096,"thinking":`+thinking+`,"messages":[{"role":"user","content":"hi"}]}`), &req); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			return req.ToBifrostResponsesRequest(ctx)
+		}
+	}
+	neutral := func(effort string) func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest {
+		return func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest {
+			return &schemas.BifrostResponsesRequest{Input: makeSimpleInput("hi"), Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: new(effort)}}}
+		}
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.Vertex, schemas.BedrockMantle, schemas.Bedrock} {
+		for _, c := range []struct {
+			name     string
+			model    string
+			request  func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest
+			wantNoop bool
+		}{
+			{"native between_tools", sonnet55, native(`{"type":"between_tools"}`), true},
+			{"native disabled", sonnet45, native(`{"type":"disabled"}`), true},
+			{"responses effort none", sonnet45, neutral("none"), true},
+			{"native adaptive", sonnet55, native(`{"type":"adaptive"}`), false},
+			{"responses effort high", sonnet55, neutral("high"), false},
+			// Sonnet 5.5 refuses "disabled", so no thinking is sent and the retry can add adaptive.
+			{"native disabled on a model that refuses it", sonnet55, native(`{"type":"disabled"}`), false},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", provider, c.name), func(t *testing.T) {
+				noop, sent := build(t, provider, c.model, c.request, false)
+				// The verdict must match the body actually sent, not the request's intent.
+				if takes := sent == "" || sent == "adaptive" || sent == "enabled"; noop == takes {
+					t.Fatalf("noop = %v for a body sending thinking.type %q", noop, sent)
+				}
+				if noop != c.wantNoop {
+					t.Fatalf("noop = %v, want %v (thinking.type sent %q)", noop, c.wantNoop, sent)
+				}
+			})
+		}
+		t.Run(fmt.Sprintf("%s/a verdict left by an earlier attempt is cleared", provider), func(t *testing.T) {
+			if noop, sent := build(t, provider, sonnet55, native(`{"type":"adaptive"}`), true); noop {
+				t.Fatalf("stale noop kept for a body sending thinking.type %q", sent)
+			}
+		})
+	}
+}
+
+// TestThinkingDropBlockNoopFollowsRawBodySent pins the raw passthrough verdict to the thinking
+// config the raw builder sends, not the one the client wrote: the raw strip rewrites
+// between_tools to disabled where it is unsupported, and disabled to adaptive where the model
+// rejects it (Sonnet 5.5). Reading the client's body skipped a drop_block retry that the sent
+// adaptive config could take.
+func TestThinkingDropBlockNoopFollowsRawBodySent(t *testing.T) {
+	for _, c := range []struct {
+		name, model, thinking string
+		wantNoop              bool
+	}{
+		{"disabled on a model that rejects it is sent adaptive", "claude-sonnet-5-5", `{"type":"disabled"}`, false},
+		{"disabled on a model that takes it", "claude-sonnet-4-5", `{"type":"disabled"}`, true},
+		{"between_tools on a model that takes it", "claude-sonnet-5-5", `{"type":"between_tools"}`, true},
+		{"between_tools where unsupported is sent disabled", "claude-sonnet-4-5", `{"type":"between_tools"}`, true},
+		{"adaptive", "claude-sonnet-5-5", `{"type":"adaptive"}`, false},
+	} {
+		for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.Vertex, schemas.Bedrock} {
+			t.Run(fmt.Sprintf("%s/%s", provider, c.name), func(t *testing.T) {
+				raw := []byte(`{"model":"` + c.model + `","max_tokens":4096,"thinking":` + c.thinking + `,"messages":[{"role":"user","content":"hi"}]}`)
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				out, err := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: c.model, RawRequestBody: raw, Input: makeSimpleInput("hi")}, AnthropicRequestBuildConfig{Provider: provider, Model: c.model})
+				if err != nil {
+					t.Fatalf("build: %v", err.Error.Message)
+				}
+				sent := providerUtils.GetJSONField(out, "thinking.type").String()
+				// What core asks once the binding 400 lands, with the client's raw body in hand.
+				noop := ThinkingDropBlockRetryNoop(ctx, raw, provider, c.model)
+				if takes := sent == "" || sent == "adaptive" || sent == "enabled"; noop == takes {
+					t.Fatalf("noop = %v for a body sending thinking.type %q", noop, sent)
+				}
+				if noop != c.wantNoop {
+					t.Fatalf("noop = %v, want %v (thinking.type sent %q)", noop, c.wantNoop, sent)
+				}
+			})
+		}
+	}
 }
 
 // TestRawBodyServiceTier pins that a key or alias service tier reaches a raw-body request (Claude

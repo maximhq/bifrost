@@ -498,6 +498,13 @@ func (s *Service) ChatUnavailableReason() schemas.WarpUnavailableReason {
 	return schemas.WarpUnavailableNotConfigured
 }
 
+// IndexesLogs reports whether the service has a log indexer, which needs a config store, a vector
+// store and an embedding executor. Without one IndexLog does nothing, so a caller can skip preparing
+// rows for it.
+func (s *Service) IndexesLogs() bool {
+	return s != nil && s.indexer != nil
+}
+
 // IndexLog accepts a post-persistence logging notification. It copies and
 // queues bounded data; provider and vector-store I/O happen in worker goroutines.
 func (s *Service) IndexLog(ctx context.Context, entry *logstore.Log) {

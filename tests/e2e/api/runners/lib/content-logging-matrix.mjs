@@ -122,13 +122,16 @@ function isTrue(value) {
 // is scanned for across every column rather than a list of content columns: a column added later
 // that starts carrying content is caught without this list having to know about it.
 //   - expectStored false: the row must be content_hidden and no column may hold the marker.
-//   - expectStored true: the row must not be content_hidden and input_history must hold the marker.
+//   - expectStored true: the row must not be content_hidden, and both input_history and
+//     content_summary (the column content search reads) must hold the marker. On a hybrid store the
+//     row keeps only the last user message in both, rebuilt from the queued row's columns.
 export function logRowFailures(row, marker, expectStored) {
 	const failures = [];
 	const hidden = isTrue(row.content_hidden);
 	if (expectStored) {
 		if (hidden) failures.push("raw row is content_hidden, want visible content");
 		if (!columnText(row.input_history).includes(marker)) failures.push("raw row input_history lacks the request's content");
+		if (!columnText(row.content_summary).includes(marker)) failures.push("raw row content_summary lacks the request's content, so content search cannot find it");
 		return failures;
 	}
 	if (!hidden) failures.push("raw row is not content_hidden");

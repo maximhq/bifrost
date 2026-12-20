@@ -784,7 +784,8 @@ type BedrockGuardrailTraceDetail struct {
 
 // BedrockCountTokensRequest represents a Bedrock CountTokens API request
 type BedrockCountTokensRequest struct {
-	Input struct {
+	ModelID string `json:"-"` // From URL path
+	Input   struct {
 		Converse    *BedrockConverseRequest             `json:"converse,omitempty"`
 		InvokeModel *BedrockCountTokensInvokeModelInput `json:"invokeModel,omitempty"`
 	} `json:"input"`
@@ -814,7 +815,10 @@ type BedrockInvokeMessagesResponse struct {
 	Model        string                              `json:"model"`
 	StopReason   string                              `json:"stop_reason,omitempty"`
 	StopSequence *string                             `json:"stop_sequence,omitempty"`
+	StopDetails  *schemas.ResponsesStopDetails       `json:"stop_details,omitempty"` // Refusal detail; set only when stop_reason is "refusal"
 	Usage        *BedrockInvokeMessagesUsage         `json:"usage,omitempty"`
+
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"` // Claude Code auto-mode verdicts, forwarded unchanged
 
 	GuardrailAction string          `json:"amazon-bedrock-guardrailAction,omitempty"` // "INTERVENED" or "NONE" when a guardrail applied
 	Trace           json.RawMessage `json:"amazon-bedrock-trace,omitempty"`           // Guardrail trace when the caller enabled it
@@ -882,7 +886,14 @@ type BedrockInvokeMessagesUsage struct {
 	OutputTokens             int                                       `json:"output_tokens"`
 	CacheCreationInputTokens int                                       `json:"cache_creation_input_tokens,omitempty"`
 	CacheReadInputTokens     int                                       `json:"cache_read_input_tokens,omitempty"`
+	CacheCreation            *BedrockInvokeMessagesCacheCreation       `json:"cache_creation,omitempty"`
 	OutputTokensDetails      *BedrockInvokeMessagesOutputTokensDetails `json:"output_tokens_details,omitempty"` // Extended-thinking breakdown; absent on non-thinking responses
+}
+
+// BedrockInvokeMessagesCacheCreation breaks down cache writes by their TTL.
+type BedrockInvokeMessagesCacheCreation struct {
+	Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
 }
 
 // BedrockInvokeMessagesOutputTokensDetails breaks down output_tokens for extended-thinking responses.

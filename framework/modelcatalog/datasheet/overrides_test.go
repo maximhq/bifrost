@@ -462,6 +462,31 @@ func TestGetPricing_FirstInsertionWinsOnTie(t *testing.T) {
 	assert.Equal(t, 8.0, *pricing.InputCostPerToken)
 }
 
+// A pricing override can set the regional processing uplifts, and a patch that
+// names neither keeps the datasheet's values.
+func TestPatchPricing_RegionalProcessingUplift(t *testing.T) {
+	base := configstoreTables.TableModelPricing{
+		Model:                                "gpt-5.4",
+		Provider:                             "openai",
+		Mode:                                 "chat",
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+		RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.1),
+	}
+
+	patched := patchPricing(base, Options{
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.15),
+		RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.2),
+	})
+	require.NotNil(t, patched.RegionalProcessingUpliftMultiplierUS)
+	assert.Equal(t, 1.15, *patched.RegionalProcessingUpliftMultiplierUS)
+	require.NotNil(t, patched.RegionalProcessingUpliftMultiplierEU)
+	assert.Equal(t, 1.2, *patched.RegionalProcessingUpliftMultiplierEU)
+
+	untouched := patchPricing(base, Options{InputCostPerToken: bifrost.Ptr(0.000001)})
+	require.NotNil(t, untouched.RegionalProcessingUpliftMultiplierUS)
+	assert.Equal(t, 1.1, *untouched.RegionalProcessingUpliftMultiplierUS)
+}
+
 func TestPatchPricing_PartialPatchOnlyChangesSpecifiedFields(t *testing.T) {
 	baseCacheRead := 0.4
 	baseInputImage := 0.7
@@ -505,6 +530,26 @@ func TestPatchPricing_CostPerRequest(t *testing.T) {
 
 	require.NotNil(t, patched.CostPerRequest)
 	assert.Equal(t, 0.02, *patched.CostPerRequest)
+}
+
+func TestPatchPricing_DeferredTierFields(t *testing.T) {
+	base := configstoreTables.TableModelPricing{Model: "gemini-3.1-pro-preview", Provider: "vertex", Mode: "chat"}
+	patched := patchPricing(base, Options{
+		InputCostPerTokenDeferred:                      bifrost.Ptr(0.000001),
+		OutputCostPerTokenDeferred:                     bifrost.Ptr(0.000006),
+		InputCostPerTokenAbove200kTokensDeferred:       bifrost.Ptr(0.000002),
+		OutputCostPerTokenAbove200kTokensDeferred:      bifrost.Ptr(0.000009),
+		CacheReadInputTokenCostDeferred:                bifrost.Ptr(0.0000001),
+		CacheReadInputTokenCostAbove200kTokensDeferred: bifrost.Ptr(0.0000002),
+	})
+	for name, got := range map[string]*float64{
+		"input": patched.InputCostPerTokenDeferred, "output": patched.OutputCostPerTokenDeferred,
+		"input_above_200k": patched.InputCostPerTokenAbove200kTokensDeferred, "output_above_200k": patched.OutputCostPerTokenAbove200kTokensDeferred,
+		"cache_read": patched.CacheReadInputTokenCostDeferred, "cache_read_above_200k": patched.CacheReadInputTokenCostAbove200kTokensDeferred,
+	} {
+		require.NotNil(t, got, name)
+	}
+	assert.Equal(t, 0.000009, *patched.OutputCostPerTokenAbove200kTokensDeferred)
 }
 
 func TestPatchPricing_CostPerRequestZero(t *testing.T) {

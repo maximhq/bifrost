@@ -432,7 +432,7 @@ export default function MCPClientDetailsSheet({
 						<TabsContent value="overview" className="space-y-6">
 							<div className="space-y-4">
 								<SectionHeader title={t("registry.view.configuration")} description={t("registry.view.configurationDesc")} />
-								<DetailRows rows={settingsRows(config, globals)} />
+								<DetailRows rows={settingsRows(config, globals, mcpClient.last_user_credential_in_use)} />
 							</div>
 							<div className="space-y-4">
 								<SectionHeader title={t("registry.sheet.tabAuthentication")} description={t("registry.view.authenticationDesc")} />

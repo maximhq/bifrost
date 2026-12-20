@@ -1413,6 +1413,48 @@ func TestValidateConfigSchema_MCPClientConfig_PerUserDiscovery(t *testing.T) {
 	}
 }
 
+// last_user_credential "enabled" is accepted by the config schema only on
+// per_user_oauth, the one auth type that keeps an admin discovery credential.
+func TestValidateConfigSchema_MCPClientConfig_LastUserCredential(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, tc := range []struct {
+		name   string
+		client string
+		valid  bool
+	}{
+		{"oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "oauth"`, false},
+		{"per_user_oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_oauth"`, true},
+		{"headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers"`, false},
+		{"per_user_headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"]`, false},
+		{"token_exchange", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "token_exchange", "token_exchange": {"audience": "api://notes", "client_id": "exchange-app"}`, false},
+		{"no auth_type", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "notes", ` + tc.client + `, "last_user_credential": "enabled"}]}}`
+			err := ValidateConfigSchema([]byte(config), schema)
+			if tc.valid && err != nil {
+				t.Errorf("expected last_user_credential to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("expected last_user_credential to be rejected")
+			}
+		})
+	}
+
+	for value, valid := range map[string]bool{`"inherit"`: true, `"disabled"`: true, `"on"`: false, `true`: false} {
+		config := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers", "last_user_credential": ` + value + `}]}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("last_user_credential %s on a headers client: valid = %v, got: %v", value, valid, err)
+		}
+	}
+	for value, valid := range map[string]bool{`true`: true, `false`: true, `"enabled"`: false} {
+		config := `{"client": {"mcp_last_user_credential": ` + value + `}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("client.mcp_last_user_credential %s: valid = %v, got: %v", value, valid, err)
+		}
+	}
+}
+
 func TestValidateConfigSchema_MCPClientConfig_MissingName(t *testing.T) {
 	// Missing required field: name
 	invalidConfig := `{
@@ -3385,12 +3427,12 @@ func workloadIssuer(fields string) string {
 	return `,"workloadIdentity":{"additionalTrustedIssuers":[{"name":"IdP","issuerUrl":"https://idp.example","audiences":["a"],` + fields + `}]}`
 }
 
-// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider inherits from
-// the enterprise mapping.ProvisioningConfig: Cross App Access (crossAppAccess), workload
+// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider shares:
+// Cross App Access (crossAppAccess), workload
 // identity (workloadIdentity), the token exchange host allowlist (tokenExchangeHosts),
-// accessProfileResolutionStrategy and the minimum session lifetime (minSessionDuration). Each
-// provider's config refuses unknown keys, so a provider missing one of them rejects a config
-// the loader accepts.
+// accessProfileResolutionStrategy, the minimum session lifetime (minSessionDuration),
+// disableClaimMerge and skipUsersWithoutRole. Each provider's config refuses unknown keys, so a provider missing one of
+// them rejects a config the loader accepts.
 func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 	compiled := compileSchema(t)
 
@@ -3413,7 +3455,9 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 				`"workloadIdentity":{"additionalTrustedIssuers":[{"name":"AWS prod","kind":"aws","issuerUrl":"https://abc.tokens.sts.global.api.aws","audiences":["https://bifrost.example"]}]},` +
 				`"tokenExchangeHosts":["auth.example.com","login.example.com:8443"],` +
 				`"accessProfileResolutionStrategy":"order",` +
-				`"minSessionDuration":"8h"`
+				`"minSessionDuration":"8h",` +
+				`"disableClaimMerge":true,` +
+				`"skipUsersWithoutRole":true`
 			if err := validateConfig(t, compiled, scimConfig(provider, extra)); err != nil {
 				t.Fatalf("expected config to validate, got: %v", err)
 			}
@@ -3453,6 +3497,10 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 		{name: "tokenExchangeHosts rejects a URL", extra: `,"tokenExchangeHosts":["https://auth.example.com"]`, wantError: true},
 		{name: "tokenExchangeHosts rejects a path", extra: `,"tokenExchangeHosts":["auth.example.com/oauth2"]`, wantError: true},
 		{name: "accessProfileResolutionStrategy rejects unknown values", extra: `,"accessProfileResolutionStrategy":"first"`, wantError: true},
+		{name: "disableClaimMerge false is valid", extra: `,"disableClaimMerge":false`},
+		{name: "disableClaimMerge rejects a string", extra: `,"disableClaimMerge":"true"`, wantError: true},
+		{name: "skipUsersWithoutRole false is valid", extra: `,"skipUsersWithoutRole":false`},
+		{name: "skipUsersWithoutRole rejects a string", extra: `,"skipUsersWithoutRole":"true"`, wantError: true},
 		{name: "minSessionDuration accepts whole days", extra: `,"minSessionDuration":"1d"`},
 		{name: "minSessionDuration accepts compound h/m/s pairs", extra: `,"minSessionDuration":"1h30m"`},
 		{name: "minSessionDuration rejects a number", extra: `,"minSessionDuration":1800`, wantError: true},
@@ -5540,6 +5588,46 @@ func TestValidateConfigSchema_AuditLogConnectors(t *testing.T) {
 			}
 			if !tc.valid && err == nil {
 				t.Fatal("expected the entry to fail validation")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_MCPClientDescription: the file takes a one-line MCP client description
+// and refuses one longer than 200 characters or spanning several lines, counted after the
+// surrounding whitespace the loader trims, as the API does.
+func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
+	for _, tc := range []struct {
+		name, description string
+		valid             bool
+	}{
+		{"one line", "Dashboards, alerts, Prometheus and Loki queries", true},
+		{"too long", strings.Repeat("a", 201), false},
+		{"newline", "Dashboards\nalerts", false},
+		{"line separator", "Dashboards alerts", false},
+		{"200 characters between spaces", " " + strings.Repeat("a", 200) + " ", true},
+		{"200 characters between newlines", "\n" + strings.Repeat("a", 200) + "\r\n", true},
+		{"201 characters between spaces", " " + strings.Repeat("a", 201) + " ", false},
+		{"whitespace only", " \n\t ", true},
+		{"next line around text", "\u0085Dashboards and alerts\u0085", true},
+		{"200 characters between no-break spaces", "\u00a0" + strings.Repeat("a", 200) + "\u00a0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The schema and the loader's normalization must agree on every case.
+			if _, err := NormalizeMCPClientDescription(tc.description); (err == nil) != tc.valid {
+				t.Fatalf("NormalizeMCPClientDescription(%q) error = %v, want valid %v", tc.description, err, tc.valid)
+			}
+			client, err := json.Marshal(map[string]any{"name": "grafana", "connection_type": "http", "connection_string": "https://example.com/mcp", "description": tc.description})
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := `{"mcp": {"client_configs": [` + string(client) + `]}}`
+			err = ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected description %q to pass validation: %v", tc.description, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("expected description %q to fail validation", tc.description)
 			}
 		})
 	}

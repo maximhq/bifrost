@@ -1118,6 +1118,25 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							</FormItem>
 						)}
 					/>
+					<FormField
+						control={control}
+						name="key.vertex_key_config.use_native_structured_output"
+						render={({ field }) => (
+							<FormItem className="flex flex-row items-center justify-between rounded-sm border p-2">
+								<div className="space-y-1.5">
+									<FormLabel>{t("providers.keys.nativeStructuredOutput")}</FormLabel>
+									<FormDescription>{t("providers.keys.nativeStructuredOutputHelp")}</FormDescription>
+								</div>
+								<FormControl>
+									<Switch
+										data-testid="apikey-vertex-use-native-structured-output-switch"
+										checked={field.value ?? false}
+										onCheckedChange={field.onChange}
+									/>
+								</FormControl>
+							</FormItem>
+						)}
+					/>
 					{supportsBatchAPI && <BatchAPIFormField control={control} form={form} />}
 					<ServiceTierFormField control={control} tiers={serviceTiers} />
 				</div>

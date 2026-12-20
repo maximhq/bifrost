@@ -2008,6 +2008,8 @@ components:
       $ref: "./schemas/inference/responses.yaml#/ResponsesRequest"
     ResponsesResponse:
       $ref: "./schemas/inference/responses.yaml#/ResponsesResponse"
+    ResponsesStopDetails:
+      $ref: "./schemas/inference/responses.yaml#/ResponsesStopDetails"
     BifrostResponsesDeleteResponse:
       $ref: "./schemas/inference/responses.yaml#/BifrostResponsesDeleteResponse"
     BifrostResponsesInputItemsResponse:

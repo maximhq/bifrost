@@ -281,9 +281,23 @@ export interface OAuthConfigUpdate {
 // Code mode on a client's own /mcp/<slug>; "inherit" follows is_code_mode_client.
 export type MCPServerTypeOnSlug = "inherit" | "enabled" | "disabled";
 
+// "inherit" follows the global mcp_last_user_credential setting.
+export type MCPLastUserCredential = "inherit" | "enabled" | "disabled";
+
+// Whose sign-in is standing in for an expired admin sign-in.
+export interface MCPLastUserCredentialInUse {
+	auth_mode: "user" | "vk" | "session";
+	user_id?: string;
+	user?: { id: string; name?: string };
+	virtual_key?: { id: string; name: string };
+	signed_in_at?: string; // RFC3339
+	used_at: string; // RFC3339, when it last refreshed the tool list
+}
+
 export interface MCPClientConfig {
 	client_id: string; // Maps to ClientID in TableMCPClient
 	name: string;
+	description?: string; // One-line summary shown to models in the code mode catalogue (omitted = none)
 	endpoint_slug?: string; // URL-safe, immutable after creation; served at /mcp/<slug>
 	is_code_mode_client?: boolean;
 	server_type_on_slug?: MCPServerTypeOnSlug;
@@ -334,6 +348,9 @@ export interface MCPClientConfig {
 	// discovered with their own credential, and the server keeps no admin
 	// credential or tool list of its own.
 	per_user_discovery?: boolean;
+	// per_user_oauth only: a user's sign-in stands in when the admin sign-in
+	// has expired. Missing reads as "inherit".
+	last_user_credential?: MCPLastUserCredential;
 	tool_pricing?: Record<string, number>;
 	max_protocol_version?: string; // Per-client cap on the MCP protocol version ("" = use global, "auto" = newest)
 	// Per-client override (0 = use global). API returns NANOSECONDS
@@ -455,10 +472,14 @@ export interface MCPClient {
 	// seen in its callers' discoveries: how many of those discoveries include
 	// each. Absent until a caller holds one.
 	callers_by_tool?: Record<string, number>;
+	// Present only while a user's sign-in is refreshing the tool list in place
+	// of the expired admin sign-in.
+	last_user_credential_in_use?: MCPLastUserCredentialInUse;
 }
 
 export interface CreateMCPClientRequest {
 	name: string;
+	description?: string; // One-line summary shown to models in code mode; at most 200 characters, no control characters
 	endpoint_slug?: string; // Optional on create (derived from name when blank); immutable after
 	is_code_mode_client?: boolean;
 	server_type_on_slug?: MCPServerTypeOnSlug;
@@ -497,6 +518,8 @@ export interface CreateMCPClientRequest {
 	allowed_extra_headers?: string[];
 	// Per-user auth types only (not openapi). See MCPClientConfig's field doc.
 	per_user_discovery?: boolean;
+	// per_user_oauth only. See MCPClientConfig's field doc.
+	last_user_credential?: MCPLastUserCredential;
 }
 
 export interface OAuthFlowResponse {
@@ -530,6 +553,7 @@ export interface MCPVKConfig {
 
 export interface UpdateMCPClientRequest {
 	name?: string;
+	description?: string; // Omitted = keep, "" = clear; at most 200 characters, no control characters
 	is_code_mode_client?: boolean;
 	server_type_on_slug?: MCPServerTypeOnSlug;
 	headers?: Record<string, SecretVar>;
@@ -552,6 +576,8 @@ export interface UpdateMCPClientRequest {
 	// credential and tool list the server keeps; turning it off deletes every
 	// caller's discovery, and the server needs an admin credential again.
 	per_user_discovery?: boolean;
+	// per_user_oauth only. Omitted keeps the stored value.
+	last_user_credential?: MCPLastUserCredential;
 	tool_pricing?: Record<string, number>;
 	tool_sync_interval?: number; // Per-client override in minutes (0 = use global)
 	max_protocol_version?: string; // "" = use global, "auto" = newest

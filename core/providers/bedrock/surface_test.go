@@ -2,6 +2,7 @@ package bedrock
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -114,6 +115,37 @@ func TestHasBedrockCrossRegionPrefix(t *testing.T) {
 	for _, tc := range cases {
 		if got := hasBedrockCrossRegionPrefix(tc.model); got != tc.want {
 			t.Errorf("hasBedrockCrossRegionPrefix(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
+
+// AWS CountTokens takes only a foundation-model id, so a cross-region profile id is
+// counted as the model it routes to.
+func TestBedrockFoundationModelID(t *testing.T) {
+	cases := []struct {
+		model string
+		want  string
+	}{
+		{"global.anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6"},
+		{"us.anthropic.claude-opus-4-8", "anthropic.claude-opus-4-8"},
+		{"eu.amazon.nova-pro-v1:0", "amazon.nova-pro-v1:0"},
+		{"apac.anthropic.claude-3-5-sonnet-20241022-v2:0", "anthropic.claude-3-5-sonnet-20241022-v2:0"},
+		{"au.anthropic.claude-opus-4-6-v1", "anthropic.claude-opus-4-6-v1"},
+		{"jp.anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-haiku-4-5-20251001-v1:0"},
+		{"us-gov.anthropic.claude-opus-4-8", "anthropic.claude-opus-4-8"},
+		{"in.openai.gpt-5.6-luna", "openai.gpt-5.6-luna"},
+		// The Bifrost region prefix stays in front of the foundation id.
+		{"us-west-2/global.anthropic.claude-sonnet-4-6", "us-west-2/anthropic.claude-sonnet-4-6"},
+		// Already a foundation id, or not a model id at all: unchanged.
+		{"anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6"},
+		{"us-west-2/anthropic.claude-sonnet-4-6", "us-west-2/anthropic.claude-sonnet-4-6"},
+		{"openai.gpt-5.6-luna", "openai.gpt-5.6-luna"},
+		{"3dnkdwuaalc7", "3dnkdwuaalc7"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := bedrockFoundationModelID(tc.model); got != tc.want {
+			t.Errorf("bedrockFoundationModelID(%q) = %q, want %q", tc.model, got, tc.want)
 		}
 	}
 }
@@ -412,18 +444,19 @@ func reasoningFields(t *testing.T, ctx *schemas.BifrostContext, model string, re
 
 // gpt-5.6 accepts only additionalModelRequestFields.reasoning={effort} and
 // rejects Nova's reasoningConfig outright; Grok accepts every shape but honors
-// only this one. Everything else on Converse either rejects the field (DeepSeek
-// R1) or ignores it, so it must be omitted entirely.
+// only this one. GLM needs the flat reasoning_effort field. Models that reject
+// or ignore the effort fields get neither shape.
 func TestConverseReasoningShape(t *testing.T) {
 	effort := func(e string) *schemas.ResponsesParametersReasoning {
 		return &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(e)}
 	}
+	summaryOnly := &schemas.ResponsesParametersReasoning{Summary: new("auto")}
 	cases := []struct {
 		name      string
 		model     string
 		reasoning *schemas.ResponsesParametersReasoning
 		wantKey   string // "" ⇒ nothing emitted
-		wantValue map[string]any
+		wantValue any
 	}{
 		{"openai effort high", "global.openai.gpt-5.6-luna", effort("high"), "reasoning", map[string]any{"effort": "high"}},
 		{"grok effort high", "us.xai.grok-4.6", effort("high"), "reasoning", map[string]any{"effort": "high"}},
@@ -437,13 +470,22 @@ func TestConverseReasoningShape(t *testing.T) {
 		// so the caller would silently keep getting (and paying for) reasoning.
 		{"openai effort none", "global.openai.gpt-5.6-luna", effort("none"), "reasoning", map[string]any{"effort": "none"}},
 		{"grok effort none", "us.xai.grok-4.6", effort("none"), "reasoning", map[string]any{"effort": "none"}},
+		{"openai effort omitted", "global.openai.gpt-5.6-luna", summaryOnly, "", nil},
+		{"grok effort omitted", "us.xai.grok-4.6", summaryOnly, "", nil},
+		{"kimi effort omitted", "global.moonshotai.kimi-k3.1", summaryOnly, "", nil},
+		{"glm effort omitted", "global.zai.glm-5.3", summaryOnly, "", nil},
+		{"glm effort high", "zai.glm-5", effort("high"), "reasoning_effort", "high"},
+		{"glm effort none omitted", "zai.glm-5", effort("none"), "", nil},
+		// Amazon Ergo takes the same block but cannot turn reasoning off and rejects "minimal".
+		{"ergo effort high", "global.amazon.ergo-1.0", effort("high"), "reasoning", map[string]any{"effort": "high"}},
+		{"ergo us profile effort max", "us.amazon.ergo-1.0", effort("max"), "reasoning", map[string]any{"effort": "max"}},
+		{"ergo effort minimal snaps to low", "global.amazon.ergo-1.0", effort("minimal"), "reasoning", map[string]any{"effort": "low"}},
+		{"ergo effort none sends nothing", "global.amazon.ergo-1.0", effort("none"), "", nil},
 		// Families whose reasoning Converse cannot express get nothing at all.
 		{"deepseek gets nothing", "us.deepseek.r1-v1:0", effort("high"), "", nil},
 		{"qwen gets nothing", "qwen.qwen3-32b-v1:0", effort("high"), "", nil},
-		{"glm gets nothing", "zai.glm-5", effort("high"), "", nil},
 		{"gemma gets nothing", "google.gemma-3-12b-it", effort("high"), "", nil},
 		{"deepseek disable gets nothing", "us.deepseek.r1-v1:0", effort("none"), "", nil},
-		{"glm disable gets nothing", "zai.glm-5", effort("none"), "", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -461,11 +503,48 @@ func TestConverseReasoningShape(t *testing.T) {
 			if !ok {
 				t.Fatalf("missing %q in %v", tc.wantKey, fields)
 			}
-			gotMap, _ := got.(map[string]any)
-			for k, want := range tc.wantValue {
-				if gotMap[k] != want {
-					t.Errorf("%s.%s = %v, want %v", tc.wantKey, k, gotMap[k], want)
+			if !reflect.DeepEqual(got, tc.wantValue) {
+				t.Errorf("%s = %v, want %v", tc.wantKey, got, tc.wantValue)
+			}
+		})
+	}
+}
+
+// The chat route reaches the same Converse field as Responses.
+func TestConverseChatReasoningEffortErgo(t *testing.T) {
+	cases := []struct {
+		effort     string
+		wantEffort string // "" ⇒ no reasoning field
+	}{
+		{"high", "high"},
+		{"xhigh", "xhigh"},
+		{"minimal", "low"},
+		{"none", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.effort, func(t *testing.T) {
+			out, err := ToBedrockChatCompletionRequest(surfaceTestCtx(), &schemas.BifrostChatRequest{
+				Provider: schemas.Bedrock,
+				Model:    "global.amazon.ergo-1.0",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params:   &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr(tc.effort)}},
+			})
+			if err != nil {
+				t.Fatalf("convert: %v", err)
+			}
+			fields := map[string]any{}
+			if out.AdditionalModelRequestFields != nil {
+				fields = out.AdditionalModelRequestFields.ToMap()
+			}
+			got, ok := fields["reasoning"]
+			if tc.wantEffort == "" {
+				if ok {
+					t.Fatalf("expected no reasoning field, got %v", fields)
 				}
+				return
+			}
+			if m, _ := got.(map[string]any); m["effort"] != tc.wantEffort {
+				t.Errorf("effort = %v, want %q (fields %v)", got, tc.wantEffort, fields)
 			}
 		})
 	}

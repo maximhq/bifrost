@@ -13,13 +13,13 @@ type TableRateLimit struct {
 
 	// Token limits with flexible duration
 	TokenMaxLimit      *int64    `gorm:"default:null" json:"token_max_limit,omitempty"`          // Maximum tokens allowed
-	TokenResetDuration *string   `gorm:"type:varchar(50)" json:"token_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	TokenResetDuration *string   `gorm:"type:varchar(50)" json:"token_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	TokenCurrentUsage  int64     `gorm:"default:0" json:"token_current_usage"`                   // Current token usage
 	TokenLastReset     time.Time `gorm:"index" json:"token_last_reset"`                          // Last time token counter was reset
 
 	// Request limits with flexible duration
 	RequestMaxLimit      *int64    `gorm:"default:null" json:"request_max_limit,omitempty"`          // Maximum requests allowed
-	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	RequestCurrentUsage  int64     `gorm:"default:0" json:"request_current_usage"`                   // Current request usage
 	RequestLastReset     time.Time `gorm:"index" json:"request_last_reset"`                          // Last time request counter was reset
 
@@ -94,13 +94,17 @@ func (rl *TableRateLimit) BeforeSave(tx *gorm.DB) error {
 // The two counters are decided independently: they carry their own durations and
 // their own LastReset values, so a monthly token limit can adopt the month
 // boundary while an hourly request limit stays rolling in the same call.
-// Usage is never cleared - the operator changed a schedule, not a quota.
+// Usage is never cleared - the operator changed a schedule, not a quota. A counter
+// whose rolling window already ran out is left for the reset sweep, as for budgets.
 func (rl *TableRateLimit) AdoptCalendarAlignment(now time.Time) bool {
 	if rl == nil || !rl.IsCalendarAligned {
 		return false
 	}
 	adopt := func(duration *string, lastReset *time.Time) bool {
 		if duration == nil || !IsCalendarAlignableDuration(*duration) {
+			return false
+		}
+		if rollingWindowExpired(*duration, rl.CreatedAt, *lastReset, now) {
 			return false
 		}
 		// Rate limits carry no quarter definition, so the fiscal start is not

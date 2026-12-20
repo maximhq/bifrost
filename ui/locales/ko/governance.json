@@ -482,6 +482,7 @@
 		"hideFilters": "필터 숨기기",
 		"reset": "재설정",
 		"noResults": "결과 없음",
+		"unassigned": "미할당",
 		"search": "검색...",
 		"useValue": "<medium0>\"{{value}}\"</medium0> 사용",
 		"status": "상태",

@@ -1,4 +1,5 @@
 import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
@@ -24,6 +25,7 @@ import { useLazyGetLogByIdQuery, useLazyGetLogsQuery } from "@/lib/store/apis/lo
 import type { DisplayLogEntry, LogEntry, LogFilters, Pagination } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
@@ -45,6 +47,7 @@ export default function LogsPage() {
 
 	const hasDeleteAccess = useRbac(RbacResource.Logs, RbacOperation.Delete);
 	const hasRevealAccess = useRbac(RbacResource.Logs, RbacOperation.Reveal);
+	const canSearchContent = useRbac(RbacResource.Logs, RbacOperation.ViewContent);
 
 	const [deleteLogs] = useDeleteLogsMutation();
 	// Lazy query kept only for handleLogNavigate (fetches adjacent pages on demand)
@@ -146,9 +149,11 @@ export default function LogsPage() {
 	// session filter is active — that view is already scoped to one chain/session.
 	const grouped = urlState.grouped && !urlState.parent_request_id && !urlState.session_id;
 
+	const [timezone] = useTimezonePreference();
 	// Convert URL state to filters and pagination for API calls
 	const filters: LogFilters = useMemo(
 		() => ({
+			timezone,
 			parent_request_id: urlState.parent_request_id,
 			providers: urlState.providers,
 			models: urlState.models,
@@ -175,7 +180,7 @@ export default function LogsPage() {
 			business_unit_ids: urlState.business_unit_ids,
 			project_ids: urlState.project_ids,
 			topic_ids: urlState.topic_ids,
-			content_search: urlState.content_search,
+			content_search: permittedContentSearch(urlState.content_search, canSearchContent),
 			request_id: urlState.request_id,
 			min_latency: urlState.min_latency ?? undefined,
 			max_latency: urlState.max_latency ?? undefined,
@@ -197,6 +202,7 @@ export default function LogsPage() {
 		}),
 		// Only re-derive filters when filter-related URL params change (not pagination)
 		[
+			timezone,
 			urlState.providers,
 			urlState.models,
 			urlState.aliases,
@@ -223,6 +229,7 @@ export default function LogsPage() {
 			urlState.project_ids,
 			urlState.topic_ids,
 			urlState.content_search,
+			canSearchContent,
 			urlState.request_id,
 			urlState.parent_request_id,
 			urlState.min_latency,

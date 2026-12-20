@@ -485,6 +485,7 @@
 		"hideFilters": "Скрыть фильтры",
 		"reset": "Сбросить",
 		"noResults": "Нет результатов",
+		"unassigned": "Не назначено",
 		"search": "Поиск...",
 		"useValue": "Использовать <medium0>«{{value}}»</medium0>",
 		"status": "Статус",

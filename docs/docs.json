@@ -422,6 +422,7 @@
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
                       "integrations/guardrails/dash-security",
+                      "integrations/guardrails/wingback",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -437,7 +438,17 @@
                   "enterprise/alerting/alert-history"
                 ]
               },
-              "enterprise/audit-logs",
+              {
+                "group": "Audit Logs",
+                "icon": "scroll",
+                "pages": [
+                  "enterprise/audit-logs",
+                  "enterprise/audit-log-connectors/overview",
+                  "enterprise/audit-log-connectors/splunk",
+                  "enterprise/audit-log-connectors/sumo-logic",
+                  "enterprise/audit-log-connectors/security-lake"
+                ]
+              },
               "enterprise/secret-management",
               "enterprise/log-exports",
               "enterprise/clustering",
@@ -706,6 +717,7 @@
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
               "integrations/guardrails/dash-security",
+              "integrations/guardrails/wingback",
               "integrations/guardrails/a10"
             ]
           },
@@ -2125,6 +2137,8 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.2",
+              "changelogs/v2.9.1",
               "changelogs/v2.9.0",
               "changelogs/v2.8.0",
               {
@@ -2376,6 +2390,9 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
+              "changelogs/ent-v2.9.2",
+              "changelogs/ent-v2.9.1",
+              "changelogs/ent-v2.9.0",
               "changelogs/ent-v2.8.0",
               {
                 "group": "November 2026",
@@ -2501,6 +2518,7 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
+              "changelogs/edge-v1.1.1",
               "changelogs/edge-v1.1.0",
               {
                 "group": "November 2026",
@@ -2578,6 +2596,7 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.54",
               "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",
               "changelogs/helm-v2.1.51",

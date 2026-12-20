@@ -16,6 +16,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -173,6 +174,32 @@ func startOfLocalDay(year int, month time.Month, day int, loc *time.Location) ti
 	return start
 }
 
+// histogramTimezone reads the timezone query parameter that histogram buckets are laid out in.
+// It returns nil when none is sent, which keeps UTC buckets, and an error for an unknown zone, so a
+// chart is never labelled in one zone while counted in another.
+func histogramTimezone(ctx *fasthttp.RequestCtx) (*time.Location, error) {
+	name := strings.TrimSpace(string(ctx.QueryArgs().Peek("timezone")))
+	if name == "" {
+		return nil, nil
+	}
+	if name == "UTC" {
+		return time.UTC, nil
+	}
+	if loc := periodLocation(name); loc != time.UTC {
+		return loc, nil
+	}
+	return nil, fmt.Errorf("invalid timezone: %s. Expected an IANA zone such as America/New_York", name)
+}
+
+// setHistogramTimezone stores the request's histogram zone where the log store reads it.
+func setHistogramTimezone(ctx *fasthttp.RequestCtx) error {
+	loc, err := histogramTimezone(ctx)
+	if err == nil && loc != nil {
+		ctx.SetUserValue(logstore.BucketLocationKey, loc)
+	}
+	return err
+}
+
 // periodLocations caches resolved IANA locations for calendar periods, since
 // time.LoadLocation reads and parses zone data on every call. Only successful
 // lookups are stored, so the map is bounded by the IANA zone list no matter
@@ -183,6 +210,7 @@ var periodLocations sync.Map // string -> *time.Location
 // Empty and unknown names resolve to UTC, and so does "Local", which
 // time.LoadLocation would otherwise map to the server's own timezone.
 func periodLocation(name string) *time.Location {
+	name = strings.TrimSpace(name)
 	if name == "" || name == "UTC" || name == "Local" {
 		return time.UTC
 	}

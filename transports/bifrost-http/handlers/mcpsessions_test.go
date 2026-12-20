@@ -1150,6 +1150,81 @@ func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 	assert.Empty(t, flow.Origin, "a connect without an origin returns to the default page")
 }
 
+// TestMCPSessionsConnect_RecordsAnAllowedReturnURL: connect stores a return_url whose origin is on
+// mcp_oauth_return_url_allowlist on the flow, refuses any other before a flow exists, and a later
+// connect without one clears it.
+func TestMCPSessionsConnect_RecordsAnAllowedReturnURL(t *testing.T) {
+	cfg, store := newConnectConfig(t, oauthNotesClient())
+	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"notes"}}})
+
+	status, refused := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"https://app.example.com/done"}`, "alice")
+	require.Equal(t, fasthttp.StatusBadRequest, status, refused)
+	flows, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeUser, "alice", "client-notes")
+	require.NoError(t, err)
+	assert.Nil(t, flows, "a refused return_url starts no flow")
+
+	status, home := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"/workspace/home?tab=access"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, home)
+	flow, err := store.GetOauthUserSessionByID(context.Background(), home["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "/workspace/home?tab=access", flow.ReturnURL, "a dashboard page needs no allowlist entry")
+
+	cfg.ClientConfig.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"https://app.example.com/done?tenant=acme"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, answer)
+	flow, err = store.GetOauthUserSessionByID(context.Background(), answer["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Equal(t, "https://app.example.com/done?tenant=acme", flow.ReturnURL)
+
+	status, again := callConnect(t, h, `{"mcp_client_id":"client-notes"}`, "alice")
+	require.Equal(t, fasthttp.StatusOK, status, again)
+	flow, err = store.GetOauthUserSessionByID(context.Background(), again["flow_id"].(string))
+	require.NoError(t, err)
+	assert.Empty(t, flow.ReturnURL, "a connect without a return_url returns to the Bifrost page")
+}
+
+// TestMCPSessionsReauth_RecordsAnAllowedReturnURL: re-authenticating an OAuth session stores an
+// allowed return_url on the new flow and refuses any other before a flow exists.
+func TestMCPSessionsReauth_RecordsAnAllowedReturnURL(t *testing.T) {
+	cfg, store := newRefreshConfig(t)
+	client, rowID := refreshCases[1].seed(t, store, schemas.MCPAuthModeVK, "vk-1")
+	h := NewMCPSessionsHandler(cfg, &evictionLog{}, &signInMCPManager{})
+	reauth := func(body string) (int, string) {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.Header.SetHost("localhost:8080")
+		req.SetBodyString(body)
+		var ctx fasthttp.RequestCtx
+		ctx.Init(&req, nil, nil)
+		ctx.SetUserValue("id", rowID)
+		h.reauth(&ctx)
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+	pending := func() *tables.TableMCPOauthFlow {
+		flow, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeVK, "vk-1", client.ID)
+		require.NoError(t, err)
+		return flow
+	}
+
+	status, raw := reauth(`{"return_url":"https://app.example.com/done"}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, raw)
+	assert.Contains(t, raw, "mcp_oauth_return_url_allowlist")
+	assert.Nil(t, pending(), "a refused return_url starts no flow")
+
+	status, raw = reauth(`{not json`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, raw)
+
+	cfg.ClientConfig.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+	status, raw = reauth(`{"return_url":"https://app.example.com/done"}`)
+	require.Equal(t, fasthttp.StatusOK, status, raw)
+	require.NotNil(t, pending())
+	assert.Equal(t, "https://app.example.com/done", pending().ReturnURL)
+
+	status, raw = reauth("")
+	require.Equal(t, fasthttp.StatusOK, status, raw)
+	assert.Empty(t, pending().ReturnURL, "a reauth without a body returns to the Bifrost page")
+}
+
 // TestMCPSessionsConnect_StartsTheCallersOwnHeaderSubmission: connecting to a per_user_headers
 // client starts a submission flow bound to the caller's own user ID and names the headers to send.
 func TestMCPSessionsConnect_StartsTheCallersOwnHeaderSubmission(t *testing.T) {

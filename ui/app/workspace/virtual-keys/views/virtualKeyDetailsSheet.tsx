@@ -752,7 +752,7 @@ export default function VirtualKeyDetailSheet({
 															onSave={(data) => saveBudgetOverride(b.id, data)}
 															onRemove={() => clearBudgetOverride(b.id)}
 															disabled={!canUpdateVirtualKeys}
-															calendarAligned={virtualKey.calendar_aligned}
+															calendarAligned={b.calendarAligned ?? virtualKey.calendar_aligned}
 														/>
 													</div>
 												) : null}
@@ -771,7 +771,9 @@ export default function VirtualKeyDetailSheet({
 												<div className="text-muted-foreground flex items-center justify-between text-xs">
 													<span>
 														{t("virtualKeys.resets", { period: parseResetPeriod(b.reset_duration) })}
-														{virtualKey.calendar_aligned && supportsCalendarAlignment(b.reset_duration) && t("virtualKeys.calendarSuffix")}
+														{(b.calendarAligned ?? virtualKey.calendar_aligned) &&
+															supportsCalendarAlignment(b.reset_duration) &&
+															t("virtualKeys.calendarSuffix")}
 														{fiscalQuarterNote(b.reset_duration, b.reset_config)}
 													</span>
 													{b.last_reset ? (

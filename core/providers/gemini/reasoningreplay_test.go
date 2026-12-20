@@ -1,12 +1,19 @@
 package gemini
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -401,6 +408,126 @@ func BenchmarkNonStreamReasoningOutput(b *testing.B) {
 	}
 }
 
+// A client that keeps extra_content.google.thought_signature, as Google's OpenAI-compatible
+// endpoint emits it, must get that signature replayed, not the skip sentinel.
+
+const testExtraContentSignature = "AQJyZWFsLXNpZ25hdHVyZS1ieXRlcwM="
+
+func toolCallHistory(extraContent json.RawMessage) []schemas.ChatMessage {
+	callID := "call_1"
+	toolName := "get_weather"
+	return []schemas.ChatMessage{
+		{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: sptr("weather in Paris?")},
+		},
+		{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{
+				ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+					ID: &callID,
+					Function: schemas.ChatAssistantMessageToolCallFunction{
+						Name:      &toolName,
+						Arguments: `{"city":"Paris"}`,
+					},
+					ExtraContent: extraContent,
+				}},
+			},
+		},
+		{
+			Role:            schemas.ChatMessageRoleTool,
+			ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: &callID},
+			Content:         &schemas.ChatMessageContent{ContentStr: sptr("sunny")},
+		},
+	}
+}
+
+func replayedSignature(t testing.TB, extraContent json.RawMessage) string {
+	t.Helper()
+	contents, _, err := convertBifrostMessagesToGemini(toolCallHistory(extraContent))
+	require.NoError(t, err)
+	require.Len(t, contents, 3)
+	require.Len(t, contents[1].Parts, 1)
+	require.NotNil(t, contents[1].Parts[0].FunctionCall)
+	return string(contents[1].Parts[0].ThoughtSignature)
+}
+
+func TestConvertBifrostMessagesToGemini_ExtraContentThoughtSignatureIsReplayed(t *testing.T) {
+	got := replayedSignature(t, json.RawMessage(`{"google":{"thought_signature":"`+testExtraContentSignature+`"}}`))
+
+	assert.Equal(t, "\x01\x02real-signature-bytes\x03", got)
+}
+
+func TestConvertBifrostMessagesToGemini_NoSignatureStillGetsTheSentinel(t *testing.T) {
+	assert.Equal(t, skipThoughtSignatureValidator, replayedSignature(t, nil))
+}
+
+func TestConvertBifrostMessagesToGemini_UnusableExtraContentFallsBackToTheSentinel(t *testing.T) {
+	for _, extra := range []string{
+		`{"google":{}}`,
+		`{"google":{"thought_signature":"not base64!"}}`,
+		`{"google":{"thought_signature":true}}`,
+		`{"google":{"thought_signature":1234}}`,
+		`{"google":{"thought_signature":"\n"}}`,
+		`{"other":{"thought_signature":"` + testExtraContentSignature + `"}}`,
+	} {
+		assert.Equal(t, skipThoughtSignatureValidator, replayedSignature(t, json.RawMessage(extra)), extra)
+	}
+}
+
+func TestConvertBifrostMessagesToGemini_ExtraContentThoughtSignatureAcceptsAnyBase64Variant(t *testing.T) {
+	const raw = "\xfb\xff\xfe\x01"
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		extra := json.RawMessage(`{"google":{"thought_signature":"` + encoding.EncodeToString([]byte(raw)) + `"}}`)
+
+		assert.Equal(t, raw, replayedSignature(t, extra), string(extra))
+	}
+}
+
+func TestConvertBifrostMessagesToGemini_ExtraContentThoughtSignatureHasLowerPriority(t *testing.T) {
+	const idSignature = "id signature"
+	const reasoningSignature = "reasoning signature"
+	for _, tc := range []struct {
+		name     string
+		idSuffix string
+		want     string
+	}{
+		{"tool call ID wins", thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString([]byte(idSignature)), idSignature},
+		{"reasoning details win", "", reasoningSignature},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			history := toolCallHistory(json.RawMessage(`{"google":{"thought_signature":"` + testExtraContentSignature + `"}}`))
+			assistant := history[1].ChatAssistantMessage
+			id := *assistant.ToolCalls[0].ID
+			assistant.ReasoningDetails = []schemas.ChatReasoningDetails{{
+				ID:        sptr("tool_call_" + id),
+				Type:      schemas.BifrostReasoningDetailsTypeEncrypted,
+				Signature: sptr(base64.StdEncoding.EncodeToString([]byte(reasoningSignature))),
+			}}
+			assistant.ToolCalls[0].ID = sptr(id + tc.idSuffix)
+			history[2].ChatToolMessage.ToolCallID = assistant.ToolCalls[0].ID
+
+			contents, _, err := convertBifrostMessagesToGemini(history)
+			require.NoError(t, err)
+			require.Len(t, contents, 3)
+			require.NotEmpty(t, contents[1].Parts)
+			assert.Equal(t, tc.want, string(contents[1].Parts[0].ThoughtSignature))
+		})
+	}
+}
+
+func BenchmarkConvertBifrostMessagesToGemini_ExtraContentThoughtSignature(b *testing.B) {
+	extra := json.RawMessage(`{"google":{"thought_signature":"` + testExtraContentSignature + `"}}`)
+	messages := toolCallHistory(extra)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := convertBifrostMessagesToGemini(messages); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // TestNonStreamThoughtTextRendersOnceInGenAIOutput pins that a non-streamed thought keeps
 // its text exactly once when the Responses output is rendered back as a GenAI response. The
 // renderer converts every message's content blocks, so reading the reasoning_text block a
@@ -425,6 +552,564 @@ func TestNonStreamThoughtTextRendersOnceInGenAIOutput(t *testing.T) {
 			wire, err := json.Marshal(genai.Candidates[0].Content.Parts)
 			require.NoError(t, err)
 			require.Equal(t, 1, thoughts, "thought text must render exactly once: %s", wire)
+		})
+	}
+}
+
+// markedCallSignature is the encrypted_content of the reasoning item that carries a function
+// call's thoughtSignature: "bfts_<call id>:<base64 signature>".
+func markedCallSignature(callID string, sig []byte) string {
+	return "bfts_" + callID + ":" + base64.StdEncoding.EncodeToString(sig)
+}
+
+// signedCallItems lists the signature-carrying reasoning items and the function calls of items,
+// in order, as "reasoning:<encrypted_content>" and "function_call:<call_id>".
+func signedCallItems(items []schemas.ResponsesMessage) []string {
+	var out []string
+	for _, item := range items {
+		if item.Type == nil {
+			continue
+		}
+		switch *item.Type {
+		case schemas.ResponsesMessageTypeReasoning:
+			if item.ResponsesReasoning != nil && item.ResponsesReasoning.EncryptedContent != nil {
+				out = append(out, "reasoning:"+*item.ResponsesReasoning.EncryptedContent)
+			}
+		case schemas.ResponsesMessageTypeFunctionCall:
+			out = append(out, "function_call:"+*item.ResponsesToolMessage.CallID)
+		}
+	}
+	return out
+}
+
+// geminiCallParts returns the function call parts of contents by call ID, and fails on a
+// signature-only part: a signature Bifrost paired with a call must not also travel alone.
+func geminiCallParts(t *testing.T, contents []Content) map[string]*Part {
+	t.Helper()
+	calls := map[string]*Part{}
+	for _, content := range contents {
+		for _, p := range content.Parts {
+			if p.FunctionCall != nil {
+				calls[p.FunctionCall.ID] = p
+				continue
+			}
+			if len(p.ThoughtSignature) > 0 && p.Text == "" && !p.Thought {
+				t.Fatalf("signature-only part %q reached Gemini", p.ThoughtSignature)
+			}
+		}
+	}
+	return calls
+}
+
+// Codex refuses a tool call ID over 256 bytes, and "<id>_ts_<signature>" ran to 340-500+. A
+// signed Gemini call now keeps its own ID, and the signature travels in a reasoning item
+// placed before the call, naming the call it belongs to.
+func TestGeminiCallSignatureTravelsInReasoningItem(t *testing.T) {
+	sig := bytes.Repeat([]byte{0xA5}, 400)
+	resp, _ := geminiSignedFunctionCallFixture(sig, 16)
+	want := []string{"reasoning:" + markedCallSignature("call_a", sig), "function_call:call_a", "function_call:call_b"}
+
+	replay := func(t *testing.T, items []schemas.ResponsesMessage) {
+		t.Helper()
+		input := append([]schemas.ResponsesMessage{{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")},
+		}}, items...)
+		for _, id := range []string{"call_a", "call_b"} {
+			input = append(input, schemas.ResponsesMessage{
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")}},
+			})
+		}
+		out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3-flash-preview", Input: input})
+		require.NoError(t, err)
+		calls := geminiCallParts(t, out.Contents)
+		require.Contains(t, calls, "call_a")
+		assert.Equal(t, sig, calls["call_a"].ThoughtSignature, "the replayed call carries the signature Gemini issued for it")
+	}
+
+	t.Run("non-streaming", func(t *testing.T) {
+		out := resp.ToResponsesBifrostResponsesResponse().Output
+		assert.Equal(t, want, signedCallItems(out))
+		replay(t, out)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		state := &GeminiResponsesStreamState{}
+		state.flush()
+		events, bErr := resp.ToBifrostResponsesStream(0, state)
+		require.Nil(t, bErr)
+		var added, done []schemas.ResponsesMessage
+		for _, ev := range events {
+			switch {
+			case ev.Type == schemas.ResponsesStreamResponseTypeOutputItemAdded && ev.Item != nil:
+				added = append(added, *ev.Item)
+			case ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && ev.Item != nil:
+				done = append(done, *ev.Item)
+			}
+		}
+		assert.Equal(t, want, signedCallItems(done), "output_item.done is what Codex records")
+		require.Len(t, added, 3)
+		assert.Equal(t, schemas.ResponsesMessageTypeReasoning, *added[0].Type, "the signature opens before its call")
+		replay(t, done)
+	})
+
+	t.Run("streamed arguments", func(t *testing.T) {
+		events := replayGeminiResponsesStream(t, geminiStreamedArgsThoughtsThenCall, "")
+		var done []schemas.ResponsesMessage
+		for _, ev := range events {
+			if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && ev.Item != nil {
+				done = append(done, *ev.Item)
+			}
+		}
+		assert.Equal(t, []string{"reasoning:" + markedCallSignature("0fcrVDvs", []byte("signature")), "function_call:0fcrVDvs"}, signedCallItems(done))
+	})
+}
+
+// A reasoning item names the call its signature belongs to, so the signature reaches that
+// call wherever the client placed the item, and is dropped when the call is not there.
+func TestGeminiPairsCallSignatureByCallID(t *testing.T) {
+	sig := []byte("sig-for-a")
+	user := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")},
+	}
+	reasoning := func(enc string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type:               schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: schemas.Ptr(enc)},
+		}
+	}
+	call := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id), Name: schemas.Ptr("exec"), Arguments: schemas.Ptr("{}")},
+		}
+	}
+	output := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")}},
+		}
+	}
+	t.Run("exact call wins over a parallel sanitized lookalike", func(t *testing.T) {
+		raw := "call:a.1"
+		safe := providerUtils.SanitizeAnthropicToolUseID(raw)
+		items := []schemas.ResponsesMessage{reasoning(markedCallSignature(raw, sig)), call(safe), call(raw)}
+		got := callSignatures(items, nil)
+		require.Equal(t, map[string][]byte{raw: sig}, got)
+	})
+
+	marked := markedCallSignature("call_a", sig)
+	for name, tc := range map[string]struct {
+		input []schemas.ResponsesMessage
+		want  []byte
+	}{
+		"before its call":         {[]schemas.ResponsesMessage{user, reasoning(marked), call("call_a"), output("call_a")}, sig},
+		"after its call":          {[]schemas.ResponsesMessage{user, call("call_a"), reasoning(marked), output("call_a")}, sig},
+		"before another call":     {[]schemas.ResponsesMessage{user, reasoning(marked), call("call_b"), call("call_a"), output("call_b"), output("call_a")}, sig},
+		"naming a call not there": {[]schemas.ResponsesMessage{user, reasoning(markedCallSignature("call_z", sig)), call("call_a"), output("call_a")}, []byte(skipThoughtSignatureValidator)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3-flash-preview", Input: tc.input})
+			require.NoError(t, err)
+			calls := geminiCallParts(t, out.Contents)
+			require.Contains(t, calls, "call_a")
+			assert.Equal(t, tc.want, calls["call_a"].ThoughtSignature)
+			if b, ok := calls["call_b"]; ok {
+				assert.Equal(t, []byte(skipThoughtSignatureValidator), b.ThoughtSignature, "call_b's signature is not call_a's")
+			}
+		})
+	}
+
+	second := reasoning(markedCallSignature("call_a", []byte("second")))
+	legacyID := "call_a_ts_" + base64.RawURLEncoding.EncodeToString(sig)
+	for _, tc := range []struct {
+		name     string
+		items    []schemas.ResponsesMessage
+		adjacent []byte
+	}{
+		{"legacy duplicate", []schemas.ResponsesMessage{call(legacyID)}, sig},
+		{"named duplicate", []schemas.ResponsesMessage{reasoning(marked), call("call_a")}, sig},
+		{"different standalone signature", []schemas.ResponsesMessage{call(legacyID)}, []byte("other")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := reasoning(base64.StdEncoding.EncodeToString(tc.adjacent))
+			extra.ResponsesReasoning.Summary = []schemas.ResponsesReasoningSummary{{Text: "keep me"}}
+			items := append(tc.items, extra, output(*tc.items[len(tc.items)-1].ResponsesToolMessage.CallID))
+			contents, _, err := convertResponsesMessagesToGeminiContents(items, "gemini-3-flash-preview", schemas.Gemini)
+			require.NoError(t, err)
+			var signatures [][]byte
+			var thoughts []string
+			for _, c := range contents {
+				for _, p := range c.Parts {
+					if p.Thought {
+						thoughts = append(thoughts, p.Text)
+					}
+					if p.FunctionCall != nil {
+						assert.Equal(t, sig, p.ThoughtSignature)
+					} else if len(p.ThoughtSignature) > 0 {
+						signatures = append(signatures, p.ThoughtSignature)
+					}
+				}
+			}
+			assert.Equal(t, []string{"keep me"}, thoughts)
+			if bytes.Equal(sig, tc.adjacent) {
+				assert.Empty(t, signatures)
+			} else {
+				assert.Equal(t, [][]byte{tc.adjacent}, signatures)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input []schemas.ResponsesMessage
+		want  []string
+	}{
+		{"reused ID with reordered signature", []schemas.ResponsesMessage{user, reasoning(marked), call("call_a"), output("call_a"), call("call_a"), second, output("call_a")}, []string{string(sig), "second"}},
+		{"legacy then new", []schemas.ResponsesMessage{user, call(legacyID), output(legacyID), second, call("call_a"), output("call_a")}, []string{string(sig), "second"}},
+		{"signed then unsigned", []schemas.ResponsesMessage{user, reasoning(marked), call("call_a"), output("call_a"), call("call_a"), output("call_a")}, []string{string(sig), skipThoughtSignatureValidator}},
+		{"unsigned then signed", []schemas.ResponsesMessage{user, call("call_a"), output("call_a"), second, call("call_a"), output("call_a")}, []string{skipThoughtSignatureValidator, "second"}},
+		{"orphan before user", []schemas.ResponsesMessage{reasoning(marked), user, call("call_a"), output("call_a")}, []string{skipThoughtSignatureValidator}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contents, _, err := convertResponsesMessagesToGeminiContents(tc.input, "gemini-3-flash-preview", schemas.Gemini)
+			require.NoError(t, err)
+			var got []string
+			for _, content := range contents {
+				for _, part := range content.Parts {
+					if part.FunctionCall != nil {
+						got = append(got, string(part.ThoughtSignature))
+					}
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func BenchmarkGeminiCallSignatureReplay(b *testing.B) {
+	user := schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")}}
+	call := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("lookup"), Name: schemas.Ptr("lookup")}}
+	result := schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("lookup")}}
+	input := []schemas.ResponsesMessage{user}
+	for i := 0; i < 8; i++ {
+		input = append(input, callSignatureReasoning("rs", "lookup", bytes.Repeat([]byte{byte(i)}, 330)), call, result)
+	}
+	for name, history := range map[string][]schemas.ResponsesMessage{"text": input[:1], "eight_turns": input} {
+		b.Run(name, func(b *testing.B) {
+			for b.Loop() {
+				if _, _, err := convertResponsesMessagesToGeminiContents(history, "gemini-3-flash-preview", schemas.Gemini); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// A /genai client gets the signature back on the functionCall part it came on, not as a
+// signature-only part next to it, which Gemini would not accept for the call on replay.
+func TestGenAIEgressPutsCallSignatureOnItsCall(t *testing.T) {
+	sig := bytes.Repeat([]byte{0xA5}, 400)
+	resp, _ := geminiSignedFunctionCallFixture(sig, 16)
+	check := func(t *testing.T, parts []*Part) {
+		t.Helper()
+		calls := geminiCallParts(t, []Content{{Parts: parts}})
+		require.Contains(t, calls, "call_a")
+		assert.Equal(t, sig, calls["call_a"].ThoughtSignature)
+		require.Contains(t, calls, "call_b")
+		assert.Empty(t, calls["call_b"].ThoughtSignature)
+	}
+
+	t.Run("non-streaming", func(t *testing.T) {
+		check(t, ToGeminiResponsesResponse(resp.ToResponsesBifrostResponsesResponse()).Candidates[0].Content.Parts)
+	})
+	for _, partialArgs := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming partialArgs=%v", partialArgs), func(t *testing.T) {
+			state := &GeminiResponsesStreamState{}
+			state.flush()
+			events, bErr := resp.ToBifrostResponsesStream(0, state)
+			require.Nil(t, bErr)
+			var parts []*Part
+			for _, chunk := range geminiGenAIChunks(events, partialArgs) {
+				for _, c := range chunk.Candidates {
+					if c.Content != nil {
+						parts = append(parts, c.Content.Parts...)
+					}
+				}
+			}
+			check(t, parts)
+		})
+	}
+}
+
+// Claude Code on /anthropic gets the signature as a redacted_thinking block before the
+// tool_use, replays the turn as it received it, and Gemini gets the signature on its call.
+func TestAnthropicRouteCarriesCallSignatureInRedactedThinking(t *testing.T) {
+	for _, rawID := range []string{"call_a", "call:a.b", "call:a:b", "call.a", "call.ts.1", "工具/a"} {
+		t.Run(rawID, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			sig := bytes.Repeat([]byte{0xA5}, 400)
+			resp, _ := geminiSignedFunctionCallFixture(sig, 16)
+
+			resp.Candidates[0].Content.Parts[0].FunctionCall.ID = rawID
+			id := providerUtils.SanitizeAnthropicToolUseID(rawID)
+			blocks := anthropic.ToAnthropicResponsesResponse(ctx, resp.ToResponsesBifrostResponsesResponse()).Content
+			require.Len(t, blocks, 3)
+			assert.Equal(t, anthropic.AnthropicContentBlockTypeRedactedThinking, blocks[0].Type)
+			require.NotNil(t, blocks[0].Data)
+			assert.Equal(t, markedCallSignature(rawID, sig), *blocks[0].Data)
+			for i, wantID := range []string{id, "call_b"} {
+				assert.Equal(t, anthropic.AnthropicContentBlockTypeToolUse, blocks[i+1].Type)
+				require.NotNil(t, blocks[i+1].ID)
+				assert.Equal(t, wantID, *blocks[i+1].ID)
+			}
+
+			toolResult := func(id string) anthropic.AnthropicContentBlock {
+				return anthropic.AnthropicContentBlock{Type: anthropic.AnthropicContentBlockTypeToolResult, ToolUseID: schemas.Ptr(id),
+					Content: &anthropic.AnthropicContent{ContentStr: schemas.Ptr("ok")}}
+			}
+			out := buildGeminiRequestFromAnthropic(t, []anthropic.AnthropicMessage{
+				anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "go"),
+				{Role: anthropic.AnthropicMessageRoleAssistant, Content: anthropic.AnthropicContent{ContentBlocks: blocks}},
+				{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentBlocks: []anthropic.AnthropicContentBlock{toolResult(id), toolResult("call_b")}}},
+			}, nil)
+			calls := geminiCallParts(t, out.Contents)
+			replayedID := providerUtils.StripThoughtSignature(id)
+			require.Contains(t, calls, replayedID)
+			assert.Equal(t, sig, calls[replayedID].ThoughtSignature)
+		})
+	}
+}
+
+// A text answer whose signature Gemini sends on a trailing empty part, as live Vertex streams do.
+const geminiSignedTextTurn = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"**Greeting in Korean**","thought":true}]}}],"modelVersion":"gemini-4-neon"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"안녕하세요"}]}}],"modelVersion":"gemini-4-neon"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":" (annyeonghaseyo)"}]}}],"modelVersion":"gemini-4-neon"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"c2lnbmF0dXJl"}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-neon"}`
+
+// Text, then a bare signature part, then a call: the signature is not the last thing in the turn.
+const geminiSignedTextThenCall = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Checking."}]}}],"modelVersion":"gemini-4-neon"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"c2lnbmF0dXJl"}]}}],"modelVersion":"gemini-4-neon"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_time","id":"call_t","args":{}}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-neon"}`
+
+// anthropicStreamBlocks converts Responses stream events to Anthropic frames and lists each
+// block's type in start order, failing on a start that skips or reuses an index.
+func anthropicStreamBlocks(t *testing.T, events []*schemas.BifrostResponsesStreamResponse) []anthropic.AnthropicContentBlockType {
+	t.Helper()
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	var blocks []anthropic.AnthropicContentBlockType
+	for _, ev := range events {
+		for _, out := range anthropic.ToAnthropicResponsesStreamResponse(ctx, ev) {
+			if out.Type != anthropic.AnthropicStreamEventTypeContentBlockStart {
+				continue
+			}
+			require.NotNil(t, out.Index)
+			require.Equal(t, len(blocks), *out.Index, "content block indices run without gaps")
+			blocks = append(blocks, out.ContentBlock.Type)
+		}
+	}
+	return blocks
+}
+
+// Claude Code takes a headless answer from the last content block, so an Anthropic message must
+// not end on the redacted_thinking that carries a text turn's trailing signature (#5820).
+func TestAnthropicRouteEndsTextTurnOnText(t *testing.T) {
+	t.Run("streaming", func(t *testing.T) {
+		blocks := anthropicStreamBlocks(t, replayGeminiResponsesStream(t, geminiSignedTextTurn, ""))
+		require.NotEmpty(t, blocks)
+		assert.Equal(t, anthropic.AnthropicContentBlockTypeText, blocks[len(blocks)-1], "blocks: %v", blocks)
+		assert.NotContains(t, blocks, anthropic.AnthropicContentBlockTypeRedactedThinking)
+	})
+
+	t.Run("streaming signature followed by a call keeps it, in order", func(t *testing.T) {
+		blocks := anthropicStreamBlocks(t, replayGeminiResponsesStream(t, geminiSignedTextThenCall, ""))
+		assert.Equal(t, []anthropic.AnthropicContentBlockType{
+			anthropic.AnthropicContentBlockTypeText,
+			anthropic.AnthropicContentBlockTypeRedactedThinking,
+			anthropic.AnthropicContentBlockTypeToolUse,
+		}, blocks)
+	})
+
+	for name, parts := range map[string][]*Part{
+		"non-streaming signature on its own part":  {{Text: "안녕하세요"}, {ThoughtSignature: []byte("signature")}},
+		"non-streaming signature on the text part": {{Text: "안녕하세요", ThoughtSignature: []byte("signature")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp := &GenerateContentResponse{ModelVersion: "gemini-4-neon", Candidates: []*Candidate{{
+				Content: &Content{Role: "model", Parts: parts}, FinishReason: FinishReasonStop,
+			}}}
+			blocks := anthropic.ToAnthropicResponsesResponse(ctx, resp.ToResponsesBifrostResponsesResponse()).Content
+			require.NotEmpty(t, blocks)
+			last := blocks[len(blocks)-1]
+			assert.Equal(t, anthropic.AnthropicContentBlockTypeText, last.Type)
+			for _, b := range blocks {
+				assert.NotEqual(t, anthropic.AnthropicContentBlockTypeRedactedThinking, b.Type)
+			}
+
+			// The answer replays to Gemini without its signature, which Gemini accepts for text turns.
+			out := buildGeminiRequestFromAnthropic(t, []anthropic.AnthropicMessage{
+				anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "Say hello in Korean."),
+				{Role: anthropic.AnthropicMessageRoleAssistant, Content: anthropic.AnthropicContent{ContentBlocks: blocks}},
+				anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "Again."),
+			}, nil)
+			require.Len(t, out.Contents, 3)
+			assert.Equal(t, "model", out.Contents[1].Role)
+		})
+	}
+}
+
+func TestGeminiStreamCallIDCollision(t *testing.T) {
+	const first = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"YQ=="}]}}]}`
+	const last = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"lookup_2","name":"lookup","args":{}}}]}, "finishReason":"STOP"}]}`
+	for name, middle := range map[string]string{
+		"whole": `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"lookup","name":"lookup","args":{}},"thoughtSignature":"Yg=="}]}}]}`,
+		"partial": `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"lookup","name":"lookup","willContinue":true},"thoughtSignature":"Yg=="}]}}]}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"x"}]}}]}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sse := strings.Join([]string{first, middle, last}, "\n")
+			events := replayGeminiResponsesStream(t, sse, "")
+			calls, order := geminiResponsesCalls(t, events)
+			chat := replayGeminiChatStream(t, sse)
+			require.Len(t, order, 3)
+			require.Len(t, chat.calls, 3)
+			for i, want := range []string{"lookup", "lookup_2", "lookup_2_2"} {
+				c := calls[order[i]]
+				require.Equal(t, want, c.callID)
+				require.Equal(t, want, *c.item.CallID)
+				assert.Equal(t, want, geminiCallIDWithoutSignature(chat.calls[i].id))
+			}
+			assert.Equal(t, []string{"reasoning:bfts_lookup:YQ==", "function_call:lookup", "reasoning:bfts_lookup_2:Yg==", "function_call:lookup_2", "function_call:lookup_2_2"}, signedCallItems(geminiTerminalEvent(t, events).Response.Output))
+		})
+	}
+}
+
+func TestGeminiResultIDsFollowAssignedCalls(t *testing.T) {
+	parts := []*Part{
+		{FunctionCall: &FunctionCall{Name: "lookup"}},
+		{FunctionCall: &FunctionCall{Name: "lookup", ID: "lookup"}},
+		{FunctionResponse: &FunctionResponse{Name: "lookup", ID: "lookup", WillContinue: schemas.Ptr(true)}},
+		{FunctionResponse: &FunctionResponse{Name: "lookup", ID: "lookup"}},
+		{FunctionResponse: &FunctionResponse{Name: "lookup"}},
+	}
+	state := AcquireGeminiResponsesStreamState()
+	defer ReleaseGeminiResponsesStreamState(state)
+	var ids []string
+	for _, p := range parts {
+		if p.FunctionCall != nil {
+			processGeminiFunctionCallPart(p, state, 0)
+		} else {
+			events := processGeminiFunctionResponsePart(p, state, 0)
+			ids = append(ids, *events[0].Item.CallID)
+		}
+	}
+	assert.Equal(t, []string{"lookup_2", "lookup_2", "lookup"}, ids)
+	state.flush()
+	assert.Empty(t, state.callAliases)
+	out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Role: "model", Parts: parts}}}, "msg")
+	require.Len(t, out, 5)
+	assert.Equal(t, "lookup_2", *out[0].CallID)
+	assert.Equal(t, "lookup", *out[1].CallID)
+	assert.Equal(t, *out[1].CallID, *out[2].CallID)
+	assert.Equal(t, *out[1].CallID, *out[3].CallID)
+	assert.Equal(t, *out[0].CallID, *out[4].CallID)
+}
+
+func TestGeminiResultIDsMatchPendingCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second, result string
+		want                        []string
+	}{
+		{"explicit then missing", "lookup", "", "", []string{"lookup", "lookup", "lookup_2"}},
+		{"both explicit", "a", "b", "", []string{"a", "a", "b"}},
+		{"reverse explicit", "a", "b", "b", []string{"b", "b", "a"}},
+		{"missing then explicit", "", "b", "", []string{"lookup", "lookup", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := []*Part{
+				{FunctionCall: &FunctionCall{Name: "lookup", ID: tc.first}},
+				{FunctionCall: &FunctionCall{Name: "lookup", ID: tc.second}},
+				{FunctionResponse: &FunctionResponse{Name: "lookup", ID: tc.result, WillContinue: schemas.Ptr(true)}},
+				{FunctionResponse: &FunctionResponse{Name: "lookup", ID: tc.result}},
+				{FunctionResponse: &FunctionResponse{Name: "lookup"}},
+			}
+			out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Role: "model", Parts: parts}}}, "msg")
+			require.Len(t, out, 5)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			blocks := anthropic.ToAnthropicResponsesResponse(ctx, &schemas.BifrostResponsesResponse{Output: out}).Content
+			require.Len(t, blocks, 5)
+			state := AcquireGeminiResponsesStreamState()
+			defer ReleaseGeminiResponsesStreamState(state)
+			for _, p := range parts[:2] {
+				processGeminiFunctionCallPart(p, state, 0)
+			}
+			for i, p := range parts[2:] {
+				assert.Equal(t, tc.want[i], *out[2+i].CallID, "unary")
+				assert.Equal(t, tc.want[i], *blocks[2+i].ToolUseID, "messages")
+				events := processGeminiFunctionResponsePart(p, state, 0)
+				assert.Equal(t, tc.want[i], *events[0].Item.CallID, "stream")
+			}
+		})
+	}
+}
+
+func TestGeminiGeneratedCallIDLength(t *testing.T) {
+	for _, n := range []int{62, 63, 64, 65} {
+		name := strings.Repeat("X", n)
+		taken := map[string]bool{}
+		for i := 1; i <= 12; i++ {
+			id := uniqueFallbackCallID(name, func(id string) bool { return taken[id] })
+			require.LessOrEqual(t, len(id), 64)
+			require.False(t, taken[id])
+			taken[id] = true
+		}
+	}
+	for _, base := range []string{strings.Repeat("X", 61) + "_ts", strings.Repeat("X", 63) + "é"} {
+		id := uniqueFallbackCallID(base, func(string) bool { return false })
+		assert.LessOrEqual(t, len(id), 64)
+		assert.False(t, hasSignatureSeparator(id))
+		assert.True(t, utf8.ValidString(id))
+	}
+	name := strings.Repeat("X", 64)
+	expected := name[:62] + "_2"
+	parts := []*Part{{FunctionCall: &FunctionCall{Name: name}}, {FunctionCall: &FunctionCall{Name: name, ID: name}}}
+	out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Role: "model", Parts: parts}}}, "msg")
+	require.Equal(t, expected, *out[0].CallID)
+	require.Equal(t, name, *out[1].CallID)
+	sse := fmt.Sprintf(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":%[1]q,"args":{}}}]}}]}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":%[1]q,"id":%[1]q,"args":{}},"thoughtSignature":"YQ=="}]},"finishReason":"STOP"}]}`, name)
+	events := replayGeminiResponsesStream(t, sse, "")
+	assert.Equal(t, []string{"function_call:" + name, "reasoning:bfts_" + expected + ":YQ==", "function_call:" + expected}, signedCallItems(geminiTerminalEvent(t, events).Response.Output))
+	chat := replayGeminiChatStream(t, sse)
+	require.Len(t, chat.calls, 2)
+	assert.Equal(t, expected, geminiCallIDWithoutSignature(chat.calls[1].id))
+}
+
+func BenchmarkGeminiCallIDPairing(b *testing.B) {
+	for _, id := range []string{"explicit", "", strings.Repeat("X", 64)} {
+		parts := []*Part{{FunctionCall: &FunctionCall{Name: "lookup", ID: id}}}
+		if len(id) == 64 {
+			parts = append([]*Part{{FunctionCall: &FunctionCall{Name: id}}}, parts...)
+		}
+		candidates := []*Candidate{{Content: &Content{Role: "model", Parts: parts}}}
+		b.Run(fmt.Sprintf("unary-%d", len(id)), func(b *testing.B) {
+			for b.Loop() {
+				convertGeminiCandidatesToResponsesOutput(candidates, "msg")
+			}
+		})
+		b.Run(fmt.Sprintf("stream-%d", len(id)), func(b *testing.B) {
+			state := AcquireGeminiResponsesStreamState()
+			defer ReleaseGeminiResponsesStreamState(state)
+			for b.Loop() {
+				for _, p := range parts {
+					processGeminiFunctionCallPart(p, state, 0)
+				}
+				state.flush()
+			}
 		})
 	}
 }

@@ -136,7 +136,7 @@ func TestAggregateServerInstructionsStopsAtTotalCapAndSaysSo(t *testing.T) {
 
 	got := AggregateServerInstructions(parts, InstructionCaps{})
 
-	assert.LessOrEqual(t, len(got), schemas.DefaultMaxInstructionsTotal+120)
+	assert.LessOrEqual(t, len(got), schemas.DefaultMaxInstructionsTotal, "the omitted notice is inside the total")
 	// A truncated aggregate must never read like a complete one.
 	assert.Contains(t, got, "more server(s) omitted: instruction size limit reached")
 	assert.Contains(t, got, `<mcp_server name="client-00">`)
@@ -249,6 +249,30 @@ func TestAggregateServerInstructionsLowTotalTruncatesRatherThanDropping(t *testi
 	assert.Contains(t, got, "[truncated:")
 	assert.Contains(t, got, `<mcp_server name="big">`)
 	assert.LessOrEqual(t, len(got), 2048)
+}
+
+// When every remaining block fits whole, no room is held back for an omission notice, so a total
+// that fits all of them returns all of them.
+func TestAggregateServerInstructionsReservesNoNoticeWhenEveryBlockFits(t *testing.T) {
+	parts := []schemas.MCPServerInstructions{{ClientName: "a", Instructions: "x"}, {ClientName: "b", Instructions: "y"}}
+
+	got := AggregateServerInstructions(parts, InstructionCaps{PerClient: 100, Total: 110})
+
+	assert.Equal(t, "<mcp_server name=\"a\">\nx\n</mcp_server>\n\n<mcp_server name=\"b\">\ny\n</mcp_server>", got)
+	assert.LessOrEqual(t, len(got), 110)
+}
+
+// A block that fits whole next to the omission notice is written whole, even when a later block
+// is too large for what is left: the room held back is the notice, not a truncation note.
+func TestAggregateServerInstructionsKeepsAWholeBlockBeforeAnOversizedOne(t *testing.T) {
+	parts := []schemas.MCPServerInstructions{{ClientName: "a", Instructions: "x"}, {ClientName: "b", Instructions: strings.Repeat("y", 1000)}}
+	blockA := instructionBlock("a", "x", 0)
+	total := len(blockA) + len(omittedServersNotice(1)) + 5
+
+	got := AggregateServerInstructions(parts, InstructionCaps{PerClient: 1000, Total: total})
+
+	assert.Equal(t, blockA+omittedServersNotice(1), got)
+	assert.LessOrEqual(t, len(got), total)
 }
 
 // A per-client cap above the total is clamped, not left unspendable.
@@ -635,5 +659,17 @@ func TestRefreshServerInstructions_RereadsAStickyClient(t *testing.T) {
 			state, _ = snapshotAddClientState(m, config.ID)
 			assert.Equal(t, "v2", state.ServerInstructions)
 		})
+	}
+}
+
+// Many servers over the total: only the blocks that can still be written are built.
+func BenchmarkAggregateServerInstructions_OverTotal(b *testing.B) {
+	parts := make([]schemas.MCPServerInstructions, 200)
+	for i := range parts {
+		parts[i] = schemas.MCPServerInstructions{ClientName: fmt.Sprintf("server-%03d", i), Instructions: strings.Repeat("Use the search tool first. ", 80)}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		AggregateServerInstructions(parts, InstructionCaps{})
 	}
 }

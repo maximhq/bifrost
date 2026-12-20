@@ -295,6 +295,8 @@
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "請輸入為此 Bifrost 實例設定的安裝令牌",
 		"giveTheFeedAName": "請為此訂閱源命名",
 		"nameMustBe120CharactersOrFewer": "名稱不得超過 120 個字元",
+		"descriptionMustBe200CharactersOrFewer": "描述不得超過 200 個字元",
+		"descriptionMustBeASingleLine": "描述必須是單行文字，不得包含定位字元或其他控制字元",
 		"enterTheFeedUrl": "請輸入訂閱源 URL",
 		"urlIsTooLong": "URL 過長",
 		"urlMustStartWithHttpOrHttps": "URL 必須以 http:// 或 https:// 開頭",
@@ -418,6 +420,7 @@
 	},
 	"duration": {
 		"unknown": "未知",
+		"never": "永不",
 		"second_one": "{{count}} 秒",
 		"second_other": "{{count}} 秒",
 		"minute_one": "{{count}} 分鐘",

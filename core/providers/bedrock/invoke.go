@@ -1974,8 +1974,18 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 
 	// Stop reason
 	stopReason := "end_turn"
-	if resp.IncompleteDetails != nil {
-		stopReason = resp.IncompleteDetails.Reason
+	// A guardrail block stays end_turn, as InvokeModel reports it; GuardrailAction flags it.
+	guardrailBlocked := resp.StopReason != nil && *resp.StopReason == bedrockStopReasonGuardrailIntervened
+	if resp.IncompleteDetails != nil && !guardrailBlocked {
+		// Translate the Responses vocabulary into Anthropic stop reasons, as the stream does.
+		switch resp.IncompleteDetails.Reason {
+		case schemas.ResponsesResponseIncompleteReasonMaxOutputTokens:
+			stopReason = "max_tokens"
+		case schemas.ResponsesResponseIncompleteReasonContentFilter:
+			stopReason = "refusal"
+		default:
+			stopReason = resp.IncompleteDetails.Reason
+		}
 	} else {
 		// Check for tool_use
 		for _, block := range result.Content {
@@ -1985,7 +1995,13 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 			}
 		}
 	}
+	if stopReason == string(anthropic.AnthropicStopReasonEndTurn) && resp.StopSequence != nil && !guardrailBlocked {
+		stopReason = string(anthropic.AnthropicStopReasonStopSequence)
+		result.StopSequence = resp.StopSequence
+	}
 	result.StopReason = stopReason
+	result.StopDetails = resp.StopDetails
+	result.SafeguardResults = resp.SafeguardResults
 
 	// Usage
 	if resp.Usage != nil {
@@ -1995,6 +2011,7 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 			OutputTokens:             usage.OutputTokens,
 			CacheReadInputTokens:     usage.CacheReadInputTokens,
 			CacheCreationInputTokens: usage.CacheWriteInputTokens,
+			CacheCreation:            invokeCacheCreation(resp.Usage),
 		}
 		// Thinking tokens are already inside OutputTokens on both sides, so only the
 		// breakdown is added; OutputTokens is left untouched (#7649).
@@ -2004,6 +2021,19 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 	}
 
 	return result
+}
+
+// invokeCacheCreation preserves the provider's cache-write TTL breakdown. A missing
+// breakdown stays absent: the flat write count alone does not identify its TTL.
+func invokeCacheCreation(usage *schemas.ResponsesResponseUsage) *BedrockInvokeMessagesCacheCreation {
+	if usage == nil || usage.InputTokensDetails == nil || usage.InputTokensDetails.CachedWriteTokenDetails == nil {
+		return nil
+	}
+	details := usage.InputTokensDetails.CachedWriteTokenDetails
+	return &BedrockInvokeMessagesCacheCreation{
+		Ephemeral5mInputTokens: details.CachedWriteTokens5m,
+		Ephemeral1hInputTokens: details.CachedWriteTokens1h,
+	}
 }
 
 // invokeThinkingTokens returns the extended-thinking token count Bifrost holds for a
@@ -2228,8 +2258,11 @@ func bedrockInvokeStreamItemKey(resp *schemas.BifrostResponsesStreamResponse) st
 // (e.g. a passed-through guardrail_intervened) must not reach message_delta as-is.
 func anthropicInvokeStopReason(reason string) string {
 	switch reason {
-	case "content_filter", "guardrail_intervened":
+	case "content_filter":
 		return string(anthropic.AnthropicStopReasonRefusal)
+	case bedrockStopReasonGuardrailIntervened:
+		// InvokeModel reports a guardrail block as end_turn; amazon-bedrock-guardrailAction flags it.
+		return string(anthropic.AnthropicStopReasonEndTurn)
 	}
 	switch mapped := anthropic.ConvertBifrostFinishReasonToAnthropic(reason); mapped {
 	case anthropic.AnthropicStopReasonEndTurn, anthropic.AnthropicStopReasonMaxTokens,
@@ -2293,13 +2326,22 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 				if usage.CacheWriteInputTokens > 0 {
 					usageMap["cache_creation_input_tokens"] = usage.CacheWriteInputTokens
 				}
+				if creation := invokeCacheCreation(resp.Response.Usage); creation != nil {
+					usageMap["cache_creation"] = creation
+				}
 				if thinking, ok := invokeThinkingTokens(resp.Response.Usage); ok {
 					usageMap["output_tokens_details"] = map[string]interface{}{"thinking_tokens": thinking}
 				}
 				msgStart["message"].(map[string]interface{})["usage"] = usageMap
 			}
+			if len(resp.Response.SafeguardResults) > 0 {
+				msgStart["message"].(map[string]interface{})["safeguard_results"] = resp.Response.SafeguardResults
+			}
 		}
 		event = msgStart
+
+	case schemas.ResponsesStreamResponseTypeSafeguardsUpdate:
+		event = map[string]interface{}{"type": "safeguards_update", "safeguard_results": resp.SafeguardResults}
 
 	case schemas.ResponsesStreamResponseTypeInProgress:
 		// Skip — no Anthropic equivalent
@@ -2472,7 +2514,8 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
 		// Emit message_delta + message_stop as two separate events
 		stopReason := "end_turn"
-		if resp.Response != nil && resp.Response.IncompleteDetails != nil {
+		guardrailBlocked := resp.Response != nil && resp.Response.StopReason != nil && *resp.Response.StopReason == bedrockStopReasonGuardrailIntervened
+		if resp.Response != nil && resp.Response.IncompleteDetails != nil && !guardrailBlocked {
 			// Translate the Responses vocabulary into Anthropic stop reasons.
 			switch resp.Response.IncompleteDetails.Reason {
 			case schemas.ResponsesResponseIncompleteReasonMaxOutputTokens:
@@ -2488,13 +2531,30 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 			stopReason = anthropicInvokeStopReason(*resp.Response.StopReason)
 		}
 
+		// A matched sequence turns end_turn into stop_sequence, as InvokeModel reports it.
+		var stopSequence interface{}
+		if stopReason == string(anthropic.AnthropicStopReasonEndTurn) && resp.Response != nil && resp.Response.StopSequence != nil &&
+			(resp.Response.StopReason == nil || *resp.Response.StopReason != bedrockStopReasonGuardrailIntervened) {
+			stopReason = string(anthropic.AnthropicStopReasonStopSequence)
+			stopSequence = *resp.Response.StopSequence
+		}
+
 		// Build message_delta event
+		delta := map[string]interface{}{
+			"stop_reason":   stopReason,
+			"stop_sequence": stopSequence,
+		}
+		if resp.Response != nil {
+			if resp.Response.StopDetails != nil {
+				delta["stop_details"] = resp.Response.StopDetails
+			}
+			if len(resp.Response.SafeguardResults) > 0 {
+				delta["safeguard_results"] = resp.Response.SafeguardResults
+			}
+		}
 		messageDelta := map[string]interface{}{
-			"type": "message_delta",
-			"delta": map[string]interface{}{
-				"stop_reason":   stopReason,
-				"stop_sequence": nil,
-			},
+			"type":  "message_delta",
+			"delta": delta,
 		}
 		if resp.Response != nil && resp.Response.Usage != nil {
 			// Bedrock Converse only reports usage on the terminal event (unlike native
@@ -2512,6 +2572,9 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 			}
 			if usage.CacheWriteInputTokens > 0 {
 				usageMap["cache_creation_input_tokens"] = usage.CacheWriteInputTokens
+			}
+			if creation := invokeCacheCreation(resp.Response.Usage); creation != nil {
+				usageMap["cache_creation"] = creation
 			}
 			// Native Anthropic reports the thinking breakdown on message_delta (#7649).
 			if thinking, ok := invokeThinkingTokens(resp.Response.Usage); ok {

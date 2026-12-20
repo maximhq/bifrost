@@ -165,6 +165,9 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 	out.Complete = settlement.Complete
 
 	entry := recorder.Entry(req, settlement, out, now, userAgentFromContext(ctx))
+	// The row and its charge land inside one hold, so a usage sync never sees one without the other.
+	ctx, endUsage := entry.BeginUsage(ctx)
+	defer endUsage()
 	if !settlement.Complete {
 		// Some work priced and some did not. out.Cost is therefore only the known part
 		// of the bill, and persisting it as the row's cost would be a lie with
@@ -274,6 +277,16 @@ func (e *llmLogsRecord) Emit(ctx context.Context) {
 }
 
 func (e *llmLogsRecord) CanReport() bool { return e.req.UsageReporter != nil }
+
+func (e *llmLogsRecord) BeginUsage(ctx context.Context) (context.Context, func()) {
+	gate, ok := e.req.UsageReporter.(UsageGate)
+	if !ok {
+		return ctx, func() {}
+	}
+	return gate.BeginUsage(ctx,
+		stringSliceFromParsedOrJSON(e.log.BudgetIDsParsed, e.log.BudgetIDs),
+		stringSliceFromParsedOrJSON(e.log.RateLimitIDsParsed, e.log.RateLimitIDs))
+}
 
 func (e *llmLogsRecord) Report(ctx context.Context) error {
 	report := usageReportFor(e.req.Provider, e.log, e.out)
@@ -492,6 +505,10 @@ func buildAggregateLog(req JobRequest, settlement *Settlement, out *Outcome, now
 	}
 	if settlement.ApplyDebug != nil {
 		settlement.ApplyDebug(entry)
+	}
+	// The job's create already counted as a request, so the usage sync must not count this row as one.
+	if settlement.SkipRequestCount {
+		entry.GovernanceSkipRequests = true
 	}
 	// The parent now points at the request that created the job, so record which
 	// request actually settled it here instead. Empty means the sweeper did.

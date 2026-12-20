@@ -697,13 +697,19 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 		}
 	}
 
+	// Anthropic rejects the fine-grained-tool-streaming beta beside a tunneled computer or browser toolset.
 	var eagerFlags []*bool
+	besideToolset := false
 	for _, tool := range filteredTools {
 		if tool.Function != nil {
 			eagerFlags = append(eagerFlags, tool.EagerInputStreaming)
 		}
+		besideToolset = besideToolset || string(tool.Type) == string(anthropic.AnthropicToolTypeComputerToolset20260801) ||
+			string(tool.Type) == string(anthropic.AnthropicToolTypeBrowserToolset20260801)
 	}
-	applyBedrockFineGrainedToolStreaming(ctx, bedrockReq, bifrostReq.Model, caps, eagerFlags)
+	if !besideToolset {
+		applyBedrockFineGrainedToolStreaming(ctx, bedrockReq, bifrostReq.Model, caps, eagerFlags)
+	}
 
 	// Convert reasoning config
 	if bifrostReq.Params.Reasoning != nil {
@@ -798,15 +804,21 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 				}
 
 				bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
-			} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-				// Converse exposes no token budget for these models, so express the
-				// budget as the effort it corresponds to.
-				maxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
-				if bedrockReq.InferenceConfig != nil && bedrockReq.InferenceConfig.MaxTokens != nil {
-					maxTokens = *bedrockReq.InferenceConfig.MaxTokens
+			} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+				effort := bifrostReq.Params.Reasoning.Effort
+				if config.field == schemas.FieldReasoningEffort && effort != nil && *effort == schemas.ReasoningEffortNone {
+					// An explicit "none" must not be replaced by a budget-derived effort.
+					config.set(bedrockReq.AdditionalModelRequestFields, caps, effort)
+				} else {
+					// Converse exposes no token budget for these models, so express the
+					// budget as the effort it corresponds to.
+					maxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
+					if bedrockReq.InferenceConfig != nil && bedrockReq.InferenceConfig.MaxTokens != nil {
+						maxTokens = *bedrockReq.InferenceConfig.MaxTokens
+					}
+					effort := providerUtils.GetReasoningEffortFromBudgetTokens(tokenBudget, MinimumReasoningMaxTokens, maxTokens)
+					config.set(bedrockReq.AdditionalModelRequestFields, caps, &effort)
 				}
-				effort := providerUtils.GetReasoningEffortFromBudgetTokens(tokenBudget, MinimumReasoningMaxTokens, maxTokens)
-				setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, effort)
 			}
 		} else if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
 			modelDefaultMaxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
@@ -879,8 +891,8 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 					applyBedrockThinkingDisplayUpdates(bedrockReq, caps, thinkingConfig)
 					bedrockReq.AdditionalModelRequestFields.Set("thinking", thinkingConfig)
 				}
-			} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-				setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, *bifrostReq.Params.Reasoning.Effort)
+			} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+				config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 			}
 		} else {
 			if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
@@ -893,8 +905,8 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 				bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", map[string]any{
 					"type": "disabled",
 				})
-			} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-				setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, "none")
+			} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+				config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 			}
 		}
 	}
@@ -1646,7 +1658,7 @@ func applyBedrockThinkingDisplayUpdates(bedrockReq *BedrockConverseRequest, caps
 // thinking config that can carry it (adaptive or enabled), with its beta in
 // additionalModelRequestFields.anthropic_beta, where Bedrock's edge leaves it for the model.
 // Converse honors the setting but returns no input_transformations.
-func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthropic.AnthropicThinkingBlockBinding) {
+func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *schemas.ReasoningBlockBinding) {
 	if fields == nil || binding == nil || binding.PrefixMismatchBehavior == nil || !anthropic.ProviderFeatures[schemas.Bedrock].ThinkingBinding {
 		return
 	}
@@ -1654,23 +1666,78 @@ func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthr
 	if !ok {
 		return
 	}
-	thinking, ok := raw.(map[string]any)
-	if !ok || (thinking["type"] != "adaptive" && thinking["type"] != "enabled") {
+	if thinkingType, _ := converseThinkingFields(raw); thinkingType != "adaptive" && thinkingType != "enabled" {
 		return
 	}
-	thinking = maps.Clone(thinking) // the merge copies only the top level; never write into the caller's map
-	thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
-	fields.Set("thinking", thinking)
+	value := map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
+	// The merge copies only the top level, so write into a copy, never the caller's object.
+	switch thinking := raw.(type) {
+	case map[string]any:
+		thinking = maps.Clone(thinking)
+		thinking["block_binding"] = value
+		fields.Set("thinking", thinking)
+	case *schemas.OrderedMap:
+		thinking = thinking.Clone()
+		thinking.Set("block_binding", value)
+		fields.Set("thinking", thinking)
+	}
 	appendAnthropicBetaToFields(fields, anthropic.AnthropicThinkingBindingControlsBetaHeader)
+}
+
+// converseThinkingFields reads a Converse thinking object's type and whether it carries
+// block_binding. It is a plain map when built here or sent as HTTP extra params, and an
+// *OrderedMap when a Go SDK caller passes one in additionalModelRequestFieldPaths.
+func converseThinkingFields(raw any) (thinkingType any, hasBinding bool) {
+	switch thinking := raw.(type) {
+	case map[string]any:
+		_, hasBinding = thinking["block_binding"]
+		return thinking["type"], hasBinding
+	case *schemas.OrderedMap:
+		thinkingType, _ = thinking.Get("type")
+		_, hasBinding = thinking.Get("block_binding")
+		return thinkingType, hasBinding
+	}
+	return nil, false
+}
+
+// converseThinkingBlockBinding reads a Converse thinking.block_binding, which arrives as an
+// *OrderedMap (HTTP unmarshal) or a map (in-process). Nil when absent or not an object.
+func converseThinkingBlockBinding(value interface{}) *schemas.ReasoningBlockBinding {
+	binding, ok := schemas.SafeExtractOrderedMap(value)
+	if !ok || binding == nil {
+		return nil
+	}
+	out := &schemas.ReasoningBlockBinding{}
+	if behavior, set := binding.Get("prefix_mismatch_behavior"); set {
+		if s, ok := schemas.SafeExtractString(behavior); ok {
+			out.PrefixMismatchBehavior = &s
+		}
+	}
+	return out
 }
 
 // applyBedrockDropBlockRetry gives a Converse request, on the retry after a "bound to a
 // different conversation" 400, the "drop_block" binding so the host drops only the bad block.
 // A model that thinks with no thinking config (Fable, Mythos) gets the adaptive default it
 // already ran, since Converse refuses the binding without thinking.type. A caller's own
-// binding is never replaced.
+// binding is never replaced. The first attempt records whether that retry could change it:
+// applyBedrockThinkingBlockBinding binds only an adaptive or enabled thinking config.
 func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConverseRequest, model string) {
-	if req == nil || !anthropic.ThinkingDropBlockRetry(ctx) || !schemas.IsAnthropicModelFamily(ctx, model) {
+	if req == nil {
+		return
+	}
+	if !anthropic.ThinkingDropBlockRetry(ctx) {
+		noBindingSlot := false
+		if req.AdditionalModelRequestFields != nil {
+			if raw, ok := req.AdditionalModelRequestFields.Get("thinking"); ok {
+				thinkingType, _ := converseThinkingFields(raw)
+				noBindingSlot = thinkingType != "adaptive" && thinkingType != "enabled"
+			}
+		}
+		anthropic.MarkThinkingDropBlockNoop(ctx, noBindingSlot)
+		return
+	}
+	if !schemas.IsAnthropicModelFamily(ctx, model) {
 		return
 	}
 	if req.AdditionalModelRequestFields == nil {
@@ -1679,15 +1746,13 @@ func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConvers
 	raw, ok := req.AdditionalModelRequestFields.Get("thinking")
 	if !ok {
 		req.AdditionalModelRequestFields.Set("thinking", map[string]any{"type": "adaptive"})
-	} else if thinking, isMap := raw.(map[string]any); isMap {
-		if _, set := thinking["block_binding"]; set {
-			return
-		}
+	} else if _, set := converseThinkingFields(raw); set {
+		return
 	}
 	applyBedrockThinkingBlockBinding(req.AdditionalModelRequestFields, dropBlockThinkingBinding)
 }
 
-var dropBlockThinkingBinding = &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
+var dropBlockThinkingBinding = &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
 
 // applyBedrockFineGrainedToolStreaming opts a Claude Converse request into
 // fine-grained tool streaming. Without it Claude emits tool input one complete
@@ -3484,7 +3549,7 @@ func convertTextFormatToTool(ctx *schemas.BifrostContext, model string, textConf
 	if schemaObj == nil {
 		return nil, nil, nil // No schema info — neither composite Schema nor decomposed fields set
 	}
-	if format.JSONSchema.Description != nil {
+	if format.JSONSchema.Description != nil && *format.JSONSchema.Description != "" {
 		description = *format.JSONSchema.Description
 	}
 
@@ -3509,8 +3574,14 @@ func convertTextFormatToTool(ctx *schemas.BifrostContext, model string, textConf
 	}, nil, nil
 }
 
-// Effort ladders Converse accepts, verified against bedrock-runtime: both
-// families reject "minimal", and Grok additionally rejects "max".
+type converseEffortConfig struct {
+	field      string
+	levels     *schemas.EffortControl
+	canDisable bool
+}
+
+// Default effort ladders for Converse. Datasheet levels and renames take
+// precedence. Kimi and GLM use "low" for "minimal" across the family.
 // NormalizeReasoningEffort snaps an unsupported label onto the nearest rung, so
 // "minimal" resolves to "low" and Grok's "max" to "xhigh" with no explicit renames.
 var (
@@ -3520,33 +3591,56 @@ var (
 	bedrockConverseGrokEffortLevels = &schemas.EffortControl{
 		Levels: []string{"none", "low", "medium", "high", "xhigh"},
 	}
+	bedrockConverseKimiEffortLevels = &schemas.EffortControl{
+		Levels: []string{"none", "low", "medium", "high", "xhigh", "max"},
+	}
+	// Omit "none" for GLM; always-on models such as GLM 5.3 reject it.
+	bedrockConverseGLMEffortLevels = &schemas.EffortControl{
+		Levels: []string{"low", "medium", "high", "xhigh", "max"},
+	}
+	// Amazon Ergo cannot turn reasoning off and rejects "minimal".
+	bedrockConverseErgoEffortLevels = &schemas.EffortControl{
+		Levels: []string{"low", "medium", "high", "xhigh", "max"},
+	}
 )
 
-// converseReasoningEffortLevels returns the effort ladder for models that take
-// the OpenAI-shaped `reasoning: {effort}` field on Converse, and false for the
-// models that take no reasoning field at all.
+// resolveConverseReasoningEffort resolves the field shape and effort policy for
+// Converse using the canonical model family. Datasheet effort levels and
+// renames override the family defaults when the value is normalized.
 //
-// Verified against bedrock-runtime: gpt-5.6 accepts only this shape and rejects
-// Nova's reasoningConfig outright, while Grok accepts every shape but honors
-// only this one — so the reasoningConfig sent today is silently ignored there
-// and a caller asking to disable reasoning still gets it. No other Converse
-// family surfaces reasoning at all: DeepSeek R1 fails on any
-// additionalModelRequestFields, and DeepSeek V3.2, Qwen, GLM and Gemma accept
-// the field and ignore it. Their reasoning is only reachable on the
-// OpenAI-compatible mantle surface, so on Converse they get nothing.
+// Verified against bedrock-runtime: gpt-5.6 accepts the nested reasoning.effort
+// field and rejects Nova's reasoningConfig outright. Grok accepts both shapes
+// but honors only the nested field, so Nova's shape cannot disable reasoning.
+// Amazon Ergo takes the nested field too.
+// GLM ignores the nested field but honors flat reasoning_effort, as do Kimi
+// K3.1 and K2.5.
+// DeepSeek R1 fails on any additionalModelRequestFields, and DeepSeek V3.2,
+// Qwen and Gemma accept the nested field and ignore it.
 // Takes ModelCaps rather than the wire model: callers hold the raw request
 // value, which for an alias or an application inference profile is an opaque id
 // carrying no family. IsOpenAIModelFamily walks the alias chain on its own, but
 // IsGrokModel is a bare substring match, so a Grok alias would fall through and
 // silently lose reasoning entirely. caps.Model() is the canonical name.
-func converseReasoningEffortLevels(ctx *schemas.BifrostContext, caps schemas.ModelCaps) (*schemas.EffortControl, bool) {
+func resolveConverseReasoningEffort(ctx *schemas.BifrostContext, caps schemas.ModelCaps) converseEffortConfig {
 	switch {
 	case schemas.IsGrokModel(caps.Model()):
-		return bedrockConverseGrokEffortLevels, true
+		return converseEffortConfig{field: "reasoning", levels: bedrockConverseGrokEffortLevels, canDisable: true}
+	case schemas.IsMoonshotModel(caps.Model()):
+		// K2 Thinking effort support is unverified; keep its Converse request unchanged.
+		if strings.Contains(strings.ToLower(caps.Model()), "kimi-k2-thinking") {
+			return converseEffortConfig{}
+		}
+		return converseEffortConfig{field: schemas.FieldReasoningEffort, levels: bedrockConverseKimiEffortLevels, canDisable: true}
+	case schemas.IsGLMModel(caps.Model()):
+		return converseEffortConfig{field: schemas.FieldReasoningEffort, levels: bedrockConverseGLMEffortLevels}
+	// Match canonical families first: an OpenAI-looking alias key must not override its target.
 	case schemas.IsOpenAIModelFamily(ctx, caps.Model()):
-		return bedrockConverseOpenAIEffortLevels, true
+		return converseEffortConfig{field: "reasoning", levels: bedrockConverseOpenAIEffortLevels, canDisable: true}
+	case schemas.IsAmazonErgoModel(caps.Model()):
+		return converseEffortConfig{field: "reasoning", levels: bedrockConverseErgoEffortLevels}
+	default:
+		return converseEffortConfig{}
 	}
-	return nil, false
 }
 
 // converseReasoningShape reports which reasoning content variant the model uses
@@ -3603,10 +3697,26 @@ func converseAcceptsStopSequences(model string) bool {
 	return false
 }
 
-// setConverseReasoningEffort writes the OpenAI-shaped reasoning field, mapping
-// the requested effort onto a rung the model publishes.
-func setConverseReasoningEffort(fields *schemas.OrderedMap, caps schemas.ModelCaps, levels *schemas.EffortControl, effort string) {
-	fields.Set("reasoning", map[string]any{"effort": caps.NormalizeReasoningEffort(effort, levels)})
+// set writes the requested effort in the field shape the model reads. A reasoning
+// object alone (for example, with only summary) does not request disabling reasoning.
+// Omit effort when absent or empty so the model applies its own default. Models that
+// cannot disable reasoning (GLM by default, or any model overridden via datasheet
+// supports_reasoning_disable) omit "none"; other families preserve it. Callers
+// convert an explicit token budget to an effort before calling set.
+func (config converseEffortConfig) set(fields *schemas.OrderedMap, caps schemas.ModelCaps, requested *string) {
+	if requested == nil || *requested == "" {
+		return
+	}
+	if *requested == schemas.ReasoningEffortNone && !caps.CanDisableReasoning(config.canDisable) {
+		return
+	}
+	effort := caps.NormalizeReasoningEffort(*requested, config.levels)
+	switch config.field {
+	case schemas.FieldReasoningEffort:
+		fields.Set(config.field, effort)
+	case "reasoning":
+		fields.Set(config.field, map[string]any{"effort": effort})
+	}
 }
 
 // clampMaxTokens raises maxTokens to the floor the model enforces on
@@ -4008,9 +4118,10 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 				schemaObjectBytes = []byte(`{"type":"object","properties":{}}`)
 			}
 
-			// Use the tool description if available, otherwise use a generic description
+			// Use the tool description if available, otherwise use a generic description.
+			// Converse rejects an empty one, so "" counts as missing.
 			description := "Function tool"
-			if tool.Function.Description != nil {
+			if tool.Function.Description != nil && *tool.Function.Description != "" {
 				description = *tool.Function.Description
 			}
 
@@ -4875,44 +4986,4 @@ func downgradeExtendedCacheTTLInBedrockRequest(req *BedrockConverseRequest) {
 			downgrade(req.ToolConfig.Tools[i].CachePoint)
 		}
 	}
-}
-
-// heldStreamRaw keeps the raw payloads of upstream stream events that produced no chunk of their
-// own (messageStop, metadata, a text block's contentBlockStop), so each rides on a later chunk that
-// has no payload of its own instead of being dropped from the raw record. It lives in the stream
-// goroutine, is used only when raw responses are sent back, and holds a few small events at most.
-//
-// A chunk that carries its own event never takes a held one: raw text plugins edit a single-event
-// payload in place, and a second event in it would leave the chunk's text unsynced. A held event
-// that meets no chunk without a payload before the stream ends goes out on the stream's last chunk.
-type heldStreamRaw struct {
-	payloads []string
-}
-
-// hold copies payload, since the decoder reuses its buffer for the next event.
-func (h *heldStreamRaw) hold(payload []byte) {
-	if h.payloads == nil {
-		h.payloads = make([]string, 0, 4) // a stream's end holds about three
-	}
-	h.payloads = append(h.payloads, string(payload))
-}
-
-// attach gives extra the oldest held payload; with last set it gives it every remaining one, a
-// blank line apart. Several events in one chunk are not a single stream event, so the chunk then
-// declares no raw format and raw text plugins leave it alone.
-func (h *heldStreamRaw) attach(extra *schemas.BifrostResponseExtraFields, last bool) {
-	if len(h.payloads) == 0 || extra.RawResponse != nil {
-		return
-	}
-	n := 1
-	if last {
-		n = len(h.payloads)
-	}
-	if n == 1 {
-		extra.RawResponse = h.payloads[0]
-		extra.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
-	} else {
-		extra.RawResponse = strings.Join(h.payloads[:n], "\n\n")
-	}
-	h.payloads = h.payloads[n:]
 }

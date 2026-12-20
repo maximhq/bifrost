@@ -41,6 +41,7 @@ type testHandlerStore struct {
 	allowDirectKeys      bool
 	extraFieldsInHeaders bool
 	captureClientIP      bool
+	mcpHeaderAllowlist   schemas.WhiteList
 }
 
 func (s testHandlerStore) GetHeaderMatcher() *HeaderMatcher                      { return s.matcher }
@@ -50,7 +51,7 @@ func (s testHandlerStore) GetAsyncJobExecutor() *logstore.AsyncJobExecutor      
 func (s testHandlerStore) GetAsyncJobResultTTL() int                             { return 0 }
 func (s testHandlerStore) GetKVStore() *kvstore.Store                            { return nil }
 func (s testHandlerStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
-	return schemas.WhiteList{}
+	return s.mcpHeaderAllowlist
 }
 func (s testHandlerStore) ShouldAllowPerRequestStorageOverride() bool      { return false }
 func (s testHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return false }
@@ -275,6 +276,91 @@ func TestConvertToBifrostContext_AsyncWebhookHeaderSurvivesStarAllowlist(t *test
 	extraHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
 	if _, ok := extraHeaders["x-bf-async-webhook"]; ok {
 		t.Error("expected reserved x-bf-async-webhook to be consumed, not forwarded as an extra header")
+	}
+}
+
+// TestConvertToBifrostContext_MCPExtraHeadersWithGlobalHeaderFilter pins where a caller's header
+// goes when MCP clients' allowed_extra_headers and the global header filter both apply: a header
+// an MCP client names reaches MCP servers whatever the global filter says and reaches providers
+// only when the global allowlist names it too, and a header only a client's "*" allows goes to
+// MCP servers and through the global filter as any other header does.
+func TestConvertToBifrostContext_MCPExtraHeadersWithGlobalHeaderFilter(t *testing.T) {
+	filter := func(allow, deny []string) *configstoreTables.GlobalHeaderFilterConfig {
+		return &configstoreTables.GlobalHeaderFilterConfig{Allowlist: allow, Denylist: deny}
+	}
+	cases := []struct {
+		name         string
+		filter       *configstoreTables.GlobalHeaderFilterConfig
+		mcpAllowlist schemas.WhiteList
+		wantProvider []string
+		wantMCP      []string
+	}{
+		{"global star, client names the header", filter([]string{"*"}, nil), schemas.WhiteList{"x-agent-token"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global star and denylist, client names the header", filter([]string{"*"}, []string{"x-agent-*"}), schemas.WhiteList{"x-agent-token"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global prefix, client names the header", filter([]string{"x-agent-*"}, nil), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global names the header, client names the header", filter([]string{"x-agent-token"}, nil), schemas.WhiteList{"x-agent-token"}, []string{"x-agent-token"}, []string{"x-agent-token"}},
+		{"global names the header and denies it, client names the header", filter([]string{"x-agent-token"}, []string{"x-agent-token"}), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global star, client names the header by regex", filter([]string{"*"}, nil), schemas.WhiteList{"regex:x-agent-.*"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global star, client star", filter([]string{"*"}, nil), schemas.WhiteList{"*"}, []string{"x-agent-token", "x-other"}, []string{"x-agent-token", "x-other"}},
+		{"global star and denylist, client star", filter([]string{"*"}, []string{"x-agent-*"}), schemas.WhiteList{"*"}, []string{"x-other"}, []string{"x-other"}},
+		{"global star, one client star and one naming the header", filter([]string{"*"}, nil), schemas.WhiteList{"x-agent-token", "*"}, []string{"x-other"}, []string{"x-agent-token", "x-other"}},
+		{"global star, no client allowlist", filter([]string{"*"}, nil), nil, []string{"x-agent-token", "x-other"}, nil},
+		{"no global filter, client names the header", nil, schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global denylist only, client names the header", filter(nil, []string{"x-agent-token"}), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"no global filter, client star", nil, schemas.WhiteList{"*"}, nil, []string{"x-agent-token", "x-other"}},
+	}
+	names := func(headers map[string][]string) []string {
+		var out []string
+		for _, name := range []string{"x-agent-token", "x-other"} {
+			if _, ok := headers[name]; ok {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("X-Agent-Token", "token-1")
+			ctx.Request.Header.Set("X-Other", "other-1")
+
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{matcher: NewHeaderMatcher(tc.filter), mcpHeaderAllowlist: tc.mcpAllowlist})
+			defer cancel()
+
+			providerHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if got := names(providerHeaders); !slices.Equal(got, tc.wantProvider) {
+				t.Errorf("provider headers = %v, want %v", got, tc.wantProvider)
+			}
+			if got := names(mcpHeaders); !slices.Equal(got, tc.wantMCP) {
+				t.Errorf("MCP headers = %v, want %v", got, tc.wantMCP)
+			}
+			if values := mcpHeaders["x-agent-token"]; len(values) > 1 {
+				t.Errorf("x-agent-token carried %d values to MCP servers, want 1", len(values))
+			}
+		})
+	}
+
+	// A header named by a client and by the global allowlist that providers never receive
+	// (the security denylist, a reserved x-bf- name) still reaches MCP servers, once.
+	for _, header := range []string{"cookie", "x-bf-agent-token"} {
+		t.Run("global and client name "+header, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set(header, "value-1")
+
+			store := testHandlerStore{matcher: NewHeaderMatcher(filter([]string{header}, nil)), mcpHeaderAllowlist: schemas.WhiteList{header}}
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, store)
+			defer cancel()
+
+			providerHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if _, ok := providerHeaders[header]; ok {
+				t.Errorf("%s reached providers", header)
+			}
+			if got := mcpHeaders[header]; !slices.Equal(got, []string{"value-1"}) {
+				t.Errorf("MCP %s = %v, want [value-1]", header, got)
+			}
+		})
 	}
 }
 
@@ -1044,6 +1130,28 @@ func BenchmarkConvertToBifrostContextVirtualKeyHeader(b *testing.B) {
 	}
 }
 
+// BenchmarkConvertToBifrostContextMCPExtraHeaders measures the header walk under a "*" global
+// allowlist with no MCP client allowlist (the common case), with a client naming one header, and
+// with a client allowing every header.
+func BenchmarkConvertToBifrostContextMCPExtraHeaders(b *testing.B) {
+	matcher := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"*"}})
+	for name, allowlist := range map[string]schemas.WhiteList{"none": nil, "named": {"x-agent-token"}, "star": {"*"}} {
+		b.Run("mcp="+name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			ctx.Request.Header.Set("User-Agent", "OpenAI/Python 2.8.1")
+			ctx.Request.Header.Set("Anthropic-Beta", "beta-1")
+			ctx.Request.Header.Set("X-Agent-Token", "token-1")
+			store := testHandlerStore{matcher: matcher, mcpHeaderAllowlist: allowlist}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, cancel := ConvertToBifrostContext(ctx, store)
+				cancel()
+			}
+		})
+	}
+}
+
 // BenchmarkConvertToBifrostContextClientIP measures a request from a real peer behind a proxy, with capture off (the default) and on.
 func BenchmarkConvertToBifrostContextClientIP(b *testing.B) {
 	for _, capture := range []bool{false, true} {
@@ -1443,6 +1551,63 @@ func TestConvertToBifrostContextCancelsWhenClientDisconnects(t *testing.T) {
 	select {
 	case err := <-outcome:
 		assertDisconnectOutcome(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never reported an outcome")
+	}
+}
+
+// When core chose to keep the upstream call running, a disconnect marks the client gone
+// instead of cancelling, so the call finishes and core starts no retry or fallback.
+func TestConvertToBifrostContextKeepsRunningWhenCoreChoseComplete(t *testing.T) {
+	if !clientDisconnectPeekSupported {
+		t.Skip("socket peeking unavailable")
+	}
+	outcome := make(chan error, 1)
+	marked := make(chan bool, 1)
+	client := serveOneConnection(t, func(ctx *fasthttp.RequestCtx) {
+		bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+		defer cancel()
+		bifrostCtx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+		deadline := time.After(2 * time.Second)
+		for {
+			if gone, _ := bifrostCtx.Value(schemas.BifrostContextKeyClientDisconnected).(bool); gone {
+				marked <- true
+				break
+			}
+			select {
+			case <-deadline:
+				marked <- false
+			case <-time.After(50 * time.Millisecond):
+				continue
+			}
+			break
+		}
+		select {
+		case <-bifrostCtx.Done():
+			outcome <- bifrostCtx.Err()
+		case <-time.After(700 * time.Millisecond):
+			outcome <- errBifrostContextStillLive
+		}
+	})
+	if _, err := client.Write([]byte(chatCompletionRawRequest)); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	client.Close()
+
+	select {
+	case ok := <-marked:
+		if !ok {
+			t.Fatal("disconnect was not recorded on the context")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never reported the disconnect marker")
+	}
+	select {
+	case err := <-outcome:
+		if !errors.Is(err, errBifrostContextStillLive) {
+			t.Fatalf("context was cancelled although core chose to complete the call: %v", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler never reported an outcome")
 	}
@@ -3204,6 +3369,80 @@ func BenchmarkBuildBaseURL(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				_ = BuildBaseURL(ctx, "")
+			}
+		})
+	}
+}
+
+func BenchmarkClientDisconnectWatcher(b *testing.B) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+	conn, err := ln.Accept()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(b.Context())
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench")
+		startClientDisconnectWatcher(conn, ctx)
+		cancel()
+	}
+}
+
+func TestClientDisconnectProbeBetweenTicks(t *testing.T) {
+	if !clientDisconnectPeekSupported {
+		t.Skip("socket peeking unavailable")
+	}
+	for _, reset := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reset=%t", reset), func(t *testing.T) {
+			ready := make(chan *schemas.BifrostContext, 1)
+			release := make(chan struct{})
+			defer close(release)
+			client := serveOneConnection(t, func(ctx *fasthttp.RequestCtx) {
+				bctx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+				defer cancel()
+				bctx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+				ready <- bctx
+				<-release
+			})
+			if _, err := client.Write([]byte(chatCompletionRawRequest)); err != nil {
+				t.Fatal(err)
+			}
+			var ctx *schemas.BifrostContext
+			select {
+			case ctx = <-ready:
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler did not start")
+			}
+			if ctx.ProbeClientDisconnect() {
+				t.Fatal("connected socket reported closed")
+			}
+			if reset {
+				if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			client.Close()
+			// Allow the FIN/RST to reach the server without waiting for a poll.
+			deadline := time.Now().Add(DefaultClientDisconnectPollInterval / 2)
+			for !ctx.ProbeClientDisconnect() {
+				if time.Now().After(deadline) {
+					t.Fatal("socket close missed between ticks")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("probing cancelled the live request")
 			}
 		})
 	}

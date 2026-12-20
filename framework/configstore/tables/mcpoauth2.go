@@ -227,6 +227,8 @@ type TableMCPOauthToken struct {
 	ExpiresAt        *time.Time `gorm:"index" json:"expires_at,omitempty"`                        // Token expiration (nil means unknown/non-expiring)
 	Scopes           string     `gorm:"type:text" json:"scopes"`                                  // JSON array of granted scopes
 	LastRefreshedAt  *time.Time `gorm:"index" json:"last_refreshed_at,omitempty"`                 // Track when token was last refreshed
+	SignedInAt       *time.Time `gorm:"index" json:"signed_in_at,omitempty"`                      // When consent last completed for this row; unlike UpdatedAt, a refresh does not move it
+	StoodInAt        *time.Time `gorm:"index" json:"stood_in_at,omitempty"`                       // When this row last stood in for the client's dead admin credential on a tool-list refresh; NULL on every other row
 	EncryptionStatus string     `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
 	CreatedAt        time.Time  `gorm:"index;not null" json:"created_at"`
 	UpdatedAt        time.Time  `gorm:"index;not null" json:"updated_at"`
@@ -310,6 +312,8 @@ func (t *TableMCPOauthToken) AfterFind(tx *gorm.DB) error {
 // MCPOauthFlowOriginHome marks a per-user sign-in started from the Home page, so
 // the OAuth callback returns a signed-in caller there. A flow with no origin
 // returns to the default page.
+//
+// Deprecated: a caller names the page as a return_url path instead.
 const MCPOauthFlowOriginHome = "home"
 
 type TableMCPOauthFlow struct {
@@ -340,6 +344,8 @@ type TableMCPOauthFlow struct {
 	IssParameterSupported bool   `gorm:"default:false" json:"-"` // The response must carry iss (RFC 9207)
 
 	Origin string `gorm:"type:varchar(32);not null;default:''" json:"-"` // Dashboard page the sign-in started on (MCPOauthFlowOrigin*); "" returns to the default page
+
+	ReturnURL string `gorm:"type:text;not null;default:''" json:"-"` // Caller's page the callback redirects to, on mcp_oauth_return_url_allowlist; "" keeps the Bifrost page
 
 	// Display-only relations (no DB-level FK constraint; preloaded for
 	// sessions/admin UI). "-:migration" is load-bearing, not decorative — see

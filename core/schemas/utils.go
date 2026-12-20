@@ -1248,7 +1248,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -2144,6 +2144,23 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		}
 		copy.Audio = copyAudio
 	}
+	if original.AudioURL != nil {
+		copyAudioURL := *original.AudioURL
+		copy.AudioURL = &copyAudioURL
+	}
+	if original.AudioFormat != nil {
+		copyAudioFormat := *original.AudioFormat
+		if original.AudioFormat.SampleRate != nil {
+			copyAudioFormat.SampleRate = new(*original.AudioFormat.SampleRate)
+		}
+		copy.AudioFormat = &copyAudioFormat
+	}
+	if original.VideoID != nil {
+		copy.VideoID = new(*original.VideoID)
+	}
+	if original.Execution != nil {
+		copy.Execution = new(*original.Execution)
+	}
 
 	// Deep copy ResponsesOutputMessageContentText
 	if original.ResponsesOutputMessageContentText != nil {
@@ -2333,6 +2350,11 @@ func IsNovaModel(model string) bool {
 	return strings.Contains(model, "nova")
 }
 
+// IsAmazonErgoModel checks if the model is Amazon Ergo, with or without a region prefix.
+func IsAmazonErgoModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "amazon.ergo")
+}
+
 func IsNova2Model(model string) bool {
 	return strings.Contains(model, "nova-2") && (strings.Contains(model, "lite") || strings.Contains(model, "sonic"))
 }
@@ -2359,14 +2381,37 @@ func IsDeepSeekModel(model string) bool {
 // "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
 // positive quietly degrades a model that was fine.
 func IsMoonshotModel(model string) bool {
-	for _, segment := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool {
-		return r == '/' || r == '.' || r == ':'
-	}) {
-		if segment == "moonshotai" || strings.HasPrefix(segment, "kimi-") {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
 			return true
 		}
+		start = end
 	}
 	return false
+}
+
+// IsGPT63AstraModel reports whether the model is OpenAI's gpt-6.3-astra (dated snapshots and
+// provider-prefixed names included). It is the name-based fallback for the Responses features
+// that model introduced (flat input_audio, video_read, persistent reasoning) until the
+// datasheet row says otherwise.
+func IsGPT63AstraModel(model string) bool {
+	const needle = "gpt-6.3-astra"
+	if len(model) < len(needle) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(model), needle)
 }
 
 // IsGPT56Model reports whether the model belongs to the gpt-5.6 family, which is the

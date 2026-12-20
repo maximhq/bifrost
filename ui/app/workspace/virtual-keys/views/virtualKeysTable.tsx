@@ -156,13 +156,7 @@ function VKBudgetCell({ vk }: { vk: VirtualKey }) {
 	const { displayBudgets, isManagedByProfile, isOwnerGoverned, assignedUsers, managingProfiles } = useVirtualKeyUsage(vk);
 	const sharedNote = sharedBudgetNote(t, { isManagedByProfile, isOwnerGoverned, assignee: assignedUsers[0] });
 	if (managingProfiles.length > 1) {
-		return (
-			<ProfileBudgetSummary
-				summary={summarizeProfileBudgets(managingProfiles)}
-				calendarAligned={vk.calendar_aligned}
-				sharedNote={sharedNote}
-			/>
-		);
+		return <ProfileBudgetSummary summary={summarizeProfileBudgets(managingProfiles)} sharedNote={sharedNote} />;
 	}
 	return <BudgetDisplay budgets={displayBudgets} calendarAligned={vk.calendar_aligned} sharedNote={sharedNote} />;
 }

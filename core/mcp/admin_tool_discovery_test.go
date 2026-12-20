@@ -59,6 +59,20 @@ func (f *fakeAdminCredStore) AdminConnectionHeaders(_ context.Context, _ *schema
 	return f.headers, nil
 }
 
+func (f *fakeAdminCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, f.AdminConnectionHeaders, try)
+}
+
+// tryAdminOnce is TryAdminConnectionHeaders for a test store with one admin credential to offer.
+func tryAdminOnce(ctx context.Context, config *schemas.MCPClientConfig, resolve func(context.Context, *schemas.MCPClientConfig) (http.Header, error), try func(http.Header) (bool, error)) error {
+	headers, err := resolve(ctx, config)
+	if err != nil {
+		return err
+	}
+	_, err = try(headers)
+	return err
+}
+
 func (f *fakeAdminCredStore) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -362,6 +376,59 @@ func TestPerformAdminToolDiscovery_CredStoreError_Propagates(t *testing.T) {
 	require.Nil(t, tools)
 	require.True(t, errors.Is(err, credErr), "expected the credStore error to be wrapped (%%w), got: %v", err)
 	require.Contains(t, err.Error(), "failed to resolve admin credential")
+}
+
+// standInCredStore offers its bearers in turn while the one before was rejected, as the real store
+// does for a per_user_oauth client whose admin credential is dead.
+type standInCredStore struct {
+	fakeAdminCredStore
+	bearers []string
+}
+
+func (s *standInCredStore) TryAdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	var err error
+	for _, bearer := range s.bearers {
+		var rejected bool
+		if rejected, err = try(http.Header{"Authorization": []string{"Bearer " + bearer}}); err == nil || !rejected {
+			return err
+		}
+	}
+	return err
+}
+
+// TestPerformAdminToolDiscovery_RejectedStandInIsFollowedByTheNext: a 401 from the MCP server counts
+// as a rejection, so discovery moves on to the next sign-in and succeeds with it.
+func TestPerformAdminToolDiscovery_RejectedStandInIsFollowedByTheNext(t *testing.T) {
+	upstream, rec := buildAdminDiscoveryHTTPServer(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer revoked-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		upstream.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	config := &schemas.MCPClientConfig{
+		ID:               "client-standin",
+		Name:             "oauth-client",
+		AuthType:         schemas.MCPAuthTypePerUserOauth,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL),
+	}
+	m := &MCPManager{credStore: &standInCredStore{bearers: []string{"revoked-token", "good-token"}}, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
+	require.NoError(t, err)
+	require.Contains(t, tools, "oauth-client-echo")
+	for _, v := range rec.headerValues("Authorization") {
+		require.Equal(t, "Bearer good-token", v)
+	}
+
+	// With every sign-in rejected, the rejection is what discovery reports.
+	m.credStore = &standInCredStore{bearers: []string{"revoked-token", "revoked-token"}}
+	_, _, err = discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
+	require.Error(t, err)
+	require.True(t, isAuthFailureErrorText(err.Error()), "got: %v", err)
 }
 
 // discoveryParts unpacks a discovery result for assertions, nil-safe on error.

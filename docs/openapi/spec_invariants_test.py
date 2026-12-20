@@ -1378,6 +1378,48 @@ def test_access_programs_contract():
     assert not problems, "access_programs contract drift:\n    " + "\n    ".join(problems)
 
 
+def test_users_service_account_contract():
+    """Creating a user requires an email unless is_service_account is true, which refuses one; the
+    list filters by user_type, role_id, team_id and business_unit_id; a user carries is_service_account."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+
+    schemas = load(HERE / "schemas" / "management" / "users.yaml")
+    validator = jsonschema.Draft202012Validator(schemas["CreateUserRequest"])
+    cases = [
+        ("human with email", {"name": "Alice", "email": "alice@example.com"}, True),
+        ("human without email", {"name": "Alice"}, False),
+        ("explicit human without email", {"name": "Alice", "is_service_account": False}, False),
+        ("explicit human with email", {"name": "Alice", "email": "alice@example.com", "is_service_account": False}, True),
+        ("service account without email", {"name": "Bot", "is_service_account": True}, True),
+        ("service account with email", {"name": "Bot", "is_service_account": True, "email": "bot@example.com"}, False),
+        ("service account with a role", {"name": "Bot", "is_service_account": True, "role_id": 2}, True),
+        ("no name", {"email": "alice@example.com"}, False),
+    ]
+    problems = [
+        f"{name}: OpenAPI says {'valid' if validator.is_valid(body) else 'invalid'}, server says {'valid' if want else 'invalid'}"
+        for name, body, want in cases
+        if validator.is_valid(body) != want
+    ]
+    if schemas["UserObject"]["properties"].get("is_service_account", {}).get("type") != "boolean":
+        problems.append("UserObject.is_service_account is not a boolean property")
+
+    params = {p["name"]: p for p in load(PATHS_DIR / "users.yaml")["users"]["get"]["parameters"]}
+    for name in ("user_type", "role_id", "team_id", "business_unit_id"):
+        if params.get(name, {}).get("in") != "query":
+            problems.append(f"listUsers has no {name} query parameter")
+    user_type = params.get("user_type", {}).get("schema", {})
+    if user_type.get("enum") != ["all", "human", "service_account"] or user_type.get("default") != "all":
+        problems.append(f"listUsers user_type is {user_type}")
+    # role_id also takes the words none and all, so it cannot be an integer.
+    role_id = params.get("role_id", {}).get("schema", {})
+    if role_id.get("type") != "string" or role_id.get("default") != "all":
+        problems.append(f"listUsers role_id is {role_id}")
+    assert not problems, "users service account contract drift:\n    " + "\n    ".join(problems)
+
+
 check("legacy aliases are mounted and their successors documented", test_legacy_aliases_mount_legacy_fragments)
 check("secret-capable values accept bare strings (EnvVar oneOf)", test_secret_capable_values_accept_bare_strings)
 check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws_workload_identity_contract)
@@ -1405,5 +1447,6 @@ check("pricing patch OpenAI 12h cache-creation rates are non-negative numbers in
 check("clamped list endpoints document limit maximum 100 and default 25", test_clamped_list_endpoints_document_the_page_bounds)
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
+check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

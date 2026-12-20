@@ -138,6 +138,7 @@ var ignoreGoFields = map[string]string{
 	// (TestValidateConfigSchema_InjectedTools pins that).
 	"/properties/governance/properties/providers/items|injected_tools":        "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.injected_tools",
 	"/properties/governance/properties/providers/items|passthrough":           "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.passthrough",
+	"/properties/governance/properties/providers/items|on_client_disconnect":  "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.on_client_disconnect",
 	"/properties/governance/properties/providers/items|safeguards_classifier": "never read from governance.providers (the loader writes only budget_id and rate_limit_id); configured under providers.<name>.safeguards_classifier",
 
 	// Phrase suggestions are set per model router (model_routers[].suggestions);
@@ -260,6 +261,8 @@ var narrowedEnumPaths = map[string]struct {
 var wireRenamedEnumConsts = map[string]map[string]string{
 	// MCPServerTypeOnSlugInherit is "" in Go and storage, written as "inherit" (MCPServerTypeOnSlug.String).
 	"/properties/mcp/properties/client_configs/items/properties/server_type_on_slug": {"": "inherit"},
+	// MCPLastUserCredentialInherit is "" in Go and storage, written as "inherit" (MCPLastUserCredential.String).
+	"/properties/mcp/properties/client_configs/items/properties/last_user_credential": {"": "inherit"},
 }
 
 // opaqueLeafTypes are named Go types that have custom JSON marshalling and

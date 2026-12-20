@@ -346,7 +346,8 @@ func TestGeminiStreamedArgsResponses(t *testing.T) {
 		call := calls[order[0]]
 		assert.True(t, strings.HasPrefix(call.itemID, "fc_"), call.itemID)
 		assert.NotContains(t, call.itemID, thoughtSignatureSeparator, "the signature rides only on call_id")
-		assert.Equal(t, "0fcrVDvs"+geminiTestSignedSuffix, call.callID)
+		assert.Equal(t, "0fcrVDvs", call.callID)
+		assert.Contains(t, signedCallItems(geminiTerminalEvent(t, events).Response.Output), "reasoning:"+markedCallSignature("0fcrVDvs", []byte("signature")))
 		assert.Greater(t, call.argDeltas, 10)
 		assert.Equal(t, wantThoughtsThenCallArgs, call.deltas.String())
 		assert.Equal(t, 1, call.doneEvents)
@@ -371,11 +372,14 @@ func TestGeminiStreamedArgsResponses(t *testing.T) {
 	})
 
 	t.Run("parallel calls get their own items in order", func(t *testing.T) {
-		calls, order := geminiResponsesCalls(t, replayGeminiResponsesStream(t, geminiStreamedArgsParallelCalls, ""))
+		events := replayGeminiResponsesStream(t, geminiStreamedArgsParallelCalls, "")
+		calls, order := geminiResponsesCalls(t, events)
 		require.Len(t, order, 2)
 		assert.Less(t, order[0], order[1])
 		assert.NotEqual(t, calls[order[0]].itemID, calls[order[1]].itemID)
-		assert.Equal(t, "YERkipbh"+geminiTestSignedSuffix, calls[order[0]].callID)
+		assert.Equal(t, "YERkipbh", calls[order[0]].callID)
+		assert.Equal(t, []string{"reasoning:" + markedCallSignature("YERkipbh", []byte("signature")), "function_call:YERkipbh", "function_call:8iqlKFVR"},
+			signedCallItems(geminiTerminalEvent(t, events).Response.Output))
 		assert.Equal(t, "8iqlKFVR", calls[order[1]].callID)
 		assert.Equal(t, 1, calls[order[0]].doneEvents)
 		assert.Equal(t, 1, calls[order[1]].doneEvents)

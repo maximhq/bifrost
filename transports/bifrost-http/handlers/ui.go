@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"io/fs"
 	"mime"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +18,13 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-const uiDevServerAddr = "localhost:3000"
+// uiDevServerAddr is the Vite dev server address; a BIFROST_UI_PORT outside 1-65535 falls back to 3000, as in vite.config.mts.
+func uiDevServerAddr() string {
+	if port, err := strconv.ParseUint(strings.TrimSpace(os.Getenv("BIFROST_UI_PORT")), 10, 16); err == nil && port != 0 {
+		return "localhost:" + strconv.FormatUint(port, 10)
+	}
+	return "localhost:3000"
+}
 
 // ShellRewriter may rewrite the pre-hydration HTML shell before it is served.
 //
@@ -35,6 +43,8 @@ type UIHandler struct {
 	// uiDevClient proxies dashboard requests to the local Vite dev server.
 	// It is only set when dev mode is enabled (see NewUIHandler); nil otherwise.
 	uiDevClient *fasthttp.HostClient
+	// uiDevAddr is the host:port uiDevClient dials.
+	uiDevAddr string
 	// shellRewriter rewrites the pre-hydration shell. nil disables the rewrite
 	// entirely, which is the OSS path.
 	shellRewriter ShellRewriter
@@ -57,8 +67,9 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 	// guard against the local Vite server hanging dashboard requests if it is
 	// unresponsive, falling back to the embedded UI instead.
 	if IsDevMode() {
+		h.uiDevAddr = uiDevServerAddr()
 		h.uiDevClient = &fasthttp.HostClient{
-			Addr:         uiDevServerAddr,
+			Addr:         h.uiDevAddr,
 			ReadTimeout:  5 * time.Second,
 			WriteTimeout: 5 * time.Second,
 		}
@@ -274,8 +285,8 @@ func (h *UIHandler) serveDevDashboard(ctx *fasthttp.RequestCtx) bool {
 	var resp fasthttp.Response
 	ctx.Request.CopyTo(&req)
 	req.URI().SetScheme("http")
-	req.URI().SetHost(uiDevServerAddr)
-	req.Header.SetHost(uiDevServerAddr)
+	req.URI().SetHost(h.uiDevAddr)
+	req.Header.SetHost(h.uiDevAddr)
 
 	if err := h.uiDevClient.Do(&req, &resp); err != nil {
 		// Dev server unreachable (e.g. Vite not running); fall back to the

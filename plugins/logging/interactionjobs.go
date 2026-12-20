@@ -23,11 +23,20 @@ const interactionFirstPoll = time.Minute
 //
 // Callers check ProviderJob first, so a request that reports no run pays only that nil check.
 func (p *LoggerPlugin) handleInteractionJob(ctx *schemas.BifrostContext, entry *logstore.Log, result *schemas.BifrostResponse) {
-	if entry == nil || p.batchStore == nil {
+	if entry == nil {
 		return
 	}
 	run, servedModel := interactionJobOf(result)
-	if run == nil || run.ID == "" {
+	if run == nil {
+		return
+	}
+	// Governance charges no tokens for a read of a stored run, which repeats the usage its settlement
+	// charged once, so the usage sync must not count the tokens this row carries.
+	switch schemas.RequestType(entry.Object) {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesCancelRequest, schemas.ResponsesRetrieveStreamRequest:
+		entry.GovernanceSkipTokens = true
+	}
+	if p.batchStore == nil || run.ID == "" {
 		return
 	}
 	stored, ok := p.recordInteractionJob(entry, run)
@@ -129,7 +138,7 @@ func (p *LoggerPlugin) recordInteractionJob(entry *logstore.Log, run *schemas.Bi
 			sourceLogID := entry.ID
 			job.SourceLogID = &sourceLogID
 		}
-		if params, err := jobaccounting.MarshalInteractionParams(jobaccounting.InteractionJobParams{APIVersion: run.APIVersion}); err == nil {
+		if params, err := jobaccounting.MarshalInteractionParams(jobaccounting.InteractionJobParams{APIVersion: run.APIVersion, ToolContext: run.ToolContext}); err == nil {
 			job.Params = params
 		}
 	}

@@ -570,6 +570,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 
 	// Tag the session context with transport type for downstream logging/metadata.
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRealtimeTransport, "websocket")
+	// The session dials its upstream from rtProvider, and every turn context copies this one.
+	recordUpstreamProcessingRegion(bifrostCtx, rtProvider)
 
 	var translator schemas.RealtimeTranslator
 	if clientConn.native == nil {

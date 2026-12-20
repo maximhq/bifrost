@@ -173,6 +173,13 @@ async function readLog(requestID) {
 	});
 }
 
+// searchFinds reports whether the logs list, searched for marker the way the dashboard's search box
+// does (content_search, which reads the row's content_summary), lists requestID.
+async function searchFinds(requestID, marker) {
+	const res = await mustRequest("GET", `/api/logs?content_search=${encodeURIComponent(marker)}&limit=100`);
+	return (res.json?.logs ?? []).some((log) => log.id === requestID);
+}
+
 // readRelayLog finds the relay row by request id, then reads it by id so a hybrid store hydrates it.
 async function readRelayLog(requestID) {
 	const listed = await poll(`relay log ${requestID}`, 30000, async () => {
@@ -226,6 +233,11 @@ async function runGroup(group, keys, logsDb) {
 		}
 		if (log.content_hidden !== !want) {
 			failures.push(`content_hidden=${JSON.stringify(log.content_hidden)}, want ${!want}`);
+		}
+		// Content search must find a stored request by its prompt, and must not find a dropped one.
+		const found = await searchFinds(requestID, promptMarker);
+		if (found !== want) {
+			failures.push(`content search ${found ? "found" : "missed"} the request, want ${want ? "found" : "missed"}`);
 		}
 		const rawRow = await poll(`raw log row ${requestID}`, 30000, () => logsDb.read("logs", "id", requestID));
 		failures.push(...logRowFailures(rawRow, promptMarker, want));

@@ -1542,7 +1542,9 @@ func extractResponsesOutputMessages(resp *schemas.BifrostResponsesResponse) []Re
 			})
 
 		case schemas.ResponsesMessageTypeFileSearchCall,
-			schemas.ResponsesMessageTypeImageGenerationCall:
+			schemas.ResponsesMessageTypeImageGenerationCall,
+			schemas.ResponsesMessageTypeVideoReadCall,
+			schemas.ResponsesMessageTypeVideoMetadataCall:
 			result = append(result, ResponsesMessageSummary{
 				Role:    "assistant",
 				Content: responsesItemTag(&msg, msgType),
@@ -1694,11 +1696,22 @@ func extractResponsesInputMessages(messages []schemas.ResponsesMessage) []Respon
 			})
 
 		case schemas.ResponsesMessageTypeFileSearchCall,
-			schemas.ResponsesMessageTypeImageGenerationCall:
+			schemas.ResponsesMessageTypeImageGenerationCall,
+			schemas.ResponsesMessageTypeVideoReadCall,
+			schemas.ResponsesMessageTypeVideoMetadataCall:
 			result = append(result, ResponsesMessageSummary{
 				Role:    "assistant",
 				Content: responsesItemTag(&msg, msgType),
 			})
+
+		case schemas.ResponsesMessageTypeVideoReadCallOutput,
+			schemas.ResponsesMessageTypeVideoMetadataCallOutput:
+			// Tagged, never expanded: a client-run video_read output carries every sampled frame.
+			summary := ResponsesMessageSummary{Role: "tool", Content: responsesItemTag(&msg, msgType)}
+			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
+				summary.ToolCallID = *msg.ResponsesToolMessage.CallID
+			}
+			result = append(result, summary)
 
 		case schemas.ResponsesMessageTypeLocalShellCallOutput,
 			schemas.ResponsesMessageTypeShellCallOutput,

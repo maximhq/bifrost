@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -316,6 +318,215 @@ func TestOAuthCallback_KeepsTheDefaultPageForAnUnknownOrigin(t *testing.T) {
 			location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&code=code-1", cookie)
 
 			assert.Equal(t, tc.want, location)
+		})
+	}
+}
+
+// setFlowReturnURL records returnURL on the flow under state, as an initiation that carried it does.
+func setFlowReturnURL(t *testing.T, store configstore.ConfigStore, state, returnURL string) {
+	t.Helper()
+	flow, err := store.GetOauthUserSessionByState(context.Background(), state)
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	flow.ReturnURL = returnURL
+	require.NoError(t, store.UpdateOauthUserSession(context.Background(), flow))
+}
+
+// callOAuthCallbackLocation runs the callback with query and returns the whole Location, and whether
+// it was marked as leaving Bifrost, which keeps the base path off it.
+func callOAuthCallbackLocation(t *testing.T, h *OAuthHandler, query string) (string, bool) {
+	t.Helper()
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodGet)
+	req.SetRequestURI("/api/oauth/callback?" + query)
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	h.handleOAuthCallback(&ctx)
+	require.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	external, _ := ctx.UserValue(locationExternalKey).(bool)
+	return string(ctx.Response.Header.Peek(fasthttp.HeaderLocation)), external
+}
+
+// A flow whose caller named a return_url sends the browser there with the outcome appended, in
+// place of the Bifrost page, for per-user and admin flows alike.
+func TestOAuthCallback_RedirectsToTheFlowsReturnURL(t *testing.T) {
+	const returnURL = "https://app.example.com/mcp/done?tenant=acme"
+	const code = "state=state-1&code=code-1"
+	allow := func(cfg *lib.Config) {
+		cfg.ClientConfig.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+	}
+
+	t.Run("per-user sign-in succeeds", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		allow(cfg)
+		setFlowReturnURL(t, store, "state-1", returnURL)
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "https://app.example.com/mcp/done?status=success&tenant=acme", location)
+		assert.True(t, external, "the base path must not be added to the caller's own page")
+	})
+
+	t.Run("a dashboard path needs no allowlist entry and gets the base path", func(t *testing.T) {
+		lib.SetBasePath("/bifrost")
+		t.Cleanup(func() { lib.SetBasePath("") })
+		cfg, store, _ := newOAuthSignIn(t, false)
+		setFlowReturnURL(t, store, "state-1", "/workspace/home?tab=access&mcp_client_id=client-notes")
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "http:///bifrost/workspace/home?mcp_client_id=client-notes&status=success&tab=access", location)
+		assert.False(t, external, "a dashboard page is not a third party")
+	})
+
+	t.Run("a dashboard path carries a failure", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		setFlowReturnURL(t, store, "state-1", "/workspace/home?tab=access")
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied")
+
+		assert.Equal(t, "http:///workspace/home?error="+url.QueryEscape("Authentication was denied or failed. Please try again.")+"&status=failed&tab=access", location)
+		assert.False(t, external)
+	})
+
+	t.Run("a stored path that is no dashboard page keeps the Bifrost page", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		setFlowReturnURL(t, store, "state-1", "/api/session/logout")
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "http:///workspace/mcp-sessions/auth-success", location)
+	})
+
+	t.Run("return_url wins over a dashboard origin", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		allow(cfg)
+		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
+		setFlowReturnURL(t, store, "state-1", returnURL)
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "https://app.example.com/mcp/done?status=success&tenant=acme", location)
+	})
+
+	t.Run("tools could not be loaded", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, true)
+		allow(cfg)
+		setFlowReturnURL(t, store, "state-1", returnURL)
+		manager := &signInMCPManager{verifyErr: errors.New("upstream unavailable")}
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), code)
+
+		assert.Equal(t, "https://app.example.com/mcp/done?client=notes&status=success&tenant=acme&tools=pending", location)
+	})
+
+	t.Run("denied at the provider", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		allow(cfg)
+		setFlowReturnURL(t, store, "state-1", returnURL)
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied&error_description=secret-upstream-detail")
+
+		assert.Equal(t, "https://app.example.com/mcp/done?error="+url.QueryEscape("Authentication was denied or failed. Please try again.")+"&status=failed&tenant=acme", location)
+		assert.True(t, external)
+	})
+
+	t.Run("a status the caller put in return_url is replaced", func(t *testing.T) {
+		cfg, store, _ := newOAuthSignIn(t, false)
+		allow(cfg)
+		setFlowReturnURL(t, store, "state-1", "https://app.example.com/done?status=success&error=x")
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied")
+
+		assert.Equal(t, "https://app.example.com/done?error="+url.QueryEscape("Authentication was denied or failed. Please try again.")+"&status=failed", location)
+	})
+
+	t.Run("per-user token exchange fails", func(t *testing.T) {
+		// Completing a flow deletes its row when the exchange fails, so the return URL is read before.
+		cfg, store := newSignInConfig(t)
+		allow(cfg)
+		require.NoError(t, store.CreateOauthConfig(context.Background(), &tables.TableOauthConfig{
+			ID: "oauth-notes", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "http://127.0.0.1:1/token",
+			AuthorizeURL: "https://idp.example/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+		}))
+		createUserOAuthFlow(t, store, "client-notes", "alice", "state-1")
+		setFlowReturnURL(t, store, "state-1", returnURL)
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code)
+
+		assert.Equal(t, "https://app.example.com/mcp/done?error="+url.QueryEscape("OAuth authentication failed. Please try again.")+"&status=failed&tenant=acme", location)
+	})
+
+	// An admin flow is what client creation, initiate-verification, reauthorize and reregister start.
+	adminFlow := func(t *testing.T, tokenURL string) (*lib.Config, configstore.ConfigStore) {
+		cfg, store := newSignInConfig(t)
+		allow(cfg)
+		require.NoError(t, store.CreateOauthConfig(context.Background(), &tables.TableOauthConfig{
+			ID: "cfg-admin", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: tokenURL,
+			AuthorizeURL: "https://idp.example/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "pending",
+		}))
+		require.NoError(t, store.CreateOauthUserSession(context.Background(), &tables.TableMCPOauthFlow{
+			ID: "flow-admin", OauthConfigID: "cfg-admin", State: "state-1", CodeVerifier: "verifier",
+			RedirectURI: "http://localhost/api/oauth/callback", FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+			ReturnURL: returnURL,
+		}))
+		return cfg, store
+	}
+
+	t.Run("admin sign-in succeeds", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"admin-token","token_type":"Bearer","expires_in":3600}`))
+		}))
+		t.Cleanup(upstream.Close)
+		require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist([]string{"127.0.0.1"}))
+		t.Cleanup(func() { require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist(nil)) })
+		cfg, _ := adminFlow(t, upstream.URL+"/token")
+
+		location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, nil), code)
+
+		assert.Equal(t, "https://app.example.com/mcp/done?status=success&tenant=acme", location)
+		assert.True(t, external)
+	})
+
+	t.Run("admin token exchange fails", func(t *testing.T) {
+		cfg, _ := adminFlow(t, "http://127.0.0.1:1/token")
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, nil), code)
+
+		assert.Equal(t, "https://app.example.com/mcp/done?error="+url.QueryEscape("OAuth authentication failed.")+"&status=failed&tenant=acme", location)
+	})
+
+	t.Run("admin sign-in denied at the provider", func(t *testing.T) {
+		cfg, _ := adminFlow(t, "http://127.0.0.1:1/token")
+
+		location, _ := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, nil), "state=state-1&error=access_denied")
+
+		assert.Equal(t, "https://app.example.com/mcp/done?error="+url.QueryEscape("Authentication was denied or failed. Please try again.")+"&status=failed&tenant=acme", location)
+	})
+}
+
+// A return_url whose origin is no longer on the allowlist when the callback arrives is not
+// redirected to: the flow keeps its Bifrost page.
+func TestOAuthCallback_IgnoresAReturnURLNoLongerAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allowlist []string
+	}{
+		{"allowlist emptied", nil},
+		{"another origin listed", []string{"https://other.example.com"}},
+		{"same host on another port", []string{"https://app.example.com:8443"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, store, _ := newOAuthSignIn(t, false)
+			cfg.ClientConfig.MCPOAuthReturnURLAllowlist = tc.allowlist
+			setFlowReturnURL(t, store, "state-1", "https://app.example.com/mcp/done")
+
+			location, external := callOAuthCallbackLocation(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&code=code-1")
+
+			// The test request has no Host, so fasthttp resolves the path against an empty one.
+			assert.Equal(t, "http:///workspace/mcp-sessions/auth-success", location)
+			assert.False(t, external)
 		})
 	}
 }

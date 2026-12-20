@@ -171,6 +171,19 @@ func ResolveHarnessSessionID(headers map[string]string) string {
 	return ""
 }
 
+// ParseSessionTTL parses an x-bf-session-ttl value: a Go duration string, or a positive
+// integer number of seconds. It returns 0 for anything else.
+func ParseSessionTTL(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if ttl, err := time.ParseDuration(value); err == nil {
+		return ttl
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
 // ResolveSessionIDFromHeaders returns the session ID for a request from a
 // lowercased header map. An explicit x-bf-session-id decides the outcome
 // whenever the caller sends one: if it is valid it wins, and if it is oversized
@@ -312,6 +325,21 @@ func ClientForwardedIP(ctx *fasthttp.RequestCtx) string {
 	return strings.TrimSpace(string(ctx.Request.Header.Peek("X-Real-IP")))
 }
 
+// matchMCPHeaderAllowlist reports how the MCP clients' combined allowed_extra_headers covers
+// header: named when an entry other than "*" matches it, allowed when any entry does.
+func matchMCPHeaderAllowlist(allowlist schemas.WhiteList, header string) (named, allowed bool) {
+	for _, entry := range allowlist {
+		if entry == "*" {
+			allowed = true
+			continue
+		}
+		if schemas.MatchEntry(entry, header) {
+			return true, true
+		}
+	}
+	return false, allowed
+}
+
 func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*schemas.BifrostContext, context.CancelFunc) {
 	// "transport-context" overhead phase: building the request-scoped BifrostContext —
 	// child-context alloc, request-id resolution, and the full request-header iteration
@@ -351,7 +379,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			// path, so the client socket is watched here too; the branch above, where a
 			// cancel func already exists, means a watcher is already running.
 			bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(existing)
-			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 		}
@@ -371,7 +399,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(parent)
 		// Cancel the request when the client closes its socket while the handler
 		// is still waiting on core; fasthttp offers no per-request Done (#7035).
-		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 	}
@@ -642,16 +670,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
 		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
+			if ttlDuration := ParseSessionTTL(string(value)); ttlDuration > 0 {
 				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
 			}
 			return true
@@ -701,6 +720,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
+		mcpNamed, mcpAllowed := matchMCPHeaderAllowlist(mcpHeaderCombinedAllowlist, keyStr)
+		// A header an MCP client names always goes to MCP servers, and to providers
+		// only when the global allowlist names it too and the global filter passes it.
+		if mcpNamed {
+			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+			if !matcher.NamesAllow(keyStr) {
+				return true
+			}
+		}
 		// Direct header forwarding: when allowlist is configured, any header explicitly
 		// in the allowlist can be forwarded directly without the x-bf-eh- prefix.
 		// This enables forwarding arbitrary headers like "anthropic-beta" directly.
@@ -724,11 +752,14 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 					logger.Debug("forwarding header via allowlist: %s", keyStr)
 				}
 				extraHeaders[keyStr] = append(extraHeaders[keyStr], string(value))
+				if mcpAllowed && !mcpNamed {
+					mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+				}
 				return true
 			}
 		}
 		// Handle MCP extra headers
-		if mcpHeaderCombinedAllowlist.IsAllowed(keyStr) {
+		if mcpAllowed {
 			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
 			return true
 		}

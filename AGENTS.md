@@ -407,6 +407,8 @@ type CompletionHandler struct {
 
 **Route registration:** Each handler implements `RegisterRoutes(router, middlewares...)` — routes get middleware chains applied per-route via `lib.ChainMiddlewares()`.
 
+**Audit event names:** A handler that changes state calls `lib.RecordAuditChange` with a `<resource>.<verb>` name (reuse the resource name the entity's other events use) right after the write commits. A route that records nothing is named from its URL and HTTP method by the audit layer, which only reads right for plain `/api/<resource>/{id}` CRUD; a POST that only reads, such as a preview, test, fetch or a protocol endpoint like `/v1/mcp`, would otherwise show up as a `.created` event. Enterprise `AGENTS.md` ("Audit event names") has the checklist.
+
 **SDK integration layers** (`transports/bifrost-http/integrations/`) provide request/response converters between provider-native SDK formats and Bifrost's internal format. This enables drop-in replacement of OpenAI SDK, Anthropic SDK, AWS Bedrock SDK, Google GenAI SDK, LangChain, and LiteLLM.
 
 ---
@@ -566,6 +568,10 @@ Rules that follow from the implementation:
 - **A redirect to a third party is marked external** with `markLocationExternal(ctx)` so `prefixLocation` leaves it alone. Otherwise, on a prefixed request, `prefixLocation` re-prefixes a root-relative `Location` and an absolute one whose authority is the request host; protocol-relative (`//host/...`) and other-host URLs are left as they are.
 
 Tests to extend, never duplicate: Go sets the prefix with `lib.SetBasePath("/bifrost")` plus `t.Cleanup(func() { lib.SetBasePath("") })` (`lib/basepath_test.go`, `handlers/middlewares_test.go`, `handlers/mcp_test.go`); UI vitest stubs `window.__BIFROST_BASE_PATH__` (`ui/lib/utils/basePath.test.ts`, `port.test.ts`); E2E has its own worker started with `--base-path` under `tests/e2e/features/base-path/`, where every self URL the dashboard shows is asserted against `basePathOf(testInfo)`. A new self URL ships with a case in each layer it touches.
+
+### 21. Every Logs Table Has an `inc_number` Column and Index
+
+Every `framework/logstore` table that holds log rows (`logs`, `mcp_tool_logs`, `agent_logs`, `relay_logs`, any new `*_logs`) needs a nullable `inc_number` column fed by its own `<table>_inc_number_seq` sequence, and a btree index on it in `performanceIndexes`, both added when the table is created. Use `incNumberStep`: one migration step per table, so each table's lock is held briefly. The usage sync reads rows by `inc_number` ranges, and without the index each range read scans the whole table.
 
 ---
 

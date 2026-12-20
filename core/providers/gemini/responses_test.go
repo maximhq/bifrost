@@ -1801,11 +1801,10 @@ func geminiSignedFunctionCallFixture(sig []byte, argsLen int) (*GenerateContentR
 
 // Gemini returns each functionCall whole, so the Responses stream carries its arguments in a
 // single function_call_arguments.delta. Every event of the item names it by an fc_ item id;
-// the thought signature rides only on call_id, so the size of each event does not grow with
-// the signature, and replaying the call_id still hands Gemini the signature.
+// the thought signature rides only in the reasoning item ahead of the call, so the size of each
+// call event does not grow with the signature, and replaying the items hands Gemini the signature.
 func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T) {
 	sig := bytes.Repeat([]byte{0xA5}, 45*1024)
-	signedCallID := "call_a" + thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString(sig)
 	resp, wantArgs := geminiSignedFunctionCallFixture(sig, 40*1024)
 	state := &GeminiResponsesStreamState{}
 	state.flush()
@@ -1815,7 +1814,7 @@ func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T
 	itemIDs := map[int]string{}
 	var order []int
 	deltas := map[int][]string{}
-	var doneItems []*schemas.ResponsesMessage
+	var doneItems, replayItems []*schemas.ResponsesMessage
 	var deltaBytes int
 	for _, ev := range events {
 		if ev.OutputIndex == nil {
@@ -1837,6 +1836,9 @@ func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T
 			require.NoError(t, err)
 			deltaBytes += len(wire)
 		case schemas.ResponsesStreamResponseTypeOutputItemDone:
+			if ev.Item != nil {
+				replayItems = append(replayItems, ev.Item)
+			}
 			if ev.Item != nil && ev.Item.Type != nil && *ev.Item.Type == schemas.ResponsesMessageTypeFunctionCall {
 				doneItems = append(doneItems, ev.Item)
 			}
@@ -1857,7 +1859,7 @@ func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T
 	assert.Less(t, deltaBytes, 2*len(wantArgs[0]), "delta events total %d bytes for %d bytes of arguments", deltaBytes, len(wantArgs[0]))
 
 	require.Len(t, doneItems, 2)
-	for i, wantCallID := range []string{signedCallID, "call_b"} {
+	for i, wantCallID := range []string{"call_a", "call_b"} {
 		tm := doneItems[i].ResponsesToolMessage
 		require.NotNil(t, tm)
 		require.NotNil(t, tm.CallID)
@@ -1868,8 +1870,8 @@ func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T
 	}
 
 	// Replaying the streamed items sends the signature back on its functionCall part.
-	input := make([]schemas.ResponsesMessage, 0, len(doneItems))
-	for _, item := range doneItems {
+	input := make([]schemas.ResponsesMessage, 0, len(replayItems))
+	for _, item := range replayItems {
 		input = append(input, *item)
 	}
 	out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3-flash-preview", Input: input})
@@ -3152,6 +3154,33 @@ func TestAnthropicThinkingBudgetReachesGemini4AsLevel(t *testing.T) {
 	assert.Equal(t, "medium", *got.ThinkingLevel)
 }
 
+// The /anthropic ingress routed to Gemini with Pi's per-message effort: the top level pinned to
+// "low", the active level in a trailing effort-only system message. Gemini has no per-message
+// form, so the level in effect sets thinkingLevel and the empty system message is not sent.
+func TestAnthropicPerMessageEffortReachesGeminiAsLevel(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	low := "low"
+	req := &anthropic.AnthropicMessageRequest{
+		Model:        "gemini/gemini-4-argon",
+		MaxTokens:    16000,
+		Thinking:     &anthropic.AnthropicThinking{Type: "adaptive"},
+		OutputConfig: &anthropic.AnthropicOutputConfig{Effort: &low},
+		Messages: []anthropic.AnthropicMessage{
+			{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")}},
+			{Role: anthropic.AnthropicMessageRoleSystem, Content: anthropic.AnthropicContent{ContentBlocks: []anthropic.AnthropicContentBlock{}}, OutputConfig: &anthropic.AnthropicMessageOutputConfig{Effort: schemas.Ptr("high")}},
+		},
+	}
+	normalized := req.ToBifrostResponsesRequest(ctx)
+	out, err := ToGeminiResponsesRequest(ctx, normalized)
+	require.NoError(t, err)
+	got := out.GenerationConfig.ThinkingConfig
+	require.NotNil(t, got)
+	require.NotNil(t, got.ThinkingLevel)
+	assert.Equal(t, "high", *got.ThinkingLevel)
+	assert.Nil(t, out.SystemInstruction, "the effort-only message must not become a system instruction")
+	assert.Len(t, out.Contents, 1)
+}
+
 // TestExtractFunctionResponseOutput_KeepsSiblingFields pins which functionResponse.response
 // shapes are unwrapped. Only the documented {"output": X} envelope is unwrapped; any sibling
 // field (stderr, ok, budget, error, ...) means the whole object is the tool result, so it must
@@ -4082,4 +4111,109 @@ func BenchmarkConvertGeminiContentsToResponsesMessages_SignedFunctionCalls(b *te
 	for b.Loop() {
 		convertGeminiContentsToResponsesMessages(contents)
 	}
+}
+
+func TestMalformedOutputFailsResponsesStream(t *testing.T) {
+	t.Run("BeforeAnyOutputReturnsError", func(t *testing.T) {
+		var response GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(malformedResponseBody), &response))
+
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		events, err := response.ToBifrostResponsesStream(0, state)
+		require.NotNil(t, err)
+		assert.Empty(t, events)
+		assert.Equal(t, 502, *err.StatusCode)
+	})
+
+	// The retry loop commits a stream on its first successful chunk. A first chunk
+	// carrying only metadata must not emit response.created / response.in_progress on
+	// its own, or the malformed chunk after it could not be retried.
+	t.Run("AfterLifecycleOnlyChunkReturnsError", func(t *testing.T) {
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		var first GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model"}}],"modelVersion":"gemini-3.1-pro-preview","responseId":"HzkEa9eBCNyRvfIPuK6LKA"}`,
+		), &first))
+		events, err := first.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		assert.Empty(t, events, "lifecycle events alone must not commit the stream")
+
+		var last GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(malformedResponseBody), &last))
+		events, err = last.ToBifrostResponsesStream(0, state)
+		require.NotNil(t, err)
+		assert.Empty(t, events)
+		assert.Equal(t, 502, *err.StatusCode)
+	})
+
+	t.Run("LifecycleEventsLeadFirstOutputChunk", func(t *testing.T) {
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		var first GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model"}}],"modelVersion":"gemini-3.1-pro-preview"}`,
+		), &first))
+		events, err := first.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		require.Empty(t, events)
+
+		var second GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model","parts":[{"text":"Checking the weather"}]}}],"modelVersion":"gemini-3.1-pro-preview"}`,
+		), &second))
+		events, err = second.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		require.GreaterOrEqual(t, len(events), 3)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeCreated, events[0].Type)
+		assert.Equal(t, 0, events[0].SequenceNumber)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeInProgress, events[1].Type)
+		assert.Equal(t, 1, events[1].SequenceNumber)
+	})
+
+	t.Run("AfterOutputClosesNormally", func(t *testing.T) {
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		var first GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model","parts":[{"text":"Checking the weather"}]}}],"modelVersion":"gemini-3.1-pro-preview"}`,
+		), &first))
+		events, err := first.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		require.NotEmpty(t, events)
+
+		var last GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(malformedResponseBody), &last))
+		events, err = last.ToBifrostResponsesStream(len(events), state)
+		assert.Nil(t, err, "text already reached the client, so the stream must close rather than fail")
+		assert.NotEmpty(t, events)
+	})
+}
+
+// TestConvertContentBlockToGeminiPart_FlatInputAudio pins that the flat audio_url input_audio
+// shape reaches Gemini as inline data, the same way the nested object does.
+func TestConvertContentBlockToGeminiPart_FlatInputAudio(t *testing.T) {
+	part, err := convertContentBlockToGeminiPart(schemas.ResponsesMessageContentBlock{
+		Type:     schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL: schemas.Ptr("data:audio/wav;base64,UklGRg=="),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, part)
+	require.NotNil(t, part.InlineData)
+	assert.Equal(t, "audio/wav", part.InlineData.MIMEType)
+	assert.Equal(t, "UklGRg==", part.InlineData.Data)
+
+	// Raw PCM has no rate in a Gemini blob, so it gets no part, as a file_id-only block does.
+	part, err = convertContentBlockToGeminiPart(schemas.ResponsesMessageContentBlock{
+		Type:        schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL:    schemas.Ptr("data:audio/pcm;base64,AAAA"),
+		AudioFormat: &schemas.ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: schemas.Ptr(24000)},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, part, "raw pcm must not reach Gemini as inline audio without its sample rate")
 }

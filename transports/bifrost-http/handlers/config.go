@@ -375,6 +375,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_client_metadata_url %v", err))
 		return
 	}
+	if err := lib.ValidateMCPOAuthReturnURLAllowlist(payload.ClientConfig.MCPOAuthReturnURLAllowlist); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_return_url_allowlist: %v", err))
+		return
+	}
 	payload.ClientConfig.MCPOAuthClientName = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientName)
 	payload.ClientConfig.MCPOAuthClientURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientURI)
 	payload.ClientConfig.MCPOAuthLogoURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthLogoURI)
@@ -812,6 +816,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	// It decides where a browser lands after an MCP sign-in, so only an authenticated admin may change it.
+	if _, sent := clientConfigFields["mcp_oauth_return_url_allowlist"]; sent && isAuthBypassed(ctx) &&
+		!slices.Equal(payload.ClientConfig.MCPOAuthReturnURLAllowlist, currentConfig.MCPOAuthReturnURLAllowlist) {
+		SendError(ctx, fasthttp.StatusForbidden, "changing mcp_oauth_return_url_allowlist requires an authenticated admin session; enable dashboard authentication first")
+		return
+	}
+
 	// Omitted keeps the stored tokenizer families. Validated here, before any live
 	// mutation below, so a rejected name never leaves the runtime changed.
 	_, tokenizersSent := clientConfigFields["usage_estimation_tokenizers"]
@@ -902,12 +913,17 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	// Omitted keeps the current list; [] clears it, which refuses every return_url.
+	if _, present := clientConfigFields["mcp_oauth_return_url_allowlist"]; present {
+		updatedConfig.MCPOAuthReturnURLAllowlist = slices.Clone(payload.ClientConfig.MCPOAuthReturnURLAllowlist)
+	}
 	// 0 means the built-in default, so compare against the current value
 	// instead of the > 0 guard used by other numeric fields.
 	if payload.ClientConfig.MCPToolSyncInterval != currentConfig.MCPToolSyncInterval {
 		updatedConfig.MCPToolSyncInterval = payload.ClientConfig.MCPToolSyncInterval
 	}
 	updatedConfig.MCPEnableTempTokenAuth = payload.ClientConfig.MCPEnableTempTokenAuth
+	updatedConfig.MCPLastUserCredential = payload.ClientConfig.MCPLastUserCredential
 	if allowlistChanged {
 		updatedConfig.MCPOAuthPrivateAllowlist = payload.ClientConfig.MCPOAuthPrivateAllowlist
 	}
@@ -1021,8 +1037,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AsyncJobResultTTL = payload.ClientConfig.AsyncJobResultTTL
 	}
 
-	// Handle RequiredHeaders changes (no restart needed - governance plugin reads via pointer)
-	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	// RequiredHeaders changes only when sent, so a save from another settings page keeps the
+	// header gate; null or [] clears it. No restart needed: the governance plugin reads it via pointer.
+	if _, present := clientConfigFields["required_headers"]; present {
+		updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	}
 
 	// Handle LoggingHeaders changes (no restart needed - logging plugin reads via pointer)
 	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders

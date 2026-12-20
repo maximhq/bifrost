@@ -483,6 +483,7 @@
 		"hideFilters": "Masquer les filtres",
 		"reset": "Réinitialiser",
 		"noResults": "Aucun résultat",
+		"unassigned": "Non attribué",
 		"search": "Rechercher…",
 		"useValue": "Utiliser <medium0>« {{value}} »</medium0>",
 		"status": "Statut",

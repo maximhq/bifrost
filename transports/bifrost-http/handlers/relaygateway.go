@@ -24,9 +24,29 @@ var relayDroppedHeaders = map[string]struct{}{
 	"trailer": {}, "upgrade": {}, "proxy-connection": {}, "proxy-authenticate": {}, "content-length": {},
 }
 
+// relayBaselineHeaders describe the request or its body, so they reach the upstream whatever
+// header_filter_config allows or denies; dropping one would break the call rather than narrow it.
+var relayBaselineHeaders = map[string]struct{}{
+	"content-type": {}, "content-encoding": {}, "accept": {}, "accept-language": {}, "user-agent": {},
+	"cache-control": {}, "if-match": {}, "if-none-match": {}, "range": {}, "x-amz-target": {},
+}
+
+// relayHeaderAllowed applies the global header filter to a caller's direct header (name already
+// lower-cased); a nil matcher allows everything and baseline headers always pass.
+func relayHeaderAllowed(matcher *lib.HeaderMatcher, name string) bool {
+	// No filter configured: skip the baseline lookup so unfiltered requests pay only this check.
+	if matcher == nil {
+		return true
+	}
+	if _, baseline := relayBaselineHeaders[name]; baseline {
+		return true
+	}
+	return matcher.ShouldAllow(name)
+}
+
 // RelayGatewayHandler serves the relay data plane, /relay/{endpoint}/{path}, for every configured
 // relay, beside the management API in RelaysHandler the way the Agent Gateway serves both. It authenticates the caller like any inference route, strips the caller's credentials,
-// and hands the call to the manager, which runs the Relays hooks (governance and
+// filters the rest through the global header_filter_config, and hands the call to the manager, which runs the Relays hooks (governance and
 // logging) around the relay.
 type RelayGatewayHandler struct {
 	manager      *relay.Manager
@@ -97,6 +117,7 @@ func (r *RelayGatewayHandler) handle(ctx *fasthttp.RequestCtx) {
 	}
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, r.handlerStore)
+	matcher := r.handlerStore.GetHeaderMatcher()
 	headers := make(map[string]string)
 	connectionTokens := map[string]struct{}{}
 	for _, token := range strings.Split(string(ctx.Request.Header.Peek("Connection")), ",") {
@@ -118,6 +139,11 @@ func (r *RelayGatewayHandler) handle(ctx *fasthttp.RequestCtx) {
 		// replay them against Bifrost. Provider passthrough reaches only known providers. A caller
 		// who means to send such a header names it with x-bf-eh-*, which is exempt.
 		if strings.HasPrefix(name, "x-bf-") || schemas.IsSensitiveHeader(name) {
+			return true
+		}
+		// The global allowlist/denylist applies here as it does to x-bf-eh-* headers, so routes,
+		// logs and the upstream all see the filtered set.
+		if !relayHeaderAllowed(matcher, name) {
 			return true
 		}
 		headers[name] = string(value)
