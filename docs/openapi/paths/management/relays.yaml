@@ -639,6 +639,437 @@ relay-access-profiles:
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
 
+relay-sessions:
+  get:
+    operationId: listRelaySessions
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Any authenticated caller - exempt from RBAC |
+        | `Relays:View` | RBAC role or API key scope, to list other users' and virtual keys' credentials |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List per-user relay credentials
+    description: |
+      Lists the per-user relay credentials visible to the caller: OAuth tokens,
+      header credentials, and sign-ins and header submissions still pending, for
+      relays whose auth type is `per_user_oauth` or `per_user_headers`. No row
+      carries a token or a header value. When a credential and a pending flow
+      exist for the same identity and relay, only the credential is listed.
+
+      A caller lists their own user-mode rows. With `Relays:View` (Enterprise),
+      or on a gateway without users, they list every row their data access
+      allows. MCP client credentials are never listed here; they are on
+      GET /api/mcp/sessions.
+    tags:
+      - Relays
+    parameters:
+      - name: q
+        in: query
+        description: Free-text search over the relay name, user, and virtual key.
+        schema:
+          type: string
+      - name: relay_name
+        in: query
+        description: Comma-separated relay names to include.
+        schema:
+          type: string
+      - name: status
+        in: query
+        description: Comma-separated statuses to include (active, pending, needs_reauth, needs_update, orphaned).
+        schema:
+          type: string
+      - name: auth_mode
+        in: query
+        description: Comma-separated identity kinds to include (user, vk).
+        schema:
+          type: string
+      - name: kind
+        in: query
+        description: "`token` (OAuth credentials and pending sign-ins) and/or `header` (header credentials and pending submissions). Omit for both."
+        schema:
+          type: string
+      - name: virtual_key_id
+        in: query
+        description: Comma-separated virtual key IDs to include.
+        schema:
+          type: string
+      - name: user_id
+        in: query
+        description: Comma-separated user IDs to include.
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: Maximum number of rows to return. Values above 500 are clamped to 500.
+        schema:
+          type: integer
+          minimum: 1
+          default: 50
+      - name: offset
+        in: query
+        description: Number of rows to skip.
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Relay credentials visible to the caller
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/relays.yaml#/RelaySessionsListResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+relay-session-connect:
+  post:
+    operationId: connectRelaySession
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Any signed-in user the relay is granted to - exempt from RBAC |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Connect your own credential to a relay
+    description: |
+      Starts the signed-in user's own sign-in to a per-user relay they may call:
+      the first one, or a fresh one in place of a pending, expired or rejected
+      credential.
+
+      - **`per_user_oauth`**: starts or reuses the user's pending OAuth flow and
+        returns the provider's authorize URL for the browser to open. With
+        `return_url`, the OAuth callback returns the browser to that page, adding
+        `status=success|failed` and, on failure, `error`.
+      - **`per_user_headers`**: starts a submission flow and returns its ID with
+        the header names to send to PUT /api/relay-sessions/header-flows/{id}.
+
+      Needs a signed-in user (403 otherwise). A relay the user may not call
+      answers 404, as if it did not exist.
+    tags:
+      - Relays
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/relays.yaml#/RelaySessionConnectRequest'
+    responses:
+      '200':
+        description: Sign-in started
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/relays.yaml#/RelaySessionConnectResponse'
+      '400':
+        description: Missing relay_name, a malformed body, an unknown origin, or a return_url that is not allowed
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: No signed-in user
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '404':
+        description: The relay does not exist or the user may not call it
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '409':
+        description: The relay takes no per-user credential or has no registered OAuth client yet; or another sign-in replaced this one while it was starting (try again)
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: The OAuth or per-user headers provider is not configured
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+relay-session-by-id:
+  delete:
+    operationId: revokeRelaySession
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Any authenticated caller, for their own rows - exempt from RBAC |
+        | `Relays:Delete` | RBAC role or API key scope, to revoke anyone else's |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Revoke a per-user relay credential
+    description: |
+      Deletes a relay credential or pending sign-in by its ID: an OAuth token
+      (with any pending sign-in of the same identity and relay), a header
+      credential (with any pending submission of the same identity and relay),
+      or a pending flow. The relay's next call by that identity is told to sign
+      in or submit its values again. Bifrost does not revoke the token at the
+      provider. An MCP client's credential ID answers 404.
+    tags:
+      - Relays
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Credential or flow row ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '204':
+        description: Revoked
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The row is someone else's and the caller may not revoke others' relay credentials
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+relay-session-oauth-flow:
+  get:
+    operationId: getRelayOAuthFlow
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get a pending relay sign-in
+    description: |
+      Returns a pending relay sign-in for the page a `relay_auth_required` link
+      opens: the relay, who the token will belong to, and whether they already
+      hold an active one. A user-mode sign-in is only its own user's (403
+      otherwise). An MCP client's flow ID answers 404.
+    tags:
+      - Relays
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Flow row ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Flow detail
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/relays.yaml#/RelayOAuthFlowDetail'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The sign-in is bound to another user
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+relay-session-oauth-flow-start:
+  get:
+    operationId: startRelayOAuthFlow
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Start a pending relay sign-in
+    description: |
+      Returns the provider's authorize URL for a pending relay sign-in. The
+      browser completes it at the provider, which redirects back to
+      `/api/oauth/callback`; Bifrost stores the token for the flow's identity and
+      sends the browser to the relay pages. Returns 410 when the flow is no
+      longer pending.
+    tags:
+      - Relays
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Flow row ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Authorize URL
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [authorize_url]
+              properties:
+                authorize_url:
+                  type: string
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The sign-in is bound to another user
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '410':
+        description: The flow is no longer pending; call the relay again for a new one
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
+      '503':
+        description: OAuth provider not configured
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+relay-session-header-flow:
+  get:
+    operationId: getRelayHeadersFlow
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get a pending relay header submission
+    description: |
+      Returns a pending relay header submission for the page a
+      `relay_auth_required` link opens: the relay, the header names it declares,
+      and which of them the flow's identity already submitted (names only). A
+      flow whose relay is gone or no longer takes per-user headers, or an MCP
+      client's flow ID, answers 404.
+    tags:
+      - Relays
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Flow row ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Flow detail
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/relays.yaml#/RelayHeadersFlowDetail'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The submission is bound to another user
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+  put:
+    operationId: submitRelayHeadersFlow
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Submit header values for a relay
+    description: |
+      Stores the caller's values for the headers the relay declares and
+      consumes the flow. A declared header left out keeps the value already
+      stored; any header the relay does not declare is dropped. Nothing is sent
+      upstream until the identity's next call through the relay.
+    tags:
+      - Relays
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Flow row ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/relays.yaml#/RelayHeadersSubmitRequest'
+    responses:
+      '200':
+        description: Values stored
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/relays.yaml#/RelayHeadersSubmitResponse'
+      '400':
+        description: A declared header has no value, or the body is malformed
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The submission is bound to another user
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '410':
+        description: The flow has expired; call the relay again for a new one
+      '503':
+        description: The per-user headers provider is not configured
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
 relay-logs:
   get:
     operationId: getRelayLogs

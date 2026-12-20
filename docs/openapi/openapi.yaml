@@ -1560,6 +1560,18 @@ paths:
     $ref: "./paths/management/relays.yaml#/relays-openapi-spec"
   /api/relays/{name}/access-profiles:
     $ref: "./paths/management/relays.yaml#/relay-access-profiles"
+  /api/relay-sessions:
+    $ref: "./paths/management/relays.yaml#/relay-sessions"
+  /api/relay-sessions/connect:
+    $ref: "./paths/management/relays.yaml#/relay-session-connect"
+  /api/relay-sessions/{id}:
+    $ref: "./paths/management/relays.yaml#/relay-session-by-id"
+  /api/relay-sessions/oauth-flows/{id}:
+    $ref: "./paths/management/relays.yaml#/relay-session-oauth-flow"
+  /api/relay-sessions/oauth-flows/{id}/start:
+    $ref: "./paths/management/relays.yaml#/relay-session-oauth-flow-start"
+  /api/relay-sessions/header-flows/{id}:
+    $ref: "./paths/management/relays.yaml#/relay-session-header-flow"
   /api/relay-logs:
     $ref: "./paths/management/relays.yaml#/relay-logs"
   /api/relay-logs/{id}:
@@ -2708,6 +2720,14 @@ components:
       $ref: "./schemas/management/relays.yaml#/RelayNetworkConfig"
     RelayUsageConfig:
       $ref: "./schemas/management/relays.yaml#/RelayUsageConfig"
+    RelaySessionRow:
+      $ref: "./schemas/management/relays.yaml#/RelaySessionRow"
+    RelaySessionsListResponse:
+      $ref: "./schemas/management/relays.yaml#/RelaySessionsListResponse"
+    RelayOAuthFlowDetail:
+      $ref: "./schemas/management/relays.yaml#/RelayOAuthFlowDetail"
+    RelayHeadersFlowDetail:
+      $ref: "./schemas/management/relays.yaml#/RelayHeadersFlowDetail"
     RelayStreamingConfig:
       $ref: "./schemas/management/relays.yaml#/RelayStreamingConfig"
     RelayRouteConfig:

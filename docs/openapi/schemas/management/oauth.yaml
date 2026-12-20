@@ -210,6 +210,7 @@ MCPOauthFlowDetail:
     - id
     - flow_mode
     - status
+    - mcp_client
     - oauth_config_id
     - expires_at
     - created_at
@@ -225,10 +226,6 @@ MCPOauthFlowDetail:
       enum: [pending, authorized, failed, expired]
     mcp_client:
       $ref: '../../schemas/management/mcp.yaml#/MCPClientSummary'
-    relay:
-      allOf:
-        - $ref: '../../schemas/management/mcp.yaml#/MCPRelaySummary'
-      description: Set on a flow for a per-user relay, which has no mcp_client.
     oauth_config_id:
       type: string
     user_id:
