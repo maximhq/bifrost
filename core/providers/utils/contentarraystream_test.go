@@ -1,11 +1,35 @@
 package utils
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
+
+type skippedFrameLogger struct {
+	warns  []string
+	debugs []string
+}
+
+func (l *skippedFrameLogger) Debug(msg string, args ...any) {
+	l.debugs = append(l.debugs, fmt.Sprintf(msg, args...))
+}
+
+func (l *skippedFrameLogger) Info(string, ...any) {}
+
+func (l *skippedFrameLogger) Warn(msg string, args ...any) {
+	l.warns = append(l.warns, fmt.Sprintf(msg, args...))
+}
+
+func (l *skippedFrameLogger) Error(string, ...any)                   {}
+func (l *skippedFrameLogger) Fatal(string, ...any)                   {}
+func (l *skippedFrameLogger) SetLevel(schemas.LogLevel)              {}
+func (l *skippedFrameLogger) SetOutputType(schemas.LoggerOutputType) {}
+func (l *skippedFrameLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
+	return schemas.NoopLogEvent
+}
 
 func TestContentArrayStreamResponseHandler(t *testing.T) {
 	t.Run("normalizes thinking and text content array", func(t *testing.T) {
@@ -225,6 +249,48 @@ func TestLenientContentArrayStreamResponseHandler(t *testing.T) {
 		}
 		if got := reasoning.String(); got != "step 1" {
 			t.Fatalf("expected concatenated delta.reasoning %q, got %q", "step 1", got)
+		}
+	})
+
+	t.Run("logs warning and raw chunk at debug for each lenient skip branch", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			frame string
+		}{
+			{
+				name:  "invalid JSON",
+				frame: `{`,
+			},
+			{
+				name:  "content-array shape error",
+				frame: `{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":123}]}}]}`,
+			},
+			{
+				name:  "final-decode failure",
+				frame: `{"choices":[{"index":0,"delta":{"content":123}}]}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := &skippedFrameLogger{}
+				prev := getLogger()
+				SetLogger(fake)
+				t.Cleanup(func() { SetLogger(prev) })
+
+				var resp schemas.BifrostChatResponse
+				_, _, bifrostErr := LenientContentArrayStreamResponseHandler([]byte(tc.frame), &resp, nil, false, false)
+				if bifrostErr != nil {
+					t.Fatalf("unexpected error: %v", bifrostErr)
+				}
+				if len(fake.warns) != 1 || !strings.HasPrefix(fake.warns[0], "Failed to parse stream response: ") {
+					t.Fatalf("expected 1 warn prefixed %q, got %q", "Failed to parse stream response: ", fake.warns)
+				}
+				wantDebug := "Skipped stream response chunk: " + tc.frame
+				if len(fake.debugs) != 1 || fake.debugs[0] != wantDebug {
+					t.Fatalf("expected 1 debug equal to %q, got %q", wantDebug, fake.debugs)
+				}
+			})
 		}
 	})
 }
