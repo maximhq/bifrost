@@ -45,18 +45,63 @@ jobs:
             echo "should-skip=false" >> $GITHUB_OUTPUT
           fi
 
-  # This job shows up immediately and waits for approval
-  run-tests:
+  # Resolves the commit to test before anyone approves the protected job, so an
+  # approval covers exactly one commit: a push to the PR after this job ran is not
+  # tested by this run. workflow_dispatch carries no github.event.pull_request, so
+  # the PR has to be looked up. Only PRs whose head branch lives in this
+  # repository are run: a fork PR's code would otherwise execute with every
+  # secret of the protected job. To test a fork PR, review it and push that commit
+  # to a branch here. The resolver comes from this workflow's own commit, never
+  # the requested one. This job holds no secret and only a read-only token.
+  resolve-pr:
     needs: [check-skip]
     if: needs.check-skip.outputs.should-skip != 'true'
-    name: Run Tests (Awaiting Approval)
+    name: Resolve the commit to test
+    runs-on: builder-8-32
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.pr.outputs.sha }}
+      number: ${{ steps.pr.outputs.number }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+
+      - name: Checkout trusted CI scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: .ci-trusted
+          sparse-checkout: .github/workflows/scripts
+          sparse-checkout-cone-mode: true
+
+      - name: Resolve PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: ./.ci-trusted/.github/workflows/scripts/resolve-test-ref.sh pr "$PR_NUMBER"
+
+  # This job shows up immediately and waits for approval. Its name and the
+  # environment link show the commit resolve-pr picked, which is the only commit
+  # it checks out.
+  run-tests:
+    needs: [check-skip, resolve-pr]
+    if: needs.check-skip.outputs.should-skip != 'true'
+    name: Run Tests at ${{ needs.resolve-pr.outputs.sha }} (Awaiting Approval)
     runs-on: builder-8-32
 
     # Environment with protection rules - requires admin approval
     # Note: You need to configure this environment in repo settings
     environment:
       name: pr-testing
-      url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      url: ${{ github.server_url }}/${{ github.repository }}/commit/${{ needs.resolve-pr.outputs.sha }}
 
     permissions:
       contents: read
@@ -142,31 +187,22 @@ jobs:
             api.typesafe.ai:443
             api.inference.wandb.ai:443
 
-      # workflow_dispatch carries no github.event.pull_request, so the PR has to be
-      # looked up. Only PRs whose head branch lives in this repository are run:
-      # a fork PR's code would otherwise execute with every secret below. To test
-      # a fork PR, review it and push that commit to a branch here.
-      # The resolver comes from this workflow's own commit, never the requested one.
-      - name: Checkout trusted CI scripts
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          path: .ci-trusted
-          sparse-checkout: .github/workflows/scripts
-          sparse-checkout-cone-mode: true
-
-      - name: Resolve PR
-        id: pr
+      # An empty or malformed sha would make the checkout fall back to the event's
+      # own commit; the job stops instead.
+      - name: Check the resolved commit
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr_number }}
-        run: ./.ci-trusted/.github/workflows/scripts/resolve-test-ref.sh pr "$PR_NUMBER"
+          RESOLVED_SHA: ${{ needs.resolve-pr.outputs.sha }}
+        run: |
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the commit to test was not resolved (got '${RESOLVED_SHA}'); nothing is checked out"
+            exit 1
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ steps.pr.outputs.sha }}
+          ref: ${{ needs.resolve-pr.outputs.sha }}
           fetch-depth: 0
 
       - name: Set up Go
@@ -185,10 +221,10 @@ jobs:
           python-version: "3.11"
 
       - name: Add comment to PR
-        if: steps.pr.outputs.number
+        if: needs.resolve-pr.outputs.number
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
         run: |
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "🧪 Test run approved and starting...
 
@@ -252,16 +288,16 @@ jobs:
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
           RUNWARE_API_KEY: ${{ secrets.RUNWARE_API_KEY }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
         run: |
           echo "Running tests for ${PR_NUMBER:+PR #}${PR_NUMBER:-manual run}"
           ./.github/workflows/scripts/run-tests.sh
 
       - name: Report test results
-        if: always() && steps.pr.outputs.number
+        if: always() && needs.resolve-pr.outputs.number
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
         run: |
           if [ "${{ job.status }}" = "success" ]; then
             gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "✅ **All tests passed successfully!**

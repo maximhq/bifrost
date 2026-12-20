@@ -12,8 +12,10 @@ set -euo pipefail
 #   pr <number>     a PR whose head branch lives in this repo; empty means the
 #                   dispatched commit (GITHUB_SHA)
 #
-# Writes sha= (and number= for a PR) to GITHUB_OUTPUT. To test a fork PR, review
-# it and push that commit to a branch here first.
+# Writes sha= (and number= for a PR) to GITHUB_OUTPUT, and the commit to the job
+# summary, so whoever approves the job that checks it out sees which commit the
+# approval covers. To test a fork PR, review it and push that commit to a branch
+# here first.
 #
 # The workflows run this from a sparse checkout of their own commit, before the
 # requested code is checked out, so the requested code never decides what runs.
@@ -29,6 +31,13 @@ fail() {
 emit() {
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s\n' "$@" >> "$GITHUB_OUTPUT"
+  fi
+}
+
+# summarize <text>: appends a line to the job summary when the runner provides one.
+summarize() {
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
   fi
 }
 
@@ -49,12 +58,14 @@ case "$MODE" in
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "no branch '${VALUE}' in ${GITHUB_REPOSITORY}"
     echo "Testing ${VALUE} at ${sha}"
     emit "sha=${sha}"
+    summarize "Testing branch \`${VALUE}\` at commit \`${sha}\`"
     ;;
   pr)
     if [[ -z "$VALUE" ]]; then
       : "${GITHUB_SHA:?}"
       echo "No PR number; testing the dispatched commit ${GITHUB_SHA}"
       emit "sha=${GITHUB_SHA}"
+      summarize "Testing the dispatched commit \`${GITHUB_SHA}\`"
       exit 0
     fi
     [[ "$VALUE" =~ ^[0-9]+$ ]] || fail "pr_number must be a number, got: $(printf '%q' "$VALUE")"
@@ -67,6 +78,7 @@ case "$MODE" in
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "PR #${VALUE} has no valid head SHA: $(printf '%q' "$sha")"
     echo "Testing PR #${VALUE} at ${sha}"
     emit "number=${VALUE}" "sha=${sha}"
+    summarize "Testing PR #${VALUE} at commit \`${sha}\`"
     ;;
   *)
     fail "unknown mode $(printf '%q' "$MODE"); want branch or pr"
