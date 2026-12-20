@@ -8,7 +8,7 @@ import (
 )
 
 // ToBifrostEmbeddingRequest converts an OpenAI embedding request to Bifrost format.
-func (request *OpenAIEmbeddingRequest) ToBifrostEmbeddingRequest(ctx *schemas.BifrostContext) *schemas.BifrostEmbeddingRequest {
+func (request *OpenAIEmbeddingRequest) ToBifrostEmbeddingRequest(ctx *schemas.BifrostContext) (*schemas.BifrostEmbeddingRequest, error) {
 	provider, model := schemas.ParseModelString(request.Model, "")
 
 	var embeddingInput []schemas.EmbeddingInputItem
@@ -47,18 +47,22 @@ func (request *OpenAIEmbeddingRequest) ToBifrostEmbeddingRequest(ctx *schemas.Bi
 				for _, part := range item.Content {
 					switch part.Type {
 					case string(schemas.EmbeddingContentPartTypeText):
-						if part.Text != nil {
-							t := *part.Text
-							content = append(content, schemas.EmbeddingContentPart{Type: schemas.EmbeddingContentPartTypeText, Text: &t})
+						if part.Text == nil || *part.Text == "" {
+							return nil, providerUtils.InvalidRequestErrorf("embedding input item %d: text content part requires non-empty text", i)
 						}
+						t := *part.Text
+						content = append(content, schemas.EmbeddingContentPart{Type: schemas.EmbeddingContentPartTypeText, Text: &t})
 					case "image_url":
-						if part.ImageURL != nil && part.ImageURL.URL != "" {
-							u := part.ImageURL.URL
-							content = append(content, schemas.EmbeddingContentPart{
-								Type:  schemas.EmbeddingContentPartTypeImage,
-								Image: &schemas.EmbeddingMediaPart{URL: &u},
-							})
+						if part.ImageURL == nil || part.ImageURL.URL == "" {
+							return nil, providerUtils.InvalidRequestErrorf("embedding input item %d: image_url content part requires a non-empty url", i)
 						}
+						u := part.ImageURL.URL
+						content = append(content, schemas.EmbeddingContentPart{
+							Type:  schemas.EmbeddingContentPartTypeImage,
+							Image: &schemas.EmbeddingMediaPart{URL: &u},
+						})
+					default:
+						return nil, providerUtils.InvalidRequestErrorf("embedding input item %d: unsupported content part type %q", i, part.Type)
 					}
 				}
 				embeddingInput[i] = schemas.EmbeddingInputItem{Content: content}
@@ -72,7 +76,7 @@ func (request *OpenAIEmbeddingRequest) ToBifrostEmbeddingRequest(ctx *schemas.Bi
 		Input:     embeddingInput,
 		Params:    &request.EmbeddingParameters,
 		Fallbacks: schemas.ParseFallbacks(request.Fallbacks),
-	}
+	}, nil
 }
 
 // ToOpenAIEmbeddingRequest converts a Bifrost embedding request to OpenAI format.

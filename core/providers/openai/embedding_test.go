@@ -140,11 +140,32 @@ func TestOpenAIEmbeddingRequestContentItemsRoundTrip(t *testing.T) {
 	var req openai.OpenAIEmbeddingRequest
 	require.NoError(t, schemas.Unmarshal([]byte(`{"model":"embeddinggemma-2","input":[{"content":[{"type":"text","text":"a red test square"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`), &req))
 
-	bifrostReq := req.ToBifrostEmbeddingRequest(nil)
+	bifrostReq, err := req.ToBifrostEmbeddingRequest(nil)
+	require.NoError(t, err)
 	require.Len(t, bifrostReq.Input, 1)
 	require.Len(t, bifrostReq.Input[0].Content, 2)
 	require.Equal(t, schemas.EmbeddingContentPartTypeText, bifrostReq.Input[0].Content[0].Type)
 	require.Equal(t, "a red test square", *bifrostReq.Input[0].Content[0].Text)
 	require.Equal(t, schemas.EmbeddingContentPartTypeImage, bifrostReq.Input[0].Content[1].Type)
 	require.Equal(t, "data:image/png;base64,iVBORw0KGgo=", *bifrostReq.Input[0].Content[1].Image.URL)
+}
+
+// Invalid content parts are rejected, not silently dropped: a valid sibling
+// part must not let an unsupported or empty part slip through.
+func TestOpenAIEmbeddingRequestContentItemsRejectInvalidParts(t *testing.T) {
+	cases := map[string]string{
+		"unsupported type":  `{"model":"m","input":[{"content":[{"type":"text","text":"hello"},{"type":"audio","audio":{"url":"https://example.com/a.mp3"}}]}]}`,
+		"empty image url":   `{"model":"m","input":[{"content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":""}}]}]}`,
+		"missing image url": `{"model":"m","input":[{"content":[{"type":"image_url"}]}]}`,
+		"missing text":      `{"model":"m","input":[{"content":[{"type":"text"}]}]}`,
+		"empty text":        `{"model":"m","input":[{"content":[{"type":"text","text":""}]}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			var req openai.OpenAIEmbeddingRequest
+			require.NoError(t, schemas.Unmarshal([]byte(body), &req))
+			_, err := req.ToBifrostEmbeddingRequest(nil)
+			require.Error(t, err)
+		})
+	}
 }
