@@ -437,18 +437,31 @@ func TestGenerateKeyHash_UseOpenAIEndpoints(t *testing.T) {
 	legacy, err := LegacyOpenAIEndpointsKeyHash(withTrue)
 	require.NoError(t, err)
 	require.Equal(t, nilHash, legacy, "legacy hash omits use_openai_endpoints")
-	ok, err := KeyHashMatchesLegacyOpenAIEndpoints(withTrue, legacy)
+	// The stored key carries the legacy hash (old true key without the new marker).
+	legacyDB := withTrue
+	legacyDB.ConfigHash = legacy
+	ok, err := KeyHashMatchesLegacyOpenAIEndpoints(withTrue, legacyDB, legacy)
 	require.NoError(t, err)
 	require.True(t, ok)
-	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(withTrue, trueHash)
+	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(withTrue, legacyDB, trueHash)
 	require.NoError(t, err)
 	require.False(t, ok)
 
 	edited := withTrue
 	edited.Weight = 2
-	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(edited, legacy)
+	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(edited, legacyDB, legacy)
 	require.NoError(t, err)
 	require.False(t, ok, "a real edit must still be detected")
+
+	// A current false baseline hashes the same as an old true baseline; a file edit to true
+	// must not be mistaken for a legacy unchanged file.
+	currentFalse := withFalse
+	currentFalseHash, err := GenerateKeyHash(currentFalse)
+	require.NoError(t, err)
+	currentFalse.ConfigHash = currentFalseHash
+	ok, err = KeyHashMatchesLegacyOpenAIEndpoints(withTrue, currentFalse, currentFalseHash)
+	require.NoError(t, err)
+	require.False(t, ok, "a false-to-true file edit must not be treated as a legacy baseline")
 }
 
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is

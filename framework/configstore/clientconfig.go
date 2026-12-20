@@ -1691,9 +1691,18 @@ func LegacyOpenAIEndpointsKeyHash(key schemas.Key) (string, error) {
 }
 
 // KeyHashMatchesLegacyOpenAIEndpoints reports whether storedHash is this key's hash under the
-// encoding before UseOpenAIEndpoints was hashed.
-func KeyHashMatchesLegacyOpenAIEndpoints(key schemas.Key, storedHash string) (bool, error) {
-	legacy, err := LegacyOpenAIEndpointsKeyHash(key)
+// encoding before UseOpenAIEndpoints was hashed. It returns false when the stored key's current
+// hash already matches storedHash, so a real false-to-true file edit is not mistaken for a
+// legacy baseline (false and legacy true hashes collide).
+func KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey schemas.Key, storedHash string) (bool, error) {
+	currentDB, err := GenerateKeyHash(dbKey)
+	if err != nil {
+		return false, err
+	}
+	if currentDB == storedHash {
+		return false, nil
+	}
+	legacy, err := LegacyOpenAIEndpointsKeyHash(fileKey)
 	if err != nil {
 		return false, err
 	}

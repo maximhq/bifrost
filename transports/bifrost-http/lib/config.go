@@ -2861,12 +2861,23 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 				continue
 			}
 
+			// An explicit accept-file resolution takes config.json directly, even when the
+			// stored and file hashes would otherwise compare equal (for example a disabled key
+			// whose config.json omits enabled).
+			if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
+				logger.Debug("key %s for provider %s accepts config.json, using file version", fileKey.Name, provider)
+				fileKey.ID = dbKey.ID
+				fileKey.ConfigHash = fileKeyHash
+				fileKey.ConfigConflict = false
+				fileKey.Status = dbKey.Status
+				fileKey.Description = dbKey.Description
+				mergedKeys = append(mergedKeys, fileKey)
+				delete(fileKeysByName, dbKey.Name)
+				continue
+			}
+
 			// Compare file hash against STORED config hash (not fresh hash from DB values)
 			// This ensures DB updates are preserved when config.json hasn't changed
-			acceptFile := dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker
-			if acceptFile {
-				dbKey.ConfigHash = ""
-			}
 			if dbKey.ConfigHash != "" {
 				if _, conflicted := configstore.ConfigConflictFileHash(dbKey.ConfigHash); conflicted {
 					// An earlier boot could not verify the legacy baseline and persisted a conflict.
@@ -2901,7 +2912,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					dbKey.ConfigHash = fileKeyHash
 					dbKey.ConfigConflict = false
 					mergedKeys = append(mergedKeys, dbKey)
-				} else if legacy, err := configstore.KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey.ConfigHash); err == nil && legacy {
+				} else if legacy, err := configstore.KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an earlier build that did not hash use_openai_endpoints:
 					// keep the stored edits and move the stored hash to the current form.
 					logger.Debug("key %s for provider %s carries a pre-openai-endpoints hash, keeping stored version", fileKey.Name, provider)
@@ -2973,10 +2984,6 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					mergedKeys = append(mergedKeys, fileKey)
 				} else {
 					// Key unchanged - keep DB version
-					if acceptFile {
-						dbKey.ConfigHash = fileKeyHash
-						dbKey.ConfigConflict = false
-					}
 					mergedKeys = append(mergedKeys, dbKey)
 				}
 			}

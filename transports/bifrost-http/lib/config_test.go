@@ -27782,7 +27782,7 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Equal(t, editedHash, merged[0].ConfigHash)
 
 		// The handler persists an explicit accept-file marker instead of an empty hash; it must
-		// behave the same way on restart.
+		// take the file key even when the stored and file hashes would otherwise match.
 		accepted := merged[0]
 		accepted.ConfigHash = configstore.ConfigAcceptFileHashMarker
 		accepted.ConfigConflict = false
@@ -27792,6 +27792,19 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Equal(t, float64(2), merged[0].Weight, "the accept-file marker must accept the file version")
 		require.False(t, merged[0].ConfigConflict)
 		require.Equal(t, editedHash, merged[0].ConfigHash)
+
+		// A disabled stored key whose config.json omits enabled must become active when the
+		// operator accepts config.json, even though nil and false hash the same.
+		disabled := false
+		disabledKey := file
+		disabledKey.ID = "key-1"
+		disabledKey.Enabled = &disabled
+		disabledKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{disabledKey})
+		require.Len(t, merged, 1)
+		require.Nil(t, merged[0].Enabled, "accepting config.json must take the file key even when hashes match")
+		require.Equal(t, current, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
 	})
 
 	t.Run("two consecutive file edits after migration are both applied", func(t *testing.T) {
@@ -27898,6 +27911,33 @@ func TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits(t *test
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight)
 		require.Equal(t, editedHash, merged[0].ConfigHash)
+	})
+
+	t.Run("false to true use_openai_endpoints file edit replaces stored key", func(t *testing.T) {
+		falseVal := false
+		storedFalse := schemas.Key{
+			Name:               "bedrock-openai-endpoints",
+			Value:              *schemas.NewSecretVar("sk"),
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			BedrockKeyConfig:   &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+		}
+		storedFalse.ID = "key-1"
+		storedFalseHash, err := configstore.GenerateKeyHash(storedFalse)
+		require.NoError(t, err)
+		storedFalse.ConfigHash = storedFalseHash
+
+		fileTrue := storedFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+		require.NotEqual(t, storedFalseHash, fileTrueHash)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.NotNil(t, merged[0].UseOpenAIEndpoints)
+		require.True(t, *merged[0].UseOpenAIEndpoints, "a false-to-true file edit must be applied")
+		require.Equal(t, fileTrueHash, merged[0].ConfigHash)
 	})
 }
 
