@@ -2545,16 +2545,71 @@ func TestResolveConfigHashUpdate(t *testing.T) {
 
 	merged = schemas.Key{}
 	resolveConfigHashUpdate([]byte(`{"config_hash":""}`), conflict, &merged)
-	require.Empty(t, merged.ConfigHash, "an explicit empty config_hash accepts config.json on the next restart")
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, merged.ConfigHash, "an explicit empty config_hash accepts config.json on the next restart")
 	require.False(t, merged.ConfigConflict)
 
 	merged = schemas.Key{}
 	resolveConfigHashUpdate([]byte(`{"config_hash":null}`), conflict, &merged)
-	require.Empty(t, merged.ConfigHash, "an explicit null config_hash accepts config.json on the next restart")
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, merged.ConfigHash, "an explicit null config_hash accepts config.json on the next restart")
 
 	normal := schemas.Key{ConfigHash: "normal-hash"}
 	merged = schemas.Key{}
 	resolveConfigHashUpdate([]byte(`{}`), normal, &merged)
 	require.Equal(t, "normal-hash", merged.ConfigHash, "non-conflicted keys keep their stored hash")
 	require.False(t, merged.ConfigConflict)
+}
+
+// TestUpdateProviderKey_ResolvesConfigConflictAndPersists pins the conflict resolution path through
+// the real update handler and database write: saving a conflicted key resolves in favor of stored
+// values and persists the acknowledged file hash, while an explicit empty config_hash persists
+// the accept-file marker for reconciliation on the next restart.
+func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	fileKey := schemas.Key{
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	fileHash, err := configstore.GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+	key := fileKey
+	key.ID = "k1"
+	key.Weight = 0.25
+	key.ConfigHash = configstore.ConfigConflictHash(fileHash)
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: {key}})
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+
+	reqCtx := newTestRequestCtx(`{"name":"bedrock-profile","weight":0.5}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, fileHash, stored.ConfigHash, "saving a conflicted key must persist the acknowledged file hash")
+	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+	require.Equal(t, 0.5, *stored.Weight)
+
+	// Re-establish the conflict and resolve it by explicitly accepting config.json.
+	key.ConfigHash = configstore.ConfigConflictHash(fileHash)
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	reqCtx = newTestRequestCtx(`{"config_hash":""}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash, "explicit clear must persist the accept-file marker")
 }

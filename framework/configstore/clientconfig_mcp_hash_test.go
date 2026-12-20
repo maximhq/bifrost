@@ -379,6 +379,19 @@ func TestKeyHashLegacyBedrockProfileAmbiguous(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ambiguous, "marked source hashes are always verifiable")
 
+	// A dashboard edit that changes only the stored profile is still ambiguous when the file's
+	// env value rotates; a differing profile plus another field edit is a normal file change.
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
+	storedLiteral := build("stored-profile", "us-east-1", 1)
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileKey, storedLiteral, legacy)
+	require.NoError(t, err)
+	require.True(t, ambiguous, "a profile-only dashboard edit must be preserved across env rotation")
+	storedEdited := build("stored-profile", "us-east-1", 0.25)
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileKey, storedEdited, legacy)
+	require.NoError(t, err)
+	require.False(t, ambiguous, "a differing profile plus another edit must let the file replace the key")
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+
 	literal := build("team-a", "us-east-1", 1)
 	literalLegacy, err := LegacyBedrockProfileKeyHash(literal)
 	require.NoError(t, err)

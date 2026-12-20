@@ -27715,6 +27715,26 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
 	})
 
+	t.Run("dashboard profile edit then env rotation preserves stored profile and persists conflict", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		storedConfig := *file.BedrockKeyConfig // copy before editing so the file key stays untouched
+		storedConfig.Profile = schemas.NewSecretVar("stored-profile")
+		dbKey := file
+		dbKey.ID = "key-1"
+		dbKey.BedrockKeyConfig = &storedConfig
+		dbKey.ConfigHash = legacy
+
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v2")
+		fileV2 := fileKey(1)
+		currentV2, err := configstore.GenerateKeyHash(fileV2)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, "stored-profile", merged[0].BedrockKeyConfig.Profile.GetValue(), "the dashboard profile edit must survive env rotation before first restart")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
+	})
+
 	t.Run("dashboard edit then file-weight edit persists conflict across restart and supports resolution", func(t *testing.T) {
 		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
 		dbKey := fileKey(1)
@@ -27738,6 +27758,17 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.True(t, merged[0].ConfigConflict)
 		require.Equal(t, configstore.ConfigConflictHash(editedHash), merged[0].ConfigHash)
 
+		// Saving through the API resolves in favor of stored values: the conflict marker is
+		// replaced with the acknowledged file hash, so a restart keeps the stored edit.
+		resolved := merged[0]
+		resolved.ConfigHash = editedHash
+		resolved.ConfigConflict = false
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{resolved})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "a saved conflict resolution must keep the stored edit on restart")
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
+
 		// Clearing config_hash accepts the file version on the next restart.
 		cleared := merged[0]
 		cleared.ConfigHash = ""
@@ -27745,6 +27776,18 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{cleared})
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight, "clearing config_hash must accept the file version")
+		require.False(t, merged[0].ConfigConflict)
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+
+		// The handler persists an explicit accept-file marker instead of an empty hash; it must
+		// behave the same way on restart.
+		accepted := merged[0]
+		accepted.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		accepted.ConfigConflict = false
+		accepted.Weight = 0.25
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{accepted})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight, "the accept-file marker must accept the file version")
 		require.False(t, merged[0].ConfigConflict)
 		require.Equal(t, editedHash, merged[0].ConfigHash)
 	})

@@ -1014,7 +1014,7 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *schemas.Key) {
 	mergedKey.ConfigConflict = false
 	if raw := gjson.GetBytes(body, "config_hash"); raw.Exists() && (raw.Type == gjson.Null || raw.String() == "") {
-		mergedKey.ConfigHash = ""
+		mergedKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
 		return
 	}
 	if fileHash, ok := configstore.ConfigConflictFileHash(oldRawKey.ConfigHash); ok {

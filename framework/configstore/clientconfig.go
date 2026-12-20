@@ -920,6 +920,14 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 	return &redactedConfig
 }
 
+// redactedConfigHash hides the internal accept-file marker from API responses.
+func redactedConfigHash(hash string) string {
+	if hash == ConfigAcceptFileHashMarker {
+		return ""
+	}
+	return hash
+}
+
 // RedactedKey returns a copy of key as the API shows it: identifiers readable, credentials masked,
 // Models and BlacklistedModels never nil (an empty JSON array, not null), and Enabled copied rather
 // than shared. key itself, which may be shared, is left untouched.
@@ -938,7 +946,7 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		Models:            models,
 		BlacklistedModels: blacklistedModels,
 		Weight:            key.Weight,
-		ConfigHash:        key.ConfigHash,
+		ConfigHash:        redactedConfigHash(key.ConfigHash),
 		ConfigConflict:    key.ConfigConflict,
 	}
 	if key.Enabled != nil {
@@ -1685,6 +1693,11 @@ func KeyHashMatchesLegacyBedrockProfileSource(key schemas.Key, storedHash string
 // Bedrock profile, so a later mismatch is always a real file edit rather than a legacy hash.
 const BedrockProfileSourceHashMarker = ":bedrock-profile-source"
 
+// ConfigAcceptFileHashMarker is persisted when the API clears a key's config_hash to accept the
+// config.json version. Reconciliation treats it like an empty hash and then writes the accepted
+// file hash.
+const ConfigAcceptFileHashMarker = "config-accept-file"
+
 // ConfigConflictHashPrefix marks a key's stored config_hash as an unresolved reconciliation
 // conflict. The suffix is the marked source hash of the config.json key that conflicted, so
 // saving the key through the API can acknowledge that file version, while clearing config_hash
@@ -1736,16 +1749,55 @@ func KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey schemas.Key, storedHash
 	if fileKey.BedrockKeyConfig == nil || fileKey.BedrockKeyConfig.Profile == nil || !fileKey.BedrockKeyConfig.Profile.IsFromSecret() {
 		return false, nil
 	}
-	if dbKey.BedrockKeyConfig == nil || dbKey.BedrockKeyConfig.Profile == nil ||
-		!dbKey.BedrockKeyConfig.Profile.IsFromSecret() ||
-		dbKey.BedrockKeyConfig.Profile.GetRawRef() != fileKey.BedrockKeyConfig.Profile.GetRawRef() {
+	if dbKey.BedrockKeyConfig == nil || dbKey.BedrockKeyConfig.Profile == nil {
 		return false, nil
 	}
 	legacyDB, err := LegacyBedrockProfileKeyHash(dbKey)
 	if err != nil {
 		return false, err
 	}
-	return legacyDB != storedHash, nil
+	if legacyDB == storedHash {
+		return false, nil
+	}
+	if dbKey.BedrockKeyConfig.Profile.IsFromSecret() &&
+		dbKey.BedrockKeyConfig.Profile.GetRawRef() == fileKey.BedrockKeyConfig.Profile.GetRawRef() {
+		return true, nil
+	}
+	// A dashboard edit may change the stored profile to a literal or another reference while
+	// the file's env value rotates. Preserve that edit only when every non-profile field still
+	// matches; otherwise the file changed and the normal replacement path wins.
+	return bedrockProfileOtherFieldsEqual(fileKey, dbKey)
+}
+
+// bedrockProfileOtherFieldsEqual reports whether two keys match once the Bedrock profile field is
+// removed, so a profile-only dashboard edit can be distinguished from a file edit.
+func bedrockProfileOtherFieldsEqual(a, b schemas.Key) (bool, error) {
+	hashWithoutProfile := func(key schemas.Key) (string, error) {
+		var bedrockCfg *schemas.BedrockKeyConfig
+		if key.BedrockKeyConfig != nil {
+			cfg := *key.BedrockKeyConfig
+			cfg.Profile = nil
+			bedrockCfg = &cfg
+		}
+		var aliases []byte
+		if key.Aliases != nil {
+			data, err := providerUtils.MarshalSorted(key.Aliases)
+			if err != nil {
+				return "", err
+			}
+			aliases = data
+		}
+		return generateKeyHashWithBedrockConfig(key, aliases, bedrockCfg)
+	}
+	hashA, err := hashWithoutProfile(a)
+	if err != nil {
+		return false, err
+	}
+	hashB, err := hashWithoutProfile(b)
+	if err != nil {
+		return false, err
+	}
+	return hashA == hashB, nil
 }
 
 func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCfg *schemas.BedrockKeyConfig) (string, error) {

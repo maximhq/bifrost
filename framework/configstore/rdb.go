@@ -201,7 +201,7 @@ func SchemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 		CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
 		AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
 		OAuthKeyConfig:          dbKey.OAuthKeyConfig,
-		ConfigHash:              dbKey.ConfigHash,
+		ConfigHash:              redactedConfigHash(dbKey.ConfigHash),
 		ConfigConflict:          IsConfigConflictHash(dbKey.ConfigHash),
 		Status:                  schemas.KeyStatusType(dbKey.Status),
 		Description:             dbKey.Description,
@@ -1458,7 +1458,11 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	dbKey.KeyID = existingKey.KeyID
 	dbKey.ProviderID = existingKey.ProviderID
 	dbKey.Provider = existingKey.Provider
-	dbKey.ConfigHash = existingKey.ConfigHash
+	if key.ConfigHash != "" {
+		dbKey.ConfigHash = key.ConfigHash
+	} else {
+		dbKey.ConfigHash = existingKey.ConfigHash
+	}
 	dbKey.EncryptionStatus = existingKey.EncryptionStatus
 	dbKey.CreatedAt = existingKey.CreatedAt // Preserve original creation timestamp
 

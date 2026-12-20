@@ -2862,6 +2862,10 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 
 			// Compare file hash against STORED config hash (not fresh hash from DB values)
 			// This ensures DB updates are preserved when config.json hasn't changed
+			acceptFile := dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker
+			if acceptFile {
+				dbKey.ConfigHash = ""
+			}
 			if dbKey.ConfigHash != "" {
 				if _, conflicted := configstore.ConfigConflictFileHash(dbKey.ConfigHash); conflicted {
 					// An earlier boot could not verify the legacy baseline and persisted a conflict.
@@ -2954,11 +2958,16 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
 					fileKey.ID = dbKey.ID
 					fileKey.ConfigHash = fileKeyHash
+					fileKey.ConfigConflict = false
 					fileKey.Status = dbKey.Status
 					fileKey.Description = dbKey.Description
 					mergedKeys = append(mergedKeys, fileKey)
 				} else {
 					// Key unchanged - keep DB version
+					if acceptFile {
+						dbKey.ConfigHash = fileKeyHash
+						dbKey.ConfigConflict = false
+					}
 					mergedKeys = append(mergedKeys, dbKey)
 				}
 			}
