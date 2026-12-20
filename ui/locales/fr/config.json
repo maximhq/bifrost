@@ -1722,8 +1722,19 @@
 				"header": "En-tête personnalisé",
 				"query": "Paramètre de requête",
 				"basic": "Authentification Basic",
-				"none": "Aucune authentification"
-			}
+				"none": "Aucune authentification",
+				"perUserOauth": "OAuth par utilisateur",
+				"perUserHeaders": "En-têtes par utilisateur"
+			},
+			"perUserOauthInfo": "Chaque utilisateur ou clé virtuelle se connecte une fois à l'upstream avec son propre compte. Les appels portent son jeton en Authorization: Bearer ; un appel sans connexion reçoit une réponse 401 avec un lien de connexion.",
+			"perUserHeadersInfo": "Chaque utilisateur ou clé virtuelle soumet une fois ses propres valeurs pour les en-têtes ci-dessous. Les appels portent ses valeurs ; un appel sans valeurs reçoit une réponse 401 avec un lien pour les soumettre.",
+			"oauthClientTitle": "Client OAuth",
+			"oauthClientNew": "Bifrost enregistre ce client OAuth à l'enregistrement. Les champs laissés vides sont découverts à partir de l'URL de base du relay.",
+			"oauthClientRegistered": "Ce relay a un client OAuth enregistré. Laissez les champs vides pour le conserver.",
+			"oauthClientReplaceWarning": "L'enregistrement crée un nouveau client OAuth à partir de ces champs. Chaque utilisateur et clé virtuelle devra se reconnecter.",
+			"perUserHeaderKeysLabel": "Noms d'en-tête",
+			"perUserHeaderKeysInfo": "Les en-têtes que fournit chaque utilisateur ou clé virtuelle, séparés par des virgules, par ex. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Ajouter un nom d'en-tête, ou passer à un autre type d'authentification, demande à tous ceux qui ont déjà soumis des valeurs de les soumettre à nouveau."
 		},
 		"endpointConfig": {
 			"tabs": {
@@ -1812,6 +1823,33 @@
 			"blockChar_other": "{{price}} $ pour {{count}} caractères",
 			"withMinimum": "{{pricing}}, min. {{min}}",
 			"reportedCost": "coût signalé"
+		},
+		"sessions": {
+			"title": "Identifiants de relais",
+			"description": "La connexion ou les valeurs d'en-tête propres à chaque utilisateur et clé virtuelle pour les relais par utilisateur, ainsi que les connexions encore en attente.",
+			"viewCredentials": "Identifiants",
+			"searchPlaceholder": "Rechercher un relais, un utilisateur ou une clé virtuelle...",
+			"loadFailed": "Échec du chargement des identifiants de relais : {{message}}",
+			"empty": "Aucun identifiant de relais pour l'instant. Ils apparaissent lorsqu'un utilisateur ou une clé virtuelle se connecte à un relais par utilisateur ou soumet ses valeurs d'en-tête.",
+			"relay": "Relais",
+			"revoke": "Révoquer",
+			"revokeTitle": "Révoquer cet identifiant de relais ?",
+			"revokeBody": "Bifrost le supprime : le prochain appel via le relais sera invité à se reconnecter ou à soumettre à nouveau ses valeurs.",
+			"revoked": "Identifiant de relais révoqué",
+			"completed": "Connecté. Les appels via le relais envoient désormais le jeton de ce compte.",
+			"callbackFailed": "Échec de la connexion : {{message}}",
+			"previous": "Précédent",
+			"next": "Suivant"
+		},
+		"auth": {
+			"signInTitle": "Se connecter à {{name}}",
+			"signInBody": "Vous serez redirigé vers le fournisseur pour vous connecter. Bifrost envoie ensuite votre propre jeton lors de vos appels via ce relais.",
+			"headersTitle": "Vos valeurs d'en-tête pour {{name}}",
+			"headersBody": "Ce relais a besoin de vos propres valeurs pour ces en-têtes. Elles sont stockées chiffrées et envoyées uniquement lors de vos propres appels via ce relais.",
+			"savedTitle": "Valeurs enregistrées",
+			"savedBody": "Bifrost a enregistré vos valeurs pour {{name}}. Vous pouvez fermer cet onglet et relancer la requête d'origine.",
+			"successBody": "Bifrost a enregistré votre jeton pour {{name}}. Vous pouvez fermer cet onglet et relancer la requête d'origine.",
+			"retryHint": "Appelez à nouveau le relais pour obtenir un nouveau lien."
 		}
 	},
 	"skillsSettings": {

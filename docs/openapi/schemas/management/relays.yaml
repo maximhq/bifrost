@@ -7,12 +7,15 @@ RelayAuthConfig:
   properties:
     type:
       type: string
-      enum: [bearer, header, query, basic, aws_sigv4, none]
+      enum: [bearer, header, query, basic, aws_sigv4, none, per_user_oauth, per_user_headers]
       default: bearer
       description: >
         `bearer` sends `Authorization: Bearer <value>`; `header` sends `<header_name>: <value_prefix><value>`;
         `query` appends `?<query_param>=<value>`; `basic` sends `Authorization: Basic base64(<value>)` where the
         value is `user:password`; `aws_sigv4` signs the request with `credential.aws`; `none` injects nothing.
+        `per_user_oauth` sends the OAuth token of the user or virtual key making the call as
+        `Authorization: Bearer <token>`; `per_user_headers` sends the values the user or virtual key submitted
+        for the headers in `per_user_header_keys`. The two per-user types take no `credential`.
     header_name:
       type: string
       description: Required for `header`. The header that carries the key.
@@ -24,6 +27,27 @@ RelayAuthConfig:
       description: For `header`. Literal prefix placed before the key value.
     aws:
       $ref: '#/RelayAWSAuthConfig'
+    oauth_config:
+      allOf:
+        - $ref: './oauth.yaml#/OAuthConfigRequest'
+      description: >
+        For `per_user_oauth`. The OAuth client the relay signs users and virtual keys in with. Bifrost
+        registers it when the relay is saved, using discovery and dynamic client registration for any
+        field left out (`server_url` defaults to `base_url`). Write-only: never returned. Required on
+        create; on update, leave it out to keep the registered client, or send it to register a new one,
+        which marks every stored token for sign-in again.
+    oauth_config_id:
+      type: string
+      readOnly: true
+      description: For `per_user_oauth`. The registered OAuth client. Set by Bifrost; a value sent is ignored.
+    per_user_header_keys:
+      type: array
+      items:
+        type: string
+      description: >
+        Required for `per_user_headers`. The header names each user or virtual key submits values for.
+        A name may not repeat or also be an `extra_headers` key. Adding a name marks every stored value
+        set as needing an update.
   required:
     - type
 
@@ -42,7 +66,7 @@ RelayCredential:
   type: object
   description: >
     The one secret the relay signs in with. `value` is used by every auth type except `aws_sigv4`,
-    which reads `aws`. Omit for `auth.type: none`. In responses every secret is redacted; an update
+    which reads `aws`. Omit for `auth.type` `none`, `per_user_oauth` and `per_user_headers`. In responses every secret is redacted; an update
     that sends a redacted placeholder back keeps the stored value.
   properties:
     value:
@@ -1005,3 +1029,240 @@ RelayAccessProfilesResponse:
       type: integer
     offset:
       type: integer
+
+# ─── Per-user relay credentials (/api/relay-sessions) ───────────────────────
+
+RelaySessionSummary:
+  type: object
+  description: The relay a credential or flow row is held for.
+  required: [name]
+  properties:
+    name:
+      type: string
+
+RelaySessionRow:
+  type: object
+  description: |
+    One per-user relay credential or pending sign-in: an OAuth token (`token`), a
+    header credential (`header`), or a sign-in or header submission not finished
+    yet (`flow`). It never carries a token or a header value.
+  required: [id, kind, auth_kind, auth_mode, relay, status, created_at, is_own]
+  properties:
+    id:
+      type: string
+    kind:
+      type: string
+      enum: [token, header, flow]
+    auth_kind:
+      type: string
+      enum: [oauth, headers]
+    auth_mode:
+      type: string
+      enum: [user, vk]
+      description: Whose credential it is - a signed-in user's or a virtual key's
+    relay:
+      $ref: '#/RelaySessionSummary'
+    user_id:
+      type: string
+      nullable: true
+    user:
+      allOf:
+        - $ref: './mcp.yaml#/MCPUserSummary'
+      nullable: true
+    virtual_key:
+      allOf:
+        - $ref: './mcp.yaml#/MCPVirtualKeySummary'
+      nullable: true
+    status:
+      type: string
+      enum: [active, pending, needs_reauth, needs_update, orphaned]
+    expires_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: OAuth tokens and pending flows only
+    created_at:
+      type: string
+      format: date-time
+    last_refreshed_at:
+      type: string
+      format: date-time
+      nullable: true
+    updated_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: Header credentials only - when the values were last submitted
+    scopes:
+      type: array
+      items:
+        type: string
+    has_refresh_token:
+      type: boolean
+    is_own:
+      type: boolean
+      description: The row is the requesting user's own
+
+RelaySessionsListResponse:
+  type: object
+  required: [sessions, count, total_count, limit, offset]
+  properties:
+    sessions:
+      type: array
+      items:
+        $ref: '#/RelaySessionRow'
+    count:
+      type: integer
+    total_count:
+      type: integer
+    limit:
+      type: integer
+    offset:
+      type: integer
+
+RelaySessionConnectRequest:
+  type: object
+  required: [relay_name]
+  properties:
+    relay_name:
+      type: string
+      description: The per-user relay to connect
+    origin:
+      type: string
+      enum: [home]
+      description: "`home` returns the OAuth callback to the Home page, naming the relay"
+    return_url:
+      type: string
+      maxLength: 2048
+      description: |
+        Where the browser lands when the sign-in ends: a dashboard path under
+        /workspace/ (without server.base_path), or an absolute URL whose origin
+        is listed in client_config.mcp_oauth_return_url_allowlist. Bifrost adds
+        status=success or status=failed and, on failure, error to its query.
+
+RelaySessionConnectResponse:
+  type: object
+  required: [kind, flow_id]
+  properties:
+    kind:
+      type: string
+      enum: [oauth, headers]
+    flow_id:
+      type: string
+    authorize_url:
+      type: string
+      description: "`oauth` only: the provider's authorize URL for the browser to open"
+    required_header_keys:
+      type: array
+      items:
+        type: string
+      description: "`headers` only: the header names to submit"
+    missing_header_keys:
+      type: array
+      items:
+        type: string
+      description: "`headers` only: required header names the user's stored values lack. Empty when they have none stored."
+
+RelayOAuthFlowDetail:
+  type: object
+  description: A pending relay sign-in, for the relay sign-in page.
+  required: [id, flow_mode, status, relay, expires_at, created_at, has_active_token]
+  properties:
+    id:
+      type: string
+    flow_mode:
+      type: string
+      enum: [user, vk]
+    status:
+      type: string
+      enum: [pending, authorized, failed, expired]
+    relay:
+      $ref: '#/RelaySessionSummary'
+    user_id:
+      type: string
+      nullable: true
+    user:
+      allOf:
+        - $ref: './mcp.yaml#/MCPUserSummary'
+      nullable: true
+    virtual_key:
+      allOf:
+        - $ref: './mcp.yaml#/MCPVirtualKeySummary'
+      nullable: true
+    expires_at:
+      type: string
+      format: date-time
+    created_at:
+      type: string
+      format: date-time
+    has_active_token:
+      type: boolean
+      description: The flow's identity already holds an active token for the relay
+
+RelayHeadersFlowDetail:
+  type: object
+  description: A pending relay header submission, for the relay submission page.
+  required: [id, flow_mode, status, relay, expires_at, created_at, required_header_keys, has_active_credential]
+  properties:
+    id:
+      type: string
+    flow_mode:
+      type: string
+      enum: [user, vk]
+    status:
+      type: string
+      enum: [pending, completed, expired]
+    relay:
+      $ref: '#/RelaySessionSummary'
+    user_id:
+      type: string
+      nullable: true
+    user:
+      allOf:
+        - $ref: './mcp.yaml#/MCPUserSummary'
+      nullable: true
+    virtual_key:
+      allOf:
+        - $ref: './mcp.yaml#/MCPVirtualKeySummary'
+      nullable: true
+    expires_at:
+      type: string
+      format: date-time
+    created_at:
+      type: string
+      format: date-time
+    required_header_keys:
+      type: array
+      items:
+        type: string
+      description: The header names the relay declares
+    submitted_keys:
+      type: array
+      items:
+        type: string
+      description: Names of the headers the flow's identity already submitted, never values
+    has_active_credential:
+      type: boolean
+
+RelayHeadersSubmitRequest:
+  type: object
+  required: [headers]
+  properties:
+    headers:
+      type: object
+      additionalProperties:
+        type: string
+      description: Header name to value. A declared header left out keeps the value already stored.
+
+RelayHeadersSubmitResponse:
+  type: object
+  required: [status, credential_id]
+  properties:
+    status:
+      type: string
+      enum: [success]
+    credential_id:
+      type: string
+    updated_at:
+      type: string
+      format: date-time

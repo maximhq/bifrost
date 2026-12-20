@@ -1117,12 +1117,41 @@
 		"quickStartGuide": "Quick Start Guide",
 		"readMore": "Read More",
 		"items": {
-			"quickStart": ["HTTP Transport Setup", "Go Package Usage", "Docker Guide"],
-			"architecture": ["System Overview", "Request Flow", "Concurrency Model", "Design Decisions"],
-			"usageGuides": ["Providers Setup", "Key Management", "Error Handling", "Memory & Networking"],
-			"contributing": ["Contributing Guide", "Adding Providers", "Plugin Development", "Code Conventions"],
-			"integrationExamples": ["OpenAI Integration", "Anthropic Integration", "GenAI Integration", "Migration Guides"],
-			"benchmarks": ["5K RPS Test Results", "Performance Metrics", "Configuration Tuning", "Hardware Comparisons"]
+			"quickStart": [
+				"HTTP Transport Setup",
+				"Go Package Usage",
+				"Docker Guide"
+			],
+			"architecture": [
+				"System Overview",
+				"Request Flow",
+				"Concurrency Model",
+				"Design Decisions"
+			],
+			"usageGuides": [
+				"Providers Setup",
+				"Key Management",
+				"Error Handling",
+				"Memory & Networking"
+			],
+			"contributing": [
+				"Contributing Guide",
+				"Adding Providers",
+				"Plugin Development",
+				"Code Conventions"
+			],
+			"integrationExamples": [
+				"OpenAI Integration",
+				"Anthropic Integration",
+				"GenAI Integration",
+				"Migration Guides"
+			],
+			"benchmarks": [
+				"5K RPS Test Results",
+				"Performance Metrics",
+				"Configuration Tuning",
+				"Hardware Comparisons"
+			]
 		}
 	},
 	"warp": {
@@ -1701,8 +1730,19 @@
 				"header": "Custom header",
 				"query": "Query parameter",
 				"basic": "Basic auth",
-				"none": "No authentication"
-			}
+				"none": "No authentication",
+				"perUserOauth": "Per-user OAuth",
+				"perUserHeaders": "Per-user headers"
+			},
+			"perUserOauthInfo": "Each user or virtual key signs in to the upstream once with their own account. Calls carry their token as Authorization: Bearer; a call with no sign-in is answered 401 with a link to sign in.",
+			"perUserHeadersInfo": "Each user or virtual key submits their own values for the headers below once. Calls carry their values; a call with none is answered 401 with a link to submit them.",
+			"oauthClientTitle": "OAuth client",
+			"oauthClientNew": "Bifrost registers this OAuth client when you save. Fields left empty are discovered from the relay's base URL.",
+			"oauthClientRegistered": "This relay has a registered OAuth client. Leave the fields empty to keep it.",
+			"oauthClientReplaceWarning": "Saving registers a new OAuth client from these fields. Every user and virtual key has to sign in again.",
+			"perUserHeaderKeysLabel": "Header names",
+			"perUserHeaderKeysInfo": "The headers each user or virtual key supplies, comma-separated, e.g. X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Adding a header name, or switching to another auth type, asks everyone who already submitted values to submit them again."
 		},
 		"endpointConfig": {
 			"tabs": {
@@ -1791,6 +1831,33 @@
 			"blockChar_other": "${{price}} per {{count}} chars",
 			"withMinimum": "{{pricing}}, min {{min}}",
 			"reportedCost": "reported cost"
+		},
+		"sessions": {
+			"title": "Relay credentials",
+			"description": "Each user's and virtual key's own sign-in or header values for per-user relays, and sign-ins still pending.",
+			"viewCredentials": "Credentials",
+			"searchPlaceholder": "Search relay, user or virtual key...",
+			"loadFailed": "Failed to load relay credentials: {{message}}",
+			"empty": "No relay credentials yet. They appear when a user or virtual key signs in to a per-user relay or submits its header values.",
+			"relay": "Relay",
+			"revoke": "Revoke",
+			"revokeTitle": "Revoke this relay credential?",
+			"revokeBody": "Bifrost deletes it, so the next call through the relay is told to sign in or submit its values again.",
+			"revoked": "Relay credential revoked",
+			"completed": "Signed in. Calls through the relay now send this account's token.",
+			"callbackFailed": "Signing in failed: {{message}}",
+			"previous": "Previous",
+			"next": "Next"
+		},
+		"auth": {
+			"signInTitle": "Sign in to {{name}}",
+			"signInBody": "You'll be sent to the provider to sign in. Bifrost then sends your own token on your calls through this relay.",
+			"headersTitle": "Your header values for {{name}}",
+			"headersBody": "This relay needs your own values for these headers. They are stored encrypted and only sent on your own calls through it.",
+			"savedTitle": "Values saved",
+			"savedBody": "Bifrost stored your values for {{name}}. You can close this tab and retry the original request.",
+			"successBody": "Bifrost stored your token for {{name}}. You can close this tab and retry the original request.",
+			"retryHint": "Call the relay again to get a fresh link."
 		}
 	},
 	"claudeCode": {

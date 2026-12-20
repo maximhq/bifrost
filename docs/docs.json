@@ -269,6 +269,7 @@
               "relays/routes",
               "relays/pricing",
               "relays/async-jobs",
+              "relays/per-user-credentials",
               "relays/troubleshooting"
             ]
           },

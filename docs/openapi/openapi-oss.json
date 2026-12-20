@@ -95575,6 +95575,769 @@
         }
       }
     },
+    "/api/relay-sessions": {
+      "get": {
+        "operationId": "listRelaySessions",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated user, for their own rows - exempt from RBAC |\n| `Relays:View` | RBAC role or API key scope, to list other users' and virtual keys' credentials |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List per-user relay credentials",
+        "description": "Lists the per-user relay credentials visible to the requester: OAuth tokens,\nheader credentials, and sign-ins and header submissions still pending, for\nrelays whose auth type is `per_user_oauth` or `per_user_headers`. No row\ncarries a token or a header value. When a credential and a pending flow\nexist for the same identity and relay, only the credential is listed.\n\nA user lists their own user-mode rows. With `Relays:View` (Enterprise),\nor on a gateway without users, they list every row their data access\nallows. MCP client credentials are never listed here; they are on\nGET /api/mcp/sessions.\n",
+        "tags": [
+          "Relays"
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Free-text search over the relay name, user, and virtual key.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "relay_name",
+            "in": "query",
+            "description": "Comma-separated relay names to include.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Comma-separated statuses to include (active, pending, needs_reauth, needs_update, orphaned).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "auth_mode",
+            "in": "query",
+            "description": "Comma-separated identity kinds to include (user, vk).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "`token` (OAuth credentials and pending sign-ins) and/or `header` (header credentials and pending submissions). Omit for both.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "virtual_key_id",
+            "in": "query",
+            "description": "Comma-separated virtual key IDs to include.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "description": "Comma-separated user IDs to include.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of rows to return. Values above 500 are clamped to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Number of rows to skip.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Relay credentials visible to the requester",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelaySessionsListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay-sessions/connect": {
+      "post": {
+        "operationId": "connectRelaySession",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any signed-in user the relay is granted to - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Connect your own credential to a relay",
+        "description": "Starts the signed-in user's own sign-in to a per-user relay they may call:\nthe first one, or a fresh one in place of a pending, expired or rejected\ncredential.\n\n- **`per_user_oauth`**: starts or reuses the user's pending OAuth flow and\n  returns the provider's authorize URL for the browser to open. With\n  `return_url`, the OAuth callback returns the browser to that page, adding\n  `status=success|failed` and, on failure, `error`.\n- **`per_user_headers`**: starts a submission flow and returns its ID with\n  the header names to send to PUT /api/relay-sessions/header-flows/{id}.\n\nNeeds a signed-in user (403 otherwise). A relay the user may not call\nanswers 404, as if it did not exist.\n",
+        "tags": [
+          "Relays"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "relay_name"
+                ],
+                "properties": {
+                  "relay_name": {
+                    "type": "string",
+                    "description": "The per-user relay to connect"
+                  },
+                  "origin": {
+                    "type": "string",
+                    "enum": [
+                      "home"
+                    ],
+                    "description": "`home` returns the OAuth callback to the Home page, naming the relay"
+                  },
+                  "return_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Where the browser lands when the sign-in ends: a dashboard path under\n/workspace/ (without server.base_path), or an absolute URL whose origin\nis listed in client_config.mcp_oauth_return_url_allowlist. Bifrost adds\nstatus=success or status=failed and, on failure, error to its query.\n"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Sign-in started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "flow_id"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "oauth",
+                        "headers"
+                      ]
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "description": "`oauth` only: the provider's authorize URL for the browser to open"
+                    },
+                    "required_header_keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "`headers` only: the header names to submit"
+                    },
+                    "missing_header_keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "`headers` only: required header names the user's stored values lack. Empty when they have none stored."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing relay_name, a malformed body, an unknown origin, or a return_url that is not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No signed-in user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The relay does not exist or the user may not call it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The relay takes no per-user credential or has no registered OAuth client yet; or another sign-in replaced this one while it was starting (try again)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The OAuth or per-user headers provider is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay-sessions/{id}": {
+      "delete": {
+        "operationId": "revokeRelaySession",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated user, for their own rows - exempt from RBAC |\n| `Relays:Delete` | RBAC role or API key scope, to revoke anyone else's |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Revoke a per-user relay credential",
+        "description": "Deletes a relay credential or pending sign-in by its ID: an OAuth token\n(with any pending sign-in of the same identity and relay), a header\ncredential (with any pending submission of the same identity and relay),\nor a pending flow. The relay's next call by that identity is told to sign\nin or submit its values again. Bifrost does not revoke the token at the\nprovider. An MCP client's credential ID answers 404.\n",
+        "tags": [
+          "Relays"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Credential or flow row ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The row is someone else's and the requester may not revoke others' relay credentials"
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay-sessions/oauth-flows/{id}": {
+      "get": {
+        "operationId": "getRelayOAuthFlow",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get a pending relay sign-in",
+        "description": "Returns a pending relay sign-in for the page a `relay_auth_required` link\nopens: the relay, who the token will belong to, and whether they already\nhold an active one. A user-mode sign-in is only its own user's (403\notherwise). An MCP client's flow ID answers 404.\n",
+        "tags": [
+          "Relays"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Flow row ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Flow detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayOAuthFlowDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The sign-in is bound to another user"
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay-sessions/oauth-flows/{id}/start": {
+      "get": {
+        "operationId": "startRelayOAuthFlow",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Start a pending relay sign-in",
+        "description": "Returns the provider's authorize URL for a pending relay sign-in. The\nbrowser completes it at the provider, which redirects back to\n`/api/oauth/callback`; Bifrost stores the token for the flow's identity and\nsends the browser to the relay pages. Returns 410 when the flow is no\nlonger pending.\n",
+        "tags": [
+          "Relays"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Flow row ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorize URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "authorize_url"
+                  ],
+                  "properties": {
+                    "authorize_url": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The sign-in is bound to another user"
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The flow is no longer pending; call the relay again for a new one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OAuth provider not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay-sessions/header-flows/{id}": {
+      "get": {
+        "operationId": "getRelayHeadersFlow",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get a pending relay header submission",
+        "description": "Returns a pending relay header submission for the page a\n`relay_auth_required` link opens: the relay, the header names it declares,\nand which of them the flow's identity already submitted (names only). A\nflow whose relay is gone or no longer takes per-user headers, or an MCP\nclient's flow ID, answers 404.\n",
+        "tags": [
+          "Relays"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Flow row ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Flow detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayHeadersFlowDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The submission is bound to another user"
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "submitRelayHeadersFlow",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | The flow's own user, a dashboard session that may see it, or the link's temp token - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Submit header values for a relay",
+        "description": "Stores the submitted values for the headers the relay declares and\nconsumes the flow. A declared header left out keeps the value already\nstored; any header the relay does not declare is dropped. Nothing is sent\nupstream until the identity's next call through the relay.\n",
+        "tags": [
+          "Relays"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Flow row ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "headers"
+                ],
+                "properties": {
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Header name to value. A declared header left out keeps the value already stored."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Values stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "credential_id"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "success"
+                      ]
+                    },
+                    "credential_id": {
+                      "type": "string"
+                    },
+                    "updated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A declared header has no value, or the body is malformed"
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The submission is bound to another user"
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The flow has expired; call the relay again for a new one"
+          },
+          "503": {
+            "description": "The per-user headers provider is not configured"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/relay-logs": {
       "get": {
         "operationId": "getRelayLogs",
@@ -101377,6 +102140,44 @@
               "exchange_error": {
                 "type": "string",
                 "description": "token_exchange only. The identity provider's error code and description when it refused the exchange"
+              }
+            }
+          },
+          "relay_auth_required": {
+            "type": "object",
+            "description": "Set on a 401 from a per-user relay when the user or virtual key making the call has no usable credential for it yet. The error type is `relay_auth_required`, and the message carries the URL too.\n",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "oauth",
+                  "headers"
+                ]
+              },
+              "relay_name": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "authorize_url": {
+                "type": "string",
+                "description": "`oauth` only: the page to sign in on"
+              },
+              "session_id": {
+                "type": "string",
+                "description": "The pending flow"
+              },
+              "submit_url": {
+                "type": "string",
+                "description": "`headers` only: the page to submit header values on"
+              },
+              "required_header_keys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "`headers` only: the header names to submit"
               }
             }
           },
@@ -137490,10 +138291,12 @@
               "query",
               "basic",
               "aws_sigv4",
-              "none"
+              "none",
+              "per_user_oauth",
+              "per_user_headers"
             ],
             "default": "bearer",
-            "description": "`bearer` sends `Authorization: Bearer <value>`; `header` sends `<header_name>: <value_prefix><value>`; `query` appends `?<query_param>=<value>`; `basic` sends `Authorization: Basic base64(<value>)` where the value is `user:password`; `aws_sigv4` signs the request with `credential.aws`; `none` injects nothing.\n"
+            "description": "`bearer` sends `Authorization: Bearer <value>`; `header` sends `<header_name>: <value_prefix><value>`; `query` appends `?<query_param>=<value>`; `basic` sends `Authorization: Basic base64(<value>)` where the value is `user:password`; `aws_sigv4` signs the request with `credential.aws`; `none` injects nothing. `per_user_oauth` sends the OAuth token of the user or virtual key making the call as `Authorization: Bearer <token>`; `per_user_headers` sends the values the user or virtual key submitted for the headers in `per_user_header_keys`. The two per-user types take no `credential`.\n"
           },
           "header_name": {
             "type": "string",
@@ -137509,6 +138312,26 @@
           },
           "aws": {
             "$ref": "#/components/schemas/RelayAWSAuthConfig"
+          },
+          "oauth_config": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OAuthConfigRequest"
+              }
+            ],
+            "description": "For `per_user_oauth`. The OAuth client the relay signs users and virtual keys in with. Bifrost registers it when the relay is saved, using discovery and dynamic client registration for any field left out (`server_url` defaults to `base_url`). Write-only: never returned. Required on create; on update, leave it out to keep the registered client, or send it to register a new one, which marks every stored token for sign-in again.\n"
+          },
+          "oauth_config_id": {
+            "type": "string",
+            "readOnly": true,
+            "description": "For `per_user_oauth`. The registered OAuth client. Set by Bifrost; a value sent is ignored."
+          },
+          "per_user_header_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Required for `per_user_headers`. The header names each user or virtual key submits values for. A name may not repeat or also be an `extra_headers` key. Adding a name marks every stored value set as needing an update.\n"
           }
         },
         "required": [
@@ -137531,7 +138354,7 @@
       },
       "RelayCredential": {
         "type": "object",
-        "description": "The one secret the relay signs in with. `value` is used by every auth type except `aws_sigv4`, which reads `aws`. Omit for `auth.type: none`. In responses every secret is redacted; an update that sends a redacted placeholder back keeps the stored value.\n",
+        "description": "The one secret the relay signs in with. `value` is used by every auth type except `aws_sigv4`, which reads `aws`. Omit for `auth.type` `none`, `per_user_oauth` and `per_user_headers`. In responses every secret is redacted; an update that sends a redacted placeholder back keeps the stored value.\n",
         "properties": {
           "value": {
             "description": "A secret-capable value. Serialized as an object with the resolved `value` plus\nreference metadata; on input, a bare string is also accepted — plain text,\n`env.VAR_NAME`, or `vault.path/to/secret` (references resolve at runtime and\nonly the reference is persisted).\n",
@@ -137910,6 +138733,323 @@
             "minimum": 0,
             "default": 0,
             "description": "Least number of billed units once a quantity was read."
+          }
+        }
+      },
+      "RelaySessionRow": {
+        "type": "object",
+        "description": "One per-user relay credential or pending sign-in: an OAuth token (`token`), a\nheader credential (`header`), or a sign-in or header submission not finished\nyet (`flow`). It never carries a token or a header value.\n",
+        "required": [
+          "id",
+          "kind",
+          "auth_kind",
+          "auth_mode",
+          "relay",
+          "status",
+          "created_at",
+          "is_own"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "token",
+              "header",
+              "flow"
+            ]
+          },
+          "auth_kind": {
+            "type": "string",
+            "enum": [
+              "oauth",
+              "headers"
+            ]
+          },
+          "auth_mode": {
+            "type": "string",
+            "enum": [
+              "user",
+              "vk"
+            ],
+            "description": "Whose credential it is - a signed-in user's or a virtual key's"
+          },
+          "relay": {
+            "type": "object",
+            "description": "The relay a credential or flow row is held for.",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "user_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "user": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MCPUserSummary"
+              }
+            ],
+            "nullable": true
+          },
+          "virtual_key": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MCPVirtualKeySummary"
+              }
+            ],
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "pending",
+              "needs_reauth",
+              "needs_update",
+              "orphaned"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "OAuth tokens and pending flows only"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_refreshed_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Header credentials only - when the values were last submitted"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "has_refresh_token": {
+            "type": "boolean"
+          },
+          "is_own": {
+            "type": "boolean",
+            "description": "The row is the requesting user's own"
+          }
+        }
+      },
+      "RelaySessionsListResponse": {
+        "type": "object",
+        "required": [
+          "sessions",
+          "count",
+          "total_count",
+          "limit",
+          "offset"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelaySessionRow"
+            }
+          },
+          "count": {
+            "type": "integer"
+          },
+          "total_count": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        }
+      },
+      "RelayOAuthFlowDetail": {
+        "type": "object",
+        "description": "A pending relay sign-in, for the relay sign-in page.",
+        "required": [
+          "id",
+          "flow_mode",
+          "status",
+          "relay",
+          "expires_at",
+          "created_at",
+          "has_active_token"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "flow_mode": {
+            "type": "string",
+            "enum": [
+              "user",
+              "vk"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "authorized",
+              "failed",
+              "expired"
+            ]
+          },
+          "relay": {
+            "type": "object",
+            "description": "The relay a credential or flow row is held for.",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "user_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "user": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MCPUserSummary"
+              }
+            ],
+            "nullable": true
+          },
+          "virtual_key": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MCPVirtualKeySummary"
+              }
+            ],
+            "nullable": true
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "has_active_token": {
+            "type": "boolean",
+            "description": "The flow's identity already holds an active token for the relay"
+          }
+        }
+      },
+      "RelayHeadersFlowDetail": {
+        "type": "object",
+        "description": "A pending relay header submission, for the relay submission page.",
+        "required": [
+          "id",
+          "flow_mode",
+          "status",
+          "relay",
+          "expires_at",
+          "created_at",
+          "required_header_keys",
+          "has_active_credential"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "flow_mode": {
+            "type": "string",
+            "enum": [
+              "user",
+              "vk"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "completed",
+              "expired"
+            ]
+          },
+          "relay": {
+            "type": "object",
+            "description": "The relay a credential or flow row is held for.",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "user_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "user": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MCPUserSummary"
+              }
+            ],
+            "nullable": true
+          },
+          "virtual_key": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MCPVirtualKeySummary"
+              }
+            ],
+            "nullable": true
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "required_header_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The header names the relay declares"
+          },
+          "submitted_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the headers the flow's identity already submitted, never values"
+          },
+          "has_active_credential": {
+            "type": "boolean"
           }
         }
       },

@@ -210,6 +210,7 @@ export const baseApi = createApi({
 		"PromptDeployments",
 		"AuthType",
 		"MCPSessions",
+		"RelaySessions",
 		"MCPPerUserHeaderCredentials",
 		"MCPLibrary",
 		"FeatureFlags",

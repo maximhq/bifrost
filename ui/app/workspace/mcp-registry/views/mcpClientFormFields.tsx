@@ -37,7 +37,7 @@ import {
 } from "@/lib/types/schemas";
 import { parseArrayFromText } from "@/lib/utils/array";
 import { supportsLastUserCredential, supportsPerUserDiscovery } from "@/lib/utils/mcpPerUserDiscovery";
-import { buildOAuthConfigPayload } from "./mcpClientOAuthPayload";
+import { buildOAuthConfigPayload } from "@/lib/utils/oauthConfigPayload";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 import { Info } from "lucide-react";

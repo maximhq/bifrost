@@ -1728,8 +1728,19 @@
 				"header": "自訂標頭",
 				"query": "查詢參數",
 				"basic": "Basic 驗證",
-				"none": "無驗證"
-			}
+				"none": "無驗證",
+				"perUserOauth": "按使用者 OAuth",
+				"perUserHeaders": "按使用者標頭"
+			},
+			"perUserOauthInfo": "每個使用者或虛擬金鑰以自己的帳號登入上游一次。呼叫會以 Authorization: Bearer 帶上其權杖；未登入的呼叫會傳回 401 及登入連結。",
+			"perUserHeadersInfo": "每個使用者或虛擬金鑰為下方的標頭提交一次自己的值。呼叫會帶上這些值；沒有值的呼叫會傳回 401 及提交連結。",
+			"oauthClientTitle": "OAuth 用戶端",
+			"oauthClientNew": "儲存時 Bifrost 會註冊此 OAuth 用戶端。留空的欄位會從中繼的基礎 URL 自動探索。",
+			"oauthClientRegistered": "此中繼已有註冊的 OAuth 用戶端。保持欄位空白即可保留。",
+			"oauthClientReplaceWarning": "儲存後會依這些欄位註冊新的 OAuth 用戶端。所有使用者和虛擬金鑰都必須重新登入。",
+			"perUserHeaderKeysLabel": "標頭名稱",
+			"perUserHeaderKeysInfo": "每個使用者或虛擬金鑰需提供的標頭，以逗號分隔，例如 X-API-Key, X-Tenant-ID。",
+			"perUserHeaderKeysChangeWarning": "新增標頭名稱或切換到其他驗證類型後，已提交值的所有人都必須重新提交。"
 		},
 		"endpointConfig": {
 			"tabs": {
@@ -1815,6 +1826,33 @@
 			"blockChar_other": "${{price}} / {{count}} 字元",
 			"withMinimum": "{{pricing}}，最少 {{min}}",
 			"reportedCost": "回報成本"
+		},
+		"sessions": {
+			"title": "中繼憑證",
+			"description": "每位使用者與虛擬金鑰在逐使用者中繼上的登入或標頭值，以及仍在等待中的登入。",
+			"viewCredentials": "憑證",
+			"searchPlaceholder": "搜尋中繼、使用者或虛擬金鑰...",
+			"loadFailed": "無法載入中繼憑證：{{message}}",
+			"empty": "尚無中繼憑證。當使用者或虛擬金鑰登入逐使用者中繼或提交其標頭值時，憑證會顯示於此。",
+			"relay": "中繼",
+			"revoke": "撤銷",
+			"revokeTitle": "要撤銷此中繼憑證嗎？",
+			"revokeBody": "Bifrost 會刪除它，之後透過此中繼的呼叫將被要求重新登入或重新提交值。",
+			"revoked": "已撤銷中繼憑證",
+			"completed": "已登入。透過此中繼的呼叫現在會傳送此帳號的權杖。",
+			"callbackFailed": "登入失敗：{{message}}",
+			"previous": "上一頁",
+			"next": "下一頁"
+		},
+		"auth": {
+			"signInTitle": "登入 {{name}}",
+			"signInBody": "您將被導向提供者進行登入。之後 Bifrost 會在您透過此中繼的呼叫中傳送您自己的權杖。",
+			"headersTitle": "您在 {{name}} 的標頭值",
+			"headersBody": "此中繼需要您為這些標頭提供自己的值。它們會加密儲存，且只在您自己的呼叫中傳送。",
+			"savedTitle": "已儲存值",
+			"savedBody": "Bifrost 已儲存您在 {{name}} 的值。您可以關閉此分頁並重試原始請求。",
+			"successBody": "Bifrost 已儲存您在 {{name}} 的權杖。您可以關閉此分頁並重試原始請求。",
+			"retryHint": "再次呼叫此中繼以取得新連結。"
 		}
 	},
 	"claudeCode": {

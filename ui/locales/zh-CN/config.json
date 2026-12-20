@@ -1116,12 +1116,41 @@
 		"quickStartGuide": "快速入门指南",
 		"readMore": "阅读更多",
 		"items": {
-			"quickStart": ["HTTP Transport 设置", "Go 包使用", "Docker 指南"],
-			"architecture": ["系统概览", "请求流程", "并发模型", "设计决策"],
-			"usageGuides": ["提供商设置", "密钥管理", "错误处理", "内存与网络"],
-			"contributing": ["贡献指南", "添加提供商", "插件开发", "代码规范"],
-			"integrationExamples": ["OpenAI 集成", "Anthropic 集成", "GenAI 集成", "迁移指南"],
-			"benchmarks": ["5K RPS 测试结果", "性能指标", "配置调优", "硬件对比"]
+			"quickStart": [
+				"HTTP Transport 设置",
+				"Go 包使用",
+				"Docker 指南"
+			],
+			"architecture": [
+				"系统概览",
+				"请求流程",
+				"并发模型",
+				"设计决策"
+			],
+			"usageGuides": [
+				"提供商设置",
+				"密钥管理",
+				"错误处理",
+				"内存与网络"
+			],
+			"contributing": [
+				"贡献指南",
+				"添加提供商",
+				"插件开发",
+				"代码规范"
+			],
+			"integrationExamples": [
+				"OpenAI 集成",
+				"Anthropic 集成",
+				"GenAI 集成",
+				"迁移指南"
+			],
+			"benchmarks": [
+				"5K RPS 测试结果",
+				"性能指标",
+				"配置调优",
+				"硬件对比"
+			]
 		}
 	},
 	"warp": {
@@ -1691,8 +1720,19 @@
 				"header": "自定义请求头",
 				"query": "查询参数",
 				"basic": "Basic 认证",
-				"none": "无认证"
-			}
+				"none": "无认证",
+				"perUserOauth": "按用户 OAuth",
+				"perUserHeaders": "按用户请求头"
+			},
+			"perUserOauthInfo": "每个用户或虚拟密钥使用自己的账号登录上游一次。调用会以 Authorization: Bearer 携带其令牌；未登录的调用会返回 401 及登录链接。",
+			"perUserHeadersInfo": "每个用户或虚拟密钥为下方的请求头提交一次自己的值。调用会携带这些值；没有值的调用会返回 401 及提交链接。",
+			"oauthClientTitle": "OAuth 客户端",
+			"oauthClientNew": "保存时 Bifrost 会注册此 OAuth 客户端。留空的字段将从中继的基础 URL 自动发现。",
+			"oauthClientRegistered": "此中继已有注册的 OAuth 客户端。保持字段为空即可保留它。",
+			"oauthClientReplaceWarning": "保存后会根据这些字段注册新的 OAuth 客户端。所有用户和虚拟密钥都需要重新登录。",
+			"perUserHeaderKeysLabel": "请求头名称",
+			"perUserHeaderKeysInfo": "每个用户或虚拟密钥需提供的请求头，以逗号分隔，例如 X-API-Key, X-Tenant-ID。",
+			"perUserHeaderKeysChangeWarning": "添加请求头名称或切换到其他认证类型后，已提交值的所有人都需要重新提交。"
 		},
 		"endpointConfig": {
 			"tabs": {
@@ -1778,6 +1818,33 @@
 			"blockChar_other": "${{price}} / {{count}} 字符",
 			"withMinimum": "{{pricing}}，最少 {{min}}",
 			"reportedCost": "上报成本"
+		},
+		"sessions": {
+			"title": "中继凭据",
+			"description": "每个用户和虚拟密钥在按用户中继上自己的登录或请求头值，以及仍在等待的登录。",
+			"viewCredentials": "凭据",
+			"searchPlaceholder": "搜索中继、用户或虚拟密钥...",
+			"loadFailed": "加载中继凭据失败：{{message}}",
+			"empty": "还没有中继凭据。当用户或虚拟密钥登录按用户中继或提交其请求头值时，凭据会显示在这里。",
+			"relay": "中继",
+			"revoke": "撤销",
+			"revokeTitle": "撤销此中继凭据？",
+			"revokeBody": "Bifrost 会删除它，之后通过该中继的调用将被要求重新登录或重新提交值。",
+			"revoked": "中继凭据已撤销",
+			"completed": "已登录。通过该中继的调用现在会发送此账号的令牌。",
+			"callbackFailed": "登录失败：{{message}}",
+			"previous": "上一页",
+			"next": "下一页"
+		},
+		"auth": {
+			"signInTitle": "登录 {{name}}",
+			"signInBody": "你将被转到提供方进行登录。之后 Bifrost 会在你通过此中继的调用中发送你自己的令牌。",
+			"headersTitle": "你在 {{name}} 上的请求头值",
+			"headersBody": "此中继需要你为这些请求头提供自己的值。它们会加密存储，并且只在你自己的调用中发送。",
+			"savedTitle": "值已保存",
+			"savedBody": "Bifrost 已保存你在 {{name}} 上的值。你可以关闭此标签页并重试原始请求。",
+			"successBody": "Bifrost 已保存你在 {{name}} 上的令牌。你可以关闭此标签页并重试原始请求。",
+			"retryHint": "再次调用该中继以获取新链接。"
 		}
 	},
 	"skillsSettings": {

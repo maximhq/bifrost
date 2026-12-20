@@ -1720,8 +1720,19 @@
 				"header": "사용자 지정 헤더",
 				"query": "쿼리 매개변수",
 				"basic": "Basic 인증",
-				"none": "인증 없음"
-			}
+				"none": "인증 없음",
+				"perUserOauth": "사용자별 OAuth",
+				"perUserHeaders": "사용자별 헤더"
+			},
+			"perUserOauthInfo": "각 사용자 또는 가상 키는 자신의 계정으로 업스트림에 한 번 로그인합니다. 호출에는 해당 토큰이 Authorization: Bearer로 포함되며, 로그인하지 않은 호출에는 로그인 링크와 함께 401이 반환됩니다.",
+			"perUserHeadersInfo": "각 사용자 또는 가상 키는 아래 헤더에 대한 자신의 값을 한 번 제출합니다. 호출에는 해당 값이 포함되며, 값이 없는 호출에는 제출 링크와 함께 401이 반환됩니다.",
+			"oauthClientTitle": "OAuth 클라이언트",
+			"oauthClientNew": "저장하면 Bifrost가 이 OAuth 클라이언트를 등록합니다. 비워 둔 필드는 릴레이의 기본 URL에서 검색됩니다.",
+			"oauthClientRegistered": "이 릴레이에는 등록된 OAuth 클라이언트가 있습니다. 유지하려면 필드를 비워 두세요.",
+			"oauthClientReplaceWarning": "저장하면 이 필드로 새 OAuth 클라이언트가 등록됩니다. 모든 사용자와 가상 키가 다시 로그인해야 합니다.",
+			"perUserHeaderKeysLabel": "헤더 이름",
+			"perUserHeaderKeysInfo": "각 사용자 또는 가상 키가 제공하는 헤더(쉼표로 구분). 예: X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "헤더 이름을 추가하거나 다른 인증 유형으로 전환하면 이미 값을 제출한 모든 사람에게 다시 제출하도록 요청합니다."
 		},
 		"endpointConfig": {
 			"tabs": {
@@ -1807,6 +1818,33 @@
 			"blockChar_other": "${{price}} / {{count}}자",
 			"withMinimum": "{{pricing}}, 최소 {{min}}",
 			"reportedCost": "보고된 비용"
+		},
+		"sessions": {
+			"title": "릴레이 자격 증명",
+			"description": "사용자별 릴레이에 대한 각 사용자와 가상 키 고유의 로그인 또는 헤더 값, 그리고 아직 대기 중인 로그인.",
+			"viewCredentials": "자격 증명",
+			"searchPlaceholder": "릴레이, 사용자 또는 가상 키 검색...",
+			"loadFailed": "릴레이 자격 증명을 불러오지 못했습니다: {{message}}",
+			"empty": "아직 릴레이 자격 증명이 없습니다. 사용자나 가상 키가 사용자별 릴레이에 로그인하거나 헤더 값을 제출하면 표시됩니다.",
+			"relay": "릴레이",
+			"revoke": "취소",
+			"revokeTitle": "이 릴레이 자격 증명을 취소할까요?",
+			"revokeBody": "Bifrost가 이를 삭제하므로 다음 릴레이 호출 시 다시 로그인하거나 값을 다시 제출하라는 안내를 받습니다.",
+			"revoked": "릴레이 자격 증명이 취소되었습니다",
+			"completed": "로그인했습니다. 이제 릴레이를 통한 호출에 이 계정의 토큰이 전송됩니다.",
+			"callbackFailed": "로그인 실패: {{message}}",
+			"previous": "이전",
+			"next": "다음"
+		},
+		"auth": {
+			"signInTitle": "{{name}}에 로그인",
+			"signInBody": "로그인을 위해 제공자에게 이동합니다. 이후 Bifrost는 이 릴레이를 통한 호출에 사용자 본인의 토큰을 보냅니다.",
+			"headersTitle": "{{name}}의 헤더 값",
+			"headersBody": "이 릴레이에는 이 헤더들에 대한 본인의 값이 필요합니다. 값은 암호화되어 저장되며 본인의 호출에만 전송됩니다.",
+			"savedTitle": "값이 저장되었습니다",
+			"savedBody": "Bifrost가 {{name}}의 값을 저장했습니다. 이 탭을 닫고 원래 요청을 다시 시도할 수 있습니다.",
+			"successBody": "Bifrost가 {{name}}의 토큰을 저장했습니다. 이 탭을 닫고 원래 요청을 다시 시도할 수 있습니다.",
+			"retryHint": "새 링크를 받으려면 릴레이를 다시 호출하세요."
 		}
 	},
 	"skillsSettings": {

@@ -1117,12 +1117,41 @@
 		"quickStartGuide": "Guia de início rápido",
 		"readMore": "Ler mais",
 		"items": {
-			"quickStart": ["Configuração do transporte HTTP", "Utilização do pacote Go", "Guia do Docker"],
-			"architecture": ["Visão geral do sistema", "Fluxo de pedidos", "Modelo de concorrência", "Decisões de design"],
-			"usageGuides": ["Configuração de fornecedores", "Gestão de chaves", "Tratamento de erros", "Memória e rede"],
-			"contributing": ["Guia de contribuição", "Adicionar fornecedores", "Desenvolvimento de plugins", "Convenções de código"],
-			"integrationExamples": ["Integração com OpenAI", "Integração com Anthropic", "Integração com GenAI", "Guias de migração"],
-			"benchmarks": ["Resultados do teste de 5K RPS", "Métricas de desempenho", "Ajuste de configuração", "Comparações de hardware"]
+			"quickStart": [
+				"Configuração do transporte HTTP",
+				"Utilização do pacote Go",
+				"Guia do Docker"
+			],
+			"architecture": [
+				"Visão geral do sistema",
+				"Fluxo de pedidos",
+				"Modelo de concorrência",
+				"Decisões de design"
+			],
+			"usageGuides": [
+				"Configuração de fornecedores",
+				"Gestão de chaves",
+				"Tratamento de erros",
+				"Memória e rede"
+			],
+			"contributing": [
+				"Guia de contribuição",
+				"Adicionar fornecedores",
+				"Desenvolvimento de plugins",
+				"Convenções de código"
+			],
+			"integrationExamples": [
+				"Integração com OpenAI",
+				"Integração com Anthropic",
+				"Integração com GenAI",
+				"Guias de migração"
+			],
+			"benchmarks": [
+				"Resultados do teste de 5K RPS",
+				"Métricas de desempenho",
+				"Ajuste de configuração",
+				"Comparações de hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1693,8 +1722,19 @@
 				"header": "Cabeçalho personalizado",
 				"query": "Parâmetro de consulta",
 				"basic": "Autenticação Basic",
-				"none": "Sem autenticação"
-			}
+				"none": "Sem autenticação",
+				"perUserOauth": "OAuth por usuário",
+				"perUserHeaders": "Cabeçalhos por usuário"
+			},
+			"perUserOauthInfo": "Cada usuário ou chave virtual entra no upstream uma vez com a própria conta. As chamadas levam o token dele como Authorization: Bearer; uma chamada sem login recebe 401 com um link para entrar.",
+			"perUserHeadersInfo": "Cada usuário ou chave virtual envia uma vez os próprios valores para os cabeçalhos abaixo. As chamadas levam esses valores; uma chamada sem eles recebe 401 com um link para enviá-los.",
+			"oauthClientTitle": "Cliente OAuth",
+			"oauthClientNew": "O Bifrost registra este cliente OAuth ao salvar. Os campos deixados em branco são descobertos a partir da URL base do relay.",
+			"oauthClientRegistered": "Este relay tem um cliente OAuth registrado. Deixe os campos em branco para mantê-lo.",
+			"oauthClientReplaceWarning": "Salvar registra um novo cliente OAuth a partir destes campos. Todos os usuários e chaves virtuais precisarão entrar novamente.",
+			"perUserHeaderKeysLabel": "Nomes de cabeçalho",
+			"perUserHeaderKeysInfo": "Os cabeçalhos que cada usuário ou chave virtual fornece, separados por vírgulas, por exemplo X-API-Key, X-Tenant-ID.",
+			"perUserHeaderKeysChangeWarning": "Adicionar um nome de cabeçalho, ou mudar para outro tipo de autenticação, pede a todos que já enviaram valores que os enviem novamente."
 		},
 		"endpointConfig": {
 			"tabs": {
@@ -1783,6 +1823,33 @@
 			"blockChar_other": "${{price}} por {{count}} caracteres",
 			"withMinimum": "{{pricing}}, mín. {{min}}",
 			"reportedCost": "custo informado"
+		},
+		"sessions": {
+			"title": "Credenciais de relay",
+			"description": "O login ou os valores de cabeçalho próprios de cada usuário e chave virtual para relays por usuário, e logins ainda pendentes.",
+			"viewCredentials": "Credenciais",
+			"searchPlaceholder": "Pesquisar relay, usuário ou chave virtual...",
+			"loadFailed": "Falha ao carregar as credenciais de relay: {{message}}",
+			"empty": "Ainda não há credenciais de relay. Elas aparecem quando um usuário ou chave virtual faz login em um relay por usuário ou envia seus valores de cabeçalho.",
+			"relay": "Relay",
+			"revoke": "Revogar",
+			"revokeTitle": "Revogar esta credencial de relay?",
+			"revokeBody": "O Bifrost a exclui, então a próxima chamada pelo relay será instruída a fazer login ou enviar seus valores novamente.",
+			"revoked": "Credencial de relay revogada",
+			"completed": "Login feito. As chamadas pelo relay agora enviam o token desta conta.",
+			"callbackFailed": "Falha no login: {{message}}",
+			"previous": "Anterior",
+			"next": "Próximo"
+		},
+		"auth": {
+			"signInTitle": "Entrar em {{name}}",
+			"signInBody": "Você será enviado ao provedor para fazer login. Depois, o Bifrost envia seu próprio token nas suas chamadas por este relay.",
+			"headersTitle": "Seus valores de cabeçalho para {{name}}",
+			"headersBody": "Este relay precisa dos seus próprios valores para estes cabeçalhos. Eles são armazenados criptografados e enviados apenas nas suas próprias chamadas por ele.",
+			"savedTitle": "Valores salvos",
+			"savedBody": "O Bifrost salvou seus valores para {{name}}. Você pode fechar esta aba e tentar a solicitação original novamente.",
+			"successBody": "O Bifrost salvou seu token para {{name}}. Você pode fechar esta aba e tentar a solicitação original novamente.",
+			"retryHint": "Chame o relay novamente para obter um novo link."
 		}
 	},
 	"skillsSettings": {

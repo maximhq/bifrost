@@ -3,7 +3,15 @@ import { BasePage } from "../../../core/pages/base.page";
 import { fillSelect } from "../../../core/utils/test-helpers";
 
 /** The auth types the add/edit sheets offer, by the label shown in the select. */
-export type RelayAuthLabel = "Bearer token" | "Custom header" | "Query parameter" | "Basic auth" | "AWS SigV4" | "No authentication";
+export type RelayAuthLabel =
+  | "Bearer token"
+  | "Custom header"
+  | "Query parameter"
+  | "Basic auth"
+  | "AWS SigV4"
+  | "No authentication"
+  | "Per-user OAuth"
+  | "Per-user headers";
 
 export type RelayConfigTab = "general" | "authentication" | "advanced" | "network" | "proxy";
 
