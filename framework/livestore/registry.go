@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"gorm.io/gorm"
 )
 
@@ -23,6 +24,9 @@ const (
 // providerKeyListsTable names the table behind Views.ProviderKeyLists. It is in the store's
 // internal range, so no component can create or drop a table under it.
 const providerKeyListsTable = internalPrefix + "provider_key_lists"
+
+const routerRankingGroupsTable = internalPrefix + "router_ranking_groups"
+const routerRankingGroupsKey = "routers"
 
 // KindMCPClient names the MCP client collection.
 const KindMCPClient Kind = "mcp_client"
@@ -181,6 +185,16 @@ type Views struct {
 	// provider with no keys has no entry. The slice is shared by every reader and must not be
 	// changed. Get allocates nothing.
 	ProviderKeyLists *Table[string, *[]schemas.Key]
+	// One immutable snapshot so a request can keep the same ownership
+	// across both ranking periods while another publish replaces it.
+	routerRankingGroups *Table[string, logstore.RouterRankingGroups]
+}
+
+// RouterRankingGroups returns the shared, read-only mapping of historical
+// rule IDs to routers. It is empty when each router owns only its own ID.
+func (v *Views) RouterRankingGroups() logstore.RouterRankingGroups {
+	groups, _ := v.routerRankingGroups.Get(routerRankingGroupsKey)
+	return groups
 }
 
 // Singletons holds the typed singleton of each settings kind. New registers every one of them, so a
@@ -219,7 +233,12 @@ func New(opts ...StoreOption) (*Store, error) {
 	if err := s.addTable(providerKeyListsTable, lists, KindProvider); err != nil {
 		return nil, err
 	}
-	s.Views = &Views{ProviderKeyLists: lists}
+	groups := newTable[string, logstore.RouterRankingGroups](routerRankingGroupsTable, tableOptions{})
+	if err := s.addTable(routerRankingGroupsTable, groups, ""); err != nil {
+		return nil, err
+	}
+	s.Views = &Views{ProviderKeyLists: lists, routerRankingGroups: groups}
+	cols.ModelRouters.Subscribe(s.rebuildRouterRankingGroups)
 	cols.ProviderKeys.Subscribe(s.rebuildProviderKeyLists)
 	return s, nil
 }
@@ -485,6 +504,49 @@ func (s *Store) rebuildProviderKeyLists(_ context.Context, changes []Change[regi
 		}
 		s.Views.ProviderKeyLists.Put(string(provider), &keys)
 	}
+}
+
+// rebuildRouterRankingGroups resolves ownership after the rule index is updated.
+// A router with the rule's ID wins, then the lowest ID among its split pieces.
+// Adding or removing one router can change another's ownership, so publish
+// all merged groups together. Single-ID routers need no mapping.
+func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registry.ModelRouter]) {
+	routers := s.Collections.ModelRouters
+	groups := make(logstore.RouterRankingGroups)
+	routers.Range(func(r *registry.ModelRouter) bool {
+		rules := registry.ModelRouterRoutingRules(r)
+		if len(rules) == 0 || len(rules) == 1 && rules[0] == r.Router.ID {
+			return true
+		}
+		ids := make([]string, 0, len(rules)+1)
+		seen := make(map[string]bool, len(rules))
+		for _, rule := range rules {
+			rule = strings.TrimSpace(rule)
+			if rule == "" || seen[rule] {
+				continue
+			}
+			seen[rule] = true
+			owner, ok := routers.Get(rule)
+			if !ok {
+				owner, ok = routers.GetBy(registry.ModelRouterByRoutingRule, rule)
+			}
+			if ok && owner.Router.ID == r.Router.ID {
+				ids = append(ids, rule)
+			}
+		}
+		if !seen[r.Router.ID] {
+			ids = append(ids, r.Router.ID)
+		}
+		if len(ids) > 1 {
+			groups.Add(r.Router.ID, ids)
+		}
+		return true
+	})
+	if len(groups) == 0 {
+		s.Views.routerRankingGroups.Delete(routerRankingGroupsKey)
+		return
+	}
+	s.Views.routerRankingGroups.Put(routerRankingGroupsKey, groups)
 }
 
 // registerGovernance registers the governance collections on s. A limit follows its holder: a

@@ -609,3 +609,33 @@ func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *Eval
 	})
 	return matched, err
 }
+
+func TestConditionalTargetSelection(t *testing.T) {
+	targets := []configstoreTables.TableModelRouterTarget{
+		{Tier: configstoreTables.ModelRouterTierSimple, Weight: 1},
+		{Weight: -1},
+		{Model: bifrost.Ptr("only"), Weight: 0},
+	}
+	got, ok := SelectModelRouterTarget(targets, "")
+	require.True(t, ok)
+	require.Equal(t, targets[2], got)
+	_, ok = SelectModelRouterTarget(targets[:2], "")
+	require.False(t, ok)
+	allocs := testing.AllocsPerRun(100, func() { SelectModelRouterTarget(targets, "") })
+	require.LessOrEqual(t, allocs, 1.0, "filter tier and weight in a single pass")
+}
+
+func BenchmarkSelectModelRouterTarget(b *testing.B) {
+	for _, n := range []int{1, 20} {
+		targets := make([]configstoreTables.TableModelRouterTarget, n)
+		for i := range targets {
+			targets[i].Weight = float64(i + 1)
+		}
+		b.Run(fmt.Sprintf("targets=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				SelectModelRouterTarget(targets, "")
+			}
+		})
+	}
+}

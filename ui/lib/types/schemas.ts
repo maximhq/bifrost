@@ -308,6 +308,7 @@ export const vertexKeyConfigSchema = z
 		auth_credentials: secretVarSchema.optional(),
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
+		use_native_structured_output: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
 		batch_gcs_config: batchGCSConfigSchema.optional(),
 	})
@@ -891,6 +892,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1029,6 +1040,7 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
@@ -1821,7 +1833,7 @@ export const coreConfigSchema = z.object({
 	allowed_origins: z.array(z.string()).default(["*"]),
 	max_request_body_size_mb: z.number().min(1).default(100),
 	mcp_agent_depth: z.number().min(1).default(10),
-	mcp_tool_execution_timeout: z.number().min(1).default(30),
+	mcp_tool_execution_timeout: z.number().min(1).default(180),
 	mcp_code_mode_binding_level: z.enum(["server", "tool"]).default("server"),
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
@@ -1845,7 +1857,9 @@ export const coreConfigSchema = z.object({
 		})
 		.optional(),
 	mcp_enable_temp_token_auth: z.boolean().default(false),
+	mcp_last_user_credential: z.boolean().default(false),
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
+	mcp_oauth_return_url_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
 	object_storage_tags: z
@@ -1909,8 +1923,12 @@ export const debuggingFormSchema = z.object({
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
 
 // Pricing tab (provider-reported cost handling)
+export const clientDisconnectModeSchema = z.enum(["cancel", "complete", "complete_if_billed"]);
+
 export const pricingFormSchema = z.object({
 	ignore_provider_cost: z.boolean(),
+	on_client_disconnect_unary: clientDisconnectModeSchema,
+	on_client_disconnect_stream: clientDisconnectModeSchema,
 });
 
 export type PricingFormSchema = z.infer<typeof pricingFormSchema>;
@@ -1948,10 +1966,15 @@ export const otelConfigSchema = z
 		// TLS configuration
 		tls_ca_cert: z.string().optional(),
 		insecure: z.boolean().default(true),
-		// Bounds a single trace export. gRPC exports have no other timeout, so an
-		// endpoint that accepts the connection but never replies would otherwise block
-		// an export goroutine indefinitely.
-		export_timeout: z.number().int().min(1).max(60).default(5),
+		// A blank input is sent as omission so traces and HTTP metrics keep their own defaults.
+		export_timeout: z
+			.number()
+			.int()
+			.min(1)
+			.max(60)
+			.nullable()
+			.transform((value) => value ?? undefined)
+			.optional(),
 		// Metrics push configuration
 		metrics_enabled: z.boolean().default(false),
 		// Export per-component Bifrost overhead latency as a histogram.
@@ -2247,6 +2270,7 @@ export const mcpClientUpdateSchema = z
 		is_ping_available: z.boolean().optional(),
 		needs_session_stickiness: z.boolean().optional(),
 		per_user_discovery: z.boolean().optional(),
+		last_user_credential: z.enum(["inherit", "enabled", "disabled"]).optional(),
 		allow_by_default: z.boolean().optional(),
 		disabled: z.boolean().optional(),
 		// openapi clients only; undefined = leave the stored document alone.

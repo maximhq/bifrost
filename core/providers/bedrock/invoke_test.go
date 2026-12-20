@@ -3938,6 +3938,235 @@ func TestInvokeIngressCarriesToolStrict(t *testing.T) {
 	}
 }
 
+// InvokeModel passes Anthropic's native `document` block through; it must be
+// normalized into the Converse-shaped Document field instead of being dropped.
+
+func TestBedrockContentBlock_AnthropicDocumentBase64Normalized(t *testing.T) {
+	raw := `{"type":"document","title":"Q3 report","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}`
+
+	var block BedrockContentBlock
+	require.NoError(t, sonic.Unmarshal([]byte(raw), &block))
+
+	require.NotNil(t, block.Document, "Anthropic-native document block must normalize into Converse-shaped Document")
+	assert.Equal(t, "pdf", block.Document.Format)
+	assert.Equal(t, "Q3 report", block.Document.Name)
+	require.NotNil(t, block.Document.Source)
+	require.NotNil(t, block.Document.Source.Bytes)
+	assert.Equal(t, "JVBERi0xLjQK", *block.Document.Source.Bytes)
+}
+
+func TestBedrockContentBlock_AnthropicDocumentTextSourceNormalized(t *testing.T) {
+	raw := `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}}`
+
+	var block BedrockContentBlock
+	require.NoError(t, sonic.Unmarshal([]byte(raw), &block))
+
+	require.NotNil(t, block.Document)
+	assert.Equal(t, "txt", block.Document.Format)
+	assert.Empty(t, block.Document.Name, "the egress assigns the fallback name")
+	require.NotNil(t, block.Document.Source)
+	require.NotNil(t, block.Document.Source.Bytes)
+	assert.Equal(t, "aGVsbG8=", *block.Document.Source.Bytes)
+}
+
+func TestBedrockContentBlock_AnthropicDocumentNestedInToolResultNormalized(t *testing.T) {
+	raw := `{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}]}`
+
+	var block BedrockContentBlock
+	require.NoError(t, sonic.Unmarshal([]byte(raw), &block))
+
+	require.NotNil(t, block.ToolResult)
+	require.Len(t, block.ToolResult.Content, 1)
+	require.NotNil(t, block.ToolResult.Content[0].Document)
+	assert.Equal(t, "pdf", block.ToolResult.Content[0].Document.Format)
+}
+
+func TestBedrockInvokeRequest_AnthropicDocumentSurvivesDecoding(t *testing.T) {
+	body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}]}]}`
+
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+
+	require.Len(t, req.Messages, 1)
+	require.Len(t, req.Messages[0].Content, 2)
+	require.NotNil(t, req.Messages[0].Content[1].Document)
+}
+
+// Replayed assistant text can carry Anthropic citation entries (an array); only
+// document blocks carry the citations settings object.
+func TestBedrockInvokeRequest_CitedAssistantTextSurvivesDecoding(t *testing.T) {
+	body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"}]},{"role":"assistant","content":[{"type":"text","text":"Revenue grew.","citations":[{"type":"char_location","cited_text":"Revenue grew","document_index":0,"document_title":"Q3","start_char_index":0,"end_char_index":12}]}]},{"role":"user","content":[{"type":"text","text":"thanks"}]}]}`
+
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+
+	require.Len(t, req.Messages, 3)
+	require.Len(t, req.Messages[1].Content, 1)
+	require.NotNil(t, req.Messages[1].Content[0].Text)
+	assert.Equal(t, "Revenue grew.", *req.Messages[1].Content[0].Text)
+}
+
+func TestBedrockDocumentToFileBlock_TextWithoutFormatIsPlainText(t *testing.T) {
+	text := "data: quarterly numbers"
+	block := bedrockDocumentToFileBlock(&BedrockDocumentSource{Name: "notes", Source: &BedrockDocumentSourceData{Text: &text}})
+
+	require.NotNil(t, block.ResponsesInputMessageContentBlockFile)
+	require.NotNil(t, block.ResponsesInputMessageContentBlockFile.FileData)
+	assert.Equal(t, "data:text/plain;base64,"+base64.StdEncoding.EncodeToString([]byte(text)), *block.ResponsesInputMessageContentBlockFile.FileData)
+}
+
+func BenchmarkBedrockContentBlock_UnmarshalAnthropicDocument(b *testing.B) {
+	raw := []byte(`{"type":"document","title":"Q3 report","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}`)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var block BedrockContentBlock
+		if err := sonic.Unmarshal(raw, &block); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkBedrockContentBlock_UnmarshalAnthropicImage(b *testing.B) {
+	raw := []byte(`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + pngBase64Fixture + `"}}`)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var block BedrockContentBlock
+		if err := sonic.Unmarshal(raw, &block); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestToBedrockResponsesRequest_InvokeDocumentReachesEgress follows an Anthropic-native
+// document block through the whole invoke route: decode -> Converse request -> Bifrost
+// request -> outbound Bedrock request, and checks the document is still there.
+func TestToBedrockResponsesRequest_InvokeDocumentReachesEgress(t *testing.T) {
+	body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","title":"Q3 report","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}]}]}`
+
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+	req.ModelID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+
+	out, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+
+	var doc *BedrockDocumentSource
+	for _, m := range out.Messages {
+		for _, c := range m.Content {
+			if c.Document != nil {
+				doc = c.Document
+			}
+		}
+	}
+	require.NotNil(t, doc, "document block dropped before reaching the Bedrock request")
+	assert.Equal(t, "pdf", doc.Format)
+	require.NotNil(t, doc.Source)
+	require.NotNil(t, doc.Source.Bytes)
+	assert.Equal(t, "JVBERi0xLjQK", *doc.Source.Bytes)
+}
+
+// TestInvokeDocument_TextSourceStartingWithDataPrefix: a text-source document whose
+// content begins with "data:" (any case) is literal text, not a data URL. It must reach
+// the Converse egress as a document and the Anthropic egress as a text source (#9308).
+func TestInvokeDocument_TextSourceStartingWithDataPrefix(t *testing.T) {
+	for _, text := range []string{"Data: quarterly numbers", "data:text/plain,not a url", "DATA:x"} {
+		t.Run(text, func(t *testing.T) {
+			rawBlock, err := providerUtils.MarshalSorted(map[string]any{
+				"type":   "document",
+				"source": map[string]any{"type": "text", "media_type": "text/plain", "data": text},
+			})
+			require.NoError(t, err)
+			body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"},` + string(rawBlock) + `]}]}`
+
+			var req BedrockInvokeRequest
+			require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+			req.ModelID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+			require.NoError(t, err)
+
+			// Converse egress.
+			out, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+			require.NoError(t, err)
+			var doc *BedrockDocumentSource
+			for _, m := range out.Messages {
+				for _, c := range m.Content {
+					if c.Document != nil {
+						doc = c.Document
+					}
+				}
+			}
+			require.NotNil(t, doc, "text document dropped on the Converse egress")
+			assert.Equal(t, "txt", doc.Format)
+			require.NotNil(t, doc.Source)
+			require.NotNil(t, doc.Source.Bytes)
+			decoded, err := base64.StdEncoding.DecodeString(*doc.Source.Bytes)
+			require.NoError(t, err)
+			assert.Equal(t, text, string(decoded))
+
+			// Anthropic InvokeModel egress (thinking on): the original text source is rebuilt.
+			anthropicReq, err := anthropic.ToAnthropicResponsesRequest(ctx, bifrostReq)
+			require.NoError(t, err)
+			wire, err := providerUtils.MarshalSorted(anthropicReq)
+			require.NoError(t, err)
+			var source gjson.Result
+			for _, msg := range gjson.GetBytes(wire, "messages").Array() {
+				for _, blk := range msg.Get("content").Array() {
+					if blk.Get("type").String() == "document" {
+						source = blk.Get("source")
+					}
+				}
+			}
+			require.True(t, source.Exists(), "document block missing from the Anthropic body: %s", wire)
+			assert.Equal(t, "text", source.Get("type").String())
+			assert.Equal(t, text, source.Get("data").String())
+		})
+	}
+}
+
+// TestInvokeDocument_ConverseNames checks that titles survive the full ingress
+// path as valid, unique Converse names, including after truncation.
+func TestInvokeDocument_ConverseNames(t *testing.T) {
+	for _, title := range []string{"Q3_report.pdf!", strings.Repeat("a", 201)} {
+		t.Run(title, func(t *testing.T) {
+			block := map[string]any{"type": "document", "title": title, "source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}
+			body, err := providerUtils.MarshalSorted(map[string]any{"max_tokens": 16, "messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "summarize"}, block, block}}}})
+			require.NoError(t, err)
+			var req BedrockInvokeRequest
+			require.NoError(t, sonic.Unmarshal(body, &req))
+			req.ModelID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+			require.NoError(t, err)
+			out, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+			require.NoError(t, err)
+			names := map[string]bool{}
+			for _, msg := range out.Messages {
+				for _, content := range msg.Content {
+					if content.Document == nil {
+						continue
+					}
+					doc := content.Document
+					assert.Regexp(t, `^[a-zA-Z0-9 ()\[\]-]+$`, doc.Name)
+					assert.LessOrEqual(t, len(doc.Name), 200)
+					assert.NotEmpty(t, doc.Name)
+					assert.False(t, names[doc.Name], "duplicate name %q", doc.Name)
+					names[doc.Name] = true
+					require.NotNil(t, doc.Source)
+					assert.Equal(t, schemas.Ptr("JVBERi0xLjQK"), doc.Source.Bytes)
+				}
+			}
+			require.Len(t, names, 2)
+		})
+	}
+}
+
 // The InvokeModel body must send a tail system reminder in the same form at turn N and at N+1,
 // after Claude's tool_use reply is appended behind it, with the datasheet row held false as it
 // is for released gateways. Before the placement pass, the role-less function_call item made
@@ -4637,6 +4866,62 @@ func BenchmarkInvokeIngressDocuments(b *testing.B) {
 	}
 }
 
+// TestInvokeDocumentCitations checks the optional flag on both outbound wire shapes.
+func TestInvokeDocumentCitations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		citations string
+		want      string
+	}{
+		{name: "enabled", citations: `,"citations":{"enabled":true}`, want: "true"},
+		{name: "disabled", citations: `,"citations":{"enabled":false}`, want: "false"},
+		{name: "omitted"},
+		{name: "null", citations: `,"citations":null`},
+		{name: "empty object", citations: `,"citations":{}`},
+		{name: "null enabled", citations: `,"citations":{"enabled":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"The report."}` + tc.citations + `}]}]}`
+			var req BedrockInvokeRequest
+			require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+			req.ModelID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			input, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+			require.NoError(t, err)
+
+			converse, err := ToBedrockResponsesRequest(ctx, input)
+			require.NoError(t, err)
+			converseWire, err := providerUtils.MarshalSorted(converse)
+			require.NoError(t, err)
+			var converseDoc gjson.Result
+			for _, msg := range gjson.GetBytes(converseWire, "messages").Array() {
+				for _, block := range msg.Get("content").Array() {
+					if doc := block.Get("document"); doc.Exists() {
+						converseDoc = doc
+					}
+				}
+			}
+			require.True(t, converseDoc.Exists(), "Converse output: %s", converseWire)
+			assert.Equal(t, "VGhlIHJlcG9ydC4=", converseDoc.Get("source.bytes").String())
+			assert.Equal(t, tc.want, converseDoc.Get("citations.enabled").Raw, "Converse citations.enabled")
+
+			invoke, err := anthropic.ToAnthropicResponsesRequest(ctx, input)
+			require.NoError(t, err)
+			invokeWire, err := providerUtils.MarshalSorted(invoke)
+			require.NoError(t, err)
+			var invokeDoc gjson.Result
+			for _, msg := range gjson.GetBytes(invokeWire, "messages").Array() {
+				if doc := msg.Get(`content.#(type=="document")`); doc.Exists() {
+					invokeDoc = doc
+				}
+			}
+			require.True(t, invokeDoc.Exists(), "InvokeModel output: %s", invokeWire)
+			assert.Equal(t, "The report.", invokeDoc.Get("source.data").String())
+			assert.Equal(t, tc.want, invokeDoc.Get("citations.enabled").Raw, "InvokeModel citations.enabled")
+		})
+	}
+}
+
 // Claude Code in Bedrock mode sends its auto-mode classifier request to
 // /bedrock/model/{id}/invoke[-with-response-stream] as a top-level "safeguards"
 // field. Anthropic only runs the free server-side check when the field, the
@@ -4871,4 +5156,63 @@ func BenchmarkToBedrockInvokeAnthropicResponse(b *testing.B) {
 	for b.Loop() {
 		_ = toBedrockInvokeAnthropicResponse(resp, model)
 	}
+}
+
+// The invoke route answers in Anthropic shape, so a matched stop sequence must come back as
+// stop_reason "stop_sequence" with the string, not end_turn with a null sequence.
+func TestInvokeEgressCarriesStopSequence(t *testing.T) {
+	t.Run("non-stream", func(t *testing.T) {
+		resp := &schemas.BifrostResponsesResponse{
+			Model:        "anthropic.claude-haiku-4-5",
+			StopReason:   schemas.Ptr("stop"),
+			StopSequence: schemas.Ptr("5"),
+			Output: []schemas.ResponsesMessage{{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("1 2 3 4 ")},
+				}},
+			}},
+		}
+		result := toBedrockInvokeAnthropicResponse(resp, resp.Model)
+		assert.Equal(t, "stop_sequence", result.StopReason)
+		require.NotNil(t, result.StopSequence)
+		assert.Equal(t, "5", *result.StopSequence)
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		idx := 0
+		events := []*BedrockStreamEvent{
+			{Role: schemas.Ptr("assistant")},
+			{ContentBlockIndex: &idx, Delta: &BedrockContentBlockDelta{Text: schemas.Ptr("1 2 3 4 ")}},
+			{ContentBlockIndex: &idx, ContentBlockStop: true},
+			{StopReason: schemas.Ptr("stop_sequence"), AdditionalModelResponseFields: json.RawMessage(`{"stop_sequence":"5"}`)},
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		state := NewBedrockResponsesStreamState()
+		var stream []*schemas.BifrostResponsesStreamResponse
+		for i, event := range events {
+			out, bifrostErr, _ := event.ToBifrostResponsesStream(i, state)
+			require.Nil(t, bifrostErr)
+			stream = append(stream, out...)
+		}
+		stream = append(stream, FinalizeBedrockStream(state, len(events),
+			&schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, nil)...)
+
+		var delta []byte
+		for _, resp := range stream {
+			_, out, err := ToBedrockInvokeMessagesStreamResponse(ctx, resp)
+			require.NoError(t, err)
+			if event, ok := out.(*BedrockStreamEvent); ok && event != nil {
+				for _, raw := range event.InvokeModelRawChunks {
+					if gjson.GetBytes(raw, "type").String() == "message_delta" {
+						delta = raw
+					}
+				}
+			}
+		}
+		require.NotNil(t, delta, "expected a message_delta")
+		assert.Equal(t, "stop_sequence", gjson.GetBytes(delta, "delta.stop_reason").String(), string(delta))
+		assert.Equal(t, "5", gjson.GetBytes(delta, "delta.stop_sequence").String(), string(delta))
+	})
 }
