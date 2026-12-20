@@ -27791,7 +27791,9 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight, "the accept-file marker must accept the file version")
 		require.False(t, merged[0].ConfigConflict)
-		require.Equal(t, editedHash, merged[0].ConfigHash)
+		expectedAcceptedHash, err := configstore.GenerateKeyHash(merged[0])
+		require.NoError(t, err)
+		require.Equal(t, expectedAcceptedHash, merged[0].ConfigHash)
 
 		// A disabled stored key whose config.json omits enabled must become active when the
 		// operator accepts config.json, even though nil and false hash the same.
@@ -27802,8 +27804,11 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		disabledKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
 		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{disabledKey})
 		require.Len(t, merged, 1)
-		require.Nil(t, merged[0].Enabled, "accepting config.json must take the file key even when hashes match")
-		require.Equal(t, current, merged[0].ConfigHash)
+		require.NotNil(t, merged[0].Enabled)
+		require.True(t, *merged[0].Enabled, "accepting config.json must take the file key even when hashes match")
+		expectedDisabledAcceptHash, err := configstore.GenerateKeyHash(merged[0])
+		require.NoError(t, err)
+		require.Equal(t, expectedDisabledAcceptHash, merged[0].ConfigHash)
 		require.False(t, merged[0].ConfigConflict)
 	})
 
@@ -27969,6 +27974,137 @@ func TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits(t *test
 		require.True(t, merged[0].ConfigConflict)
 		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
 	})
+}
+
+// TestReconcileProviderKeys_OpenAIEndpointsAmbiguityAcrossLegacyBranches pins that every legacy
+// hash branch surfaces an explicit conflict when UseOpenAIEndpoints differs between stored and
+// file keys, instead of acknowledging the new file hash while keeping the stored flag.
+func TestReconcileProviderKeys_OpenAIEndpointsAmbiguityAcrossLegacyBranches(t *testing.T) {
+	SetLogger(&testLogger{})
+	t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-a")
+	falseVal, trueVal := false, true
+
+	t.Run("literal profile source-hash branch", func(t *testing.T) {
+		storedFalse := schemas.Key{
+			Name:               "bedrock-literal",
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			BedrockKeyConfig:   &schemas.BedrockKeyConfig{Profile: schemas.NewSecretVar("team-a"), Region: schemas.NewSecretVar("us-east-1")},
+		}
+		storedFalse.ID = "key-1"
+		storedHash, err := configstore.GenerateKeyHash(storedFalse)
+		require.NoError(t, err)
+		storedFalse.ConfigHash = storedHash
+
+		fileTrue := storedFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+
+	t.Run("alias-order legacy branch", func(t *testing.T) {
+		aliases := schemas.KeyAliases{"a": {ModelID: "model-a"}, "b": {ModelID: "model-b"}}
+		storedFalse := schemas.Key{
+			Name:               "bedrock-alias",
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			Aliases:            aliases,
+		}
+		storedFalse.ID = "key-1"
+		storedHash, err := configstore.GenerateKeyHash(storedFalse)
+		require.NoError(t, err)
+		storedFalse.ConfigHash = storedHash
+
+		fileTrue := storedFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+
+	t.Run("resolved-profile legacy branch", func(t *testing.T) {
+		fileFalse := schemas.Key{
+			Name:               "bedrock-profile",
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("env.RECONCILE_TEST_BEDROCK_PROFILE"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+		legacyHash, err := configstore.LegacyBedrockProfileKeyHash(fileFalse)
+		require.NoError(t, err)
+		storedFalse := fileFalse
+		storedFalse.ID = "key-1"
+		storedFalse.ConfigHash = legacyHash
+
+		fileTrue := fileFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+}
+
+// TestLoadConfig_AcceptFileMarkerSurvivesStartup pins that the internal accept-file marker
+// survives SchemaKeyFromTableKey during registry loading and is applied by reconciliation,
+// including the equal-hash case of a disabled stored key whose config.json omits enabled.
+func TestLoadConfig_AcceptFileMarkerSurvivesStartup(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	fileKey := schemas.Key{
+		ID:     "k1",
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	providers := map[string]providerFileEntry{"bedrock": {Keys: []schemas.Key{fileKey}}}
+	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	ctx := context.Background()
+	cfg, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key := configstore.SchemaKeyFromTableKey(*stored)
+	disabled := false
+	key.Enabled = &disabled
+	key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled, "accept-file marker must survive startup loading and make the key active from config.json")
+	require.NotEmpty(t, key.ConfigHash)
+	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	require.Equal(t, stored.ConfigHash, key.ConfigHash)
 }
 
 // TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys pins the upgrade path from the

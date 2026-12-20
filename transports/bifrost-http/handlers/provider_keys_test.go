@@ -2717,6 +2717,8 @@ func TestProviderKeyConflictResolution_SurvivesStartupReload(t *testing.T) {
 	defer cfg.Close(ctx)
 	stored = readKey(cfg)
 	require.Equal(t, float64(1), stored.Weight, "accepting config.json must apply the file version on startup")
-	require.Equal(t, fileHash, stored.ConfigHash)
+	expectedAcceptedHash, err := configstore.GenerateKeyHash(stored)
+	require.NoError(t, err)
+	require.Equal(t, expectedAcceptedHash, stored.ConfigHash)
 	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
 }

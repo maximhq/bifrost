@@ -2867,6 +2867,19 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
 				logger.Debug("key %s for provider %s accepts config.json, using file version", fileKey.Name, provider)
 				fileKey.ID = dbKey.ID
+				// Omitting enabled in config.json means active; set it explicitly so
+				// UpdateProvidersConfig does not preserve the old disabled value.
+				if fileKey.Enabled == nil {
+					enabled := true
+					fileKey.Enabled = &enabled
+				}
+				fileKeyHash, err = configstore.GenerateKeyHash(fileKey)
+				if err != nil {
+					logger.Warn("failed to generate key hash for accepted file key %s (%s): %v", fileKey.Name, provider, err)
+					mergedKeys = append(mergedKeys, dbKey)
+					delete(fileKeysByName, dbKey.Name)
+					continue
+				}
 				fileKey.ConfigHash = fileKeyHash
 				fileKey.ConfigConflict = false
 				fileKey.Status = dbKey.Status
@@ -2874,6 +2887,24 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 				mergedKeys = append(mergedKeys, fileKey)
 				delete(fileKeysByName, dbKey.Name)
 				continue
+			}
+
+			// keepLegacyMatch preserves stored edits for a verified unchanged legacy file, but
+			// surfaces an explicit conflict when a legacy hash (which omits UseOpenAIEndpoints)
+			// matches a file whose effective endpoint flag differs from the stored key.
+			keepLegacyMatch := func() {
+				storedOpenAI := dbKey.UseOpenAIEndpoints != nil && *dbKey.UseOpenAIEndpoints
+				fileOpenAI := fileKey.UseOpenAIEndpoints != nil && *fileKey.UseOpenAIEndpoints
+				if storedOpenAI != fileOpenAI {
+					logger.Warn("key %s for provider %s has an ambiguous legacy hash across use_openai_endpoints; keeping stored key and persisting a config reconciliation conflict. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
+					dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
+					dbKey.ConfigConflict = true
+					mergedKeys = append(mergedKeys, dbKey)
+					return
+				}
+				dbKey.ConfigHash = fileKeyHash
+				dbKey.ConfigConflict = false
+				mergedKeys = append(mergedKeys, dbKey)
 			}
 
 			// Compare file hash against STORED config hash (not fresh hash from DB values)
@@ -2895,42 +2926,22 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					// Same file key, hashed by the first source-based revision without the marker:
 					// keep the stored edits and upgrade the stored hash to the marked form.
 					logger.Debug("key %s for provider %s carries an unmarked source-profile hash, keeping stored version", fileKey.Name, provider)
-					dbKey.ConfigHash = fileKeyHash
-					dbKey.ConfigConflict = false
-					mergedKeys = append(mergedKeys, dbKey)
+					keepLegacyMatch()
 				} else if legacy, err := configstore.KeyHashMatchesLegacyAliasOrder(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an older build with unsorted aliases: keep the stored
 					// edits and move the stored hash to the sorted form so this search runs once.
 					logger.Debug("key %s for provider %s carries a pre-sorted alias hash, keeping stored version", fileKey.Name, provider)
-					dbKey.ConfigHash = fileKeyHash
-					dbKey.ConfigConflict = false
-					mergedKeys = append(mergedKeys, dbKey)
+					keepLegacyMatch()
 				} else if legacy, err := configstore.KeyHashMatchesLegacyBedrockProfile(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an earlier build that hashed the resolved profile value:
 					// keep the stored edits and move the stored hash to the source-based form.
 					logger.Debug("key %s for provider %s carries a resolved-profile hash, keeping stored version", fileKey.Name, provider)
-					dbKey.ConfigHash = fileKeyHash
-					dbKey.ConfigConflict = false
-					mergedKeys = append(mergedKeys, dbKey)
+					keepLegacyMatch()
 				} else if legacy, err := configstore.KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey, dbKey.ConfigHash); err == nil && legacy {
-					storedOpenAI := dbKey.UseOpenAIEndpoints != nil && *dbKey.UseOpenAIEndpoints
-					fileOpenAI := fileKey.UseOpenAIEndpoints != nil && *fileKey.UseOpenAIEndpoints
-					if storedOpenAI != fileOpenAI {
-						// The old encoding omitted use_openai_endpoints, so a changed flag cannot be
-						// distinguished from a dashboard edit on an unchanged file. Preserve the stored
-						// key and persist an explicit conflict instead of acknowledging the file hash.
-						logger.Warn("key %s for provider %s has an ambiguous pre-openai-endpoints hash; keeping stored key and persisting a config reconciliation conflict. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
-						dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
-						dbKey.ConfigConflict = true
-						mergedKeys = append(mergedKeys, dbKey)
-					} else {
-						// Same file key, hashed by an earlier build that did not hash use_openai_endpoints:
-						// keep the stored edits and move the stored hash to the current form.
-						logger.Debug("key %s for provider %s carries a pre-openai-endpoints hash, keeping stored version", fileKey.Name, provider)
-						dbKey.ConfigHash = fileKeyHash
-						dbKey.ConfigConflict = false
-						mergedKeys = append(mergedKeys, dbKey)
-					}
+					// Same file key, hashed by an earlier build that did not hash use_openai_endpoints:
+					// keep the stored edits and move the stored hash to the current form.
+					logger.Debug("key %s for provider %s carries a pre-openai-endpoints hash, keeping stored version", fileKey.Name, provider)
+					keepLegacyMatch()
 				} else if ambiguous, err := configstore.KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey, dbKey.ConfigHash); err == nil && ambiguous {
 					// A secret-backed profile rotated before the first restart on source-based hashing,
 					// or a dashboard edit and a file edit both changed the key, so the legacy baseline

@@ -201,7 +201,7 @@ func SchemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 		CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
 		AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
 		OAuthKeyConfig:          dbKey.OAuthKeyConfig,
-		ConfigHash:              redactedConfigHash(dbKey.ConfigHash),
+		ConfigHash:              dbKey.ConfigHash,
 		ConfigConflict:          IsConfigConflictHash(dbKey.ConfigHash),
 		Status:                  schemas.KeyStatusType(dbKey.Status),
 		Description:             dbKey.Description,
