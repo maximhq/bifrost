@@ -205,8 +205,6 @@ func (p *LoggerPlugin) updateLogEntry(
 	latency int64,
 	virtualKeyID string,
 	virtualKeyName string,
-	routingRuleID string,
-	routingRuleName string,
 	numberOfRetries int,
 	cacheMetadata *schemas.BifrostCacheMetadata,
 	routingEngineLogs string,
@@ -229,12 +227,6 @@ func (p *LoggerPlugin) updateLogEntry(
 	}
 	if virtualKeyName != "" {
 		updates["virtual_key_name"] = virtualKeyName
-	}
-	if routingRuleID != "" {
-		updates["routing_rule_id"] = routingRuleID
-	}
-	if routingRuleName != "" {
-		updates["routing_rule_name"] = routingRuleName
 	}
 	if numberOfRetries != 0 {
 		updates["number_of_retries"] = numberOfRetries
@@ -439,6 +431,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 	// exactly this reason). ServiceTier is accumulated separately from the streamed
 	// response envelope above.
 	applyServedTierToEntry(entry, nil, streamResponse.Data.TokenUsage)
+	applyRoutingInferenceGeo(entry, streamResponse.RoutingInfo.ProcessingRegion)
 
 	// Cost
 	if streamResponse.Data.Cost != nil {
@@ -575,6 +568,23 @@ func applyServedTierToEntry(entry *logstore.Log, result *schemas.BifrostResponse
 	if inferenceGeo != nil {
 		entry.InferenceGeo = inferenceGeo
 	}
+	if result != nil {
+		if extraFields := result.GetExtraFields(); extraFields != nil {
+			applyRoutingInferenceGeo(entry, extraFields.RoutingInfo.ProcessingRegion)
+		}
+	}
+}
+
+// applyRoutingInferenceGeo records region, the processing region the attempt's
+// provider configuration sent the request to, when the provider reported none.
+// Repricing reads it back from the inference_geo column to apply the model's
+// regional processing uplift.
+func applyRoutingInferenceGeo(entry *logstore.Log, region schemas.ProcessingRegion) {
+	if entry == nil || entry.InferenceGeo != nil || region == schemas.ProcessingRegionNone {
+		return
+	}
+	geo := region.InferenceGeo()
+	entry.InferenceGeo = &geo
 }
 
 // isPassthroughErrorResponse returns true when the result is a passthrough
@@ -1250,10 +1260,11 @@ func (p *LoggerPlugin) GetAvailableVirtualKeys(ctx context.Context, limit int, q
 	return keyPairResultsToKeyPairs(results), nil
 }
 
-func (p *LoggerPlugin) GetAvailableRoutingRules(ctx context.Context, limit int, query string) ([]KeyPair, error) {
-	results, err := p.store.GetDistinctKeyPairs(ctx, "routing_rule_id", "routing_rule_name", limit, query)
+// GetAvailableModelRouters returns all unique model router ID-Name pairs from logs.
+func (p *LoggerPlugin) GetAvailableModelRouters(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctKeyPairs(ctx, logstore.ModelRouterOrRuleID, logstore.ModelRouterOrRuleName, limit, query)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get available routing rules: %w", err)
+		return nil, fmt.Errorf("failed to get available model routers: %w", err)
 	}
 	return keyPairResultsToKeyPairs(results), nil
 }

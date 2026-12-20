@@ -167,6 +167,37 @@ func TestToGeminiDecisionMedia(t *testing.T) {
 			}),
 			want: `{"type":"video","uri":"https://generativelanguage.googleapis.com/v1beta/files/abc123","mime_type":"video/mp4","resolution":"medium"}`,
 		},
+		"image URL citations omit text offsets and file references": {
+			part: schemas.DecisionInputPart{
+				Type: schemas.DecisionInputPartTypeImage, ImageURL: new("https://example.org/box.png"),
+				Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{
+					{Type: "url_citation", URL: new("https://example.org"), StartIndex: new(0), EndIndex: new(2)},
+					{Type: "file_citation", FileID: new("files/abc")},
+				},
+			},
+			want: `{"type":"image","uri":"https://example.org/box.png","mime_type":"image/png","annotations":[{"type":"url_citation","url":"https://example.org"}]}`,
+		},
+		"video sampling": {
+			part: decisionFile("video/mp4", func(p *schemas.DecisionInputPart) {
+				p.URL = new("https://example.org/clip")
+				p.Processing = &schemas.DecisionMediaProcessing{VideoMetadata: &schemas.VideoMetadata{StartOffset: new("0s"), FPS: new(0.5)}, ContentLayers: []string{"transcript"}}
+			}),
+			want: `{"type":"video","uri":"https://example.org/clip","mime_type":"video/mp4","processing":{"type":"static","start_offset":"0s","fps":0.5,"content_layers":["transcript"]}}`,
+		},
+		"audio only uses offsets": {
+			part: decisionFile("audio/wav", func(p *schemas.DecisionInputPart) {
+				p.Data.File = []byte("abc")
+				p.Processing = &schemas.DecisionMediaProcessing{VideoMetadata: &schemas.VideoMetadata{EndOffset: new("2s"), FPS: new(2.0)}, ContentLayers: []string{"frames"}}
+			}),
+			want: `{"type":"audio","data":"YWJj","mime_type":"audio/wav","processing":{"type":"static","end_offset":"2s"}}`,
+		},
+		"video mode": {
+			part: decisionFile("video/mp4", func(p *schemas.DecisionInputPart) {
+				p.URL = new("https://example.org/video")
+				p.Processing = &schemas.DecisionMediaProcessing{Type: "agentic"}
+			}),
+			want: `{"type":"video","uri":"https://example.org/video","mime_type":"video/mp4","processing":"agentic"}`,
+		},
 		"video from a multipart file part": {
 			part: decisionFile("video/webm", func(p *schemas.DecisionInputPart) { p.Name, p.Data.File = schemas.Ptr("clip"), []byte("webm") }),
 			want: `{"type":"video","data":"d2VibQ==","mime_type":"video/webm"}`,
@@ -501,6 +532,23 @@ func TestToBifrostGeminiDecisionResponse(t *testing.T) {
 	_, bifrostErr = ToBifrostDecisionResponse(&resp, request)
 	require.NotNil(t, bifrostErr)
 	assert.Contains(t, bifrostErr.Error.Message, `is outside [0,1]`)
+}
+
+func TestGeminiDecisionPromptFeedback(t *testing.T) {
+	req := &schemas.BifrostDecisionRequest{Questions: isDamagedQuestion()}
+	for _, tc := range []struct{ body, message string }{
+		{`{"prompt_feedback":{"block_reason":"blocklist"}}`, "blocklist"},
+		{`{"answers":{},"prompt_feedback":{"block_reason":"blocklist","block_reason_message":"Blocked input."}}`, "Blocked input."},
+	} {
+		var resp GeminiDecisionResponse
+		require.NoError(t, schemas.Unmarshal([]byte(tc.body), &resp))
+		_, err := ToBifrostDecisionResponse(&resp, req)
+		require.NotNil(t, err)
+		assert.Equal(t, new(400), err.StatusCode)
+		assert.False(t, err.IsBifrostError)
+		assert.Equal(t, new("blocklist"), err.Error.Code)
+		assert.Equal(t, tc.message, err.Error.Message)
+	}
 }
 
 // TestGeminiDecisionServesDecisionModelsOnly pins the gate that keeps a chat

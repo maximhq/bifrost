@@ -1221,10 +1221,11 @@ func (t *Tracer) ProcessStreamingChunk(ctx *schemas.BifrostContext, traceID stri
 
 	// Convert ProcessedStreamResponse to StreamAccumulatorResult
 	accResult := &schemas.StreamAccumulatorResult{
-		RequestID:      processedResp.RequestID,
-		RequestedModel: processedResp.RequestedModel,
-		ResolvedModel:  processedResp.ResolvedModel,
-		Provider:       processedResp.Provider,
+		RequestID:        processedResp.RequestID,
+		RequestedModel:   processedResp.RequestedModel,
+		ResolvedModel:    processedResp.ResolvedModel,
+		Provider:         processedResp.Provider,
+		ProcessingRegion: processedResp.RoutingInfo.ProcessingRegion,
 	}
 
 	if processedResp.Data != nil {
