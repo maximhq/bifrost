@@ -77,7 +77,27 @@ jobs:
       - name: Snyk test (all projects)
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-        run: snyk test --all-projects --detection-depth=4 --exclude=examples,tests --sarif-file-output=snyk.sarif || true
+        # Exit 0 means no issues and 1 means issues found: both are a completed scan,
+        # and findings reach code scanning through the SARIF upload without failing
+        # the job. Any other exit (2 failure, 3 no supported project) or a missing,
+        # empty or malformed SARIF file means the scan did not run, and fails the job.
+        run: |
+          set +e
+          snyk test --all-projects --detection-depth=4 --exclude=examples,tests --sarif-file-output=snyk.sarif
+          rc=$?
+          set -e
+          case "$rc" in
+            0|1) ;;
+            *) echo "::error::snyk test did not complete (exit $rc)"; exit 1 ;;
+          esac
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "::error::jq is not installed on this runner, so the snyk test SARIF file cannot be checked"
+            exit 1
+          fi
+          if ! jq -e '.runs | type == "array"' snyk.sarif >/dev/null 2>&1; then
+            echo "::error::snyk test left no valid SARIF file (snyk.sarif)"
+            exit 1
+          fi
 
       - name: Upload SARIF
         if: always() && hashFiles('snyk.sarif') != ''
@@ -154,7 +174,27 @@ jobs:
       - name: Snyk Code test
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-        run: snyk code test --sarif-file-output=snyk-code.sarif || true
+        # Exit 0 means no issues and 1 means issues found: both are a completed scan,
+        # and findings reach code scanning through the SARIF upload without failing
+        # the job. Any other exit (2 failure, 3 no supported project) or a missing,
+        # empty or malformed SARIF file means the scan did not run, and fails the job.
+        run: |
+          set +e
+          snyk code test --sarif-file-output=snyk-code.sarif
+          rc=$?
+          set -e
+          case "$rc" in
+            0|1) ;;
+            *) echo "::error::snyk code test did not complete (exit $rc)"; exit 1 ;;
+          esac
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "::error::jq is not installed on this runner, so the snyk code test SARIF file cannot be checked"
+            exit 1
+          fi
+          if ! jq -e '.runs | type == "array"' snyk-code.sarif >/dev/null 2>&1; then
+            echo "::error::snyk code test left no valid SARIF file (snyk-code.sarif)"
+            exit 1
+          fi
 
       - name: Upload SARIF
         if: always() && hashFiles('snyk-code.sarif') != ''
