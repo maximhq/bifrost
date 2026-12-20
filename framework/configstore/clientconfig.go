@@ -1780,48 +1780,11 @@ func KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey schemas.Key, storedHash
 	if err != nil {
 		return false, err
 	}
-	if legacyDB == storedHash {
-		return false, nil
-	}
-	if dbKey.BedrockKeyConfig.Profile.IsFromSecret() &&
-		dbKey.BedrockKeyConfig.Profile.GetRawRef() == fileKey.BedrockKeyConfig.Profile.GetRawRef() {
-		return true, nil
-	}
-	// A dashboard edit may change the stored profile to a literal or another reference while
-	// the file's env value rotates. Preserve that edit only when every non-profile field still
-	// matches; otherwise the file changed and the normal replacement path wins.
-	return bedrockProfileOtherFieldsEqual(fileKey, dbKey)
-}
-
-// bedrockProfileOtherFieldsEqual reports whether two keys match once the Bedrock profile field is
-// removed, so a profile-only dashboard edit can be distinguished from a file edit.
-func bedrockProfileOtherFieldsEqual(a, b schemas.Key) (bool, error) {
-	hashWithoutProfile := func(key schemas.Key) (string, error) {
-		var bedrockCfg *schemas.BedrockKeyConfig
-		if key.BedrockKeyConfig != nil {
-			cfg := *key.BedrockKeyConfig
-			cfg.Profile = nil
-			bedrockCfg = &cfg
-		}
-		var aliases []byte
-		if key.Aliases != nil {
-			data, err := providerUtils.MarshalSorted(key.Aliases)
-			if err != nil {
-				return "", err
-			}
-			aliases = data
-		}
-		return generateKeyHashWithBedrockConfig(key, aliases, bedrockCfg)
-	}
-	hashA, err := hashWithoutProfile(a)
-	if err != nil {
-		return false, err
-	}
-	hashB, err := hashWithoutProfile(b)
-	if err != nil {
-		return false, err
-	}
-	return hashA == hashB, nil
+	// If the stored key still reproduces the legacy baseline, the file changed and the normal
+	// replacement path wins. Otherwise a dashboard edit (including profile and/or weight edits)
+	// cannot be distinguished from an environment rotation, so preserve the stored key as an
+	// explicit conflict.
+	return legacyDB != storedHash, nil
 }
 
 func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCfg *schemas.BedrockKeyConfig) (string, error) {

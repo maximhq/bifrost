@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -2612,4 +2614,109 @@ func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
 	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
 	require.NoError(t, err)
 	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash, "explicit clear must persist the accept-file marker")
+}
+
+// TestProviderKeyConflictResolution_SurvivesStartupReload exercises both conflict resolution
+// paths end to end: an update through the handler, then a real startup reload through
+// lib.LoadConfig. An ordinary save acknowledges the conflicted file hash and keeps stored values;
+// an explicit empty config_hash persists the accept-file marker and applies config.json on the
+// next startup.
+func TestProviderKeyConflictResolution_SurvivesStartupReload(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+	t.Setenv("BIFROST_CONFLICT_TEST_PROFILE", "team-a")
+
+	dir := t.TempDir()
+	configJSON := `{"$schema":"https://www.getbifrost.ai/schema","providers":{"bedrock":{"keys":[{"id":"k1","name":"bedrock-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"env.BIFROST_CONFLICT_TEST_PROFILE"}}]}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(configJSON), 0o600))
+
+	fileKey := schemas.Key{
+		ID:     "k1",
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("env.BIFROST_CONFLICT_TEST_PROFILE"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	fileHash, err := configstore.GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+
+	load := func() *lib.Config {
+		t.Helper()
+		cfg, err := lib.LoadConfig(ctx, dir)
+		require.NoError(t, err)
+		return cfg
+	}
+	storeKey := func(cfg *lib.Config, key schemas.Key) {
+		t.Helper()
+		require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	}
+	readKey := func(cfg *lib.Config) schemas.Key {
+		t.Helper()
+		row, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		return configstore.SchemaKeyFromTableKey(*row)
+	}
+	updateThroughHandler := func(cfg *lib.Config, body string) {
+		t.Helper()
+		h := withLiveProviders(&ProviderHandler{config: cfg, configStore: cfg.ConfigStore, manager: &mockProviderManager{}})
+		attachBifrostClient(t, cfg)
+		reqCtx := newTestRequestCtx(body)
+		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+		reqCtx.SetUserValue("key_id", "k1")
+		h.updateProviderKey(reqCtx)
+		require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	}
+
+	// Seed a persisted conflict with a dashboard weight edit.
+	cfg := load()
+	conflict := readKey(cfg)
+	conflict.Weight = 0.25
+	conflict.ConfigHash = configstore.ConfigConflictHash(fileHash)
+	storeKey(cfg, conflict)
+	cfg.Close(ctx)
+
+	// Startup sees the conflict marker and preserves the dashboard edit.
+	cfg = load()
+	stored := readKey(cfg)
+	require.Equal(t, 0.25, stored.Weight)
+	require.True(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+
+	// Path 1: an ordinary save resolves the conflict in favor of stored values.
+	updateThroughHandler(cfg, `{"name":"bedrock-profile","weight":0.5}`)
+	stored = readKey(cfg)
+	require.Equal(t, fileHash, stored.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+	cfg.Close(ctx)
+
+	// Reload: the file is unchanged, so the saved stored weight survives.
+	cfg = load()
+	stored = readKey(cfg)
+	require.Equal(t, 0.5, stored.Weight, "saving the conflicted key must keep stored values across startup")
+	require.Equal(t, fileHash, stored.ConfigHash)
+
+	// Path 2: re-establish the conflict, then explicitly accept config.json through the handler.
+	stored.Weight = 0.25
+	stored.ConfigHash = configstore.ConfigConflictHash(fileHash)
+	storeKey(cfg, stored)
+	cfg.Close(ctx)
+
+	cfg = load()
+	require.True(t, configstore.IsConfigConflictHash(readKey(cfg).ConfigHash))
+	updateThroughHandler(cfg, `{"config_hash":""}`)
+	row, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, row.ConfigHash)
+	cfg.Close(ctx)
+
+	// Reload: the accept-file marker applies the config.json weight and stores the file hash.
+	cfg = load()
+	defer cfg.Close(ctx)
+	stored = readKey(cfg)
+	require.Equal(t, float64(1), stored.Weight, "accepting config.json must apply the file version on startup")
+	require.Equal(t, fileHash, stored.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
 }

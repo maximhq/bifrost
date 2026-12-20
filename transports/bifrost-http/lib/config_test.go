@@ -27715,12 +27715,13 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
 	})
 
-	t.Run("dashboard profile edit then env rotation preserves stored profile and persists conflict", func(t *testing.T) {
+	t.Run("dashboard profile and weight edit then env rotation preserves stored edits and persists conflict", func(t *testing.T) {
 		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
 		storedConfig := *file.BedrockKeyConfig // copy before editing so the file key stays untouched
 		storedConfig.Profile = schemas.NewSecretVar("stored-profile")
 		dbKey := file
 		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
 		dbKey.BedrockKeyConfig = &storedConfig
 		dbKey.ConfigHash = legacy
 
@@ -27730,6 +27731,7 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.NoError(t, err)
 		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard weight edit must survive env rotation before first restart")
 		require.Equal(t, "stored-profile", merged[0].BedrockKeyConfig.Profile.GetValue(), "the dashboard profile edit must survive env rotation before first restart")
 		require.True(t, merged[0].ConfigConflict)
 		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
@@ -27831,7 +27833,7 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.False(t, merged[0].ConfigConflict)
 	})
 
-	t.Run("literal profiles and differing references retain replacement behavior", func(t *testing.T) {
+	t.Run("literal profiles retain replacement behavior", func(t *testing.T) {
 		literalFile := schemas.Key{Name: "bedrock-literal", Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
 			Profile: schemas.NewSecretVar("team-a"), Region: schemas.NewSecretVar("us-east-1"),
 		}}
@@ -27849,22 +27851,6 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight)
 		require.Equal(t, literalHash, merged[0].ConfigHash)
-		require.False(t, merged[0].ConfigConflict)
-
-		storedConfig := *file.BedrockKeyConfig
-		storedConfig.Profile = schemas.NewSecretVar("env.RECONCILE_TEST_OTHER_PROFILE")
-		differentDB := file
-		differentDB.ID = "key-2"
-		differentDB.Weight = 0.25
-		differentDB.BedrockKeyConfig = &storedConfig
-		differentDB.ConfigHash = legacy
-		differentEdited := fileKey(2)
-		differentHash, err := configstore.GenerateKeyHash(differentEdited)
-		require.NoError(t, err)
-		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{differentEdited}, []schemas.Key{differentDB})
-		require.Len(t, merged, 1)
-		require.Equal(t, float64(2), merged[0].Weight, "a differing profile reference must let the file version replace the stored key")
-		require.Equal(t, differentHash, merged[0].ConfigHash)
 		require.False(t, merged[0].ConfigConflict)
 	})
 }
