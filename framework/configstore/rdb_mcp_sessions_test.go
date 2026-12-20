@@ -94,10 +94,11 @@ func TestListOauthUserTokens_NoFilters(t *testing.T) {
 	require.Len(t, got, 3)
 }
 
-// TestListSessions_RelayRowsCarryNoMCPClient pins that a row whose target is a relay never carries
-// the MCP client whose client_id equals the relay's name, in any of the four sessions lists, while
-// the MCP client's own rows still do.
-func TestListSessions_RelayRowsCarryNoMCPClient(t *testing.T) {
+// TestListSessions_ListOneKindOfTargetAtATime pins that each of the four sessions lists returns
+// MCP client rows only unless asked for another kind, so a relay's rows never reach the MCP
+// sessions list, and that a relay listing returns only the relay's rows, by name or by a search on
+// it, none carrying the MCP client whose client_id equals the relay's name.
+func TestListSessions_ListOneKindOfTargetAtATime(t *testing.T) {
 	store := setupMCPSessionsTestStore(t)
 	seedMCPSessionsFixture(t, store)
 	ctx := context.Background()
@@ -120,39 +121,53 @@ func TestListSessions_RelayRowsCarryNoMCPClient(t *testing.T) {
 		VirtualKeyID: &vkID, ExpiresAt: time.Now().Add(time.Hour),
 	}).Error)
 
-	check := func(id string, kind schemas.CredentialTargetKind, client *tables.TableMCPClient) {
-		t.Helper()
-		if kind == relay {
-			require.Nil(t, client, "relay row %s must not carry an MCP client", id)
-			return
+	relayOnly := MCPSessionsFilterParams{TargetKind: relay}
+	for _, params := range []MCPSessionsFilterParams{{}, relayOnly, {TargetKind: relay, TargetIDs: []string{"github-prod"}}, {TargetKind: relay, Search: "hub-pr"}} {
+		wantKind := params.TargetKind
+		if wantKind == "" {
+			wantKind = schemas.CredentialTargetMCPClient
 		}
-		require.NotNil(t, client, "MCP row %s must carry its MCP client", id)
-		require.Equal(t, "github-prod", client.ClientID)
+		check := func(id string, kind schemas.CredentialTargetKind, client *tables.TableMCPClient) {
+			t.Helper()
+			require.Equal(t, wantKind, kind, "row %s is of another kind than the list asked for", id)
+			if kind == relay {
+				require.Nil(t, client, "relay row %s must not carry an MCP client", id)
+				return
+			}
+			require.NotNil(t, client, "MCP row %s must carry its MCP client", id)
+		}
+		wantTokens := 3
+		if wantKind == relay {
+			wantTokens = 1
+		}
+		tokens, err := store.ListOauthUserTokens(ctx, params)
+		require.NoError(t, err)
+		require.Len(t, tokens, wantTokens)
+		for _, r := range tokens {
+			check(r.ID, r.TargetKind, r.MCPClient)
+		}
+		flows, err := store.ListPendingOauthUserSessions(ctx, params)
+		require.NoError(t, err)
+		require.Len(t, flows, 1)
+		for _, r := range flows {
+			check(r.ID, r.TargetKind, r.MCPClient)
+		}
+		creds, err := store.ListMCPPerUserHeaderCredentials(ctx, params)
+		require.NoError(t, err)
+		require.Len(t, creds, 1)
+		for _, r := range creds {
+			check(r.ID, r.TargetKind, r.MCPClient)
+		}
+		headerFlows, err := store.ListPendingMCPPerUserHeaderFlows(ctx, params)
+		require.NoError(t, err)
+		require.Len(t, headerFlows, 1)
+		for _, r := range headerFlows {
+			check(r.ID, r.TargetKind, r.MCPClient)
+		}
 	}
-	tokens, err := store.ListOauthUserTokens(ctx, MCPSessionsFilterParams{})
+	tokens, err := store.ListOauthUserTokens(ctx, MCPSessionsFilterParams{TargetKind: relay, TargetIDs: []string{"other-relay"}})
 	require.NoError(t, err)
-	require.Len(t, tokens, 4)
-	for _, r := range tokens {
-		check(r.ID, r.TargetKind, r.MCPClient)
-	}
-	flows, err := store.ListPendingOauthUserSessions(ctx, MCPSessionsFilterParams{})
-	require.NoError(t, err)
-	require.Len(t, flows, 2)
-	for _, r := range flows {
-		check(r.ID, r.TargetKind, r.MCPClient)
-	}
-	creds, err := store.ListMCPPerUserHeaderCredentials(ctx, MCPSessionsFilterParams{})
-	require.NoError(t, err)
-	require.Len(t, creds, 2)
-	for _, r := range creds {
-		check(r.ID, r.TargetKind, r.MCPClient)
-	}
-	headerFlows, err := store.ListPendingMCPPerUserHeaderFlows(ctx, MCPSessionsFilterParams{})
-	require.NoError(t, err)
-	require.Len(t, headerFlows, 2)
-	for _, r := range headerFlows {
-		check(r.ID, r.TargetKind, r.MCPClient)
-	}
+	require.Empty(t, tokens, "a relay name filter lists no other relay's rows")
 	headerFlow, err := store.GetMCPPerUserHeaderFlowByID(ctx, "hf-relay")
 	require.NoError(t, err)
 	require.Nil(t, headerFlow.MCPClient, "a relay header flow read by ID must not carry an MCP client")

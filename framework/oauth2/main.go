@@ -186,10 +186,21 @@ func (p *OAuth2Provider) cleanupFlow(ctx context.Context, sessionID string) {
 		logger.Warn("per-user OAuth flow row cleanup failed: session_id=%s err=%v", sessionID, err)
 	}
 	if svc := p.tempTokenService(); svc != nil {
-		if _, err := svc.DeleteByResourceID(cleanupCtx, temptoken.MCPAuthScopeName, sessionID); err != nil {
-			logger.Warn("per-user OAuth temp-token cleanup failed: session_id=%s err=%v", sessionID, err)
+		for _, scope := range []string{temptoken.MCPAuthScopeName, temptoken.RelayAuthScopeName} {
+			if _, err := svc.DeleteByResourceID(cleanupCtx, scope, sessionID); err != nil {
+				logger.Warn("per-user OAuth temp-token cleanup failed: session_id=%s err=%v", sessionID, err)
+			}
 		}
 	}
+}
+
+// userSignInPage is the dashboard page a per-user sign-in link for target opens and the temp-token
+// scope minted for it: a relay's sign-in has its own page and routes, apart from MCP's.
+func userSignInPage(target schemas.CredentialTarget) (path, tempTokenScope string) {
+	if target.Kind == schemas.CredentialTargetRelay {
+		return "/workspace/relays/auth", temptoken.RelayAuthScopeName
+	}
+	return "/workspace/mcp-sessions/auth", temptoken.MCPAuthScopeName
 }
 
 // GetAccessToken retrieves the access token for a given oauth_config_id
@@ -1934,7 +1945,8 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	// in by the caller — it always has the shape "{base}/api/oauth/callback".
 	// Flow ID rides as a query param to match the flat-route convention used
 	// elsewhere in the dashboard UI.
-	frontendURL := strings.TrimSuffix(redirectURI, "/api/oauth/callback") + "/workspace/mcp-sessions/auth?flow=" + sessionID
+	pagePath, tempTokenScope := userSignInPage(target)
+	frontendURL := strings.TrimSuffix(redirectURI, "/api/oauth/callback") + pagePath + "?flow=" + sessionID
 
 	// Mint a mcp_auth temp token bound to this flow's row ID and embed it in
 	// the URL as a fragment so a browser hitting the auth page without a
@@ -1957,9 +1969,9 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled(ctx) && flowMode != schemas.MCPAuthModeUser && flowMode != schemas.MCPAuthModeAdmin {
 		ttl := time.Until(expiresAt)
 		if ttl > 0 {
-			plaintext, mintErr := svc.Mint(ctx, temptoken.MCPAuthScopeName, sessionID, ttl)
+			plaintext, mintErr := svc.Mint(ctx, tempTokenScope, sessionID, ttl)
 			if mintErr != nil {
-				logger.Warn("Failed to mint mcp_auth temp token for flow %s: %v (link still usable for dashboard-authenticated callers)", sessionID, mintErr)
+				logger.Warn("Failed to mint %s temp token for flow %s: %v (link still usable for dashboard-authenticated callers)", tempTokenScope, sessionID, mintErr)
 			} else {
 				frontendURL = frontendURL + "#t=" + plaintext
 			}

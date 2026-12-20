@@ -56,11 +56,6 @@ func (*fakeUpdateCredsMCPManager) IsMCPAllowedForUser(context.Context, string, s
 	return false
 }
 
-// IsRelayAllowedForUser allows no user: these tests connect no relay.
-func (*fakeUpdateCredsMCPManager) IsRelayAllowedForUser(context.Context, string, string) bool {
-	return false
-}
-
 func (*fakeUpdateCredsMCPManager) IsMCPCredentialActionAllowedOnOthers(*fasthttp.RequestCtx, MCPCredentialAction) bool {
 	return false
 }

@@ -185,37 +185,6 @@ func TestFlowStart_ExpiredOAuthFlowIsGone(t *testing.T) {
 	assert.Contains(t, body, "OAuth flow is no longer pending; restart authentication")
 }
 
-// TestFlowDetail_NamesTheFlowsRelayOrMCPClient reads two pending sign-ins with the same target ID:
-// the relay's names the relay and no MCP client, and the MCP client's names the client and no relay.
-func TestFlowDetail_NamesTheFlowsRelayOrMCPClient(t *testing.T) {
-	h, _ := newOpenAPITestHandler(t)
-	ctx := context.Background()
-	vk := "vk-1"
-	for _, kind := range []schemas.CredentialTargetKind{schemas.CredentialTargetRelay, schemas.CredentialTargetMCPClient} {
-		require.NoError(t, h.store.ConfigStore.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
-			ID: "flow-" + string(kind), TargetKind: kind, TargetID: "crm", OauthConfigID: "oauth-config-1", State: "state-" + string(kind),
-			VirtualKeyID: &vk, FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
-		}))
-	}
-	sessions := NewMCPSessionsHandler(h.store, nil, gatewayCredentials{})
-
-	status, body := doMCPRequest(t, sessions.flowDetail, fasthttp.MethodGet, "", "flow-relay", false)
-	require.Equal(t, fasthttp.StatusOK, status, body)
-	var relayFlow mcpFlowDetailResponse
-	require.NoError(t, json.Unmarshal([]byte(body), &relayFlow))
-	require.NotNil(t, relayFlow.Relay, body)
-	assert.Equal(t, "crm", relayFlow.Relay.Name)
-	assert.Nil(t, relayFlow.MCPClient, body)
-
-	status, body = doMCPRequest(t, sessions.flowDetail, fasthttp.MethodGet, "", "flow-mcp_client", false)
-	require.Equal(t, fasthttp.StatusOK, status, body)
-	var mcpFlow mcpFlowDetailResponse
-	require.NoError(t, json.Unmarshal([]byte(body), &mcpFlow))
-	require.NotNil(t, mcpFlow.MCPClient, body)
-	assert.Equal(t, "crm", mcpFlow.MCPClient.ClientID)
-	assert.Nil(t, mcpFlow.Relay, body)
-}
-
 // evictionLog records every cache eviction a handler asks for, one line per call.
 type evictionLog struct {
 	mu    sync.Mutex
@@ -453,45 +422,96 @@ func callList(t *testing.T, h *MCPSessionsHandler, query string) mcpSessionsList
 	return page
 }
 
-// TestMCPSessionsList_RelayRowsNameNoMCPClient: a credential held for a relay whose name equals an
-// MCP client's client_id is listed without that MCP client, and without the client's discovery,
-// while the client's own credential still names it.
-func TestMCPSessionsList_RelayRowsNameNoMCPClient(t *testing.T) {
+// TestMCPSessionsRoutesNeverReachARelaysRows: a relay's credentials and pending sign-ins, held
+// under the same ID as an MCP client, never show in the MCP sessions list, and every MCP route that
+// takes a row or flow ID answers for them what it answers for an ID that does not exist, leaving
+// them in place. The MCP client's own credential is listed as before.
+func TestMCPSessionsRoutesNeverReachARelaysRows(t *testing.T) {
 	cfg, store := newSignInConfig(t)
 	ctx := context.Background()
 	notes := headersNotesClient()
 	createSignInClient(t, store, notes, true)
-
-	for _, kind := range []schemas.CredentialTargetKind{schemas.CredentialTargetMCPClient, schemas.CredentialTargetRelay} {
-		require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{
-			TargetKind: kind, TargetID: notes.ID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"),
-			Status: "active", HeadersJSON: `{"x-api-key":"k"}`,
-		}))
-	}
+	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{
+		TargetKind: schemas.CredentialTargetMCPClient, TargetID: notes.ID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"),
+		Status: "active", HeadersJSON: `{"x-api-key":"k"}`,
+	}))
+	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{
+		ID: "relay-cred", TargetKind: schemas.CredentialTargetRelay, TargetID: notes.ID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"),
+		Status: "active", HeadersJSON: `{"x-api-key":"k"}`,
+	}))
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "relay-header-flow", TargetKind: schemas.CredentialTargetRelay, TargetID: notes.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("bob")})
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "relay-oauth-flow", TargetKind: schemas.CredentialTargetRelay, TargetID: notes.ID, OauthConfigID: "oauth-notes", State: "relay-state",
+		UserID: schemas.Ptr("alice"), FlowMode: "user", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
+	}))
+	require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "relay-token", TargetKind: schemas.CredentialTargetRelay, TargetID: notes.ID,
+		AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", notes.ID)
 
 	h := NewMCPSessionsHandler(cfg, &evictionLog{}, gatewayCredentials{})
-	var withClient, withoutClient int
-	for _, row := range callList(t, h, "").Sessions {
-		if row.MCPClient == nil {
-			withoutClient++
-			assert.Nil(t, row.Discovery, "a relay credential carries no MCP discovery")
-			assert.False(t, row.CanRefresh, "a relay credential has no MCP tools to refresh")
-			continue
-		}
-		withClient++
-		assert.Equal(t, notes.ID, row.MCPClient.ClientID)
+	page := callList(t, h, "")
+	require.Len(t, page.Sessions, 1, "only the MCP client's own credential is listed")
+	require.NotNil(t, page.Sessions[0].MCPClient)
+	assert.Equal(t, notes.ID, page.Sessions[0].MCPClient.ClientID)
+	assert.NotContains(t, []string{"relay-cred", "relay-header-flow", "relay-oauth-flow", "relay-token"}, page.Sessions[0].ID)
+	assert.Equal(t, 1, callList(t, h, "q="+notes.Name).TotalCount, "a search finds the MCP client's row only")
+
+	headers := NewMCPPerUserHeadersHandler(&signInMCPManager{}, &evictionLog{}, cfg, nil)
+	for _, rowID := range []string{"relay-cred", "relay-header-flow", "relay-oauth-flow", "relay-token", "no-such-row"} {
+		status, body := doMCPRequest(t, h.revoke, fasthttp.MethodDelete, "", rowID, false)
+		assert.Equal(t, fasthttp.StatusNotFound, status, rowID)
+		assert.Contains(t, body, "MCP session not found", rowID)
+		status, body = doMCPRequest(t, h.reauth, fasthttp.MethodPost, "", rowID, false)
+		assert.Equal(t, fasthttp.StatusNotFound, status, rowID)
+		assert.Contains(t, body, "MCP session not found", rowID)
+		status, _ = callRefresh(h, rowID, "alice")
+		assert.Equal(t, fasthttp.StatusNotFound, status, rowID)
+		status, body = doMCPRequest(t, headers.revoke, fasthttp.MethodDelete, "", rowID, false)
+		assert.Equal(t, fasthttp.StatusNotFound, status, rowID)
+		assert.Contains(t, body, "credential not found", rowID)
 	}
-	assert.Equal(t, 1, withClient, "the MCP client's own credential names it")
-	assert.Equal(t, 1, withoutClient, "the relay's credential names no MCP client")
-	for _, row := range callList(t, h, "").Sessions {
-		if row.MCPClient == nil {
-			require.NotNil(t, row.Relay, "a relay credential names its relay")
-			assert.Equal(t, notes.ID, row.Relay.Name)
-		} else {
-			assert.Nil(t, row.Relay, "an MCP client credential names no relay")
+	for _, flowID := range []string{"relay-oauth-flow", "no-such-flow"} {
+		for _, route := range []func(*fasthttp.RequestCtx){h.flowDetail, h.flowStart} {
+			status, body := doMCPRequestAs(t, route, fasthttp.MethodGet, "", flowID, "alice")
+			assert.Equal(t, fasthttp.StatusNotFound, status, flowID)
+			assert.Contains(t, body, "OAuth flow not found", flowID)
 		}
 	}
+	for _, flowID := range []string{"relay-header-flow", "no-such-flow"} {
+		status, body := doMCPRequestAs(t, headers.flowDetail, fasthttp.MethodGet, "", flowID, "alice")
+		assert.Equal(t, fasthttp.StatusNotFound, status, flowID)
+		assert.Contains(t, body, "Headers submission flow not found", flowID)
+		status, body = doMCPRequestAs(t, headers.flowSubmit, fasthttp.MethodPut, `{"headers":{"x-api-key":"v"}}`, flowID, "alice")
+		assert.Equal(t, fasthttp.StatusNotFound, status, flowID)
+		assert.Contains(t, body, "Headers submission flow not found", flowID)
+	}
+
+	cred, err := store.GetMCPPerUserHeaderCredentialByID(ctx, "relay-cred")
+	require.NoError(t, err)
+	assert.NotNil(t, cred, "the relay's credential is left in place")
+	headerFlow, err := store.GetMCPPerUserHeaderFlowByID(ctx, "relay-header-flow")
+	require.NoError(t, err)
+	assert.NotNil(t, headerFlow, "the relay's header flow is left in place")
+	oauthFlow, err := store.GetOauthUserSessionByID(ctx, "relay-oauth-flow")
+	require.NoError(t, err)
+	assert.NotNil(t, oauthFlow, "the relay's sign-in is left in place")
+	tok, err := store.GetOauthUserTokenByID(ctx, "relay-token")
+	require.NoError(t, err)
+	assert.NotNil(t, tok, "the relay's token is left in place")
+}
+
+// doMCPRequestAs is doMCPRequest for a signed-in user callerUserID.
+func doMCPRequestAs(t *testing.T, handler func(*fasthttp.RequestCtx), method, body, id, callerUserID string) (int, string) {
+	t.Helper()
+	var req fasthttp.Request
+	req.Header.SetMethod(method)
+	req.Header.SetContentType("application/json")
+	req.SetBodyString(body)
+	ctx := initCtx(&req)
+	ctx.SetUserValue("id", id)
+	ctx.SetUserValue(schemas.BifrostContextKeyUserID, callerUserID)
+	handler(ctx)
+	return ctx.Response.StatusCode(), string(ctx.Response.Body())
 }
 
 // TestMCPSessionsList_CarriesEachCallersDiscovery lists credential rows with the
@@ -1151,12 +1171,6 @@ func (a accessByUser) IsMCPAllowedForUser(_ context.Context, mcpClientName, user
 	return false
 }
 
-// IsRelayAllowedForUser answers from the same names as IsMCPAllowedForUser, so a test grants a
-// relay the way it grants an MCP client.
-func (a accessByUser) IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool {
-	return a.IsMCPAllowedForUser(ctx, relayName, userID)
-}
-
 // newConnectConfig returns a config holding clients in its store and in its running MCP config,
 // whose OAuth config "oauth-notes" authorizes at https://idp.example/authorize.
 func newConnectConfig(t *testing.T, clients ...*schemas.MCPClientConfig) (*lib.Config, configstore.ConfigStore) {
@@ -1469,48 +1483,4 @@ func TestMCPSessionsConnect_NamesTheHeaderKeysTheCallersCredentialLacks(t *testi
 	require.Equal(t, fasthttp.StatusOK, status, answer)
 	assert.Equal(t, []any{"x-api-key", "x-org"}, answer["required_header_keys"])
 	assert.Equal(t, []any{"x-org"}, answer["missing_header_keys"])
-}
-
-// TestMCPSessionsConnect_ConnectsTheUsersOwnRelayCredential: a signed-in user may connect their
-// own credential to a per-user relay they can reach, as to an MCP client: a sign-in to a
-// per_user_oauth relay, a submission flow for a per_user_headers relay, both bound to their user ID
-// and the relay. A relay out of reach answers as if it did not exist, and one with a credential of
-// its own takes none from them.
-func TestMCPSessionsConnect_ConnectsTheUsersOwnRelayCredential(t *testing.T) {
-	cfg, store := newConnectConfig(t)
-	ctx := context.Background()
-	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com",
-		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oauth-notes"}}, ""))
-	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "tickets", BaseURL: "https://tickets.example.com",
-		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-User-Key"}}}, ""))
-	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "shared", BaseURL: "https://shared.example.com",
-		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk")}}, ""))
-	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"crm", "tickets", "shared"}}})
-
-	status, answer := callConnect(t, h, `{"relay_name":"crm"}`, "alice")
-	require.Equal(t, fasthttp.StatusOK, status, answer)
-	assert.Equal(t, "oauth", answer["kind"])
-	assert.True(t, strings.HasPrefix(answer["authorize_url"].(string), "https://idp.example/authorize?"), answer["authorize_url"])
-	flow, err := store.GetOauthUserSessionByID(ctx, answer["flow_id"].(string))
-	require.NoError(t, err)
-	require.NotNil(t, flow)
-	assert.Equal(t, schemas.RelayCredentialTarget("crm"), flow.Target())
-	require.NotNil(t, flow.UserID)
-	assert.Equal(t, "alice", *flow.UserID)
-
-	status, answer = callConnect(t, h, `{"relay_name":"tickets"}`, "alice")
-	require.Equal(t, fasthttp.StatusOK, status, answer)
-	assert.Equal(t, "headers", answer["kind"])
-	assert.Equal(t, []any{"x-user-key"}, answer["required_header_keys"])
-	headerFlow, err := store.GetMCPPerUserHeaderFlowByID(ctx, answer["flow_id"].(string))
-	require.NoError(t, err)
-	require.NotNil(t, headerFlow)
-	assert.Equal(t, schemas.RelayCredentialTarget("tickets"), headerFlow.Target())
-
-	status, answer = callConnect(t, h, `{"relay_name":"crm"}`, "bob")
-	assert.Equal(t, fasthttp.StatusNotFound, status, answer)
-	status, answer = callConnect(t, h, `{"relay_name":"crm"}`, "")
-	assert.Equal(t, fasthttp.StatusForbidden, status, answer)
-	status, answer = callConnect(t, h, `{"relay_name":"shared"}`, "alice")
-	assert.Equal(t, fasthttp.StatusConflict, status, answer)
 }

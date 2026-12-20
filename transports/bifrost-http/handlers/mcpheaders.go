@@ -15,6 +15,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/mcp_headers"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -79,7 +80,6 @@ type mcpHeadersFlowDetailResponse struct {
 	FlowMode            string             `json:"flow_mode"`
 	Status              string             `json:"status"`
 	MCPClient           *mcpClientSummary  `json:"mcp_client,omitempty"`
-	Relay               *relaySummary      `json:"relay,omitempty"` // Set on a flow for a relay instead of an MCP client
 	UserID              *string            `json:"user_id,omitempty"`
 	User                *userSummary       `json:"user,omitempty"`
 	VirtualKey          *virtualKeySummary `json:"virtual_key,omitempty"`
@@ -103,7 +103,7 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid flow id")
 		return
 	}
-	flow, err := h.store.ConfigStore.GetMCPPerUserHeaderFlowByID(ctx, flowID)
+	flow, err := mcpSessionRows(h.store.ConfigStore).headerFlow(ctx, flowID)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load flow: %v", err))
 		return
@@ -116,43 +116,27 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "This submission link is bound to a different user.")
 		return
 	}
-	resp := mcpHeadersFlowDetailResponse{
-		ID:        flow.ID,
-		FlowMode:  flow.FlowMode,
-		Status:    flow.Status,
-		UserID:    flow.UserID,
-		ExpiresAt: flow.ExpiresAt.UTC().Format(rfc3339Nano),
-		CreatedAt: flow.CreatedAt.UTC().Format(rfc3339Nano),
-	}
-	switch flow.Target().Kind {
-	case schemas.CredentialTargetMCPClient:
-		config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
-		if cfgErr != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
-			return
-		}
-		resp.RequiredHeaderKeys = append([]string(nil), config.PerUserHeaderKeys...)
-		resp.AdminHeaderKeys = headerNamesFromConfig(config)
-		if flow.MCPClient != nil {
-			resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
-		} else {
-			resp.MCPClient = &mcpClientSummary{ClientID: flow.TargetID}
-		}
-	case schemas.CredentialTargetRelay:
-		relayTarget, found, relayErr := h.loadRelayTarget(ctx, flow.TargetID)
-		if relayErr != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, relayErr.Error())
-			return
-		}
-		if !found {
-			SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
-			return
-		}
-		resp.RequiredHeaderKeys = relayTarget.PerUserHeaderKeys
-		resp.Relay = &relaySummary{Name: flow.TargetID}
-	default:
-		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
+
+	config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
+	if cfgErr != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
 		return
+	}
+
+	resp := mcpHeadersFlowDetailResponse{
+		ID:                 flow.ID,
+		FlowMode:           flow.FlowMode,
+		Status:             flow.Status,
+		UserID:             flow.UserID,
+		ExpiresAt:          flow.ExpiresAt.UTC().Format(rfc3339Nano),
+		CreatedAt:          flow.CreatedAt.UTC().Format(rfc3339Nano),
+		RequiredHeaderKeys: append([]string(nil), config.PerUserHeaderKeys...),
+		AdminHeaderKeys:    headerNamesFromConfig(config),
+	}
+	if flow.MCPClient != nil {
+		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
+	} else {
+		resp.MCPClient = &mcpClientSummary{ClientID: flow.TargetID}
 	}
 	if flow.VirtualKey != nil {
 		resp.VirtualKey = &virtualKeySummary{ID: flow.VirtualKey.ID, Name: flow.VirtualKey.Name}
@@ -167,28 +151,36 @@ func (h *MCPPerUserHeadersHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		resp.SessionID = &sid
 	}
 
-	// Surface a "this credential already exists" hint so the UI can render an
-	// edit affordance instead of a fresh form. Identity is the flow row's own
-	// identity column — same convention as OAuth's flowDetail.
-	if h.store.MCPHeadersProvider != nil {
-		if mode, identity, ok := headersFlowIdentity(flow); ok {
-			// GetCredentialByMode returns 'active' and 'needs_update' rows
-			// (orphaned is filtered at the store). SubmittedKeys carries the
-			// previously-submitted key NAMES — useful regardless of status
-			// so the auth-page can render a "Previously submitted" hint even
-			// after an admin schema change has flipped the row. HasActive-
-			// Credential gates strictly on the row's lifecycle Status: a
-			// needs_update row is NOT an active credential and the UI
-			// shouldn't show "you're editing your existing credential"
-			// copy for it (the user must resubmit, not edit-in-place).
-			if cred, lookupErr := h.store.MCPHeadersProvider.GetCredentialByMode(ctx, mode, identity, flow.Target()); lookupErr == nil && cred != nil {
-				resp.HasActiveCredential = cred.Status == schemas.MCPHeadersUserCredentialStatusActive
-				resp.SubmittedKeys = sortedKeys(cred.Headers)
-			}
-		}
-	}
-
+	resp.HasActiveCredential, resp.SubmittedKeys = storedHeaderCredential(ctx, h.store.MCPHeadersProvider, flow)
 	SendJSON(ctx, resp)
+}
+
+// storedHeaderCredential is the "this credential already exists" hint a submission page renders an
+// edit affordance from: whether the flow's identity holds an active credential for its target,
+// and the key names it previously submitted. Identity is the flow row's own identity column —
+// same convention as OAuth's flowDetail.
+func storedHeaderCredential(ctx context.Context, provider schemas.MCPHeadersProvider, flow *configstoreTables.TableMCPPerUserHeaderFlow) (bool, []string) {
+	if provider == nil {
+		return false, nil
+	}
+	mode, identity, ok := headersFlowIdentity(flow)
+	if !ok {
+		return false, nil
+	}
+	// GetCredentialByMode returns 'active' and 'needs_update' rows
+	// (orphaned is filtered at the store). SubmittedKeys carries the
+	// previously-submitted key NAMES — useful regardless of status
+	// so the auth-page can render a "Previously submitted" hint even
+	// after an admin schema change has flipped the row. HasActive-
+	// Credential gates strictly on the row's lifecycle Status: a
+	// needs_update row is NOT an active credential and the UI
+	// shouldn't show "you're editing your existing credential"
+	// copy for it (the user must resubmit, not edit-in-place).
+	cred, lookupErr := provider.GetCredentialByMode(ctx, mode, identity, flow.Target())
+	if lookupErr != nil || cred == nil {
+		return false, nil
+	}
+	return cred.Status == schemas.MCPHeadersUserCredentialStatusActive, sortedKeys(cred.Headers)
 }
 
 // flowSubmitRequest is the user-supplied set of header values to persist.
@@ -221,76 +213,19 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	flow, err := h.store.ConfigStore.GetMCPPerUserHeaderFlowByID(ctx, flowID)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load flow: %v", err))
-		return
-	}
-	if flow == nil {
-		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
-		return
-	}
-	if !canAccessUserFlow(flow.FlowMode, flow.UserID, callerUserIDFromCtx(ctx)) {
-		SendError(ctx, fasthttp.StatusForbidden, "This submission link is bound to a different user.")
-		return
-	}
-	if !flow.ExpiresAt.IsZero() && flow.ExpiresAt.Before(time.Now()) {
-		SendError(ctx, fasthttp.StatusGone, "Headers submission flow has expired; restart from the API error link")
+	flow, ok := loadSubmittableHeaderFlow(ctx, mcpSessionRows(h.store.ConfigStore), flowID)
+	if !ok {
 		return
 	}
 
-	var config *schemas.MCPClientConfig
-	var requiredKeys []string
-	switch flow.Target().Kind {
-	case schemas.CredentialTargetMCPClient:
-		var cfgErr error
-		config, cfgErr = h.loadMCPClientConfig(ctx, flow.TargetID)
-		if cfgErr != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
-			return
-		}
-		requiredKeys = config.PerUserHeaderKeys
-	case schemas.CredentialTargetRelay:
-		relayTarget, found, relayErr := h.loadRelayTarget(ctx, flow.TargetID)
-		if relayErr != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, relayErr.Error())
-			return
-		}
-		if !found {
-			SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
-			return
-		}
-		requiredKeys = relayTarget.PerUserHeaderKeys
-	default:
-		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
+	config, cfgErr := h.loadMCPClientConfig(ctx, flow.TargetID)
+	if cfgErr != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, cfgErr.Error())
 		return
 	}
-	// Canonicalize incoming header keys (lowercase + trim) before comparing
-	// against the schema. The schema is already canon by the write-time
-	// invariant (see mcputils.CanonicalizeHeaderKey doc), so once we
-	// normalize the request side the exact map lookups below "just work"
-	// regardless of whether the client UI sent "Authorization" or
-	// "authorization". A pre-normalization mismatch would otherwise force
-	// users into unnecessary re-submission loops.
-	canonHeaders := mcputils.CanonicalizeHeaderMap(req.Headers)
-	mergedHeaders := canonHeaders
-	if mode, identity, ok := headersFlowIdentity(flow); ok {
-		mergedHeaders = mergeExistingPerUserHeaders(ctx, h.store.MCPHeadersProvider, mode, identity, flow.Target(), canonHeaders)
-	}
-	if missing := missingPerUserHeaderValues(requiredKeys, mergedHeaders); len(missing) > 0 {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("missing values for required keys: %s", strings.Join(missing, ", ")))
+	filtered, ok := submittedHeaderValues(ctx, h.store.MCPHeadersProvider, flow, config.PerUserHeaderKeys, req.Headers)
+	if !ok {
 		return
-	}
-
-	// Filter to declared keys only — extras get dropped on purpose so a stale
-	// UI cannot persist values that would never be sent on the wire. Both
-	// the schema and the lookup map are canon at this point, so exact-key
-	// lookup is correct.
-	filtered := make(map[string]string, len(requiredKeys))
-	for _, key := range requiredKeys {
-		if v, ok := mergedHeaders[key]; ok {
-			filtered[key] = v
-		}
 	}
 
 	// Verification dials the client's remote MCP server with these values. An
@@ -299,7 +234,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	// the values on the first tool call. What verification discovered becomes
 	// the caller's discovery below, for a client that keeps one per caller.
 	var discovery *schemas.MCPDiscovery
-	if config != nil && config.ConnectionType != schemas.MCPConnectionTypeOpenAPI {
+	if config.ConnectionType != schemas.MCPConnectionTypeOpenAPI {
 		verified, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, config, filtered)
 		if verifyErr != nil {
 			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
@@ -309,12 +244,97 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		discovery.DiscoveredAt = time.Now()
 	}
 
+	cred, ok := completeHeaderFlow(ctx, h.store.MCPHeadersProvider, flow, filtered)
+	if !ok {
+		return
+	}
+	var discoveryErr error
+	if discovery != nil {
+		discoveryErr = h.storeSubmittedDiscovery(ctx, config, flow, discovery)
+	}
+	deleteHeaderFlowTempToken(ctx, h.tempTokens, temptoken.MCPHeadersAuthScopeName, flow.ID, "[mcp/per-user-headers]")
+
+	clientName := flow.TargetID
+	if config.Name != "" {
+		clientName = config.Name
+	}
+	lib.RecordAuditChange(ctx, "mcp_header_credential.submitted", "mcp_header_credential", cred.ID, clientName, nil, auditMCPHeaderCredential(cred.Target.ID, string(cred.AuthMode), cred.UserID, cred.VirtualKeyID, cred.Headers))
+	response := map[string]any{
+		"status":        "success",
+		"credential_id": cred.ID,
+		"updated_at":    cred.UpdatedAt,
+	}
+	if discoveryErr != nil {
+		response["discovery_error"] = discoveryErr.Error()
+	}
+	SendJSON(ctx, response)
+}
+
+// loadSubmittableHeaderFlow loads the pending header flow flowID of the kind rows reaches for a
+// submission: one bound to another user answers 403 and an expired one 410. On failure it has
+// written the answer and returns false.
+func loadSubmittableHeaderFlow(ctx *fasthttp.RequestCtx, rows sessionRows, flowID string) (*configstoreTables.TableMCPPerUserHeaderFlow, bool) {
+	flow, err := rows.headerFlow(ctx, flowID)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load flow: %v", err))
+		return nil, false
+	}
+	if flow == nil {
+		SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow not found")
+		return nil, false
+	}
+	if !canAccessUserFlow(flow.FlowMode, flow.UserID, callerUserIDFromCtx(ctx)) {
+		SendError(ctx, fasthttp.StatusForbidden, "This submission link is bound to a different user.")
+		return nil, false
+	}
+	if !flow.ExpiresAt.IsZero() && flow.ExpiresAt.Before(time.Now()) {
+		SendError(ctx, fasthttp.StatusGone, "Headers submission flow has expired; restart from the API error link")
+		return nil, false
+	}
+	return flow, true
+}
+
+// submittedHeaderValues is the declared header values a submission stores: the submitted values
+// over the ones the flow's identity already holds, keeping only the required keys, so a stale UI
+// cannot persist values that would never be sent on the wire. A required key left without a value
+// answers 400 and returns false.
+func submittedHeaderValues(ctx *fasthttp.RequestCtx, provider schemas.MCPHeadersProvider, flow *configstoreTables.TableMCPPerUserHeaderFlow, required []string, submitted map[string]string) (map[string]string, bool) {
+	// Canonicalize incoming header keys (lowercase + trim) before comparing
+	// against the schema. The schema is already canon by the write-time
+	// invariant (see mcputils.CanonicalizeHeaderKey doc), so once we
+	// normalize the request side the exact map lookups below "just work"
+	// regardless of whether the client UI sent "Authorization" or
+	// "authorization". A pre-normalization mismatch would otherwise force
+	// users into unnecessary re-submission loops.
+	canonHeaders := mcputils.CanonicalizeHeaderMap(submitted)
+	mergedHeaders := canonHeaders
+	if mode, identity, ok := headersFlowIdentity(flow); ok {
+		mergedHeaders = mergeExistingPerUserHeaders(ctx, provider, mode, identity, flow.Target(), canonHeaders)
+	}
+	if missing := missingPerUserHeaderValues(required, mergedHeaders); len(missing) > 0 {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("missing values for required keys: %s", strings.Join(missing, ", ")))
+		return nil, false
+	}
+	filtered := make(map[string]string, len(required))
+	for _, key := range required {
+		if v, ok := mergedHeaders[key]; ok {
+			filtered[key] = v
+		}
+	}
+	return filtered, true
+}
+
+// completeHeaderFlow stores headers as the flow's identity's credential for its target in the same
+// write that consumes the flow row, and only while that row still exists: a revoke that ran
+// meanwhile has deleted it, and must not be undone by this submit. On failure it has written the
+// answer and returns false.
+func completeHeaderFlow(ctx *fasthttp.RequestCtx, provider *mcp_headers.Provider, flow *configstoreTables.TableMCPPerUserHeaderFlow, headers map[string]string) (*schemas.MCPHeadersUserCredential, bool) {
 	mode := schemas.MCPAuthMode(flow.FlowMode)
 	cred := &schemas.MCPHeadersUserCredential{
 		ID:       uuid.New().String(),
 		Target:   flow.Target(),
 		AuthMode: mode,
-		Headers:  filtered,
+		Headers:  headers,
 		Status:   schemas.MCPHeadersUserCredentialStatusActive,
 	}
 	switch mode {
@@ -329,53 +349,28 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		}
 	default:
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Flow has unknown auth mode: %s", flow.FlowMode))
-		return
+		return nil, false
 	}
-
-	// The credential is stored in the same write that consumes the flow row,
-	// and only while that row still exists: a revoke that ran while the values
-	// were being verified has deleted it, and must not be undone by this submit.
-	if completeErr := h.store.MCPHeadersProvider.CompleteFlow(ctx, flow.ID, cred); completeErr != nil {
+	if completeErr := provider.CompleteFlow(ctx, flow.ID, cred); completeErr != nil {
 		if errors.Is(completeErr, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Headers submission flow was revoked or expired before it completed; restart from the API error link")
-			return
+			return nil, false
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to store credential: %v", completeErr))
+		return nil, false
+	}
+	return cred, true
+}
+
+// deleteHeaderFlowTempToken deletes the temp token of scope bound to a consumed flow. Best-effort:
+// the sweep worker collects one left behind, so a failure is only logged.
+func deleteHeaderFlowTempToken(ctx context.Context, tempTokens *temptoken.Service, scope, flowID, logScope string) {
+	if tempTokens == nil {
 		return
 	}
-	var discoveryErr error
-	if discovery != nil {
-		discoveryErr = h.storeSubmittedDiscovery(ctx, config, flow, discovery)
+	if _, delErr := tempTokens.DeleteByResourceID(ctx, scope, flowID); delErr != nil {
+		logger.Warn("%s failed to delete temp token for flow %s: %v", logScope, flowID, delErr)
 	}
-
-	// Best-effort: delete the temp token bound to the consumed flow's ID.
-	// Failure to clean up is not fatal — the sweep worker will collect it on
-	// the next pass. We log but don't surface to the caller.
-	if h.tempTokens != nil {
-		if _, delErr := h.tempTokens.DeleteByResourceID(ctx, temptoken.MCPHeadersAuthScopeName, flow.ID); delErr != nil {
-			logger.Warn("[mcp/per-user-headers] failed to delete temp token for flow %s: %v", flow.ID, delErr)
-		}
-	}
-
-	clientName := flow.TargetID
-	if config != nil && config.Name != "" {
-		clientName = config.Name
-	}
-	snapshot := auditMCPHeaderCredential(cred.Target.ID, string(cred.AuthMode), cred.UserID, cred.VirtualKeyID, cred.Headers)
-	if cred.Target.Kind == schemas.CredentialTargetRelay {
-		delete(snapshot, "mcp_client_id")
-		snapshot["relay_name"] = cred.Target.ID
-	}
-	lib.RecordAuditChange(ctx, "mcp_header_credential.submitted", "mcp_header_credential", cred.ID, clientName, nil, snapshot)
-	response := map[string]any{
-		"status":        "success",
-		"credential_id": cred.ID,
-		"updated_at":    cred.UpdatedAt,
-	}
-	if discoveryErr != nil {
-		response["discovery_error"] = discoveryErr.Error()
-	}
-	SendJSON(ctx, response)
 }
 
 // storeSubmittedDiscovery keeps what verifying a caller's submitted headers
@@ -440,7 +435,7 @@ func (h *MCPPerUserHeadersHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "id is required")
 		return
 	}
-	cred, err := h.store.ConfigStore.GetMCPPerUserHeaderCredentialByID(ctx, id)
+	cred, err := mcpSessionRows(h.store.ConfigStore).headerCredential(ctx, id)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load credential: %v", err))
 		return
@@ -557,26 +552,6 @@ func (h *MCPPerUserHeadersHandler) loadMCPClientConfig(ctx context.Context, mcpC
 		return nil, fmt.Errorf("mcp client %s is not configured for per-user headers auth", mcpClientID)
 	}
 	return row, nil
-}
-
-// loadRelayTarget returns the credential target of the per_user_headers relay named, with the
-// header names it declares; found is false when no such relay is stored or it takes per-user
-// headers no more.
-func (h *MCPPerUserHeadersHandler) loadRelayTarget(ctx context.Context, name string) (schemas.CredentialTarget, bool, error) {
-	if h.store.ConfigStore == nil {
-		return schemas.CredentialTarget{}, false, fmt.Errorf("config store is not configured")
-	}
-	cfg, err := h.store.ConfigStore.GetRelay(ctx, name)
-	if errors.Is(err, configstore.ErrNotFound) {
-		return schemas.CredentialTarget{}, false, nil
-	}
-	if err != nil {
-		return schemas.CredentialTarget{}, false, fmt.Errorf("failed to load relay: %w", err)
-	}
-	if cfg.AuthType() != schemas.RelayAuthPerUserHeaders {
-		return schemas.CredentialTarget{}, false, nil
-	}
-	return cfg.CredentialTarget(), true, nil
 }
 
 // missingPerUserHeaderValues returns the names of any required key whose

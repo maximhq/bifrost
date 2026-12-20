@@ -24,6 +24,16 @@ const (
 	// of MCPAuthScopeName for the per-user-headers surface.
 	MCPHeadersAuthScopeName = "mcp_headers_auth"
 
+	// RelayAuthScopeName names the scope that authorizes the relay per-user
+	// OAuth sign-in page to call the relay sign-in flow endpoints. Bound
+	// resource_id is the OAuth flow ID.
+	RelayAuthScopeName = "relay_auth"
+
+	// RelayHeadersAuthScopeName names the scope that authorizes the relay
+	// per-user headers page to call the relay header submission endpoints.
+	// Bound resource_id is the headers flow ID.
+	RelayHeadersAuthScopeName = "relay_headers_auth"
+
 	// OAuth2ConsentScopeName names the scope that authorizes the OAuth2
 	// downstream consent page to call the consent flow endpoints. Bound
 	// resource_id is the authorize-request flow ID. The consent page is

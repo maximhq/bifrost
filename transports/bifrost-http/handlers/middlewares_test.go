@@ -1323,7 +1323,7 @@ func assertTraversalAuthRoute(t *testing.T, am *AuthMiddleware, method, route, u
 func TestAuthMiddleware_TempTokenEncodedTraversal(t *testing.T) {
 	const token = "test-scoped-token"
 	const flowID = "flow-123"
-	for _, scope := range []temptoken.Scope{mcpAuthScope, mcpHeadersAuthScope, oauth2ConsentScope} {
+	for _, scope := range []temptoken.Scope{mcpAuthScope, mcpHeadersAuthScope, relayAuthScope, relayHeadersAuthScope, oauth2ConsentScope} {
 		t.Run(scope.Name, func(t *testing.T) {
 			store := &traversalTokenStore{row: tables.TempToken{
 				ID: "token-123", TokenHash: encrypt.HashSHA256(token),

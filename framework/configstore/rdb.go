@@ -10734,12 +10734,22 @@ type mcpSessionFilterTable struct {
 }
 
 // applyMCPSessionFilters appends the shared MCP-sessions WHERE clauses and
-// the search LEFT JOINs to a query. The search JOINs (config_mcp_clients,
+// the search LEFT JOINs to a query. Only rows of params.TargetKind (MCP client
+// when unset) are listed; a relay's rows search by relay name instead of the
+// MCP client join. The search JOINs (config_mcp_clients,
 // governance_virtual_keys) and the LIKE WHERE are emitted only when
 // params.Search is non-empty; when absent the columns are never referenced
 // and no JOIN is added. The join cardinality is 1:1 on FK columns, so
 // Count is safe without DISTINCT.
 func applyMCPSessionFilters(query *gorm.DB, params MCPSessionsFilterParams, t mcpSessionFilterTable) *gorm.DB {
+	kind := params.TargetKind
+	if kind == "" {
+		kind = schemas.CredentialTargetMCPClient
+	}
+	query = query.Where(t.table+".target_kind = ?", kind)
+	if len(params.TargetIDs) > 0 {
+		query = query.Where(t.table+".target_id IN ?", params.TargetIDs)
+	}
 	if len(params.Statuses) > 0 {
 		query = query.Where(t.table+".status IN ?", params.Statuses)
 	}
@@ -10769,11 +10779,19 @@ func applyMCPSessionFilters(query *gorm.DB, params MCPSessionsFilterParams, t mc
 	}
 	if params.Search != "" {
 		needle := "%" + strings.ToLower(params.Search) + "%"
-		query = query.
-			Joins("LEFT JOIN config_mcp_clients ON config_mcp_clients.client_id = " + t.table + ".mcp_client_id").
-			Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
-		whereClause := "LOWER(config_mcp_clients.name) LIKE ? OR LOWER(config_mcp_clients.client_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
-		whereArgs := []any{needle, needle, needle, needle, needle, needle}
+		var whereClause string
+		var whereArgs []any
+		if kind == schemas.CredentialTargetMCPClient {
+			query = query.
+				Joins("LEFT JOIN config_mcp_clients ON config_mcp_clients.client_id = " + t.table + ".mcp_client_id").
+				Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
+			whereClause = "LOWER(config_mcp_clients.name) LIKE ? OR LOWER(config_mcp_clients.client_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
+			whereArgs = []any{needle, needle, needle, needle, needle, needle}
+		} else {
+			query = query.Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
+			whereClause = "LOWER(" + t.table + ".target_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
+			whereArgs = []any{needle, needle, needle, needle, needle}
+		}
 		if len(params.MatchedUserIDs) > 0 {
 			// Every user matching the search can be resolved here (up to the
 			// whole directory), so bind the list as one parameter.
