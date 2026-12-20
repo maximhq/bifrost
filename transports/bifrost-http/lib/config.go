@@ -2886,14 +2886,11 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if ambiguous, err := configstore.KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey, dbKey.ConfigHash); err == nil && ambiguous {
 					// A secret-backed profile rotated before the first restart on source-based hashing,
-					// so the legacy baseline cannot be verified. Apply the file version but leave the
-					// old hash unacknowledged so a later restart can retry the reconciliation.
-					logger.Warn("key %s for provider %s has an ambiguous legacy Bedrock profile hash; applying file version without acknowledging the hash", fileKey.Name, provider)
-					fileKey.ID = dbKey.ID
-					fileKey.ConfigHash = dbKey.ConfigHash
-					fileKey.Status = dbKey.Status
-					fileKey.Description = dbKey.Description
-					mergedKeys = append(mergedKeys, fileKey)
+					// so the legacy baseline cannot be verified. Keep the stored key and its dashboard
+					// edits without acknowledging the file hash, so a later restart keeps preserving
+					// the stored key instead of repeatedly overwriting dashboard edits.
+					logger.Warn("key %s for provider %s has an ambiguous legacy Bedrock profile hash; keeping stored key without acknowledging the file hash. Restore the profile environment value or clear the key's config_hash to accept config.json", fileKey.Name, provider)
+					mergedKeys = append(mergedKeys, dbKey)
 				} else {
 					// File changed - use file version but preserve ID and set ConfigHash
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
