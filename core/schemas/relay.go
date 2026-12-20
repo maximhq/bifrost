@@ -25,10 +25,20 @@ const (
 	RelayAuthBasic    RelayAuthType = "basic"     // Authorization: Basic base64(<value>), value is user:password
 	RelayAuthAWSSigV4 RelayAuthType = "aws_sigv4" // SigV4 with the endpoint's credential.aws
 	RelayAuthNone     RelayAuthType = "none"      // no credential injected
+
+	RelayAuthPerUserOAuth   RelayAuthType = "per_user_oauth"   // Authorization: Bearer <the token the user or virtual key signed in for>
+	RelayAuthPerUserHeaders RelayAuthType = "per_user_headers" // the values the user or virtual key submitted for auth.per_user_header_keys
 )
 
 var endpointAuthTypes = map[RelayAuthType]struct{}{
 	RelayAuthBearer: {}, RelayAuthHeader: {}, RelayAuthQuery: {}, RelayAuthBasic: {}, RelayAuthAWSSigV4: {}, RelayAuthNone: {},
+	RelayAuthPerUserOAuth: {}, RelayAuthPerUserHeaders: {},
+}
+
+// IsPerUser reports whether the auth type sends each user's or virtual key's own credential
+// instead of one the relay holds.
+func (t RelayAuthType) IsPerUser() bool {
+	return t == RelayAuthPerUserOAuth || t == RelayAuthPerUserHeaders
 }
 
 // endpointNameRe is the endpoint names the /relay/{endpoint} route serves; an endpoint is
@@ -65,11 +75,19 @@ var endpointRouteMethods = map[string]struct{}{
 
 // RelayAuthConfig selects the credential scheme for a relay.
 type RelayAuthConfig struct {
-	Type        RelayAuthType       `json:"type"`                   // bearer | header | query | basic | aws_sigv4 | none (default bearer)
+	Type        RelayAuthType       `json:"type"`                   // bearer | header | query | basic | aws_sigv4 | none | per_user_oauth | per_user_headers (default bearer)
 	HeaderName  string              `json:"header_name,omitempty"`  // header: the header that carries the key
 	QueryParam  string              `json:"query_param,omitempty"`  // query: the query parameter that carries the key
 	ValuePrefix string              `json:"value_prefix,omitempty"` // header: literal prefix before the key value
 	AWS         *RelayAWSAuthConfig `json:"aws,omitempty"`          // aws_sigv4 settings
+
+	// per_user_oauth: the OAuth client to register (discovery and dynamic registration as for an MCP
+	// client) when the relay is saved. Never stored or returned; the server keeps OauthConfigID.
+	OauthConfig *OAuth2Config `json:"oauth_config,omitempty"`
+	// per_user_oauth: the oauth_configs row users and virtual keys sign in with. Set by the server.
+	OauthConfigID string `json:"oauth_config_id,omitempty"`
+	// per_user_headers: the header names each user or virtual key submits values for.
+	PerUserHeaderKeys []string `json:"per_user_header_keys,omitempty"`
 }
 
 // RelayAWSAuthConfig names the AWS service a SigV4-signed relay targets. The signing region
@@ -369,6 +387,17 @@ func (c *RelayConfig) ValidateEndpoint() error {
 	}
 	switch c.AuthType() {
 	case RelayAuthNone:
+	case RelayAuthPerUserOAuth, RelayAuthPerUserHeaders:
+		if c.Credential != nil && (c.Credential.Value != nil || c.Credential.AWS != nil) {
+			return fmt.Errorf("credential must not be set for auth.type %s: each user or virtual key sends its own", c.AuthType())
+		}
+		for _, key := range c.Auth.PerUserHeaderKeys {
+			for name := range c.ExtraHeaders {
+				if strings.EqualFold(strings.TrimSpace(key), name) {
+					return fmt.Errorf("auth.per_user_header_keys: %q is also one of the relay's extra_headers", key)
+				}
+			}
+		}
 	case RelayAuthAWSSigV4:
 		if c.Credential == nil || c.Credential.AWS == nil || c.Credential.AWS.Region == nil || strings.TrimSpace(c.Credential.AWS.Region.GetValue()) == "" {
 			return fmt.Errorf("credential.aws.region is required for auth.type aws_sigv4")
@@ -391,6 +420,7 @@ func (c *RelayConfig) Redacted() *RelayConfig {
 		return nil
 	}
 	out := c.Clone()
+	out.Auth.OauthConfig = nil
 	if out.Credential != nil {
 		out.Credential = out.Credential.redacted()
 	}
@@ -442,6 +472,9 @@ func (c *RelayConfig) MergeRedacted(stored *RelayConfig) {
 			return old
 		}
 		return in
+	}
+	if c.AuthType() == RelayAuthPerUserOAuth && stored.AuthType() == RelayAuthPerUserOAuth && c.Auth.OauthConfigID == "" && c.Auth.OauthConfig == nil {
+		c.Auth.OauthConfigID = stored.Auth.OauthConfigID
 	}
 	if c.Credential != nil && stored.Credential != nil {
 		c.Credential.Value = keep(c.Credential.Value, stored.Credential.Value)
@@ -765,7 +798,7 @@ func (j *RelayJobConfig) validate(field string, route RelayRouteConfig, base *Re
 		}
 		// The relay's credential is added to every poll, and poll headers are stored in plain text;
 		// a custom auth header name carries it too.
-		if isEndpointCredentialHeader(name) || (auth.Type == RelayAuthHeader && strings.EqualFold(name, strings.TrimSpace(auth.HeaderName))) {
+		if isEndpointCredentialHeader(name) || (auth.Type == RelayAuthHeader && strings.EqualFold(name, strings.TrimSpace(auth.HeaderName))) || auth.perUserHeaderKey(name) {
 			return fmt.Errorf("%s.poll.headers: %q carries a credential; the relay adds its own to every poll", field, name)
 		}
 		// The relay drops these from every call it sends, so a job id in one would never reach the upstream.
@@ -852,8 +885,78 @@ func (a RelayAuthConfig) validate() error {
 		if !endpointAWSServiceRe.MatchString(a.AWS.Service) {
 			return fmt.Errorf("auth.aws.service %q must match [a-z0-9-]+", a.AWS.Service)
 		}
+	case RelayAuthPerUserHeaders:
+		if len(a.PerUserHeaderKeys) == 0 {
+			return fmt.Errorf("auth.per_user_header_keys must name at least one header for auth.type per_user_headers")
+		}
+		seen := make(map[string]struct{}, len(a.PerUserHeaderKeys))
+		for _, name := range a.PerUserHeaderKeys {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == "" || !httpguts.ValidHeaderFieldName(key) {
+				return fmt.Errorf("auth.per_user_header_keys: %q is not a valid header name", name)
+			}
+			if _, unsent := relayUnsentHeaders[key]; unsent {
+				return fmt.Errorf("auth.per_user_header_keys: %q is never sent: the relay drops it from every call", name)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("auth.per_user_header_keys: %q is listed twice", name)
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	if a.Type != RelayAuthPerUserOAuth && (a.OauthConfig != nil || a.OauthConfigID != "") {
+		return fmt.Errorf("auth.oauth_config applies to auth.type per_user_oauth only")
+	}
+	if a.Type != RelayAuthPerUserHeaders && len(a.PerUserHeaderKeys) > 0 {
+		return fmt.Errorf("auth.per_user_header_keys applies to auth.type per_user_headers only")
 	}
 	return nil
+}
+
+// perUserHeaderKey reports whether name is one of the per-user header names, in any letter case.
+func (a RelayAuthConfig) perUserHeaderKey(name string) bool {
+	if a.Type != RelayAuthPerUserHeaders {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	for _, key := range a.PerUserHeaderKeys {
+		if strings.EqualFold(strings.TrimSpace(key), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckOAuthClient refuses a per_user_oauth relay that neither names a registered OAuth client nor
+// carries an oauth_config to register one. It runs where a relay is saved; a stored relay whose
+// client was never registered still loads and refuses its calls until one is.
+func (c *RelayConfig) CheckOAuthClient() error {
+	if c.AuthType() == RelayAuthPerUserOAuth && strings.TrimSpace(c.Auth.OauthConfigID) == "" && c.Auth.OauthConfig == nil {
+		return fmt.Errorf("auth.oauth_config is required for auth.type per_user_oauth")
+	}
+	return nil
+}
+
+// CredentialTarget is what each user's or virtual key's own credential for this relay is held
+// for: the relay by its name, signing in with its OAuth client or submitting its per-user header
+// names (lower-cased, as stored credentials key them), under a user or a virtual key identity.
+func (c *RelayConfig) CredentialTarget() CredentialTarget {
+	target := CredentialTarget{
+		Kind:         CredentialTargetRelay,
+		ID:           c.Name,
+		Name:         c.Name,
+		AllowedModes: []MCPAuthMode{MCPAuthModeUser, MCPAuthModeVK},
+	}
+	switch c.AuthType() {
+	case RelayAuthPerUserOAuth:
+		target.OauthConfigID = c.Auth.OauthConfigID
+	case RelayAuthPerUserHeaders:
+		target.PerUserHeaderKeys = make([]string, 0, len(c.Auth.PerUserHeaderKeys))
+		for _, key := range c.Auth.PerUserHeaderKeys {
+			target.PerUserHeaderKeys = append(target.PerUserHeaderKeys, strings.ToLower(strings.TrimSpace(key)))
+		}
+	}
+	return target
 }
 
 // validate checks one usage block. base is the endpoint block a route inherits from, so a route
@@ -988,6 +1091,16 @@ func (c *RelayConfig) Clone() *RelayConfig {
 	if c.Network != nil {
 		network := *c.Network
 		out.Network = &network
+	}
+	out.Auth.PerUserHeaderKeys = slices.Clone(c.Auth.PerUserHeaderKeys)
+	if c.Auth.OauthConfig != nil {
+		oauth := *c.Auth.OauthConfig
+		oauth.ClientID, oauth.ClientSecret = c.Auth.OauthConfig.ClientID.Clone(), c.Auth.OauthConfig.ClientSecret.Clone()
+		oauth.Scopes = slices.Clone(c.Auth.OauthConfig.Scopes)
+		if c.Auth.OauthConfig.RegistrationURL != nil {
+			oauth.RegistrationURL = Ptr(*c.Auth.OauthConfig.RegistrationURL)
+		}
+		out.Auth.OauthConfig = &oauth
 	}
 	if c.ProxyConfig != nil {
 		proxy := *c.ProxyConfig

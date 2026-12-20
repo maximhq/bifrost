@@ -226,6 +226,12 @@ type MCPSessionsFilterParams struct {
 	// filter ORs `{table}.user_id IN (matched)` into the search WHERE.
 	// Only consulted when Search is non-empty.
 	MatchedUserIDs []string
+	// TargetKind picks the kind of target whose rows are listed. Empty lists
+	// MCP client rows, so a row held for another kind never shows up as one.
+	TargetKind schemas.CredentialTargetKind
+	// TargetIDs exact-matches target_id, for a kind other than MCP client
+	// (MCPClientIDs filters MCP client rows).
+	TargetIDs []string
 }
 
 // MCPPerUserDiscoveryBinding names one caller's discovery on one MCP client:
@@ -432,6 +438,11 @@ type ConfigStore interface {
 	DeleteRelay(ctx context.Context, name string) error
 	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
 	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
+	// RelayUsesOauthConfig reports whether a stored relay signs in with the OAuth client oauthConfigID.
+	RelayUsesOauthConfig(ctx context.Context, oauthConfigID string) (bool, error)
+	// MarkPerUserHeaderCredentialsNeedsUpdateByTarget flips every active header credential held for
+	// target to 'needs_update', for a change of the header names the target declares.
+	MarkPerUserHeaderCredentialsNeedsUpdateByTarget(ctx context.Context, target schemas.CredentialTarget) error
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
 	// RDB implementation) so wrappers that embed ConfigStore — like the

@@ -158,6 +158,8 @@ type mcpSessionRow struct {
 	// client with per_user_discovery on. Token and header rows of user and
 	// virtual-key callers only; nil when the binding holds none.
 	Discovery *mcpSessionDiscovery `json:"discovery,omitempty"`
+	// target is the row's credential target; not on the wire.
+	target schemas.CredentialTarget
 }
 
 type mcpSessionsListResponse struct {
@@ -280,6 +282,104 @@ func (h *MCPSessionsHandler) list(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	rows, err := collectSessionRows(ctx, h.store.ConfigStore, q)
+	if err != nil {
+		logger.Error("[mcp/sessions] list failed: %v", err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to list MCP sessions")
+		return
+	}
+
+	caller := callerUserIDFromCtx(ctx)
+	refreshOthers := h.mcpManager != nil && h.mcpManager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRefresh)
+	for i := range rows {
+		rows[i].OwnedByCaller = ownedByCaller(rows[i].AuthMode, rows[i].UserID, caller)
+		// Flow rows are completed via /api/oauth/per-user/flows/{id}/start, not
+		// /reauth — passing a flow ID to /reauth always 404s before the identity
+		// gate runs. Leave CanReauth at its zero value so the wire field matches
+		// the endpoint's actual behavior.
+		if rows[i].Kind == "flow" {
+			continue
+		}
+		rows[i].CanReauth = canAccessUserFlow(rows[i].AuthMode, rows[i].UserID, caller)
+		rows[i].CanRefresh = rows[i].CanReauth && refreshable(rows[i]) && (rows[i].OwnedByCaller || refreshOthers)
+	}
+
+	totalCount := len(rows)
+	start := min(q.Offset, totalCount)
+	end := start + q.Limit
+	if end > totalCount {
+		end = totalCount
+	}
+	page := rows[start:end]
+	if err := h.attachDiscoveries(ctx, page); err != nil {
+		logger.Error("[mcp/sessions] reading discoveries failed: %v", err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to list MCP sessions")
+		return
+	}
+
+	SendJSON(ctx, mcpSessionsListResponse{
+		Sessions:   page,
+		Count:      len(page),
+		TotalCount: totalCount,
+		Limit:      q.Limit,
+		Offset:     q.Offset,
+	})
+}
+
+// sessionRows reads per-user credential and flow rows by ID for one kind of target. A row held
+// for another kind reads as missing, so the MCP and relay routes never show or act on each
+// other's rows.
+type sessionRows struct {
+	store configstore.ConfigStore
+	kind  schemas.CredentialTargetKind
+}
+
+// mcpSessionRows reads the rows of MCP clients only.
+func mcpSessionRows(store configstore.ConfigStore) sessionRows {
+	return sessionRows{store: store, kind: schemas.CredentialTargetMCPClient}
+}
+
+// headerCredential reads the header credential rowID of r's kind, or nil.
+func (r sessionRows) headerCredential(ctx context.Context, rowID string) (*tables.TableMCPPerUserHeaderCredential, error) {
+	row, err := r.store.GetMCPPerUserHeaderCredentialByID(ctx, rowID)
+	if err != nil || row == nil || row.Target().Kind != r.kind {
+		return nil, err
+	}
+	return row, nil
+}
+
+// headerFlow reads the pending header flow rowID of r's kind, or nil.
+func (r sessionRows) headerFlow(ctx context.Context, rowID string) (*tables.TableMCPPerUserHeaderFlow, error) {
+	row, err := r.store.GetMCPPerUserHeaderFlowByID(ctx, rowID)
+	if err != nil || row == nil || row.Target().Kind != r.kind {
+		return nil, err
+	}
+	return row, nil
+}
+
+// oauthFlow reads the OAuth flow rowID of r's kind, or nil.
+func (r sessionRows) oauthFlow(ctx context.Context, rowID string) (*tables.TableMCPOauthFlow, error) {
+	row, err := r.store.GetOauthUserSessionByID(ctx, rowID)
+	if err != nil || row == nil || row.Target().Kind != r.kind {
+		return nil, err
+	}
+	return row, nil
+}
+
+// oauthToken reads the per-identity OAuth token rowID of r's kind, or nil.
+func (r sessionRows) oauthToken(ctx context.Context, rowID string) (*tables.TableMCPOauthToken, error) {
+	row, err := r.store.GetOauthUserTokenByID(ctx, rowID)
+	if err != nil || row == nil || row.Target().Kind != r.kind {
+		return nil, err
+	}
+	return row, nil
+}
+
+// collectSessionRows reads the credential and pending flow rows q matches from the four
+// per-user credential tables (only q.Filters.TargetKind's, MCP client when unset), drops a
+// pending flow whose binding already holds a credential, and sorts them newest first. Paging is
+// left to the route.
+func collectSessionRows(ctx context.Context, store configstore.ConfigStore, q mcpSessionsListQuery) ([]mcpSessionRow, error) {
 	// Skip store calls we know can't contribute rows. Cuts pointless DB
 	// work for common filter shapes:
 	//   - kind=token only → only the tokens table
@@ -302,21 +402,19 @@ func (h *MCPSessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	queryHeaders := q.kindAllowed("header")
 
 	if queryTokens {
-		tokens, err = h.store.ConfigStore.ListOauthUserTokens(ctx, q.Filters)
+		tokens, err = store.ListOauthUserTokens(ctx, q.Filters)
 	}
 	if err == nil && queryFlows {
-		flows, err = h.store.ConfigStore.ListPendingOauthUserSessions(ctx, q.Filters)
+		flows, err = store.ListPendingOauthUserSessions(ctx, q.Filters)
 	}
 	if err == nil && queryHeaders {
-		headerCreds, err = h.store.ConfigStore.ListMCPPerUserHeaderCredentials(ctx, q.Filters)
+		headerCreds, err = store.ListMCPPerUserHeaderCredentials(ctx, q.Filters)
 	}
 	if err == nil && queryHeaderFlows {
-		headerFlows, err = h.store.ConfigStore.ListPendingMCPPerUserHeaderFlows(ctx, q.Filters)
+		headerFlows, err = store.ListPendingMCPPerUserHeaderFlows(ctx, q.Filters)
 	}
 	if err != nil {
-		logger.Error("[mcp/sessions] list failed: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to list MCP sessions")
-		return
+		return nil, err
 	}
 
 	// A reauth in flight produces a token row (the live credential) and a
@@ -371,42 +469,7 @@ func (h *MCPSessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	sort.SliceStable(rows, func(i, j int) bool {
 		return rows[i].CreatedAt > rows[j].CreatedAt
 	})
-
-	caller := callerUserIDFromCtx(ctx)
-	refreshOthers := h.mcpManager != nil && h.mcpManager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRefresh)
-	for i := range rows {
-		rows[i].OwnedByCaller = ownedByCaller(rows[i].AuthMode, rows[i].UserID, caller)
-		// Flow rows are completed via /api/oauth/per-user/flows/{id}/start, not
-		// /reauth — passing a flow ID to /reauth always 404s before the identity
-		// gate runs. Leave CanReauth at its zero value so the wire field matches
-		// the endpoint's actual behavior.
-		if rows[i].Kind == "flow" {
-			continue
-		}
-		rows[i].CanReauth = canAccessUserFlow(rows[i].AuthMode, rows[i].UserID, caller)
-		rows[i].CanRefresh = rows[i].CanReauth && refreshable(rows[i]) && (rows[i].OwnedByCaller || refreshOthers)
-	}
-
-	totalCount := len(rows)
-	start := min(q.Offset, totalCount)
-	end := start + q.Limit
-	if end > totalCount {
-		end = totalCount
-	}
-	page := rows[start:end]
-	if err := h.attachDiscoveries(ctx, page); err != nil {
-		logger.Error("[mcp/sessions] reading discoveries failed: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to list MCP sessions")
-		return
-	}
-
-	SendJSON(ctx, mcpSessionsListResponse{
-		Sessions:   page,
-		Count:      len(page),
-		TotalCount: totalCount,
-		Limit:      q.Limit,
-		Offset:     q.Offset,
-	})
+	return rows, nil
 }
 
 type sessionBindingKey struct {
@@ -618,7 +681,8 @@ type refreshSession struct {
 // loadRefreshSession reads the header credential or OAuth token row rowID, or nil when there is
 // neither.
 func (h *MCPSessionsHandler) loadRefreshSession(ctx context.Context, rowID string) (*refreshSession, error) {
-	cred, err := h.store.ConfigStore.GetMCPPerUserHeaderCredentialByID(ctx, rowID)
+	rows := mcpSessionRows(h.store.ConfigStore)
+	cred, err := rows.headerCredential(ctx, rowID)
 	if err != nil {
 		return nil, err
 	}
@@ -628,7 +692,7 @@ func (h *MCPSessionsHandler) loadRefreshSession(ctx context.Context, rowID strin
 		session.identity = bindingIdentity(session.mode, cred.UserID, cred.VirtualKeyID, cred.SessionID)
 		return session, nil
 	}
-	tok, err := h.store.ConfigStore.GetOauthUserTokenByID(ctx, rowID)
+	tok, err := rows.oauthToken(ctx, rowID)
 	if err != nil || tok == nil {
 		return nil, err
 	}
@@ -835,7 +899,7 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 	// surface as a misleading 404 from the OAuth fallback path, which
 	// hides the outage from the caller and from any retry logic that
 	// switches on status code.
-	headerCred, headerCredErr := h.store.ConfigStore.GetMCPPerUserHeaderCredentialByID(ctx, rowID)
+	headerCred, headerCredErr := mcpSessionRows(h.store.ConfigStore).headerCredential(ctx, rowID)
 	if headerCredErr != nil {
 		logger.Error("[mcp/sessions] load header credential failed: id=%s err=%v", rowID, headerCredErr)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to load MCP session")
@@ -1046,8 +1110,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 
 // connectOAuth is connect's per_user_oauth branch.
 func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig, origin, returnURL string) {
-	provider := h.store.OAuthProvider
-	if provider == nil {
+	if h.store.OAuthProvider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
@@ -1055,25 +1118,8 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 		SendError(ctx, fasthttp.StatusInternalServerError, "This MCP server has no OAuth configuration")
 		return
 	}
-	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
-	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.CredentialTarget(), redirectURI, schemas.MCPAuthModeUser, origin, returnURL)
-	if err != nil {
-		logger.Error("[mcp/sessions] connect flow init failed: mcp_client=%s err=%v", config.ID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start signing in")
-		return
-	}
-	authorizeURL, err := provider.BuildUpstreamAuthorizeURL(ctx, flowID)
-	if err != nil {
-		switch {
-		case errors.Is(err, schemas.ErrOAuth2FlowExpired),
-			errors.Is(err, schemas.ErrOAuth2FlowNotPending),
-			errors.Is(err, schemas.ErrOAuth2NotPerUserSession):
-			SendError(ctx, fasthttp.StatusConflict, "Signing in was started again elsewhere; try again")
-			return
-		}
-		logger.Error("[mcp/sessions] connect authorize URL failed: flow=%s err=%v", flowID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to build upstream authorize URL")
+	flowID, authorizeURL, ok := startUserSignIn(ctx, bfCtx, h.store, userID, config.CredentialTarget(), origin, returnURL, "[mcp/sessions]")
+	if !ok {
 		return
 	}
 	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", flowID, config.Name, nil, auditMCPSession("oauth_flow", config.ID, string(schemas.MCPAuthModeUser), &userID, nil))
@@ -1084,35 +1130,76 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 	})
 }
 
+// startUserSignIn starts or reuses userID's own sign-in to target, whose OAuth config is set, and
+// returns its flow ID and the provider's authorize URL for the browser to open directly. On
+// failure it has written the answer and returns false.
+func startUserSignIn(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, store *lib.Config, userID string, target schemas.CredentialTarget, origin, returnURL, logScope string) (string, string, bool) {
+	provider := store.OAuthProvider
+	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
+	redirectURI := lib.BuildBaseURL(ctx, store.GetMCPExternalClientURL()) + "/api/oauth/callback"
+	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, target.OauthConfigID, target, redirectURI, schemas.MCPAuthModeUser, origin, returnURL)
+	if err != nil {
+		logger.Error("%s connect flow init failed: %s=%s err=%v", logScope, target.Kind, target.ID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start signing in")
+		return "", "", false
+	}
+	authorizeURL, err := provider.BuildUpstreamAuthorizeURL(ctx, flowID)
+	if err != nil {
+		switch {
+		case errors.Is(err, schemas.ErrOAuth2FlowExpired),
+			errors.Is(err, schemas.ErrOAuth2FlowNotPending),
+			errors.Is(err, schemas.ErrOAuth2NotPerUserSession):
+			SendError(ctx, fasthttp.StatusConflict, "Signing in was started again elsewhere; try again")
+			return "", "", false
+		}
+		logger.Error("%s connect authorize URL failed: flow=%s err=%v", logScope, flowID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to build upstream authorize URL")
+		return "", "", false
+	}
+	return flowID, authorizeURL, true
+}
+
 // connectHeaders is connect's per_user_headers branch.
 func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, userID string, config *schemas.MCPClientConfig) {
-	provider := h.store.MCPHeadersProvider
-	if provider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "Per-user headers provider not configured")
+	target := config.CredentialTarget()
+	flowID, ok := startUserHeaderSubmission(ctx, bfCtx, h.store, userID, target, "[mcp/sessions]")
+	if !ok {
 		return
 	}
-	baseURL := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
-	if baseURL == "" {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
-		return
-	}
-	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, schemas.MCPAuthModeUser, userID, config.CredentialTarget(), baseURL)
-	if err != nil {
-		logger.Error("[mcp/sessions] connect header flow init failed: mcp_client=%s err=%v", config.ID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start submitting your headers")
-		return
-	}
-	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", initiation.FlowID, config.Name, nil, auditMCPSession("header_flow", config.ID, string(schemas.MCPAuthModeUser), &userID, nil))
+	lib.RecordAuditChange(ctx, "mcp_session.connect_started", "mcp_session", flowID, config.Name, nil, auditMCPSession("header_flow", config.ID, string(schemas.MCPAuthModeUser), &userID, nil))
 	keys := config.PerUserHeaderKeys
 	if keys == nil {
 		keys = []string{}
 	}
 	SendJSON(ctx, map[string]any{
 		"kind":                 "headers",
-		"flow_id":              initiation.FlowID,
+		"flow_id":              flowID,
 		"required_header_keys": keys,
-		"missing_header_keys":  h.missingCallerHeaderKeys(bfCtx, provider, userID, config.ID, keys),
+		"missing_header_keys":  missingCallerHeaderKeys(bfCtx, h.store.MCPHeadersProvider, userID, target, keys, "[mcp/sessions]"),
 	})
+}
+
+// startUserHeaderSubmission starts userID's own header submission flow for target and returns its
+// ID, for PUT on the flow's submission route. On failure it has written the answer and returns
+// false.
+func startUserHeaderSubmission(ctx *fasthttp.RequestCtx, bfCtx *schemas.BifrostContext, store *lib.Config, userID string, target schemas.CredentialTarget, logScope string) (string, bool) {
+	provider := store.MCPHeadersProvider
+	if provider == nil {
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "Per-user headers provider not configured")
+		return "", false
+	}
+	baseURL := lib.BuildBaseURL(ctx, store.GetMCPExternalClientURL())
+	if baseURL == "" {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
+		return "", false
+	}
+	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, schemas.MCPAuthModeUser, userID, target, baseURL)
+	if err != nil {
+		logger.Error("%s connect header flow init failed: %s=%s err=%v", logScope, target.Kind, target.ID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to start submitting your headers")
+		return "", false
+	}
+	return initiation.FlowID, true
 }
 
 // missingCallerHeaderKeys is which of the required header keys the user's stored credential for
@@ -1120,12 +1207,12 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 // can point them out. A user with no stored credential is missing none: everything is new to
 // them. Only key names are compared; no value leaves the store. A failed read is logged and
 // reports none, since it only drives a hint.
-func (h *MCPSessionsHandler) missingCallerHeaderKeys(ctx context.Context, provider schemas.MCPHeadersProvider, userID, mcpClientID string, required []string) []string {
+func missingCallerHeaderKeys(ctx context.Context, provider schemas.MCPHeadersProvider, userID string, target schemas.CredentialTarget, required []string, logScope string) []string {
 	missing := []string{}
-	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeUser, userID, schemas.MCPClientCredentialTarget(mcpClientID))
+	cred, err := provider.GetCredentialByMode(ctx, schemas.MCPAuthModeUser, userID, target)
 	if err != nil {
 		if !errors.Is(err, schemas.ErrHeadersCredentialNotFound) {
-			logger.Warn("[mcp/sessions] connect could not read the stored header keys: mcp_client=%s err=%v", mcpClientID, err)
+			logger.Warn("%s connect could not read the stored header keys: %s=%s err=%v", logScope, target.Kind, target.ID, err)
 		}
 		return missing
 	}
@@ -1142,20 +1229,73 @@ func (h *MCPSessionsHandler) missingCallerHeaderKeys(ctx context.Context, provid
 	return missing
 }
 
-// revoke hard-deletes the local token row and any pending flow rows for the
-// same identity + MCP client. Upstream revocation against the OAuth provider
-// is NOT performed — the per-user OAuth template config doesn't carry a
-// revocation endpoint, and discovery for it is not yet wired up. The provider
-// token therefore remains live upstream until natural expiry; a follow-up can
-// add explicit upstream revocation once the schema captures the endpoint.
-// Every row kind the list returns can be revoked: a header credential, a
-// pending header flow, a pending OAuth flow and an OAuth token.
-//
-// A row the caller cannot see answers 404. Of the rows they can see, a caller
-// revokes their own (isCredentialActionAllowed), and anyone else's only when the server
-// lets them act on others' credentials; otherwise 403.
+// revoke hard-deletes an MCP client's per-user credential or pending flow row and any pending
+// flow rows of the same identity and client (revokeSessionRow). Of the rows they can see, a user
+// revokes their own, and anyone else's only when the server lets them act on others'
+// credentials; otherwise 403. A revoked credential's discovery is dropped on every node.
 func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
-	rowID, ok := ctx.UserValue("id").(string)
+	revokeSessionRow(ctx, sessionRevoke{
+		rows:          mcpSessionRows(h.store.ConfigStore),
+		cache:         h.mcpCredentialCacheManager,
+		logScope:      "[mcp/sessions]",
+		failure:       "Failed to delete MCP session",
+		loadFailure:   "Failed to load MCP session",
+		notFound:      "MCP session not found",
+		othersRefused: revokeOthersRefused,
+		mayActOnOthers: func(ctx *fasthttp.RequestCtx) bool {
+			return h.mcpManager != nil && h.mcpManager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRevoke)
+		},
+		afterCredentialRevoked: func(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) {
+			evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, mode, identity, mcpClientIDOf(target))
+		},
+		auditEvent:    "mcp_session.revoked",
+		auditResource: "mcp_session",
+		auditName:     mcpSessionAuditName,
+		auditSnapshot: func(kind string, target schemas.CredentialTarget, authMode string, userID, virtualKeyID *string) map[string]any {
+			return auditMCPSession(kind, target.ID, authMode, userID, virtualKeyID)
+		},
+	}, ctx.UserValue("id"))
+}
+
+// sessionRevoke is what a revoke of a per-user credential row differs in between the routes that
+// serve those rows: which kind of target's rows it may reach, its messages and its audit event.
+type sessionRevoke struct {
+	rows                   sessionRows
+	cache                  MCPCredentialCacheManager
+	logScope               string
+	failure                string
+	loadFailure            string
+	notFound               string
+	othersRefused          string
+	mayActOnOthers         func(ctx *fasthttp.RequestCtx) bool
+	afterCredentialRevoked func(ctx context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget)
+	auditEvent             string
+	auditResource          string
+	auditName              func(client *tables.TableMCPClient, targetID string) string
+	auditSnapshot          func(kind string, target schemas.CredentialTarget, authMode string, userID, virtualKeyID *string) map[string]any
+}
+
+// allowed reports whether the requester may revoke a row of authMode bound to rowUserID: their own
+// always, anyone else's when r.mayActOnOthers says so.
+func (r sessionRevoke) allowed(ctx *fasthttp.RequestCtx, authMode string, rowUserID *string) bool {
+	if ownedByCaller(authMode, rowUserID, callerUserIDFromCtx(ctx)) {
+		return true
+	}
+	return r.mayActOnOthers != nil && r.mayActOnOthers(ctx)
+}
+
+// revokeSessionRow hard-deletes the per-user credential or pending flow row id names, of the kind
+// r reaches, and any pending flow rows of the same identity and target. Upstream revocation
+// against the OAuth provider is NOT performed — the per-user OAuth template config doesn't carry
+// a revocation endpoint, and discovery for it is not yet wired up. The provider token therefore
+// remains live upstream until natural expiry. Every row kind the list returns can be revoked: a
+// header credential, a pending header flow, a pending OAuth flow and an OAuth token.
+//
+// A row the requester cannot see, or one held for another kind of target, answers 404. Of the rows
+// they can see, a requester revokes their own, and anyone else's only when r allows it; otherwise
+// 403.
+func revokeSessionRow(ctx *fasthttp.RequestCtx, r sessionRevoke, id any) {
+	rowID, ok := id.(string)
 	if !ok || rowID == "" {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid session id")
 		return
@@ -1166,15 +1306,15 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 	// branch returns; only one delete runs per request. Store errors must surface as 500
 	// (not be swallowed into a miss) so a DB outage doesn't manifest as
 	// a misleading 404 from the OAuth fallback.
-	headerCred, headerCredErr := h.store.ConfigStore.GetMCPPerUserHeaderCredentialByID(ctx, rowID)
+	headerCred, headerCredErr := r.rows.headerCredential(ctx, rowID)
 	if headerCredErr != nil {
-		logger.Error("[mcp/sessions] load header credential failed: id=%s err=%v", rowID, headerCredErr)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		logger.Error("%s load header credential failed: id=%s err=%v", r.logScope, rowID, headerCredErr)
+		SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 		return
 	}
 	if headerCred != nil {
-		if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, headerCred.AuthMode, headerCred.UserID) {
-			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
+		if !r.allowed(ctx, headerCred.AuthMode, headerCred.UserID) {
+			SendError(ctx, fasthttp.StatusForbidden, r.othersRefused)
 			return
 		}
 		// Drop pending submission flow rows for the same binding BEFORE
@@ -1182,56 +1322,46 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		// credential is gone, the upsert would mint a fresh credential and
 		// undo the revoke — same race protection as the OAuth revoke path.
 		credMode := schemas.MCPAuthMode(headerCred.AuthMode)
-		credIdentity := ""
-		switch credMode {
-		case schemas.MCPAuthModeUser:
-			if headerCred.UserID != nil {
-				credIdentity = *headerCred.UserID
-			}
-		case schemas.MCPAuthModeVK:
-			if headerCred.VirtualKeyID != nil {
-				credIdentity = *headerCred.VirtualKeyID
-			}
-		case schemas.MCPAuthModeSession:
-			credIdentity = headerCred.SessionID
-		}
+		credIdentity := bindingIdentity(credMode, headerCred.UserID, headerCred.VirtualKeyID, headerCred.SessionID)
 		if credIdentity != "" {
-			if delErr := h.store.ConfigStore.DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx, credMode, credIdentity, headerCred.Target()); delErr != nil {
-				logger.Error("[mcp/sessions] clearing header flow rows failed: cred=%s err=%v", rowID, delErr)
-				SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+			if delErr := r.rows.store.DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx, credMode, credIdentity, headerCred.Target()); delErr != nil {
+				logger.Error("%s clearing header flow rows failed: cred=%s err=%v", r.logScope, rowID, delErr)
+				SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 				return
 			}
 		}
-		if err := h.store.ConfigStore.DeleteMCPPerUserHeaderCredential(ctx, headerCred.ID); err != nil {
-			logger.Error("[mcp/sessions] delete header credential failed: id=%s err=%v", rowID, err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		if err := r.rows.store.DeleteMCPPerUserHeaderCredential(ctx, headerCred.ID); err != nil {
+			logger.Error("%s delete header credential failed: id=%s err=%v", r.logScope, rowID, err)
+			SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 			return
 		}
-		h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByID(ctx, headerCred.ID)
-		evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, credMode, credIdentity, mcpClientIDOf(headerCred.Target()))
-		logger.Debug("[mcp/sessions] revoked header credential: id=%s mcp_client=%s mode=%s", rowID, headerCred.TargetID, headerCred.AuthMode)
-		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerCred.ID, mcpSessionAuditName(headerCred.MCPClient, headerCred.TargetID), auditMCPSession("header_credential", headerCred.TargetID, headerCred.AuthMode, headerCred.UserID, headerCred.VirtualKeyID), nil)
+		r.cache.EvictMCPHeaderCredentialCacheByID(ctx, headerCred.ID)
+		if r.afterCredentialRevoked != nil {
+			r.afterCredentialRevoked(ctx, credMode, credIdentity, headerCred.Target())
+		}
+		logger.Debug("%s revoked header credential: id=%s target=%s mode=%s", r.logScope, rowID, headerCred.TargetID, headerCred.AuthMode)
+		lib.RecordAuditChange(ctx, r.auditEvent, r.auditResource, headerCred.ID, r.auditName(headerCred.MCPClient, headerCred.TargetID), r.auditSnapshot("header_credential", headerCred.Target(), headerCred.AuthMode, headerCred.UserID, headerCred.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
 		return
 	}
-	headerFlow, headerFlowErr := h.store.ConfigStore.GetMCPPerUserHeaderFlowByID(ctx, rowID)
+	headerFlow, headerFlowErr := r.rows.headerFlow(ctx, rowID)
 	if headerFlowErr != nil {
-		logger.Error("[mcp/sessions] load header flow failed: id=%s err=%v", rowID, headerFlowErr)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		logger.Error("%s load header flow failed: id=%s err=%v", r.logScope, rowID, headerFlowErr)
+		SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 		return
 	}
 	if headerFlow != nil {
-		if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, headerFlow.FlowMode, headerFlow.UserID) {
-			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
+		if !r.allowed(ctx, headerFlow.FlowMode, headerFlow.UserID) {
+			SendError(ctx, fasthttp.StatusForbidden, r.othersRefused)
 			return
 		}
-		if err := h.store.ConfigStore.DeleteMCPPerUserHeaderFlow(ctx, headerFlow.ID); err != nil {
-			logger.Error("[mcp/sessions] delete header flow failed: id=%s err=%v", rowID, err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		if err := r.rows.store.DeleteMCPPerUserHeaderFlow(ctx, headerFlow.ID); err != nil {
+			logger.Error("%s delete header flow failed: id=%s err=%v", r.logScope, rowID, err)
+			SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 			return
 		}
-		logger.Debug("[mcp/sessions] revoked header flow: id=%s mcp_client=%s mode=%s", rowID, headerFlow.TargetID, headerFlow.FlowMode)
-		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerFlow.ID, mcpSessionAuditName(headerFlow.MCPClient, headerFlow.TargetID), auditMCPSession("header_flow", headerFlow.TargetID, headerFlow.FlowMode, headerFlow.UserID, headerFlow.VirtualKeyID), nil)
+		logger.Debug("%s revoked header flow: id=%s target=%s mode=%s", r.logScope, rowID, headerFlow.TargetID, headerFlow.FlowMode)
+		lib.RecordAuditChange(ctx, r.auditEvent, r.auditResource, headerFlow.ID, r.auditName(headerFlow.MCPClient, headerFlow.TargetID), r.auditSnapshot("header_flow", headerFlow.Target(), headerFlow.FlowMode, headerFlow.UserID, headerFlow.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
 		return
 	}
@@ -1239,34 +1369,39 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 	// whole revoke: the callback then finds no flow for its state, so no token is
 	// minted. The lookup never returns an admin-mode flow, the same visibility the
 	// token lookup below has.
-	oauthFlow, oauthFlowErr := h.store.ConfigStore.GetOauthUserSessionByID(ctx, rowID)
+	oauthFlow, oauthFlowErr := r.rows.oauthFlow(ctx, rowID)
 	if oauthFlowErr != nil {
-		logger.Error("[mcp/sessions] load oauth flow failed: id=%s err=%v", rowID, oauthFlowErr)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		logger.Error("%s load oauth flow failed: id=%s err=%v", r.logScope, rowID, oauthFlowErr)
+		SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 		return
 	}
 	if oauthFlow != nil {
-		if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, oauthFlow.FlowMode, oauthFlow.UserID) {
-			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
+		if !r.allowed(ctx, oauthFlow.FlowMode, oauthFlow.UserID) {
+			SendError(ctx, fasthttp.StatusForbidden, r.othersRefused)
 			return
 		}
-		if err := h.store.ConfigStore.DeleteOauthUserSession(ctx, oauthFlow.ID); err != nil {
-			logger.Error("[mcp/sessions] delete oauth flow failed: id=%s err=%v", rowID, err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		if err := r.rows.store.DeleteOauthUserSession(ctx, oauthFlow.ID); err != nil {
+			logger.Error("%s delete oauth flow failed: id=%s err=%v", r.logScope, rowID, err)
+			SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 			return
 		}
-		logger.Debug("[mcp/sessions] revoked oauth flow: id=%s mcp_client=%s mode=%s", rowID, oauthFlow.TargetID, oauthFlow.FlowMode)
-		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", oauthFlow.ID, mcpSessionAuditName(oauthFlow.MCPClient, oauthFlow.TargetID), auditMCPSession("oauth_flow", oauthFlow.TargetID, oauthFlow.FlowMode, oauthFlow.UserID, oauthFlow.VirtualKeyID), nil)
+		logger.Debug("%s revoked oauth flow: id=%s target=%s mode=%s", r.logScope, rowID, oauthFlow.TargetID, oauthFlow.FlowMode)
+		lib.RecordAuditChange(ctx, r.auditEvent, r.auditResource, oauthFlow.ID, r.auditName(oauthFlow.MCPClient, oauthFlow.TargetID), r.auditSnapshot("oauth_flow", oauthFlow.Target(), oauthFlow.FlowMode, oauthFlow.UserID, oauthFlow.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
 		return
 	}
-	tok, err := h.loadRowAuthorizedForCaller(ctx, rowID)
+	tok, err := r.rows.oauthToken(ctx, rowID)
 	if err != nil {
-		_ = err
+		logger.Error("%s load row failed: token=%s err=%v", r.logScope, rowID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, r.loadFailure)
 		return
 	}
-	if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, tok.AuthMode, tok.UserID) {
-		SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
+	if tok == nil {
+		SendError(ctx, fasthttp.StatusNotFound, r.notFound)
+		return
+	}
+	if !r.allowed(ctx, tok.AuthMode, tok.UserID) {
+		SendError(ctx, fasthttp.StatusForbidden, r.othersRefused)
 		return
 	}
 	// Delete pending flow rows BEFORE the token row. If a flow finishes
@@ -1277,21 +1412,23 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 	// touching the token, so the caller retries cleanly.
 	rowMode, rowIdentity := identityFromTokenRow(tok)
 	if rowIdentity != "" {
-		if delErr := h.store.ConfigStore.DeleteOauthUserSessionsByModeIdentityAndTarget(ctx, rowMode, rowIdentity, tok.Target()); delErr != nil {
-			logger.Error("[mcp/sessions] clearing flow rows failed: token=%s err=%v", rowID, delErr)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+		if delErr := r.rows.store.DeleteOauthUserSessionsByModeIdentityAndTarget(ctx, rowMode, rowIdentity, tok.Target()); delErr != nil {
+			logger.Error("%s clearing flow rows failed: token=%s err=%v", r.logScope, rowID, delErr)
+			SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 			return
 		}
 	}
-	if err := h.store.ConfigStore.DeleteOauthUserToken(ctx, tok.ID); err != nil {
-		logger.Error("[mcp/sessions] delete row failed: token=%s err=%v", rowID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
+	if err := r.rows.store.DeleteOauthUserToken(ctx, tok.ID); err != nil {
+		logger.Error("%s delete row failed: token=%s err=%v", r.logScope, rowID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, r.failure)
 		return
 	}
-	h.mcpCredentialCacheManager.EvictOauthTokenCacheByID(ctx, tok.ID)
-	evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, rowMode, rowIdentity, mcpClientIDOf(tok.Target()))
-	logger.Debug("[mcp/sessions] revoked: token=%s mcp_client=%s mode=%s", rowID, tok.TargetID, tok.AuthMode)
-	lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", tok.ID, mcpSessionAuditName(tok.MCPClient, tok.TargetID), auditMCPSession("oauth_token", tok.TargetID, tok.AuthMode, tok.UserID, tok.VirtualKeyID), nil)
+	r.cache.EvictOauthTokenCacheByID(ctx, tok.ID)
+	if r.afterCredentialRevoked != nil {
+		r.afterCredentialRevoked(ctx, rowMode, rowIdentity, tok.Target())
+	}
+	logger.Debug("%s revoked: token=%s target=%s mode=%s", r.logScope, rowID, tok.TargetID, tok.AuthMode)
+	lib.RecordAuditChange(ctx, r.auditEvent, r.auditResource, tok.ID, r.auditName(tok.MCPClient, tok.TargetID), r.auditSnapshot("oauth_token", tok.Target(), tok.AuthMode, tok.UserID, tok.VirtualKeyID), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
@@ -1363,31 +1500,25 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		sid := flow.SessionID
 		resp.SessionID = &sid
 	}
-	// Check whether an active token already exists for this binding. A pending
-	// flow on top of a working token means OAuth was re-initiated for some
-	// reason; the auth page should display this as "already authenticated"
-	// rather than prompt the user to authenticate again.
-	if flowMode := schemas.MCPAuthMode(flow.FlowMode); flowMode != "" {
-		identity := ""
-		switch flowMode {
-		case schemas.MCPAuthModeUser:
-			if flow.UserID != nil && *flow.UserID != "" {
-				identity = *flow.UserID
-			}
-		case schemas.MCPAuthModeVK:
-			if flow.VirtualKeyID != nil {
-				identity = *flow.VirtualKeyID
-			}
-		case schemas.MCPAuthModeSession:
-			identity = flow.SessionID
-		}
-		if identity != "" {
-			if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.Target()); lookupErr == nil && tok != nil {
-				resp.HasActiveToken = true
-			}
-		}
-	}
+	resp.HasActiveToken = oauthFlowHasActiveToken(ctx, h.store.ConfigStore, flow)
 	SendJSON(ctx, resp)
+}
+
+// oauthFlowHasActiveToken reports whether an active token already exists for the flow's binding.
+// A pending flow on top of a working token means OAuth was re-initiated for some reason; the auth
+// page should display this as "already authenticated" rather than prompt the user to
+// authenticate again.
+func oauthFlowHasActiveToken(ctx context.Context, store configstore.ConfigStore, flow *tables.TableMCPOauthFlow) bool {
+	flowMode := schemas.MCPAuthMode(flow.FlowMode)
+	if flowMode == "" {
+		return false
+	}
+	identity := bindingIdentity(flowMode, flow.UserID, flow.VirtualKeyID, flow.SessionID)
+	if identity == "" {
+		return false
+	}
+	tok, lookupErr := store.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.Target())
+	return lookupErr == nil && tok != nil
 }
 
 // flowStart reconstructs the upstream provider authorize URL for a pending
@@ -1409,11 +1540,17 @@ func (h *MCPSessionsHandler) flowStart(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "This authentication link is bound to a different user.")
 		return
 	}
-	if h.store.OAuthProvider == nil {
+	sendUpstreamAuthorizeURL(ctx, h.store, flowID, "[mcp/sessions]")
+}
+
+// sendUpstreamAuthorizeURL answers the upstream provider authorize URL of the pending flow
+// flowID, already loaded and checked by the route: a stale flow answers 410.
+func sendUpstreamAuthorizeURL(ctx *fasthttp.RequestCtx, store *lib.Config, flowID, logScope string) {
+	if store.OAuthProvider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
-	upstreamURL, err := h.store.OAuthProvider.BuildUpstreamAuthorizeURL(ctx, flowID)
+	upstreamURL, err := store.OAuthProvider.BuildUpstreamAuthorizeURL(ctx, flowID)
 	if err != nil {
 		// Stale flow state is a client-recoverable condition (restart the auth
 		// flow), not an outage. Map it to a 4xx so the frontend can show
@@ -1422,11 +1559,11 @@ func (h *MCPSessionsHandler) flowStart(ctx *fasthttp.RequestCtx) {
 		case errors.Is(err, schemas.ErrOAuth2FlowExpired),
 			errors.Is(err, schemas.ErrOAuth2FlowNotPending),
 			errors.Is(err, schemas.ErrOAuth2NotPerUserSession):
-			logger.Debug("[mcp/sessions] flow start refused (stale): flow=%s err=%v", flowID, err)
+			logger.Debug("%s flow start refused (stale): flow=%s err=%v", logScope, flowID, err)
 			SendError(ctx, fasthttp.StatusGone, "OAuth flow is no longer pending; restart authentication")
 			return
 		}
-		logger.Error("[mcp/sessions] flow start failed: flow=%s err=%v", flowID, err)
+		logger.Error("%s flow start failed: flow=%s err=%v", logScope, flowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to build upstream authorize URL")
 		return
 	}
@@ -1439,9 +1576,15 @@ func (h *MCPSessionsHandler) flowStart(ctx *fasthttp.RequestCtx) {
 // the store returns (nil, nil) and we surface 404. Writes the appropriate
 // HTTP error response and returns a sentinel error on failure.
 func (h *MCPSessionsHandler) loadAuthorizedFlow(ctx *fasthttp.RequestCtx, flowID string) (*tables.TableMCPOauthFlow, error) {
-	flow, err := h.store.ConfigStore.GetOauthUserSessionByID(ctx, flowID)
+	return loadSessionFlow(ctx, mcpSessionRows(h.store.ConfigStore), flowID, "[mcp/sessions]")
+}
+
+// loadSessionFlow loads the OAuth flow flowID of the kind rows reaches, writing the 404 or 500
+// answer and returning an error when there is none to serve.
+func loadSessionFlow(ctx *fasthttp.RequestCtx, rows sessionRows, flowID, logScope string) (*tables.TableMCPOauthFlow, error) {
+	flow, err := rows.oauthFlow(ctx, flowID)
 	if err != nil {
-		logger.Error("[mcp/sessions] load flow failed: flow=%s err=%v", flowID, err)
+		logger.Error("%s load flow failed: flow=%s err=%v", logScope, flowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to load OAuth flow")
 		return nil, err
 	}
@@ -1481,7 +1624,7 @@ func identityFromTokenRow(tok *tables.TableMCPOauthToken) (schemas.MCPAuthMode, 
 // here rather than being readable through this per-user-scoped endpoint.
 // Writes the HTTP error response on failure.
 func (h *MCPSessionsHandler) loadRowAuthorizedForCaller(ctx *fasthttp.RequestCtx, rowID string) (*tables.TableMCPOauthToken, error) {
-	tok, err := h.store.ConfigStore.GetOauthUserTokenByID(ctx, rowID)
+	tok, err := mcpSessionRows(h.store.ConfigStore).oauthToken(ctx, rowID)
 	if err != nil {
 		logger.Error("[mcp/sessions] load row failed: token=%s err=%v", rowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to load MCP session")
@@ -1516,6 +1659,7 @@ func tokenRow(t tables.TableMCPOauthToken) mcpSessionRow {
 		OauthConfigID: t.OauthConfigID,
 	}
 	row.MCPClient = clientSummaryOf(t.MCPClient, t.Target())
+	row.target = t.Target()
 	if t.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: t.VirtualKey.ID, Name: t.VirtualKey.Name}
 	} else if t.VirtualKeyID != nil {
@@ -1584,6 +1728,7 @@ func flowRow(f tables.TableMCPOauthFlow) mcpSessionRow {
 		OauthConfigID: f.OauthConfigID,
 	}
 	row.MCPClient = clientSummaryOf(f.MCPClient, f.Target())
+	row.target = f.Target()
 	if f.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: f.VirtualKey.ID, Name: f.VirtualKey.Name}
 	} else if f.VirtualKeyID != nil {
@@ -1616,6 +1761,7 @@ func headerCredentialRow(c tables.TableMCPPerUserHeaderCredential) mcpSessionRow
 		UpdatedAt: &updated,
 	}
 	row.MCPClient = clientSummaryOf(c.MCPClient, c.Target())
+	row.target = c.Target()
 	if c.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: c.VirtualKey.ID, Name: c.VirtualKey.Name}
 	} else if c.VirtualKeyID != nil {
@@ -1647,6 +1793,7 @@ func headerFlowRow(f tables.TableMCPPerUserHeaderFlow) mcpSessionRow {
 		CreatedAt: f.CreatedAt.UTC().Format(rfc3339Nano),
 	}
 	row.MCPClient = clientSummaryOf(f.MCPClient, f.Target())
+	row.target = f.Target()
 	if f.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: f.VirtualKey.ID, Name: f.VirtualKey.Name}
 	} else if f.VirtualKeyID != nil {

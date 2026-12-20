@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
 // Local upstream for the relay harness (build-relay-harness.mjs). The shared profile's relays
@@ -64,6 +65,22 @@ import { gzipSync } from "node:zlib";
 //   POST /__relay/metrics {url, token, match} scrapes a gateway's /metrics with that setup token and
 //                        answers {status, lines} with only the non-bucket lines containing match, so a
 //                        long-lived gateway's multi-MB exposition stays out of the newman report
+//
+// An OAuth authorization server for per-user OAuth relays, which sign each user or key in to this fixture:
+//   GET  /.well-known/oauth-authorization-server  its metadata (/oauth/*); every other /.well-known/ path is 404
+//   POST /oauth/register     dynamic client registration: {client_id: "relay-fixture-client-<n>"}
+//   GET  /oauth/authorize    consents at once as ?login_hint=<who>: 302 to redirect_uri?code=<code>&state=<state>
+//   POST /oauth/token        authorization_code (PKCE S256 checked) and refresh_token grants; access tokens
+//                            are at-<who>-<n>, refresh tokens rt-<who>-<n>, valid for the identity's expires_in
+//   *    /v1/protected/**    needs Authorization: Bearer <a live access token>, else 401 invalid_token; then
+//                            served as the same path without /protected, an echo naming token_owner, and a
+//                            jobs2 poll recording its owner
+//   POST /__relay/oauth/control {who, expires_in?, reject_refresh?, revoke?}: expires_in (seconds) applies to
+//                            the next tokens issued to who; reject_refresh makes their refresh grants answer
+//                            invalid_grant; revoke ends every access token issued to who so far (refresh
+//                            tokens still work)
+//   GET  /__relay/oauth/state?who=<who> {who, issued, refreshes, rejected, last_token, data: []}: access
+//                            tokens issued, refresh grants answered, protected calls refused for a dead token
 // RELAY_UPSTREAM_FIXTURE_PORT=0 asks the OS for a free port (the startup line reports it).
 const port = Number(process.env.RELAY_UPSTREAM_FIXTURE_PORT || "8783");
 // Loopback by default. The proxy matrix binds every interface, because its relays address the
@@ -80,6 +97,105 @@ const jobs = new Map();
 const jobs2 = new Map();
 const tokens = new Map();
 let jobSeq = 0;
+
+// The authorization server's state: authorization codes, live access tokens and refresh tokens by
+// value, and per-identity settings and counters.
+const oauthCodes = new Map(); // code -> {who, challenge, redirectURI}
+const oauthAccess = new Map(); // access token -> {who, expires}
+const oauthRefresh = new Map(); // refresh token -> who
+const oauthIdentities = new Map(); // who -> {expiresIn, rejectRefresh, issued, refreshes, rejected, lastToken}
+let oauthSeq = 0;
+
+const oauthIdentity = (who) => {
+	if (!oauthIdentities.has(who)) oauthIdentities.set(who, { expiresIn: 3600, rejectRefresh: false, issued: 0, refreshes: 0, rejected: 0, lastToken: "" });
+	return oauthIdentities.get(who);
+};
+
+// Issues a token pair to who, valid for that identity's current expires_in.
+const issueTokens = (who) => {
+	const id = oauthIdentity(who);
+	const n = ++oauthSeq;
+	const access = `at-${who}-${n}`;
+	const refresh = `rt-${who}-${n}`;
+	oauthAccess.set(access, { who, expires: Date.now() + id.expiresIn * 1000 });
+	oauthRefresh.set(refresh, who);
+	id.issued++;
+	id.lastToken = access;
+	return { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: id.expiresIn };
+};
+
+// The identity a live bearer token belongs to, or "" for a missing, unknown, revoked or expired one.
+const bearerOwner = (authorization) => {
+	const m = /^Bearer\s+(\S+)$/i.exec(String(authorization || ""));
+	const entry = m && oauthAccess.get(m[1]);
+	return entry && entry.expires > Date.now() ? entry.who : "";
+};
+
+// The authorization server: metadata, registration, consent and the token endpoint.
+const oauthServer = (req, res, url, path, raw) => {
+	const origin = `http://${req.headers.host}`;
+	if (path === "/.well-known/oauth-authorization-server") {
+		send(res, 200, {
+			issuer: origin,
+			authorization_endpoint: `${origin}/oauth/authorize`,
+			token_endpoint: `${origin}/oauth/token`,
+			registration_endpoint: `${origin}/oauth/register`,
+			response_types_supported: ["code"],
+			grant_types_supported: ["authorization_code", "refresh_token"],
+			code_challenge_methods_supported: ["S256"],
+			token_endpoint_auth_methods_supported: ["none"],
+		});
+		return true;
+	}
+	if (path.startsWith("/.well-known/")) {
+		send(res, 404, { error: "not_found" });
+		return true;
+	}
+	if (path === "/oauth/register" && req.method === "POST") {
+		send(res, 201, { client_id: `relay-fixture-client-${++oauthSeq}`, token_endpoint_auth_method: "none" });
+		return true;
+	}
+	if (path === "/oauth/authorize" && req.method === "GET") {
+		const redirect = url.searchParams.get("redirect_uri") || "";
+		const who = url.searchParams.get("login_hint") || "anonymous";
+		const code = `code-${who}-${++oauthSeq}`;
+		oauthCodes.set(code, { who, challenge: url.searchParams.get("code_challenge") || "", redirectURI: redirect });
+		const target = new URL(redirect);
+		target.searchParams.set("code", code);
+		target.searchParams.set("state", url.searchParams.get("state") || "");
+		res.writeHead(302, { Location: target.toString() });
+		res.end();
+		return true;
+	}
+	if (path === "/oauth/token" && req.method === "POST") {
+		const form = new URLSearchParams(raw);
+		if (form.get("grant_type") === "authorization_code") {
+			const grant = oauthCodes.get(form.get("code") || "");
+			oauthCodes.delete(form.get("code") || "");
+			const verifier = form.get("code_verifier") || "";
+			const challenge = createHash("sha256").update(verifier).digest("base64url");
+			if (!grant || (grant.challenge && grant.challenge !== challenge)) {
+				send(res, 400, { error: "invalid_grant", error_description: "unknown code or PKCE mismatch" });
+				return true;
+			}
+			send(res, 200, issueTokens(grant.who));
+			return true;
+		}
+		if (form.get("grant_type") === "refresh_token") {
+			const who = oauthRefresh.get(form.get("refresh_token") || "");
+			if (!who || oauthIdentity(who).rejectRefresh) {
+				send(res, 400, { error: "invalid_grant", error_description: "refresh token rejected" });
+				return true;
+			}
+			oauthIdentity(who).refreshes++;
+			send(res, 200, issueTokens(who));
+			return true;
+		}
+		send(res, 400, { error: "unsupported_grant_type" });
+		return true;
+	}
+	return false;
+};
 let escaped = 0;
 
 // One poll of a Textract-shaped job, advancing its scenario.
@@ -253,7 +369,7 @@ const grepMetrics = async (raw, res) => {
 
 const server = http.createServer(async (req, res) => {
 	const url = new URL(req.url || "/", "http://127.0.0.1");
-	const path = url.pathname;
+	let path = url.pathname;
 	const raw = await readBody(req);
 
 	// The raw request target, before URL parsing drops dot segments, so a job id that climbs out is
@@ -298,9 +414,32 @@ const server = http.createServer(async (req, res) => {
 	if (path === "/__relay/jobs2") {
 		const id = url.searchParams.get("id") || "";
 		const job = jobs2.get(id);
-		send(res, 200, { id, polls: job ? job.polls : 0, caller_polls: job ? job.callerPolls : 0, runs: job ? job.runs : 0, data: [] });
+		send(res, 200, { id, polls: job ? job.polls : 0, caller_polls: job ? job.callerPolls : 0, runs: job ? job.runs : 0, poll_owners: job ? job.pollOwners : [], data: [] });
 		return;
 	}
+	if (path === "/__relay/oauth/control" && req.method === "POST") {
+		let spec = {};
+		try {
+			spec = JSON.parse(raw || "{}");
+		} catch {
+			spec = {};
+		}
+		const id = oauthIdentity(String(spec.who || ""));
+		if (spec.expires_in !== undefined) id.expiresIn = Number(spec.expires_in);
+		if (spec.reject_refresh !== undefined) id.rejectRefresh = Boolean(spec.reject_refresh);
+		if (spec.revoke) {
+			for (const [token, entry] of oauthAccess) if (entry.who === spec.who) oauthAccess.delete(token);
+		}
+		send(res, 200, { ok: true, data: [] });
+		return;
+	}
+	if (path === "/__relay/oauth/state") {
+		const who = url.searchParams.get("who") || "";
+		const id = oauthIdentity(who);
+		send(res, 200, { who, issued: id.issued, refreshes: id.refreshes, rejected: id.rejected, last_token: id.lastToken, data: [] });
+		return;
+	}
+	if (oauthServer(req, res, url, path, raw)) return;
 	if ((path === "/__relay/metrics" || path === "/__relay/send") && req.method === "POST") {
 		// These fetch a caller-given URL, so only a local caller may use them, and only toward a local gateway.
 		const refused = helperRefusal(req, raw);
@@ -338,6 +477,20 @@ const server = http.createServer(async (req, res) => {
 		return;
 	}
 
+	// A protected call needs a live token of the authorization server above; it is then served as the
+	// same path without /protected, naming whose token it carried.
+	let tokenOwner = "";
+	if (path.startsWith("/v1/protected/")) {
+		tokenOwner = bearerOwner(req.headers.authorization);
+		if (!tokenOwner) {
+			const m = /^Bearer\s+at-(.+)-\d+$/i.exec(String(req.headers.authorization || ""));
+			if (m) oauthIdentity(m[1]).rejected++;
+			send(res, 401, { error: "invalid_token", data: [] }, { "WWW-Authenticate": 'Bearer error="invalid_token"' });
+			return;
+		}
+		path = "/v1" + path.slice("/v1/protected".length);
+	}
+
 	let body = {};
 	try {
 		body = raw ? JSON.parse(raw) : {};
@@ -365,6 +518,7 @@ const server = http.createServer(async (req, res) => {
 			pages: body.pages === undefined ? 3 : Number(body.pages),
 			cost: body.cost,
 			polls: prior ? prior.polls : 0,
+			pollOwners: prior ? prior.pollOwners : [],
 			callerPolls: prior ? prior.callerPolls : 0,
 			runs: (prior ? prior.runs : 0) + 1,
 		});
@@ -379,7 +533,10 @@ const server = http.createServer(async (req, res) => {
 			return;
 		}
 		if (url.searchParams.get("tag")) job.callerPolls++;
-		else job.polls++;
+		else {
+			job.polls++;
+			if (tokenOwner) job.pollOwners.push(tokenOwner);
+		}
 		send(res, 200, { id, ...jobs2Status(job), data: [] });
 		return;
 	}
@@ -467,6 +624,7 @@ const server = http.createServer(async (req, res) => {
 				query: Object.fromEntries(url.searchParams.entries()),
 				headers: req.headers,
 				body: raw,
+				...(tokenOwner ? { token_owner: tokenOwner } : {}),
 			});
 	}
 });

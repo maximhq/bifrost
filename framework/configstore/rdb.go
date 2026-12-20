@@ -9344,8 +9344,9 @@ func (s *RDBConfigStore) GetExpiringOauthTokens(ctx context.Context, before time
 	// disabled (or gone), so background refresh would keep calling the
 	// identity provider forever for an unused connection. When a client is
 	// re-enabled or attached later, GetAccessToken refreshes inline on first
-	// use. A token for another kind of target needs its oauth_config to still
-	// exist.
+	// use. A relay's token needs the relay to still sign in with its
+	// oauth_config, so a token left behind by a replaced OAuth client is not
+	// kept warm.
 	result := s.DB().WithContext(ctx).
 		// mcp_oauth_tokens holds both shared and per-user rows; callers
 		// decide which holder types get proactive background refresh via
@@ -9356,9 +9357,9 @@ func (s *RDBConfigStore) GetExpiringOauthTokens(ctx context.Context, before time
 		// Two liveness shapes for an MCP client's rows: rows linked through
 		// an oauth_configs template (shared / per_user_oauth), and rows bound
 		// directly to an MCP client with no template (token_exchange admin
-		// credentials, whose oauth_config_id is empty). Rows of any other
-		// kind are live while their template exists.
-		Where("(mcp_oauth_tokens.target_kind = ? AND (EXISTS (?) OR (mcp_oauth_tokens.oauth_config_id = '' AND EXISTS (?)))) OR (mcp_oauth_tokens.target_kind <> ? AND EXISTS (?))",
+		// credentials, whose oauth_config_id is empty). A relay's rows are
+		// live while the relay they name signs in with their template.
+		Where("(mcp_oauth_tokens.target_kind = ? AND (EXISTS (?) OR (mcp_oauth_tokens.oauth_config_id = '' AND EXISTS (?)))) OR (mcp_oauth_tokens.target_kind = ? AND EXISTS (?))",
 			string(schemas.CredentialTargetMCPClient),
 			s.DB().Model(&tables.TableMCPClient{}).
 				Select("1").
@@ -9367,10 +9368,10 @@ func (s *RDBConfigStore) GetExpiringOauthTokens(ctx context.Context, before time
 			s.DB().Model(&tables.TableMCPClient{}).
 				Select("1").
 				Where("config_mcp_clients.client_id = mcp_oauth_tokens.mcp_client_id AND config_mcp_clients.disabled = ?", false),
-			string(schemas.CredentialTargetMCPClient),
-			s.DB().Model(&tables.TableOauthConfig{}).
+			string(schemas.CredentialTargetRelay),
+			s.DB().Model(&tables.TableRelay{}).
 				Select("1").
-				Where("oauth_configs.id = mcp_oauth_tokens.oauth_config_id")).
+				Where("config_relays.name = mcp_oauth_tokens.target_id AND config_relays.oauth_config_id = mcp_oauth_tokens.oauth_config_id AND config_relays.oauth_config_id <> ''")).
 		Find(&tokens)
 	if result.Error != nil {
 		return nil, fmt.Errorf("failed to get expiring tokens: %w", result.Error)
@@ -10237,6 +10238,7 @@ func (s *RDBConfigStore) DeleteAbandonedOauthConfigs(ctx context.Context, olderT
 		return db.
 			Where("status IN ? AND created_at < ?", []string{"pending", "failed"}, now.Add(-olderThan)).
 			Where("NOT EXISTS (SELECT 1 FROM config_mcp_clients WHERE config_mcp_clients.oauth_config_id = oauth_configs.id)").
+			Where("NOT EXISTS (SELECT 1 FROM config_relays WHERE config_relays.oauth_config_id = oauth_configs.id)").
 			Where("NOT EXISTS (SELECT 1 FROM mcp_oauth_flows WHERE mcp_oauth_flows.oauth_config_id = oauth_configs.id AND mcp_oauth_flows.expires_at >= ?)", now).
 			Where("NOT EXISTS (SELECT 1 FROM mcp_oauth_tokens WHERE mcp_oauth_tokens.oauth_config_id = oauth_configs.id)")
 	}
@@ -10732,12 +10734,22 @@ type mcpSessionFilterTable struct {
 }
 
 // applyMCPSessionFilters appends the shared MCP-sessions WHERE clauses and
-// the search LEFT JOINs to a query. The search JOINs (config_mcp_clients,
+// the search LEFT JOINs to a query. Only rows of params.TargetKind (MCP client
+// when unset) are listed; a relay's rows search by relay name instead of the
+// MCP client join. The search JOINs (config_mcp_clients,
 // governance_virtual_keys) and the LIKE WHERE are emitted only when
 // params.Search is non-empty; when absent the columns are never referenced
 // and no JOIN is added. The join cardinality is 1:1 on FK columns, so
 // Count is safe without DISTINCT.
 func applyMCPSessionFilters(query *gorm.DB, params MCPSessionsFilterParams, t mcpSessionFilterTable) *gorm.DB {
+	kind := params.TargetKind
+	if kind == "" {
+		kind = schemas.CredentialTargetMCPClient
+	}
+	query = query.Where(t.table+".target_kind = ?", kind)
+	if len(params.TargetIDs) > 0 {
+		query = query.Where(t.table+".target_id IN ?", params.TargetIDs)
+	}
 	if len(params.Statuses) > 0 {
 		query = query.Where(t.table+".status IN ?", params.Statuses)
 	}
@@ -10767,11 +10779,19 @@ func applyMCPSessionFilters(query *gorm.DB, params MCPSessionsFilterParams, t mc
 	}
 	if params.Search != "" {
 		needle := "%" + strings.ToLower(params.Search) + "%"
-		query = query.
-			Joins("LEFT JOIN config_mcp_clients ON config_mcp_clients.client_id = " + t.table + ".mcp_client_id").
-			Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
-		whereClause := "LOWER(config_mcp_clients.name) LIKE ? OR LOWER(config_mcp_clients.client_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
-		whereArgs := []any{needle, needle, needle, needle, needle, needle}
+		var whereClause string
+		var whereArgs []any
+		if kind == schemas.CredentialTargetMCPClient {
+			query = query.
+				Joins("LEFT JOIN config_mcp_clients ON config_mcp_clients.client_id = " + t.table + ".mcp_client_id").
+				Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
+			whereClause = "LOWER(config_mcp_clients.name) LIKE ? OR LOWER(config_mcp_clients.client_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
+			whereArgs = []any{needle, needle, needle, needle, needle, needle}
+		} else {
+			query = query.Joins("LEFT JOIN governance_virtual_keys ON governance_virtual_keys.id = " + t.table + ".virtual_key_id")
+			whereClause = "LOWER(" + t.table + ".target_id) LIKE ? OR LOWER(" + t.table + ".user_id) LIKE ? OR LOWER(" + t.table + ".session_id) LIKE ? OR LOWER(governance_virtual_keys.id) LIKE ? OR LOWER(governance_virtual_keys.name) LIKE ?"
+			whereArgs = []any{needle, needle, needle, needle, needle}
+		}
 		if len(params.MatchedUserIDs) > 0 {
 			// Every user matching the search can be resolved here (up to the
 			// whole directory), so bind the list as one parameter.

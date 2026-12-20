@@ -40,6 +40,12 @@ type dcrConfigStore struct {
 	db           *gorm.DB
 	locks        *testConfigStore // in-memory distributed_locks for the refresh lock
 	beforeRotate func()           // runs as a rotation starts, standing in for a concurrent writer
+	relayClients map[string]bool  // oauth config IDs a relay signs in with
+}
+
+// RelayUsesOauthConfig answers from the oauth config IDs a test says a relay signs in with.
+func (s *dcrConfigStore) RelayUsesOauthConfig(_ context.Context, oauthConfigID string) (bool, error) {
+	return s.relayClients[oauthConfigID], nil
 }
 
 func (s *dcrConfigStore) TryAcquireLock(ctx context.Context, lock *tables.TableDistributedLock) (bool, error) {
@@ -852,6 +858,7 @@ func TestOAuthLoopbackProviderFollowsPrivateTargetAllowlist(t *testing.T) {
 		requirePublicTarget bool
 		allow               []string
 		unlinked            bool
+		relay               bool // the oauth config is the one a relay signs in with
 		wantReachable       bool
 	}{
 		{name: "authenticated client, loopback allowlisted", allow: []string{"127.0.0.1"}, wantReachable: true},
@@ -859,6 +866,8 @@ func TestOAuthLoopbackProviderFollowsPrivateTargetAllowlist(t *testing.T) {
 		{name: "authenticated client, other host allowlisted", allow: []string{"10.0.0.0/8"}},
 		{name: "auth-bypassed client, loopback allowlisted", requirePublicTarget: true, allow: []string{"127.0.0.1"}},
 		{name: "unidentifiable client, loopback allowlisted", unlinked: true, allow: []string{"127.0.0.1"}},
+		{name: "a relay's client, loopback allowlisted", unlinked: true, relay: true, allow: []string{"127.0.0.1"}, wantReachable: true},
+		{name: "a relay's client, no allowlist", unlinked: true, relay: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			as := newEvictableAuthServer(t)
@@ -868,6 +877,9 @@ func TestOAuthLoopbackProviderFollowsPrivateTargetAllowlist(t *testing.T) {
 			if tc.unlinked {
 				require.NoError(t, store.db.Where("client_id = ?", dcrMCPClientID).Delete(&tables.TableMCPClient{}).Error)
 				require.NoError(t, store.db.Model(&tables.TableMCPOauthToken{}).Where("id = ?", dcrTokenID).Update("target_id", "").Error)
+				if tc.relay {
+					store.relayClients = map[string]bool{oauthConfigID: true}
+				}
 			} else {
 				require.NoError(t, store.db.Model(&tables.TableMCPClient{}).Where("client_id = ?", dcrMCPClientID).Update("require_public_target", tc.requirePublicTarget).Error)
 			}
@@ -889,7 +901,7 @@ func TestOAuthLoopbackProviderFollowsPrivateTargetAllowlist(t *testing.T) {
 				RegistrationURL:     bifrost.Ptr(as.server.URL + "/register"),
 				RedirectURI:         dcrRedirectURI,
 				ServerURL:           as.server.URL,
-				RequirePublicTarget: tc.requirePublicTarget || tc.unlinked,
+				RequirePublicTarget: tc.requirePublicTarget || (tc.unlinked && !tc.relay),
 			})
 			assertReach("bootstrap dynamic registration", err)
 
@@ -1705,4 +1717,30 @@ func TestSignIn_ConfigDeletedDuringDiscovery(t *testing.T) {
 	as.onDiscover = func() { require.NoError(t, store.db.Delete(&tables.TableOauthConfig{}, "id = ?", "legacy").Error) }
 	_, err = provider.BuildAdminUpstreamAuthorizeURL(ctx, flowID)
 	require.ErrorIs(t, err, schemas.ErrOAuth2ConfigNotFound)
+}
+
+// RegisterOAuthClient registers a client by discovery and dynamic registration as a sign-in would,
+// and stores it with no flow: users and virtual keys start their own flows against it later.
+func TestRegisterOAuthClientStoresAClientAndStartsNoFlow(t *testing.T) {
+	as := newDiscoverableAuthServer(t, false)
+	provider, store := newDCRProvider(t)
+	ctx := context.Background()
+	id, err := provider.RegisterOAuthClient(ctx, &schemas.OAuth2Config{ServerURL: as.server.URL + "/mcp", RedirectURI: dcrRedirectURI})
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+	assert.Equal(t, 1, as.registrations, "the client is registered once")
+
+	stored, err := store.GetOauthConfigByID(ctx, id)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.True(t, stored.ClientID.IsSet(), "the registered client ID is stored")
+	assert.Equal(t, as.server.URL+"/authorize", stored.AuthorizeURL)
+	assert.Equal(t, as.server.URL+"/token", stored.TokenURL)
+	assert.Equal(t, "pending", stored.Status)
+	var flows int64
+	require.NoError(t, store.db.Model(&tables.TableMCPOauthFlow{}).Count(&flows).Error)
+	assert.Zero(t, flows, "registering starts no flow")
+
+	_, err = provider.RegisterOAuthClient(ctx, &schemas.OAuth2Config{RedirectURI: dcrRedirectURI})
+	assert.Error(t, err, "a client with no endpoints and nothing to discover from is refused")
 }

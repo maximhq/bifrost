@@ -75,6 +75,29 @@ func (r *OAuthResolver) authRequired(ctx *schemas.BifrostContext, target schemas
 	}
 }
 
+// StoredHeaders is ConnectionHeaders for background work with nobody waiting to sign in: it
+// returns the identity's token when one is usable and ErrNotConnected otherwise, and
+// never starts a flow.
+func (r *OAuthResolver) StoredHeaders(ctx *schemas.BifrostContext, target schemas.CredentialTarget) (http.Header, error) {
+	if r == nil || r.provider == nil {
+		return nil, fmt.Errorf("per-user OAuth requires an OAuth2Provider but none is configured")
+	}
+	mode, identity := target.CallerIdentity(ctx)
+	if identity == "" {
+		return nil, missingIdentityError("per-user OAuth", target)
+	}
+	accessToken, err := r.provider.GetUserAccessTokenByMode(ctx, mode, identity, target)
+	if errors.Is(err, schemas.ErrOAuth2TokenNotFound) || errors.Is(err, schemas.ErrOAuth2TokenExpired) {
+		return nil, fmt.Errorf("%w for %s", ErrNotConnected, subject(target))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user access token for %s: %w", subject(target), err)
+	}
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+accessToken)
+	return headers, nil
+}
+
 // ForceRefresh refreshes the token the caller on ctx holds for target whatever its recorded
 // expiry, for a call the upstream rejected with it.
 func (r *OAuthResolver) ForceRefresh(ctx *schemas.BifrostContext, target schemas.CredentialTarget) error {

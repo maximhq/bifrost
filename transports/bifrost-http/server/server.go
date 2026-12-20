@@ -189,6 +189,10 @@ type ServerCallbacks interface {
 	RequiresPerCallConnection(config *schemas.MCPClientConfig) bool
 	// IsMCPAllowedForUser reports whether the user may call the MCP client named mcpClientName.
 	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
+	// IsRelayAllowedForUser reports whether the user may call the relay named relayName.
+	IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool
+	// IsRelayCredentialActionAllowedOnOthers reports whether the requester may list or revoke per-user relay credentials that are not their own.
+	IsRelayCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.RelayCredentialAction) bool
 	// IsMCPCredentialActionAllowedOnOthers reports whether the caller may take action on a per-user MCP credential that is not their own.
 	IsMCPCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.MCPCredentialAction) bool
 	ReconnectMCPClient(ctx context.Context, id string) error
@@ -786,6 +790,23 @@ func (s *BifrostHTTPServer) IsMCPAllowedForUser(ctx context.Context, mcpClientNa
 		return false
 	}
 	return plugin.IsMCPAllowedForUser(ctx, mcpClientName, userID)
+}
+
+// IsRelayAllowedForUser asks the governance plugin whether userID may call the relay named
+// relayName, which decides whether they may connect their own credential to it.
+func (s *BifrostHTTPServer) IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool {
+	plugin, err := s.getGovernancePlugin()
+	if err != nil || plugin == nil {
+		return false
+	}
+	return plugin.IsRelayAllowedForUser(ctx, relayName, userID)
+}
+
+// IsRelayCredentialActionAllowedOnOthers reports whether the requester may list or revoke per-user
+// relay credentials that are not their own: whoever reaches those routes may act on every
+// credential.
+func (s *BifrostHTTPServer) IsRelayCredentialActionAllowedOnOthers(_ *fasthttp.RequestCtx, _ handlers.RelayCredentialAction) bool {
+	return true
 }
 
 // IsMCPCredentialActionAllowedOnOthers reports whether the caller may refresh or revoke a
@@ -3338,7 +3359,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		s.AgentGatewayHandler.RegisterManagementRoutes(s.Router, middlewares...)
 	}
 	if s.RelaysHandler != nil {
+		s.RelaysHandler.SetCredentialCacheManager(callbacks)
 		s.RelaysHandler.RegisterRoutes(s.Router, middlewares...)
+		handlers.NewRelaySessionsHandler(s.Config, callbacks, callbacks, s.TempTokens).RegisterRoutes(s.Router, middlewares...)
 	}
 	// Going ahead with API handlers
 	oauth2DiscoveryHandler := handlers.NewOAuth2DiscoveryHandler(s.Config)

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"github.com/maximhq/bifrost/core/schemas"
 	"testing"
 	"time"
 
@@ -92,16 +93,37 @@ func TestResolveOAuthFlowPollStatus(t *testing.T) {
 // lands back under server.base_path, and is unchanged at the domain root.
 func TestPerUserCallbackRedirect_BasePath(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
-	if got := perUserCallbackRedirect(ctx, nil, "", true, "", ""); got != "/workspace/mcp-sessions/auth-success" {
+	if got := perUserCallbackRedirect(ctx, nil, "", true, "", schemas.CredentialTarget{}); got != "/workspace/mcp-sessions/auth-success" {
 		t.Fatalf("redirect without base path = %q", got)
 	}
 
 	lib.SetBasePath("/bifrost")
 	t.Cleanup(func() { lib.SetBasePath("") })
-	if got := perUserCallbackRedirect(ctx, nil, "", true, "", ""); got != "/bifrost/workspace/mcp-sessions/auth-success" {
+	if got := perUserCallbackRedirect(ctx, nil, "", true, "", schemas.CredentialTarget{}); got != "/bifrost/workspace/mcp-sessions/auth-success" {
 		t.Fatalf("success redirect = %q", got)
 	}
-	if got := perUserCallbackRedirect(ctx, nil, "denied", false, "", ""); got != "/bifrost/workspace/mcp-sessions/auth-failed?error=denied" {
+	if got := perUserCallbackRedirect(ctx, nil, "denied", false, "", schemas.CredentialTarget{}); got != "/bifrost/workspace/mcp-sessions/auth-failed?error=denied" {
 		t.Fatalf("failure redirect = %q", got)
+	}
+}
+
+// TestPerUserCallbackRedirect_SendsARelaySignInToTheRelayPages: a relay's sign-in returns to the
+// relay sign-in page, or to Home naming the relay when it started there, never to an MCP page.
+func TestPerUserCallbackRedirect_SendsARelaySignInToTheRelayPages(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	crm := schemas.RelayCredentialTarget("crm")
+	for _, tc := range []struct {
+		userMsg, origin string
+		success         bool
+		want            string
+	}{
+		{success: true, want: "/workspace/relay-sessions/auth?status=success&relay=crm"},
+		{userMsg: "denied", want: "/workspace/relay-sessions/auth?status=failed&relay=crm&error=denied"},
+		{origin: "home", success: true, want: "/workspace/home?tab=access&sign_in=connected&relay=crm"},
+		{userMsg: "denied", origin: "home", want: "/workspace/home?tab=access&sign_in=failed&relay=crm&error=denied"},
+	} {
+		if got := perUserCallbackRedirect(ctx, nil, tc.userMsg, tc.success, tc.origin, crm); got != tc.want {
+			t.Errorf("redirect(success=%v, origin=%q) = %q, want %q", tc.success, tc.origin, got, tc.want)
+		}
 	}
 }

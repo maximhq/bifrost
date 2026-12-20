@@ -53,6 +53,11 @@ type testConfigStore struct {
 	standInWrites int // SetOauthStandInToken calls
 }
 
+// RelayUsesOauthConfig reports that no relay signs in with any oauth config: these tests hold no relays.
+func (s *testConfigStore) RelayUsesOauthConfig(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func newTestConfigStore() *testConfigStore {
 	return &testConfigStore{
 		oauthConfigs: make(map[string]*tables.TableOauthConfig),
@@ -1408,7 +1413,7 @@ func TestInitiateUserOAuthFlow_AdminMode_ReusesPendingRow(t *testing.T) {
 
 // TestInitiateUserOAuthFlow_KeepsTheTargetsKind pins that a sign-in for a relay records the relay
 // on its flow row and never reuses the pending flow of an MCP client with the same ID, and that an
-// admin-mode flow exists for MCP clients only.
+// admin-mode flow exists for MCP clients only. Each sign-in link opens its own kind's page.
 func TestInitiateUserOAuthFlow_KeepsTheTargetsKind(t *testing.T) {
 	store := newTestConfigStore()
 	oauthConfigID := "user-oauth-config"
@@ -1418,10 +1423,12 @@ func TestInitiateUserOAuthFlow_KeepsTheTargetsKind(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
 	relay := schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "shared-id"}
 
-	_, mcpFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("shared-id"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
+	mcpFlow, mcpFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("shared-id"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
 	require.NoError(t, err)
-	_, relayFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, relay, "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
+	relayFlow, relayFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, relay, "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
 	require.NoError(t, err)
+	assert.Equal(t, "http://localhost/workspace/mcp-sessions/auth?flow="+mcpFlowID, mcpFlow.AuthorizeURL, "an MCP client's sign-in opens the MCP sign-in page")
+	assert.Equal(t, "http://localhost/workspace/relay-sessions/auth?flow="+relayFlowID, relayFlow.AuthorizeURL, "a relay's sign-in opens the relay sign-in page")
 
 	assert.NotEqual(t, mcpFlowID, relayFlowID, "a relay sign-in must not reuse an MCP client's pending flow")
 	assert.Equal(t, schemas.CredentialTargetRelay, store.oauthFlows[relayFlowID].TargetKind)

@@ -632,6 +632,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{addCredentialTargetColumnsMigrationID}, run: migrationAddCredentialTargetColumns},
+	{IDs: []string{"add_relay_oauth_config_id_column"}, run: migrationAddRelayOauthConfigIDColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18755,6 +18756,45 @@ func dropMCPClientForeignKey(tx *gorm.DB, model any, table string) error {
 		if err := tx.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("recreate index on %s: %w", table, err)
 		}
+	}
+	return nil
+}
+
+// migrationAddRelayOauthConfigIDColumn adds config_relays.oauth_config_id, the OAuth client a
+// per_user_oauth relay signs its users and virtual keys in with, and its index. Existing relays get
+// an empty value, since none could take that auth type before.
+func migrationAddRelayOauthConfigIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_relay_oauth_config_id_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if !tx.Migrator().HasTable(&tables.TableRelay{}) {
+				return nil
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableRelay{}, "OauthConfigID"); err != nil {
+				return fmt.Errorf("add oauth_config_id column to config_relays: %w", err)
+			}
+			if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_config_relays_oauth_config_id ON config_relays (oauth_config_id)").Error; err != nil {
+				return fmt.Errorf("create idx_config_relays_oauth_config_id: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := tx.Exec("DROP INDEX IF EXISTS idx_config_relays_oauth_config_id").Error; err != nil {
+				return fmt.Errorf("drop idx_config_relays_oauth_config_id: %w", err)
+			}
+			return dropColumnIfExists(tx, logger, &tables.TableRelay{}, "OauthConfigID")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
 	}
 	return nil
 }

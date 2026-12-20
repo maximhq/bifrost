@@ -34,6 +34,17 @@ type RelaysHandler struct {
 	// redactedKeys resolves the virtual keys the filter data names, so a deleted key is dropped or
 	// labelled as the LLM logs filter data does; nil leaves the stored names as they are.
 	redactedKeys RedactedKeysManager
+	// credentialCache drops cached per-user credentials of a relay after an edit marks them for
+	// sign-in or resubmission; nil leaves the caches to expire.
+	credentialCache MCPCredentialCacheManager
+}
+
+// SetCredentialCacheManager gives the handler the manager that drops cached per-user credentials on
+// every node after an edit changes which of a relay's credentials are usable.
+func (h *RelaysHandler) SetCredentialCacheManager(manager MCPCredentialCacheManager) {
+	if h != nil {
+		h.credentialCache = manager
+	}
 }
 
 // SetRedactedKeysManager gives the Relay Logs filter data the same virtual-key resolution the LLM
@@ -221,7 +232,11 @@ func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	cfg.Name = strings.TrimSpace(cfg.Name)
+	cfg.Auth.OauthConfigID = ""
 	if requireGenuineAuthForRelayChange(ctx, nil, &cfg) {
+		return
+	}
+	if !h.registerOAuthClient(ctx, workCtx, &cfg) {
 		return
 	}
 	stored, err := h.relayManager.CreateRelay(workCtx, &cfg)
@@ -247,10 +262,14 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid relay: "+err.Error())
 		return
 	}
+	cfg.Auth.OauthConfigID = ""
 	// Compared after the merge the manager applies, so a redacted secret sent back unchanged
 	// stands for the stored value it keeps and is not mistaken for a new one.
 	cfg.MergeRedacted(previous)
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
+		return
+	}
+	if !h.registerOAuthClient(ctx, workCtx, &cfg) {
 		return
 	}
 	// Removing a route prunes its ID from stored grants, so the keys granted the relay are read
@@ -271,6 +290,11 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 		h.reloadGrantedVirtualKeys(workCtx, granted)
 	}
 	lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(updated))
+	if err := h.retirePerUserCredentials(workCtx, previous, updated); err != nil {
+		logger.Error("relay %s was updated but marking its per-user credentials for renewal failed: %v", name, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("relay updated but marking its per-user credentials for renewal failed: %v", err))
+		return
+	}
 	SendJSON(ctx, h.view(updated))
 }
 
@@ -292,6 +316,76 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	h.reloadGrantedVirtualKeys(workCtx, granted)
 	lib.RecordAuditChange(ctx, "relay.deleted", "relay", name, name, endpointView(previous), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
+}
+
+// registerOAuthClient registers the OAuth client a per_user_oauth relay's auth.oauth_config
+// describes and records its ID on cfg, dropping the block, which carries a client secret and is
+// never stored. The relay is validated first, so a relay that would be refused registers nothing.
+// Discovery defaults to the relay's base URL, and the client's redirect URI is this gateway's
+// OAuth callback. A registered row the save then fails to link is swept as abandoned. On refusal
+// it sends the response and returns false.
+func (h *RelaysHandler) registerOAuthClient(ctx *fasthttp.RequestCtx, workCtx context.Context, cfg *schemas.RelayConfig) bool {
+	if err := cfg.CheckOAuthClient(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "invalid relay: "+err.Error())
+		return false
+	}
+	if cfg.AuthType() != schemas.RelayAuthPerUserOAuth || cfg.Auth.OauthConfig == nil {
+		return true
+	}
+	if err := cfg.ValidateEndpoint(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "invalid relay: "+err.Error())
+		return false
+	}
+	if h.config == nil || h.config.OAuthProvider == nil {
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
+		return false
+	}
+	provider := h.config.OAuthProvider
+	oauth := *cfg.Auth.OauthConfig
+	if strings.TrimSpace(oauth.ServerURL) == "" {
+		oauth.ServerURL = cfg.BaseURL
+	}
+	oauth.RedirectURI = lib.BuildBaseURL(ctx, h.config.GetMCPExternalClientURL()) + oauthCallbackPath
+	oauth.ClientMetadataURL = provider.ClientMetadataDocumentURL(oauth.RedirectURI)
+	oauth.RequirePublicTarget = false
+	id, err := provider.RegisterOAuthClient(workCtx, &oauth)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "invalid relay: auth.oauth_config: "+err.Error())
+		return false
+	}
+	cfg.Auth.OauthConfigID, cfg.Auth.OauthConfig = id, nil
+	return true
+}
+
+// retirePerUserCredentials marks the per-user credentials an edit leaves unusable: every token of
+// an OAuth client the relay no longer signs in with needs sign-in again, and every set of header
+// values needs resubmitting when the relay now declares a header they lack or takes them no more.
+// Cached copies are dropped after each write.
+func (h *RelaysHandler) retirePerUserCredentials(ctx context.Context, previous, updated *schemas.RelayConfig) error {
+	if h.config == nil || h.config.ConfigStore == nil {
+		return nil
+	}
+	store := h.config.ConfigStore
+	target := schemas.RelayCredentialTarget(updated.Name)
+	if previous.AuthType() == schemas.RelayAuthPerUserOAuth && previous.Auth.OauthConfigID != "" &&
+		(updated.AuthType() != schemas.RelayAuthPerUserOAuth || updated.Auth.OauthConfigID != previous.Auth.OauthConfigID) {
+		if err := store.MarkTokensNeedsReauthByConfigID(ctx, previous.Auth.OauthConfigID, "The relay's OAuth client was replaced; tokens issued to the previous client must be re-authorized"); err != nil {
+			return err
+		}
+		if h.credentialCache != nil {
+			h.credentialCache.EvictOauthTokenCacheByTarget(ctx, target)
+		}
+	}
+	if previous.AuthType() == schemas.RelayAuthPerUserHeaders &&
+		(updated.AuthType() != schemas.RelayAuthPerUserHeaders || perUserHeaderKeysAdded(previous.CredentialTarget().PerUserHeaderKeys, updated.CredentialTarget().PerUserHeaderKeys)) {
+		if err := store.MarkPerUserHeaderCredentialsNeedsUpdateByTarget(ctx, target); err != nil {
+			return err
+		}
+		if h.credentialCache != nil {
+			h.credentialCache.EvictHeaderCredentialCacheByTarget(ctx, target)
+		}
+	}
+	return nil
 }
 
 // removesRoutes reports whether next leaves out a route ID previous has.
@@ -340,7 +434,7 @@ func (h *RelaysHandler) storeError(ctx *fasthttp.RequestCtx, err error) {
 // relayDialChanges returns the sorted JSON paths of the settings next adds or changes relative to
 // old (nil on create) that decide where the relay's credential goes or which gateway secret it
 // sends: the base URL, the TLS trust and proxy the upstream is reached through, and every env. or
-// vault. reference among its secrets. A reference resolves from the gateway's own environment or
+// vault. reference among its secrets, and an OAuth client to register. A reference resolves from the gateway's own environment or
 // vault and is sent upstream on every call, so naming a new one discloses it as surely as a new
 // base URL does. Narrowing changes (clearing a value, turning insecure_skip_verify off) pass. Equality
 // is SecretVar.Equals, so swapping one reference for another counts even when the values match.
@@ -385,6 +479,9 @@ func relayDialChanges(old, next *schemas.RelayConfig) []string {
 		if nextV.IsFromSecret() && !nextV.Equals(oldV) {
 			changed = append(changed, path)
 		}
+	}
+	if next.Auth.OauthConfig != nil {
+		changed = append(changed, "auth.oauth_config")
 	}
 	reference("proxy_config.username", oldProxy.Username, nextProxy.Username)
 	reference("proxy_config.password", oldProxy.Password, nextProxy.Password)
