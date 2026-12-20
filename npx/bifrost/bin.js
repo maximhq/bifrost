@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "child_process";
+import { spawn } from "child_process";
 import { createHash } from "crypto";
 import {
 	chmodSync,
 	createWriteStream,
 	existsSync,
 	fsyncSync,
+	lstatSync,
 	mkdirSync,
+	realpathSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -16,7 +18,7 @@ import {
 	unlinkSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { isAbsolute, join, parse, sep } from "path";
 import { Readable } from "stream";
 
 const BASE_URL = "https://downloads.getmaxim.ai";
@@ -219,8 +221,29 @@ async function downloadBinary(url, dest) {
 	const totalSize = contentLength ? parseInt(contentLength, 10) : null;
 	let downloadedSize = 0;
 
+	// The promise settles only once the stream has closed its file descriptor: a file
+	// that is still open for writing cannot be executed (ETXTBSY) or reliably renamed.
+	// On an error the stream is destroyed and the rejection waits for that close too,
+	// so the caller can remove the partial file at once.
 	const fileStream = createWriteStream(dest, { flags: "w" });
 	await new Promise((resolve, reject) => {
+		let failure = null;
+		const fail = (error) => {
+			if (failure) {
+				return;
+			}
+			failure = error;
+			fileStream.destroy();
+		};
+		fileStream.on("close", () => {
+			if (failure) {
+				reject(failure);
+			} else if (fileStream.writableFinished) {
+				resolve();
+			} else {
+				reject(new Error(`download of ${url} closed before it finished`));
+			}
+		});
 		try {
 			// Convert the fetch response body to a Node.js readable stream
 			const nodeStream = Readable.fromWeb(res.body);
@@ -246,13 +269,12 @@ async function downloadBinary(url, dest) {
 				} catch (syncError) {
 					// fsync might fail on some systems, ignore
 				}
-
-				resolve();
+				// The stream closes its descriptor after "finish"; the "close" handler resolves.
 			});
-			fileStream.on("error", reject);
-			nodeStream.on("error", reject);
+			fileStream.on("error", fail);
+			nodeStream.on("error", fail);
 		} catch (error) {
-			reject(error);
+			fail(error);
 		}
 	});
 
@@ -293,6 +315,23 @@ function refuseBinary(binaryPath, ...messages) {
 	process.exit(1);
 }
 
+// parseChecksumRecord returns the lower-case digest of a checksum file that holds
+// exactly one shasum record, or null. The record is the first line: a 64-digit hex
+// digest, optionally followed by whitespace and one file name (a leading "*" marks
+// binary mode); every later line must be blank. A second digest, a second record
+// or any other text makes the file malformed.
+function parseChecksumRecord(text) {
+	const lines = String(text).split(/\r?\n/);
+	const match = /^([0-9a-fA-F]{64})(?:[ \t]+\*?([^\s*]+))?[ \t]*$/.exec(lines[0] || "");
+	if (!match || (match[2] && /^[0-9a-fA-F]{64}$/.test(match[2]))) {
+		return null;
+	}
+	if (lines.slice(1).some((line) => line.trim() !== "")) {
+		return null;
+	}
+	return match[1].toLowerCase();
+}
+
 // Checks binaryPath against its published SHA-256 checksum. Returns null when it may run (verified, or
 // an older release published without one), otherwise { messages, rejected }. rejected is true when the
 // file itself failed (wrong hash, or gone), false when no usable checksum was fetched to compare it with.
@@ -320,8 +359,8 @@ async function checksumProblem(binaryPath, checksumUrl, version) {
 	} catch (error) {
 		return unchecked(`❌ Could not read checksum file: ${error.message}. Refusing to run an unverified binary.`);
 	}
-	const expectedHash = body.trim().split(/\s+/)[0].toLowerCase();
-	if (!/^[0-9a-f]{64}$/.test(expectedHash)) {
+	const expectedHash = parseChecksumRecord(body);
+	if (!expectedHash) {
 		return unchecked("❌ Could not parse checksum file. Refusing to run an unverified binary.");
 	}
 
@@ -394,6 +433,161 @@ async function verifyChecksum(binaryPath, checksumUrl, version) {
 	}
 }
 
+// A cached binary is only verified and run when nobody but the caller can change
+// it between the check and the exec. On POSIX systems the launcher checks, before
+// it cleans up, verifies or runs anything in the cache:
+//   - the cache base is absolute; it is resolved once (a symlink in it is followed
+//     here and never again) and every directory from the filesystem root down to
+//     the base is owned by root or the caller and writable by nobody else, unless
+//     it carries the sticky bit, which stops others from renaming the caller's
+//     entries in it, and the entry below it belongs to the caller;
+//   - the directories it owns (bifrost, <version>, bin) are real directories owned
+//     by the caller that neither group nor others can write; it creates them 0700
+//     and tightens an existing one that nobody else can write (0755) to 0700;
+//   - an existing cached binary is a regular file owned by the caller that
+//     neither group nor others can write.
+// A cache that fails is not used: the binary is downloaded into a fresh private
+// temporary directory, verified there and run from there. On Windows the cache
+// lives in the per-user profile directory, which must be an absolute path; the
+// POSIX ownership and mode checks do not apply there.
+
+// trustProblem describes why path cannot hold the cache, or returns null. st is
+// its lstat; it must be a directory, or a regular file when wantFile, owned by
+// the caller and writable by neither group nor others. For one others can write,
+// the description advises removing cacheDir, the cache's top directory, which the
+// launcher re-creates private: a mode change would leave whatever another user
+// already holds open, while a fresh directory and fresh files shut them out.
+function trustProblem(path, st, wantFile, cacheDir) {
+	if (st.isSymbolicLink()) {
+		return `${path} is a symlink`;
+	}
+	if (wantFile ? !st.isFile() : !st.isDirectory()) {
+		return `${path} is not a ${wantFile ? "regular file" : "directory"}`;
+	}
+	if (st.uid !== process.getuid()) {
+		return `${path} is owned by another user`;
+	}
+	if (st.mode & 0o022) {
+		return `${path} can be written by other users (to use the cache again, remove it: rm -rf '${cacheDir}'; the launcher re-creates it private)`;
+	}
+	return null;
+}
+
+// chainProblem checks every directory from the filesystem root down to base, a
+// path with no symlink in it, and returns a description of the first one that
+// lets another user replace the entry below it, or null. A directory owned by
+// root or the caller and writable by nobody else passes; one others can write
+// passes only with the sticky bit and when the entry below it is the caller's
+// (for base itself, the bifrost directory, which openCache checks).
+function chainProblem(base) {
+	const uid = process.getuid();
+	const root = parse(base).root;
+	const paths = [root];
+	for (const part of base.slice(root.length).split(sep).filter(Boolean)) {
+		paths.push(join(paths[paths.length - 1], part));
+	}
+	const stats = paths.map((path) => lstatSync(path));
+	for (let i = 0; i < paths.length; i++) {
+		const st = stats[i];
+		if (!st.isDirectory()) {
+			return `${paths[i]} is not a directory`;
+		}
+		if (st.uid !== 0 && st.uid !== uid) {
+			return `${paths[i]} is owned by another user`;
+		}
+		if (st.mode & 0o022) {
+			const below = stats[i + 1];
+			if (!(st.mode & 0o1000) || (below && below.uid !== uid)) {
+				return `${paths[i]} can be written by other users`;
+			}
+		}
+	}
+	return null;
+}
+
+// openCache prepares <base>/bifrost/<version>/bin for use and returns
+// { dir } when it can be trusted, or { problem } when it cannot. binaryNames are
+// the cached files the launcher may run from it.
+function openCache(base, version, binaryNames) {
+	if (!base || !isAbsolute(base)) {
+		return { problem: `the cache path ${base || "(unset)"} is not absolute` };
+	}
+	if (process.platform === "win32") {
+		const dir = join(base, "bifrost", version, "bin");
+		mkdirSync(dir, { recursive: true });
+		return { dir };
+	}
+	mkdirSync(base, { recursive: true, mode: 0o700 });
+	const realBase = realpathSync(base);
+	const chained = chainProblem(realBase);
+	if (chained) {
+		return { problem: chained };
+	}
+	const cacheDir = join(realBase, "bifrost");
+	let owned = realBase;
+	for (const part of ["bifrost", version, "bin"]) {
+		owned = join(owned, part);
+		try {
+			mkdirSync(owned, { mode: 0o700 });
+		} catch (error) {
+			if (error.code !== "EEXIST") {
+				throw error;
+			}
+		}
+		const st = lstatSync(owned);
+		const problem = trustProblem(owned, st, false, cacheDir);
+		if (problem) {
+			return { problem };
+		}
+		// Created 0700 (the umask can only narrow it); an older cache may be 0755.
+		if (st.mode & 0o077) {
+			chmodSync(owned, 0o700);
+		}
+	}
+	for (const name of binaryNames) {
+		const path = join(owned, name);
+		let st;
+		try {
+			st = lstatSync(path);
+		} catch (error) {
+			if (error.code === "ENOENT") {
+				continue;
+			}
+			throw error;
+		}
+		const problem = trustProblem(path, st, true, cacheDir);
+		if (problem) {
+			return { problem };
+		}
+	}
+	return { dir: owned };
+}
+
+// makePrivateDir creates the private download directory (mode 0700) in the
+// temporary directory. The temporary directory is resolved once and checked like
+// the cache base (chainProblem): every directory above the new one must keep
+// other users from replacing it, which a sticky shared directory such as /tmp
+// does. A temporary directory that fails stops the launcher, naming TMPDIR.
+function makePrivateDir() {
+	if (process.platform === "win32") {
+		return mkdtempSync(join(tmpdir(), "bifrost-npx-"));
+	}
+	let base;
+	let problem;
+	try {
+		base = realpathSync(tmpdir());
+		problem = chainProblem(base);
+	} catch (error) {
+		problem = `it cannot be read (${error.message})`;
+	}
+	if (problem) {
+		console.error(`❌ The temporary directory ${tmpdir()} is not safe for the download: ${problem}.`);
+		console.error("   Set TMPDIR to a directory only you can write to (or a sticky one such as /tmp), or repair the binary cache so it can be used.");
+		process.exit(1);
+	}
+	return mkdtempSync(join(base, "bifrost-npx-"));
+}
+
 // Returns the os cache directory path for storing binaries
 // Linux: $XDG_CACHE_HOME or ~/.cache
 // macOS: ~/Library/Caches
@@ -406,7 +600,11 @@ function cacheDir() {
 		return join(process.env.HOME || "", "Library", "Caches");
 	}
 	if (process.platform === "win32") {
-		return process.env.LOCALAPPDATA || join(process.env.USERPROFILE || "", "AppData", "Local");
+		// openCache refuses a path that is not absolute (a relative or unset profile variable).
+		if (process.env.LOCALAPPDATA) {
+			return process.env.LOCALAPPDATA;
+		}
+		return process.env.USERPROFILE ? join(process.env.USERPROFILE, "AppData", "Local") : "";
 	}
 	console.error(`Unsupported platform/arch: ${process.platform}/${process.arch}`);
 	process.exit(1);
@@ -447,6 +645,72 @@ function formatBytes(bytes) {
 	return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
 }
 
+// The private temporary download directory of this run, when there is one. It is
+// removed when the launcher exits, and when a signal ends it.
+let privateDir = null;
+// The running gateway process, while there is one.
+let runningChild = null;
+
+// removePrivateDir removes the private temporary download directory, if any.
+function removePrivateDir() {
+	if (!privateDir) {
+		return;
+	}
+	try {
+		rmSync(privateDir, { recursive: true, force: true });
+	} catch {
+		// best-effort cleanup of the ephemeral download dir
+	}
+	privateDir = null;
+}
+
+process.on("exit", removePrivateDir);
+// While the gateway runs, SIGINT, SIGTERM and SIGHUP are passed on to it and the
+// launcher exits once it ends, removing the private directory; a signal sent to
+// the launcher alone (by a supervisor, or kill) stops the gateway the same way as
+// one from the terminal. With no gateway running, the signal ends the launcher
+// after the cleanup, with the conventional 128 + signal number status.
+for (const [signal, number] of [["SIGINT", 2], ["SIGTERM", 15], ["SIGHUP", 1]]) {
+	process.on(signal, () => {
+		if (runningChild) {
+			runningChild.kill(signal);
+			return;
+		}
+		removePrivateDir();
+		process.exit(128 + number);
+	});
+}
+
+// runBinary runs path with args and the launcher's stdio and resolves when it
+// exits with status 0. It rejects with the spawn error (code ENOENT, EACCES, ...)
+// when it cannot start, and with an error carrying status and signal otherwise.
+function runBinary(path, args) {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		const child = spawn(path, args, { stdio: "inherit" });
+		runningChild = child;
+		child.once("error", (error) => {
+			if (settled) return;
+			settled = true;
+			runningChild = null;
+			reject(error);
+		});
+		child.once("exit", (status, signal) => {
+			if (settled) return;
+			settled = true;
+			runningChild = null;
+			if (status === 0) {
+				resolve();
+				return;
+			}
+			const error = new Error(`Command failed: ${path}`);
+			error.status = status;
+			error.signal = signal;
+			reject(error);
+		});
+	});
+}
+
 (async () => {
 	const platformInfo = await getPlatformArchAndBinary();
 	const { platformDir, archDir, binaryName } = platformInfo;
@@ -483,47 +747,47 @@ function formatBytes(bytes) {
 	let lastError = null;
 	let binaryWorking = false;
 
-	const bifrostBinDir = namedVersionFound
-		? join(cacheDir(), "bifrost", namedVersion, "bin")
-		: mkdtempSync(join(tmpdir(), "bifrost-npx-"));
+	// Only a version the user pinned may fall under the legacy no-checksum exception; a
+	// resolved "latest" always needs one, whatever tag the resolver answered with.
+	const checksumVersion = VERSION === "latest" ? VERSION : urlVersion;
+	const binaryNames = downloadUrls.map((_, i) => `${binaryName}-${i}`);
 
-	if (!namedVersionFound) {
-		process.once("exit", () => {
-			try {
-				if (existsSync(bifrostBinDir)) {
-					rmSync(bifrostBinDir, { recursive: true, force: true });
-				}
-			} catch {
-				// best-effort cleanup of ephemeral download dir
-			}
-		});
-	}
-
-	// if the binary directory doesn't exist, create it
-	try {
-		if (namedVersionFound && !existsSync(bifrostBinDir)) {
-			mkdirSync(bifrostBinDir, { recursive: true });
+	// A release that may run without a checksum is never taken from the cache: nothing
+	// could tell a cached copy from a replaced one, so it is always downloaded afresh.
+	let useCache = namedVersionFound && isChecksumRequired(checksumVersion);
+	let bifrostBinDir = null;
+	if (useCache) {
+		let opened;
+		try {
+			opened = openCache(cacheDir(), namedVersion, binaryNames);
+		} catch (cacheError) {
+			opened = { problem: `the cache could not be prepared (${cacheError.message})` };
 		}
-	} catch (mkdirError) {
-		console.error(`❌ Failed to create directory ${bifrostBinDir}:`, mkdirError.message);
-		process.exit(1);
+		if (opened.dir) {
+			bifrostBinDir = opened.dir;
+		} else {
+			console.warn(`⚠️ Not using the binary cache: ${opened.problem}. Downloading to a private temporary directory.`);
+			useCache = false;
+		}
 	}
-	if (namedVersionFound) {
+
+	if (!useCache) {
+		bifrostBinDir = makePrivateDir();
+		privateDir = bifrostBinDir;
+	}
+	if (useCache) {
 		removeAbandonedDownloads(bifrostBinDir, binaryName);
 	}
 
 	for (let i = 0; i < downloadUrls.length; i++) {
-		const binaryPath = join(bifrostBinDir, `${binaryName}-${i}`);
+		const binaryPath = join(bifrostBinDir, binaryNames[i]);
 		const checksumUrl = `${downloadUrls[i]}.sha256`;
-		// Only a version the user pinned may fall under the legacy no-checksum exception; a
-		// resolved "latest" always needs one, whatever tag the resolver answered with.
-		const checksumVersion = VERSION === "latest" ? VERSION : urlVersion;
 
 		// A cached binary is held to the same checksum policy as a fresh download: launcher versions
 		// before checksums cached whatever they downloaded. One that fails is downloaded again; one
 		// whose checksum cannot be fetched is kept but not run. A concurrent launcher may remove the
 		// file at any point here, which is a cache miss.
-		let cached = namedVersionFound && existsSync(binaryPath);
+		let cached = useCache && existsSync(binaryPath);
 		const problem = cached ? await checksumProblem(binaryPath, checksumUrl, checksumVersion) : null;
 		if (problem && !problem.rejected) {
 			for (const message of problem.messages) {
@@ -562,17 +826,20 @@ function formatBytes(bytes) {
 				throw err;
 			}
 			console.log(`✅ Downloaded binary to ${binaryPath}`);
-
-			// Add a small delay to ensure file is fully written and not busy
-			await new Promise((resolve) => setTimeout(resolve, 100));
 		}
 
 		// Test if the binary can execute
 		try {
-			execFileSync(binaryPath, remainingArgs, { stdio: "inherit" });
+			await runBinary(binaryPath, remainingArgs);
 			binaryWorking = true;
 			break;
 		} catch (execError) {
+			// A private temporary directory on a filesystem mounted noexec cannot run the binary.
+			if (!useCache && execError.code === "EACCES") {
+				console.error(`❌ Cannot run ${binaryPath}: the temporary directory ${bifrostBinDir} does not allow execution (mounted noexec?).`);
+				console.error("   Set TMPDIR to a directory you own that allows execution, or fix the binary cache so it can be used.");
+				process.exit(1);
+			}
 			// If execution fails (ENOENT, ETXTBSY, etc.), try next binary
 			lastError = execError;
 			continue;
