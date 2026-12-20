@@ -10,6 +10,16 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "image_digest" {
+  description = "Image digest (sha256:<64 hex>). When set, the image is pinned as <image_repository>@<image_digest> and image_tag is ignored. Use the digest of the multi-arch index so every node architecture resolves."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.image_digest))
+    error_message = "image_digest must be null or sha256: followed by 64 lowercase hex characters."
+  }
+}
+
 variable "name_prefix" {
   description = "Prefix for all resource names."
   type        = string
@@ -85,9 +95,27 @@ variable "node_count" {
 }
 
 variable "create_load_balancer" {
-  description = "Create a load balancer via Kubernetes Ingress."
+  description = "Create a public load balancer via Kubernetes Ingress (plain HTTP). Off by default: reach the dashboard with kubectl port-forward, or turn it on with a narrow allowed_cidr and TLS in front. Turning it off on an existing deployment removes the Bifrost Ingress on the next apply; the ingress controller you installed, and its load balancer, stay."
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "domain_name" {
+  description = "Host name the Ingress answers for. The Ingress is created only when create_load_balancer is true and this is set."
+  type        = string
+  default     = null
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when allowed_cidr is narrow and you enforce it on the Ingress yourself: the module then writes no ingress-nginx allowlist and accepts a service tag there. Use it when the controller sees node addresses (externalTrafficPolicy: Cluster) or allowed_cidr is a service tag; you are then responsible for admitting only that range, for example with your own NSG or controller policy."
+  type        = bool
+  default     = false
+}
+
+variable "allowed_cidr" {
+  description = "Source range allowed to reach Bifrost: the subnet NSG, a LoadBalancer Service, and on the Ingress (create_load_balancer) the ingress-nginx allowlist annotation."
+  type        = string
+  default     = "0.0.0.0/0"
 }
 
 # --- Autoscaling ---

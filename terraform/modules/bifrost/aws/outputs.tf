@@ -46,3 +46,13 @@ output "alb_dns_name" {
   description = "DNS name of the Application Load Balancer (ECS with create_load_balancer); the target for the ecs_https_hostname DNS record. null otherwise."
   value       = one(module.ecs[*].alb_dns_name)
 }
+
+output "kubernetes_namespace" {
+  description = "Kubernetes namespace Bifrost runs in (EKS only), for kubectl."
+  value       = try(module.eks[0].namespace, null)
+}
+
+output "kubernetes_service_name" {
+  description = "Name of the Kubernetes Service in front of Bifrost (EKS only), for kubectl port-forward."
+  value       = try(module.eks[0].service_name, null)
+}

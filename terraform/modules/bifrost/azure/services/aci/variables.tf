@@ -59,13 +59,6 @@ variable "memory" {
   type        = number
 }
 
-# --- Networking ---
-variable "subnet_ids" {
-  description = "Subnet IDs (optional; used for private networking if needed)."
-  type        = list(string)
-  default     = null
-}
-
 # --- Identity ---
 variable "identity_id" {
   description = "User assigned identity ID for the container group."

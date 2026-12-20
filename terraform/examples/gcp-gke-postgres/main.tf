@@ -1,5 +1,5 @@
 # =============================================================================
-# Bifrost on GCP: GKE + Cloud SQL PostgreSQL 16 (private IP) + public Service
+# Bifrost on GCP: GKE + Cloud SQL PostgreSQL 16 (private IP) + ClusterIP Service
 #
 # The one-click GKE stack. deploy/gke/deploy.sh drives it from Cloud Shell in
 # two phases: the cluster first, then (after `gcloud container clusters
@@ -57,7 +57,7 @@ module "bifrost" {
   service = "gke"
 
   config_json       = local.config_json
-  image             = "${var.image_repository}:${var.image_tag}"
+  image             = var.image_digest != null ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
   container_port    = 8080
   health_check_path = "/health"
 
@@ -80,7 +80,7 @@ module "bifrost" {
   database_deletion_protection = var.database_deletion_protection
   generate_secrets             = true
 
-  # One pod behind a public TCP load balancer.
+  # One pod behind a ClusterIP Service by default (service_type).
   desired_count = 1
   cpu           = var.cpu
   memory        = var.memory

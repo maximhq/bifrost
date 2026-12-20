@@ -122,7 +122,7 @@ variable "existing_subnet_ids" {
 
 # --- Optional features ---
 variable "create_load_balancer" {
-  description = "Create a load balancer (GKE Ingress / Cloud Run domain mapping)."
+  description = "GKE: create an Ingress in front of the Service. Not read by Cloud Run, which serves its own HTTPS URL; public Cloud Run access is cloud_run_allow_unauthenticated."
   type        = bool
 }
 
@@ -244,4 +244,33 @@ variable "create_private_services_connection" {
   description = "Create the private services connection (VPC peering range + servicenetworking connection) required for Cloud SQL on GKE. Set to false when the VPC already has a peering to servicenetworking.googleapis.com; GCP allows only one per VPC and returns an error if a second is created."
   type        = bool
   default     = true
+}
+
+variable "cloud_run_allow_unauthenticated" {
+  description = "Cloud Run only. Grant allUsers roles/run.invoker so anyone can call the service URL without a Google identity. Off by default: only the members in cloud_run_invoker_members (and project principals that hold run.invoker) can call it. Bifrost authenticates these callers only while enforce_auth_on_inference is on, the default for a new deployment; an existing deployment keeps its stored value, so check it first."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "cloud_run_ingress" {
+  description = "Cloud Run only. Which networks can reach the service: INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  type        = string
+  default     = "INGRESS_TRAFFIC_ALL"
+  nullable    = false
+  validation {
+    condition     = contains(["INGRESS_TRAFFIC_ALL", "INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"], var.cloud_run_ingress)
+    error_message = "cloud_run_ingress must be INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  }
+}
+
+variable "cloud_run_invoker_members" {
+  description = "Cloud Run only. IAM members granted roles/run.invoker on the service, such as serviceAccount:caller@project.iam.gserviceaccount.com or group:team@example.com. allUsers and allAuthenticatedUsers are refused here: name the principals that need access. cloud_run_allow_unauthenticated grants allUsers, which admits callers without a Google identity, and is only for a deliberately public service. Each member gets one grant keyed by the member, so a duplicate is one grant and removing, adding or reordering entries changes no other member's grant. The members must be known at plan time: a principal created in the same configuration needs an apply of its own first (or -target)."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for m in var.cloud_run_invoker_members : !contains(["allUsers", "allAuthenticatedUsers"], m)])
+    error_message = "cloud_run_invoker_members cannot hold allUsers or allAuthenticatedUsers: name the principals that need access. cloud_run_allow_unauthenticated = true grants allUsers, which admits callers without a Google identity."
+  }
 }

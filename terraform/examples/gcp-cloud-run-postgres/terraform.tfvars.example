@@ -9,6 +9,7 @@ name_prefix = "bifrost"
 
 # Pin a released version for production.
 # image_tag = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
+# image_digest = "sha256:<64 hex>"  # pins the image by digest; wins over image_tag
 
 # Enterprise: use the Artifact Registry path issued for your organization.
 # image_repository = "us-west1-docker.pkg.dev/bifrost-enterprise/your-org/bifrost"
@@ -34,6 +35,10 @@ enforce_auth_on_inference = true
 # Compute
 # -----------------------------------------------------------------------------
 min_instances = 1
+# Access (defaults keep the service public over HTTPS):
+# cloud_run_allow_unauthenticated = false
+# cloud_run_ingress               = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+# cloud_run_invoker_members       = ["serviceAccount:caller@my-project.iam.gserviceaccount.com"]
 max_instances = 1
 cpu           = 1000
 memory        = 2048
