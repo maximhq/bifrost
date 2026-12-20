@@ -164,14 +164,23 @@ if port_in_use "$PORT"; then
     exit 1
 fi
 
-DSN="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$POSTGRES_HOST:$POSTGRES_PORT/$WARP_DB?sslmode=$POSTGRES_SSLMODE"
+# SEED_DB_URL carries no password: the seeder's Postgres driver (pgx) reads PGPASSWORD from
+# its environment, exported only in the subshell that runs it (run_warpseed), so the
+# password never appears on a command line any local user can read.
+SEED_DB_URL="postgres://$POSTGRES_USER@$POSTGRES_HOST:$POSTGRES_PORT/$WARP_DB?sslmode=$POSTGRES_SSLMODE"
+
+# run_warpseed <args...> runs the seeder against SEED_DB_URL with the Postgres password in its
+# environment only.
+run_warpseed() {
+    ( export PGPASSWORD="$POSTGRES_PASSWORD"; exec "$WORK_DIR/warpseed" -dsn "$SEED_DB_URL" "$@" )
+}
 
 echo -e "${YELLOW}Building seeder...${NC}"
 ( cd "$SEED_DIR" && go build -o "$WORK_DIR/warpseed" ./warpseed ) || {
     echo -e "${RED}Error: failed to build tests/cmd/seed/warpseed${NC}"; exit 1; }
 
 echo -e "${YELLOW}Recreating database $WARP_DB...${NC}"
-"$WORK_DIR/warpseed" -dsn "$DSN" -reset-db > "$WORK_DIR/reset.log" 2>&1 || {
+run_warpseed -reset-db > "$WORK_DIR/reset.log" 2>&1 || {
     echo -e "${RED}Error: could not recreate $WARP_DB${NC}"; cat "$WORK_DIR/reset.log"; exit 1; }
 
 write_config() {
@@ -237,23 +246,27 @@ start_bifrost
 
 # Seeded after boot so the server's migrations have created the logs table.
 echo -e "${YELLOW}Seeding logs...${NC}"
-"$WORK_DIR/warpseed" -dsn "$DSN" -seed "$WARP_SEED" -env-out "$WORK_DIR/seed.env" > "$WORK_DIR/seed.log" 2>&1 || {
+run_warpseed -seed "$WARP_SEED" -env-out "$WORK_DIR/seed.env" > "$WORK_DIR/seed.log" 2>&1 || {
     echo -e "${RED}Error: seeding failed${NC}"; cat "$WORK_DIR/seed.log"; exit 1; }
 grep -E "^(inserted|refreshed|incident window)" "$WORK_DIR/seed.log" || true
 
 SETUP_COLLECTION="$WORK_DIR/$(basename "$COLLECTION" .postman_collection.json)-setup-token.postman_collection.json"
 node "$SCRIPT_DIR/../add-setup-token-header.mjs" "$COLLECTION" "$SETUP_COLLECTION"
 
+# Credentials and seeded values reach newman through ../lib/newman-env.mjs exec,
+# which reads them on stdin and hands them over in a private environment file
+# (merged over any -e file), never on a command line any local user can read.
+private_pairs=()
+private_pairs+=("secret:setup_token=$SETUP_TOKEN")
 cmd=(newman run "$SETUP_COLLECTION"
     --env-var "base_url=http://localhost:$PORT"
-    --env-var "setup_token=$SETUP_TOKEN"
     --env-var "warp_model=$WARP_MODEL"
     --env-var "warp_embedding_model=$WARP_EMBEDDING_MODEL"
     --env-var "warp_namespace=$WARP_NAMESPACE"
     --timeout-script 60000 --timeout-request 600000
     -r "$REPORTERS")
 while IFS='=' read -r key value; do
-    [ -n "$key" ] && cmd+=(--env-var "$key=$value")
+    [ -n "$key" ] && private_pairs+=("$key=$value")
 done < "$WORK_DIR/seed.env"
 if [ ${#FOLDERS[@]} -gt 0 ]; then
     cmd+=(--folder "Setup")
@@ -265,7 +278,7 @@ fi
 [ -n "$BAIL" ] && cmd+=("$BAIL")
 
 set +e
-"${cmd[@]}"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
 EXIT_CODE=$?
 set -e
 

@@ -9,7 +9,8 @@ import { expectListLoadError } from "../../core/utils/test-helpers";
 import { coreConfigApi } from "../../core/actions/api";
 import type { MCPRegistryPage } from "./pages/mcp-registry.page";
 
-const hasSSEHeaders = Boolean(process.env.MCP_SSE_HEADERS);
+// The global setup sets both when it starts the local SSE server.
+const hasSSEServer = Boolean(process.env.MCP_SSE_URL && process.env.MCP_SSE_HEADERS);
 
 // Track created clients for cleanup
 const createdClients: string[] = [];
@@ -242,10 +243,7 @@ test.describe("MCP Registry", () => {
     });
 
     test("should create SSE client", async ({ mcpRegistryPage }) => {
-      test.skip(
-        !hasSSEHeaders,
-        "Requires MCP_SSE_HEADERS for authenticated SSE MCP endpoint",
-      );
+      expect(hasSSEServer, "the global setup did not start the local SSE MCP server (MCP_SSE_URL, MCP_SSE_HEADERS)").toBe(true);
       const clientData = createSSEClientData({
         name: `sse_test_${Date.now()}`,
       });
@@ -532,10 +530,7 @@ test.describe("MCP Registry", () => {
     test("should connect to SSE server and list tools", async ({
       mcpRegistryPage,
     }) => {
-      test.skip(
-        !hasSSEHeaders,
-        "Requires MCP_SSE_HEADERS for authenticated SSE MCP endpoint",
-      );
+      expect(hasSSEServer, "the global setup did not start the local SSE MCP server (MCP_SSE_URL, MCP_SSE_HEADERS)").toBe(true);
       const clientData = createSSEClientData({
         name: `sse_validation_${Date.now()}`,
       });

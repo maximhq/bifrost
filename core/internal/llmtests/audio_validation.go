@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/hajimehoshi/go-mp3"
 )
 
@@ -64,7 +63,8 @@ func ValidateAudioBytes(t *testing.T, audioData []byte, expectedFormat string) e
 	return nil
 }
 
-// SaveAndValidateAudio saves audio bytes to a temp file, validates it, and registers cleanup.
+// SaveAndValidateAudio saves audio bytes to a file in the test's private temporary
+// directory, which the test framework removes when the test ends, and validates it.
 // It auto-detects the audio format from magic bytes and validates it's one of the allowed formats.
 // Returns the temp file path for logging purposes.
 func SaveAndValidateAudio(t *testing.T, audioData []byte) (string, error) {
@@ -89,30 +89,12 @@ func SaveAndValidateAudio(t *testing.T, audioData []byte) (string, error) {
 		return "", fmt.Errorf("detected format %q is not in allowed formats: %v", detectedFormat, allowedList)
 	}
 
-	// Create temp file with unique name in bifrost subdirectory
-	tempDir := os.TempDir()
-	bifrostDir := filepath.Join(tempDir, "bifrost")
-	fileName := fmt.Sprintf("bifrost_test_speech_%s.%s", uuid.New().String(), detectedFormat)
-	filePath := filepath.Join(bifrostDir, fileName)
-
-	// Ensure bifrost subdirectory exists
-	if err := os.MkdirAll(bifrostDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create temp directory: %w", err)
-	}
-
-	// Write audio data to file
-	if err := os.WriteFile(filePath, audioData, 0644); err != nil {
+	// The file lives in the test's own private temporary directory (mode 0700,
+	// removed when the test ends), never under a shared name in the system temp dir.
+	filePath := filepath.Join(t.TempDir(), "speech."+detectedFormat)
+	if err := os.WriteFile(filePath, audioData, 0600); err != nil {
 		return "", fmt.Errorf("failed to write audio file: %w", err)
 	}
-
-	// Register cleanup to delete file regardless of test outcome
-	// t.Cleanup(func() {
-	// 	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
-	// 		t.Logf("⚠️ Failed to cleanup audio file %s: %v", filePath, err)
-	// 	} else {
-	// 		t.Logf("🧹 Cleaned up audio file: %s", filePath)
-	// 	}
-	// })
 
 	t.Logf("Detected audio format: %s, saved to temp file: %s (%d bytes)", detectedFormat, filePath, len(audioData))
 

@@ -23,7 +23,7 @@ services:
       POSTGRES_DB: bifrost
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -43,8 +43,8 @@ services:
       CLICKHOUSE_USER: bifrost
       CLICKHOUSE_PASSWORD: bifrost_password
     ports:
-      - "9001:9000"
-      - "8123:8123"
+      - "127.0.0.1:9001:9000"
+      - "127.0.0.1:8123:8123"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
     ulimits:
@@ -64,7 +64,7 @@ services:
     image: redis/redis-stack:latest
     container_name: bifrost-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -78,8 +78,8 @@ services:
     image: cr.weaviate.io/semitechnologies/weaviate:1.39.13
     container_name: bifrost-weaviate
     ports:
-      - "9000:8080"
-      - "50051:50051"
+      - "127.0.0.1:9000:8080"
+      - "127.0.0.1:50051:50051"
     environment:
       QUERY_DEFAULTS_LIMIT: 25
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: 'true'
@@ -107,7 +107,7 @@ services:
       DIMENSION: 1536  # Matches text-embedding-3-small dimension
       METRIC: cosine
     ports:
-      - "5081:5081"
+      - "127.0.0.1:5081:5081"
     platform: linux/amd64
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:5081/describe_index_stats"]
@@ -122,8 +122,8 @@ services:
     image: qdrant/qdrant:v1.16.3
     container_name: bifrost-qdrant
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:

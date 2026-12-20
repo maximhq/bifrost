@@ -158,7 +158,7 @@ make test-core                           # All providers
 make test-core PROVIDER=openai           # Specific provider
 make test-core PROVIDER=openai TESTCASE=TestSimpleChat  # Specific test
 make test-core PATTERN=TestStreaming      # Tests matching pattern
-make test-core DEBUG=1                   # With Delve debugger on :2345
+make test-core DEBUG=1                   # With Delve debugger on 127.0.0.1:2345 (tunnel it with ssh -L for a remote attach)
 
 # MCP/Agent tests (mock-based, no live APIs)
 make test-mcp                            # All MCP tests
@@ -853,7 +853,7 @@ Running bare `go test ./core/providers/<provider>/...` only executes unit tests 
 make test-core PROVIDER=anthropic TESTCASE=TestChatCompletionStream   # exact test
 make test-core PROVIDER=openai PATTERN=Stream                          # substring match
 make test-core PROVIDER=bedrock                                        # all scenarios for one provider
-make test-core DEBUG=1 PROVIDER=gemini TESTCASE=TestResponsesStream    # attach Delve on :2345
+make test-core DEBUG=1 PROVIDER=gemini TESTCASE=TestResponsesStream    # attach Delve on 127.0.0.1:2345
 ```
 
 `PATTERN` and `TESTCASE` are mutually exclusive. Provider name must match a directory under `core/providers/` (e.g. `anthropic`, `openai`, `bedrock`, `vertex`, `azure`, `gemini`, `cohere`, `mistral`, `groq`, etc.).

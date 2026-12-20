@@ -144,7 +144,12 @@ test("a wiring runner resolves a relative --binary from the directory it was sta
   execFileSync("mkdir", ["-p", caller, bin]);
   writeFileSync(join(caller, "fake-bifrost"), readFileSync(FAKE));
   chmodSync(join(caller, "fake-bifrost"), 0o755);
-  writeFileSync(join(bin, "newman"), "#!/bin/sh\nexit 0\n");
+  // Like newman, the stub writes every report it is asked to export, so the runner's
+  // report step has a file to clean and publish.
+  writeFileSync(
+    join(bin, "newman"),
+    '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in --reporter-*-export) echo "{}" > "$2"; shift ;; esac; shift; done\nexit 0\n',
+  );
   chmodSync(join(bin, "newman"), 0o755);
   for (const runner of ["run-newman-routing-wiring-tests.sh", "run-newman-model-catalog-wiring-tests.sh"]) {
     const script = join(dirname(SCRIPT), "..", "individual", runner);

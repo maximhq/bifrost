@@ -187,4 +187,164 @@ test("a credential in the fragment is redacted when a query string is present", 
   assert.ok(out.url.includes("alt=sse"), "unrelated query parameters must survive");
 });
 
+// The public page renders a fixed set of fields. Anything else an item carries
+// (the run's environment or globals, which hold every credential the run used)
+// must not be copied into the published report.
+test("fields the viewer does not render are not published", () => {
+  const [out] = redactItemsForPublic([
+    {
+      ...item(),
+      environment: { values: [{ key: "openai_key", value: "plainvalue-env-0001" }] },
+      globals: { values: [{ key: "vk", value: "plainvalue-glob-0002" }] },
+      cursor: { ref: "plainvalue-cursor-0003" },
+    },
+  ]);
+  const serialized = JSON.stringify(out);
+  for (const leaked of ["plainvalue-env-0001", "plainvalue-glob-0002", "plainvalue-cursor-0003"]) {
+    assert.ok(!serialized.includes(leaked), `published report carries an unrendered field: ${leaked}`);
+  }
+  for (const field of ["environment", "globals", "cursor"]) {
+    assert.ok(!(field in out), `published item still has the "${field}" field`);
+  }
+});
+
+// Response headers such as Location carry signed URLs, and those are as live as
+// the request URL.
+test("a signed URL in a response header value is redacted", () => {
+  const signature = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const [out] = redactItemsForPublic([
+    {
+      idx: 0,
+      name: "x",
+      respHeaders: [
+        {
+          key: "Location",
+          value: `https://bucket.s3.amazonaws.com/o.bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${signature}`,
+        },
+        { key: "Link", value: `<https://gw.example/next?access_token=tok-link-77>; rel="next"` },
+      ],
+    },
+  ]);
+  const serialized = JSON.stringify(out.respHeaders);
+  assert.ok(!serialized.includes(signature), `Location header leaked a signature: ${serialized}`);
+  assert.ok(!serialized.includes("tok-link-77"), `Link header leaked a token: ${serialized}`);
+  assert.ok(serialized.includes("bucket.s3.amazonaws.com"), "the header host must stay legible");
+});
+
+// A credential-shaped value in a header whose name is not on the secret list is
+// still a credential.
+test("a credential-shaped value in an unlisted header is redacted", () => {
+  const [out] = redactItemsForPublic([
+    { idx: 0, name: "x", reqHeaders: [{ key: "x-provider-secret", value: SECRETS[0], disabled: false }] },
+  ]);
+  assert.ok(!JSON.stringify(out.reqHeaders).includes(SECRETS[0]), JSON.stringify(out.reqHeaders));
+  assert.strictEqual(out.reqHeaders[0].key, "x-provider-secret", "the header name must stay");
+});
+
+// Assertion names and error messages are built by test scripts and routinely
+// quote response bodies, which can echo a key.
+test("assertion names and errors are redacted", () => {
+  const [out] = redactItemsForPublic([
+    {
+      idx: 0,
+      name: "x",
+      assertions: [
+        { name: `status 200 for key ${SECRETS[0]}`, passed: false, error: `expected 200, body: ${SECRETS[1]}` },
+        { name: "rotated", passed: false, error: `got {"value":"${SECRETS[3]}"}` },
+      ],
+    },
+  ]);
+  const serialized = JSON.stringify(out.assertions);
+  for (const secret of [SECRETS[0], SECRETS[1], SECRETS[3]]) {
+    assert.ok(!serialized.includes(secret), `assertion text leaked ${secret.slice(0, 12)}...: ${serialized}`);
+  }
+  assert.strictEqual(out.assertions.length, 2, "every assertion stays listed");
+  assert.strictEqual(out.assertions[0].passed, false);
+});
+
+// A header whose name says it carries a credential is masked even when its value
+// has no known credential shape.
+test("an unlisted header named like a credential is masked", () => {
+  const [out] = redactItemsForPublic([
+    { idx: 0, name: "x", reqHeaders: [
+      { key: "X-Session-Token", value: "plain-opaque-0004", disabled: false },
+      { key: "X-Partner-Secret", value: "plain-opaque-0005", disabled: false },
+      { key: "Accept", value: "text/event-stream", disabled: false },
+    ] },
+  ]);
+  const serialized = JSON.stringify(out.reqHeaders);
+  assert.ok(!serialized.includes("plain-opaque-0004") && !serialized.includes("plain-opaque-0005"), serialized);
+  assert.strictEqual(out.reqHeaders[2].value, "text/event-stream", "an ordinary header keeps its value");
+});
+
+// A header not on the list of names known to be safe has its value masked, whatever
+// its wording or shape: a subscription key named "...-Key" with a hex value is a
+// credential no pattern recognises.
+test("an unknown header's value is masked", () => {
+  const [out] = redactItemsForPublic([
+    { idx: 0, name: "x", reqHeaders: [
+      { key: "Ocp-Apim-Subscription-Key", value: "0123456789abcdef0123456789abcdef", disabled: false },
+      { key: "X-Functions-Key", value: "opaque-function-key", disabled: false },
+      { key: "Content-Type", value: "application/json", disabled: false },
+    ], respHeaders: [
+      { key: "X-Custom-Thing", value: "something" },
+      { key: "x-ratelimit-remaining-requests", value: "99" },
+    ] },
+  ]);
+  assert.strictEqual(out.reqHeaders[0].value, REDACTED);
+  assert.strictEqual(out.reqHeaders[1].value, REDACTED);
+  assert.strictEqual(out.reqHeaders[2].value, "application/json");
+  assert.strictEqual(out.respHeaders[0].value, REDACTED);
+  assert.strictEqual(out.respHeaders[1].value, "99", "a rate-limit header stays legible");
+});
+
+// No name prefix is safe by itself: a header that only starts like a rate-limit
+// counter still has its value masked.
+test("a header named like a rate-limit counter but not one is masked", () => {
+  const [out] = redactItemsForPublic([
+    { idx: 0, name: "x", respHeaders: [
+      { key: "x-ratelimit-session-token", value: "opaque-ratelimit-0006" },
+      { key: "anthropic-ratelimit-custom", value: "opaque-ratelimit-0007" },
+      { key: "anthropic-ratelimit-requests-remaining", value: "49" },
+    ] },
+  ]);
+  assert.strictEqual(out.respHeaders[0].value, REDACTED);
+  assert.strictEqual(out.respHeaders[1].value, REDACTED);
+  assert.strictEqual(out.respHeaders[2].value, "49");
+});
+
+// Only the header fields the page renders are published.
+test("a header carries only its name, value and disabled flag", () => {
+  const [out] = redactItemsForPublic([
+    { idx: 0, name: "x", reqHeaders: [{ key: "Content-Type", value: "text/plain", disabled: false, system: true, description: "plainvalue-desc-0005" }] },
+  ]);
+  assert.deepStrictEqual(out.reqHeaders[0], { key: "Content-Type", value: "text/plain", disabled: false });
+});
+
+// Regression: every field the page renders still arrives, unchanged when it holds
+// no credential, and an ordinary header still shows its value.
+test("every rendered field survives for a credential-free item", () => {
+  const clean = {
+    idx: 3,
+    name: "openai/chat",
+    folder: "1. Basics / chat",
+    method: "POST",
+    url: "https://gw/v1/chat/completions?alt=sse",
+    reqHeaders: [{ key: "Content-Type", value: "application/json", disabled: false }],
+    reqBody: '{"model":"gpt-4o-mini"}',
+    respCode: 200,
+    respStatus: "OK",
+    respTimeMs: 12,
+    respHeaders: [
+      { key: "Content-Type", value: "application/json" },
+      { key: "Location", value: "https://docs.example.com/guide?page=2" },
+    ],
+    respBody: '{"ok":true}',
+    assertions: [{ name: "status is 200", passed: true, error: null }],
+    failed: false,
+  };
+  const [out] = redactItemsForPublic([clean]);
+  assert.deepStrictEqual(out, clean);
+});
+
 console.log(`\n${passed} passed`);

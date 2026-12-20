@@ -173,20 +173,31 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Every run goes through ../lib/newman-env.mjs exec, whatever environment file it
+# uses: the Bedrock credentials reach newman on stdin and then in a private
+# environment file, never as --env-var arguments any local user can read from the
+# process table, and each report newman exports is written into a private staging
+# directory, cleaned against the environment that run used, and published as a
+# fresh 0600 file in place of any older report. A report that cannot be cleaned is
+# not published and fails its run. Every other file the runs create is private too.
+NEWMAN_ENV_HELPER="$SCRIPT_DIR/../lib/newman-env.mjs"
+umask 077
+
 # Build and run Newman once.
 # Optional second arg: path to Postman env .json file (e.g. provider_config/bifrost-v1-openai.postman_environment.json).
 # When given, uses only that env file; otherwise uses default env and BIFROST_* overrides.
 run_newman() {
     local -a cmd=(newman run "$COLLECTION")
+    local -a pairs=()
     if [ -n "${2:-}" ] && [ -f "${2}" ]; then
         cmd+=(-e "${2}")
         # Pass Bedrock credentials from env when using bedrock provider
         if [[ "${1:-}" == "bedrock" ]]; then
-            [ -n "${BIFROST_BEDROCK_API_KEY:-}" ] && cmd+=(--env-var "bedrock_api_key=$BIFROST_BEDROCK_API_KEY")
-            [ -n "${BIFROST_BEDROCK_ACCESS_KEY:-}" ] && cmd+=(--env-var "bedrock_access_key=$BIFROST_BEDROCK_ACCESS_KEY")
-            [ -n "${BIFROST_BEDROCK_SECRET_KEY:-}" ] && cmd+=(--env-var "bedrock_secret_key=$BIFROST_BEDROCK_SECRET_KEY")
+            [ -n "${BIFROST_BEDROCK_API_KEY:-}" ] && pairs+=("secret:bedrock_api_key=$BIFROST_BEDROCK_API_KEY")
+            [ -n "${BIFROST_BEDROCK_ACCESS_KEY:-}" ] && pairs+=("secret:bedrock_access_key=$BIFROST_BEDROCK_ACCESS_KEY")
+            [ -n "${BIFROST_BEDROCK_SECRET_KEY:-}" ] && pairs+=("secret:bedrock_secret_key=$BIFROST_BEDROCK_SECRET_KEY")
+            [ -n "${BIFROST_BEDROCK_SESSION_TOKEN:-}" ] && pairs+=("secret:bedrock_session_token=$BIFROST_BEDROCK_SESSION_TOKEN")
             [ -n "${BIFROST_BEDROCK_REGION:-}" ] && cmd+=(--env-var "bedrock_region=$BIFROST_BEDROCK_REGION")
-            [ -n "${BIFROST_BEDROCK_SESSION_TOKEN:-}" ] && cmd+=(--env-var "bedrock_session_token=$BIFROST_BEDROCK_SESSION_TOKEN")
         fi
     else
         local base_url="${BIFROST_BASE_URL:-http://localhost:8080}"
@@ -217,7 +228,9 @@ run_newman() {
         cmd+=(--env-var "CI=1")
     fi
 
-    "${cmd[@]}"
+    local rc=0
+    printf '%s\0' "${pairs[@]}" | node "$NEWMAN_ENV_HELPER" exec -- "${cmd[@]}" || rc=$?
+    return "$rc"
 }
 
 # Post-process log file to pretty-print JSON blocks using jq

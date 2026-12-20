@@ -1637,5 +1637,75 @@ if (streamIdleFixtureURL) {
   }
 }
 
+// A virtual key create or rotate answers with the new key value in its body, and an
+// assertion message that quotes the body puts that value into newman's console
+// output and JSON report. Those requests report status and error code instead;
+// requests whose answers carry no key keep quoting the body.
+{
+  const rotation = JSON.parse(
+    readFileSync(join(here, "bifrost-v1-vk-rotation-cooldown.postman_collection.json"), "utf8"),
+  );
+  const requests = [];
+  (function walk(items, trail) {
+    for (const item of items) {
+      if (item.item) {
+        walk(item.item, [...trail, item.name]);
+        continue;
+      }
+      const url = item.request?.url;
+      const raw = typeof url === "string" ? url : url?.raw || "";
+      const exec = (item.event || [])
+        .filter((e) => e.listen === "test")
+        .flatMap((e) => e.script?.exec || []);
+      requests.push({ name: [...trail, item.name].join(" / "), method: item.request?.method, raw, exec });
+    }
+  })(rotation.item, []);
+  const issuesKey = (r) =>
+    r.method === "POST" && /\/api\/governance\/virtual-keys(\/[^/]+)?\/rotate$|\/api\/governance\/virtual-keys$/.test(r.raw);
+  const keyed = requests.filter(issuesKey);
+
+  test("vk rotation collection: requests that issue a key are found", () => {
+    assert.ok(keyed.length >= 10, `only ${keyed.length} create or rotate requests found`);
+  });
+  for (const r of keyed) {
+    test(`vk rotation collection: "${r.name}" never prints the response body`, () => {
+      const lines = r.exec.filter((l) => l.includes("pm.response.text()"));
+      assert.deepStrictEqual(lines.map((l) => l.trim()), [], "an assertion message quotes a body that can hold a key");
+    });
+  }
+  // A failed Chai assertion prints the values it compared, so a key value is never
+  // the subject of one: the comparison is made first and a boolean is asserted with
+  // a fixed message.
+  // keySubjects returns every pm.expect call in a script that takes a key value as
+  // its subject, with or without an assertion message, on one line or across lines.
+  const keySubjects = (script) =>
+    [...script.matchAll(/pm\.expect\(\s*(?:[A-Za-z_$][\w$]*\.)*(?:value|[A-Za-z_$]*Value)\s*[,)]/g)].map((m) =>
+      m[0].replace(/\s+/g, " "),
+    );
+  test("vk rotation collection: the key subject check sees messages and line breaks", () => {
+    const probes = [
+      'pm.expect(vk.value).to.not.equal(previousValue);',
+      'pm.expect(vk.value, "rotated key").not.equal(previousValue);',
+      "pm.expect(\n  vk.value\n).to.be.a('string');",
+      "pm.expect(newValue,\n  'rotated').to.not.equal(oldValue);",
+    ];
+    assert.deepStrictEqual(probes.filter((p) => keySubjects(p).length !== 1), []);
+    // A boolean computed from the values stays a valid subject.
+    assert.deepStrictEqual(keySubjects('pm.expect(vk.value !== previousValue, "key rotated").to.equal(true);'), []);
+    assert.deepStrictEqual(keySubjects("pm.expect(rotated).to.equal(true);"), []);
+  });
+  test("vk rotation collection: no assertion takes a key value as its subject", () => {
+    const offending = requests.flatMap((r) => keySubjects(r.exec.join("\n")).map((m) => `${r.name}: ${m}`));
+    assert.deepStrictEqual(offending, []);
+  });
+
+  // Regression: requests that cannot answer with a key still quote the body on failure.
+  test("vk rotation collection: requests without a key in their answer still quote the body", () => {
+    const others = requests.filter((r) => !issuesKey(r) && r.method !== "DELETE");
+    const silent = others.filter((r) => !r.exec.some((l) => l.includes("pm.response.text()")));
+    assert.deepStrictEqual(silent.map((r) => r.name), []);
+  });
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

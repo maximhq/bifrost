@@ -214,9 +214,13 @@ elif ! curl -fsS --noproxy '*' --max-time 5 "$BASE_URL/health" > /dev/null; then
     exit 1
 fi
 
+# Credentials reach newman through ../lib/newman-env.mjs exec, which reads them on
+# stdin and hands them over in a private environment file (merged over any -e
+# file), never on a command line any local user can read, and cleans every report
+# newman exports before publishing it 0600.
+private_pairs=("secret:setupToken=$SETUP_TOKEN")
 cmd=(newman run "$COLLECTION"
     --env-var "baseUrl=$BASE_URL"
-    --env-var "setupToken=$SETUP_TOKEN"
     -r "$REPORTERS")
 [ -n "$FOLDER" ] && cmd+=(--folder "$FOLDER")
 [[ "$REPORTERS" == *"html"* ]] && cmd+=(--reporter-html-export "${REPORT_DIR}/report.html")
@@ -225,7 +229,7 @@ cmd=(newman run "$COLLECTION"
 [ -n "$BAIL" ] && cmd+=("$BAIL")
 
 set +e
-"${cmd[@]}"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
 EXIT_CODE=$?
 set -e
 

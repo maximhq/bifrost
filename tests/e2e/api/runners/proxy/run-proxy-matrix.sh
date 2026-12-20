@@ -79,12 +79,18 @@ fi
 source "$REPO_ROOT/.github/workflows/scripts/harness-gateway.sh"
 # shellcheck source=./proxy-lib.sh
 source "$SCRIPT_DIR/proxy-lib.sh"
+# The management API values are written into curl config lines, which cannot
+# carry a line break.
+curl_config_single_line BIFROST_SETUP_TOKEN "${BIFROST_SETUP_TOKEN:-}" || exit 1
+curl_config_single_line PROXY_E2E_ADMIN_AUTH "${PROXY_E2E_ADMIN_AUTH:-}" || exit 1
 
 # One flag per installed rule, each set right after its insert, so a failed second
 # insert (set -e) still leaves the first one for cleanup to remove.
 STRICT_RULE_V4_ADDED=0
 STRICT_RULE_V6_ADDED=0
 RELAY_FIXTURE_PID=""
+# The egress check's proxy credential file, removed on every exit once set.
+EGRESS_CURLRC=""
 cleanup() {
   local exit_code=$?
   harness_stop_gateway
@@ -97,6 +103,9 @@ cleanup() {
   fi
   if [ "$STRICT_RULE_V6_ADDED" = "1" ]; then
     sudo ip6tables -D OUTPUT -m owner --gid-owner "$EGRESS_GROUP" ! -o lo -j REJECT 2>/dev/null || true
+  fi
+  if [ -n "$EGRESS_CURLRC" ]; then
+    rm -f "$EGRESS_CURLRC"
   fi
   exit "$exit_code"
 }
@@ -155,10 +164,15 @@ if [ "${PROXY_E2E_STRICT_EGRESS:-0}" = "1" ]; then
     echo "❌ strict egress is not in force: a direct call from $EGRESS_GROUP succeeded" >&2
     exit 1
   fi
-  if ! sg "$EGRESS_GROUP" -c "curl -s -o /dev/null --noproxy \"\" --max-time 10 -x http://$PROXY_USER:$PROXY_PASS@127.0.0.1:$PROXY_HTTP_PORT https://api.openai.com/v1/models"; then
+  # The proxy credentials reach curl in a private config file, not in sg's command string.
+  EGRESS_CURLRC="$PROXY_DIR/egress-check.curlrc"
+  ( umask 077; proxy_curl_auth > "$EGRESS_CURLRC" )
+  if ! sg "$EGRESS_GROUP" -c "curl -s -o /dev/null --noproxy \"\" --max-time 10 -K $(printf '%q' "$EGRESS_CURLRC") -x http://127.0.0.1:$PROXY_HTTP_PORT https://api.openai.com/v1/models"; then
+    rm -f "$EGRESS_CURLRC"
     echo "❌ strict egress blocks the proxy path too" >&2
     exit 1
   fi
+  rm -f "$EGRESS_CURLRC"
   echo "✅ Direct egress refused, proxied egress allowed"
   export HARNESS_GATEWAY_GROUP="$EGRESS_GROUP"
 fi
@@ -192,9 +206,9 @@ seed_cell() {
       gateway_env="$gateway_env HTTPS_PROXY=$INFRA_PROXY HTTP_PROXY=$INFRA_PROXY"
       ;;
     provider)
-      jq --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
-        --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" --arg pass "$PROXY_PASS" --arg ca "$ca" \
-        '.providers |= map_values(.proxy_config = ({type: $type, url: $url, username: $user, password: $pass} + (if $ca != "" then {ca_cert_pem: $ca} else {} end)))' \
+      PROXY_JQ_PASS="$PROXY_PASS" jq --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
+        --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" --arg ca "$ca" \
+        '.providers |= map_values(.proxy_config = ({type: $type, url: $url, username: $user, password: $ENV.PROXY_JQ_PASS} + (if $ca != "" then {ca_cert_pem: $ca} else {} end)))' \
         "$config" > "$config.tmp"
       gateway_env="$gateway_env HTTPS_PROXY=$INFRA_PROXY HTTP_PROXY=$INFRA_PROXY"
       ;;
@@ -213,14 +227,14 @@ seed_cell() {
   local relay_proxy='del(.proxy_config)'
   case "$mode" in
     provider)
-      relay_proxy='.proxy_config = ({type: $type, url: $url, username: $user, password: $pass} + (if $ca != "" then {ca_cert_pem: $ca} else {} end))'
+      relay_proxy='.proxy_config = ({type: $type, url: $url, username: $user, password: $ENV.PROXY_JQ_PASS} + (if $ca != "" then {ca_cert_pem: $ca} else {} end))'
       ;;
     env)
       relay_proxy='.proxy_config = ({type: "environment"} + (if $ca != "" then {ca_cert_pem: $ca} else {} end))'
       ;;
   esac
-  jq --arg host "${RELAY_UPSTREAM_IP:-127.0.0.1}" --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
-    --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" --arg pass "$PROXY_PASS" --arg ca "$ca" \
+  PROXY_JQ_PASS="$PROXY_PASS" jq --arg host "${RELAY_UPSTREAM_IP:-127.0.0.1}" --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
+    --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" --arg ca "$ca" \
     "if .relays then .relays |= map((.base_url |= sub(\"^http://127\\\\.0\\\\.0\\\\.1:\"; \"http://\\(\$host):\")) | $relay_proxy) else . end" \
     "$config" > "$config.tmp"
   mv "$config.tmp" "$config"
@@ -229,10 +243,19 @@ seed_cell() {
 
 # api_curl calls the management API. The python profile sets setup_token and has no admin
 # account, so SetupLockMiddleware refuses any /api call that does not carry the token.
+# The headers reach curl as config on a pipe (-K), never on its command line.
 api_curl() {
-  local auth=(-H "X-Bifrost-Setup-Token: ${BIFROST_SETUP_TOKEN:-bifrost-e2e-setup-token}")
-  [ -n "${PROXY_E2E_ADMIN_AUTH:-}" ] && auth+=(-H "Authorization: $PROXY_E2E_ADMIN_AUTH")
-  curl -fsS --max-time 30 "${auth[@]}" "$@"
+  curl -fsS --max-time 30 -K <(api_curl_headers) "$@"
+}
+
+# api_curl_headers prints the management API headers as curl config lines, each
+# value escaped so curl sends it exactly.
+api_curl_headers() {
+  local token="${BIFROST_SETUP_TOKEN:-bifrost-e2e-setup-token}"
+  printf 'header = "X-Bifrost-Setup-Token: %s"\n' "$(curl_config_quote "$token")"
+  if [ -n "${PROXY_E2E_ADMIN_AUTH:-}" ]; then
+    printf 'header = "Authorization: %s"\n' "$(curl_config_quote "$PROXY_E2E_ADMIN_AUTH")"
+  fi
 }
 
 # enable_global_proxy <kind> turns the global proxy on for Inference and API traffic.
@@ -243,14 +266,15 @@ enable_global_proxy() {
   [ "$kind" = "https" ] && ca="$(cat "$PROXY_DIR/ca.pem")"
   # run_cell calls this inside "if !", where errexit is off: check every step.
   local payload
-  if ! payload="$(jq -n --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
-    --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" --arg pass "$PROXY_PASS" \
+  # The password reaches jq in its environment and the body reaches curl on stdin.
+  if ! payload="$(PROXY_JQ_PASS="$PROXY_PASS" jq -n --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
+    --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" \
     --arg no_proxy "$NO_PROXY_LIST" --arg ca "$ca" \
-    '{enabled: true, type: $type, url: $url, username: $user, password: $pass, no_proxy: $no_proxy, timeout: 30, skip_tls_verify: false, ca_cert_pem: $ca, enable_for_scim: false, enable_for_inference: true, enable_for_api: true}')"; then
+    '{enabled: true, type: $type, url: $url, username: $user, password: $ENV.PROXY_JQ_PASS, no_proxy: $no_proxy, timeout: 30, skip_tls_verify: false, ca_cert_pem: $ca, enable_for_scim: false, enable_for_inference: true, enable_for_api: true}')"; then
     echo "❌ could not build the global proxy payload" >&2
     return 1
   fi
-  if ! api_curl -X PUT -H "Content-Type: application/json" --data "$payload" "$BASE_URL/api/proxy-config" >/dev/null; then
+  if ! api_curl -X PUT -H "Content-Type: application/json" --data @- "$BASE_URL/api/proxy-config" <<<"$payload" >/dev/null; then
     echo "❌ PUT /api/proxy-config failed" >&2
     return 1
   fi

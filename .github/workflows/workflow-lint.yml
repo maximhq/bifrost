@@ -43,6 +43,16 @@ on:
       - "docs/deployment-guides/platforms/eks.mdx"
       - "docs/deployment-guides/platforms/gke.mdx"
       - "docs/deployment-guides/platforms/aks.mdx"
+      - "Makefile"
+      - "tests/docker-compose.yml"
+      - "framework/docker-compose.yml"
+      - "tests/e2e/features/mcp-registry/mcp-registry.data.ts"
+      - "core/internal/llmtests/transcription.go"
+      - "core/internal/llmtests/transcription_stream.go"
+      - "core/internal/llmtests/audio_validation.go"
+      - "core/internal/llmtests/speech_synthesis.go"
+      - "tests/e2e/api/runners/**"
+      - "tests/e2e/api/README.md"
 
 permissions:
   contents: read
@@ -109,6 +119,19 @@ jobs:
 
       - name: Check vLLM RunPod setup and teardown
         run: ./.github/workflows/scripts/setup-vllm-runpod.test.sh
+
+      - name: Check the local developer tooling (Makefile, compose files, e2e fixtures)
+        run: bash ./.github/workflows/scripts/dev-tooling-hygiene.test.sh
+
+      # The runner library's own tests: the newman environment file and report
+      # clean-up, the raw-override check and the public report redaction. They need
+      # no network and no install.
+      - name: Check the harness runner library
+        run: |
+          set -e
+          for t in newman-env raw-override-config redact-report; do
+            node "tests/e2e/api/runners/lib/${t}.test.mjs"
+          done
 
       - name: Check Docker Compose installer
         run: bash ./.github/workflows/scripts/install-docker-compose.test.sh

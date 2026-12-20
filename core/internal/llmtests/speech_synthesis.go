@@ -3,10 +3,7 @@ package llmtests
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -31,7 +28,6 @@ func RunSpeechSynthesisTest(t *testing.T, client *bifrost.Bifrost, ctx context.C
 			voiceType      string
 			format         string
 			expectMinBytes int
-			saveForSST     bool // Whether to save this audio for SST round-trip testing
 		}{
 			{
 				name:           "BasicText_Primary_MP3",
@@ -39,7 +35,6 @@ func RunSpeechSynthesisTest(t *testing.T, client *bifrost.Bifrost, ctx context.C
 				voiceType:      "primary",
 				format:         GetProviderDefaultFormat(testConfig.Provider),
 				expectMinBytes: 1000,
-				saveForSST:     true,
 			},
 			{
 				name:           "MediumText_Secondary_MP3",
@@ -47,7 +42,6 @@ func RunSpeechSynthesisTest(t *testing.T, client *bifrost.Bifrost, ctx context.C
 				voiceType:      "secondary",
 				format:         GetProviderDefaultFormat(testConfig.Provider),
 				expectMinBytes: 2000,
-				saveForSST:     true,
 			},
 			{
 				name:           "TechnicalText_Tertiary_MP3",
@@ -55,7 +49,6 @@ func RunSpeechSynthesisTest(t *testing.T, client *bifrost.Bifrost, ctx context.C
 				voiceType:      "tertiary",
 				format:         GetProviderDefaultFormat(testConfig.Provider),
 				expectMinBytes: 500,
-				saveForSST:     true,
 			},
 		}
 
@@ -122,22 +115,6 @@ func RunSpeechSynthesisTest(t *testing.T, client *bifrost.Bifrost, ctx context.C
 
 				// Additional speech-specific validations (complementary to main validation)
 				validateSpeechSynthesisSpecific(t, speechResponse, tc.expectMinBytes, testConfig.SpeechSynthesisModel)
-
-				// Save audio file for SST round-trip testing if requested
-				if tc.saveForSST {
-					tempDir := os.TempDir()
-					audioFileName := filepath.Join(tempDir, "tts_"+tc.name+"."+tc.format)
-
-					err := os.WriteFile(audioFileName, speechResponse.Audio, 0644)
-					require.NoError(t, err, "Failed to save audio file for SST testing")
-
-					// Register cleanup to remove temp file
-					t.Cleanup(func() {
-						os.Remove(audioFileName)
-					})
-
-					t.Logf("💾 Audio saved for SST testing: %s (text: '%s')", audioFileName, tc.text)
-				}
 
 				t.Logf("✅ Speech synthesis successful: %d bytes of %s audio generated for voice '%s'",
 					len(speechResponse.Audio), tc.format, voice)
