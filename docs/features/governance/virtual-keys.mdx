@@ -136,7 +136,7 @@ curl -X POST http://localhost:8080/api/governance/virtual-keys \
 > **Note**: 
 > - `team_id` and `customer_id` are mutually exclusive - a VK can only belong to one team OR one customer, not both.
 > - `key_ids` belongs inside each `provider_configs` entry and restricts that provider to the listed API key IDs. Use `["*"]` to allow all keys for that provider. An empty array `[]` or an omitted field denies all keys.
-> - `budgets` is always an array, both at the Virtual Key level and inside a provider config. The old singular `budget` and `budget_id` request fields are ignored. See the [v1.5.0 migration guide](/migration-guides/v1.5.0#breaking-change-6-virtual-key-budget-changed-to-multi-budget-budgets) for the before-and-after shapes.
+> - `budgets` is always an array, both at the Virtual Key level and inside a provider config. The old singular `budget` request field is rejected with a `400` that points at `budgets`, on virtual keys, on their `provider_configs` entries and on teams. The old `budget_id` request field is ignored. See the [v1.5.0 migration guide](/migration-guides/v1.5.0#breaking-change-6-virtual-key-budget-changed-to-multi-budget-budgets) for the before-and-after shapes.
 
 **Update Virtual Key:**
 ```bash

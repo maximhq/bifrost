@@ -426,9 +426,8 @@ func NewGovernanceHandler(manager GovernanceManager, configStore configstore.Con
 	}, nil
 }
 
-// errBudgetRemoved refuses the singular budget field that virtual keys, their provider configs and
-// teams no longer take. The decoder ignores unknown fields, so without this check the request returned
-// 200 with no budget saved.
+// errBudgetRemoved is the 400 for the singular "budget" field that virtual keys, their provider configs
+// and teams no longer take; the replacement is "budgets", an array.
 var errBudgetRemoved = errors.New("the 'budget' field is no longer supported; use 'budgets' (an array)")
 
 // removedBudgetField records whether a request named the removed budget field. encoding/json calls
@@ -436,11 +435,46 @@ var errBudgetRemoved = errors.New("the 'budget' field is no longer supported; us
 // explicit null names nothing, like omitting the field.
 type removedBudgetField struct{ sent bool }
 
+// UnmarshalJSON marks the field as sent unless the value is a JSON null.
 func (f *removedBudgetField) UnmarshalJSON(b []byte) error {
 	if !bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
 		f.sent = true
 	}
 	return nil
+}
+
+// removedProviderConfigBudget records whether any provider_configs entry named the removed budget field.
+// UnmarshalJSON runs once per occurrence of the provider_configs key, null included, so a later
+// "provider_configs": null cannot discard an earlier entry that carried the field.
+type removedProviderConfigBudget struct{ sent bool }
+
+// UnmarshalJSON marks the request as sent when any entry in the array has a non-null "budget".
+func (p *removedProviderConfigBudget) UnmarshalJSON(b []byte) error {
+	var entries []struct {
+		Budget removedBudgetField `json:"budget"`
+	}
+	// A malformed array is reported by the main decode of the request, not here.
+	if err := json.Unmarshal(b, &entries); err != nil {
+		return nil
+	}
+	for i := range entries {
+		if entries[i].Budget.sent {
+			p.sent = true
+		}
+	}
+	return nil
+}
+
+// namesRemovedProviderConfigBudget reports whether the body carries the removed "budget" field inside any
+// provider_configs entry, including entries of a provider_configs key that a later duplicate overrides.
+func namesRemovedProviderConfigBudget(body []byte) bool {
+	var probe struct {
+		ProviderConfigs removedProviderConfigBudget `json:"provider_configs"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return false
+	}
+	return probe.ProviderConfigs.sent
 }
 
 // CreateVirtualKeyRequest represents the request body for creating a virtual key
@@ -452,7 +486,6 @@ type CreateVirtualKeyRequest struct {
 		Weight            *float64                `json:"weight,omitempty"`
 		AllowedModels     schemas.WhiteList       `json:"allowed_models,omitempty"`     // ["*"] allows all models; empty denies all
 		BlacklistedModels schemas.BlackList       `json:"blacklisted_models,omitempty"` // ["*"] blocks all models; empty blocks none
-		Budget            removedBudgetField      `json:"budget"`                       // Removed: only read to refuse it, see errBudgetRemoved
 		Budgets           []CreateBudgetRequest   `json:"budgets,omitempty"`            // Multi-budget for provider config
 		RateLimit         *CreateRateLimitRequest `json:"rate_limit,omitempty"`         // Provider-level rate limit
 		ModelBudgets      []vkModelBudgetRequest  `json:"model_budgets,omitempty"`      // Per-model budgets/rate-limits under this provider
@@ -530,7 +563,6 @@ type UpdateVirtualKeyRequest struct {
 		Weight            *float64                     `json:"weight,omitempty"`
 		AllowedModels     schemas.WhiteList            `json:"allowed_models,omitempty"`     // ["*"] allows all models; empty denies all
 		BlacklistedModels schemas.BlackList            `json:"blacklisted_models,omitempty"` // ["*"] blocks all models; empty blocks none
-		Budget            removedBudgetField           `json:"budget"`                       // Removed: only read to refuse it, see errBudgetRemoved
 		Budgets           []CreateBudgetRequest        `json:"budgets,omitempty"`            // Multi-budget for provider config
 		RateLimit         *UpdateRateLimitRequest      `json:"rate_limit,omitempty"`         // Provider-level rate limit
 		ModelBudgets      []vkModelBudgetUpdateRequest `json:"model_budgets,omitempty"`      // Per-model budgets/rate-limits under this provider (full desired set when provider_configs is supplied)
@@ -2448,11 +2480,9 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
-	for i := range req.ProviderConfigs {
-		if req.ProviderConfigs[i].Budget.sent {
-			SendError(ctx, 400, errBudgetRemoved.Error())
-			return
-		}
+	if namesRemovedProviderConfigBudget(ctx.PostBody()) {
+		SendError(ctx, 400, errBudgetRemoved.Error())
+		return
 	}
 	// Validate required fields
 	if req.Name == "" {
@@ -2946,11 +2976,9 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
-	for i := range req.ProviderConfigs {
-		if req.ProviderConfigs[i].Budget.sent {
-			SendError(ctx, 400, errBudgetRemoved.Error())
-			return
-		}
+	if namesRemovedProviderConfigBudget(ctx.PostBody()) {
+		SendError(ctx, 400, errBudgetRemoved.Error())
+		return
 	}
 	// A key belongs to at most one of a team, a customer or a business unit. Checked before anything
 	// is read or written; applyVirtualKeyOwnershipUpdate enforces the same rule where it applies it.

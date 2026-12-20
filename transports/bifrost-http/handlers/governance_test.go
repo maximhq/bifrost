@@ -834,7 +834,7 @@ func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
 }
 
 // TestVirtualKeyRefusesRemovedSingularBudget pins that the removed singular "budget" is a 400 on create
-// and update, not a 200 that drops it (#5673), while "budgets" and an explicit null keep working.
+// and update, while "budgets" and an explicit null keep working.
 func TestVirtualKeyRefusesRemovedSingularBudget(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
@@ -877,7 +877,8 @@ func TestVirtualKeyRefusesRemovedSingularBudget(t *testing.T) {
 
 // TestRemovedSingularBudgetRefusedOnEveryRequestShape pins that the removed "budget" is refused wherever a
 // request struct would otherwise drop it: a duplicate key whose last value is null, provider_configs entries
-// on VK create and update, and team create and update (#5673).
+// (also under a duplicate provider_configs key that ends null) on VK create and update, and team create
+// and update.
 func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
@@ -921,6 +922,17 @@ func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 			handler.updateVirtualKey(c)
 			return c
 		}},
+		{"vk create provider_configs budget, duplicate provider_configs null", `{"name":"vk-pc-dup","provider_configs":[{"provider":"openai","budget":` + budget + `}],"provider_configs":null}`, func(b string) *fasthttp.RequestCtx {
+			c := newTestRequestCtx(b)
+			handler.createVirtualKey(c)
+			return c
+		}},
+		{"vk update provider_configs budget, duplicate provider_configs null", `{"provider_configs":[{"provider":"openai","budget":` + budget + `}],"provider_configs":null}`, func(b string) *fasthttp.RequestCtx {
+			c := newTestRequestCtx(b)
+			c.SetUserValue("vk_id", seeded.VirtualKey.ID)
+			handler.updateVirtualKey(c)
+			return c
+		}},
 		{"team create budget", `{"name":"team-singular","budget":` + budget + `}`, func(b string) *fasthttp.RequestCtx {
 			c := newTestRequestCtx(b)
 			handler.createTeam(c)
@@ -959,6 +971,27 @@ func TestRemovedBudgetFieldDecode(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal([]byte(body), &req), body)
 		assert.Equal(t, want, req.Budget.sent, body)
+	}
+}
+
+// TestNamesRemovedProviderConfigBudget pins that only a non-null budget inside a provider_configs entry
+// counts, wherever the key sits among duplicates.
+func TestNamesRemovedProviderConfigBudget(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{}`:                        false,
+		`{"provider_configs":null}`: false,
+		`{"provider_configs":[]}`:   false,
+		`{"provider_configs":[{"provider":"openai"}]}`:                              false,
+		`{"provider_configs":[{"provider":"openai","budget":null}]}`:                false,
+		`{"provider_configs":[{"provider":"openai","budgets":[{"max_limit":1}]}]}`:  false,
+		`{"provider_configs":[{"provider":"openai","budget":{"max_limit":1}}]}`:     true,
+		`{"provider_configs":[{"budget":{}}],"provider_configs":null}`:              true,
+		`{"provider_configs":[{"budget":{}}],"provider_configs":[{"budget":null}]}`: true,
+		`{"provider_configs":[{"budget":null},{"budget":0}]}`:                       true,
+		`{"provider_configs":"not an array"}`:                                       false,
+		`not json`:                                                                  false,
+	} {
+		assert.Equal(t, want, namesRemovedProviderConfigBudget([]byte(body)), body)
 	}
 }
 

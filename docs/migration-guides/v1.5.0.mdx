@@ -947,7 +947,7 @@ The HTTP gateway no longer extracts provider keys from `Authorization` / `x-api-
 
 **Virtual Key response missing `budgets` field**
 
-If you are creating Virtual Keys via the API using the old singular `budget` field, it will be ignored. Use the new `budgets` array format instead. If the VK was migrated from v1.4.x, the automatic migration should have converted the existing budget. Check that the migration ran successfully on startup.
+If you are creating or updating Virtual Keys (or Teams) via the API with the old singular `budget` field, including inside a Virtual Key's `provider_configs` entries, the request is rejected with a `400` that points at `budgets`. Use the new `budgets` array format instead. If the VK was migrated from v1.4.x, the automatic migration should have converted the existing budget. Check that the migration ran successfully on startup.
 
 **Go SDK build error: `undefined: schemas.BifrostContextKeyDirectKey`**
 

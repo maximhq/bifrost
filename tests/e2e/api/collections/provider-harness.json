@@ -394574,6 +394574,138 @@
           }
         },
         {
+          "name": "openai team create: a control team for the update case - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('teamLegacyBudgetUpdateName', 'harness-team-legacy-budget-update-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: control team created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var team = {};",
+                  "try { team = pm.response.json().team || {}; } catch (e) { team = {}; }",
+                  "if (team.id) { pm.collectionVariables.set('teamLegacyBudgetUpdateId', team.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{teamLegacyBudgetUpdateName}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai team update: the removed singular budget is refused, not dropped - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('teamLegacyBudgetUpdateId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: team update with the removed singular budget is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams/{{teamLegacyBudgetUpdateId}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"budget\":{\"max_limit\":0.001,\"reset_duration\":\"1M\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "openai team cleanup: delete the control team - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('teamLegacyBudgetUpdateId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: control team deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('teamLegacyBudgetUpdateId');",
+                  "  pm.collectionVariables.unset('teamLegacyBudgetUpdateName');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams/{{teamLegacyBudgetUpdateId}}"
+          }
+        },
+        {
           "name": "openai virtual key create: budgets, the array, is still saved - vk-legacy-budget - #5673",
           "event": [
             {
@@ -394586,7 +394718,7 @@
                   "  pm.collectionVariables.unset('vkLegacyBudgetId');",
                   "  pm.collectionVariables.set('vkLegacyBudgetName', 'harness-vk-legacy-budget-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
                   "}",
-                  "// A key a previous run failed to delete is retained; delete it before this run replaces it.",
+                  "// A key this run failed to delete stays in a collection variable (not kept across Newman processes); delete it before it is replaced.",
                   "var staleVkId = pm.collectionVariables.get('vkLegacyBudgetId');",
                   "if (!staleVkId) {",
                   "  startFresh();",
@@ -394787,7 +394919,8 @@
                   "pm.test('vk-legacy-budget: the stray provider-config key is deleted', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
-                  "pm.collectionVariables.unset('vkLegacyBudgetPcStrayId');"
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('vkLegacyBudgetPcStrayId'); }"
                 ]
               }
             }
@@ -394819,7 +394952,8 @@
                   "pm.test('vk-legacy-budget: the stray duplicate-key key is deleted', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
-                  "pm.collectionVariables.unset('vkLegacyBudgetDupStrayId');"
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('vkLegacyBudgetDupStrayId'); }"
                 ]
               }
             }
@@ -394851,7 +394985,8 @@
                   "pm.test('vk-legacy-budget: the stray team is deleted', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
-                  "pm.collectionVariables.unset('teamLegacyBudgetStrayId');"
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('teamLegacyBudgetStrayId'); }"
                 ]
               }
             }
