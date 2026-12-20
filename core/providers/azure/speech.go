@@ -472,7 +472,22 @@ func (provider *AzureProvider) prepareSpeechSynthesisRequest(ctx *schemas.Bifros
 	if !ok && !isAzureSSML(request.Input.Input) {
 		voice = *request.Params.VoiceConfig.Voice
 	} else {
-		_, voice = azureSSMLLanguageAndVoice(string(body))
+		var mixed bool
+		var readErr error
+		_, voice, mixed, readErr = azureSSMLLanguageAndVoice(string(body))
+		// The price follows the voices read from the document, so a document that could not be
+		// read to its end, or in which no voice was read, cannot be priced and is refused.
+		if readErr != nil {
+			return nil, nil, providerUtils.NewBifrostBadRequestError("the SSML document could not be read: send well-formed UTF-8 SSML")
+		}
+		if voice == "" {
+			return nil, nil, providerUtils.NewBifrostBadRequestError("the SSML document names no voice: every document needs a <voice name=\"...\"> element")
+		}
+		// Azure bills every character of the document under the first voice's model, so a document
+		// whose voices are billed under different models cannot be priced and is refused.
+		if mixed {
+			return nil, nil, providerUtils.NewBifrostBadRequestError("the SSML document mixes voices billed under different models (for example a standard and an HD voice); send one request per model")
+		}
 	}
 	responseFormat := ""
 	if request.Params != nil {
@@ -818,7 +833,7 @@ func (r *AzureSpeechSynthesisRequest) ToBifrostSpeechRequest() *schemas.BifrostS
 		Input:  &schemas.SpeechInput{Input: r.SSML},
 		Params: &schemas.SpeechParameters{ResponseFormat: r.OutputFormat},
 	}
-	language, voice := azureSSMLLanguageAndVoice(r.SSML)
+	language, voice, _, _ := azureSSMLLanguageAndVoice(r.SSML)
 	if voice != "" {
 		request.Params.VoiceConfig = &schemas.SpeechVoiceInput{Voice: new(voice)}
 		if _, suffix, ok := strings.Cut(voice, ":"); ok && suffix != "" {
@@ -831,14 +846,22 @@ func (r *AzureSpeechSynthesisRequest) ToBifrostSpeechRequest() *schemas.BifrostS
 	return request
 }
 
-// azureSSMLLanguageAndVoice reads the xml:lang of <speak> and the name of the first <voice>.
-func azureSSMLLanguageAndVoice(ssml string) (string, string) {
+// azureSSMLLanguageAndVoice reads the xml:lang of <speak> and the name of the first <voice>, and
+// reports whether any other <voice> is billed under a different model than the first (see
+// azureVoiceBillingModel). It reads the whole document: O(len(ssml)). readErr is the decoder's
+// error when it stopped before the end of the document (a construct it rejects, or an encoding
+// declaration other than UTF-8, which it cannot decode), so what was read covers only part of
+// the document; it is nil when the document was read to its end.
+func azureSSMLLanguageAndVoice(ssml string) (language, voice string, mixedModels bool, readErr error) {
 	decoder := xml.NewDecoder(strings.NewReader(ssml))
-	language := ""
+	firstModel := ""
 	for {
 		token, err := decoder.Token()
+		if err == io.EOF {
+			return language, voice, mixedModels, nil
+		}
 		if err != nil {
-			return language, ""
+			return language, voice, mixedModels, err
 		}
 		start, ok := token.(xml.StartElement)
 		if !ok {
@@ -849,10 +872,23 @@ func azureSSMLLanguageAndVoice(ssml string) (string, string) {
 			case start.Name.Local == "speak" && attr.Name.Local == "lang":
 				language = attr.Value
 			case start.Name.Local == "voice" && attr.Name.Local == "name":
-				return language, attr.Value
+				if voice == "" {
+					voice, firstModel = attr.Value, azureVoiceBillingModel(attr.Value)
+				} else if azureVoiceBillingModel(attr.Value) != firstModel {
+					mixedModels = true
+				}
 			}
 		}
 	}
+}
+
+// azureVoiceBillingModel is the model a voice's characters are billed under: the suffix after ":"
+// ("en-US-Ava:DragonHDLatestNeural" is DragonHDLatestNeural), else the standard neural model.
+func azureVoiceBillingModel(voice string) string {
+	if _, suffix, ok := strings.Cut(voice, ":"); ok && suffix != "" {
+		return suffix
+	}
+	return azureSpeechNeuralModel
 }
 
 // AzureSpeechContentType returns the Content-Type Azure sends for a text to speech output format.

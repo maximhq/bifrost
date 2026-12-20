@@ -100,6 +100,12 @@ SpeechUsage:
       type: integer
     total_tokens:
       type: integer
+    audio_seconds:
+      type: integer
+      description: Generated audio duration in whole seconds (rounded), for models billed per second such as ElevenLabs sound effects.
+    audio_seconds_exact:
+      type: number
+      description: The same duration unrounded, present when the provider reports a fractional length. Per-second pricing uses it when present.
 
 SpeechAlignment:
   type: object

@@ -319,3 +319,116 @@ func BenchmarkConverseStructuredOutput(b *testing.B) {
 		})
 	}
 }
+
+// objectSchema builds an object schema with the named string properties and
+// the given required list.
+func objectSchema(properties, required []string) []byte {
+	var b strings.Builder
+	b.WriteString(`{"type":"object","properties":{`)
+	for i, name := range properties {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Quote(name) + `:{"type":"string"}`)
+	}
+	b.WriteString(`},"required":[`)
+	for i, name := range required {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Quote(name))
+	}
+	b.WriteString(`],"additionalProperties":false}`)
+	return []byte(b.String())
+}
+
+// claudeOptionalCount walks schema as prepareClaudeNativeSchema does and
+// returns whether it is accepted and how many optional properties it counted.
+func claudeOptionalCount(schema []byte) (bool, int) {
+	walk := claudeSchemaWalk{schema: schema}
+	ok := walk.node(gjson.ParseBytes(schema), true)
+	return ok, walk.optional
+}
+
+// TestSchemaChecksMatchRequiredNamesExactly: required names are matched to
+// property names exactly, whatever characters they hold, and a name listed
+// twice counts once, for the Anthropic and the OpenAI structured output checks.
+func TestSchemaChecksMatchRequiredNamesExactly(t *testing.T) {
+	names := []string{"a.b", "c*", "d?", `e"q`, "f|g", "h", "#i"}
+	for _, tc := range []struct {
+		name         string
+		required     []string
+		wantOptional int
+		wantGPT      bool
+	}{
+		{name: "every property required", required: names, wantOptional: 0, wantGPT: true},
+		{name: "duplicates in required", required: append(append([]string{}, names...), "a.b", "h"), wantOptional: 0, wantGPT: true},
+		{name: "some required", required: []string{"a.b", "h"}, wantOptional: 5, wantGPT: true},
+		{name: "a required name that is a pattern, not a property", required: []string{"a*"}, wantOptional: 7, wantGPT: false},
+		{name: "a required name with no property", required: []string{"missing"}, wantOptional: 7, wantGPT: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := objectSchema(names, tc.required)
+			ok, optional := claudeOptionalCount(schema)
+			require.True(t, ok)
+			require.Equal(t, tc.wantOptional, optional, "optional properties counted")
+			require.Equal(t, tc.wantGPT, gptStrictSchemaAccepted(gjson.ParseBytes(schema)))
+		})
+	}
+}
+
+// TestSchemaChecksMatchRequiredNamesExactlyOnWideObjects: past the number of
+// names the checks scan, required names are still matched to property names
+// exactly, with the same results as the scan.
+func TestSchemaChecksMatchRequiredNamesExactlyOnWideObjects(t *testing.T) {
+	names := []string{"a.b", "c*", "d?", `e"q`, "f|g", "h", "#i"}
+	for i := range 10 {
+		names = append(names, "p"+strconv.Itoa(i))
+	}
+	allBut := func(extra ...string) []string { return append(append([]string{}, names...), extra...) }
+	for _, tc := range []struct {
+		name         string
+		required     []string
+		wantOptional int
+		wantGPT      bool
+	}{
+		{name: "every property required", required: names, wantOptional: 0, wantGPT: true},
+		{name: "duplicates in required", required: allBut("a.b", "p3"), wantOptional: 0, wantGPT: true},
+		{name: "nine required", required: names[:9], wantOptional: len(names) - 9, wantGPT: true},
+		{name: "a required pattern among many names", required: allBut("a*"), wantOptional: 0, wantGPT: false},
+		{name: "a required name with no property among many names", required: allBut("missing"), wantOptional: 0, wantGPT: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := objectSchema(names, tc.required)
+			ok, optional := claudeOptionalCount(schema)
+			require.True(t, ok)
+			require.Equal(t, tc.wantOptional, optional, "optional properties counted")
+			require.Equal(t, tc.wantGPT, gptStrictSchemaAccepted(gjson.ParseBytes(schema)))
+		})
+	}
+}
+
+// BenchmarkStructuredOutputSchemaChecks measures the Anthropic and OpenAI schema
+// checks on a small object and on wide objects whose properties are all required.
+func BenchmarkStructuredOutputSchemaChecks(b *testing.B) {
+	for _, width := range []int{4, 8, 64, 1024} {
+		names := make([]string, width)
+		for i := range names {
+			names[i] = "field_" + strconv.Itoa(i)
+		}
+		schema := objectSchema(names, names)
+		b.Run("claude/properties="+strconv.Itoa(width), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				claudeOptionalCount(schema)
+			}
+		})
+		b.Run("gpt/properties="+strconv.Itoa(width), func(b *testing.B) {
+			parsed := gjson.ParseBytes(schema)
+			b.ReportAllocs()
+			for b.Loop() {
+				gptStrictSchemaAccepted(parsed)
+			}
+		})
+	}
+}
