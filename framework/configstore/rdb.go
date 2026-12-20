@@ -202,6 +202,7 @@ func SchemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 		AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
 		OAuthKeyConfig:          dbKey.OAuthKeyConfig,
 		ConfigHash:              dbKey.ConfigHash,
+		ConfigConflict:          IsConfigConflictHash(dbKey.ConfigHash),
 		Status:                  schemas.KeyStatusType(dbKey.Status),
 		Description:             dbKey.Description,
 	}

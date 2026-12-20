@@ -268,6 +268,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	resolveConfigHashUpdate(ctx.PostBody(), *oldRawKey, &mergedKey)
 
 	baseProvider := provider
 	if providerConfig.CustomProviderConfig != nil && providerConfig.CustomProviderConfig.BaseProviderType != "" {
@@ -990,6 +991,7 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 	}
 
 	mergedKey.ConfigHash = oldRawKey.ConfigHash
+	mergedKey.ConfigConflict = false
 	mergedKey.Status = oldRawKey.Status
 
 	// An update that omits name must not clear it: schemas.Key.Name is a plain
@@ -1002,6 +1004,24 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 	}
 
 	return mergedKey, nil
+}
+
+// resolveConfigHashUpdate applies the supported resolution paths for a config.json
+// reconciliation conflict. An explicit empty or null config_hash in the update body clears the
+// stored hash so the next restart accepts the config.json version. Otherwise saving the key
+// acknowledges the file version recorded in the conflict marker, resolving in favor of the stored
+// key values; updates to non-conflicted keys keep their existing ConfigHash.
+func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *schemas.Key) {
+	mergedKey.ConfigConflict = false
+	if raw := gjson.GetBytes(body, "config_hash"); raw.Exists() && (raw.Type == gjson.Null || raw.String() == "") {
+		mergedKey.ConfigHash = ""
+		return
+	}
+	if fileHash, ok := configstore.ConfigConflictFileHash(oldRawKey.ConfigHash); ok {
+		mergedKey.ConfigHash = fileHash
+		return
+	}
+	mergedKey.ConfigHash = oldRawKey.ConfigHash
 }
 
 func getKeyIDFromCtx(ctx *fasthttp.RequestCtx) (string, error) {

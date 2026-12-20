@@ -497,6 +497,7 @@ export interface ModelProviderKey {
 	oauth_key_config?: OAuthKeyConfig;
 	anthropic_key_config?: AnthropicKeyConfig;
 	config_hash?: string; // Present when config is synced from config.json
+	config_conflict?: boolean; // Present when config.json reconciliation kept stored values over an unverifiable legacy hash
 	status?: "unknown" | "success" | "list_models_failed";
 	description?: string;
 }

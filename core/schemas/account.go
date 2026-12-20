@@ -168,10 +168,11 @@ type Key struct {
 	// or user that decides outranks either value; inside the tier any true wins, so false holds only
 	// when no peer says true. It is stamped when core selects the key.
 	DisableContentLogging *bool               `json:"disable_content_logging,omitempty"`
-	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"` // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
-	ConfigHash            string              `json:"config_hash,omitempty"`  // Hash of config.json version, used for change detection
-	Status                KeyStatusType       `json:"status,omitempty"`       // Status of key
-	Description           string              `json:"description,omitempty"`  // Description of key
+	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"`    // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
+	ConfigHash            string              `json:"config_hash,omitempty"`     // Hash of config.json version, used for change detection
+	ConfigConflict        bool                `json:"config_conflict,omitempty"` // True when config.json reconciliation kept stored values over an unverifiable legacy hash
+	Status                KeyStatusType       `json:"status,omitempty"`          // Status of key
+	Description           string              `json:"description,omitempty"`     // Description of key
 }
 
 // SupportsVLLMModel reports whether model resolves to the key's configured vLLM

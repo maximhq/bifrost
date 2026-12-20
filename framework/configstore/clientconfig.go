@@ -939,6 +939,7 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		BlacklistedModels: blacklistedModels,
 		Weight:            key.Weight,
 		ConfigHash:        key.ConfigHash,
+		ConfigConflict:    key.ConfigConflict,
 	}
 	if key.Enabled != nil {
 		enabled := *key.Enabled
@@ -1683,6 +1684,36 @@ func KeyHashMatchesLegacyBedrockProfileSource(key schemas.Key, storedHash string
 // BedrockProfileSourceHashMarker suffixes every source-based config_hash for a secret-backed
 // Bedrock profile, so a later mismatch is always a real file edit rather than a legacy hash.
 const BedrockProfileSourceHashMarker = ":bedrock-profile-source"
+
+// ConfigConflictHashPrefix marks a key's stored config_hash as an unresolved reconciliation
+// conflict. The suffix is the marked source hash of the config.json key that conflicted, so
+// saving the key through the API can acknowledge that file version, while clearing config_hash
+// accepts the file version on the next restart.
+const ConfigConflictHashPrefix = "config-conflict:"
+
+// ConfigConflictHash returns the persisted config_hash for an unresolved reconciliation conflict.
+func ConfigConflictHash(fileHash string) string {
+	return ConfigConflictHashPrefix + fileHash
+}
+
+// ConfigConflictFileHash reports whether storedHash is an unresolved conflict marker and returns
+// the file hash it carries.
+func ConfigConflictFileHash(storedHash string) (string, bool) {
+	if !strings.HasPrefix(storedHash, ConfigConflictHashPrefix) {
+		return "", false
+	}
+	fileHash := strings.TrimPrefix(storedHash, ConfigConflictHashPrefix)
+	if fileHash == "" {
+		return "", false
+	}
+	return fileHash, true
+}
+
+// IsConfigConflictHash reports whether storedHash is an unresolved reconciliation conflict marker.
+func IsConfigConflictHash(storedHash string) bool {
+	_, ok := ConfigConflictFileHash(storedHash)
+	return ok
+}
 
 // BedrockProfileKeyHashForStorage returns the hash to store for a key. A secret-backed Bedrock
 // profile carries BedrockProfileSourceHashMarker so all new and updated hashes are marked.

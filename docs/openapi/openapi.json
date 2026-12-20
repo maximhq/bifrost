@@ -156431,7 +156431,11 @@
           },
           "config_hash": {
             "type": "string",
-            "description": "Hash of config.json version, used for change detection"
+            "description": "Hash of config.json version, used for change detection. A value prefixed with config-conflict marks an unresolved reconciliation conflict."
+          },
+          "config_conflict": {
+            "type": "boolean",
+            "description": "True when config.json reconciliation kept the stored key values because a legacy Bedrock profile hash could not be verified. Save the key to keep the stored values, or clear config_hash to accept config.json on the next restart."
           },
           "status": {
             "type": "string",

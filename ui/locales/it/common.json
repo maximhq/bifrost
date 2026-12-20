@@ -326,7 +326,8 @@
 		"pinRight": "Blocca a destra"
 	},
 	"configSyncAlert": {
-		"message": "Questa configurazione è sincronizzata da <code0>config.json</code0>. Gli aggiornamenti futuri a config.json sovrascriveranno le modifiche apportate nell'interfaccia. Se usi config.json per inizializzare la configurazione, puoi ignorare questo avviso."
+		"message": "Questa configurazione è sincronizzata da <code0>config.json</code0>. Gli aggiornamenti futuri a config.json sovrascriveranno le modifiche apportate nell'interfaccia. Se usi config.json per inizializzare la configurazione, puoi ignorare questo avviso.",
+		"conflictMessage": "Questa chiave è in conflitto con config.json e la riconciliazione ha mantenuto i valori salvati. Salva questa chiave per mantenere i valori salvati, oppure svuota config_hash tramite l'API per accettare config.json al prossimo riavvio."
 	},
 	"configIssuesAlert": {
 		"title": "Parte della dichiarazione di config.json non è stata applicata",

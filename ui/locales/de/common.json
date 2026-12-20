@@ -326,7 +326,8 @@
 		"pinRight": "Rechts anheften"
 	},
 	"configSyncAlert": {
-		"message": "Diese Konfiguration wird aus <code0>config.json</code0> synchronisiert. Künftige Änderungen an config.json überschreiben Änderungen in der Oberfläche. Wenn Du config.json nur zum Bootstrappen der Anfangskonfiguration verwendest, kannst Du diesen Hinweis ignorieren."
+		"message": "Diese Konfiguration wird aus <code0>config.json</code0> synchronisiert. Künftige Änderungen an config.json überschreiben Änderungen in der Oberfläche. Wenn Du config.json nur zum Bootstrappen der Anfangskonfiguration verwendest, kannst Du diesen Hinweis ignorieren.",
+		"conflictMessage": "Dieser Schlüssel steht im Konflikt mit config.json; bei der Abgleichung wurden die gespeicherten Werte beibehalten. Speichere diesen Schlüssel, um die gespeicherten Werte zu behalten, oder leere config_hash über die API, um config.json beim nächsten Neustart zu übernehmen."
 	},
 	"configIssuesAlert": {
 		"title": "Ein Teil der config.json-Deklaration wurde nicht angewendet",

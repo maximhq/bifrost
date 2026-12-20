@@ -387,6 +387,21 @@ func TestKeyHashLegacyBedrockProfileAmbiguous(t *testing.T) {
 	require.False(t, ambiguous, "literal profiles are deterministic")
 }
 
+// TestConfigConflictHash pins the persisted conflict marker helpers.
+func TestConfigConflictHash(t *testing.T) {
+	conflict := ConfigConflictHash("abc123")
+	require.True(t, IsConfigConflictHash(conflict))
+	fileHash, ok := ConfigConflictFileHash(conflict)
+	require.True(t, ok)
+	require.Equal(t, "abc123", fileHash)
+
+	require.False(t, IsConfigConflictHash("abc123"))
+	_, ok = ConfigConflictFileHash("abc123")
+	require.False(t, ok)
+	_, ok = ConfigConflictFileHash(ConfigConflictHash(""))
+	require.False(t, ok, "an empty file hash is not a conflict marker")
+}
+
 // TestGenerateKeyHash_AliasesIsOrderIndependent pins the same property for aliases, which is
 // also a map: a key whose only change is the encoder's walk order must not be treated as edited.
 func TestGenerateKeyHash_AliasesIsOrderIndependent(t *testing.T) {

@@ -2863,39 +2863,53 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			// Compare file hash against STORED config hash (not fresh hash from DB values)
 			// This ensures DB updates are preserved when config.json hasn't changed
 			if dbKey.ConfigHash != "" {
-				if fileKeyHash == dbKey.ConfigHash {
+				if _, conflicted := configstore.ConfigConflictFileHash(dbKey.ConfigHash); conflicted {
+					// An earlier boot could not verify the legacy baseline and persisted a conflict.
+					// Keep the stored key and dashboard edits, and refresh the marker to the current
+					// file hash so the conflict remains explicit until the operator resolves it.
+					logger.Warn("key %s for provider %s has an unresolved config reconciliation conflict; keeping stored version. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
+					dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
+					dbKey.ConfigConflict = true
+					mergedKeys = append(mergedKeys, dbKey)
+				} else if fileKeyHash == dbKey.ConfigHash {
 					// File unchanged - keep DB version (preserves user updates)
+					dbKey.ConfigConflict = false
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if legacySource, err := configstore.KeyHashMatchesLegacyBedrockProfileSource(fileKey, dbKey.ConfigHash); err == nil && legacySource {
 					// Same file key, hashed by the first source-based revision without the marker:
 					// keep the stored edits and upgrade the stored hash to the marked form.
 					logger.Debug("key %s for provider %s carries an unmarked source-profile hash, keeping stored version", fileKey.Name, provider)
 					dbKey.ConfigHash = fileKeyHash
+					dbKey.ConfigConflict = false
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if legacy, err := configstore.KeyHashMatchesLegacyAliasOrder(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an older build with unsorted aliases: keep the stored
 					// edits and move the stored hash to the sorted form so this search runs once.
 					logger.Debug("key %s for provider %s carries a pre-sorted alias hash, keeping stored version", fileKey.Name, provider)
 					dbKey.ConfigHash = fileKeyHash
+					dbKey.ConfigConflict = false
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if legacy, err := configstore.KeyHashMatchesLegacyBedrockProfile(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an earlier build that hashed the resolved profile value:
 					// keep the stored edits and move the stored hash to the source-based form.
 					logger.Debug("key %s for provider %s carries a resolved-profile hash, keeping stored version", fileKey.Name, provider)
 					dbKey.ConfigHash = fileKeyHash
+					dbKey.ConfigConflict = false
 					mergedKeys = append(mergedKeys, dbKey)
 				} else if ambiguous, err := configstore.KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey, dbKey.ConfigHash); err == nil && ambiguous {
 					// A secret-backed profile rotated before the first restart on source-based hashing,
-					// so the legacy baseline cannot be verified. Keep the stored key and its dashboard
-					// edits without acknowledging the file hash, so a later restart keeps preserving
-					// the stored key instead of repeatedly overwriting dashboard edits.
-					logger.Warn("key %s for provider %s has an ambiguous legacy Bedrock profile hash; keeping stored key without acknowledging the file hash. Restore the profile environment value or clear the key's config_hash to accept config.json", fileKey.Name, provider)
+					// or a dashboard edit and a file edit both changed the key, so the legacy baseline
+					// cannot be verified. Keep the stored key and persist an explicit conflict marker.
+					logger.Warn("key %s for provider %s has an ambiguous legacy Bedrock profile hash; keeping stored key and persisting a config reconciliation conflict. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
+					dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
+					dbKey.ConfigConflict = true
 					mergedKeys = append(mergedKeys, dbKey)
 				} else {
 					// File changed - use file version but preserve ID and set ConfigHash
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
 					fileKey.ID = dbKey.ID
 					fileKey.ConfigHash = fileKeyHash
+					fileKey.ConfigConflict = false
 					fileKey.Status = dbKey.Status
 					fileKey.Description = dbKey.Description
 					mergedKeys = append(mergedKeys, fileKey)

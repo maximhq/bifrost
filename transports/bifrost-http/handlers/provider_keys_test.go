@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -2532,4 +2533,28 @@ func TestValidateProviderKeyBedrockProfile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveConfigHashUpdate(t *testing.T) {
+	conflict := schemas.Key{ConfigHash: configstore.ConfigConflictHash("file-hash")}
+
+	merged := schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{}`), conflict, &merged)
+	require.Equal(t, "file-hash", merged.ConfigHash, "saving a conflicted key resolves in favor of stored values")
+	require.False(t, merged.ConfigConflict)
+
+	merged = schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{"config_hash":""}`), conflict, &merged)
+	require.Empty(t, merged.ConfigHash, "an explicit empty config_hash accepts config.json on the next restart")
+	require.False(t, merged.ConfigConflict)
+
+	merged = schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{"config_hash":null}`), conflict, &merged)
+	require.Empty(t, merged.ConfigHash, "an explicit null config_hash accepts config.json on the next restart")
+
+	normal := schemas.Key{ConfigHash: "normal-hash"}
+	merged = schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{}`), normal, &merged)
+	require.Equal(t, "normal-hash", merged.ConfigHash, "non-conflicted keys keep their stored hash")
+	require.False(t, merged.ConfigConflict)
 }

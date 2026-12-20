@@ -326,7 +326,8 @@
 		"pinRight": "固定到右侧"
 	},
 	"configSyncAlert": {
-		"message": "此配置已从 <code0>config.json</code0> 同步。今后对 config.json 的任何更新都会覆盖在界面中所做的更改。如果你只是用 config.json 引导初始配置，可以忽略此提示。"
+		"message": "此配置已从 <code0>config.json</code0> 同步。今后对 config.json 的任何更新都会覆盖在界面中所做的更改。如果你只是用 config.json 引导初始配置，可以忽略此提示。",
+		"conflictMessage": "此密钥与 config.json 冲突，协调时保留了已存储的值。保存此密钥以保留已存储的值，或通过 API 清除 config_hash 以在下次重启时接受 config.json。"
 	},
 	"configIssuesAlert": {
 		"title": "config.json 声明的部分内容未被应用",

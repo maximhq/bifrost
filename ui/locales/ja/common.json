@@ -326,7 +326,8 @@
 		"pinRight": "右に固定"
 	},
 	"configSyncAlert": {
-		"message": "この設定は <code0>config.json</code0> から同期されています。今後 config.json が更新されると、UI での変更は上書きされます。config.json を初期設定のブートストラップにのみ使用している場合は、このアラートを無視して問題ありません。"
+		"message": "この設定は <code0>config.json</code0> から同期されています。今後 config.json が更新されると、UI での変更は上書きされます。config.json を初期設定のブートストラップにのみ使用している場合は、このアラートを無視して問題ありません。",
+		"conflictMessage": "このキーは config.json と競合しており、照合では保存済みの値が維持されました。保存済みの値を維持するにはこのキーを保存し、config.json を受け入れるには API で config_hash をクリアして次回再起動してください。"
 	},
 	"configIssuesAlert": {
 		"title": "config.json の宣言の一部が適用されませんでした",

@@ -326,7 +326,8 @@
 		"pinRight": "Épingler à droite"
 	},
 	"configSyncAlert": {
-		"message": "Cette configuration est synchronisée depuis <code0>config.json</code0>. Toute mise à jour future de config.json écrasera les modifications faites dans l’interface. Si vous utilisez config.json pour initialiser la configuration, vous pouvez ignorer cette alerte."
+		"message": "Cette configuration est synchronisée depuis <code0>config.json</code0>. Toute mise à jour future de config.json écrasera les modifications faites dans l’interface. Si vous utilisez config.json pour initialiser la configuration, vous pouvez ignorer cette alerte.",
+		"conflictMessage": "Cette clé est en conflit avec config.json et la réconciliation a conservé les valeurs enregistrées. Enregistrez cette clé pour conserver les valeurs enregistrées, ou effacez config_hash via l'API pour accepter config.json au prochain redémarrage."
 	},
 	"configIssuesAlert": {
 		"title": "Une partie de la déclaration config.json n'a pas été appliquée",

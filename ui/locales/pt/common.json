@@ -326,7 +326,8 @@
 		"pinRight": "Fixar à direita"
 	},
 	"configSyncAlert": {
-		"message": "Esta configuração é sincronizada a partir de <code0>config.json</code0>. Quaisquer atualizações futuras ao config.json substituirão as alterações feitas na IU. Se estiver a usar o config.json para inicializar a configuração, pode ignorar este alerta."
+		"message": "Esta configuração é sincronizada a partir de <code0>config.json</code0>. Quaisquer atualizações futuras ao config.json substituirão as alterações feitas na IU. Se estiver a usar o config.json para inicializar a configuração, pode ignorar este alerta.",
+		"conflictMessage": "Esta chave entra em conflito com config.json e a reconciliação manteve os valores armazenados. Salve esta chave para manter os valores armazenados ou limpe config_hash pela API para aceitar config.json na próxima reinicialização."
 	},
 	"configIssuesAlert": {
 		"title": "Parte da declaração do config.json não foi aplicada",
