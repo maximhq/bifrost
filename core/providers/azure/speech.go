@@ -599,6 +599,9 @@ func (provider *AzureProvider) speechSynthesisStream(ctx *schemas.BifrostContext
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerUtils.ExtractProviderResponseHeaders(resp))
 	if resp.StatusCode() != fasthttp.StatusOK {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
+		// The provider's idle timeout bounds the error body read too.
+		providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
+		providerUtils.MaterializeStreamErrorBody(ctx, resp) // read the error body bounded and cancellable before it is parsed
 		return nil, enrich(parseAzureSpeechError(resp), latency)
 	}
 

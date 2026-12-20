@@ -1554,3 +1554,50 @@ func TestAnthropicStreamErrorEventCarriesProviderRequestIDs(t *testing.T) {
 		})
 	}
 }
+
+// TestAnthropicStreamEntryPointsReturnASmallErrorBodyParsed pins that a short, complete
+// error reply to a streaming request reaches the caller with its status and the
+// provider's own message, on both streaming entry points.
+func TestAnthropicStreamEntryPointsReturnASmallErrorBodyParsed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"}}`))
+	}))
+	defer server.Close()
+
+	provider := newTruncationTestProvider(server.URL)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-ant-test")}
+	check := func(t *testing.T, bifrostErr *schemas.BifrostError) {
+		t.Helper()
+		if bifrostErr == nil {
+			t.Fatal("a 400 reply must fail the call")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status code = %v, want 400", bifrostErr.StatusCode)
+		}
+		if bifrostErr.Error == nil || !strings.Contains(bifrostErr.Error.Message, "max_tokens: Field required") {
+			t.Fatalf("error message does not carry the provider's message: %+v", bifrostErr.Error)
+		}
+	}
+	t.Run("chat", func(t *testing.T) {
+		_, bifrostErr := provider.ChatCompletionStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), truncationPassthroughPostHook, nil, key, &schemas.BifrostChatRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-4-5",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		})
+		check(t, bifrostErr)
+	})
+	t.Run("responses", func(t *testing.T) {
+		_, bifrostErr := provider.ResponsesStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), truncationPassthroughPostHook, nil, key, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-4-5",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+		})
+		check(t, bifrostErr)
+	})
+}

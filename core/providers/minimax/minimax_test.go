@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -955,5 +956,111 @@ func TestMiniMaxTranscriptionStreamRejectsNonJSONFormat(t *testing.T) {
 	}
 	if len(captured()) != 0 {
 		t.Errorf("no request should reach MiniMax, got %d", len(captured()))
+	}
+}
+
+// transcriptionDeltaEvents returns count stream events, each carrying a delta
+// of size bytes, the last one marked finished.
+func transcriptionDeltaEvents(count, size int) []string {
+	delta := strings.Repeat("a", size)
+	events := make([]string, count)
+	for i := range events {
+		finish := "false"
+		if i == count-1 {
+			finish = "true"
+		}
+		events[i] = `{"index":` + strconv.Itoa(i) + `,"delta":"` + delta + `","finish":` + finish + `}`
+	}
+	return events
+}
+
+// streamTranscriptionText runs TranscriptionStream over events and returns the
+// done event's text length, whether a done event came, and the errors in order.
+func streamTranscriptionText(t *testing.T, events []string) (int, bool, []*schemas.BifrostError) {
+	t.Helper()
+	provider, _ := newMockMiniMax(t, map[string]func(http.ResponseWriter){"POST /v1/speech_to_text": sseResponse(events...)})
+	stream, bifrostErr := provider.TranscriptionStream(testContext(t), passthroughPostHook, func(context.Context) {}, testKey(), transcriptionRequest(nil))
+	if bifrostErr != nil {
+		t.Fatalf("TranscriptionStream error: %+v", bifrostErr.Error)
+	}
+	textLen, done := 0, false
+	var streamErrs []*schemas.BifrostError
+	for _, c := range collectStream(t, stream) {
+		if c.BifrostError != nil {
+			streamErrs = append(streamErrs, c.BifrostError)
+		}
+		if r := c.BifrostTranscriptionStreamResponse; r != nil && r.Type == schemas.TranscriptionStreamResponseTypeDone {
+			done = true
+			textLen = len(r.Text)
+		}
+	}
+	return textLen, done, streamErrs
+}
+
+// transcriptLimitMessage is the error a transcription stream ends with when its
+// transcript would pass 10 MiB.
+const transcriptLimitMessage = "transcript is longer than 10 MiB; the stream was closed"
+
+// TestMiniMaxTranscriptionStreamRefusesATranscriptPastTheBound: a stream whose
+// deltas add up to more than 10 MiB of transcript ends with one error and no
+// done event, whether the bound is crossed by an ordinary delta or the final one.
+func TestMiniMaxTranscriptionStreamRefusesATranscriptPastTheBound(t *testing.T) {
+	for name, events := range map[string][]string{
+		"ordinary deltas cross the bound": transcriptionDeltaEvents(12, 1<<20),
+		"final delta crosses the bound":   append(transcriptionDeltaEvents(10, (1<<20)-1)[:9], `{"index":9,"delta":"`+strings.Repeat("b", 2<<20)+`","finish":true}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			textLen, done, streamErrs := streamTranscriptionText(t, events)
+			if len(streamErrs) == 0 {
+				t.Fatalf("the transcript grew to %d bytes with no error", textLen)
+			}
+			if len(streamErrs) != 1 {
+				t.Errorf("%d errors, want one", len(streamErrs))
+			}
+			if got := streamErrs[0].Error; got == nil || got.Message != transcriptLimitMessage {
+				t.Errorf("error = %+v, want the transcript limit: %q", got, transcriptLimitMessage)
+			}
+			if done {
+				t.Errorf("a done event followed the error")
+			}
+		})
+	}
+}
+
+// TestMiniMaxTranscriptionStreamKeepsATranscriptUnderTheBound: a long
+// transcript under 10 MiB is delivered whole in the done event.
+func TestMiniMaxTranscriptionStreamKeepsATranscriptUnderTheBound(t *testing.T) {
+	textLen, done, streamErrs := streamTranscriptionText(t, transcriptionDeltaEvents(9, 1<<20))
+	if len(streamErrs) != 0 {
+		t.Fatalf("stream error: %+v", streamErrs[0].Error)
+	}
+	if !done || textLen != 9<<20 {
+		t.Errorf("done=%v text=%d bytes, want the whole 9 MiB transcript", done, textLen)
+	}
+}
+
+// BenchmarkMiniMaxTranscriptionStream measures a transcription stream of many
+// small deltas, the path the transcript bound adds one comparison to.
+func BenchmarkMiniMaxTranscriptionStream(b *testing.B) {
+	events := transcriptionDeltaEvents(512, 64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		sseResponse(events...)(w)
+	}))
+	b.Cleanup(server.Close)
+	provider, err := minimax.NewMiniMaxProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true}}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+		stream, bifrostErr := provider.TranscriptionStream(ctx, passthroughPostHook, func(context.Context) {}, testKey(), transcriptionRequest(nil))
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr.Error.Message)
+		}
+		for range stream {
+		}
+		cancel()
 	}
 }

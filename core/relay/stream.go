@@ -41,23 +41,24 @@ type Stream struct {
 	bytesOut     int64
 	eofPending   bool // the last bytes arrived with EOF; the next Read reports it
 
-	capture  []byte        // the whole body for the log row; nil when content logging is off
+	capture  []byte        // the start of the body for the log row, up to captureLimit; nil when content logging is off
 	activity *atomic.Int64 // the logging plugin's last-activity slot; nil without the plugin
 
 	// A buffered reply past the large-payload response threshold (handOffLarge): the bytes read
 	// while deciding are forwarded first, and the log row keeps a preview, as an LLM row does.
-	ahead         []byte
-	captureLimit  int
-	largeResponse bool
+	ahead            []byte
+	captureLimit     int
+	captureTruncated bool // bytes past captureLimit were forwarded but not captured
+	largeResponse    bool
 
 	once   sync.Once
 	finish func(resp *schemas.BifrostRelayResponse, err *schemas.BifrostError)
 }
 
 // newStream wraps an open upstream reply. mapping and requestUnits decide what is read; finish runs
-// the post-hooks. The returned stream keeps the whole reply in capture for the log row, as the
-// stream accumulator keeps an LLM stream, but only when the logging plugin asked for it, so a
-// stream nobody logs the body of never allocates the buffer.
+// the post-hooks. The returned stream keeps the first captureLimit bytes of the reply in capture
+// for the log row, but only when the logging plugin asked for it, so a stream nobody logs the body
+// of never allocates the buffer. Every byte is still forwarded and metered.
 func newStream(ctx *schemas.BifrostContext, e *endpoint, resp *http.Response, start time.Time, mapping resolvedUsage, billable bool, requestUnits usageFields, finish func(*schemas.BifrostRelayResponse, *schemas.BifrostError)) *Stream {
 	s := &Stream{
 		StatusCode: resp.StatusCode,
@@ -71,6 +72,7 @@ func newStream(ctx *schemas.BifrostContext, e *endpoint, resp *http.Response, st
 	}
 	if relayContentCaptureEnabled(ctx) {
 		s.capture = make([]byte, 0, 4096)
+		s.captureLimit = largeResponsePreviewBytes
 	}
 	s.activity, _ = ctx.Value(schemas.BifrostContextKeyRelayActivity).(*atomic.Int64)
 	if !s.counted {
@@ -117,8 +119,9 @@ func relayContentCaptureEnabled(ctx *schemas.BifrostContext) bool {
 	return capture
 }
 
-// largeResponsePreviewBytes is the most of a large reply the log row keeps, the preview an LLM row
-// keeps of a large response (FinalizeResponseWithLargeDetection); a variable so tests can shorten it.
+// largeResponsePreviewBytes is the most of a streamed reply the log row keeps: 1 MiB, the preview an
+// LLM row keeps of a large response (FinalizeResponseWithLargeDetection); a variable so tests can
+// shorten it.
 var largeResponsePreviewBytes = 1 << 20
 
 // handOffLarge turns the stream into the forwarding of a buffered reply that passed the
@@ -157,6 +160,18 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if s.runes != nil {
 			s.runes.Write(p[:n])
 		}
+		// The capture keeps the start of the reply for the post-hooks, up to captureLimit; the
+		// first byte past it marks the capture truncated. One comparison per chunk. It is
+		// updated before anything below can end the stream, so a chunk that is still handed
+		// over is in the capture the post-hooks see.
+		if s.capture != nil {
+			chunk := p[:n]
+			if room := max(s.captureLimit-len(s.capture), 0); len(chunk) > room {
+				chunk = chunk[:room]
+				s.captureTruncated = true
+			}
+			s.capture = append(s.capture, chunk...)
+		}
 		if s.framer != nil {
 			// Reading usage from the events is Bifrost's own work on the stream, as decoding an
 			// LLM stream's events is (the breakdown's response-parse bucket).
@@ -168,15 +183,6 @@ func (s *Stream) Read(p []byte) (int, error) {
 				s.complete(parseErr)
 				return n, parseErr
 			}
-		}
-		// The capture keeps the whole reply for the post-hooks, as a buffered reply's body does and
-		// as the stream accumulator keeps an LLM stream; there is no bound of the relay's own.
-		if s.capture != nil {
-			chunk := p[:n]
-			if s.captureLimit > 0 {
-				chunk = chunk[:min(len(chunk), max(s.captureLimit-len(s.capture), 0))]
-			}
-			s.capture = append(s.capture, chunk...)
 		}
 	}
 	switch {
@@ -293,6 +299,7 @@ func (s *Stream) complete(readErr error) {
 			Headers:       s.Headers,
 			Streamed:      true,
 			LargeResponse: s.largeResponse,
+			BodyTruncated: s.captureTruncated,
 			BytesOut:      s.bytesOut,
 			Latency:       time.Since(s.start).Milliseconds(),
 		}

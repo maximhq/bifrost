@@ -340,3 +340,10 @@ test("a fetch helper URL is rebuilt from fixed scheme and host text, keeping onl
 		[undefined, "url must be an absolute URL"],
 	]) assert.deepEqual(helperURL(url), { refused }, String(url));
 });
+
+test("a chunk with repeat is written that many times, and an unreadable repeat writes it once", async () => {
+	const reply = (repeat) => `${base}/v1/program/p?reply=${encodeURIComponent(JSON.stringify({ chunks: [{ data: "ab", repeat }, { data: "c" }] }))}`;
+	assert.equal(await text(await fetch(reply(3))), "abababc");
+	assert.equal(await text(await fetch(reply(-2))), "abc");
+	assert.equal(await text(await fetch(reply("x"))), "abc");
+});

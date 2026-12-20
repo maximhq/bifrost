@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -260,5 +261,36 @@ func TestResponsesStream_CompletesWithoutHanging(t *testing.T) {
 	// ChunkIndex must track SequenceNumber, not stay stuck at 0 for every chunk.
 	if len(seenChunkIndexes) < 2 {
 		t.Fatalf("expected ChunkIndex to vary across chunks (regression: always 0), got indexes: %v", seenChunkIndexes)
+	}
+}
+
+// TestVLLMTranscriptionStreamReturnsASmallErrorBodyParsed pins that a short, complete
+// error reply to a streamed transcription reaches the caller with its status and the
+// server's own message.
+func TestVLLMTranscriptionStreamReturnsASmallErrorBodyParsed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"object":"error","message":"The model 'whisper-x' does not exist.","type":"NotFoundError","code":400}`))
+	}))
+	defer server.Close()
+
+	provider := newTestVLLMResponsesStreamProvider(t, false, false)
+	passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	_, bifrostErr := provider.TranscriptionStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, testVLLMKey(server.URL), &schemas.BifrostTranscriptionRequest{
+		Provider: schemas.VLLM,
+		Model:    "whisper-x",
+		Input:    &schemas.TranscriptionInput{File: []byte("RIFF0000WAVE"), Filename: "a.wav"},
+	})
+	if bifrostErr == nil {
+		t.Fatal("a 400 reply must fail the call")
+	}
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status code = %v, want 400", bifrostErr.StatusCode)
+	}
+	if bifrostErr.Error == nil || !strings.Contains(bifrostErr.Error.Message, "does not exist") {
+		t.Fatalf("error message does not carry the server's message: %+v", bifrostErr.Error)
 	}
 }

@@ -1,8 +1,14 @@
 package huggingface_test
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+
+	bifrost "github.com/maximhq/bifrost/core"
 
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/huggingface"
@@ -128,5 +134,38 @@ func TestUnmarshalHuggingFaceEmbeddingResponse1DPreservesPrecision(t *testing.T)
 
 	if got == float64(float32(want)) {
 		t.Fatalf("expected preserved precision, got float32-rounded value %0.18f", got)
+	}
+}
+
+// TestHuggingFaceImageGenerationStreamReturnsASmallErrorBodyParsed pins that a short,
+// complete error reply to a streamed image generation reaches the caller with its
+// status and the provider's own message.
+func TestHuggingFaceImageGenerationStreamReturnsASmallErrorBodyParsed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"prompt must not be empty for flux/dev"}`))
+	}))
+	defer server.Close()
+
+	provider := huggingface.NewHuggingFaceProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+	passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	_, bifrostErr := provider.ImageGenerationStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, schemas.Key{Value: *schemas.NewSecretVar("hf-test")}, &schemas.BifrostImageGenerationRequest{
+		Provider: schemas.HuggingFace,
+		Model:    "fal-ai/flux/dev",
+		Input:    &schemas.ImageGenerationInput{Prompt: "a lighthouse"},
+	})
+	if bifrostErr == nil {
+		t.Fatal("a 400 reply must fail the call")
+	}
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status code = %v, want 400", bifrostErr.StatusCode)
+	}
+	if bifrostErr.Error == nil || !strings.Contains(bifrostErr.Error.Message, "prompt must not be empty for flux/dev") {
+		t.Fatalf("error message does not carry the provider's message: %+v", bifrostErr.Error)
 	}
 }

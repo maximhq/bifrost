@@ -650,8 +650,10 @@ func (provider *BedrockProvider) makeStreamingRequest(ctx *schemas.BifrostContex
 
 	// Check for HTTP errors — use parseBedrockHTTPError to preserve upstream error details
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		// The streamed error body is read bounded, with the provider's idle timeout and the
+		// request's cancellation, and closed exactly once.
+		providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
+		body := providerUtils.ReadStreamErrorBodyHTTP(ctx, resp.Body)
 		bErr := parseBedrockHTTPError(resp.StatusCode, resp.Header, body)
 		markNativeSchemaRejection(ctx, jsonData, bErr)
 		return nil, providerUtils.SetErrorLatency(bErr, latency)

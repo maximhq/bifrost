@@ -6923,6 +6923,37 @@ func TestRelayLogKeepsWholeBody(t *testing.T) {
 	require.Equal(t, "<binary content omitted: 5 bytes>", *entry.ResponseBody, "a binary body is a placeholder, as on LLM rows")
 }
 
+// TestRelayLogNotesATruncatedBody: a streamed reply whose capture holds only its start is stored with
+// a note naming what was kept, and a whole capture is stored as is.
+func TestRelayLogNotesATruncatedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resp     *schemas.BifrostRelayResponse
+		wantBody string
+	}{
+		{name: "truncated text", resp: &schemas.BifrostRelayResponse{StatusCode: 200, Streamed: true, Body: []byte("data: start"), BytesOut: 3 << 20, BodyTruncated: true},
+			wantBody: "data: start\n<response truncated: first 11 of 3145728 bytes kept>"},
+		{name: "truncated binary", resp: &schemas.BifrostRelayResponse{StatusCode: 200, Streamed: true, Body: []byte{0xff, 0x00}, BytesOut: 9, BodyTruncated: true},
+			wantBody: "<binary content omitted: 2 bytes>\n<response truncated: first 2 of 9 bytes kept>"},
+		{name: "whole", resp: &schemas.BifrostRelayResponse{StatusCode: 200, Streamed: true, Body: []byte("data: all"), BytesOut: 9},
+			wantBody: "data: all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := policyTestPlugin(t, nil, nil, false)
+			plugin.writeQueue = make(chan *writeQueueEntry, 1)
+			ctx := policyCtx(false, nil)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-truncated-"+tc.name)
+			_, _, err := plugin.PreRelayHook(ctx, &schemas.BifrostRelayRequest{RelayName: "llm", Method: "POST", Path: "/chat", Headers: map[string]string{}})
+			require.NoError(t, err)
+			_, _, err = plugin.PostRelayHook(ctx, tc.resp, nil)
+			require.NoError(t, err)
+			entry := (<-plugin.writeQueue).endpointLog
+			require.NotNil(t, entry.ResponseBody)
+			require.Equal(t, tc.wantBody, *entry.ResponseBody)
+		})
+	}
+}
+
 // A streamed relay reply has no body to log until core/relay keeps it as it forwards bytes, so
 // PreRelayHook stamps one capture decision on the context (BifrostContextKeyRelayContentCapture),
 // resolved from the same content policy and the same provisional rule PreLLMHook gates input
