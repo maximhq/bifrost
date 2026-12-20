@@ -1,10 +1,17 @@
 package gemini
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
 
@@ -211,5 +218,89 @@ func TestParseGeminiDecisionError(t *testing.T) {
 	bifrostErr = parseGeminiDecisionError(&quota)
 	if bifrostErr.Error.Code == nil || *bifrostErr.Error.Code != "429" || bifrostErr.Error.Type == nil || *bifrostErr.Error.Type != "RESOURCE_EXHAUSTED" {
 		t.Fatalf("a usual Google error must read as parseGeminiError reads it, got %+v", bifrostErr.Error)
+	}
+}
+
+// geminiSSEServer serves events as one SSE stream.
+func geminiSSEServer(t *testing.T, events ...string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range events {
+			_, _ = io.WriteString(w, "data: "+event+"\n\n")
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// runGeminiChatStream streams from server and returns the text of the chunks the
+// caller received, the terminal errors the caller received and the errors the
+// post-hooks saw.
+func runGeminiChatStream(t *testing.T, server *httptest.Server) (content string, clientErrs, hookErrs []*schemas.BifrostError) {
+	t.Helper()
+	var mu sync.Mutex
+	postHook := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		if err != nil {
+			mu.Lock()
+			hookErrs = append(hookErrs, err)
+			mu.Unlock()
+		}
+		return result, err
+	}
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, bifrostErr := HandleGeminiChatCompletionStream(ctx, &fasthttp.Client{}, server.URL, []byte(`{}`), map[string]string{}, nil, 30, false, false, schemas.Gemini, "gemini-2.5-pro", postHook, nil, testNoopLogger{}, func(context.Context) {})
+	if bifrostErr != nil {
+		t.Fatalf("stream did not start: %+v", bifrostErr.Error)
+	}
+	var text strings.Builder
+	for chunk := range stream {
+		if chunk.BifrostError != nil {
+			clientErrs = append(clientErrs, chunk.BifrostError)
+		}
+		if r := chunk.BifrostChatResponse; r != nil {
+			for _, c := range r.Choices {
+				if c.ChatStreamResponseChoice != nil && c.ChatStreamResponseChoice.Delta != nil && c.ChatStreamResponseChoice.Delta.Content != nil {
+					text.WriteString(*c.ChatStreamResponseChoice.Delta.Content)
+				}
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return text.String(), clientErrs, hookErrs
+}
+
+// TestGeminiStreamTellsAPIErrorsFromDecodeFailuresByType: a chunk that fails to
+// decode is never taken for an upstream API error, even when its text holds the
+// words "gemini api error": it is skipped, so the stream goes on to its next frame
+// and neither the caller nor the post-hooks see an error or its payload; an
+// upstream error chunk, structured or not, still ends the stream as an API error.
+func TestGeminiStreamTellsAPIErrorsFromDecodeFailuresByType(t *testing.T) {
+	const marker = "zq82"
+	final := `{"candidates":[{"content":{"parts":[{"text":"ok"}],"role":"model"},"finishReason":"STOP"}]}`
+	content, clientErrs, hookErrs := runGeminiChatStream(t, geminiSSEServer(t, `{"c": gemini api error `+marker+`}`, final))
+	for _, errs := range [][]*schemas.BifrostError{clientErrs, hookErrs} {
+		for _, err := range errs {
+			if strings.Contains(err.Error.Message, marker) || (err.Error.Error != nil && strings.Contains(err.Error.Error.Error(), marker)) {
+				t.Fatalf("an error reached the caller or the post-hooks with the chunk's payload: %+v", err.Error)
+			}
+		}
+	}
+	if len(clientErrs) != 0 || len(hookErrs) != 0 {
+		t.Errorf("the undecodable chunk ended the stream: %d errors to the caller, %d to the post-hooks", len(clientErrs), len(hookErrs))
+	}
+	if !strings.Contains(content, "ok") {
+		t.Errorf("the frame after the undecodable chunk was not delivered: content %q", content)
+	}
+
+	_, clientErrs, _ = runGeminiChatStream(t, geminiSSEServer(t, `{"error":"quota exhausted"}`))
+	if len(clientErrs) == 0 {
+		t.Fatal("an unstructured upstream error chunk did not end the stream")
+	}
+	if got := clientErrs[0]; got.Type == nil || *got.Type != "gemini_api_error" || !strings.Contains(got.Error.Message, "quota exhausted") {
+		t.Errorf("unstructured upstream error = %+v, want a gemini_api_error naming it", got.Error)
 	}
 }

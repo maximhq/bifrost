@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -477,4 +478,27 @@ func TestGeminiBatchCreateRewritesInlineThinkingBudgetForGemini4(t *testing.T) {
 		`{"request":{"contents":[{"parts":[{"text":"a"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"medium"}}},"metadata":{"key":"1"}},` +
 		`{"request":{"contents":[{"parts":[{"text":"b"}]}]},"metadata":{"key":"2"}}]}}}}`
 	assert.Equal(t, want, string(gotBody))
+}
+
+// TestGeminiBatchResultLinesThatFailToParseAreReportedWithoutTheirContent: a results
+// line that is not JSON, and one whose response is not an object, are each reported in
+// the batch errors and the warning by the parser error's kind and the length only, and
+// the lines after them are still read.
+func TestGeminiBatchResultLinesThatFailToParseAreReportedWithoutTheirContent(t *testing.T) {
+	body := []byte(`{"key": secret-marker-91 not json` + "\n" +
+		`{"key":"k2","response":"secret-marker-92 not an object"}` + "\n" +
+		`{"key":"k3","response":{"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}}` + "\n")
+	var warnings []string
+	results, parseErrors := parseGeminiBatchResultsJSONL(body, func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	require.Len(t, results, 1)
+	assert.Equal(t, "k3", results[0].CustomID)
+	require.Len(t, parseErrors, 2)
+	require.Len(t, warnings, 2)
+	for i, e := range parseErrors {
+		assert.NotContains(t, e.Message, "secret-marker", "batch error %d", i)
+		assert.Contains(t, e.Message, " bytes", "batch error %d", i)
+		assert.NotContains(t, warnings[i], "secret-marker", "warning %d", i)
+	}
 }

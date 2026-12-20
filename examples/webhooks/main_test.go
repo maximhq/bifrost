@@ -127,3 +127,23 @@ func TestCheckRequiredHeaders(t *testing.T) {
 		t.Fatalf("nil required set must accept everything: %v", err)
 	}
 }
+
+// TestParseRequiredHeadersErrorNamesNoValue: a malformed pair is reported by
+// its position, without echoing the pair, which may carry a credential.
+func TestParseRequiredHeadersErrorNamesNoValue(t *testing.T) {
+	_, err := parseRequiredHeaders("Authorization=Bearer ok, Bearer secret-marker-77, X-Env=prod")
+	if err == nil {
+		t.Fatal("expected an error for the malformed pair")
+	}
+	if strings.Contains(err.Error(), "secret-marker-77") {
+		t.Errorf("the error echoes the malformed pair: %v", err)
+	}
+	if !strings.Contains(err.Error(), "malformed entry 2 ") {
+		t.Errorf("the error does not name the second entry: %v", err)
+	}
+	// An empty entry still counts toward the position, so the position matches the variable.
+	_, err = parseRequiredHeaders("A=1,,Bearer secret-marker-78")
+	if err == nil || !strings.Contains(err.Error(), "malformed entry 3 ") || strings.Contains(err.Error(), "secret-marker-78") {
+		t.Errorf("want entry 3 named without its value, got %v", err)
+	}
+}

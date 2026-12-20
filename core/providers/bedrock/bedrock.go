@@ -826,7 +826,7 @@ func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, k
 
 	mantleResponse := &openai.OpenAIListModelsResponse{}
 	if err := sonic.Unmarshal(responseBody, mantleResponse); err != nil {
-		provider.logger.Warn("failed to parse mantle list-models response: %v", err)
+		provider.logger.Warn("failed to parse mantle list-models response: %v", providerUtils.PayloadParseError(err, len(responseBody)))
 		return nil
 	}
 	return mantleResponse
@@ -882,7 +882,7 @@ func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostConte
 
 		page := &BedrockListInferenceProfilesResponse{}
 		if err := sonic.Unmarshal(responseBody, page); err != nil {
-			provider.logger.Warn("failed to parse list-inference-profiles response: %v", err)
+			provider.logger.Warn("failed to parse list-inference-profiles response: %v", providerUtils.PayloadParseError(err, len(responseBody)))
 			return nil
 		}
 		merged.InferenceProfileSummaries = append(merged.InferenceProfileSummaries, page.InferenceProfileSummaries...)
@@ -1088,13 +1088,13 @@ func (provider *BedrockProvider) TextCompletion(ctx *schemas.BifrostContext, key
 		umErr := sonic.Unmarshal(body, &response)
 		if parseTracer != nil {
 			if umErr != nil {
-				parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, umErr.Error())
+				parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(body)).Error())
 			} else {
 				parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
 			}
 		}
 		if umErr != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing anthropic response", umErr), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing anthropic response", providerUtils.PayloadParseError(umErr, len(body))), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 		convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
 		bifrostResponse = response.ToBifrostTextCompletionResponse()
@@ -1108,13 +1108,13 @@ func (provider *BedrockProvider) TextCompletion(ctx *schemas.BifrostContext, key
 		umErr := sonic.Unmarshal(body, &response)
 		if parseTracer != nil {
 			if umErr != nil {
-				parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, umErr.Error())
+				parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(body)).Error())
 			} else {
 				parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
 			}
 		}
 		if umErr != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing mistral response", umErr), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing mistral response", providerUtils.PayloadParseError(umErr, len(body))), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 		convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
 		bifrostResponse = response.ToBifrostTextCompletionResponse()
@@ -1139,7 +1139,7 @@ func (provider *BedrockProvider) TextCompletion(ctx *schemas.BifrostContext, key
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
 		var rawResponse interface{}
 		if err := sonic.Unmarshal(body, &rawResponse); err != nil {
-			return nil, providerUtils.NewBifrostOperationError("error parsing raw response", err)
+			return nil, providerUtils.NewBifrostOperationError("error parsing raw response", providerUtils.PayloadParseError(err, len(body)))
 		}
 		bifrostResponse.ExtraFields.RawResponse = rawResponse
 	}
@@ -1258,8 +1258,11 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 				umErr := sonic.Unmarshal(message.Payload, &chunkPayload)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					// The parser's error text quotes the payload, which can carry the conversation, so
+					// the log line, the caller's error and the post-hooks get only its type and length.
+					parseErr := providerUtils.PayloadParseError(umErr, len(message.Payload))
+					provider.logger.Debug("Failed to parse JSON from event buffer: %v", parseErr)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, parseErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -1331,9 +1334,9 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 	parseTracer, parseHandle := providerUtils.StartResponseParseSpan(ctx)
 	if err := sonic.Unmarshal(responseBody, bedrockResponse); err != nil {
 		if parseTracer != nil {
-			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, err.Error())
+			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(err, len(responseBody)).Error())
 		}
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse bedrock response", err), jsonData, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse bedrock response", providerUtils.PayloadParseError(err, len(responseBody))), jsonData, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 	if parseTracer != nil {
 		parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
@@ -1699,8 +1702,11 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				umErr := sonic.Unmarshal(message.Payload, &streamEvent)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					// The parser's error text quotes the payload, which can carry the conversation, so
+					// the log line, the caller's error and the post-hooks get only its type and length.
+					parseErr := providerUtils.PayloadParseError(umErr, len(message.Payload))
+					provider.logger.Debug("Failed to parse JSON from event buffer: %v", parseErr)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, parseErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -1937,9 +1943,9 @@ func (provider *BedrockProvider) Responses(ctx *schemas.BifrostContext, key sche
 	parseTracer, parseHandle := providerUtils.StartResponseParseSpan(ctx)
 	if err := sonic.Unmarshal(responseBody, bedrockResponse); err != nil {
 		if parseTracer != nil {
-			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, err.Error())
+			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(err, len(responseBody)).Error())
 		}
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse bedrock response", err), jsonData, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse bedrock response", providerUtils.PayloadParseError(err, len(responseBody))), jsonData, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 	if parseTracer != nil {
 		parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
@@ -2228,8 +2234,11 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 				umErr := sonic.Unmarshal(message.Payload, &streamEvent)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					// The parser's error text quotes the payload, which can carry the conversation, so
+					// the log line, the caller's error and the post-hooks get only its type and length.
+					parseErr := providerUtils.PayloadParseError(umErr, len(message.Payload))
+					provider.logger.Debug("Failed to parse JSON from event buffer: %v", parseErr)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, parseErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -2380,13 +2389,13 @@ func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key sche
 		umErr := sonic.Unmarshal(rawResponse, &titanResp)
 		if titanParseTracer != nil {
 			if umErr != nil {
-				titanParseTracer.EndSpan(titanParseHandle, schemas.SpanStatusError, umErr.Error())
+				titanParseTracer.EndSpan(titanParseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(rawResponse)).Error())
 			} else {
 				titanParseTracer.EndSpan(titanParseHandle, schemas.SpanStatusOk, "")
 			}
 		}
 		if umErr != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Titan embedding response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Titan embedding response", providerUtils.PayloadParseError(umErr, len(rawResponse))), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 		titanConvTracer, titanConvHandle := providerUtils.StartResponseConvertorSpan(ctx)
 		bifrostResponse = titanResp.ToBifrostEmbeddingResponse()
@@ -2401,13 +2410,13 @@ func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key sche
 		umErr := sonic.Unmarshal(rawResponse, &cohereResp)
 		if cohereParseTracer != nil {
 			if umErr != nil {
-				cohereParseTracer.EndSpan(cohereParseHandle, schemas.SpanStatusError, umErr.Error())
+				cohereParseTracer.EndSpan(cohereParseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(rawResponse)).Error())
 			} else {
 				cohereParseTracer.EndSpan(cohereParseHandle, schemas.SpanStatusOk, "")
 			}
 		}
 		if umErr != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Cohere embedding response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Cohere embedding response", providerUtils.PayloadParseError(umErr, len(rawResponse))), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 		cohereConvTracer, cohereConvHandle := providerUtils.StartResponseConvertorSpan(ctx)
 		converted, convErr := cohereResp.ToBifrostEmbeddingResponse()
@@ -2430,13 +2439,13 @@ func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key sche
 		umErr := sonic.Unmarshal(rawResponse, &novaResp)
 		if novaParseTracer != nil {
 			if umErr != nil {
-				novaParseTracer.EndSpan(novaParseHandle, schemas.SpanStatusError, umErr.Error())
+				novaParseTracer.EndSpan(novaParseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(rawResponse)).Error())
 			} else {
 				novaParseTracer.EndSpan(novaParseHandle, schemas.SpanStatusOk, "")
 			}
 		}
 		if umErr != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Nova embedding response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Nova embedding response", providerUtils.PayloadParseError(umErr, len(rawResponse))), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 		novaConvTracer, novaConvHandle := providerUtils.StartResponseConvertorSpan(ctx)
 		converted, convErr := novaResp.ToBifrostEmbeddingResponse()
@@ -2653,13 +2662,13 @@ func (provider *BedrockProvider) ImageGeneration(ctx *schemas.BifrostContext, ke
 	umErr := sonic.Unmarshal(rawResponse, &imageResp)
 	if parseTracer != nil {
 		if umErr != nil {
-			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, umErr.Error())
+			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(rawResponse)).Error())
 		} else {
 			parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
 		}
 	}
 	if umErr != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing image generation response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing image generation response", providerUtils.PayloadParseError(umErr, len(rawResponse))), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	if imageResp.Error != "" {
@@ -2747,13 +2756,13 @@ func (provider *BedrockProvider) ImageEdit(ctx *schemas.BifrostContext, key sche
 	umErr := sonic.Unmarshal(rawResponse, &imageResp)
 	if parseTracer != nil {
 		if umErr != nil {
-			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, umErr.Error())
+			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(rawResponse)).Error())
 		} else {
 			parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
 		}
 	}
 	if umErr != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing image edit response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing image edit response", providerUtils.PayloadParseError(umErr, len(rawResponse))), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	if imageResp.Error != "" {
@@ -2827,13 +2836,13 @@ func (provider *BedrockProvider) ImageVariation(ctx *schemas.BifrostContext, key
 	umErr := sonic.Unmarshal(rawResponse, &imageResp)
 	if parseTracer != nil {
 		if umErr != nil {
-			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, umErr.Error())
+			parseTracer.EndSpan(parseHandle, schemas.SpanStatusError, providerUtils.PayloadParseError(umErr, len(rawResponse)).Error())
 		} else {
 			parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
 		}
 	}
 	if umErr != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing image variation response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing image variation response", providerUtils.PayloadParseError(umErr, len(rawResponse))), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	if imageResp.Error != "" {
@@ -3779,7 +3788,7 @@ func (provider *BedrockProvider) BatchList(ctx *schemas.BifrostContext, keys []s
 
 	var bedrockResp BedrockBatchJobListResponse
 	if err := sonic.Unmarshal(body, &bedrockResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	// Convert batches to Bifrost format
@@ -3895,7 +3904,7 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 
 	var manifest BedrockBatchManifest
 	if err := sonic.Unmarshal(body, &manifest); err != nil {
-		provider.logger.Error("failed to parse manifest: %v", err)
+		provider.logger.Error("failed to parse manifest: %v", providerUtils.PayloadParseError(err, len(body)))
 		return nil
 	}
 

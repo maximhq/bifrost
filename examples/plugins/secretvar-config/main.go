@@ -90,7 +90,8 @@ func HTTPTransportPreHook(_ *schemas.BifrostContext, req *schemas.HTTPRequest) (
 	}
 	req.Headers[apiKeyHeader] = c.APIKey.GetValue()
 
-	fmt.Printf("[secretvar-config] HTTPTransportPreHook fired: injected %s=%s into request headers\n", apiKeyHeader, c.APIKey.GetValue())
+	// The header's value is the resolved secret, so only its name is printed.
+	fmt.Printf("[secretvar-config] HTTPTransportPreHook fired: injected %s into request headers\n", apiKeyHeader)
 	return nil, nil
 }
 

@@ -388,7 +388,7 @@ func (s *speechSession) read(conn *speechConn) {
 		}
 		frame = ElevenlabsSessionFrame{}
 		if err := sonic.Unmarshal(data, &frame); err != nil {
-			s.failConn(conn, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err))
+			s.failConn(conn, providerUtils.NewPayloadUnmarshalError(err, len(data)))
 			return
 		}
 		if !s.handleFrame(conn, &frame) {

@@ -249,7 +249,7 @@ func (provider *SarvamProvider) Speech(ctx *schemas.BifrostContext, key schemas.
 		}
 	}
 	if umErr != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse Sarvam text-to-speech response", umErr), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse Sarvam text-to-speech response", providerUtils.PayloadParseError(umErr, len(body))), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 	if len(sarvamResp.Audios) == 0 || sarvamResp.Audios[0] == "" {
 		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("Sarvam text-to-speech response contained no audio", nil), jsonData, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
@@ -521,7 +521,7 @@ func (provider *SarvamProvider) Transcription(ctx *schemas.BifrostContext, key s
 		}
 	}
 	if umErr != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse Sarvam speech-to-text response", umErr), nil, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("failed to parse Sarvam speech-to-text response", providerUtils.PayloadParseError(umErr, len(responseBody))), nil, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	response := ToBifrostTranscriptionResponse(&sarvamResp)

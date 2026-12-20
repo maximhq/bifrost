@@ -54,6 +54,62 @@ func TestPastedFrom(t *testing.T) {
 	}
 }
 
+// TestPastedFromShownKeepsTheRepresentativeRejection: a phrase that copies one
+// representative's own material stays refused once a retry shows another request
+// whose fill shares the copied run, on every check that uses what was shown (the
+// retry, the recheck of an earlier attempt and the sanitized fallback); a phrase of
+// the template's wording is still accepted.
+func TestPastedFromShownKeepsTheRepresentativeRejection(t *testing.T) {
+	template := "write a long description of this film for a festival booklet"
+	shown := members(
+		template+" the lady had issues is a spy thriller set in vienna about a stolen formula",
+		template+" a quiet harbour town hides a smuggling ring run by the mayor and his sons",
+		template+" two rival chefs compete for a single michelin star in a small paris bistro",
+		// Shown later by a coverage retry: the same nine opening words, another ending.
+		template+" the lady had issues is a spy thriller set in vienna during the winter of 1952",
+	)
+	const reps = 3
+	copied := "describe the lady had issues is a spy thriller set in vienna"
+	if pastedFrom(copied, template, shown) {
+		t.Fatal("the fixture needs the copied run to be held by two requests once the retry's request is shown")
+	}
+	if !pastedFromShown(copied, template, shown, reps) {
+		t.Error("a run of one representative's fill was accepted once a retry showed another request holding it")
+	}
+	kept, leaked := withoutPasted([]string{copied}, nil, template, shown, reps)
+	if len(kept) != 0 || len(leaked) != 1 {
+		t.Errorf("the retry check kept %v and leaked %v, want the copied phrase leaked", kept, leaked)
+	}
+	if pastedFromShown(template, template, shown, reps) {
+		t.Error("the template's own wording is the type, not pasted")
+	}
+}
+
+// TestPastedFromShownAlignsEachRequestToTheTemplate: a request a retry shows
+// whose text puts the template after other words keeps the template out of its own
+// material, so a phrase made of the template's wording stays accepted, while a run
+// copied from that request's own words (before or after the template) is refused.
+func TestPastedFromShownAlignsEachRequestToTheTemplate(t *testing.T) {
+	template := "write a long description of this film for a festival booklet"
+	shown := members(
+		template+" the lady had issues is a spy thriller set in vienna about a stolen formula",
+		template+" a quiet harbour town hides a smuggling ring run by the mayor and his sons",
+		template+" two rival chefs compete for a single michelin star in a small paris bistro",
+		// Shown later by a coverage retry: other words first, then the template.
+		"please help me improve this prompt for much better results today "+template,
+	)
+	const reps = 3
+	if pastedFromShown(template, template, shown, reps) {
+		t.Error("the template's own wording was refused once a retry showed a request that puts it after other words")
+	}
+	if pastedFromShown("describe "+template, template, shown, reps) {
+		t.Error("a phrase of the template's wording was refused once a retry showed a request that puts it after other words")
+	}
+	if !pastedFromShown("please help me improve this prompt for much better results", template, shown, reps) {
+		t.Error("a run of the retry request's own words before the template was accepted")
+	}
+}
+
 // A template cluster is told which wording is fixed, a phrase copying one
 // request's fill is refused, and the suggestion is categorised as a template.
 func TestSuggestTemplateCluster(t *testing.T) {

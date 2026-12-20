@@ -2073,7 +2073,7 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		}
 	}
 	if umErr != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr), jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewPayloadUnmarshalError(umErr, len(responseBody)), jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse)
 	}
 
 	// Use centralized Vertex converter
@@ -2113,7 +2113,7 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
 		var rawResponseMap map[string]interface{}
 		if err := sonic.Unmarshal(resp.Body(), &rawResponseMap); err != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderRawResponseUnmarshal, err), jsonBody, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewPayloadRawResponseUnmarshalError(err, len(resp.Body())), jsonBody, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse)
 		}
 		bifrostResponse.ExtraFields.RawResponse = rawResponseMap
 	}
@@ -4213,6 +4213,7 @@ func (provider *VertexProvider) gcsListAllObjects(ctx *schemas.BifrostContext, a
 		statusCode := resp.StatusCode()
 		var listResp gcsObjectListResponse
 		var unmarshalErr error
+		bodyLen := len(resp.Body()) // the response is released before the error is built
 		if statusCode == fasthttp.StatusOK {
 			unmarshalErr = sonic.Unmarshal(resp.Body(), &listResp)
 		}
@@ -4228,7 +4229,7 @@ func (provider *VertexProvider) gcsListAllObjects(ctx *schemas.BifrostContext, a
 			return nil, apiErr
 		}
 		if unmarshalErr != nil {
-			return nil, providerUtils.NewBifrostOperationError("failed to parse GCS list response", unmarshalErr)
+			return nil, providerUtils.NewBifrostOperationError("failed to parse GCS list response", providerUtils.PayloadParseError(unmarshalErr, bodyLen))
 		}
 
 		objects = append(objects, listResp.Items...)
@@ -4703,7 +4704,7 @@ func (provider *VertexProvider) gcsGetObjectMetadata(ctx *schemas.BifrostContext
 	}
 	var obj gcsObjectMetadata
 	if err := sonic.Unmarshal(resp.Body(), &obj); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS object metadata", err)
+		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS object metadata", providerUtils.PayloadParseError(err, len(resp.Body())))
 	}
 	return &obj, nil
 }
@@ -5114,7 +5115,7 @@ func (provider *VertexProvider) FileList(ctx *schemas.BifrostContext, keys []sch
 
 	var listResp gcsObjectListResponse
 	if err := sonic.Unmarshal(resp.Body(), &listResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS list response", err)
+		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS list response", providerUtils.PayloadParseError(err, len(resp.Body())))
 	}
 
 	files := make([]schemas.FileObject, 0, len(listResp.Items))
@@ -5201,7 +5202,7 @@ func (provider *VertexProvider) fileRetrieveByKey(ctx *schemas.BifrostContext, k
 
 	var obj gcsObjectMetadata
 	if err := sonic.Unmarshal(resp.Body(), &obj); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS object metadata", err)
+		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS object metadata", providerUtils.PayloadParseError(err, len(resp.Body())))
 	}
 
 	filename := obj.Metadata["bifrost_filename"]

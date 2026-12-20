@@ -3234,13 +3234,7 @@ func HandleProviderResponse[T any](responseBody []byte, response *T, requestBody
 			}
 		}
 
-		return nil, nil, &schemas.BifrostError{
-			IsBifrostError: true,
-			Error: &schemas.ErrorField{
-				Message: schemas.ErrProviderResponseUnmarshal,
-				Error:   structuredErr,
-			},
-		}
+		return nil, nil, NewPayloadUnmarshalError(structuredErr, len(responseBody))
 	}
 
 	if shouldCaptureRawRequest || sendBackRawResponse {

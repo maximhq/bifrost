@@ -434,7 +434,7 @@ func (provider *AzureProvider) listSpeechVoices(ctx *schemas.BifrostContext, key
 	}
 	var voices []AzureSpeechVoice
 	if err := sonic.Unmarshal(body, &voices); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 	return voices, nil
 }
@@ -780,7 +780,7 @@ func (provider *AzureProvider) speechTranscription(ctx *schemas.BifrostContext, 
 		}
 	}
 	if err != nil {
-		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), latency)
+		return nil, providerUtils.SetErrorLatency(providerUtils.NewPayloadUnmarshalError(err, len(responseBody)), latency)
 	}
 
 	response := ToBifrostTranscriptionResponse(&azureResponse)
@@ -1134,7 +1134,7 @@ func (provider *AzureProvider) speechShortAudioTranscription(ctx *schemas.Bifros
 	}
 	var azureResponse AzureSpeechShortAudioResponse
 	if err := sonic.Unmarshal(responseBody, &azureResponse); err != nil {
-		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), latency)
+		return nil, providerUtils.SetErrorLatency(providerUtils.NewPayloadUnmarshalError(err, len(responseBody)), latency)
 	}
 
 	// Azure sends no billing header for short audio, so an unreadable clip falls back to where speech ended.

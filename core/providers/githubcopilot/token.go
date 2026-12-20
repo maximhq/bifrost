@@ -168,7 +168,7 @@ func lookupPATHost(ctx context.Context, client *fasthttp.Client, userURL, pat st
 	var parsed copilotUserResponse
 	if err := sonic.Unmarshal(resp.Body(), &parsed); err != nil {
 		return "", providerUtils.NewProviderAPIError(
-			"github copilot: could not parse GitHub's Copilot seat response", err, resp.StatusCode(), nil, nil)
+			"github copilot: could not parse GitHub's Copilot seat response", providerUtils.PayloadParseError(err, len(resp.Body())), resp.StatusCode(), nil, nil)
 	}
 	baseURL, err := validateCopilotAPIBaseURL(parsed.Endpoints.API)
 	if err != nil {
@@ -288,7 +288,7 @@ func exchangeCopilotToken(
 	var parsed copilotTokenResponse
 	if err := sonic.Unmarshal(resp.Body(), &parsed); err != nil {
 		return nil, providerUtils.NewProviderAPIError(
-			"github copilot: could not parse GitHub's Copilot token response", err,
+			"github copilot: could not parse GitHub's Copilot token response", providerUtils.PayloadParseError(err, len(resp.Body())),
 			resp.StatusCode(), nil, nil)
 	}
 	if parsed.Token == "" {

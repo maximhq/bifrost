@@ -1217,7 +1217,7 @@ func (provider *HuggingFaceProvider) ImageGenerationStream(ctx *schemas.BifrostC
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				provider.logger.Warn(fmt.Sprintf("Failed to parse fal-ai stream response: %v", umErr))
+				provider.logger.Warn(fmt.Sprintf("Failed to parse fal-ai stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData))))
 				continue
 			}
 			// Extract images from response (handles both Data.Images and top-level Images).
@@ -1611,7 +1611,7 @@ func (provider *HuggingFaceProvider) ImageEditStream(ctx *schemas.BifrostContext
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				provider.logger.Warn(fmt.Sprintf("Failed to parse fal-ai stream response: %v", umErr))
+				provider.logger.Warn(fmt.Sprintf("Failed to parse fal-ai stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData))))
 				continue
 			}
 			// Extract images from response (handles both Data.Images and top-level Images).

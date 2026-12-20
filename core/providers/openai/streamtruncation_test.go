@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
@@ -3312,5 +3313,101 @@ func TestChatStreamWaitForUsageWaitsForEveryChoiceBeforeTrailingUsage(t *testing
 	}
 	if got := final.BifrostChatResponse.Usage.TotalTokens; got != 1100 {
 		t.Errorf("total_tokens = %d, want the trailing 1100 (usage after only one choice finished ended the wait)", got)
+	}
+}
+
+// warnLogger is a logger that keeps the text of every warning it is given.
+type warnLogger struct {
+	testNoopLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+// Warn keeps the formatted warning.
+func (l *warnLogger) Warn(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, fmt.Sprintf(msg, args...))
+}
+
+// TestStreamEventThatFailsToParseIsReportedWithoutItsPayload: a chat or Responses
+// stream event whose data is not JSON is skipped with a warning that names the parse
+// failure by kind and length only, and neither that warning nor any error chunk the
+// caller receives quotes the event; the stream goes on to its next event.
+func TestStreamEventThatFailsToParseIsReportedWithoutItsPayload(t *testing.T) {
+	const marker = "malformed-payload-marker"
+	malformed := "data: {\"id\": \"chatcmpl-x\", " + marker + " not json\n\n"
+	stop := "stop"
+	cases := map[string]struct {
+		body string
+		open func(p *OpenAIProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError)
+	}{
+		"chat": {
+			body: malformed + chatChunk("ok", nil) + chatChunk("", &stop) + "data: [DONE]\n\n",
+			open: func(p *OpenAIProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				return p.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+			},
+		},
+		"responses": {
+			body: "event: response.output_text.delta\n" + malformed +
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n" +
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"r1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"output\":[]}}\n\n",
+			open: func(p *OpenAIProvider) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				return p.ResponsesStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "repro-model",
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+					}},
+				})
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := completeSSEServer(t, tc.body)
+			defer server.Close()
+			logger := &warnLogger{}
+			provider := NewOpenAIProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL}}, logger)
+			stream, bifrostErr := tc.open(provider)
+			if bifrostErr != nil {
+				t.Fatalf("stream setup failed: %v", bifrostErr)
+			}
+			var text strings.Builder
+			for _, c := range collectChunks(t, stream) {
+				if c.BifrostError != nil {
+					wire, _ := sonic.Marshal(c.BifrostError)
+					if strings.Contains(string(wire), marker) {
+						t.Errorf("an error chunk quotes the event: %s", wire)
+					}
+				}
+				if r := c.BifrostChatResponse; r != nil {
+					for _, choice := range r.Choices {
+						if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+							text.WriteString(*choice.Delta.Content)
+						}
+					}
+				}
+				if r := c.BifrostResponsesStreamResponse; r != nil && r.Delta != nil {
+					text.WriteString(*r.Delta)
+				}
+			}
+			if !strings.Contains(text.String(), "ok") {
+				t.Errorf("the event after the one that failed to parse was not delivered: %q", text.String())
+			}
+			logger.mu.Lock()
+			defer logger.mu.Unlock()
+			parseWarned := false
+			for _, w := range logger.warns {
+				if strings.Contains(w, marker) {
+					t.Errorf("a warning quotes the event: %s", w)
+				}
+				parseWarned = parseWarned || strings.Contains(w, "failed to parse a provider payload")
+			}
+			if !parseWarned {
+				t.Errorf("no warning named the parse failure; warnings: %q", logger.warns)
+			}
+		})
 	}
 }

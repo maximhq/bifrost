@@ -1,6 +1,7 @@
 package bedrock
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -146,4 +147,33 @@ func TestBatchRetrievePartiallyCompletedJob(t *testing.T) {
 
 	assert.Equal(t, schemas.BatchStatusCompleted, resp.Status)
 	assert.Equal(t, schemas.BatchRequestCounts{Total: 1000, Completed: 680, Failed: 320}, resp.RequestCounts)
+}
+
+// batchWarnLogger records the warnings it is given.
+type batchWarnLogger struct {
+	noopLogger
+	warnings []string
+}
+
+// Warn records msg formatted with args.
+func (l *batchWarnLogger) Warn(msg string, args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
+}
+
+// TestBedrockBatchResultLineThatFailsToParseIsReportedWithoutItsContent: a results
+// line that is not JSON is reported in the batch errors and the warning by the parser
+// error's kind and the line's length only, and the lines after it are still read.
+func TestBedrockBatchResultLineThatFailsToParseIsReportedWithoutItsContent(t *testing.T) {
+	logger := &batchWarnLogger{}
+	provider := &BedrockProvider{logger: logger}
+	content := []byte(`{"recordId": secret-marker-93 not json` + "\n" +
+		`{"recordId":"r2","modelOutput":{"content":[{"type":"text","text":"ok"}]}}` + "\n")
+	results, parseErrors := parseBatchResultsJSONL(content, provider)
+	require.Len(t, results, 1)
+	assert.Equal(t, "r2", results[0].CustomID)
+	require.Len(t, parseErrors, 1)
+	assert.NotContains(t, parseErrors[0].Message, "secret-marker")
+	assert.Contains(t, parseErrors[0].Message, " bytes")
+	require.Len(t, logger.warnings, 1)
+	assert.NotContains(t, logger.warnings[0], "secret-marker")
 }

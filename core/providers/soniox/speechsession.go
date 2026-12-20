@@ -502,7 +502,7 @@ func (s *sonioxSpeechSession) readLoop() {
 
 		s.mu.Lock()
 		if decodeErr != nil {
-			s.failLocked(providerUtils.NewBifrostOperationError("invalid soniox text-to-speech frame", decodeErr))
+			s.failLocked(providerUtils.NewBifrostOperationError("invalid soniox text-to-speech frame", providerUtils.PayloadParseError(decodeErr, len(data))))
 		}
 		out := s.handleFrameLocked(&frame, s.frameOut[:0])
 		stop := s.finished || s.err != nil

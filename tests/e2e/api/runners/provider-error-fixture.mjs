@@ -65,6 +65,10 @@ behaviours["upstream-error-stalled"] = () => ({ status: 502, headers: {}, body: 
 // upstream-error-oversized answers 400 with an error body of more than 600 KiB of decoded bytes, past the 512 KiB the
 // gateway reads of a streamed request's error body.
 behaviours["upstream-error-oversized"] = () => ({ status: 400, headers: {}, body: errorBody("oversized-error-marker " + "x".repeat(600 * 1024), "invalid_request_error", "oversized") });
+// upstream-malformed-json answers 200 with a body that is not JSON and carries a marker, so a gateway that parses
+// it fails, and the error it returns must not quote the body. raw: the body is sent as written, streamed or not,
+// never parsed as a completion.
+behaviours["upstream-malformed-json"] = () => ({ status: 200, headers: {}, body: '{"id": "chatcmpl-x", malformed-payload-marker not json', raw: true });
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
 // upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,
@@ -231,6 +235,13 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
+	// Anthropic batch results for batch msgbatch_malformed_line: one result line, then a line that is not JSON and
+	// carries a marker, so the gateway's parse error for that line must not quote it.
+	if (req.method === "GET" && path === "/v1/messages/batches/msgbatch_malformed_line/results") {
+		const ok = { custom_id: "r1", result: { type: "succeeded", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-test", content: [{ type: "text", text: "hello" }], stop_reason: "end_turn", usage: { input_tokens: 3, output_tokens: 1 } } } };
+		res.writeHead(200, { "Content-Type": "application/binary" });
+		return res.end(JSON.stringify(ok) + "\n" + '{"custom_id": "r2", malformed-line-marker not json' + "\n");
+	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
@@ -386,6 +397,9 @@ const server = http.createServer((req, res) => {
 		}
 		const r = behaviour();
 		const answer = () => {
+			if (r.raw) {
+				return send(r.status, r.headers, r.body);
+			}
 			if (r.stall) {
 				res.writeHead(r.status, { "Content-Type": "application/json", "Content-Length": "1000", ...r.headers });
 				res.write(r.body);

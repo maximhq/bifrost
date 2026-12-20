@@ -264,7 +264,7 @@ func (provider *HuggingFaceProvider) getModelInferenceProviderMapping(ctx contex
 
 	var mappingResp HuggingFaceInferenceProviderMappingResponse
 	if err := sonic.Unmarshal(body, &mappingResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err)
+		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, providerUtils.PayloadParseError(err, len(body)))
 	}
 
 	mappings := convertToInferenceProviderMappings(&mappingResp)

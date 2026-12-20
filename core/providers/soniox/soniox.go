@@ -137,10 +137,10 @@ func (provider *SonioxProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 
 	var sttModels, ttsModels SonioxListModelsResponse
 	if err := sonic.Unmarshal(sttBody, &sttModels); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(sttBody))
 	}
 	if err := sonic.Unmarshal(ttsBody, &ttsModels); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(ttsBody))
 	}
 	combined := SonioxListModelsResponse{Models: append(sttModels.Models, ttsModels.Models...)}
 
@@ -435,7 +435,7 @@ func (provider *SonioxProvider) Transcription(ctx *schemas.BifrostContext, key s
 	}
 	var file SonioxFile
 	if err := sonic.Unmarshal(fileBody, &file); err != nil || file.ID == "" {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(fileBody))
 	}
 	var job SonioxTranscription
 	jobUnknown := false // Soniox may hold a job this call never heard of
@@ -472,7 +472,7 @@ func (provider *SonioxProvider) Transcription(ctx *schemas.BifrostContext, key s
 	}
 	if err := sonic.Unmarshal(jobBody, &job); err != nil || job.ID == "" {
 		jobUnknown = true
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(jobBody))
 	}
 
 	// 3. Poll the job until it finishes, for at most the provider's request timeout.
@@ -499,7 +499,7 @@ func (provider *SonioxProvider) Transcription(ctx *schemas.BifrostContext, key s
 			return nil, bifrostErr
 		}
 		if err := sonic.Unmarshal(jobBody, &job); err != nil {
-			return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+			return nil, providerUtils.NewPayloadUnmarshalError(err, len(jobBody))
 		}
 	}
 
@@ -519,7 +519,7 @@ func (provider *SonioxProvider) Transcription(ctx *schemas.BifrostContext, key s
 		}
 	}
 	if err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(transcriptBody))
 	}
 
 	response := ToBifrostTranscriptionResponse(&transcript, job.AudioDurationMs)
