@@ -17,7 +17,7 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// RelayCredentialAction is an action a caller takes on per-user relay credentials that are not
+// RelayCredentialAction is an action a requester takes on per-user relay credentials that are not
 // their own.
 type RelayCredentialAction string
 
@@ -33,8 +33,8 @@ type RelayCredentialManager interface {
 	// IsRelayAllowedForUser reports whether the user may call the relay named relayName, which
 	// decides whether they may connect their own credential to it.
 	IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool
-	// IsRelayCredentialActionAllowedOnOthers reports whether the caller of ctx may take action on
-	// relay credentials that are not their own. A caller may always act on their own.
+	// IsRelayCredentialActionAllowedOnOthers reports whether the requester of ctx may take action on
+	// relay credentials that are not their own. A requester may always act on their own.
 	IsRelayCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action RelayCredentialAction) bool
 }
 
@@ -93,9 +93,9 @@ type relaySessionRow struct {
 	UpdatedAt       *string            `json:"updated_at,omitempty"`
 	Scopes          []string           `json:"scopes,omitempty"`
 	HasRefreshToken *bool              `json:"has_refresh_token,omitempty"`
-	// OwnedByCaller marks a row bound to the calling user's own identity (user mode, their user
-	// ID), which the caller manages end to end.
-	OwnedByCaller bool `json:"owned_by_caller"`
+	// IsOwn marks a row bound to the requesting user's own identity (user mode, their user ID),
+	// which they manage end to end.
+	IsOwn bool `json:"is_own"`
 }
 
 // relaySessionRowOf is the relay wire shape of a row read from the credential tables.
@@ -116,7 +116,7 @@ func relaySessionRowOf(row mcpSessionRow) relaySessionRow {
 		UpdatedAt:       row.UpdatedAt,
 		Scopes:          row.Scopes,
 		HasRefreshToken: row.HasRefreshToken,
-		OwnedByCaller:   row.OwnedByCaller,
+		IsOwn:           row.OwnedByCaller,
 	}
 }
 
@@ -128,9 +128,9 @@ type relaySessionsListResponse struct {
 	Offset     int               `json:"offset"`
 }
 
-// list returns the relay credentials and pending sign-ins visible to the caller, filtered and
+// list returns the relay credentials and pending sign-ins visible to the requester, filtered and
 // paginated as the MCP sessions list is (q, status, auth_mode, kind, virtual_key_id, user_id,
-// identity, limit, offset), with relay_name in place of mcp_client_id. A caller who may not list
+// identity, limit, offset), with relay_name in place of mcp_client_id. A requester who may not list
 // others' credentials sees only their own user-mode rows.
 func (h *RelaySessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	q, ok := parseMCPSessionsListQuery(ctx)
@@ -140,9 +140,9 @@ func (h *RelaySessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	q.Filters.MCPClientIDs = nil
 	q.Filters.TargetKind = schemas.CredentialTargetRelay
 	q.Filters.TargetIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("relay_name")))
-	caller := callerUserIDFromCtx(ctx)
+	userID := callerUserIDFromCtx(ctx)
 	rows := []mcpSessionRow{}
-	if h.relayManager.IsRelayCredentialActionAllowedOnOthers(ctx, RelayCredentialActionList) || narrowToOwnRows(&q.Filters, caller) {
+	if h.relayManager.IsRelayCredentialActionAllowedOnOthers(ctx, RelayCredentialActionList) || narrowToOwnRows(&q.Filters, userID) {
 		var err error
 		rows, err = collectSessionRows(ctx, h.store.ConfigStore, q)
 		if err != nil {
@@ -156,7 +156,7 @@ func (h *RelaySessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	end := min(start+q.Limit, totalCount)
 	page := make([]relaySessionRow, 0, end-start)
 	for _, row := range rows[start:end] {
-		row.OwnedByCaller = ownedByCaller(row.AuthMode, row.UserID, caller)
+		row.OwnedByCaller = ownedByCaller(row.AuthMode, row.UserID, userID)
 		page = append(page, relaySessionRowOf(row))
 	}
 	SendJSON(ctx, relaySessionsListResponse{
@@ -168,21 +168,21 @@ func (h *RelaySessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	})
 }
 
-// narrowToOwnRows limits filters to caller's own user-mode rows and reports whether any row can
+// narrowToOwnRows limits filters to the user-mode rows of userID and reports whether any row can
 // still match: none can for a request with no signed-in user, or one that filters to other modes
 // or other users.
-func narrowToOwnRows(filters *configstore.MCPSessionsFilterParams, caller string) bool {
-	if caller == "" {
+func narrowToOwnRows(filters *configstore.MCPSessionsFilterParams, userID string) bool {
+	if userID == "" {
 		return false
 	}
 	if len(filters.AuthModes) > 0 && !slices.Contains(filters.AuthModes, string(schemas.MCPAuthModeUser)) {
 		return false
 	}
-	if len(filters.UserIDs) > 0 && !slices.Contains(filters.UserIDs, caller) {
+	if len(filters.UserIDs) > 0 && !slices.Contains(filters.UserIDs, userID) {
 		return false
 	}
 	filters.AuthModes = []string{string(schemas.MCPAuthModeUser)}
-	filters.UserIDs = []string{caller}
+	filters.UserIDs = []string{userID}
 	return true
 }
 
@@ -279,7 +279,7 @@ func (h *RelaySessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 }
 
 // revoke hard-deletes a relay credential or pending sign-in and any pending flow rows of the same
-// identity and relay (revokeSessionRow). A caller revokes their own rows, and anyone else's only
+// identity and relay (revokeSessionRow). A requester revokes their own rows, and anyone else's only
 // when the server lets them act on others' relay credentials; otherwise 403.
 func (h *RelaySessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 	revokeSessionRow(ctx, sessionRevoke{
@@ -355,7 +355,7 @@ func (h *RelaySessionsHandler) oauthFlowStart(ctx *fasthttp.RequestCtx) {
 	sendUpstreamAuthorizeURL(ctx, h.store, flow.ID, "[relay/sessions]")
 }
 
-// loadOAuthFlow loads the relay sign-in the path names for a caller allowed to complete it. On
+// loadOAuthFlow loads the relay sign-in the path names for a requester allowed to complete it. On
 // failure it has written the answer and returns false.
 func (h *RelaySessionsHandler) loadOAuthFlow(ctx *fasthttp.RequestCtx) (*tables.TableMCPOauthFlow, bool) {
 	flowID, ok := ctx.UserValue("id").(string)
@@ -391,7 +391,7 @@ type relayHeadersFlowDetailResponse struct {
 }
 
 // headerFlowDetail returns a pending relay header submission for the submission page: the header
-// names the relay declares and which ones the caller already submitted. Reached as
+// names the relay declares and which ones were already submitted. Reached as
 // oauthFlowDetail is, with the relay_headers_auth temp token.
 func (h *RelaySessionsHandler) headerFlowDetail(ctx *fasthttp.RequestCtx) {
 	flowID, ok := ctx.UserValue("id").(string)
@@ -434,9 +434,9 @@ func (h *RelaySessionsHandler) headerFlowDetail(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, resp)
 }
 
-// headerFlowSubmit stores the caller's values for a pending relay header submission, checked
+// headerFlowSubmit stores the submitted values for a pending relay header submission, checked
 // against the header names the relay declares, and consumes the flow. Nothing is dialed: the
-// relay sends the values on the caller's next call.
+// relay sends the values on the identity's next call.
 func (h *RelaySessionsHandler) headerFlowSubmit(ctx *fasthttp.RequestCtx) {
 	if h.store.MCPHeadersProvider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "per-user headers credential provider is not configured")

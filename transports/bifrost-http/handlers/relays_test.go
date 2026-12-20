@@ -848,7 +848,7 @@ func TestRelaysHandlerRetiresPerUserCredentialsOnEdit(t *testing.T) {
 }
 
 // relayCredentialAccess is a RelayCredentialManager granting each user the relays listed for them,
-// and letting callers act on others' relay credentials when others is set.
+// and letting anyone act on others' relay credentials when others is set.
 type relayCredentialAccess struct {
 	allowed map[string][]string
 	others  bool
@@ -869,9 +869,9 @@ func (a relayCredentialAccess) IsRelayCredentialActionAllowedOnOthers(*fasthttp.
 	return a.others
 }
 
-// callRelaySessions calls one relay sessions route as callerUserID ("" for none) and returns its
+// callRelaySessions calls one relay sessions route as the user userID ("" for none) and returns its
 // status, body and the audit changes it recorded.
-func callRelaySessions(t *testing.T, route func(*fasthttp.RequestCtx), method, uri, body, id, callerUserID string) (int, string, []configstore.AuditChange) {
+func callRelaySessions(t *testing.T, route func(*fasthttp.RequestCtx), method, uri, body, id, userID string) (int, string, []configstore.AuditChange) {
 	t.Helper()
 	var req fasthttp.Request
 	req.Header.SetMethod(method)
@@ -883,8 +883,8 @@ func callRelaySessions(t *testing.T, route func(*fasthttp.RequestCtx), method, u
 	if id != "" {
 		ctx.SetUserValue("id", id)
 	}
-	if callerUserID != "" {
-		ctx.SetUserValue(schemas.BifrostContextKeyUserID, callerUserID)
+	if userID != "" {
+		ctx.SetUserValue(schemas.BifrostContextKeyUserID, userID)
 	}
 	route(ctx)
 	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
@@ -906,8 +906,8 @@ func TestRelaySessionsConnect_ConnectsTheUsersOwnRelayCredential(t *testing.T) {
 	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "shared", BaseURL: "https://shared.example.com",
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk")}}, ""))
 	h := NewRelaySessionsHandler(cfg, &evictionLog{}, relayCredentialAccess{allowed: map[string][]string{"alice": {"crm", "tickets", "shared"}}}, nil)
-	connect := func(body, caller string) (int, map[string]any, []configstore.AuditChange) {
-		status, raw, changes := callRelaySessions(t, h.connect, fasthttp.MethodPost, "/api/relay-sessions/connect", body, "", caller)
+	connect := func(body, user string) (int, map[string]any, []configstore.AuditChange) {
+		status, raw, changes := callRelaySessions(t, h.connect, fasthttp.MethodPost, "/api/relay-sessions/connect", body, "", user)
 		var answer map[string]any
 		require.NoError(t, json.Unmarshal([]byte(raw), &answer), raw)
 		return status, answer, changes
@@ -939,9 +939,9 @@ func TestRelaySessionsConnect_ConnectsTheUsersOwnRelayCredential(t *testing.T) {
 	assert.Equal(t, schemas.RelayCredentialTarget("tickets"), headerFlow.Target())
 
 	for _, tc := range []struct {
-		body, caller string
-		status       int
-		message      string
+		body, user string
+		status     int
+		message    string
 	}{
 		{`{"relay_name":"crm"}`, "bob", fasthttp.StatusNotFound, "Relay not found"},
 		{`{"relay_name":"gone"}`, "alice", fasthttp.StatusNotFound, "Relay not found"},
@@ -950,18 +950,18 @@ func TestRelaySessionsConnect_ConnectsTheUsersOwnRelayCredential(t *testing.T) {
 		{`{"mcp_client_id":"client-notes"}`, "alice", fasthttp.StatusBadRequest, "relay_name is required"},
 		{`{"relay_name":"crm","origin":"elsewhere"}`, "alice", fasthttp.StatusBadRequest, "Unknown origin"},
 	} {
-		status, raw, changes := callRelaySessions(t, h.connect, fasthttp.MethodPost, "/api/relay-sessions/connect", tc.body, "", tc.caller)
+		status, raw, changes := callRelaySessions(t, h.connect, fasthttp.MethodPost, "/api/relay-sessions/connect", tc.body, "", tc.user)
 		assert.Equal(t, tc.status, status, tc.body)
 		assert.Contains(t, raw, tc.message, tc.body)
 		assert.Empty(t, changes, tc.body)
 	}
 }
 
-// TestRelaySessionsList_ListsRelayRowsAndOnlyTheCallersOwnWithoutAccessToOthers: the relay list
+// TestRelaySessionsList_ListsRelayRowsAndOnlyTheUsersOwnWithoutAccessToOthers: the relay list
 // carries relay credentials and pending sign-ins, never an MCP client's, each naming its relay. A
-// caller who may act on others' relay credentials sees every one; any other caller sees only
+// user who may act on others' relay credentials sees every one; any other user sees only
 // their own user-mode rows, and a request without a signed-in user sees none.
-func TestRelaySessionsList_ListsRelayRowsAndOnlyTheCallersOwnWithoutAccessToOthers(t *testing.T) {
+func TestRelaySessionsList_ListsRelayRowsAndOnlyTheUsersOwnWithoutAccessToOthers(t *testing.T) {
 	cfg, store := newSignInConfig(t)
 	ctx := context.Background()
 	createSignInClient(t, store, headersNotesClient(), false)
@@ -980,8 +980,8 @@ func TestRelaySessionsList_ListsRelayRowsAndOnlyTheCallersOwnWithoutAccessToOthe
 		ID: "relay-flow-alice", TargetKind: schemas.CredentialTargetRelay, TargetID: "calendar", OauthConfigID: "oauth-notes", State: "s-1",
 		UserID: schemas.Ptr("alice"), FlowMode: "user", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
 	}))
-	list := func(h *RelaySessionsHandler, query, caller string) (ids []string, relays []string) {
-		status, raw, _ := callRelaySessions(t, h.list, fasthttp.MethodGet, "/api/relay-sessions?"+query, "", "", caller)
+	list := func(h *RelaySessionsHandler, query, user string) (ids []string, relays []string) {
+		status, raw, _ := callRelaySessions(t, h.list, fasthttp.MethodGet, "/api/relay-sessions?"+query, "", "", user)
 		require.Equal(t, fasthttp.StatusOK, status, raw)
 		var page relaySessionsListResponse
 		require.NoError(t, json.Unmarshal([]byte(raw), &page))
@@ -1013,10 +1013,10 @@ func TestRelaySessionsList_ListsRelayRowsAndOnlyTheCallersOwnWithoutAccessToOthe
 	assert.Empty(t, ids)
 }
 
-// TestRelaySessionsRevoke_RemovesTheCallersOwnRelayRows: a caller revokes their own relay
+// TestRelaySessionsRevoke_RemovesTheUsersOwnRelayRows: a user revokes their own relay
 // credential, and another identity's only when they may act on others' relay credentials. An MCP
 // client's row answers 404 as an unknown ID does and stays in place.
-func TestRelaySessionsRevoke_RemovesTheCallersOwnRelayRows(t *testing.T) {
+func TestRelaySessionsRevoke_RemovesTheUsersOwnRelayRows(t *testing.T) {
 	cfg, store := newSignInConfig(t)
 	ctx := context.Background()
 	createSignInClient(t, store, headersNotesClient(), false)
@@ -1097,12 +1097,12 @@ func TestRelaySessionsOAuthFlowDetail_NamesTheRelay(t *testing.T) {
 	}
 }
 
-// TestRelaySessionsHeaderFlow_StoresTheCallersValuesForTheRelay: the relay submission page serves a
+// TestRelaySessionsHeaderFlow_StoresTheSubmittedValuesForTheRelay: the relay submission page serves a
 // flow for a per_user_headers relay, naming the relay and the headers it declares, and stores the
 // submitted values for the relay under the flow's identity, with nothing dialed. The audit row
 // names the relay and the header names, never a value. An MCP client's flow, and a flow whose relay
 // is gone, are not found there.
-func TestRelaySessionsHeaderFlow_StoresTheCallersValuesForTheRelay(t *testing.T) {
+func TestRelaySessionsHeaderFlow_StoresTheSubmittedValuesForTheRelay(t *testing.T) {
 	cfg, store := newSignInConfig(t)
 	ctx := context.Background()
 	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com",

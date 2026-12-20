@@ -377,8 +377,8 @@ func (r sessionRows) oauthToken(ctx context.Context, rowID string) (*tables.Tabl
 
 // collectSessionRows reads the credential and pending flow rows q matches from the four
 // per-user credential tables (only q.Filters.TargetKind's, MCP client when unset), drops a
-// pending flow whose binding already holds a credential, and sorts them newest first. The
-// caller pages the result.
+// pending flow whose binding already holds a credential, and sorts them newest first. Paging is
+// left to the route.
 func collectSessionRows(ctx context.Context, store configstore.ConfigStore, q mcpSessionsListQuery) ([]mcpSessionRow, error) {
 	// Skip store calls we know can't contribute rows. Cuts pointless DB
 	// work for common filter shapes:
@@ -1230,7 +1230,7 @@ func missingCallerHeaderKeys(ctx context.Context, provider schemas.MCPHeadersPro
 }
 
 // revoke hard-deletes an MCP client's per-user credential or pending flow row and any pending
-// flow rows of the same identity and client (revokeSessionRow). Of the rows they can see, a caller
+// flow rows of the same identity and client (revokeSessionRow). Of the rows they can see, a user
 // revokes their own, and anyone else's only when the server lets them act on others'
 // credentials; otherwise 403. A revoked credential's discovery is dropped on every node.
 func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
@@ -1275,7 +1275,7 @@ type sessionRevoke struct {
 	auditSnapshot          func(kind string, target schemas.CredentialTarget, authMode string, userID, virtualKeyID *string) map[string]any
 }
 
-// allowed reports whether the caller may revoke a row of authMode bound to rowUserID: their own
+// allowed reports whether the requester may revoke a row of authMode bound to rowUserID: their own
 // always, anyone else's when r.mayActOnOthers says so.
 func (r sessionRevoke) allowed(ctx *fasthttp.RequestCtx, authMode string, rowUserID *string) bool {
 	if ownedByCaller(authMode, rowUserID, callerUserIDFromCtx(ctx)) {
@@ -1291,8 +1291,8 @@ func (r sessionRevoke) allowed(ctx *fasthttp.RequestCtx, authMode string, rowUse
 // remains live upstream until natural expiry. Every row kind the list returns can be revoked: a
 // header credential, a pending header flow, a pending OAuth flow and an OAuth token.
 //
-// A row the caller cannot see, or one held for another kind of target, answers 404. Of the rows
-// they can see, a caller revokes their own, and anyone else's only when r allows it; otherwise
+// A row the requester cannot see, or one held for another kind of target, answers 404. Of the rows
+// they can see, a requester revokes their own, and anyone else's only when r allows it; otherwise
 // 403.
 func revokeSessionRow(ctx *fasthttp.RequestCtx, r sessionRevoke, id any) {
 	rowID, ok := id.(string)
@@ -1544,7 +1544,7 @@ func (h *MCPSessionsHandler) flowStart(ctx *fasthttp.RequestCtx) {
 }
 
 // sendUpstreamAuthorizeURL answers the upstream provider authorize URL of the pending flow
-// flowID, which the caller has already loaded and checked: a stale flow answers 410.
+// flowID, already loaded and checked by the route: a stale flow answers 410.
 func sendUpstreamAuthorizeURL(ctx *fasthttp.RequestCtx, store *lib.Config, flowID, logScope string) {
 	if store.OAuthProvider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")

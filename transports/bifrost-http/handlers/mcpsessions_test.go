@@ -500,8 +500,8 @@ func TestMCPSessionsRoutesNeverReachARelaysRows(t *testing.T) {
 	assert.NotNil(t, tok, "the relay's token is left in place")
 }
 
-// doMCPRequestAs is doMCPRequest for a signed-in user callerUserID.
-func doMCPRequestAs(t *testing.T, handler func(*fasthttp.RequestCtx), method, body, id, callerUserID string) (int, string) {
+// doMCPRequestAs is doMCPRequest for the signed-in user userID.
+func doMCPRequestAs(t *testing.T, handler func(*fasthttp.RequestCtx), method, body, id, userID string) (int, string) {
 	t.Helper()
 	var req fasthttp.Request
 	req.Header.SetMethod(method)
@@ -509,7 +509,7 @@ func doMCPRequestAs(t *testing.T, handler func(*fasthttp.RequestCtx), method, bo
 	req.SetBodyString(body)
 	ctx := initCtx(&req)
 	ctx.SetUserValue("id", id)
-	ctx.SetUserValue(schemas.BifrostContextKeyUserID, callerUserID)
+	ctx.SetUserValue(schemas.BifrostContextKeyUserID, userID)
 	handler(ctx)
 	return ctx.Response.StatusCode(), string(ctx.Response.Body())
 }

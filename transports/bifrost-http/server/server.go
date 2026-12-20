@@ -191,7 +191,7 @@ type ServerCallbacks interface {
 	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
 	// IsRelayAllowedForUser reports whether the user may call the relay named relayName.
 	IsRelayAllowedForUser(ctx context.Context, relayName, userID string) bool
-	// IsRelayCredentialActionAllowedOnOthers reports whether the caller may list or revoke per-user relay credentials that are not their own.
+	// IsRelayCredentialActionAllowedOnOthers reports whether the requester may list or revoke per-user relay credentials that are not their own.
 	IsRelayCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.RelayCredentialAction) bool
 	// IsMCPCredentialActionAllowedOnOthers reports whether the caller may take action on a per-user MCP credential that is not their own.
 	IsMCPCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.MCPCredentialAction) bool
@@ -802,7 +802,7 @@ func (s *BifrostHTTPServer) IsRelayAllowedForUser(ctx context.Context, relayName
 	return plugin.IsRelayAllowedForUser(ctx, relayName, userID)
 }
 
-// IsRelayCredentialActionAllowedOnOthers reports whether the caller may list or revoke per-user
+// IsRelayCredentialActionAllowedOnOthers reports whether the requester may list or revoke per-user
 // relay credentials that are not their own: whoever reaches those routes may act on every
 // credential.
 func (s *BifrostHTTPServer) IsRelayCredentialActionAllowedOnOthers(_ *fasthttp.RequestCtx, _ handlers.RelayCredentialAction) bool {

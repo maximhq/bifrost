@@ -325,7 +325,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 }
 
 // flowOrigin returns the dashboard page the flow under state started from, its
-// target (an MCP client or a relay) and the return URL its caller named. A failed
+// target (an MCP client or a relay) and the return URL named when it started. A failed
 // lookup is logged and returns none of them, which keeps the default page.
 func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin string, target schemas.CredentialTarget, returnURL string) {
 	if state == "" || h.store == nil || h.store.ConfigStore == nil {
