@@ -95,7 +95,8 @@
 			"allTabs": "全部標籤",
 			"currentTab": "目前標籤",
 			"poweredBy": "技術支援",
-			"mcpUsage": "MCP 用量"
+			"mcpUsage": "MCP 用量",
+			"failed": "匯出失敗，請再試一次。"
 		},
 		"charts": {
 			"requestVolume": "請求量",

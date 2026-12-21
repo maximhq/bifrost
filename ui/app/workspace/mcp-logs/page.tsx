@@ -4,6 +4,7 @@ import { MCPFilterSidebar } from "@/components/filters/mcpFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
@@ -25,15 +26,18 @@ import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { parseAsArrayOf, parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createMCPColumns } from "./views/columns";
 import { MCPEmptyState } from "./views/emptyState";
 import { McpHeaderView } from "./views/mcpHeaderView";
 import { MCPMetricStrip } from "./views/mcpMetricStrip";
-import { MCPLogDetailSheet } from "./views/mcpLogDetailsSheet";
 import { MCPLogsDataTable } from "./views/mcpLogsTable";
 
+const loadMCPLogDetailSheet = () => import("./views/mcpLogDetailsSheet");
+const MCPLogDetailSheet = lazy(() => loadMCPLogDetailSheet().then((mod) => ({ default: mod.MCPLogDetailSheet })));
+
 export default function MCPLogsPage() {
+	usePrefetchWhenIdle(loadMCPLogDetailSheet);
 	const { t } = useTranslation("observability");
 	const [error, setError] = useState<string | null>(null);
 	const [showEmptyState, setShowEmptyState] = useState(false);
@@ -602,16 +606,20 @@ export default function MCPLogsPage() {
 						</div>
 
 						{/* Log Detail Sheet */}
-						<MCPLogDetailSheet
-							log={selectedLog}
-							open={selectedLogId !== null}
-							onOpenChange={(open) => !open && setUrlState({ selected_log: "" }, { history: "replace" })}
-							handleDelete={hasDeleteAccess ? handleDelete : undefined}
-							canReveal={hasRevealAccess}
-							onNavigate={handleLogNavigate}
-							hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
-							hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
-						/>
+						<LazyMount open={selectedLogId !== null}>
+							<MCPLogDetailSheet
+								log={selectedLog}
+								open={selectedLogId !== null}
+								onOpenChange={(open) => !open && setUrlState({ selected_log: "" }, { history: "replace" })}
+								handleDelete={hasDeleteAccess ? handleDelete : undefined}
+								canReveal={hasRevealAccess}
+								onNavigate={handleLogNavigate}
+								hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
+								hasNext={
+									selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)
+								}
+							/>
+						</LazyMount>
 					</div>
 				</div>
 			)}

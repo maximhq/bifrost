@@ -11,6 +11,7 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdownMenu";
 import { Input } from "@/components/ui/input";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { getErrorMessage } from "@/lib/store";
@@ -21,14 +22,18 @@ import { formatLogSearchInput, isLogIdSearch, type LogSearchMode, parseLogSearch
 import { getApiBaseUrl } from "@/lib/utils/port";
 import { getRangeForPeriod, TIME_PERIODS, withPeriodTimezone } from "@/lib/utils/timeRange";
 import { Calculator, ChevronDown, Download, ListTree, MoreVertical, Radio, RefreshCw, Search } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { LogsExportDialog } from "./logsExportDialog";
-import { RecalculateCostDialog, type RecalculateCostMode } from "./recalculateCostDialog";
+import type { RecalculateCostMode } from "./recalculateCostDialog";
 import { useTranslation } from "react-i18next";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { cn } from "@/lib/utils";
 import i18n from "@/lib/i18n";
+
+const loadLogsExportDialog = () => import("./logsExportDialog");
+const loadRecalculateCostDialog = () => import("./recalculateCostDialog");
+const LogsExportDialog = lazy(() => loadLogsExportDialog().then((mod) => ({ default: mod.LogsExportDialog })));
+const RecalculateCostDialog = lazy(() => loadRecalculateCostDialog().then((mod) => ({ default: mod.RecalculateCostDialog })));
 
 // One id for the whole recalculation lifecycle, so the start / progress / cancelling
 // / result updates all land on the same toast instead of stacking.
@@ -87,6 +92,7 @@ export function LogsHeaderView({
 	sortBy = "timestamp",
 	order = "desc",
 }: LogsHeaderViewProps) {
+	usePrefetchWhenIdle(loadLogsExportDialog, loadRecalculateCostDialog);
 	const { t } = useTranslation("observability");
 	const [recalcDialogOpen, setRecalcDialogOpen] = useState(false);
 	const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -480,7 +486,13 @@ export function LogsHeaderView({
 					</Button>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent align="end" className="w-64">
-					<DropdownMenuItem className="cursor-pointer items-start" onSelect={() => setExportDialogOpen(true)} data-testid="logs-export-btn">
+					<DropdownMenuItem
+						className="cursor-pointer items-start"
+						onMouseEnter={() => void loadLogsExportDialog()}
+						onFocus={() => void loadLogsExportDialog()}
+						onSelect={() => setExportDialogOpen(true)}
+						data-testid="logs-export-btn"
+					>
 						<Download className="mt-0.5" />
 						<div className="flex flex-col">
 							<span>{t("logs.export.exportCsv")}</span>
@@ -492,6 +504,12 @@ export function LogsHeaderView({
 					<DropdownMenuItem
 						className="cursor-pointer items-start"
 						disabled={recalcCancelRequested}
+						onMouseEnter={() => {
+							if (!isRecalcRunning) void loadRecalculateCostDialog();
+						}}
+						onFocus={() => {
+							if (!isRecalcRunning) void loadRecalculateCostDialog();
+						}}
 						onSelect={() => {
 							if (isRecalcRunning) {
 								void handleCancelRecalculate();
@@ -527,24 +545,28 @@ export function LogsHeaderView({
 				onReset={onResetColumns}
 			/>
 
-			<RecalculateCostDialog
-				open={recalcDialogOpen}
-				onOpenChange={setRecalcDialogOpen}
-				filters={filters}
-				totalLogs={totalLogs}
-				onConfirm={handleRecalculateCosts}
-			/>
+			<LazyMount open={recalcDialogOpen}>
+				<RecalculateCostDialog
+					open={recalcDialogOpen}
+					onOpenChange={setRecalcDialogOpen}
+					filters={filters}
+					totalLogs={totalLogs}
+					onConfirm={handleRecalculateCosts}
+				/>
+			</LazyMount>
 
-			<LogsExportDialog
-				open={exportDialogOpen}
-				onOpenChange={setExportDialogOpen}
-				filters={filters}
-				currentPageLogs={currentPageLogs}
-				totalLogs={totalLogs}
-				sortBy={sortBy}
-				order={order}
-				grouped={grouped}
-			/>
+			<LazyMount open={exportDialogOpen}>
+				<LogsExportDialog
+					open={exportDialogOpen}
+					onOpenChange={setExportDialogOpen}
+					filters={filters}
+					currentPageLogs={currentPageLogs}
+					totalLogs={totalLogs}
+					sortBy={sortBy}
+					order={order}
+					grouped={grouped}
+				/>
+			</LazyMount>
 		</div>
 	);
 }

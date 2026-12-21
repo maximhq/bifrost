@@ -95,7 +95,8 @@
 			"allTabs": "Tous les onglets",
 			"currentTab": "Onglet actuel",
 			"poweredBy": "Propulsé par",
-			"mcpUsage": "Utilisation MCP"
+			"mcpUsage": "Utilisation MCP",
+			"failed": "L'export a échoué. Réessayez."
 		},
 		"charts": {
 			"requestVolume": "Volume de requêtes",

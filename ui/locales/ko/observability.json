@@ -95,7 +95,8 @@
 			"allTabs": "모든 탭",
 			"currentTab": "현재 탭",
 			"poweredBy": "제공:",
-			"mcpUsage": "MCP 사용법"
+			"mcpUsage": "MCP 사용법",
+			"failed": "내보내기에 실패했습니다. 다시 시도하세요."
 		},
 		"charts": {
 			"requestVolume": "요청량",

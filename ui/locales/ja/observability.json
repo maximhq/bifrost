@@ -95,7 +95,8 @@
 			"allTabs": "すべてのタブ",
 			"currentTab": "現在のタブ",
 			"poweredBy": "提供：",
-			"mcpUsage": "MCP 使用"
+			"mcpUsage": "MCP 使用",
+			"failed": "エクスポートに失敗しました。もう一度お試しください。"
 		},
 		"charts": {
 			"requestVolume": "リクエスト量",

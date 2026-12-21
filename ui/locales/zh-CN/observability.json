@@ -95,7 +95,8 @@
 			"allTabs": "全部标签",
 			"currentTab": "当前标签",
 			"poweredBy": "技术支持",
-			"mcpUsage": "MCP 用量"
+			"mcpUsage": "MCP 用量",
+			"failed": "导出失败，请重试。"
 		},
 		"charts": {
 			"requestVolume": "请求量",
