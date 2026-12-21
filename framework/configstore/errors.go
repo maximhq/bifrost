@@ -71,3 +71,8 @@ var ErrProviderKeyConfigAcceptancePending = errors.New("cannot rename a provider
 // ErrProviderKeyRenameConfigClear is returned when an update tries to rename a file-backed key
 // while setting the accept-file marker in the same write.
 var ErrProviderKeyRenameConfigClear = errors.New("cannot rename a file-backed provider key while accepting config.json; rename the key separately or omit the config_hash clear")
+
+// ErrProviderKeyConfigResolutionStale is returned when an update tries to replace a pending
+// accept-file marker with a non-marker hash computed from a stale read. The client should
+// reload the key and retry so the pending acceptance is not lost.
+var ErrProviderKeyConfigResolutionStale = errors.New("config.json acceptance is pending for this key; reload the key and retry the update")

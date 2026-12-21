@@ -344,6 +344,10 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
+		if errors.Is(err, configstore.ErrProviderKeyConfigResolutionStale) {
+			SendError(ctx, fasthttp.StatusConflict, configstore.ErrProviderKeyConfigResolutionStale.Error())
+			return
+		}
 		if errors.Is(err, configstore.ErrProviderKeyConfigAcceptancePending) || errors.Is(err, configstore.ErrProviderKeyRenameConfigClear) {
 			if errors.Is(err, configstore.ErrProviderKeyConfigAcceptancePending) {
 				SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyConfigAcceptancePending.Error())

@@ -1219,10 +1219,21 @@ func TestUpdateProviderKey_RejectsRenameWhileConfigAcceptancePendingOrClearing(t
 	require.Equal(t, "old-name", stored.Name)
 	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
 
-	// Consume the marker with a same-name update, then verify a rename with a new clear marker
-	// is rejected and an ordinary rename preserves the baseline.
-	key.ConfigHash = "baseline-hash"
+	// A stale conflict resolution must not overwrite the pending marker with a file hash.
+	stale := key
+	stale.ConfigHash = "stale-file-hash"
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, stale), ErrProviderKeyConfigResolutionStale)
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Re-writing the marker itself is allowed.
 	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, key))
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Simulate startup consuming the marker, then verify a rename with a new clear marker is
+	// rejected and an ordinary rename preserves the baseline.
+	require.NoError(t, store.DB().Exec("UPDATE config_keys SET config_hash = ? WHERE key_id = ?", "baseline-hash", key.ID).Error)
 	renamed = key
 	renamed.Name = "new-name"
 	renamed.ConfigHash = ConfigAcceptFileHashMarker

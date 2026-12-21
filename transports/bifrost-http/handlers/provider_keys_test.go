@@ -2716,11 +2716,9 @@ func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
 	require.Equal(t, "bedrock-profile", stored.Name, "pending-marker rename must leave the stored key unchanged")
 	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash)
 
-	// Once the marker is consumed, renaming while clearing config_hash still breaks the file
-	// baseline, so reject both clear forms while keeping the stored name and hash unchanged.
-	storedKey := configstore.SchemaKeyFromTableKey(*stored)
-	storedKey.ConfigHash = fileHash
-	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", storedKey))
+	// Once startup consumes the marker, renaming while clearing config_hash still breaks the
+	// file baseline, so reject both clear forms while keeping the stored name and hash unchanged.
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET config_hash = ? WHERE key_id = ?", fileHash, "k1").Error)
 	for _, body := range []string{`{"name":"renamed-profile","config_hash":""}`, `{"name":"renamed-profile","config_hash":null}`} {
 		reqCtx = newTestRequestCtx(body)
 		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
