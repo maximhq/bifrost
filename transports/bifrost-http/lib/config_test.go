@@ -523,6 +523,52 @@ func TestLoadClientConfig_FileSyncKeepsMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, schemas.MCPProtocolVersion20250618, cfg.ClientConfig.MCPMaxProtocolVersion)
 }
 
+// A changed client section that omits mcp_server_auth_mode and oauth2_server_config keeps the
+// stored ones; a declared value, or source_of_truth config.json, still wins.
+func TestLoadClientConfig_FileSyncKeepsMCPServerAuthMode(t *testing.T) {
+	SetLogger(&testLogger{})
+	setup := func(t *testing.T) (*Config, *MockConfigStore) {
+		store := &MockConfigStore{}
+		cfg := &Config{ConfigStore: store}
+		var first ConfigData
+		require.NoError(t, json.Unmarshal([]byte(`{"client":{"drop_excess_requests":false}}`), &first))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
+		var oc tables.OAuth2ServerConfig
+		require.NoError(t, json.Unmarshal([]byte(`{"issuer_url":"https://issuer.example.com"}`), &oc))
+		cfg.ClientConfig.MCPServerAuthMode = tables.MCPServerAuthModeBoth
+		cfg.ClientConfig.OAuth2ServerConfig = &oc
+		require.NoError(t, store.UpdateClientConfig(context.Background(), cfg.ClientConfig))
+		return cfg, store
+	}
+	load := func(t *testing.T, cfg *Config, file string) {
+		var changed ConfigData
+		require.NoError(t, json.Unmarshal([]byte(file), &changed))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &changed))
+		require.True(t, cfg.ClientConfig.DropExcessRequests, "the file change was synced")
+	}
+
+	t.Run("omitted keeps stored", func(t *testing.T) {
+		cfg, store := setup(t)
+		load(t, cfg, `{"client":{"drop_excess_requests":true}}`)
+		for name, cc := range map[string]*configstore.ClientConfig{"live": cfg.ClientConfig, "stored": store.clientConfig} {
+			assert.Equal(t, tables.MCPServerAuthModeBoth, cc.MCPServerAuthMode, name)
+			require.NotNil(t, cc.OAuth2ServerConfig, name)
+			assert.Equal(t, "https://issuer.example.com", cc.OAuth2ServerConfig.IssuerURL.GetValue(), name)
+		}
+	})
+	t.Run("declared mode wins", func(t *testing.T) {
+		cfg, _ := setup(t)
+		load(t, cfg, `{"client":{"drop_excess_requests":true,"mcp_server_auth_mode":"headers"}}`)
+		assert.Equal(t, tables.MCPServerAuthModeHeaders, cfg.ClientConfig.MCPServerAuthMode)
+	})
+	t.Run("source of truth file wins", func(t *testing.T) {
+		cfg, _ := setup(t)
+		load(t, cfg, `{"source_of_truth":"config.json","client":{"drop_excess_requests":true}}`)
+		assert.Empty(t, cfg.ClientConfig.MCPServerAuthMode)
+		assert.Nil(t, cfg.ClientConfig.OAuth2ServerConfig)
+	})
+}
+
 // A config.json listing a telemetry collector twice still boots: every entry for it is dropped
 // with a warning and never reaches the store, while the other collectors are kept.
 func TestLoadClientConfig_DuplicateTelemetryCollectorIsSkipped(t *testing.T) {
