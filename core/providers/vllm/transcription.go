@@ -10,7 +10,6 @@ import (
 // valid vLLM format or has no content to emit.
 func parseVLLMTranscriptionStreamChunk(jsonData []byte) (*schemas.BifrostTranscriptionStreamResponse, bool) {
 	var chunk vLLMTranscriptionStreamChunk
-	response := &schemas.BifrostTranscriptionStreamResponse{}
 	if err := sonic.Unmarshal(jsonData, &chunk); err != nil {
 		return nil, false
 	}
@@ -25,18 +24,11 @@ func parseVLLMTranscriptionStreamChunk(jsonData []byte) (*schemas.BifrostTranscr
 	if len(chunk.Choices) == 0 || chunk.Choices[0].Delta.Content == nil {
 		return nil, false
 	}
-	if len(chunk.Choices) > 0 {
-		reason := chunk.Choices[0].FinishReason
-		if reason == nil && chunk.Choices[0].StopReason != nil {
-			reason = chunk.Choices[0].StopReason
-		}
-		if reason != nil && *reason == "stop" {
-			response.Text = *chunk.Choices[0].Delta.Content
-			response.Type = schemas.TranscriptionStreamResponseTypeDone
-		} else {
-			response.Type = schemas.TranscriptionStreamResponseTypeDelta
-		}
-		response.Delta = chunk.Choices[0].Delta.Content
-	}
-	return response, true
+	// vLLM splits long audio into chunks and sends finish_reason "stop" on the last
+	// delta of each one, so a stop is not the end of the stream: that is the usage
+	// event or [DONE].
+	return &schemas.BifrostTranscriptionStreamResponse{
+		Type:  schemas.TranscriptionStreamResponseTypeDelta,
+		Delta: chunk.Choices[0].Delta.Content,
+	}, true
 }
