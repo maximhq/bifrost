@@ -4986,6 +4986,7 @@ func SendStreamChunkUndecodableError(
 	logger schemas.Logger,
 	postHookSpanFinalizer func(context.Context),
 	jsonBody []byte,
+	sendBackRawRequest bool,
 	decodeErr error,
 ) {
 	if logger != nil {
@@ -4994,7 +4995,9 @@ func SendStreamChunkUndecodableError(
 
 	undecodableErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamChunkUndecodable, decodeErr)
 
-	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
+	// sendBackRawRequest is the handler's provider-level fallback; an explicit context
+	// override still wins inside ShouldCaptureRawRequestOnError.
+	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(jsonBody) > 0 {
 		undecodableErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 

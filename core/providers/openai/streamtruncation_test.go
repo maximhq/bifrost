@@ -3418,6 +3418,30 @@ func TestChatStreamUndecodableFirstChunkIsTheOnlyChunk(t *testing.T) {
 	}
 }
 
+// A provider configured to send back raw requests, with no per-request override, gets the
+// raw request on the undecodable-chunk error too, like its other stream error paths.
+func TestChatStreamUndecodableChunkKeepsProviderRawRequestFallback(t *testing.T) {
+	stop := "stop"
+	server := completeSSEServer(t, chatChunk("Hel", nil)+undecodableLine+
+		chatChunk("ld", nil)+chatChunk("", &stop)+"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig:      schemas.NetworkConfig{BaseURL: server.URL},
+		SendBackRawRequest: true,
+	}, testNoopLogger{})
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	chunks := collectChunks(t, stream)
+	assertEndsWithUndecodableChunkError(t, chunks)
+	if chunks[len(chunks)-1].BifrostError.ExtraFields.RawRequest == nil {
+		t.Fatal("expected the raw request on the error when the provider sends back raw requests")
+	}
+}
+
 func TestTextCompletionStreamUndecodableChunkEndsTheStream(t *testing.T) {
 	textChunk := func(text, finish string) string {
 		return `data: {"id":"cmpl-repro","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"` +
@@ -3515,11 +3539,7 @@ func TestTranscriptionStreamUndecodableChunkEndsTheStream(t *testing.T) {
 
 	chunks := collectChunks(t, stream)
 	assertEndsWithUndecodableChunkError(t, chunks)
-	for _, chunk := range chunks {
-		if r := chunk.BifrostTranscriptionStreamResponse; r != nil && r.Delta != nil && strings.Contains(*r.Delta, "ld") {
-			t.Fatalf("the text after the bad chunk must not be forwarded, got %+v", r)
-		}
-	}
+	assertOnlyChunkBeforeTheError(t, chunks, `"Hel"`, `"ld"`)
 }
 
 func TestImageGenerationStreamUndecodableChunkEndsTheStream(t *testing.T) {

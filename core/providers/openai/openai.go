@@ -864,7 +864,7 @@ func HandleOpenAITextCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, umErr)
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
 					return
 				}
 			}
@@ -1763,7 +1763,7 @@ func HandleOpenAIChatCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, umErr)
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
 					return
 				}
 			}
@@ -2636,7 +2636,7 @@ func HandleOpenAIResponsesStreaming(
 				}
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, umErr)
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
 					return
 				}
 
@@ -3290,7 +3290,7 @@ func HandleOpenAISpeechStreamRequest(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, umErr)
+				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
 				return
 			}
 
@@ -3890,7 +3890,7 @@ func HandleOpenAITranscriptionStreamRequest(
 				umErr := sonic.UnmarshalString(jsonData, response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil, umErr)
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil, false, umErr)
 					return
 
 				}
@@ -4371,7 +4371,7 @@ func HandleOpenAIImageGenerationStreaming(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, umErr)
+				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
 				return
 			}
 
@@ -6110,7 +6110,7 @@ func HandleOpenAIImageEditStreamRequest(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil, umErr)
+				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil, false, umErr)
 				return
 			}
 
