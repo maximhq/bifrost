@@ -347,6 +347,16 @@
           }
         },
         {
+          "name": "Vertex Global (Decisions)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": ["gemini-decision-1", "gemini-decision-2"]
+        },
+        {
           "name": "Vertex Global (OpenAI)",
           "vertex_key_config": {
             "project_id": "env.VERTEX_PROJECT_ID",
