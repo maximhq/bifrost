@@ -1582,12 +1582,13 @@ func redisTransactionError(err error, cmds []redis.Cmder) error {
 
 // redisMultiRefused reports whether Redis refused MULTI itself, in which case
 // it ran the queued commands outside a transaction. go-redis then reports
-// MULTI's error on every command. Other transaction failures leave different
-// errors (a refused command next to EXECABORT, or WRONGTYPE next to a
-// successful EXPIREAT) or EXECABORT on all of them (a refused EXEC). The
-// shared error must be a Redis reply: a cancelled context or a broken
-// connection also sets one error on every command, but then Redis discards
-// the unfinished transaction and nothing needs removing.
+// MULTI's error on every command. Other transaction failures usually leave
+// different errors (a refused command next to EXECABORT, or WRONGTYPE next to
+// a successful EXPIREAT) or EXECABORT on all of them (a refused EXEC). A
+// server state that refuses every write alike, such as READONLY, also matches;
+// the extra DEL then costs at most a cache miss. The shared error must be a
+// Redis reply: a cancelled context or a broken connection also sets one error
+// on every command, and does not show whether MULTI was refused.
 func redisMultiRefused(cmds []redis.Cmder) bool {
 	var reply redis.Error
 	if len(cmds) == 0 || !errors.As(cmds[0].Err(), &reply) {
