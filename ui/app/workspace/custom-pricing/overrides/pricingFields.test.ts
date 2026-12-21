@@ -38,6 +38,8 @@ describe("pricingFieldUnit", () => {
 			"cache_read_input_token_cost_above_200k_tokens",
 			"cache_read_input_token_cost_above_200k_tokens_priority",
 			"cache_creation_input_token_cost_above_1hr_fast",
+			"cache_creation_input_token_cost_above_12hr",
+			"cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex",
 			"cache_read_input_token_cost_flex_above_272k_tokens",
 			"input_cost_per_token_above_272k_tokens_ultrafast",
 			"output_cost_per_token_above_272k_tokens_ultrafast",
@@ -61,8 +63,10 @@ describe("pricingFieldUnit", () => {
 		}
 	});
 
-	it("classifies the geo multiplier as a multiplier, not currency", () => {
+	it("classifies the geo multipliers as multipliers, not currency", () => {
 		expect(pricingFieldUnit("inference_geo_us_multiplier")).toBe("multiplier");
+		expect(pricingFieldUnit("regional_processing_uplift_multiplier_us")).toBe("multiplier");
+		expect(pricingFieldUnit("regional_processing_uplift_multiplier_eu")).toBe("multiplier");
 	});
 
 	it("classifies flat and per-unit costs as currency", () => {
@@ -83,7 +87,7 @@ describe("pricingFieldUnit", () => {
 	});
 
 	// Guards future additions: every catalogued field must resolve to a unit,
-	// and only the one known multiplier may be non-currency/non-token.
+	// and only the known multipliers may be non-currency/non-token.
 	it("resolves a unit for every catalogued pricing field", () => {
 		const byUnit: Record<string, string[]> = { token: [], currency: [], multiplier: [], character: [] };
 		for (const field of PRICING_FIELDS) {
@@ -91,8 +95,13 @@ describe("pricingFieldUnit", () => {
 			expect(byUnit[unit], `${field.key} resolved to unexpected unit ${unit}`).toBeDefined();
 			byUnit[unit].push(field.key);
 		}
-		expect(PRICING_FIELDS).toHaveLength(119);
-		expect(byUnit.multiplier).toEqual(["inference_geo_us_multiplier", "off_peak_cost_multiplier"]);
+		expect(PRICING_FIELDS).toHaveLength(141);
+		expect(byUnit.multiplier).toEqual([
+			"inference_geo_us_multiplier",
+			"regional_processing_uplift_multiplier_us",
+			"regional_processing_uplift_multiplier_eu",
+			"off_peak_cost_multiplier",
+		]);
 		expect(byUnit.character).toEqual(["input_cost_per_character"]);
 		// Sanity: the split is real, not everything collapsing into one bucket.
 		expect(byUnit.token.length).toBeGreaterThan(20);
@@ -133,7 +142,7 @@ describe("request type groups", () => {
 	// GPT Live bills voice time per second, so its overrides use the audio fields.
 	it("offers live under the audio group with per-second pricing", () => {
 		expect(REQUEST_TYPE_OPTIONS).toContain("live");
-		expect(getRequestTypeGroup("live")).toBe("Audio");
+		expect(getRequestTypeGroup("live")).toBe("customPricing.groupAudio");
 		const perSecond = PRICING_FIELDS.find((f) => f.key === "input_cost_per_second");
 		expect(perSecond?.requestTypeGroups).toContain("audio");
 	});
@@ -143,7 +152,7 @@ describe("request type groups", () => {
 	// decisions offers exactly those two fields.
 	it("offers decisions with its input and output decision token fields", () => {
 		expect(REQUEST_TYPE_OPTIONS).toContain("decisions");
-		expect(getRequestTypeGroup("decisions")).toBe("Decisions");
+		expect(getRequestTypeGroup("decisions")).toBe("customPricing.groupDecisions");
 		const decisionFields = PRICING_FIELDS.filter((f) => (f.requestTypeGroups as readonly string[]).includes("decisions")).map((f) => f.key);
 		expect(decisionFields).toEqual(["input_cost_per_token_decisions", "output_cost_per_token_decisions"]);
 	});
@@ -154,5 +163,16 @@ describe("request type groups", () => {
 		expect(decisionField?.requestTypeGroups).toEqual(["decisions"]);
 		const plain = PRICING_FIELDS.find((f) => f.key === "input_cost_per_token");
 		expect(plain?.requestTypeGroups).not.toContain("decisions");
+	});
+
+	// Voice Live turns are priced in the responses mode, so an override scoped to
+	// responses (the chat group) must offer the Voice Live fields.
+	it("offers the Voice Live fields under the chat group", () => {
+		const voiceLive = PRICING_FIELDS.filter((f) => f.key.endsWith("_voice_live"));
+		expect(voiceLive).toHaveLength(9);
+		for (const f of voiceLive) {
+			expect(f.requestTypeGroups, f.key).toContain("chat");
+			expect(f.requestTypeGroups, f.key).toContain("audio");
+		}
 	});
 });

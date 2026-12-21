@@ -295,6 +295,7 @@ access-profiles-activate:
 access-profiles-deactivate:
   put:
     operationId: deactivateAccessProfile
+    x-bifrost-destructive: true
     x-mint:
       metadata:
         tag: Enterprise
@@ -393,6 +394,7 @@ access-profiles-clone:
 access-profiles-propagate:
   post:
     operationId: propagateAccessProfile
+    x-bifrost-destructive: true
     x-mint:
       metadata:
         tag: Enterprise
@@ -441,7 +443,7 @@ access-profiles-propagate:
       '404':
         description: Profile not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 access-profiles-roles:
   post:
@@ -541,7 +543,7 @@ access-profiles-role-by-id:
       '404':
         description: Role attachment not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 access-profiles-versions:
   get:
@@ -825,7 +827,7 @@ users-access-profile-by-id:
       '404':
         description: User access profile not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-access-profile-budget-override:
   put:
@@ -903,7 +905,7 @@ users-access-profile-budget-override:
       '404':
         description: User access profile or budget not found, or the profile is outside the caller's access scope
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
   delete:
     operationId: deleteUserAccessProfileBudgetOverride
@@ -961,7 +963,7 @@ users-access-profile-budget-override:
       '404':
         description: User access profile or budget not found, or the profile is outside the caller's access scope
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-access-profile-virtual-keys:
   post:
@@ -1039,7 +1041,7 @@ users-access-profile-virtual-keys:
       '409':
         description: A virtual key with this name already exists
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-access-profile-virtual-key-by-id:
   delete:
@@ -1086,4 +1088,4 @@ users-access-profile-virtual-key-by-id:
       '404':
         description: Virtual key not found for this user
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'

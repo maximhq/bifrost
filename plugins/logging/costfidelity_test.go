@@ -337,6 +337,45 @@ func TestApplyServedTierToEntryRecordsResponseAndUsageSources(t *testing.T) {
 		}
 	})
 
+	t.Run("from passthrough usage", func(t *testing.T) {
+		entry := &logstore.Log{}
+		applyServedTierToEntry(entry, &schemas.BifrostResponse{
+			PassthroughResponse: &schemas.BifrostPassthroughResponse{
+				PassthroughUsage: &schemas.BifrostPassthroughUsage{ServiceTier: &flex},
+			},
+		}, nil)
+		if entry.ServiceTier == nil || *entry.ServiceTier != "flex" {
+			t.Fatalf("expected service_tier flex, got %v", entry.ServiceTier)
+		}
+	})
+
+	t.Run("region from the attempt's routing info", func(t *testing.T) {
+		entry := &logstore.Log{}
+		applyServedTierToEntry(entry, &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{ExtraFields: schemas.BifrostResponseExtraFields{
+				RoutingInfo: schemas.RoutingInfo{ProcessingRegion: schemas.ProcessingRegionUS},
+			}},
+		}, nil)
+		if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
+			t.Fatalf("expected inference_geo us from routing info, got %v", entry.InferenceGeo)
+		}
+	})
+
+	t.Run("a region the provider reported wins over routing info", func(t *testing.T) {
+		entry := &logstore.Log{}
+		applyServedTierToEntry(entry, &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				InferenceGeo: new("global"),
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RoutingInfo: schemas.RoutingInfo{ProcessingRegion: schemas.ProcessingRegionUS},
+				},
+			},
+		}, nil)
+		if entry.InferenceGeo == nil || *entry.InferenceGeo != "global" {
+			t.Fatalf("expected the provider's inference_geo global, got %v", entry.InferenceGeo)
+		}
+	})
+
 	t.Run("a later usage-only chunk does not blank an established tier", func(t *testing.T) {
 		entry := &logstore.Log{}
 		applyServedTierToEntry(entry, &schemas.BifrostResponse{
@@ -377,6 +416,29 @@ func TestStreamingServiceTierSurvivesAccumulatorHandoff(t *testing.T) {
 	(&LoggerPlugin{}).applyStreamingOutputToEntry(entry, processed, false, false)
 	if entry.ServiceTier == nil || *entry.ServiceTier != "priority" {
 		t.Fatalf("expected service_tier priority on the log entry, got %v", entry.ServiceTier)
+	}
+}
+
+// TestStreamingInferenceGeoSurvivesAccumulatorHandoff checks the processing region
+// the stream's routing info carried reaches the log row, where repricing reads it.
+func TestStreamingInferenceGeoSurvivesAccumulatorHandoff(t *testing.T) {
+	processed := convertToProcessedStreamResponse(&schemas.StreamAccumulatorResult{
+		RequestID:        "req-stream-geo",
+		RequestedModel:   "gpt-5.4",
+		ResolvedModel:    "gpt-5.4",
+		Provider:         schemas.OpenAI,
+		Status:           "success",
+		ProcessingRegion: schemas.ProcessingRegionEU,
+		TokenUsage:       &schemas.BifrostLLMUsage{TotalTokens: 1},
+	}, schemas.ChatCompletionStreamRequest)
+	if processed == nil || processed.Data == nil {
+		t.Fatal("expected a processed stream response with data")
+	}
+
+	entry := &logstore.Log{}
+	(&LoggerPlugin{}).applyStreamingOutputToEntry(entry, processed, false, false)
+	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoEU {
+		t.Fatalf("expected inference_geo eu on the log entry, got %v", entry.InferenceGeo)
 	}
 }
 
@@ -1448,6 +1510,25 @@ func TestCalculateVideoAggregateCost_RepricesFromCapturedDimensions(t *testing.T
 	assert.Equal(t, "1792x1024", roundTripped.Accounting.Size)
 }
 
+// Seedance settles on the task's metered tokens, so repricing must read them back
+// from the accounting record rather than fall to a per-second rate it lacks.
+func TestCalculateVideoAggregateCost_RepricesFromOutputTokens(t *testing.T) {
+	plugin := newCostFidelityPlugin(t)
+	entry := videoSettlementRow("v-seedance", &schemas.VideoAccountingDebug{
+		Seconds:      new(5),
+		Size:         "720p",
+		OutputCount:  1,
+		OutputTokens: 108900,
+		RequestType:  schemas.VideoGenerationRequest,
+	}, schemas.VideoStatusCompleted)
+	entry.Provider = "byteplus"
+	entry.Model = "dreamina-seedance-2-0-260128"
+
+	cost, _, err := repriceAggregate(t, plugin, entry)
+	require.NoError(t, err)
+	assertCostsEqual(t, "per-video-token reprice", cost, 108900*0.000007)
+}
+
 // A provider that reported its own cost is right about its own bill. Without this
 // a full reprice would replace an exact figure with a catalog estimate — Runware
 // bills exactly, and its rows must survive a repricing pass untouched.
@@ -1725,4 +1806,51 @@ func TestErrorBillingBreakdownSurvivesAttachWhenToggled(t *testing.T) {
 
 	require.NotNil(t, entry.TokenUsageParsed.Cost)
 	assert.InDelta(t, want, entry.TokenUsageParsed.Cost.TotalCost, 1e-12)
+}
+
+// TestTypedPassthroughRowRepricesAsItsType pins that a passthrough row stored under its inferred type
+// (object_type=responses, is_passthrough=true) reprices from its tokens exactly like a typed row of
+// that type. A row still stored as passthrough has no typed shape to price from and reprices to 0,
+// as it always has; typing is what makes these rows repriceable.
+func TestTypedPassthroughRowRepricesAsItsType(t *testing.T) {
+	plugin := newCostFidelityPlugin(t)
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 1200, CompletionTokens: 300, TotalTokens: 1500}
+	row := func(object string, isPassthrough, stream bool) *logstore.Log {
+		return &logstore.Log{
+			ID:               "req-typed-passthrough",
+			Timestamp:        time.Now().UTC(),
+			Object:           object,
+			IsPassthrough:    isPassthrough,
+			Stream:           stream,
+			Provider:         string(schemas.Anthropic),
+			Model:            "claude-sonnet-4-20250514",
+			Status:           "success",
+			PromptTokens:     usage.PromptTokens,
+			CompletionTokens: usage.CompletionTokens,
+			TotalTokens:      usage.TotalTokens,
+			TokenUsageParsed: usage.DeepCopy(),
+		}
+	}
+
+	for _, tc := range []struct {
+		object string
+		stream bool
+	}{
+		{string(schemas.ResponsesRequest), false},
+		{string(schemas.ResponsesStreamRequest), true},
+		{string(schemas.ChatCompletionStreamRequest), true},
+	} {
+		t.Run(tc.object, func(t *testing.T) {
+			want, err := plugin.calculateCostForLog(row(tc.object, false, tc.stream))
+			require.NoError(t, err)
+			require.Positive(t, want)
+			got, err := plugin.calculateCostForLog(row(tc.object, true, tc.stream))
+			require.NoError(t, err)
+			assertCostsEqual(t, "typed passthrough row", got, want)
+		})
+	}
+
+	legacy, err := plugin.calculateCostForLog(row(string(schemas.PassthroughRequest), true, false))
+	require.NoError(t, err)
+	assert.Zero(t, legacy, "an untyped passthrough row has nothing to reprice from")
 }

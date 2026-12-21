@@ -6,20 +6,34 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/plugins"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
-type PluginsLoader interface {
+// PluginManager applies saved plugin changes to the running server: it checks a plugin before it is
+// saved, brings a saved plugin into memory and makes the running plugins match it, and reports
+// their status.
+type PluginManager interface {
 	GetPluginStatus(ctx context.Context) map[string]schemas.PluginStatus
 	GetLoadedPluginNames() []string
-	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
+	// ValidatePlugin checks a plugin's config before it is saved, as config.json's plugins are
+	// checked; a refused config wraps lib.ErrInvalidPluginConfig.
+	ValidatePlugin(name string, enabled bool, config map[string]any) error
+	// ReloadPlugin brings the saved plugin into memory, then loads it when its record is enabled and
+	// stops it when it is not: a *lib.NotAppliedError when it does not load (the instance running
+	// before keeps serving), a *lib.SavedNotAppliedError when memory did not take the row; both are
+	// saved but not applied (lib.IsSavedNotApplied).
+	ReloadPlugin(ctx context.Context, name string, opts ...livestore.RefreshOption) error
+	// RemovePlugin drops a deleted plugin's record and stops it.
 	RemovePlugin(ctx context.Context, name string) error
 	// NormalizePluginConfig converts a raw config map to DB-storage format using
 	// the loaded plugin instance if it implements ConfigMarshallerPlugin.
@@ -29,20 +43,39 @@ type PluginsLoader interface {
 	// using the loaded plugin instance if it implements ConfigMarshallerPlugin.
 	// Returns nil, nil when the plugin is not loaded or does not implement the interface.
 	ExpandPluginConfigForAPI(name string, config map[string]any) (map[string]any, error)
+	// IsFixedBuiltinPlugin reports whether name is a built-in plugin the server configures
+	// itself, which the plugins API may not create, change or delete.
+	IsFixedBuiltinPlugin(name string) bool
 }
 
 // PluginsHandler is the handler for the plugins API
 type PluginsHandler struct {
-	configStore   configstore.ConfigStore
-	pluginsLoader PluginsLoader
+	configStore configstore.ConfigStore
+	manager     PluginManager
+	pluginLocks sync.Map // plugin name -> *sync.Mutex, see lockPlugin
 }
 
-// NewPluginsHandler creates a new PluginsHandler
-func NewPluginsHandler(pluginsLoader PluginsLoader, configStore configstore.ConfigStore) *PluginsHandler {
-	return &PluginsHandler{
-		pluginsLoader: pluginsLoader,
-		configStore:   configStore,
+// lockPlugin serializes the saves of one plugin and returns the unlock. An update reads the row,
+// merges the request over its config and writes the result; another save of the same plugin landing
+// in between would have its fields overwritten by that write. The lock covers this process only:
+// gateways sharing one config store can still interleave.
+func (h *PluginsHandler) lockPlugin(name string) func() {
+	lock, _ := h.pluginLocks.LoadOrStore(name, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// NewPluginsHandler creates a new PluginsHandler. manager is required. configStore is nil when the
+// config store is disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
+func NewPluginsHandler(manager PluginManager, configStore configstore.ConfigStore) (*PluginsHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("plugins", "manager")
 	}
+	return &PluginsHandler{
+		manager:     manager,
+		configStore: configStore,
+	}, nil
 }
 
 // CreatePluginRequest is the request body for creating a plugin
@@ -68,7 +101,7 @@ type UpdatePluginRequest struct {
 // implements ConfigMarshallerPlugin. Returns config unchanged if the plugin is not
 // loaded or does not implement the interface. Returns an error if marshalling fails.
 func (h *PluginsHandler) normalizePluginConfig(name string, config map[string]any) (map[string]any, error) {
-	out, err := h.pluginsLoader.NormalizePluginConfig(name, config)
+	out, err := h.manager.NormalizePluginConfig(name, config)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +115,7 @@ func (h *PluginsHandler) normalizePluginConfig(name string, config map[string]an
 // ConfigMarshallerPlugin. Returns config unchanged if the plugin is not loaded or
 // does not implement the interface. Returns an error if redaction fails.
 func (h *PluginsHandler) expandPluginConfigForAPI(name string, config map[string]any) (map[string]any, error) {
-	out, err := h.pluginsLoader.ExpandPluginConfigForAPI(name, config)
+	out, err := h.manager.ExpandPluginConfigForAPI(name, config)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +150,7 @@ type PluginResponse struct {
 
 // buildPluginResponse constructs a PluginResponse, fetching plugin statuses once.
 func (h *PluginsHandler) buildPluginResponse(ctx context.Context, plugin *configstoreTables.TablePlugin) PluginResponse {
-	return h.buildPluginResponseWithStatuses(plugin, h.pluginsLoader.GetPluginStatus(ctx))
+	return h.buildPluginResponseWithStatuses(plugin, h.manager.GetPluginStatus(ctx))
 }
 
 // buildPluginResponseWithStatuses constructs a PluginResponse using pre-fetched statuses.
@@ -165,6 +198,19 @@ func (h *PluginsHandler) buildPluginResponseWithStatuses(plugin *configstoreTabl
 	}
 }
 
+// reloadPlugin has the manager bring the saved plugin called name into memory and make this node's
+// plugins match it, and reports whether the route goes on to answer. A plugin memory did not take,
+// or this node could not load, stays saved and is answered with SendReloadFailure, saved naming the
+// change ("Plugin created").
+func (h *PluginsHandler) reloadPlugin(ctx *fasthttp.RequestCtx, name, saved string) bool {
+	if err := h.manager.ReloadPlugin(ctx, name); err != nil {
+		logger.Error("failed to reload plugin %s: %v", name, err)
+		SendReloadFailure(ctx, saved)
+		return false
+	}
+	return true
+}
+
 // getBuiltinPlugins returns the canonical list of built-in plugin names.
 func (h *PluginsHandler) getBuiltinPlugins(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{
@@ -176,39 +222,19 @@ func (h *PluginsHandler) getBuiltinPlugins(ctx *fasthttp.RequestCtx) {
 // spans an observability connector can filter.
 func (h *PluginsHandler) getLoadedPlugins(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{
-		"plugins": h.pluginsLoader.GetLoadedPluginNames(),
+		"plugins": h.manager.GetLoadedPluginNames(),
 	})
 }
 
 // getPlugins gets all plugins
 func (h *PluginsHandler) getPlugins(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		pluginStatus := h.pluginsLoader.GetPluginStatus(ctx)
-		finalPlugins := []PluginResponse{}
-		for name, pluginStatus := range pluginStatus {
-			finalPlugins = append(finalPlugins, PluginResponse{
-				Name:       pluginStatus.Name,
-				ActualName: name,
-				Enabled:    true,
-				Config:     map[string]any{},
-				IsCustom:   true,
-				Path:       nil,
-				Status:     pluginStatus,
-			})
-		}
-		SendJSON(ctx, map[string]any{
-			"plugins": finalPlugins,
-			"count":   len(finalPlugins),
-		})
-		return
-	}
 	plugins, err := h.configStore.GetPlugins(ctx)
 	if err != nil {
 		logger.Error("failed to get plugins: %v", err)
 		SendError(ctx, 500, "Failed to retrieve plugins")
 		return
 	}
-	pluginStatuses := h.pluginsLoader.GetPluginStatus(ctx)
+	pluginStatuses := h.manager.GetPluginStatus(ctx)
 	finalPlugins := []PluginResponse{}
 	for _, plugin := range plugins {
 		finalPlugins = append(finalPlugins, h.buildPluginResponseWithStatuses(plugin, pluginStatuses))
@@ -222,26 +248,6 @@ func (h *PluginsHandler) getPlugins(ctx *fasthttp.RequestCtx) {
 
 // getPlugin gets a plugin by name
 func (h *PluginsHandler) getPlugin(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		pluginStatus := h.pluginsLoader.GetPluginStatus(ctx)
-		pluginInfo := PluginResponse{}
-		for name, pluginStatus := range pluginStatus {
-			if pluginStatus.Name == ctx.UserValue("name") {
-				pluginInfo = PluginResponse{
-					Name:       pluginStatus.Name,
-					ActualName: name,
-					Enabled:    true,
-					Config:     map[string]any{},
-					IsCustom:   true,
-					Path:       nil,
-					Status:     pluginStatus,
-				}
-				break
-			}
-		}
-		SendJSON(ctx, pluginInfo)
-		return
-	}
 	// Safely validate the "name" parameter
 	nameValue := ctx.UserValue("name")
 	if nameValue == nil {
@@ -279,12 +285,18 @@ func (h *PluginsHandler) getPlugin(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, h.buildPluginResponse(ctx, plugin))
 }
 
+// refuseFixedBuiltinPlugin answers 400 and reports true when name is a built-in plugin the server
+// configures itself, which the plugins API may not create, change or delete.
+func (h *PluginsHandler) refuseFixedBuiltinPlugin(ctx *fasthttp.RequestCtx, name string) bool {
+	if !h.manager.IsFixedBuiltinPlugin(name) {
+		return false
+	}
+	SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("The %s plugin is built in and configured by Bifrost; it cannot be created, changed or deleted through the plugins API", name))
+	return true
+}
+
 // createPlugin creates a new plugin
 func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, 400, "Plugins creation is  not supported when configstore is disabled")
-		return
-	}
 	var request CreatePluginRequest
 	if err := json.Unmarshal(ctx.PostBody(), &request); err != nil {
 		logger.Error("failed to unmarshal create plugin request: %v", err)
@@ -294,6 +306,9 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	// Validate required fields
 	if request.Name == "" {
 		SendError(ctx, fasthttp.StatusBadRequest, "Plugin name is required")
+		return
+	}
+	if h.refuseFixedBuiltinPlugin(ctx, request.Name) {
 		return
 	}
 	// Validate placement value
@@ -310,6 +325,7 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	if request.Path != nil && *request.Path == "" {
 		request.Path = nil
 	}
+	defer h.lockPlugin(request.Name)()
 	// Check if plugin already exists
 	existingPlugin, err := h.configStore.GetPlugin(ctx, request.Name)
 	if err == nil && existingPlugin != nil {
@@ -339,8 +355,16 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid plugin configuration: %v", err))
 		return
 	}
-	// Create DB entry first to avoid orphaned in-memory state if DB write fails
-	if err := h.configStore.CreatePlugin(ctx, &configstoreTables.TablePlugin{
+	if requireGenuineAuthForPluginConfigChange(ctx, nil, normalizedConfig) {
+		return
+	}
+	if err := h.manager.ValidatePlugin(request.Name, request.Enabled, normalizedConfig); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid plugin configuration: %v", err))
+		return
+	}
+	// The row is written first; memory and the running plugins follow it, and nothing after the
+	// write undoes it.
+	written := &configstoreTables.TablePlugin{
 		Name:      request.Name,
 		Enabled:   request.Enabled,
 		Config:    normalizedConfig,
@@ -348,31 +372,28 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 		IsCustom:  !isBuiltin,
 		Placement: request.Placement,
 		Order:     request.Order,
-	}); err != nil {
+	}
+	if err := h.configStore.CreatePlugin(ctx, written); err != nil {
 		logger.Error("failed to create plugin: %v", err)
 		SendError(ctx, 500, "Failed to create plugin")
 		return
 	}
 
-	// Reload the plugin into memory if it's enabled
-	if request.Enabled {
-		if err := h.pluginsLoader.ReloadPlugin(ctx, request.Name, request.Path, normalizedConfig, request.Placement, request.Order); err != nil {
-			logger.Error("failed to load plugin: %v", err)
-			if rbErr := h.configStore.DeletePlugin(ctx, request.Name); rbErr != nil {
-				logger.Error("failed to rollback plugin creation: %v", rbErr)
-			}
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Plugin created in database but failed to load: %v", err))
-			return
-		}
+	rec := lib.RecordAuditChange(ctx, "plugin.created", "plugin", request.Name, request.Name, nil, h.auditPlugin(written))
+	if !h.reloadPlugin(ctx, request.Name, "Plugin created") {
+		return
 	}
-
-	plugin, err := h.configStore.GetPlugin(ctx, request.Name)
+	// The read-back is retried as a reload's re-read is, so one failed read does not fail the answer.
+	plugin, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TablePlugin, error) {
+		return h.configStore.GetPlugin(readCtx, request.Name)
+	})
 	if err != nil {
 		logger.Error("failed to get plugin: %v", err)
 		SendError(ctx, 500, "Failed to retrieve plugin")
 		return
 	}
 
+	rec.SetAfter(h.auditPlugin(plugin))
 	ctx.SetStatusCode(fasthttp.StatusCreated)
 	SendJSON(ctx, map[string]any{
 		"message": "Plugin created successfully",
@@ -382,10 +403,6 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 
 // updatePlugin updates an existing plugin
 func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, 400, "Plugins update is not supported when configstore is disabled")
-		return
-	}
 	// Safely validate the "name" parameter
 	nameValue := ctx.UserValue("name")
 	if nameValue == nil {
@@ -406,32 +423,27 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Empty 'name' parameter not allowed")
 		return
 	}
+	if h.refuseFixedBuiltinPlugin(ctx, name) {
+		return
+	}
+	defer h.lockPlugin(name)()
 	var plugin *configstoreTables.TablePlugin
 	var err error
 	// Fetch the existing plugin to enable config merging below.
 	var existingPlugin *configstoreTables.TablePlugin
 	existingPlugin, err = h.configStore.GetPlugin(ctx, name)
+	// A plugin with no row is created, but only once the request has been read, validated and
+	// admitted below: a refused or malformed update must leave nothing behind.
+	missing := false
 	if err != nil {
-		// If doesn't exist, create it
-		if errors.Is(err, configstore.ErrNotFound) {
-			plugin = &configstoreTables.TablePlugin{
-				Name:     name,
-				Enabled:  false,
-				Config:   map[string]any{},
-				Path:     nil,
-				IsCustom: false,
-			}
-			if err := h.configStore.CreatePlugin(ctx, plugin); err != nil {
-				logger.Error("failed to create plugin: %v", err)
-				SendError(ctx, 500, "Failed to create plugin")
-				return
-			}
-		} else {
+		if !errors.Is(err, configstore.ErrNotFound) {
 			logger.Error("failed to get plugin: %v", err)
 			SendError(ctx, 500, "Failed to update plugin")
 			return
 		}
+		missing = true
 	}
+	before := h.auditPlugin(existingPlugin)
 
 	// Unmarshalling the request body
 	var request UpdatePluginRequest
@@ -489,8 +501,42 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid plugin configuration: %v", err))
 		return
 	}
+	var storedConfig map[string]any
+	if existingPlugin != nil {
+		storedConfig, _ = existingPlugin.Config.(map[string]any)
+	}
+	// The stored config is read the way the update was: a plugin provisioned through config.json
+	// is stored as written (for OTEL, possibly the legacy single-profile shape), while the update
+	// went through the plugin's normalization, so comparing the raw row would report an unchanged
+	// destination as moved. A stored config that does not normalize is compared as it is.
+	if len(storedConfig) > 0 {
+		if normalized, err := h.normalizePluginConfig(name, storedConfig); err == nil {
+			storedConfig = normalized
+		}
+	}
+	if requireGenuineAuthForPluginConfigChange(ctx, storedConfig, mergedConfig) {
+		return
+	}
+	if err := h.manager.ValidatePlugin(name, request.Enabled, mergedConfig); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid plugin configuration: %v", err))
+		return
+	}
+	if missing {
+		plugin = &configstoreTables.TablePlugin{
+			Name:     name,
+			Enabled:  false,
+			Config:   map[string]any{},
+			Path:     nil,
+			IsCustom: false,
+		}
+		if err := h.configStore.CreatePlugin(ctx, plugin); err != nil {
+			logger.Error("failed to create plugin: %v", err)
+			SendError(ctx, 500, "Failed to create plugin")
+			return
+		}
+	}
 	// Updating the plugin
-	if err := h.configStore.UpdatePlugin(ctx, &configstoreTables.TablePlugin{
+	written := &configstoreTables.TablePlugin{
 		Name:      name,
 		Enabled:   request.Enabled,
 		Config:    mergedConfig,
@@ -498,12 +544,30 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		IsCustom:  !isBuiltin,
 		Placement: request.Placement,
 		Order:     request.Order,
-	}); err != nil {
+	}
+	if err := h.configStore.UpdatePlugin(ctx, written); err != nil {
 		logger.Error("failed to update plugin: %v", err)
+		if missing {
+			// The placeholder row created above stays behind.
+			lib.RecordAuditChange(ctx, "plugin.created", "plugin", name, name, nil, h.auditPlugin(plugin))
+		}
 		SendError(ctx, 500, "Failed to update plugin")
 		return
 	}
-	plugin, err = h.configStore.GetPlugin(ctx, name)
+	auditEvent := "plugin.updated"
+	if missing {
+		auditEvent = "plugin.created"
+	}
+	rec := lib.RecordAuditChange(ctx, auditEvent, "plugin", name, name, before, h.auditPlugin(written))
+	// Memory and the running plugins follow the row: an enabled plugin is loaded with it, a disabled
+	// one stopped. A load that fails leaves the instance running before serving and is answered with
+	// SendReloadFailure; nothing undoes the write.
+	if !h.reloadPlugin(ctx, name, "Plugin updated") {
+		return
+	}
+	plugin, err = lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TablePlugin, error) {
+		return h.configStore.GetPlugin(readCtx, name)
+	})
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Plugin not found")
@@ -513,24 +577,7 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve plugin")
 		return
 	}
-	// We reload the plugin if its enabled, otherwise we stop it
-	if request.Enabled {
-		if err := h.pluginsLoader.ReloadPlugin(ctx, name, request.Path, mergedConfig, request.Placement, request.Order); err != nil {
-			logger.Error("failed to load plugin: %v", err)
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Plugin updated in database but failed to load: %v", err))
-			return
-		}
-	} else {
-		ctx.SetUserValue(PluginDisabledKey, true)
-		if err := h.pluginsLoader.RemovePlugin(ctx, name); err != nil {
-			if !errors.Is(err, plugins.ErrPluginNotFound) {
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Plugin updated in database but failed to stop: %v", err))
-				return
-			}
-			// If not found then we don't need to do anything
-		}
-	}
-
+	rec.SetAfter(h.auditPlugin(plugin))
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Plugin updated successfully",
 		"plugin":  h.buildPluginResponse(ctx, plugin),
@@ -539,10 +586,6 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 
 // deletePlugin deletes an existing plugin
 func (h *PluginsHandler) deletePlugin(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, 400, "Plugins deletion is not supported when configstore is disabled")
-		return
-	}
 	// Safely validate the "name" parameter
 	nameValue := ctx.UserValue("name")
 	if nameValue == nil {
@@ -563,7 +606,13 @@ func (h *PluginsHandler) deletePlugin(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Empty 'name' parameter not allowed")
 		return
 	}
+	if h.refuseFixedBuiltinPlugin(ctx, name) {
+		return
+	}
+	defer h.lockPlugin(name)()
 
+	existingPlugin, _ := h.configStore.GetPlugin(ctx, name)
+	before := h.auditPlugin(existingPlugin)
 	if err := h.configStore.DeletePlugin(ctx, name); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Plugin not found")
@@ -574,15 +623,222 @@ func (h *PluginsHandler) deletePlugin(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.pluginsLoader.RemovePlugin(ctx, name); err != nil {
-		if !errors.Is(err, plugins.ErrPluginNotFound) {
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Plugin deleted in database but failed to stop: %v", err))
-			return
-		}
+	lib.RecordAuditChange(ctx, "plugin.deleted", "plugin", name, name, before, nil)
+	if err := h.manager.RemovePlugin(ctx, name); err != nil {
+		logger.Error("failed to stop deleted plugin %s: %v", name, err)
+		SendReloadFailure(ctx, "Plugin deleted")
+		return
 	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Plugin deleted successfully",
 	})
+}
+
+// pluginEndpointKeys are plugin config keys whose string value is a host the plugin dials with
+// what the rest of its config tells it to send: the OTEL collector and metrics endpoints, the
+// telemetry push gateway, and the generic names a future plugin is likely to use.
+var pluginEndpointKeys = map[string]bool{
+	"collector_url":    true,
+	"metrics_endpoint": true,
+	"push_gateway_url": true,
+	"endpoint":         true,
+	"url":              true,
+	"base_url":         true,
+}
+
+// isPluginEndpointKey reports key as a pluginEndpointKeys key, matched the way the typed plugin
+// loaders match JSON keys to fields: case-insensitively with Unicode case folding, as encoding/json
+// and sonic do, so PUSH_GATEWAY_URL sets the same field as push_gateway_url.
+func isPluginEndpointKey(key string) bool {
+	if pluginEndpointKeys[key] {
+		return true
+	}
+	for endpoint := range pluginEndpointKeys {
+		if strings.EqualFold(key, endpoint) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSecretReference reports an env. or vault. reference by its prefix alone. The value is never
+// handed to NewSecretVar here, which would resolve it from the gateway's environment or vault.
+func isSecretReference(value string) bool {
+	return strings.HasPrefix(value, "env.") || strings.HasPrefix(value, "vault.")
+}
+
+// pluginConfigDialTargets flattens a plugin config into the values that decide where the plugin
+// sends data and what it sends: every env./vault. reference at any depth, keyed by its path, and
+// every non-empty value under a pluginEndpointKeys key. A loaded plugin's normalization turns
+// SecretVar objects into plain strings, but a plugin that is not loaded has no normalizer and its
+// config keeps them as objects ({"value": ...}, {"ref": "env.X"}, or the legacy
+// {"env_var": "X", "from_env": true}), which its loader still reads; such an object counts as
+// the string it stands for.
+func pluginConfigDialTargets(prefix string, value any, out map[string]string) {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			path := key
+			if prefix != "" {
+				path = prefix + "." + key
+			}
+			// Any object can stand for a SecretVar: SecretVar.UnmarshalJSON reads ref, type, env_var
+			// and value and ignores other fields, so extra fields cannot hide a reference. An object
+			// made only of those fields may also be a plain map whose keys match them (an OTEL header
+			// named ref), so besides its target, each reference among its values that the target does
+			// not already account for is recorded under its own path; its fields are not walked again,
+			// so an unchanged reference written as an object is not reported as new. An object with
+			// other fields is walked below.
+			if object, ok := item.(map[string]any); ok {
+				target := secretVarObjectTarget(object, isPluginEndpointKey(key))
+				if target != "" {
+					out[path] = target
+				}
+				if isSecretVarFieldsOnly(object) {
+					for field, fieldValue := range object {
+						if ref, ok := fieldValue.(string); ok && isSecretReference(ref) && ref != target {
+							out[path+"."+field] = ref
+						}
+					}
+					continue
+				}
+			}
+			if s, ok := item.(string); ok && isPluginEndpointKey(key) && s != "" {
+				out[path] = s
+				continue
+			}
+			pluginConfigDialTargets(path, item, out)
+		}
+	case []any:
+		for i, item := range v {
+			pluginConfigDialTargets(fmt.Sprintf("%s[%d]", prefix, i), item, out)
+		}
+	case string:
+		if isSecretReference(v) {
+			out[prefix] = v
+		}
+	}
+}
+
+// secretVarObjectTarget is the dial target a SecretVar-shaped object stands for, read with the
+// precedence SecretVar.UnmarshalJSON applies: an explicit type decides (env or vault make the ref
+// the target, plain_text makes the value the target even when a ref is present); without a type a
+// ref is classified by its prefix; without either, the legacy env_var with from_env names an env
+// reference. A plain value is a target under an endpoint key, or when it is itself a reference.
+// Fields are found case-insensitively, as the decoder finds them; two keys that fold to the same
+// field are decided by their order in the request, which the parsed map no longer has, so such an
+// object stands for itself as a whole and any change to it counts. Nothing is resolved here.
+func secretVarObjectTarget(object map[string]any, endpoint bool) string {
+	fields := map[string]any{}
+	for _, name := range secretVarFieldNames {
+		value, ambiguous := secretVarField(object, name)
+		if ambiguous {
+			whole, _ := json.Marshal(object)
+			return "ambiguous SecretVar " + string(whole)
+		}
+		fields[name] = value
+	}
+	ref, _ := fields["ref"].(string)
+	ref = strings.TrimSpace(ref)
+	secretType, _ := fields["type"].(string)
+	switch {
+	case secretType != "":
+		switch schemas.SecretType(secretType) {
+		case schemas.SecretTypeEnv:
+			if ref != "" {
+				return withSecretPrefix("env.", ref)
+			}
+		case schemas.SecretTypeVault:
+			if ref != "" {
+				return withSecretPrefix("vault.", ref)
+			}
+		}
+	case ref != "":
+		if isSecretReference(ref) {
+			return ref
+		}
+	default:
+		if envVar, _ := fields["env_var"].(string); envVar != "" {
+			if fromEnv, _ := fields["from_env"].(bool); fromEnv {
+				return withSecretPrefix("env.", envVar)
+			}
+		}
+	}
+	value, _ := fields["value"].(string)
+	if isSecretReference(value) || endpoint {
+		return value
+	}
+	return ""
+}
+
+// withSecretPrefix returns ref with prefix, unless it already carries an env. or vault. prefix.
+func withSecretPrefix(prefix, ref string) string {
+	if isSecretReference(ref) {
+		return ref
+	}
+	return prefix + ref
+}
+
+// secretVarFieldNames are the fields SecretVar.UnmarshalJSON reads.
+var secretVarFieldNames = []string{"value", "ref", "type", "env_var", "from_env"}
+
+// secretVarField returns the value under the key that folds to name, as the JSON decoder matches
+// it. ambiguous reports more than one such key.
+func secretVarField(object map[string]any, name string) (value any, ambiguous bool) {
+	found := false
+	for key, item := range object {
+		if strings.EqualFold(key, name) {
+			if found {
+				return nil, true
+			}
+			value, found = item, true
+		}
+	}
+	return value, false
+}
+
+// isSecretVarFieldsOnly reports an object whose keys all fold to SecretVar fields.
+func isSecretVarFieldsOnly(object map[string]any) bool {
+	for key := range object {
+		if !slices.ContainsFunc(secretVarFieldNames, func(name string) bool { return strings.EqualFold(key, name) }) {
+			return false
+		}
+	}
+	return len(object) > 0
+}
+
+// requireGenuineAuthForPluginConfigChange refuses a built-in plugin create or update that adds
+// or changes an outbound endpoint or an env./vault. reference when the caller was only let
+// through by the fail-open bypass (dashboard auth disabled, unconfigured, or a whitelisted
+// route), not by a real credential. A plugin's config names where the gateway sends data and
+// what it sends: the OTEL plugin resolves env. references in its headers from the gateway's own
+// process environment and posts them to the collector on every export, and the telemetry plugin
+// does the same for its push gateway and basic auth, so a caller with no credential check must
+// not be able to read the gateway's secrets by naming them, nor redirect exports. This is the
+// plugins counterpart of the MCP, provider, provider-key and webhook gates. stored is the
+// persisted normalized config on update and nil on create; a value identical to the stored one
+// passes, as does removing one, so bypassed callers can still toggle a plugin or edit its other
+// fields. Config.json provisioning is not gated. On rejection the response has been sent and
+// true is returned; callers should return immediately.
+func requireGenuineAuthForPluginConfigChange(ctx *fasthttp.RequestCtx, stored, next map[string]any) bool {
+	if !isAuthBypassed(ctx) {
+		return false
+	}
+	before, after := map[string]string{}, map[string]string{}
+	pluginConfigDialTargets("", stored, before)
+	pluginConfigDialTargets("", next, after)
+	var changed []string
+	for path, value := range after {
+		if before[path] != value {
+			changed = append(changed, path)
+		}
+	}
+	if len(changed) == 0 {
+		return false
+	}
+	slices.Sort(changed)
+	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Setting a plugin's endpoints or env./vault. references (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication, or provision the plugin via config.json instead.", strings.Join(changed, ", ")))
+	return true
 }
 
 // restoreRedactedFromExisting walks the incoming config map and, for any field whose

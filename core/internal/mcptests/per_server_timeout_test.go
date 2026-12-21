@@ -8,6 +8,7 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,10 +69,10 @@ func TestPerServerTimeout_OverridesGlobal(t *testing.T) {
 	}
 
 	manager := setupMCPManager(t)
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 
 	ctx, cancel := createTestContextWithTimeout(10 * time.Second)
 	defer cancel()
@@ -111,10 +112,10 @@ func TestPerServerTimeout_AllowsLongerThanGlobal(t *testing.T) {
 	}
 
 	manager := setupMCPManager(t)
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 
 	ctx, cancel := createTestContextWithTimeout(10 * time.Second)
 	defer cancel()
@@ -146,10 +147,10 @@ func TestPerServerTimeout_FallsBackToGlobal(t *testing.T) {
 	}
 
 	manager := setupMCPManager(t)
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 
 	// Short context deadline — demonstrates that global/context applies when per-server = 0.
 	ctx, cancel := createTestContextWithTimeout(500 * time.Millisecond)

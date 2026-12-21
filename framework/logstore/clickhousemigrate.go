@@ -214,6 +214,39 @@ func (h *HybridLogStore) ReconcileClickHouseTTL(ctx context.Context, table, ttl 
 	return schemaStore.ReconcileClickHouseTTL(ctx, table, ttl)
 }
 
+// clickhouseAddIncNumber adds inc_number to a table that already holds rows, so the rows written before it
+// read as NULL instead of a number made up at read time. A column added with a plain snowflake DEFAULT would
+// give every old row a fresh snowflake on each read, until a merge stored one. So the column is added without
+// a default first, which leaves the old rows and any row inserted meanwhile NULL, and then given a default that
+// numbers only rows whose ver is at or after that moment. ClickHouse computes the default of an old row from
+// its ver, which is older, so it stays NULL, also once a merge stores it. The usage sync reads the NULL rows by
+// timestamp. The second step runs again on a later boot if it did not finish, since a column with no default
+// would leave every new row unnumbered.
+func clickhouseAddIncNumber(ctx context.Context, db *gorm.DB, table, onCluster string, existing map[string]struct{}, logger schemas.Logger) error {
+	if _, ok := existing["inc_number"]; !ok {
+		logger.Info("[logstore] clickhouse: adding column %s.inc_number", table)
+		if err := db.WithContext(ctx).Exec(fmt.Sprintf("ALTER TABLE `%s`%s ADD COLUMN IF NOT EXISTS `inc_number` Nullable(Int64)", table, onCluster)).Error; err != nil {
+			return fmt.Errorf("clickhouse: add column %s.inc_number: %w", table, err)
+		}
+	}
+	var defaults []string
+	if err := db.WithContext(ctx).Raw("SELECT default_expression FROM system.columns WHERE database = currentDatabase() AND table = ? AND name = 'inc_number'", table).Scan(&defaults).Error; err != nil {
+		return fmt.Errorf("clickhouse: read the default of %s.inc_number: %w", table, err)
+	}
+	if len(defaults) > 0 && defaults[0] != "" {
+		return nil
+	}
+	var from string
+	if err := db.WithContext(ctx).Raw("SELECT toString(now64(9, 'UTC'))").Scan(&from).Error; err != nil {
+		return fmt.Errorf("clickhouse: read the server time: %w", err)
+	}
+	stmt := fmt.Sprintf("ALTER TABLE `%s`%s MODIFY COLUMN `inc_number` Nullable(Int64) DEFAULT if(ver >= toDateTime64('%s', 9, 'UTC'), toInt64(generateSnowflakeID()), NULL)", table, onCluster, from)
+	if err := db.WithContext(ctx).Exec(stmt).Error; err != nil {
+		return fmt.Errorf("clickhouse: set the default of %s.inc_number: %w", table, err)
+	}
+	return nil
+}
+
 // clickhouseExistingColumns returns the set of column names already present on a
 // ClickHouse table.
 func clickhouseExistingColumns(ctx context.Context, db *gorm.DB, table string) (map[string]struct{}, error) {
@@ -254,6 +287,12 @@ func clickhouseReconcileColumns(ctx context.Context, db *gorm.DB, model any, tab
 		if f.DBName == "" || f.IgnoreMigration {
 			continue
 		}
+		if f.DBName == "inc_number" {
+			if err := clickhouseAddIncNumber(ctx, db, table, onCluster, existing, logger); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, ok := existing[f.DBName]; ok {
 			continue
 		}
@@ -273,16 +312,62 @@ func clickhouseReconcileColumns(ctx context.Context, db *gorm.DB, model any, tab
 // clickhouseReconcileSkipIndexes ensures skip indexes exist on an already
 // created table. CREATE TABLE IF NOT EXISTS never adds indexes to an existing
 // table, so indexes introduced after a table shipped need this ALTER path.
+//
+// ADD INDEX only indexes parts written afterwards, so a newly added index is
+// also backfilled with MATERIALIZE INDEX. That mutation reads only the indexed
+// column and hardlinks the rest of each part, and mutations_sync = 0 overrides
+// the DSN's mutations_sync = 1 so the backfill runs in the background instead
+// of holding up startup. Indexes already on the table are left alone, so the
+// backfill is submitted once, not on every boot. Because of that, ADD and
+// MATERIALIZE go in one ALTER: separate statements would let a stop between
+// them leave an index that later boots skip and never backfill. For the same
+// reason, when the ALTER fails after adding the index and the separate
+// MATERIALIZE fails too, the index is dropped again, so the next boot sees it
+// missing and adds and backfills it then. Until it is back, the usage sync's
+// readiness check reports it missing.
 func clickhouseReconcileSkipIndexes(ctx context.Context, db *gorm.DB, table, cluster string, skipIndexes []string, logger schemas.Logger) error {
+	var names []string
+	if err := db.WithContext(ctx).
+		Raw("SELECT name FROM system.data_skipping_indices WHERE database = currentDatabase() AND table = ?", table).
+		Scan(&names).Error; err != nil {
+		return fmt.Errorf("clickhouse: read skip indexes for %s: %w", table, err)
+	}
+	existing := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		existing[n] = struct{}{}
+	}
 	onCluster := ""
 	if cluster != "" {
 		onCluster = fmt.Sprintf(" ON CLUSTER `%s`", chEscapeIdentifier(cluster))
 	}
 	for _, index := range skipIndexes {
-		stmt := fmt.Sprintf("ALTER TABLE `%s`%s ADD INDEX IF NOT EXISTS %s", table, onCluster, strings.TrimPrefix(index, "INDEX "))
-		logger.Info("[logstore] clickhouse: ensuring skip index on %s", table)
+		def := strings.TrimPrefix(index, "INDEX ")
+		name, _, _ := strings.Cut(def, " ")
+		if _, ok := existing[name]; ok {
+			continue
+		}
+		logger.Info("[logstore] clickhouse: adding skip index %s on %s", name, table)
+		materialize := fmt.Sprintf("MATERIALIZE INDEX `%s` SETTINGS mutations_sync = 0", chEscapeIdentifier(name))
+		stmt := fmt.Sprintf("ALTER TABLE `%s`%s ADD INDEX IF NOT EXISTS %s, %s", table, onCluster, def, materialize)
+		addErr := db.WithContext(ctx).Exec(stmt).Error
+		if addErr == nil {
+			continue
+		}
+		// The ALTER may have failed after its metadata step; an index that
+		// landed must still get its backfill, since later boots skip it.
+		var landed int64
+		if err := db.WithContext(ctx).
+			Raw("SELECT count() FROM system.data_skipping_indices WHERE database = currentDatabase() AND table = ? AND name = ?", table, name).
+			Scan(&landed).Error; err != nil || landed == 0 {
+			return fmt.Errorf("clickhouse: add skip index %s on %s: %w", name, table, addErr)
+		}
+		stmt = fmt.Sprintf("ALTER TABLE `%s`%s %s", table, onCluster, materialize)
 		if err := db.WithContext(ctx).Exec(stmt).Error; err != nil {
-			return fmt.Errorf("clickhouse: add skip index on %s: %w", table, err)
+			drop := fmt.Sprintf("ALTER TABLE `%s`%s DROP INDEX IF EXISTS `%s`", table, onCluster, chEscapeIdentifier(name))
+			if dropErr := db.WithContext(ctx).Exec(drop).Error; dropErr != nil {
+				return fmt.Errorf("clickhouse: materialize skip index %s on %s: %w (and dropping it for the next boot to retry failed: %v)", name, table, err, dropErr)
+			}
+			return fmt.Errorf("clickhouse: materialize skip index %s on %s, dropped it so the next boot adds it again: %w", name, table, err)
 		}
 	}
 	return nil
@@ -385,6 +470,9 @@ func migrationClickHouseLogsTable(ctx context.Context, db *gorm.DB, cluster stri
 		ttl:         chLogsTTL(retentionDays),
 		skipIndexes: []string{
 			"INDEX idx_logs_provider provider TYPE bloom_filter GRANULARITY 1",
+			// The usage sync reads by inc_number ranges (see readClickHouseUsageRows). A snowflake grows with
+			// insert time, so a granule spans a narrow range of numbers and the minmax index skips the rest.
+			"INDEX idx_logs_inc_number inc_number TYPE minmax GRANULARITY 1",
 			"INDEX idx_logs_model model TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_logs_status status TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_logs_team_id team_id TYPE bloom_filter GRANULARITY 1",
@@ -392,6 +480,8 @@ func migrationClickHouseLogsTable(ctx context.Context, db *gorm.DB, cluster stri
 			"INDEX idx_logs_user_id user_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_logs_selected_key_id selected_key_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_logs_agent_correlation_id agent_correlation_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_logs_id id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_logs_parent_request_id parent_request_id TYPE bloom_filter GRANULARITY 1",
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &Log{}, opts, cluster); err != nil {
@@ -422,9 +512,11 @@ func migrationClickHouseAgentLogsTable(ctx context.Context, db *gorm.DB, cluster
 			"INDEX idx_agent_logs_context_id context_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_request_message_id request_message_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_response_message_id response_message_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_agent_logs_caller_correlation_id caller_correlation_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_operation operation TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_status status TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_record_kind record_kind TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_agent_logs_id id TYPE bloom_filter GRANULARITY 1",
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &AgentLog{}, opts, cluster); err != nil {
@@ -439,6 +531,39 @@ func migrationClickHouseAgentLogsTable(ctx context.Context, db *gorm.DB, cluster
 	return clickhouseReconcileTTL(ctx, db, "agent_logs", cluster, chLogsTTL(retentionDays), logger)
 }
 
+// migrationClickHouseRelayLogsTable creates the append-only Relay Logs table.
+func migrationClickHouseRelayLogsTable(ctx context.Context, db *gorm.DB, cluster string, retentionDays int, logger schemas.Logger) error {
+	logger.Info("[logstore] clickhouse: creating table relay_logs")
+	opts := chTableOpts{
+		table:       "relay_logs",
+		partitionBy: "toYYYYMM(timestamp)",
+		orderBy:     "(timestamp, id)",
+		ttl:         chLogsTTL(retentionDays),
+		skipIndexes: []string{
+			"INDEX idx_relay_logs_relay_name relay_name TYPE bloom_filter GRANULARITY 1",
+			// See idx_logs_inc_number.
+			"INDEX idx_relay_logs_inc_number inc_number TYPE minmax GRANULARITY 1",
+			"INDEX idx_relay_logs_virtual_key_id virtual_key_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_relay_logs_request_id request_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_relay_logs_job_id job_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_relay_logs_status status TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_relay_logs_id id TYPE bloom_filter GRANULARITY 1",
+			// The correlation filter, as logs carries idx_logs_agent_correlation_id.
+			"INDEX idx_relay_logs_agent_correlation_id agent_correlation_id TYPE bloom_filter GRANULARITY 1",
+		},
+	}
+	if err := clickhouseCreateTable(ctx, db, &RelayLog{}, opts, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create relay_logs table: %w", err)
+	}
+	if err := clickhouseReconcileColumns(ctx, db, &RelayLog{}, "relay_logs", cluster, logger); err != nil {
+		return err
+	}
+	if err := clickhouseReconcileSkipIndexes(ctx, db, "relay_logs", cluster, opts.skipIndexes, logger); err != nil {
+		return err
+	}
+	return clickhouseReconcileTTL(ctx, db, "relay_logs", cluster, chLogsTTL(retentionDays), logger)
+}
+
 // migrationClickHouseMCPToolLogsTable creates the mcp_tool_logs table and
 // reconciles it with the MCPToolLog struct.
 func migrationClickHouseMCPToolLogsTable(ctx context.Context, db *gorm.DB, cluster string, retentionDays int, logger schemas.Logger) error {
@@ -450,10 +575,14 @@ func migrationClickHouseMCPToolLogsTable(ctx context.Context, db *gorm.DB, clust
 		ttl:         chLogsTTL(retentionDays),
 		skipIndexes: []string{
 			"INDEX idx_mcp_logs_status status TYPE bloom_filter GRANULARITY 1",
+			// See idx_logs_inc_number.
+			"INDEX idx_mcp_logs_inc_number inc_number TYPE minmax GRANULARITY 1",
 			"INDEX idx_mcp_logs_virtual_key_id virtual_key_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_mcp_logs_tool_name tool_name TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_mcp_logs_session_id session_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_mcp_logs_agent_correlation_id agent_correlation_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_mcp_logs_round_trip_id round_trip_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_mcp_logs_id id TYPE bloom_filter GRANULARITY 1",
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &MCPToolLog{}, opts, cluster); err != nil {
@@ -554,6 +683,95 @@ func migrationClickHouseWarpConversationTables(ctx context.Context, db *gorm.DB,
 	return clickhouseReconcileColumns(ctx, db, &WarpMessage{}, "warp_messages", cluster, logger)
 }
 
+// migrationClickHouseUserAgentMappingsTable creates user_agent_mappings, which the SQL stores
+// create in migrationRecreateMatViewsWithUserAgentColumn.
+func migrationClickHouseUserAgentMappingsTable(ctx context.Context, db *gorm.DB, cluster string, _ int, logger schemas.Logger) error {
+	logger.Info("[logstore] clickhouse: creating table user_agent_mappings")
+	if err := clickhouseCreateTable(ctx, db, &UserAgentMapping{}, chTableOpts{
+		table:   "user_agent_mappings",
+		orderBy: "(id)",
+	}, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create user_agent_mappings table: %w", err)
+	}
+	return clickhouseReconcileColumns(ctx, db, &UserAgentMapping{}, "user_agent_mappings", cluster, logger)
+}
+
+// migrationClickHouseWarpTopicTables creates the storage for Warp's topics.
+//
+// warp_topic_assignments is shaped like logs, because it is read like logs: by
+// time range first, then by whatever the question filters on. It is ordered by
+// (timestamp, log_id) and partitioned by month so a time-bounded count reads
+// only the parts it covers, and it expires on the logs TTL, keyed on the log's
+// own created_at which each row carries. (timestamp, log_id) is also the dedup
+// identity: neither changes for a request, so writing a request's assignment
+// again replaces the earlier row.
+//
+// warp_topics has no TTL: topics outlive the requests they were built from.
+// warp_topic_unmatched is bounded from the application, by count and by age,
+// and carries the logs TTL only so a pool nobody is draining still empties.
+func migrationClickHouseWarpTopicTables(ctx context.Context, db *gorm.DB, cluster string, retentionDays int, logger schemas.Logger) error {
+	logger.Info("[logstore] clickhouse: creating tables warp_topics, warp_topic_assignments, warp_topic_unmatched")
+	if err := clickhouseCreateTable(ctx, db, &WarpTopic{}, chTableOpts{
+		table:   "warp_topics",
+		orderBy: "id",
+	}, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create warp_topics table: %w", err)
+	}
+	if err := clickhouseReconcileColumns(ctx, db, &WarpTopic{}, "warp_topics", cluster, logger); err != nil {
+		return err
+	}
+
+	assignments := chTableOpts{
+		table:       "warp_topic_assignments",
+		partitionBy: "toYYYYMM(timestamp)",
+		orderBy:     "(timestamp, log_id)",
+		ttl:         chLogsTTL(retentionDays),
+		skipIndexes: []string{
+			"INDEX idx_warp_topic_assignments_topic_id topic_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_warp_topic_assignments_log_id log_id TYPE bloom_filter GRANULARITY 1",
+			"INDEX idx_warp_topic_assignments_session_id session_id TYPE bloom_filter GRANULARITY 1",
+		},
+	}
+	if err := clickhouseCreateTable(ctx, db, &WarpTopicAssignment{}, assignments, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create warp_topic_assignments table: %w", err)
+	}
+	if err := clickhouseReconcileColumns(ctx, db, &WarpTopicAssignment{}, "warp_topic_assignments", cluster, logger); err != nil {
+		return err
+	}
+	if err := clickhouseReconcileSkipIndexes(ctx, db, "warp_topic_assignments", cluster, assignments.skipIndexes, logger); err != nil {
+		return err
+	}
+	if err := clickhouseReconcileTTL(ctx, db, "warp_topic_assignments", cluster, chLogsTTL(retentionDays), logger); err != nil {
+		return err
+	}
+
+	if err := clickhouseCreateTable(ctx, db, &WarpTopicUnmatched{}, chTableOpts{
+		table:   "warp_topic_unmatched",
+		orderBy: "log_id",
+		ttl:     chLogsTTL(retentionDays),
+	}, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create warp_topic_unmatched table: %w", err)
+	}
+	if err := clickhouseReconcileColumns(ctx, db, &WarpTopicUnmatched{}, "warp_topic_unmatched", cluster, logger); err != nil {
+		return err
+	}
+	return clickhouseReconcileTTL(ctx, db, "warp_topic_unmatched", cluster, chLogsTTL(retentionDays), logger)
+}
+
+// migrationClickHouseWarpVectorDeletesTable creates the record of deleted logs
+// whose Warp vector could not be removed. It has no TTL: a row goes when its
+// retry succeeds, and expiring it would leave the vector behind.
+func migrationClickHouseWarpVectorDeletesTable(ctx context.Context, db *gorm.DB, cluster string, _ int, logger schemas.Logger) error {
+	logger.Info("[logstore] clickhouse: creating table warp_vector_deletes")
+	if err := clickhouseCreateTable(ctx, db, &WarpVectorDelete{}, chTableOpts{
+		table:   "warp_vector_deletes",
+		orderBy: "log_id",
+	}, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create warp_vector_deletes table: %w", err)
+	}
+	return clickhouseReconcileColumns(ctx, db, &WarpVectorDelete{}, "warp_vector_deletes", cluster, logger)
+}
+
 // clickhouseMigrationSteps lists the per-table migrations in execution order,
 // mirroring logstoreMigrationSteps for the SQL stores.
 var clickhouseMigrationSteps = []clickhouseMigrationStep{
@@ -563,6 +781,11 @@ var clickhouseMigrationSteps = []clickhouseMigrationStep{
 	migrationClickHouseAsyncJobsTable,
 	migrationClickHouseWebhookDeliveriesTable,
 	migrationClickHouseWarpConversationTables,
+	migrationClickHouseUserAgentMappingsTable,
+	migrationClickHouseWarpTopicTables,
+	migrationClickHouseWarpVectorDeletesTable,
+	migrationClickHouseRelayLogsTable,
+	migrationClickHouseComplexitySuggestionTables,
 }
 
 // triggerClickHouseMigrations runs all registered ClickHouse table migrations
@@ -572,6 +795,36 @@ var clickhouseMigrationSteps = []clickhouseMigrationStep{
 func triggerClickHouseMigrations(ctx context.Context, db *gorm.DB, cluster string, retentionDays int, logger schemas.Logger) error {
 	for _, step := range clickhouseMigrationSteps {
 		if err := step(ctx, db, cluster, retentionDays, logger); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrationClickHouseComplexitySuggestionTables creates the storage for the
+// complexity router's phrase suggestions.
+//
+// None of the three has a TTL. A suggestion row carries the user's accept or
+// dismiss decision, which must outlive the requests it was drawn from;
+// expiring it would bring a dismissed suggestion back. Runs are bounded from
+// the application by PruneComplexitySuggestionRuns. A vector delete row goes
+// when its retry succeeds, and expiring it would leave the vector behind.
+// Each table is ordered by its identity, so a re-insert replaces the row.
+func migrationClickHouseComplexitySuggestionTables(ctx context.Context, db *gorm.DB, cluster string, _ int, logger schemas.Logger) error {
+	logger.Info("[logstore] clickhouse: creating tables model_routing_suggestions, model_routing_suggestion_runs, model_routing_vector_deletes")
+	for _, table := range []struct {
+		model   any
+		name    string
+		orderBy string
+	}{
+		{&ComplexitySuggestion{}, "model_routing_suggestions", "id"},
+		{&ComplexitySuggestionRun{}, "model_routing_suggestion_runs", "id"},
+		{&ComplexityVectorDelete{}, "model_routing_vector_deletes", "(log_id, namespace)"},
+	} {
+		if err := clickhouseCreateTable(ctx, db, table.model, chTableOpts{table: table.name, orderBy: table.orderBy}, cluster); err != nil {
+			return fmt.Errorf("clickhouse: create %s table: %w", table.name, err)
+		}
+		if err := clickhouseReconcileColumns(ctx, db, table.model, table.name, cluster, logger); err != nil {
 			return err
 		}
 	}

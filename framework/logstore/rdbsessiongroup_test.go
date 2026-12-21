@@ -2,11 +2,13 @@ package logstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -107,6 +109,41 @@ func TestSearchLogsSessionGrouping(t *testing.T) {
 		require.EqualValues(t, 20, s2.SessionTotalTokens)
 	})
 
+	// A classifier call has no session id but its cost belongs to the turn it reviewed,
+	// so the session total includes it; it is not a turn, so the count does not.
+	t.Run("session rollup includes session-less children of its turns", func(t *testing.T) {
+		parent := "s1-turn3"
+		cost := 16.0
+		require.NoError(t, s.db.Create(&Log{ID: "s1-turn3-review", Timestamp: time.Now(), Status: "success", Provider: "anthropic", ParentRequestID: &parent, Cost: &cost, TotalTokens: 160}).Error)
+		t.Cleanup(func() { s.db.Delete(&Log{}, "id = ?", "s1-turn3-review") })
+		result, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, GroupSessions: true}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.Contains(t, logIDs(result.Logs), "s1-turn1")
+		for _, log := range result.Logs {
+			if log.ID == "s1-turn1" {
+				require.EqualValues(t, 3, log.SessionChildCount)
+				require.InDelta(t, 31, log.SessionTotalCost, 1e-9)
+				require.EqualValues(t, 310, log.SessionTotalTokens)
+			}
+		}
+	})
+
+	t.Run("session rollup skips children of turns the filter hides", func(t *testing.T) {
+		parent := "s1-turn2-retry" // anthropic, so hidden by the openai filter below
+		cost := 100.0
+		require.NoError(t, s.db.Create(&Log{ID: "s1-retry-review", Timestamp: time.Now(), Status: "success", Provider: "openai", ParentRequestID: &parent, Cost: &cost, TotalTokens: 1000}).Error)
+		t.Cleanup(func() { s.db.Delete(&Log{}, "id = ?", "s1-retry-review") })
+		result, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, GroupSessions: true, Providers: []string{"openai"}}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.Contains(t, logIDs(result.Logs), "s1-turn1")
+		for _, log := range result.Logs {
+			if log.ID == "s1-turn1" {
+				require.InDelta(t, 11, log.SessionTotalCost, 1e-9, "only the listed openai turns count")
+				require.EqualValues(t, 110, log.SessionTotalTokens)
+			}
+		}
+	})
+
 	t.Run("single-row session and session-less rows stay ordinary", func(t *testing.T) {
 		result, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, GroupSessions: true}, PaginationOptions{Limit: 50})
 		require.NoError(t, err)
@@ -199,6 +236,24 @@ func TestSearchLogsSessionGrouping(t *testing.T) {
 			require.ElementsMatch(t, logIDs(flat.Logs), seen, "grouped view lost or duplicated rows under %+v", f)
 		}
 	})
+
+	// Internal calls such as safeguard classifiers point at their turn but carry no session id,
+	// so the session filter must not hide them from the turn's child count.
+	t.Run("session member counts children outside the session", func(t *testing.T) {
+		parent := "s1-turn3"
+		require.NoError(t, s.db.Create(&Log{ID: "s1-turn3-classifier", Timestamp: time.Now(), Status: "success", Provider: "anthropic", ParentRequestID: &parent, TotalTokens: 9}).Error)
+		t.Cleanup(func() { s.db.Delete(&Log{}, "id = ?", "s1-turn3-classifier") })
+		members, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, SessionID: "s1"}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.NotContains(t, logIDs(members.Logs), "s1-turn3-classifier")
+		require.Contains(t, logIDs(members.Logs), parent)
+		for _, member := range members.Logs {
+			if member.ID == parent {
+				require.EqualValues(t, 1, member.ChildCount)
+				require.EqualValues(t, 9, member.ChildrenTokens)
+			}
+		}
+	})
 }
 
 func TestCanUseMatViewFiltersRejectsSessionGrouping(t *testing.T) {
@@ -280,13 +335,13 @@ func newSessionMoveStore(t *testing.T) (*RDBLogStore, time.Time) {
 	floatPtr := func(v float64) *float64 { return &v }
 
 	seed := []Log{
-		{ID: "m1", Timestamp: now, Status: "success", Provider: "openai", ParentRequestID: strPtr("sess-move"),
+		{ID: "m1", Timestamp: now, Status: "success", Provider: "openai", Model: "gpt-4o", ParentRequestID: strPtr("sess-move"),
 			VirtualKeyID: strPtr("vk-a"), VirtualKeyName: strPtr("A"), TeamID: strPtr("team-a"), TeamName: strPtr("Team A"),
 			TeamIDs: strPtr(`["team-a"]`), Cost: floatPtr(0.5), TotalTokens: 100,
 			BudgetIDs: strPtr(`["b-vk-a","b-team-a","b-global"]`), RateLimitIDs: strPtr(`["rl-vk-a"]`)},
-		{ID: "m2", Timestamp: now.Add(time.Second), Status: "success", Provider: "openai", ParentRequestID: strPtr("sess-move"),
+		{ID: "m2", Timestamp: now.Add(time.Second), Status: "success", Provider: "anthropic", Model: "claude", ParentRequestID: strPtr("sess-move"),
 			VirtualKeyID: strPtr("vk-a"), VirtualKeyName: strPtr("A"), Cost: floatPtr(0.25), TotalTokens: 40,
-			BudgetIDs: strPtr(`["b-vk-a","b-global"]`)},
+			BudgetIDs: strPtr(`["b-vk-a","b-global","b-vk-a-anthropic"]`)},
 		// Same session, but already on another key: must not move.
 		{ID: "m3", Timestamp: now, Status: "success", Provider: "openai", ParentRequestID: strPtr("sess-move"),
 			VirtualKeyID: strPtr("vk-c"), VirtualKeyName: strPtr("C"), Cost: floatPtr(9)},
@@ -311,10 +366,21 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 		SessionID:          "sess-move",
 		SourceVirtualKeyID: "vk-a",
 		Target:             SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B", TeamID: strPtr("team-b"), TeamName: strPtr("Team B")},
-		RemoveBudgetIDs:    []string{"b-vk-a", "b-team-a"},
-		AddBudgetIDs:       []string{"b-vk-b"},
-		RemoveRateLimitIDs: []string{"rl-vk-a"},
-		AddRateLimitIDs:    []string{"rl-vk-b"},
+		// What each key answers to differs per provider: the anthropic rows also carry the
+		// source key's anthropic provider-config budget, and the target's own.
+		LimitsFor: func(provider, model string) (SessionMoveLimits, error) {
+			limits := SessionMoveLimits{
+				RemoveBudgetIDs:    []string{"b-vk-a", "b-team-a"},
+				AddBudgetIDs:       []string{"b-vk-b"},
+				RemoveRateLimitIDs: []string{"rl-vk-a"},
+				AddRateLimitIDs:    []string{"rl-vk-b"},
+			}
+			if provider == "anthropic" {
+				limits.RemoveBudgetIDs = append(limits.RemoveBudgetIDs, "b-vk-a-anthropic")
+				limits.AddBudgetIDs = append(limits.AddBudgetIDs, "b-vk-b-anthropic")
+			}
+			return limits, nil
+		},
 	}
 
 	t.Run("dry run reports without writing", func(t *testing.T) {
@@ -334,6 +400,13 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(2), res.MovedCount)
 		require.Equal(t, int64(140), res.Rows[0].TotalTokens+res.Rows[1].TotalTokens)
+		// Each row reports the limits that actually left and joined it, per provider.
+		require.Equal(t, []string{"b-vk-a", "b-team-a"}, res.Rows[0].RemovedBudgetIDs)
+		require.Equal(t, []string{"b-vk-b"}, res.Rows[0].AddedBudgetIDs)
+		require.Equal(t, []string{"rl-vk-a"}, res.Rows[0].RemovedRateLimitIDs)
+		require.Equal(t, []string{"b-vk-a", "b-vk-a-anthropic"}, res.Rows[1].RemovedBudgetIDs, "a limit the row never held is not reported as removed")
+		require.Equal(t, []string{"b-vk-b", "b-vk-b-anthropic"}, res.Rows[1].AddedBudgetIDs)
+		require.Empty(t, res.Rows[1].RemovedRateLimitIDs)
 
 		var m1, m2, m3, m4 Log
 		require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
@@ -347,7 +420,7 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 		require.Nil(t, m1.TeamIDs, "the old owner's multi-valued column must be cleared")
 		require.JSONEq(t, `["b-global","b-vk-b"]`, *m1.BudgetIDs)
 		require.JSONEq(t, `["rl-vk-b"]`, *m1.RateLimitIDs)
-		require.JSONEq(t, `["b-global","b-vk-b"]`, *m2.BudgetIDs)
+		require.JSONEq(t, `["b-global","b-vk-b","b-vk-b-anthropic"]`, *m2.BudgetIDs)
 		require.Equal(t, "team-b", *m2.TeamID, "a row with no team takes the target's team")
 
 		require.Equal(t, "vk-c", *m3.VirtualKeyID, "a row already on another key stays")
@@ -374,6 +447,35 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("a refusing check rolls the move back", func(t *testing.T) {
+		before := req
+		refuse := errors.New("over limit")
+		before.Check = func(res *SessionMoveResult) error {
+			require.Equal(t, int64(2), res.MovedCount, "the check sees the rows the write would change")
+			return refuse
+		}
+		before.SourceVirtualKeyID = "vk-b"
+		before.Target = SessionMoveTarget{VirtualKeyID: "vk-e", VirtualKeyName: "E"}
+		_, err := store.MoveSessionVirtualKey(ctx, before)
+		require.ErrorIs(t, err, refuse)
+		var count int64
+		require.NoError(t, store.db.Model(&Log{}).Where("virtual_key_id = ?", "vk-b").Count(&count).Error)
+		require.Equal(t, int64(2), count, "the rows stay on the source key")
+	})
+
+	t.Run("a failing limit lookup aborts the move", func(t *testing.T) {
+		failing := req
+		failing.SourceVirtualKeyID = "vk-b"
+		failing.Target = SessionMoveTarget{VirtualKeyID: "vk-e", VirtualKeyName: "E"}
+		lookup := errors.New("governance unavailable")
+		failing.LimitsFor = func(string, string) (SessionMoveLimits, error) { return SessionMoveLimits{}, lookup }
+		_, err := store.MoveSessionVirtualKey(ctx, failing)
+		require.ErrorIs(t, err, lookup)
+		var count int64
+		require.NoError(t, store.db.Model(&Log{}).Where("virtual_key_id = ?", "vk-b").Count(&count).Error)
+		require.Equal(t, int64(2), count)
+	})
+
 	t.Run("second move finds nothing", func(t *testing.T) {
 		res, err := store.MoveSessionVirtualKey(ctx, req)
 		require.NoError(t, err)
@@ -388,22 +490,45 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 	})
 }
 
-// rewriteIDList drops, appends and de-duplicates ids, and reports only real changes.
+// rewriteIDList drops, appends and de-duplicates ids, and reports only the ids that really
+// left or joined the list.
 func TestRewriteIDList(t *testing.T) {
 	strPtr := func(v string) *string { return &v }
-	next, changed := rewriteIDList(strPtr(`["a","b"]`), map[string]struct{}{"a": {}}, []string{"c", "b"})
-	require.True(t, changed)
+	next, removed, added := rewriteIDList(strPtr(`["a","b"]`), []string{"a", "never-held"}, []string{"c", "b"})
 	require.JSONEq(t, `["b","c"]`, *next)
+	require.Equal(t, []string{"a"}, removed)
+	require.Equal(t, []string{"c"}, added)
 
-	same, changed := rewriteIDList(strPtr(`["a"]`), nil, []string{"a"})
-	require.False(t, changed)
+	same, removed, added := rewriteIDList(strPtr(`["a"]`), nil, []string{"a"})
 	require.JSONEq(t, `["a"]`, *same)
+	require.Empty(t, removed)
+	require.Empty(t, added)
 
-	cleared, changed := rewriteIDList(strPtr(`["a"]`), map[string]struct{}{"a": {}}, nil)
-	require.True(t, changed)
+	cleared, removed, _ := rewriteIDList(strPtr(`["a"]`), []string{"a"}, nil)
 	require.Nil(t, cleared)
+	require.Equal(t, []string{"a"}, removed)
 
-	none, changed := rewriteIDList(nil, nil, nil)
-	require.False(t, changed)
+	none, removed, added := rewriteIDList(nil, nil, nil)
 	require.Nil(t, none)
+	require.Empty(t, removed)
+	require.Empty(t, added)
+}
+
+// The move runs on the caller's query scope, like the preview does, so a caller who cannot see
+// a row cannot rewrite it either.
+func TestMoveSessionVirtualKeyHonorsQueryScope(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	ctx := queryscope.WithQueryScope(context.Background(), func(db *gorm.DB) *gorm.DB {
+		return db.Where("id <> ?", "m2")
+	})
+	res, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.MovedCount, "the rows outside the caller's scope are not matched")
+	var m1, m2 Log
+	require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+	require.NoError(t, store.db.First(&m2, "id = ?", "m2").Error)
+	require.Equal(t, "vk-b", *m1.VirtualKeyID)
+	require.Equal(t, "vk-a", *m2.VirtualKeyID, "a row outside the scope stays on the source key")
 }

@@ -12,7 +12,7 @@ The VectorStore is a core component of Bifrost's framework package that provides
 - **Vector Similarity Search**: Find semantically similar content using embeddings
 - **Namespace Management**: Organize data into separate collections with custom schemas
 - **Flexible Filtering**: Query data with complex filters and pagination
-- **Multiple Backends**: Support for Weaviate, Redis/Valkey-compatible, Qdrant, and Pinecone vector stores
+- **Multiple Backends**: Support for Weaviate, Redis/Valkey-compatible, Qdrant, Pinecone, pgvector, and the in-process Chromem store
 - **High Performance**: Optimized for production workloads
 - **Scalable Storage**: Handle millions of vectors with efficient indexing
 
@@ -139,43 +139,12 @@ err = store.Delete(ctx, "my_content", "unique-id-123")
   <Card title="Pinecone" icon="database" href="/integrations/vector-databases/pinecone">
     Managed vector database with serverless options.
   </Card>
+  <Card title="pgvector" icon="database" href="/integrations/vector-databases/pgvector">
+    Vector search in PostgreSQL, alongside Bifrost's other stores.
+  </Card>
 </CardGroup>
 
 ---
-
-## Use Cases
-
-### [Semantic Caching](../../features/semantic-caching)
-Build intelligent caching systems that understand query intent rather than just exact matches.
-
-**Applications:**
-- Customer support systems with FAQ matching
-- Code completion and documentation search  
-- Content management with semantic deduplication
-
-### Knowledge Base & Search
-Create intelligent search systems that understand user queries contextually.
-
-**Applications:**
-- Document search and retrieval systems
-- Product recommendation engines
-- Research paper and knowledge discovery platforms
-
-### Content Classification
-Automatically categorize and tag content based on semantic similarity.
-
-**Applications:**
-- Email classification and routing
-- Content moderation and filtering
-- News article categorization and clustering
-
-### Recommendation Systems
-Build personalized recommendation engines using vector similarity.
-
-**Applications:**
-- Product recommendations based on user preferences
-- Content suggestions for media platforms
-- Similar document or article recommendations
 
 ## Related Documentation
 

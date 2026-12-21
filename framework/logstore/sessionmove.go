@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
 )
 
@@ -32,32 +33,54 @@ type SessionMoveTarget struct {
 	BusinessUnitName *string
 }
 
+// SessionMoveLimits is how one row's budget_ids and rate_limit_ids change: the IDs only the source
+// key answers to are dropped and the IDs only the target answers to are added. Limits both keys
+// answer to are left out of both lists.
+type SessionMoveLimits struct {
+	RemoveBudgetIDs    []string
+	AddBudgetIDs       []string
+	RemoveRateLimitIDs []string
+	AddRateLimitIDs    []string
+}
+
 // SessionMoveRequest asks for every log of one session that was recorded under
 // SourceVirtualKeyID to be re-attributed to Target.
 type SessionMoveRequest struct {
 	SessionID          string
 	SourceVirtualKeyID string
 	Target             SessionMoveTarget
-	// RemoveBudgetIDs are budgets only the source key answers to; they are dropped
-	// from each moved row's budget_ids. AddBudgetIDs are budgets only the target
-	// answers to; they are added. Budgets both keys share are left alone.
-	RemoveBudgetIDs []string
-	AddBudgetIDs    []string
-	// RemoveRateLimitIDs and AddRateLimitIDs do the same for rate_limit_ids.
-	RemoveRateLimitIDs []string
-	AddRateLimitIDs    []string
+	// LimitsFor reports how the limit lists of a row served by this provider and model change. Two
+	// keys answer to different limits per provider and model (provider-config budgets, per-model
+	// limits), so it is asked once per distinct pair among the rows, inside the same transaction
+	// that rewrites them. Nil leaves every row's limit lists alone.
+	// An error aborts the move, and a real move is rolled back.
+	LimitsFor func(provider, model string) (SessionMoveLimits, error)
+	// Check, when set, sees the rows and the limit changes just before they are written, on the
+	// same rows the write then changes, and can refuse the move by returning an error: a real move
+	// is rolled back and the error returned as is. It runs for a dry run too, after the preview is
+	// built. It is where a caller makes a decision that must hold for exactly the rows moved.
+	Check func(res *SessionMoveResult) error
 	// DryRun reports what would move without writing.
 	DryRun bool
 }
 
 // SessionMoveRow is the part of a moved log the caller needs to work out how much
-// each budget window was charged for it.
+// each budget window was charged for it. The Removed and Added lists are what the move
+// did (or, on a dry run, would do) to this row's limit lists: only IDs the row actually
+// held are removed and only IDs it did not hold are added, so they are exactly the limits
+// whose usage the row's cost and tokens leave or join.
 type SessionMoveRow struct {
-	Timestamp    time.Time
-	Cost         float64
-	TotalTokens  int64
-	BudgetIDs    []string
-	RateLimitIDs []string
+	Timestamp           time.Time
+	Provider            string
+	Model               string
+	Cost                float64
+	TotalTokens         int64
+	BudgetIDs           []string
+	RateLimitIDs        []string
+	RemovedBudgetIDs    []string
+	AddedBudgetIDs      []string
+	RemovedRateLimitIDs []string
+	AddedRateLimitIDs   []string
 }
 
 // SessionMoveResult reports the rows a move matched.
@@ -81,35 +104,107 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 	type moveRow struct {
 		ID           string    `gorm:"column:id"`
 		Timestamp    time.Time `gorm:"column:timestamp"`
+		Provider     string    `gorm:"column:provider"`
+		Model        string    `gorm:"column:model"`
 		Cost         *float64  `gorm:"column:cost"`
 		TotalTokens  *int64    `gorm:"column:total_tokens"`
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
+	// scoped applies the caller's query scope, if any, to a statement, so the preview, the
+	// conflict check and the write all see the same rows.
+	scoped := func(db *gorm.DB) *gorm.DB {
+		if scope := queryscope.FromContext(ctx); scope != nil {
+			return scope(db)
+		}
+		return db
+	}
 	var rows []moveRow
 	selectRows := func(db *gorm.DB) error {
-		return db.Model(&Log{}).
+		return scoped(db.Model(&Log{})).
 			Where("parent_request_id = ? AND virtual_key_id = ?", req.SessionID, req.SourceVirtualKeyID).
-			Select("id, timestamp, cost, total_tokens, budget_ids, rate_limit_ids").
+			Select("id, timestamp, provider, model, cost, total_tokens, budget_ids, rate_limit_ids").
 			Order("id").
 			Find(&rows).Error
 	}
 
-	if req.DryRun {
-		if err := selectRows(s.ScopedDB(ctx)); err != nil {
-			return nil, err
+	// plan works out each row's limit changes, asking req.LimitsFor once per provider and model.
+	type pair struct{ provider, model string }
+	type rowPlan struct {
+		budgetIDs, rateLimitIDs *string
+		removedBudgets, addedBudgets,
+		removedRateLimits, addedRateLimits []string
+	}
+	plan := func() ([]rowPlan, error) {
+		cache := map[pair]SessionMoveLimits{}
+		plans := make([]rowPlan, len(rows))
+		for i, row := range rows {
+			limits, ok := cache[pair{row.Provider, row.Model}]
+			if !ok && req.LimitsFor != nil {
+				var err error
+				if limits, err = req.LimitsFor(row.Provider, row.Model); err != nil {
+					return nil, err
+				}
+			}
+			cache[pair{row.Provider, row.Model}] = limits
+			p := &plans[i]
+			p.budgetIDs, p.removedBudgets, p.addedBudgets = rewriteIDList(row.BudgetIDs, limits.RemoveBudgetIDs, limits.AddBudgetIDs)
+			p.rateLimitIDs, p.removedRateLimits, p.addedRateLimits = rewriteIDList(row.RateLimitIDs, limits.RemoveRateLimitIDs, limits.AddRateLimitIDs)
 		}
-		return summarizeSessionMove(rows, func(r moveRow) (time.Time, *float64, *int64, *string, *string) {
-			return r.Timestamp, r.Cost, r.TotalTokens, r.BudgetIDs, r.RateLimitIDs
-		}), nil
+		return plans, nil
+	}
+	summarize := func(plans []rowPlan) *SessionMoveResult {
+		result := &SessionMoveResult{MovedCount: int64(len(rows)), Rows: make([]SessionMoveRow, 0, len(rows))}
+		for i, row := range rows {
+			out := SessionMoveRow{
+				Timestamp: row.Timestamp, Provider: row.Provider, Model: row.Model,
+				BudgetIDs: parseIDList(row.BudgetIDs), RateLimitIDs: parseIDList(row.RateLimitIDs),
+				RemovedBudgetIDs: plans[i].removedBudgets, AddedBudgetIDs: plans[i].addedBudgets,
+				RemovedRateLimitIDs: plans[i].removedRateLimits, AddedRateLimitIDs: plans[i].addedRateLimits,
+			}
+			if row.Cost != nil {
+				out.Cost = *row.Cost
+			}
+			if row.TotalTokens != nil {
+				out.TotalTokens = *row.TotalTokens
+			}
+			result.TotalCost += out.Cost
+			result.Rows = append(result.Rows, out)
+		}
+		return result
 	}
 
-	removeBudgets := stringSet(req.RemoveBudgetIDs)
-	removeRateLimits := stringSet(req.RemoveRateLimitIDs)
+	if req.DryRun {
+		if err := selectRows(s.db.WithContext(ctx)); err != nil {
+			return nil, err
+		}
+		plans, err := plan()
+		if err != nil {
+			return nil, err
+		}
+		preview := summarize(plans)
+		if req.Check != nil {
+			if err := req.Check(preview); err != nil {
+				return nil, err
+			}
+		}
+		return preview, nil
+	}
+
+	var plans []rowPlan
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		rows = nil
 		if err := selectRows(tx); err != nil {
 			return err
+		}
+		var err error
+		if plans, err = plan(); err != nil {
+			return err
+		}
+		if req.Check != nil {
+			if err := req.Check(summarize(plans)); err != nil {
+				return err
+			}
 		}
 		for start := 0; start < len(rows); start += sessionMoveChunkSize {
 			end := min(start+sessionMoveChunkSize, len(rows))
@@ -117,7 +212,7 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 			for _, row := range rows[start:end] {
 				ids = append(ids, row.ID)
 			}
-			if err := tx.Model(&Log{}).Where("id IN ?", ids).Updates(map[string]any{
+			if err := scoped(tx.Model(&Log{})).Where("id IN ?", ids).Updates(map[string]any{
 				"virtual_key_id":     req.Target.VirtualKeyID,
 				"virtual_key_name":   req.Target.VirtualKeyName,
 				"team_id":            req.Target.TeamID,
@@ -140,18 +235,18 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 		}
 		// budget_ids and rate_limit_ids differ per row, so they are rewritten row
 		// by row, and only for rows whose list actually changes.
-		for _, row := range rows {
+		for i, row := range rows {
 			updates := map[string]any{}
-			if next, changed := rewriteIDList(row.BudgetIDs, removeBudgets, req.AddBudgetIDs); changed {
-				updates["budget_ids"] = next
+			if len(plans[i].removedBudgets) > 0 || len(plans[i].addedBudgets) > 0 {
+				updates["budget_ids"] = plans[i].budgetIDs
 			}
-			if next, changed := rewriteIDList(row.RateLimitIDs, removeRateLimits, req.AddRateLimitIDs); changed {
-				updates["rate_limit_ids"] = next
+			if len(plans[i].removedRateLimits) > 0 || len(plans[i].addedRateLimits) > 0 {
+				updates["rate_limit_ids"] = plans[i].rateLimitIDs
 			}
 			if len(updates) == 0 {
 				continue
 			}
-			if err := tx.Model(&Log{}).Where("id = ?", row.ID).Updates(updates).Error; err != nil {
+			if err := scoped(tx.Model(&Log{})).Where("id = ?", row.ID).Updates(updates).Error; err != nil {
 				return err
 			}
 		}
@@ -160,73 +255,48 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 	if err != nil {
 		return nil, err
 	}
-	return summarizeSessionMove(rows, func(r moveRow) (time.Time, *float64, *int64, *string, *string) {
-		return r.Timestamp, r.Cost, r.TotalTokens, r.BudgetIDs, r.RateLimitIDs
-	}), nil
+	return summarize(plans), nil
 }
 
-func stringSet(values []string) map[string]struct{} {
-	set := make(map[string]struct{}, len(values))
-	for _, v := range values {
-		set[v] = struct{}{}
+// rewriteIDList returns raw's JSON id list without the IDs in remove and with the IDs in add
+// appended, plus the IDs it actually removed and added: an ID the list did not hold is not
+// removed, and one it already held is not added. A nil result clears the column.
+func rewriteIDList(raw *string, remove, add []string) (next *string, removed, added []string) {
+	current := parseIDList(raw)
+	drop := make(map[string]struct{}, len(remove))
+	for _, id := range remove {
+		drop[id] = struct{}{}
 	}
-	return set
-}
-
-func summarizeSessionMove[T any](rows []T, get func(T) (time.Time, *float64, *int64, *string, *string)) *SessionMoveResult {
-	result := &SessionMoveResult{MovedCount: int64(len(rows)), Rows: make([]SessionMoveRow, 0, len(rows))}
-	for _, row := range rows {
-		ts, cost, tokens, budgetIDs, rateLimitIDs := get(row)
-		out := SessionMoveRow{Timestamp: ts, BudgetIDs: parseIDList(budgetIDs), RateLimitIDs: parseIDList(rateLimitIDs)}
-		if cost != nil {
-			out.Cost = *cost
-		}
-		if tokens != nil {
-			out.TotalTokens = *tokens
-		}
-		result.TotalCost += out.Cost
-		result.Rows = append(result.Rows, out)
-	}
-	return result
-}
-
-// rewriteIDList returns raw's JSON id list without remove and with add
-// appended, and whether the list changed. A nil result clears the column.
-func rewriteIDList(raw *string, remove map[string]struct{}, add []string) (*string, bool) {
-	var current []string
-	if raw != nil && *raw != "" {
-		if err := sonic.Unmarshal([]byte(*raw), &current); err != nil {
-			current = nil
-		}
-	}
-	next := make([]string, 0, len(current)+len(add))
+	kept := make([]string, 0, len(current)+len(add))
 	seen := make(map[string]struct{}, len(current)+len(add))
 	for _, id := range current {
-		if _, drop := remove[id]; drop {
+		if _, ok := drop[id]; ok {
+			removed = append(removed, id)
 			continue
 		}
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
-		next = append(next, id)
+		kept = append(kept, id)
 	}
 	for _, id := range add {
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
-		next = append(next, id)
+		kept = append(kept, id)
+		added = append(added, id)
 	}
-	if len(next) == 0 {
-		return nil, raw != nil && *raw != ""
+	if len(kept) == 0 {
+		return nil, removed, added
 	}
-	data, err := sonic.Marshal(next)
+	data, err := sonic.Marshal(kept)
 	if err != nil {
-		return raw, false
+		return raw, nil, nil
 	}
 	encoded := string(data)
-	return &encoded, raw == nil || *raw != encoded
+	return &encoded, removed, added
 }
 
 // parseIDList decodes a JSON id list column, treating an empty or malformed

@@ -86,6 +86,9 @@ type Permit struct {
 	mcpPermits        []schemas.MCPPermit
 	agentPermits      []string
 	allowAllProviders bool
+
+	relayPermits []schemas.RelayPermit
+	level        int
 }
 
 // PermitOption configures a Permit at construction. Options keep NewPermit's required arguments
@@ -98,11 +101,31 @@ func WithAgentPermits(agentNames []string) PermitOption {
 	return func(p *Permit) { p.agentPermits = slices.Clone(agentNames) }
 }
 
+// WithRelayPermits grants the given relays, each with the routes it allows.
+func WithRelayPermits(permits []schemas.RelayPermit) PermitOption {
+	return func(p *Permit) {
+		p.relayPermits = make([]schemas.RelayPermit, len(permits))
+		for i, rp := range permits {
+			p.relayPermits[i] = schemas.RelayPermit{Relay: rp.Relay, Routes: slices.Clone(rp.Routes)}
+		}
+	}
+}
+
 // WithAllowAllProviders grants every provider, including ones the permit holds no provider permit
 // for: those are allowed with all models and all keys, while a provider it does hold a permit for
 // still applies that permit's rules. See schemas.Permit.AllowsAllProviders.
 func WithAllowAllProviders(allow bool) PermitOption {
 	return func(p *Permit) { p.allowAllProviders = allow }
+}
+
+// WithLevel places the permit on the caller's side when levels intersect (see schemas.Permit.Level).
+// The default, 0, is the caller's own; negative levels are ignored.
+func WithLevel(level int) PermitOption {
+	return func(p *Permit) {
+		if level > 0 {
+			p.level = level
+		}
+	}
 }
 
 // NewPermit builds a Permit. See schemas.Permit for what each value means. The lists are deep
@@ -225,6 +248,26 @@ func (p *Permit) AllowsAllProviders() bool {
 	return p != nil && p.allowAllProviders
 }
 
+// Level implements schemas.Permit.
+func (p *Permit) Level() int {
+	if p == nil {
+		return 0
+	}
+	return p.level
+}
+
+// RelayPermits implements schemas.Permit. See ProviderPermits for why this returns a copy.
+func (p *Permit) RelayPermits() []schemas.RelayPermit {
+	if p == nil {
+		return nil
+	}
+	out := make([]schemas.RelayPermit, len(p.relayPermits))
+	for i, rp := range p.relayPermits {
+		out[i] = schemas.RelayPermit{Relay: rp.Relay, Routes: slices.Clone(rp.Routes)}
+	}
+	return out
+}
+
 // The rules below are written against schemas.Permit rather than *Permit, so the fold asks every
 // permit it holds the same questions whichever implementation answers them.
 
@@ -264,6 +307,29 @@ func blacklistsModel(p schemas.Permit, provider string, model string) bool {
 
 func allowsAgent(p schemas.Permit, agentName string) bool {
 	return !isNilPermit(p) && slices.Contains(p.AgentPermits(), agentName)
+}
+
+// allowsRelay reports whether the permit allows routeID on this relay. There is no allow-all
+// across relays, as there is none for agents: a holder reaches exactly the relays it is granted.
+// Within a relay, ["*"] allows every route (and calls no route matched), and a list allows only
+// those route IDs. The first permit entry for the relay decides, as for MCP clients.
+func allowsRelay(p schemas.Permit, endpointName, routeID string) bool {
+	if isNilPermit(p) {
+		return false
+	}
+	// This package's own permit is read in place; RelayPermits hands out a copy.
+	var rps []schemas.RelayPermit
+	if own, ok := p.(*Permit); ok {
+		rps = own.relayPermits
+	} else {
+		rps = p.RelayPermits()
+	}
+	for i := range rps {
+		if rps[i].Relay == endpointName {
+			return rps[i].AllowsRoute(routeID)
+		}
+	}
+	return false
 }
 
 // allowsTool reports whether the permit permits toolPattern. The MCP permit that holds a client

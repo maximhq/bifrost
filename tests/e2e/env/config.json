@@ -69,6 +69,9 @@
     }
   },
   "mcp": {
+    "tool_manager_config": {
+      "oauth_private_allowlist": ["localhost", "127.0.0.1", "::1"]
+    },
     "client_configs": [
       {
         "name": "TestClient001",
@@ -78,6 +81,12 @@
         "is_ping_available": false,
         "tools_to_execute": ["*"],
         "tools_to_auto_execute": ["*"]
+      }
+    ],
+    "virtual_mcps": [
+      {
+        "name": "e2e_config_issues_vmcp",
+        "tools": [{ "mcp_client_name": "e2e_config_issues_client", "tool_names": ["*"] }]
       }
     ]
   }

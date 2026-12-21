@@ -16,6 +16,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -28,18 +29,25 @@ const (
 // dynamicallyConfigurableProviders is the list of providers that can be dynamically configured.
 // Excluding providers that require extra configuration (e.g. Ollama, SGL, vLLM).
 var dynamicallyConfigurableProviders = []schemas.ModelProvider{
+	schemas.Alchemy,
 	schemas.Anthropic,
 	schemas.Azure,
 	schemas.Bedrock,
 	schemas.BedrockMantle,
+	schemas.SageMaker,
+	schemas.Baseten,
+	schemas.BytePlus,
 	schemas.Cerebras,
 	schemas.Cohere,
+	schemas.CoreWeaveForge,
 	schemas.Databricks,
 	schemas.DeepSeek,
 	schemas.Elevenlabs,
 	schemas.Gemini,
 	schemas.Groq,
 	schemas.HuggingFace,
+	schemas.Kimchi,
+	schemas.MiniMax,
 	schemas.Mistral,
 	schemas.Nebius,
 	schemas.OpenAI,
@@ -47,6 +55,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.Parasail,
 	schemas.Perplexity,
 	schemas.Sarvam,
+	schemas.Soniox,
 	schemas.Vertex,
 	schemas.Wafer,
 	schemas.XAI,
@@ -74,17 +83,18 @@ func providerRequiresKey(customConfig *schemas.CustomProviderConfig) bool {
 // CanProviderKeyValueBeEmpty returns true if the given provider allows the API key to be empty.
 // Some providers like Vertex and Bedrock have their credentials in additional key configs.
 // Ollama and SGL are keyless (API Key is optional) but use per-key server URLs.
-// GitHub Copilot may authenticate with a GitHub App bundle in github_copilot_key_config
-// instead of a Copilot API token in value; validateKey checks that one of the two is present.
 func CanProviderKeyValueBeEmpty(providerKey schemas.ModelProvider) bool {
-	return providerKey == schemas.Vertex || providerKey == schemas.Bedrock || providerKey == schemas.BedrockMantle || providerKey == schemas.VLLM || providerKey == schemas.Azure || providerKey == schemas.Ollama || providerKey == schemas.SGL || providerKey == schemas.Databricks || providerKey == schemas.GithubCopilot
+	return providerKey == schemas.Vertex || providerKey == schemas.Bedrock || providerKey == schemas.BedrockMantle || providerKey == schemas.SageMaker || providerKey == schemas.VLLM || providerKey == schemas.Azure || providerKey == schemas.Ollama || providerKey == schemas.SGL || providerKey == schemas.Databricks
 }
 
 // isKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
-// is set only for Claude Code OAuth passthrough, where the caller's token is the upstream
-// credential — and only the Anthropic provider forwards it.
-func isKeySkippingAllowed(baseProvider schemas.ModelProvider) bool {
-	return baseProvider == schemas.Anthropic
+// is set where the caller's OAuth token is the upstream credential: Claude Code on Anthropic, and
+// ChatGPT/Codex tokens on OpenAI passthrough, which pins its provider so no fallback inherits it.
+func isKeySkippingAllowed(baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	if baseProvider == schemas.Anthropic {
+		return true
+	}
+	return baseProvider == schemas.OpenAI && (requestType == schemas.PassthroughRequest || requestType == schemas.PassthroughStreamRequest)
 }
 
 // calculateBackoff implements exponential backoff with jitter for retry attempts.
@@ -149,6 +159,11 @@ func validateKey(providerKey schemas.ModelProvider, key *schemas.Key) error {
 		if key.BedrockMantleKeyConfig == nil {
 			key.BedrockMantleKeyConfig = &schemas.BedrockMantleKeyConfig{}
 		}
+	case schemas.SageMaker:
+		// SageMakerKeyConfig is optional — an empty config is valid for IRSA / ambient credential auth.
+		if key.SageMakerKeyConfig == nil {
+			key.SageMakerKeyConfig = &schemas.SageMakerKeyConfig{}
+		}
 	case schemas.Vertex:
 		if key.VertexKeyConfig == nil {
 			return fmt.Errorf("vertex_key_config is required")
@@ -174,35 +189,12 @@ func validateKey(providerKey schemas.ModelProvider, key *schemas.Key) error {
 		if key.SGLKeyConfig.URL.GetValue() == "" {
 			return fmt.Errorf("sgl_key_config.url is required")
 		}
-	case schemas.GithubCopilot:
-		// Two auth modes, either is sufficient.
-		//
-		//   1. Key.Value holds a Copilot API token, GitHub's documented "direct API token"
-		//      method. Those live about 30 minutes, so this suits testing.
-		//   2. GithubCopilotKeyConfig holds GitHub App credentials and Bifrost mints its own
-		//      tokens server-to-server. This is the mode for real deployments.
-		// Trim before every check. resolveCredentials and validateKeyConfig trim too, so an
-		// untrimmed check here would accept a key that fails at the first inference call
-		// instead of at setup, where the operator can still act on it.
-		if strings.TrimSpace(key.Value.GetValue()) != "" {
-			break
+	case schemas.Cloudflare:
+		if key.CloudflareKeyConfig == nil {
+			return fmt.Errorf("cloudflare_key_config is required")
 		}
-		if key.GithubCopilotKeyConfig == nil {
-			return fmt.Errorf("github_copilot_key_config is required when value is not set")
-		}
-		// Ordered, so the reported field is deterministic when several are missing.
-		for _, field := range []struct {
-			name  string
-			value string
-		}{
-			{"app_id", key.GithubCopilotKeyConfig.AppID.GetValue()},
-			{"installation_id", key.GithubCopilotKeyConfig.InstallationID.GetValue()},
-			{"repository_id", key.GithubCopilotKeyConfig.RepositoryID.GetValue()},
-			{"private_key", key.GithubCopilotKeyConfig.PrivateKey.GetValue()},
-		} {
-			if strings.TrimSpace(field.value) == "" {
-				return fmt.Errorf("github_copilot_key_config.%s is required", field.name)
-			}
+		if key.CloudflareKeyConfig.AccountID.GetValue() == "" {
+			return fmt.Errorf("cloudflare_key_config.account_id is required")
 		}
 	case schemas.Databricks:
 		// The workspace URL is not required here: an SDK caller may set it once as the
@@ -217,16 +209,66 @@ func validateKey(providerKey schemas.ModelProvider, key *schemas.Key) error {
 			}
 		}
 	}
+	// oauth_key_config lets a key mint its bearer instead of carrying a static value. Only the
+	// OpenAI provider resolves it, so it is honoured on openai and on every custom provider
+	// built on that base; elsewhere it would be silently ignored, which reads as a working
+	// key that 401s, so it is refused instead. When the key has no static value the config is
+	// what authenticates, so it must be whole. A static value always wins over the config, so
+	// an incomplete config does not take a usable key out of rotation here; the management API
+	// still refuses to save one.
+	if key.OAuthKeyConfig != nil {
+		if !ProviderSupportsOAuthKeyConfig(providerKey) {
+			return fmt.Errorf("oauth_key_config is only supported on openai and on custom providers whose base_provider_type is openai")
+		}
+		if strings.TrimSpace(key.Value.GetValue()) == "" {
+			if err := key.OAuthKeyConfig.Validate(); err != nil {
+				return err
+			}
+		}
+	}
+	// anthropic_key_config.workload_identity follows the same rules as oauth_key_config: only
+	// the Anthropic provider federates, and a static value wins over the config.
+	if key.AnthropicKeyConfig.HasWorkloadIdentity() {
+		if !ProviderSupportsAnthropicWorkloadIdentity(providerKey) {
+			return fmt.Errorf("anthropic_key_config.workload_identity is only supported on anthropic and on custom providers whose base_provider_type is anthropic")
+		}
+		if strings.TrimSpace(key.Value.GetValue()) == "" {
+			if err := key.AnthropicKeyConfig.WorkloadIdentity.Validate(); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// ProviderSupportsOAuthKeyConfig reports whether a provider (the base provider for a custom
+// one) resolves oauth_key_config into a bearer token.
+func ProviderSupportsOAuthKeyConfig(providerKey schemas.ModelProvider) bool {
+	return providerKey == schemas.OpenAI
+}
+
+// ProviderSupportsAnthropicWorkloadIdentity reports whether a provider (the base provider for a
+// custom one) exchanges anthropic_key_config.workload_identity for a bearer token.
+func ProviderSupportsAnthropicWorkloadIdentity(providerKey schemas.ModelProvider) bool {
+	return providerKey == schemas.Anthropic
+}
+
+// keyValueMayBeEmpty reports whether a key with no value is still usable: either the provider
+// carries its credentials in its own key config (CanProviderKeyValueBeEmpty), or the key
+// mints its bearer from oauth_key_config or workload identity on a provider that honours it.
+func keyValueMayBeEmpty(providerKey schemas.ModelProvider, key *schemas.Key) bool {
+	return CanProviderKeyValueBeEmpty(providerKey) ||
+		(key.OAuthKeyConfig != nil && ProviderSupportsOAuthKeyConfig(providerKey)) ||
+		(key.AnthropicKeyConfig.HasWorkloadIdentity() && ProviderSupportsAnthropicWorkloadIdentity(providerKey))
 }
 
 // routingErrorSummary produces a sanitized, audit-safe one-line summary of a
 // BifrostError for emission to the per-request routing engine log trail.
 // It deliberately omits the upstream provider message — which can echo back
-// API keys, tokens, or user input — and surfaces only the error type and HTTP
-// status code. Used by the core fallback orchestrator so the routing log
-// records *why* a fallback was triggered without leaking secrets into log
-// storage or the UI.
+// API keys, tokens, or user input — and surfaces only the error type, HTTP
+// status code and the provider's own request IDs. Used by the core fallback
+// orchestrator so the routing log records *why* a fallback was triggered
+// without leaking secrets into log storage or the UI.
 func routingErrorSummary(e *schemas.BifrostError) string {
 	if e == nil {
 		return "unknown error"
@@ -240,10 +282,41 @@ func routingErrorSummary(e *schemas.BifrostError) string {
 	if e.StatusCode != nil {
 		parts = append(parts, fmt.Sprintf("HTTP %d", *e.StatusCode))
 	}
+	if ids := providerUtils.FormatProviderRequestIDs(e.ExtraFields.ProviderRequestIDs); ids != "" {
+		parts = append(parts, ids)
+	}
 	if len(parts) == 0 {
 		return "request failed"
 	}
 	return strings.Join(parts, " ")
+}
+
+// fallbackAttemptOf records what became of one fallback for the primary's error, which is what the
+// caller gets once the whole chain has failed (see schemas.FallbackAttempt). A nil err is a fallback
+// that was skipped before any attempt.
+func fallbackAttemptOf(fallback schemas.Fallback, err *schemas.BifrostError) schemas.FallbackAttempt {
+	attempt := schemas.FallbackAttempt{Provider: fallback.Provider, Model: fallback.Model}
+	if err == nil {
+		attempt.Skipped = true
+		return attempt
+	}
+	if err.StatusCode != nil {
+		attempt.StatusCode = new(*err.StatusCode)
+	}
+	// The nested type first, as in routingErrorSummary: a Responses stream failure's top-level type
+	// is the event name ("response.failed", "error"), not the provider's error type.
+	if err.Error != nil && err.Error.Type != nil && *err.Error.Type != "" {
+		attempt.Type = *err.Error.Type
+	} else if err.Type != nil {
+		attempt.Type = *err.Type
+	}
+	if err.Error != nil {
+		attempt.Message = err.Error.Message
+		if attempt.Message == "" && err.Error.Error != nil {
+			attempt.Message = err.Error.Error.Error()
+		}
+	}
+	return attempt
 }
 
 // newBifrostError wraps a standard error into a BifrostError with IsBifrostError set to false.
@@ -316,24 +389,21 @@ func newBifrostQueueFullError() *schemas.BifrostError {
 // newBifrostMessageChan creates a channel that sends a bifrost response.
 // It is used to send a bifrost response to the client.
 func newBifrostMessageChan(message *schemas.BifrostResponse) chan *schemas.BifrostStreamChunk {
-	ch := make(chan *schemas.BifrostStreamChunk)
-
-	go func() {
-		defer close(ch)
-		ch <- &schemas.BifrostStreamChunk{
-			BifrostTextCompletionResponse:      message.TextCompletionResponse,
-			BifrostChatResponse:                message.ChatResponse,
-			BifrostResponsesStreamResponse:     message.ResponsesStreamResponse,
-			BifrostSpeechStreamResponse:        message.SpeechStreamResponse,
-			BifrostTranscriptionStreamResponse: message.TranscriptionStreamResponse,
-		}
-	}()
-
+	// Filled and closed up front: a stream nobody reads holds no goroutine.
+	ch := make(chan *schemas.BifrostStreamChunk, 1)
+	ch <- &schemas.BifrostStreamChunk{
+		BifrostTextCompletionResponse:      message.TextCompletionResponse,
+		BifrostChatResponse:                message.ChatResponse,
+		BifrostResponsesStreamResponse:     message.ResponsesStreamResponse,
+		BifrostSpeechStreamResponse:        message.SpeechStreamResponse,
+		BifrostTranscriptionStreamResponse: message.TranscriptionStreamResponse,
+	}
+	close(ch)
 	return ch
 }
 
 // stampRequestedRoute records the provider/model the caller sent, before any
-// PreRequestHook (routing rules, load balancing, session routing) rewrites them,
+// PreRequestHook (model routers, load balancing, session routing) rewrites them,
 // so plugins can read the original and RoutingInfo can report it. Always written,
 // even when empty, so a reused context never reports a previous request's route.
 // A large-payload request carries its model in LargePayloadMetadata rather than
@@ -347,6 +417,20 @@ func stampRequestedRoute(ctx *schemas.BifrostContext, requested schemas.Route) {
 	}
 	ctx.SetValue(schemas.BifrostContextKeyRequestedProvider, requested.Provider)
 	ctx.SetValue(schemas.BifrostContextKeyRequestedModel, model)
+}
+
+// agentContinuationRoute returns the route that served the first turn of the MCP agent loop
+// this request continues, or nil when the request is not an agent-loop continuation.
+func agentContinuationRoute(ctx *schemas.BifrostContext) *schemas.RoutingInfo {
+	route, _ := ctx.Value(schemas.BifrostContextKeyMCPAgentServedRoute).(*schemas.RoutingInfo)
+	return route
+}
+
+// requestedRouteFromContext reads back the route stampRequestedRoute recorded.
+func requestedRouteFromContext(ctx *schemas.BifrostContext) schemas.Route {
+	provider, _ := ctx.Value(schemas.BifrostContextKeyRequestedProvider).(schemas.ModelProvider)
+	model, _ := ctx.Value(schemas.BifrostContextKeyRequestedModel).(string)
+	return schemas.Route{Provider: provider, Model: model}
 }
 
 // layerFallbackIdentity marks an attempt's routing info as a fallback's when the request is on one,
@@ -381,17 +465,24 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyChangeRequestType)
 	ctx.ClearValue(schemas.BifrostContextKeyAttemptTrail)
 	ctx.ClearValue(schemas.BifrostContextKeyLoadBalancerAttempt)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+	providerUtils.ResetStreamAttemptState(ctx)
 	ctx.ClearValue(schemas.BifrostContextKeyConnectionClosed)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
-	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamAttemptAbort)
 	ctx.ClearValue(schemas.BifrostContextKeySupportsAssistantPrefill)
+	ctx.ClearValue(schemas.BifrostContextKeyDisableStore)
+	// A fallback model decides its own structured-output path.
+	ctx.ClearValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry)
 	// Provider response headers belong to the provider that produced them.
 	// If a fallback attempt fails pre-flight (no HTTP request issued), the
 	// previous provider's headers would otherwise survive on the context and
 	// be forwarded with the fallback's error response (#6973).
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
+	// Tools and parameters a provider dropped belong to the attempt that dropped them. The compat
+	// plugin clears its own entries in its pre-hook; a provider request builder appends to the same list.
+	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
+	ctx.ClearValue(schemas.BifrostContextKeyCompatDroppedParams)
+	// Whether safeguards went upstream belongs to the attempt that sent them.
+	ctx.ClearValue(schemas.BifrostContextKeySafeguardsSent)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the
@@ -430,14 +521,20 @@ func restoreProviderResponseHeaders(ctx *schemas.BifrostContext, headers map[str
 //     raw or streamed body instead of marshaling the internal request, route
 //     it to the caller's endpoint path instead of the internal request's own,
 //     and forward the caller's headers on a call the caller doesn't own.
+//   - Inbound-dialect witness: the surface an Anthropic Messages caller sent
+//     natively (their own thinking mode and sampling scalars), recorded at
+//     ingress so the Anthropic egress can rebuild what the neutral request
+//     shape cannot carry. Inherited, it would answer a plugin's own Sonnet 5.5
+//     request with the caller's parameters rather than the ones that request
+//     actually carries.
 //
 // Deliberately not cleared: tracing/observability keys (the sub-request
 // should stay tied to the caller's trace) and
 // BifrostContextKeySkipPluginPipeline (whether the internal request runs the
 // plugin pipeline is the caller's decision).
-// virtualKeyHeader carries Bifrost's own virtual key. IsSensitiveHeader does not match it
-// (no api-key/authorization/secret substring, no -token suffix), so it would otherwise be
-// exported to traces verbatim.
+// virtualKeyHeader carries Bifrost's own virtual key. IsSensitiveHeader redacts its value
+// wherever captured headers are exported; as an extra-header span attribute it is dropped
+// outright, since even its presence says nothing useful about the request.
 const virtualKeyHeader = "x-bf-vk"
 
 // extraHeaderSpanAttribute returns the span-attribute value for a caller-supplied header and
@@ -460,6 +557,15 @@ func extraHeaderSpanAttribute(name string, values []string) (any, bool) {
 }
 
 func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
+	// This write is load-bearing for every ClearValue below it, not just for the
+	// witness it parks. ClearValue shadows a parent's value through this context's
+	// OWN value map, and NewBifrostContext leaves that map unallocated until
+	// something is written; on a fresh derived context every ClearValue is
+	// therefore a no-op and the caller's values - their direct key, api-key id and
+	// extra headers among them - stay visible to the sub-request. SetValue
+	// allocates the map, so it has to come first. The egress type assertion treats
+	// the nil it parks here as no witness at all.
+	ctx.SetValue(schemas.BifrostContextKeyAnthropicNativeRequestSurface, nil)
 	// Key routing.
 	ctx.ClearValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
 	ctx.ClearValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID)
@@ -471,15 +577,23 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	// Body transport.
 	ctx.ClearValue(schemas.BifrostContextKeyUseRawRequestBody)
 	ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter)
-	ctx.ClearValue(schemas.BifrostContextKeyRawStreamTextCodec)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawRequest)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawResponse)
 	ctx.ClearValue(schemas.BifrostContextKeyPassthroughOverridesPresent)
+	// No plugin settles an internal request's runs.
+	ctx.ClearValue(schemas.BifrostContextKeyJobAccounting)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
 	ctx.ClearValue(schemas.BifrostContextKeyLargePayloadMode)
 	ctx.ClearValue(schemas.BifrostContextKeyLargeResponseMode)
 	ctx.ClearValue(schemas.BifrostContextKeyExtraHeaders)
 	ctx.ClearValue(schemas.BifrostContextKeyPassthroughHeaders)
 	ctx.ClearValue(schemas.BifrostContextKeyURLPath)
+	// The GenAI Interactions route's decisions about the caller's own request.
+	ctx.ClearValue(schemas.BifrostContextKeyGenAITranslationRefusal)
+	ctx.ClearValue(genAIPassthroughSuspendedKey)
+	ctx.ClearValue(schemas.BifrostContextKeyInteractionsAPI)
+	ctx.ClearValue(schemas.BifrostContextKeyInteractionsLocation)
+	ctx.ClearValue(schemas.BifrostContextKeyInteractionsProject)
 }
 
 // PrepareContextForInternalRequest marks ctx as an internal sub-request issued
@@ -557,6 +671,31 @@ func isBatchRequestType(reqType schemas.RequestType) bool {
 // isFileRequestType returns true if the given request type is a file API operation.
 func isFileRequestType(reqType schemas.RequestType) bool {
 	return reqType == schemas.FileUploadRequest || reqType == schemas.FileListRequest || reqType == schemas.FileRetrieveRequest || reqType == schemas.FileDeleteRequest || reqType == schemas.FileContentRequest
+}
+
+// passesKeyListToProvider reports whether the request type hands the whole key list to the provider,
+// which walks it itself: every batch, file, container and cached content operation except the ones
+// that create, which pick one key.
+func passesKeyListToProvider(reqType schemas.RequestType) bool {
+	switch reqType {
+	case schemas.BatchCreateRequest, schemas.FileUploadRequest, schemas.ContainerCreateRequest,
+		schemas.ContainerFileCreateRequest, schemas.CachedContentCreateRequest:
+		return false
+	}
+	return isBatchRequestType(reqType) || isFileRequestType(reqType) || isContainerRequestType(reqType) || isCachedContentRequestType(reqType)
+}
+
+// isKeyScopedLookupRequest reports whether the request addresses one stored object by id through a single-key provider call;
+// core tries each key in turn because the object lives on whichever key created it.
+func isKeyScopedLookupRequest(br *schemas.BifrostRequest) bool {
+	switch br.RequestType {
+	case schemas.ContainerFileCreateRequest,
+		schemas.VideoRetrieveRequest, schemas.VideoDownloadRequest, schemas.VideoDeleteRequest, schemas.VideoRemixRequest:
+		return true
+	case schemas.VideoEditRequest:
+		return br.VideoEditRequest != nil && br.VideoEditRequest.Input != nil && br.VideoEditRequest.Input.Video.ID != ""
+	}
+	return isResponsesLifecycleRequestType(br.RequestType)
 }
 
 // isCachedContentRequestType returns true if the given request type is a cached content lifecycle operation.
@@ -765,7 +904,7 @@ func ValidateExternalURL(urlStr string, allowPrivateNetwork bool) error {
 			return fmt.Errorf("link-local IP addresses are not allowed")
 		}
 		if !allowPrivateNetwork && network.IsPrivateIP(ip) {
-			return fmt.Errorf("private IP addresses are not allowed")
+			return fmt.Errorf("private IP addresses are not allowed: set network_config.allow_private_network to true to use a private endpoint")
 		}
 	}
 	return nil
@@ -848,9 +987,17 @@ func isPromptOptionalVideoEditType(t *string) bool {
 
 // wrapConvertedStreamPostHookRunner wraps a PostHookRunner so that streaming
 // responses produced by a type-converted request are converted back to the
-// caller's original type before the post-hook runs.
+// caller's original type before the post-hook runs. Each converted chunk is
+// marked with ConvertedRequestType: its RawResponse is still the target API's
+// bytes, which integrations must not echo to a client of the original API.
 func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType) schemas.PostHookRunner {
 	roleSent := false
+	var identity chatStreamIdentity
+	var streamedInput map[string]struct{}     // custom calls whose input arrived as deltas
+	var toolIndexes map[int]uint16            // chat tool call index by Responses output index
+	var commentary *commentaryHold            // phase "commentary" text awaiting the next item
+	var heldOutputMark map[string]interface{} // created once, lazily, and shared by every held delta of this stream
+	holdsOutput := false                      // mirrors commentary != nil on the stream's context
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -858,20 +1005,532 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				// text→chat: convert chat stream chunk back to text completion
 				if result.ChatResponse != nil {
 					if converted := result.ChatResponse.ToBifrostTextCompletionResponse(); converted != nil {
+						converted.ExtraFields.ConvertedRequestType = targetType
 						result = &schemas.BifrostResponse{TextCompletionResponse: converted}
 					}
 				}
 			case schemas.ResponsesRequest:
 				// chat→responses: convert responses stream chunk back to chat
-				if result.ResponsesStreamResponse != nil {
-					if converted := result.ResponsesStreamResponse.ToBifrostChatResponse(); converted != nil {
+				if event := result.ResponsesStreamResponse; event != nil {
+					event, streamedInput = customInputAsDelta(event, streamedInput)
+					if converted := event.ToBifrostChatResponse(); converted != nil {
+						commentary = holdCommentaryText(converted, event, commentary, &heldOutputMark)
+						toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
 						roleSent = setAssistantRoleOnce(converted, roleSent)
+						identity.apply(converted)
+						converted.ExtraFields.ConvertedRequestType = targetType
 						result = &schemas.BifrostResponse{ChatResponse: converted}
 					}
 				}
 			}
 		}
+		if commentary != nil && (bifrostErr != nil || IsFinalChunk(ctx)) {
+			settleCommentaryAtStreamEnd(result, bifrostErr, commentary)
+			commentary = nil
+		}
+		if held := commentary != nil; held != holdsOutput {
+			// Lets the provider write held text when the body closes cleanly
+			// without a terminal event (see providerUtils.SendHeldStreamOutput).
+			providerUtils.SetStreamHoldsOutput(ctx, held)
+			holdsOutput = held
+		}
 		return postHookRunner(ctx, result, bifrostErr)
+	}
+}
+
+// settleCommentaryAtStreamEnd settles a hold the stream ends on without having
+// settled it. On an error (a failed response, a cancel, a timeout) the held text
+// is dropped: the turn failed and the client gets the error. On a clean last
+// chunk that is not response.completed, such as the one a provider sends when
+// the body ends on [DONE] without a terminal event, the held text is written on
+// that chunk. Either way the hold goes back to the pool.
+func settleCommentaryAtStreamEnd(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, hold *commentaryHold) {
+	if bifrostErr != nil || result == nil || result.ChatResponse == nil {
+		releaseCommentaryHold(hold)
+		return
+	}
+	if hold.comparing {
+		finishCommentaryComparison(result.ChatResponse, hold)
+		return
+	}
+	flushCommentaryText(result.ChatResponse, hold)
+	releaseCommentaryHold(hold)
+}
+
+// setChatToolCallIndex numbers a converted stream's tool calls in the order their items were added.
+func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, indexes map[int]uint16) map[int]uint16 {
+	if event.OutputIndex == nil || len(chunk.Choices) == 0 {
+		return indexes
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil || len(choice.Delta.ToolCalls) == 0 {
+		return indexes
+	}
+	index, ok := indexes[*event.OutputIndex]
+	if !ok {
+		if event.Type != schemas.ResponsesStreamResponseTypeOutputItemAdded {
+			return indexes
+		}
+		if indexes == nil {
+			indexes = make(map[int]uint16)
+		}
+		index = uint16(len(indexes))
+		indexes[*event.OutputIndex] = index
+	}
+	choice.Delta.ToolCalls[0].Index = index
+	return indexes
+}
+
+// commentaryHold buffers the text of one phase "commentary" message item until
+// the next output item decides its fate. Chat Completions cannot express phase,
+// so a commentary message and a final_answer that repeats it would otherwise
+// both land in one choice and show the client the same reply twice. The final
+// text repeats the commentary when it starts with the whole commentary.
+//
+// Once a final_answer item opens, its deltas are compared with the held text and
+// kept back while they are still a prefix. That is what lets a later divergence
+// emit the commentary before any of the final text, including when a delta
+// boundary falls in the middle of the shared prefix.
+//
+// Holds come from commentaryHoldPool and are released once the hold settles or
+// the stream ends, so the struct and its buffers are reused across streams. A
+// stream owns its hold alone and drops its reference on release. Text written
+// to a chunk is copied out of a buffer the pool keeps, or takes over a buffer
+// too large to keep, and logprobs written to a chunk are handed over with the
+// hold letting go of that slice, so a chunk never shares memory with a hold that
+// goes back to the pool.
+type commentaryHold struct {
+	itemID      string
+	outputIndex int    // -1 when the added event carried none
+	text        []byte // commentary text; read-only once the comparison starts
+	logprobs    []schemas.ContentLogProb
+
+	comparing        bool
+	finalItemID      string
+	finalOutputIndex int // -1 until the final_answer event carries one
+	matched          int // bytes of text matched by final_answer deltas
+	finalText        []byte
+	finalLogprobs    []schemas.ContentLogProb
+}
+
+// Buffers that grew past these caps are not kept when a hold is released, so one
+// long commentary does not pin its memory in the pool.
+const (
+	maxPooledCommentaryTextBytes = 64 * 1024
+	maxPooledCommentaryLogprobs  = 1024
+)
+
+// commentaryHoldPool provides a pool for commentary holds of converted chat streams.
+var commentaryHoldPool = sync.Pool{
+	New: func() interface{} {
+		return &commentaryHold{outputIndex: -1, finalOutputIndex: -1}
+	},
+}
+
+// acquireCommentaryHold gets a reset commentary hold from the pool.
+func acquireCommentaryHold() *commentaryHold {
+	hold := commentaryHoldPool.Get().(*commentaryHold)
+	hold.reset()
+	return hold
+}
+
+// releaseCommentaryHold resets hold and returns it to the pool. The caller must
+// drop its reference: the hold may be handed to another stream right away.
+func releaseCommentaryHold(hold *commentaryHold) {
+	if hold == nil {
+		return
+	}
+	hold.reset()
+	commentaryHoldPool.Put(hold)
+}
+
+// reset clears every field, keeping buffers within the pooling caps for reuse.
+func (hold *commentaryHold) reset() {
+	hold.itemID = ""
+	hold.outputIndex = -1
+	hold.text = reusableCommentaryText(hold.text)
+	hold.logprobs = reusableCommentaryLogprobs(hold.logprobs)
+	hold.comparing = false
+	hold.finalItemID = ""
+	hold.finalOutputIndex = -1
+	hold.matched = 0
+	hold.finalText = reusableCommentaryText(hold.finalText)
+	hold.finalLogprobs = reusableCommentaryLogprobs(hold.finalLogprobs)
+}
+
+func reusableCommentaryText(buf []byte) []byte {
+	if cap(buf) > maxPooledCommentaryTextBytes {
+		return nil
+	}
+	return buf[:0]
+}
+
+// takeCommentaryText returns a hold's text buffer as a chunk's text. The bytes
+// are always copied into a new string, so the chunk never aliases a buffer the
+// hold may reuse. A buffer within the pooling cap stays with the hold for the
+// next stream; a larger one would be dropped on release anyway, so the hold
+// lets go of it here. The copy of a larger buffer is rare.
+func takeCommentaryText(buf *[]byte) string {
+	text := string(*buf)
+	if cap(*buf) > maxPooledCommentaryTextBytes {
+		*buf = nil
+	}
+	return text
+}
+
+func reusableCommentaryLogprobs(lp []schemas.ContentLogProb) []schemas.ContentLogProb {
+	if cap(lp) > maxPooledCommentaryLogprobs {
+		return nil
+	}
+	clear(lp) // drop references to the previous stream's tokens
+	return lp[:0]
+}
+
+// holdCommentaryText applies the commentary hold to one converted chunk.
+// Commentary text deltas and their logprobs stay buffered. A following
+// final_answer drops that buffer when its text starts with the whole commentary
+// (a full repeat, whether the final text ends there or continues past it), and
+// then the final text gathered so far is written once, with the final text's
+// own logprobs. A delta that leaves the shared prefix before the commentary is
+// consumed writes the commentary on that chunk immediately before the final
+// text gathered so far, and later final deltas stream live. A final_answer that
+// ends while it is still a proper prefix is not a repeat: the held commentary
+// is written and the shorter final text is not, because every byte of it is the
+// start of the commentary and the rest never arrived. Any other next item, or
+// the end of the stream on the commentary, writes the held commentary on that
+// chunk. A message without a phase is left untouched. Whenever the hold
+// settles it goes back to the pool and nil is returned.
+func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold, heldOutputMark *map[string]interface{}) *commentaryHold {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+		if hold != nil {
+			if messageHasPhase(event.Item, "final_answer") {
+				beginFinalComparison(hold, event)
+			} else {
+				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
+				hold = nil
+			}
+		}
+		if hold == nil && messageHasPhase(event.Item, "commentary") {
+			hold = acquireCommentaryHold()
+			if event.Item.ID != nil {
+				hold.itemID = *event.Item.ID
+			}
+			if event.OutputIndex != nil {
+				hold.outputIndex = *event.OutputIndex
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+		if hold == nil {
+			break
+		}
+		if hold.comparing {
+			if finalOwnsDelta(hold, event) {
+				hold = compareFinalDelta(chunk, hold, event, heldOutputMark)
+			}
+			break
+		}
+		if commentaryOwnsDelta(hold, event) {
+			if event.Delta != nil {
+				hold.text = append(hold.text, *event.Delta...)
+			}
+			if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
+				hold.logprobs = append(hold.logprobs, lp...)
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		if hold != nil {
+			if hold.comparing {
+				hold = finishCommentaryComparison(chunk, hold)
+			} else {
+				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
+				hold = nil
+			}
+		}
+	}
+	return hold
+}
+
+// beginFinalComparison starts matching a final_answer item against the held
+// commentary without releasing either text yet.
+func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) {
+	hold.comparing = true
+	hold.finalOutputIndex = -1
+	if event.Item != nil && event.Item.ID != nil {
+		hold.finalItemID = *event.Item.ID
+	}
+	if event.OutputIndex != nil {
+		hold.finalOutputIndex = *event.OutputIndex
+	}
+}
+
+// compareFinalDelta matches one final_answer delta against the unmatched suffix
+// of the held commentary. A delta that is still a prefix stays buffered. A delta
+// that consumes the rest of that suffix and continues past it means the final
+// text starts with the whole commentary, which is a full repeat: the commentary
+// and its logprobs are dropped and the final text gathered so far is written
+// once on this chunk, with the final text's own logprobs. Later final deltas
+// stream live. A delta that diverges before the commentary is consumed releases
+// the commentary and then the final text on this chunk. Both settle the hold,
+// which goes back to the pool.
+func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse, heldOutputMark *map[string]interface{}) *commentaryHold {
+	delta := ""
+	if event.Delta != nil {
+		delta = *event.Delta
+	}
+	if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
+		hold.finalLogprobs = append(hold.finalLogprobs, lp...)
+	}
+	hold.finalText = append(hold.finalText, delta...)
+	remaining := hold.text[hold.matched:]
+	// The string conversions below are comparison operands and do not allocate.
+	if len(delta) <= len(remaining) && string(remaining[:len(delta)]) == delta {
+		hold.matched += len(delta)
+		return hold
+	}
+	if len(delta) >= len(remaining) && delta[:len(remaining)] == string(remaining) {
+		hold.matched = len(hold.text)
+		writeFinalText(chunk, hold)
+	} else {
+		deliverCommentaryThenFinal(chunk, hold)
+	}
+	releaseCommentaryHold(hold)
+	return nil
+}
+
+// finishCommentaryComparison closes a final_answer comparison. A full repeat is
+// a final text that starts with the whole commentary. An exact one, the final
+// text equal to the commentary, releases the final text once and drops the
+// commentary, logprobs included. A final text that continued past the commentary
+// was already released that way, on the delta that passed the end. A
+// final_answer that ended as a proper prefix releases the held commentary
+// instead, and does not write the shorter final text again. The one exception
+// is an empty final text: it carries no prefix bytes to suppress, so when the
+// held commentary is nonempty its text and logprobs are kept and the final
+// logprobs are written right after them on the same chunk. An empty held
+// commentary keeps the exact-repeat path above, which writes only the final
+// logprobs. The hold always settles here and goes back to the pool.
+func finishCommentaryComparison(chunk *schemas.BifrostChatResponse, hold *commentaryHold) *commentaryHold {
+	switch {
+	case hold.matched == len(hold.text) && len(hold.finalText) == len(hold.text):
+		writeFinalText(chunk, hold)
+	case len(hold.text) > 0 && len(hold.finalText) == 0 && len(hold.finalLogprobs) > 0:
+		deliverCommentaryThenFinal(chunk, hold)
+	default:
+		flushCommentaryText(chunk, hold)
+	}
+	releaseCommentaryHold(hold)
+	return nil
+}
+
+// finalOwnsDelta reports whether a text delta belongs to the final_answer item
+// under comparison. Items stream one at a time, so a delta with neither item id
+// nor output index belongs to the open item.
+func finalOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.finalItemID != "" {
+		return *event.ItemID == hold.finalItemID
+	}
+	if event.OutputIndex != nil && hold.finalOutputIndex >= 0 {
+		return *event.OutputIndex == hold.finalOutputIndex
+	}
+	return true
+}
+
+// heldStreamOutputParam marks a converted chunk whose text or logprobs were
+// withheld. The first-token check treats an empty chat delta as startup
+// metadata and leaves the attempt deadline armed. A non-empty ExtraParams map
+// counts as output for that check, and the map is not serialized, so the
+// withheld text stays off the chunk until the comparison releases it.
+const heldStreamOutputParam = "held_output"
+
+// takeChatDeltaText removes the converted delta's text and returns its logprobs.
+// A delta that carried text or logprobs still counts as output after they move
+// into the hold. Every held delta carries the same per-stream mark map, created
+// on the first held delta: a plugin may skip the chunk that first carried the
+// mark with SkipStream, and the remaining deltas must still count as output for
+// the preamble check.
+func takeChatDeltaText(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) []schemas.ContentLogProb {
+	if chunk == nil || len(chunk.Choices) == 0 {
+		return nil
+	}
+	var lp []schemas.ContentLogProb
+	countsAsOutput := false
+	if probs := chunk.Choices[0].LogProbs; probs != nil {
+		lp = probs.Content
+		chunk.Choices[0].LogProbs = nil
+		countsAsOutput = true
+	}
+	if choice := chunk.Choices[0].ChatStreamResponseChoice; choice != nil && choice.Delta != nil {
+		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+			countsAsOutput = true
+		}
+		choice.Delta.Content = nil
+	}
+	if countsAsOutput {
+		noteHeldStreamOutput(chunk, heldOutputMark)
+	}
+	return lp
+}
+
+// noteHeldStreamOutput marks chunk as output for the converted-stream startup
+// check without putting the withheld text back. The mark map is created once
+// per stream and assigned, not copied, to every held delta, so marking later
+// deltas allocates nothing. Nothing downstream writes to a response's
+// ExtraParams, so sharing the map across chunks cannot leak a mutation from
+// one chunk into another.
+func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) {
+	if *heldOutputMark == nil {
+		*heldOutputMark = map[string]interface{}{heldStreamOutputParam: true}
+	}
+	chunk.ExtraParams = *heldOutputMark
+}
+
+// deliverCommentaryThenFinal writes the held commentary followed by the final
+// text gathered so far. The text is copied into one new string, and the merged
+// logprobs slice is handed to the chunk, so the hold lets go of it.
+func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	var sb strings.Builder
+	sb.Grow(len(hold.text) + len(hold.finalText))
+	sb.Write(hold.text)
+	sb.Write(hold.finalText)
+	text := sb.String()
+	choice.Delta.Content = &text
+	if len(hold.logprobs) == 0 && len(hold.finalLogprobs) == 0 {
+		return
+	}
+	merged := append(hold.logprobs, hold.finalLogprobs...)
+	hold.logprobs = nil
+	chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: merged}
+}
+
+// writeFinalText writes the final text gathered so far (see takeCommentaryText)
+// and hands the final logprobs slice to the chunk.
+func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	if len(hold.finalText) > 0 {
+		text := takeCommentaryText(&hold.finalText)
+		choice.Delta.Content = &text
+	}
+	if len(hold.finalLogprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.finalLogprobs}
+		hold.finalLogprobs = nil
+	}
+}
+
+func messageHasPhase(item *schemas.ResponsesMessage, phase string) bool {
+	return item != nil && item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMessage &&
+		item.Phase != nil && *item.Phase == phase
+}
+
+// commentaryOwnsDelta reports whether a text delta belongs to the held item.
+// Items stream one at a time, so a delta with neither item id nor output index
+// belongs to the open item; an explicit identifier that disagrees does not.
+func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.itemID != "" {
+		return *event.ItemID == hold.itemID
+	}
+	if event.OutputIndex != nil && hold.outputIndex >= 0 {
+		return *event.OutputIndex == hold.outputIndex
+	}
+	return true
+}
+
+// flushCommentaryText writes the held commentary (see takeCommentaryText) and
+// hands its logprobs slice to the chunk.
+func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	if len(hold.text) > 0 {
+		text := takeCommentaryText(&hold.text)
+		choice.Delta.Content = &text
+	}
+	if len(hold.logprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
+		hold.logprobs = nil
+	}
+}
+
+// customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
+// carried that call's input, which is how a restored custom call arrives.
+func customInputAsDelta(event *schemas.BifrostResponsesStreamResponse, streamed map[string]struct{}) (*schemas.BifrostResponsesStreamResponse, map[string]struct{}) {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta:
+		if event.ItemID != nil {
+			if streamed == nil {
+				streamed = make(map[string]struct{})
+			}
+			streamed[*event.ItemID] = struct{}{}
+		}
+	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDone:
+		if event.Input == nil {
+			break
+		}
+		if event.ItemID != nil {
+			if _, ok := streamed[*event.ItemID]; ok {
+				break
+			}
+		}
+		delta := *event
+		delta.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+		delta.Delta = event.Input
+		return &delta, streamed
+	}
+	return event, streamed
+}
+
+// chatStreamIdentity holds the id, model and created of a converted chat stream.
+// Only the response.created, in_progress and completed events carry the Response
+// object, so the deltas between them convert without these fields. OpenAI SDK
+// stream accumulators drop a chunk whose id differs from the stream's.
+type chatStreamIdentity struct {
+	id      string
+	model   string
+	created int
+}
+
+// apply records each field a chunk carries and fills in each one it lacks.
+func (s *chatStreamIdentity) apply(resp *schemas.BifrostChatResponse) {
+	if resp.ID == "" {
+		resp.ID = s.id
+	} else {
+		s.id = resp.ID
+	}
+	if resp.Model == "" {
+		resp.Model = s.model
+	} else {
+		s.model = resp.Model
+	}
+	if resp.Created == 0 {
+		resp.Created = s.created
+	} else {
+		s.created = resp.Created
 	}
 }
 

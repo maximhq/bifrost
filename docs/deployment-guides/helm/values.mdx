@@ -104,6 +104,45 @@ helm install bifrost bifrost/bifrost --set image.tag=v1.4.11
 | `resources.limits.cpu` | CPU limit | `2000m` |
 | `resources.limits.memory` | Memory limit | `2Gi` |
 
+### Server
+
+These map to the [`server`](/deployment-guides/config-json/schema-reference#server) block of the rendered `config.json`. Bifrost reads them once at startup, so a change rolls the pods.
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `bifrost.server.readBufferSize` | Buffer size in bytes for reading HTTP request headers | `65536` |
+| `bifrost.server.basePath` | URL path prefix Bifrost is served under, e.g. `/bifrost` | unset (domain root) |
+| `bifrost.server.bodyBufferPoolLimitBytes` | Largest request-body buffer a keep-alive connection keeps for reuse; `0` keeps every buffer. Process-wide: also bounds outbound fasthttp request buffers | `4194304` |
+| `bifrost.server.pluginDownloadPrivateAllowlist` | Hosts, IPs or CIDRs custom plugin downloads may reach despite resolving to a private, loopback, link-local or CGNAT address (all blocked by default to prevent SSRF) | unset |
+| `bifrost.server.a2aGrpcBaseDomain` | Base domain for the Agent Gateway's shared gRPC listener | unset |
+| `bifrost.server.a2aGrpcPort` | Public port advertised for that gRPC listener | unset |
+| `bifrost.server.a2aAllowPrivatePushCallbacks` | Allow Agent push delivery to private addresses (development only) | `false` |
+
+#### Serving under a path prefix
+
+To host Bifrost at `https://example.com/bifrost/` instead of a host of its own, set `basePath` and point the ingress path at the same prefix:
+
+```yaml
+bifrost:
+  server:
+    basePath: "/bifrost"
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: example.com
+      paths:
+        - path: /bifrost
+          pathType: Prefix
+  tls:
+    - secretName: example-com-tls
+      hosts:
+        - example.com
+```
+
+No rewrite annotation is needed: Bifrost accepts requests with or without the prefix, so the ingress may forward or strip it. The dashboard is then at `https://example.com/bifrost/` and SDK base URLs become `https://example.com/bifrost/v1`. Probes stay on `/health`. Public URLs you set explicitly, such as `mcpExternalClientUrl`, must include the prefix. See [Serving under a path prefix](/deployment-guides/how-to/nginx-reverse-proxy#serving-under-a-path-prefix) for the prefix rules and OAuth discovery.
+
 ### Service
 
 | Parameter | Description | Default |
@@ -148,7 +187,7 @@ ingress:
 | `readinessProbe.initialDelaySeconds` | Seconds before first readiness check | `10` |
 | `readinessProbe.periodSeconds` | Readiness check interval | `10` |
 
-Both probes hit `GET /health`.
+Both probes hit `GET /health`. Keep them on `/health` even when Bifrost is served under a path prefix: unprefixed paths keep working.
 
 ### Graceful Shutdown
 
@@ -385,8 +424,10 @@ A quick-reference table of the most commonly used top-level parameters:
 | `storage.persistence.size` | PVC size for SQLite | `10Gi` |
 | `postgresql.enabled` | Deploy embedded PostgreSQL | `false` |
 | `vectorStore.enabled` | Enable vector store | `false` |
-| `vectorStore.type` | Vector store type (`weaviate`, `redis`, `qdrant`) | `none` |
+| `vectorStore.type` | Vector store type (`weaviate`, `redis`, `qdrant`, `pinecone`, `chromem`, `pgvector`) | `none` |
 | `bifrost.encryptionKey` | Optional encryption key (use `encryptionKeySecret` in production). If omitted, data is stored in plaintext. | `""` |
+| `bifrost.loadBalancer.enabled` | Render `load_balancer_config` from the `bifrost.loadBalancer.*` keys *(enterprise only)*. See [Adaptive Routing settings](/enterprise/adaptive-routing/overview#settings) | `false` |
+| `bifrost.circuitBreakerConfig` | Circuit breaker policies, rendered as `circuit_breaker_config` *(enterprise only)*. See [Circuit Breaker](/enterprise/circuit-breaker) | unset |
 | `ingress.enabled` | Enable ingress | `false` |
 | `autoscaling.enabled` | Enable HPA | `false` |
 
@@ -406,6 +447,10 @@ Use existing Kubernetes Secrets instead of plain-text values. Every sensitive fi
 | `vectorStore.weaviate.external.apiKeyKey` | Key within the secret | `"api-key"` |
 | `vectorStore.qdrant.external.existingSecret` | Secret name for Qdrant API key | `""` |
 | `vectorStore.qdrant.external.apiKeyKey` | Key within the secret | `"api-key"` |
+| `vectorStore.pinecone.external.existingSecret` | Secret name for Pinecone API key | `""` |
+| `vectorStore.pinecone.external.apiKeyKey` | Key within the secret | `"api-key"` |
+| `vectorStore.pgvector.external.existingSecret` | Secret name for the pgvector database password | `""` |
+| `vectorStore.pgvector.external.passwordKey` | Key within the secret | `"password"` |
 | `bifrost.plugins.maxim.secretRef.name` | Secret name for Maxim API key | `""` |
 | `bifrost.plugins.maxim.secretRef.key` | Key within the secret | `"api-key"` |
 | `bifrost.providerSecrets.<provider>.existingSecret` | Secret name for provider API key | `""` |
@@ -801,3 +846,8 @@ helm install bifrost bifrost/bifrost -f secrets-only.yaml
 
 </Tab>
 </Tabs>
+
+
+## Agent Gateway
+
+Use `bifrost.client.a2aPrivateAllowlist` for private network destinations and `bifrost.agents[].credential_origins` for additional runtime origins. These are separate permissions. See [Agent Gateway destination permissions](/deployment-guides/helm/client#agent-gateway-destination-permissions) for a complete values example and the corresponding config.json fields.
