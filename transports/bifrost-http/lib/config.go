@@ -2766,11 +2766,18 @@ func applyAcceptFileEnabledDefault(fileKey *schemas.Key, dbKey schemas.Key) {
 // Keys in file are kept, keys only in DB are removed.
 func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys []schemas.Key) []schemas.Key {
 	mergedKeys := keysInConfigJSON
+	// Hash every file key before applying accept-file defaults: later outer iterations must see
+	// the original file hash even after an earlier key's Enabled field was defaulted.
+	fileKeyHashes := make([]string, len(keysInConfigJSON))
+	fileKeyHashErrs := make([]error, len(keysInConfigJSON))
+	for i, fileKey := range keysInConfigJSON {
+		fileKeyHashes[i], fileKeyHashErrs[i] = configstore.GenerateKeyHash(fileKey)
+	}
 	for _, dbKey := range dbKeys {
 		found := false
 		for i, fileKey := range keysInConfigJSON {
 			// Compare by hash to detect changes
-			fileKeyHash, err := configstore.GenerateKeyHash(fileKey)
+			fileKeyHash, err := fileKeyHashes[i], fileKeyHashErrs[i]
 			if err != nil {
 				logger.Warn("failed to generate key hash for file key %s (%s): %v, falling back to name comparison", fileKey.Name, provider, err)
 				if fileKey.Name == dbKey.Name {

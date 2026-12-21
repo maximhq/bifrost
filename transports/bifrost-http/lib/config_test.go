@@ -28167,7 +28167,7 @@ func TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings(t *testing.T) {
 	tempDir := createTempDir(t)
 	fileKey := schemas.Key{
 		ID:     "k1",
-		Name:   "bedrock-profile",
+		Name:   "bedrock-profile-a",
 		Models: schemas.WhiteList{"*"},
 		Weight: 1,
 		BedrockKeyConfig: &schemas.BedrockKeyConfig{
@@ -28175,8 +28175,18 @@ func TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings(t *testing.T) {
 			Region:  schemas.NewSecretVar("us-east-1"),
 		},
 	}
+	secondKey := schemas.Key{
+		ID:     "k2",
+		Name:   "bedrock-profile-b",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-b"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
 	providers := map[string]providerFileEntry{"bedrock": {
-		Keys:           []schemas.Key{fileKey},
+		Keys:           []schemas.Key{fileKey, secondKey},
 		ProviderConfig: configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://initial.example.com"}},
 	}}
 	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
@@ -28195,10 +28205,26 @@ func TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings(t *testing.T) {
 	cfg.Close(ctx)
 
 	providers["bedrock"] = providerFileEntry{
-		Keys:           []schemas.Key{fileKey},
+		Keys:           []schemas.Key{fileKey, secondKey},
 		ProviderConfig: configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://changed.example.com"}},
 	}
 	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled, "changed provider settings must still apply the accept-file enabled default")
+	require.Equal(t, baselineHash, key.ConfigHash, "the accepted baseline must stay the original file hash even with a later key processed")
+	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+
+	// A later dashboard edit to the first key must survive a restart against the unchanged file.
+	key.Weight = 0.25
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
 
 	cfg, err = LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
@@ -28206,11 +28232,10 @@ func TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings(t *testing.T) {
 	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
 	require.NoError(t, err)
 	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.Equal(t, 0.25, key.Weight, "dashboard edit after acceptance must survive restart with multiple keys")
+	require.Equal(t, baselineHash, key.ConfigHash)
 	require.NotNil(t, key.Enabled)
-	require.True(t, *key.Enabled, "changed provider settings must still apply the accept-file enabled default")
-	require.Equal(t, baselineHash, key.ConfigHash, "the accepted baseline must stay the original file hash")
-	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
-	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	require.True(t, *key.Enabled)
 }
 
 // TestLoadConfig_OrphanedAcceptFileMarkersCleared pins that unmatched database keys cancel a
