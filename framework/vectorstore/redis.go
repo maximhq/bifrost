@@ -1490,6 +1490,11 @@ func (s *RedisStore) Add(ctx context.Context, namespace string, id string, embed
 
 	// Add metadata fields directly (no prefix needed with proper indexing)
 	for k, v := range metadata {
+		if hasExpiry && k == "expires_at" {
+			// Store the parsed deadline: a float64 would otherwise be written
+			// in scientific notation.
+			v = expiresAt
+		}
 		switch val := v.(type) {
 		case string:
 			fields[k] = val
@@ -1520,10 +1525,6 @@ func (s *RedisStore) Add(ctx context.Context, namespace string, id string, embed
 	}
 
 	if hasExpiry {
-		// Store the parsed deadline: a float64 would otherwise be written in
-		// scientific notation.
-		fields["expires_at"] = strconv.FormatInt(expiresAt, 10)
-
 		// Write the hash and its native deadline in one MULTI/EXEC transaction.
 		// Once MULTI is accepted, Redis checks every queued command before EXEC
 		// runs any of them, so a denied or unavailable EXPIREAT discards the

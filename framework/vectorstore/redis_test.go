@@ -612,13 +612,24 @@ func TestRedisStore_AddCleanupIgnoresRequestCancellation(t *testing.T) {
 }
 
 func TestRedisStore_AddExpiryCommands(t *testing.T) {
-	for _, expiry := range []interface{}{nil, "00123"} {
-		t.Run(fmt.Sprintf("expiry=%v", expiry), func(t *testing.T) {
+	stringDeadline := map[string]VectorStoreProperties{"expires_at": {DataType: VectorStorePropertyTypeString, Filterable: true}}
+	for _, tc := range []struct {
+		expiry interface{}
+		props  map[string]VectorStoreProperties
+		stored string
+	}{
+		{expiry: nil},
+		{expiry: "00123", stored: "123"},
+		{expiry: "00123", props: stringDeadline, stored: encodeTagValue("123")},
+	} {
+		expiry := tc.expiry
+		t.Run(fmt.Sprintf("expiry=%v/filterable_string=%t", expiry, tc.props != nil), func(t *testing.T) {
 			server := newFakeRedisSearchServer(t, 0)
 			defer server.close()
 			client := redis.NewClient(&redis.Options{Addr: server.addr(), Protocol: 2, DisableIdentity: true})
 			defer client.Close()
 			store := &RedisStore{client: client}
+			store.cacheNamespaceFieldTypes("custom:ns", tc.props)
 			metadata := map[string]interface{}{"response": "owned", "expires_at": expiry}
 			require.NoError(t, store.Add(context.Background(), "custom:ns", "id", []float32{1}, metadata))
 			require.Equal(t, expiry, metadata["expires_at"], "Add must not mutate caller metadata")
@@ -645,7 +656,7 @@ func TestRedisStore_AddExpiryCommands(t *testing.T) {
 			for i := 2; i < len(writes[1]); i += 2 {
 				fields[writes[1][i]] = writes[1][i+1]
 			}
-			require.Equal(t, "123", fields["expires_at"])
+			require.Equal(t, tc.stored, fields["expires_at"])
 			require.Equal(t, "owned", fields["response"])
 			require.Equal(t, string(float32SliceToBytes([]float32{1})), fields["embedding"])
 		})
