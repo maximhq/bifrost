@@ -44,7 +44,7 @@ import (
 // default transport. Streamed responses cannot: Response.SetBodyStream resets the
 // body first, and that reset returns fasthttp's pooled request stream to its pool,
 // so the transport parses headers with ResponseHeader.Read and decodes the body
-// itself (chunked via net/http/httputil, Content-Length via io.LimitReader,
+// itself (chunked via net/http/httputil, Content-Length via contentLengthBody,
 // identity until close). The resulting streamBody implements fasthttp's
 // ReadCloserWithError contract that NewIdleTimeoutReader, SetupStreamCancellation,
 // ReleaseStreamingResponse and Response.Body already rely on.
@@ -337,7 +337,7 @@ func newStreamBodyReader(resp *fasthttp.Response, br *bufio.Reader) io.Reader {
 	case contentLength == -1:
 		return &chunkedBody{chunked: httputil.NewChunkedReader(br), br: br, resp: resp}
 	case contentLength >= 0:
-		return io.LimitReader(br, int64(contentLength))
+		return &contentLengthBody{reader: io.LimitedReader{R: br, N: int64(contentLength)}}
 	default:
 		// Identity encoding without a length: the body ends when the peer closes.
 		return br
@@ -347,6 +347,20 @@ func newStreamBodyReader(resp *fasthttp.Response, br *bufio.Reader) io.Reader {
 type eofReader struct{}
 
 func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+// contentLengthBody bounds reads to the declared length and reports an early
+// EOF as truncation, even when the final read returns both bytes and EOF.
+type contentLengthBody struct {
+	reader io.LimitedReader
+}
+
+func (c *contentLengthBody) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	if errors.Is(err, io.EOF) && c.reader.N > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
 
 // chunkedBody decodes a chunked body and consumes the trailer section after the
 // terminating chunk, so a keep-alive connection is left positioned at the next
@@ -408,9 +422,12 @@ func (s *streamBody) Read(p []byte) (int, error) {
 		// an EOF without a terminal marker becomes the retryable 502 truncation
 		// error, while any other read error is a generic stream failure. The
 		// standard-library chunked reader says io.ErrUnexpectedEOF for the same
-		// close, so restore the contract here. fullyRead stays false: the half-read
-		// connection is closed on release, never returned to the pool.
-		err = io.EOF
+		// close, so restore that contract only for chunked bodies. Fixed-length
+		// bodies must preserve the truncation error. fullyRead stays false: the
+		// half-read connection is closed on release, never returned to the pool.
+		if _, chunked := s.reader.(*chunkedBody); chunked {
+			err = io.EOF
+		}
 	}
 	return n, err
 }
@@ -434,6 +451,170 @@ func (s *streamBody) CloseWithError(err error) error {
 		s.release(discard)
 	})
 	return nil
+}
+
+const (
+	// defaultStreamDrainTimeout caps how long ReleaseStreamingResponse waits for
+	// the trailing chunk terminator (0\r\n\r\n + optional trailer) after a
+	// semantic stream marker ([DONE], message_stop, response.completed). Back-to-
+	// back server writes arrive within milliseconds; an upstream that holds the
+	// body open after the marker expires this fixed deadline and has its socket
+	// closed and discarded instead of blocking stream closure forever.
+	defaultStreamDrainTimeout = 250 * time.Millisecond
+	// maxStreamDrainBytes caps trailing bytes read after a semantic stream marker
+	// so an upstream streaming heartbeats or garbage faster than the deadline
+	// cannot keep the drain running indefinitely.
+	maxStreamDrainBytes = 8 * 1024
+)
+
+var errStreamDrainIncomplete = errors.New("streaming response body did not reach EOF within release drain budget")
+
+// testHookStreamDrainStart runs in (*streamBody).drainForReuse right before the
+// bounded io.Copy begins. Nil outside tests; lets a test synchronize on drain entry.
+var testHookStreamDrainStart atomic.Pointer[func()]
+
+// drainForReuse consumes any unread chunk terminator / trailer within a fixed
+// wall-clock deadline and byte cap, while keeping ctx cancellation wired so a
+// caller disconnect interrupts the drain immediately. If the body reaches true
+// EOF within budget, the socket's read deadline is cleared so CloseWithError(nil)
+// can return the connection to the keep-alive pool; otherwise s.fullyRead stays
+// false and CloseWithError closes and discards the socket.
+func (s *streamBody) drainForReuse(ctx context.Context, timeout time.Duration, maxBytes int64) error {
+	if s.closed.Load() {
+		return io.ErrClosedPipe
+	}
+	s.readLock.Lock()
+	if s.closed.Load() {
+		s.readLock.Unlock()
+		return io.ErrClosedPipe
+	}
+	if s.fullyRead {
+		s.readLock.Unlock()
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		s.readLock.Unlock()
+		return ctxErr
+	}
+	if err := s.conn.SetReadDeadline(deadlineFor(timeout, ctx)); err != nil {
+		s.readLock.Unlock()
+		return err
+	}
+	s.readLock.Unlock()
+
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = s.CloseWithError(ctx.Err())
+		})
+	}
+	if hook := testHookStreamDrainStart.Load(); hook != nil {
+		(*hook)()
+	}
+	_, copyErr := io.Copy(io.Discard, io.LimitReader(s, maxBytes))
+	if stopCancel != nil {
+		stopCancel()
+	}
+
+	s.readLock.Lock()
+	defer s.readLock.Unlock()
+	if s.closed.Load() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return io.ErrClosedPipe
+	}
+	if !s.fullyRead {
+		if copyErr != nil {
+			return copyErr
+		}
+		return errStreamDrainIncomplete
+	}
+	if err := s.conn.SetReadDeadline(time.Time{}); err != nil {
+		s.fullyRead = false
+		return err
+	}
+	return nil
+}
+
+// testHookGenericDrainGuardStart runs at the start of drainStreamingBody's
+// generic timeout/cancel callback before its ownership CAS. Nil outside tests;
+// lets a test pause an already-dispatched callback while io.Copy finishes.
+var testHookGenericDrainGuardStart atomic.Pointer[func()]
+
+// testHookGenericDrainCompleted runs immediately after drainStreamingBody wins
+// the completion CAS (drainRunning -> drainCompleted), before waiting on
+// guardDone. Nil outside tests; lets a test release a paused guard callback
+// only once completion ownership is established.
+var testHookGenericDrainCompleted atomic.Pointer[func()]
+
+// drainStreamingBody bounds the post-stream body drain by both wall-clock time
+// and byte count while honoring ctx cancellation. Returns abandoned=true when a
+// non-streamBody reader had to be force-closed with an error so the caller skips
+// fasthttp.ReleaseResponse (avoiding a second close callback on requestStream).
+func drainStreamingBody(ctx context.Context, timeout time.Duration, bodyStream io.Reader) (abandoned bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sb, ok := bodyStream.(*streamBody); ok {
+		return false, sb.drainForReuse(ctx, timeout, maxStreamDrainBytes)
+	}
+
+	const (
+		drainRunning   = 0
+		drainCompleted = 1 // io.Copy returned first; caller owns close/release
+		drainAborted   = 2 // guard won; callback owns closeBodyStream
+	)
+	var state atomic.Int32
+	guardDone := make(chan struct{})
+	guardHook := testHookGenericDrainGuardStart.Load()
+	completedHook := testHookGenericDrainCompleted.Load()
+	closeOnce := sync.OnceFunc(func() {
+		defer close(guardDone)
+		if guardHook != nil {
+			(*guardHook)()
+		}
+		if !state.CompareAndSwap(drainRunning, drainAborted) {
+			return
+		}
+		closeErr := errStreamDrainIncomplete
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			closeErr = ctxErr
+		}
+		closeBodyStream(bodyStream, closeErr)
+	})
+	timer := time.AfterFunc(timeout, closeOnce)
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, closeOnce)
+	}
+
+	n, copyErr := io.Copy(io.Discard, io.LimitReader(bodyStream, maxStreamDrainBytes+1))
+	timerStopped := timer.Stop()
+	cancelStopped := stopCancel == nil || stopCancel()
+
+	if !state.CompareAndSwap(drainRunning, drainCompleted) {
+		<-guardDone
+		return true, errStreamDrainIncomplete
+	}
+	if completedHook != nil {
+		(*completedHook)()
+	}
+	if !timerStopped || !cancelStopped {
+		<-guardDone
+	}
+	if copyErr != nil {
+		closeBodyStream(bodyStream, copyErr)
+		return true, copyErr
+	}
+	if n > maxStreamDrainBytes {
+		closeBodyStream(bodyStream, errStreamDrainIncomplete)
+		return true, errStreamDrainIncomplete
+	}
+	return false, nil
 }
 
 // cancelWatcher closes the connection when the request context ends, or when

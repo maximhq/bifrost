@@ -1,9 +1,11 @@
 import { getErrorMessage, useAppSelector, useUpdatePluginMutation } from "@/lib/store";
 import { type SecretVar, PrometheusFormSchema } from "@/lib/types/schemas";
+import { getExampleBaseUrl } from "@/lib/utils/port";
 import { toOptionalSecretVarPayload } from "@/lib/utils/secretVarForm";
 import { useMemo } from "react";
 import { toast } from "sonner";
 import { PrometheusFormFragment } from "../../fragments/prometheusFormFragment";
+import { Trans, useTranslation } from "react-i18next";
 
 interface PushGatewayConfig {
 	enabled?: boolean;
@@ -21,6 +23,7 @@ interface TelemetryConfig {
 	metrics_enabled?: boolean;
 	overhead_breakdown_enabled?: boolean;
 	user_labels_enabled?: boolean;
+	virtual_key_labels_enabled?: boolean;
 	push_gateway?: PushGatewayConfig;
 }
 
@@ -30,6 +33,7 @@ interface PrometheusViewProps {
 }
 
 export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewProps) {
+	const { t } = useTranslation("observability");
 	const selectedPlugin = useAppSelector((state) => state.plugin.selectedPlugin);
 	const currentConfig = useMemo(() => {
 		const telemetryConfig = (selectedPlugin?.config as TelemetryConfig) ?? {};
@@ -40,13 +44,14 @@ export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewP
 			metrics_enabled: metricsEnabled,
 			overhead_breakdown_enabled: telemetryConfig.overhead_breakdown_enabled ?? false,
 			user_labels_enabled: telemetryConfig.user_labels_enabled ?? false,
+			virtual_key_labels_enabled: telemetryConfig.virtual_key_labels_enabled ?? false,
 			push_gateway_enabled: pushGateway.enabled ?? false,
 		};
 	}, [selectedPlugin]);
 
 	const [updatePlugin] = useUpdatePluginMutation();
-	const baseUrl = `${window.location.protocol}//${window.location.host}`;
-	const metricsEndpoint = `${baseUrl}/metrics`;
+	// Origin plus server.base_path, so the scrape target users copy is the one the proxy routes.
+	const metricsEndpoint = `${getExampleBaseUrl()}/metrics`;
 
 	const handlePrometheusConfigSave = (config: PrometheusFormSchema): Promise<void> => {
 		return new Promise((resolve, reject) => {
@@ -74,6 +79,7 @@ export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewP
 						metrics_enabled: config.metrics_enabled,
 						overhead_breakdown_enabled: config.overhead_breakdown_enabled,
 						user_labels_enabled: config.user_labels_enabled,
+						virtual_key_labels_enabled: config.virtual_key_labels_enabled,
 						push_gateway: pushGatewayConfig,
 					},
 				},
@@ -81,10 +87,10 @@ export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewP
 				.unwrap()
 				.then(() => {
 					resolve();
-					toast.success("Prometheus configuration updated successfully");
+					toast.success(t("connectors.toast.prometheusUpdated"));
 				})
 				.catch((err) => {
-					toast.error("Failed to update Prometheus configuration", {
+					toast.error(t("connectors.toast.prometheusFailed"), {
 						description: getErrorMessage(err),
 					});
 					reject(err);
@@ -96,9 +102,8 @@ export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewP
 		<div className="flex w-full flex-col gap-4">
 			<div className="flex w-full flex-col gap-3">
 				<div className="text-muted-foreground mb-2 text-xs font-normal">
-					Expose Bifrost metrics for Prometheus to scrape from the <code>/metrics</code> endpoint, or push them to a Prometheus Push
-          Gateway.
-        </div>
+					<Trans t={t} i18nKey="connectors.prometheus.intro" components={{ code0: <code /> }} />
+				</div>
 				<PrometheusFormFragment
 					onSave={handlePrometheusConfigSave}
 					currentConfig={currentConfig}

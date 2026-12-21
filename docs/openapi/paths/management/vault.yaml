@@ -1,6 +1,7 @@
 flush-cache:
   post:
     operationId: flushVaultCache
+    x-bifrost-destructive: true
     x-mint:
       metadata:
         tag: Enterprise
@@ -54,4 +55,4 @@ flush-cache:
                   type: string
                   example: vault is not enabled
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'

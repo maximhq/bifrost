@@ -1,7 +1,9 @@
 import ModelProviderConfig from "@/app/workspace/providers/views/modelProviderConfig";
 import FullPageLoader from "@/components/fullPageLoader";
+import { LoadErrorView } from "@/components/loadErrorView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -21,29 +23,52 @@ import {
 import { KnownProvider, ModelProvider, ModelProviderName, ProviderStatus } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { decisionProviderIconKey } from "@/lib/utils/decisionModelProviders";
+import { CLOUDFLARE_PROVIDER, isMigratableCloudflareProvider } from "@/lib/utils/cloudflareMigration";
 import { DATABRICKS_PROVIDER, isCustomDatabricksProvider } from "@/lib/utils/databricksMigration";
+import { showLoadError } from "@/lib/utils/loadError";
 import { findCustomProviderCollisions, normalizeProviderName } from "@/lib/utils/providerCollision";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, ArrowLeft, Server } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import AddCustomProviderSheet from "./dialogs/addNewCustomProviderSheet";
-import ConfirmDeleteProviderDialog from "./dialogs/confirmDeleteProviderDialog";
-import ConfirmRedirectionDialog from "./dialogs/confirmRedirection";
-import DatabricksMigrationDialog from "./dialogs/databricksMigrationDialog";
-import FirstPartyProviderAvailableDialog from "./dialogs/firstPartyProviderAvailableDialog";
 import { AddProviderDropdown } from "./views/addProviderDropdown";
 import { ProvidersEmptyState } from "./views/providersEmptyState";
 
+const loadAddCustomProviderSheet = () => import("./dialogs/addNewCustomProviderSheet");
+const loadConfirmDeleteProviderDialog = () => import("./dialogs/confirmDeleteProviderDialog");
+const loadConfirmRedirectionDialog = () => import("./dialogs/confirmRedirection");
+const loadCloudflareMigrationDialog = () => import("./dialogs/cloudflareMigrationDialog");
+const loadDatabricksMigrationDialog = () => import("./dialogs/databricksMigrationDialog");
+const loadFirstPartyProviderAvailableDialog = () => import("./dialogs/firstPartyProviderAvailableDialog");
+
+const AddCustomProviderSheet = lazy(loadAddCustomProviderSheet);
+const ConfirmDeleteProviderDialog = lazy(loadConfirmDeleteProviderDialog);
+const ConfirmRedirectionDialog = lazy(loadConfirmRedirectionDialog);
+const CloudflareMigrationDialog = lazy(loadCloudflareMigrationDialog);
+const DatabricksMigrationDialog = lazy(loadDatabricksMigrationDialog);
+const FirstPartyProviderAvailableDialog = lazy(loadFirstPartyProviderAvailableDialog);
+
 export default function Providers() {
+	usePrefetchWhenIdle(
+		loadAddCustomProviderSheet,
+		loadConfirmDeleteProviderDialog,
+		loadConfirmRedirectionDialog,
+		loadCloudflareMigrationDialog,
+		loadDatabricksMigrationDialog,
+		loadFirstPartyProviderAvailableDialog,
+	);
 	const isMobile = useIsMobile();
 	const dispatch = useAppDispatch();
 	const navigate = useNavigate();
 	const hasProvidersAccess = useRbac(RbacResource.ModelProvider, RbacOperation.View);
 	const hasSettingsOnly = useRbac(RbacResource.Settings, RbacOperation.View);
 	const hasProviderCreateAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Create);
+
+	const { t } = useTranslation("models");
+	const { t: tCommon } = useTranslation("common");
 
 	// Redirect Settings-only users to Custom pricing tab
 	useEffect(() => {
@@ -63,13 +88,15 @@ export default function Providers() {
 	const [provider, setProvider] = useQueryState("provider");
 	const { dismissed: dismissedCollisions, dismiss: dismissCollision, hydrated: collisionsHydrated } = useDismissedProviderCollisions();
 	const [handledCollisions, setHandledCollisions] = useState<Set<string>>(() => new Set());
-	// Custom Databricks provider the user chose not to migrate for now; cleared on every re-selection.
+	// Custom Databricks or Cloudflare provider the user chose not to migrate for now; cleared on every re-selection.
 	const [migrationDeferredFor, setMigrationDeferredFor] = useState<string | undefined>(undefined);
 	// The migration dialog is pinned to the provider it opened for: the source disappears from the
 	// list mid-migration, and the dialog must survive that.
-	const [migrationSession, setMigrationSession] = useState<{ provider: ModelProvider } | undefined>(undefined);
+	const [migrationSession, setMigrationSession] = useState<{ provider: ModelProvider; target: ModelProviderName } | undefined>(undefined);
 
-	const { data: savedProviders, isLoading: isLoadingProviders } = useGetProvidersQuery();
+	const MigrationDialog = migrationSession?.target === CLOUDFLARE_PROVIDER ? CloudflareMigrationDialog : DatabricksMigrationDialog;
+
+	const { data: savedProviders, isLoading: isLoadingProviders, error: providersError, refetch: refetchProviders } = useGetProvidersQuery();
 	const [getProvider, { isLoading: isLoadingProvider }] = useLazyGetProviderQuery();
 	const [createProvider] = useCreateProviderMutation();
 
@@ -81,13 +108,16 @@ export default function Providers() {
 	const knownProviders = VisibleProviderNames.map((name) => ({ name }));
 
 	// Custom providers whose name matches a provider that is now supported natively.
-	// Databricks is excluded: it gets the guided migration dialog below instead of the advisory one.
+	// Databricks, and a custom "cloudflare" on Workers AI, are excluded: they get the guided migration
+	// dialog below instead of the advisory one.
 	// Hidden (unreleased) providers are excluded too, since the user cannot add them yet.
 	const activeCollision = collisionsHydrated
 		? findCustomProviderCollisions(configuredProviders).find((c) => {
 				const key = normalizeProviderName(c.customName);
+				const source = configuredProviders.find((p) => p.name === c.customName);
 				return (
 					c.knownProvider !== DATABRICKS_PROVIDER &&
+					!(source && isMigratableCloudflareProvider(source)) &&
 					!HiddenProviders.has(c.knownProvider) &&
 					!dismissedCollisions.has(key) &&
 					!handledCollisions.has(key)
@@ -96,11 +126,14 @@ export default function Providers() {
 		: undefined;
 
 	// Open the migration dialog when the selected provider is a custom provider named exactly
-	// "databricks", unless the user deferred it for this selection.
+	// "databricks", or one named exactly "cloudflare" that points at Workers AI, unless the user
+	// deferred it for this selection.
 	useEffect(() => {
 		if (migrationSession || !selectedProvider || provider !== selectedProvider.name || isLoadingProvider) return;
 		if (migrationDeferredFor === selectedProvider.name) return;
-		if (isCustomDatabricksProvider(selectedProvider)) setMigrationSession({ provider: selectedProvider });
+		if (isCustomDatabricksProvider(selectedProvider)) setMigrationSession({ provider: selectedProvider, target: DATABRICKS_PROVIDER });
+		else if (isMigratableCloudflareProvider(selectedProvider))
+			setMigrationSession({ provider: selectedProvider, target: CLOUDFLARE_PROVIDER });
 	}, [migrationSession, selectedProvider, provider, isLoadingProvider, migrationDeferredFor]);
 
 	useEffect(() => {
@@ -135,8 +168,8 @@ export default function Providers() {
 					);
 					return;
 				}
-				toast.error("Something went wrong", {
-					description: `We encountered an error while getting provider config: ${getErrorMessage(err)}`,
+				toast.error(t("providers.somethingWentWrong"), {
+					description: t("providers.getConfigError", { message: getErrorMessage(err) }),
 				});
 			});
 	}, [provider, isLoadingProviders]);
@@ -171,6 +204,18 @@ export default function Providers() {
 	if (isLoadingProviders) {
 		return <FullPageLoader />;
 	}
+	if (showLoadError(providersError, savedProviders)) {
+		return (
+			<div className="mx-auto w-full max-w-7xl">
+				<LoadErrorView
+					entity={tCommon("entities.providers")}
+					error={providersError}
+					onRetry={() => void refetchProviders()}
+					testId="providers-load-error"
+				/>
+			</div>
+		);
+	}
 
 	const handleSelectKnownProvider = async (name: string) => {
 		try {
@@ -181,7 +226,7 @@ export default function Providers() {
 				setProvider(name);
 				return;
 			}
-			toast.error("Failed to add provider", {
+			toast.error(t("providers.failedToAdd"), {
 				description: getErrorMessage(err),
 			});
 		}
@@ -210,10 +255,80 @@ export default function Providers() {
 							knownProviders={knownProviders}
 							onSelectKnownProvider={handleSelectKnownProvider}
 							onAddCustomProvider={() => setShowCustomProviderSheet(true)}
+							onCustomProviderPrefetch={() => void loadAddCustomProviderSheet()}
 							variant="empty"
 						/>
 					}
 				/>
+				<LazyMount open={showCustomProviderSheet}>
+					<AddCustomProviderSheet
+						show={showCustomProviderSheet}
+						onClose={() => setShowCustomProviderSheet(false)}
+						onSave={(providerName) => {
+							setTimeout(() => setProvider(providerName), 300);
+							setShowCustomProviderSheet(false);
+						}}
+					/>
+				</LazyMount>
+			</div>
+		);
+	}
+
+	return (
+		<div className="flex h-full w-full min-w-0 flex-col gap-4 p-4 md:flex-row md:p-0">
+			<LazyMount open={showDeleteProviderDialog}>
+				<ConfirmDeleteProviderDialog
+					provider={selectedProvider!}
+					show={showDeleteProviderDialog}
+					onCancel={() => setShowDeleteProviderDialog(false)}
+					onDelete={() => {
+						const next = configuredProviders.filter((p) => p.name !== selectedProvider?.name)[0];
+						setProvider(next?.name ?? null);
+						setShowDeleteProviderDialog(false);
+					}}
+				/>
+			</LazyMount>
+			{migrationSession && (
+				<Suspense fallback={null}>
+					<MigrationDialog
+						show
+						provider={migrationSession.provider}
+						onDeferred={() => {
+							setMigrationDeferredFor(migrationSession.provider.name);
+							setMigrationSession(undefined);
+						}}
+						onMigrated={() => {
+							setMigrationDeferredFor(undefined);
+							setMigrationSession(undefined);
+							setProvider(migrationSession.target);
+							if (isMobile) setMobileDetailOpen(true);
+						}}
+					/>
+				</Suspense>
+			)}
+			{activeCollision && !migrationSession && (
+				<Suspense fallback={null}>
+					<FirstPartyProviderAvailableDialog
+						show
+						customProviderName={activeCollision.customName}
+						knownProvider={activeCollision.knownProvider}
+						onDismiss={() => dismissCollision(activeCollision.customName)}
+						onProceed={handleCollisionProceed}
+					/>
+				</Suspense>
+			)}
+			<LazyMount open={showRedirectionDialog}>
+				<ConfirmRedirectionDialog
+					show={showRedirectionDialog}
+					onCancel={() => setShowRedirectionDialog(false)}
+					onContinue={() => {
+						setShowRedirectionDialog(false);
+						if (pendingRedirection) setProvider(pendingRedirection);
+						setPendingRedirection(undefined);
+					}}
+				/>
+			</LazyMount>
+			<LazyMount open={showCustomProviderSheet}>
 				<AddCustomProviderSheet
 					show={showCustomProviderSheet}
 					onClose={() => setShowCustomProviderSheet(false)}
@@ -222,64 +337,7 @@ export default function Providers() {
 						setShowCustomProviderSheet(false);
 					}}
 				/>
-			</div>
-		);
-	}
-
-	return (
-		<div className="flex h-full w-full min-w-0 flex-col gap-4 p-4 md:flex-row md:p-0">
-			<ConfirmDeleteProviderDialog
-				provider={selectedProvider!}
-				show={showDeleteProviderDialog}
-				onCancel={() => setShowDeleteProviderDialog(false)}
-				onDelete={() => {
-					const next = configuredProviders.filter((p) => p.name !== selectedProvider?.name)[0];
-					setProvider(next?.name ?? null);
-					setShowDeleteProviderDialog(false);
-				}}
-			/>
-			{migrationSession && (
-				<DatabricksMigrationDialog
-					show
-					provider={migrationSession.provider}
-					onDeferred={() => {
-						setMigrationDeferredFor(migrationSession.provider.name);
-						setMigrationSession(undefined);
-					}}
-					onMigrated={() => {
-						setMigrationDeferredFor(undefined);
-						setMigrationSession(undefined);
-						setProvider(DATABRICKS_PROVIDER);
-						if (isMobile) setMobileDetailOpen(true);
-					}}
-				/>
-			)}
-			{activeCollision && !migrationSession && (
-				<FirstPartyProviderAvailableDialog
-					show
-					customProviderName={activeCollision.customName}
-					knownProvider={activeCollision.knownProvider}
-					onDismiss={() => dismissCollision(activeCollision.customName)}
-					onProceed={handleCollisionProceed}
-				/>
-			)}
-			<ConfirmRedirectionDialog
-				show={showRedirectionDialog}
-				onCancel={() => setShowRedirectionDialog(false)}
-				onContinue={() => {
-					setShowRedirectionDialog(false);
-					if (pendingRedirection) setProvider(pendingRedirection);
-					setPendingRedirection(undefined);
-				}}
-			/>
-			<AddCustomProviderSheet
-				show={showCustomProviderSheet}
-				onClose={() => setShowCustomProviderSheet(false)}
-				onSave={(providerName) => {
-					setTimeout(() => setProvider(providerName), 300);
-					setShowCustomProviderSheet(false);
-				}}
-			/>
+			</LazyMount>
 			<div
 				className={cn(
 					"w-full flex-col md:flex md:h-[calc(var(--app-content-viewport)_-_55px)] md:w-[300px]",
@@ -289,7 +347,7 @@ export default function Providers() {
 				<TooltipProvider>
 					<div className="flex min-h-0 flex-1 flex-col rounded-md bg-zinc-50/50 md:p-4 md:pb-0 dark:bg-zinc-800/20">
 						{/* Pinned lane title */}
-						<div className="text-muted-foreground mb-2 shrink-0 text-xs font-medium">Configured Providers</div>
+						<div className="text-muted-foreground mb-2 shrink-0 text-xs font-medium">{t("providers.configuredProviders")}</div>
 
 						{/* Configured providers (standard with keys + custom): the only scrolling region */}
 						<div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto">
@@ -334,7 +392,7 @@ export default function Providers() {
 											{/* A custom provider has no logo of its own, so it shows its base format's. Decision-model
 											    providers (Laya, Nimble, Clef) are the one exception: they get their model family's logo
 											    instead of Typesafe's. See lib/utils/decisionModelProviders.ts; that logic is specific to the
-											    Complexity Router's decision models, not a general custom-provider icon. */}
+											    decision models that classifier routers use, not a general custom-provider icon. */}
 											<RenderProviderIcon
 												provider={
 													(isCustom
@@ -349,7 +407,7 @@ export default function Providers() {
 											<ProviderStatusBadge status={p.provider_status} />
 											{isCustom && (
 												<Badge variant="secondary" className="text-muted-foreground ml-auto shrink-0 px-1.5 py-0.5 text-[10px] font-bold">
-													CUSTOM
+													{t("providers.customBadge")}
 												</Badge>
 											)}
 										</div>
@@ -358,7 +416,7 @@ export default function Providers() {
 							) : (
 								<div data-testid="providers-lane-empty" className="flex flex-col items-center justify-center gap-2 px-4 py-8 text-center">
 									<Server className="text-muted-foreground h-8 w-8" strokeWidth={1} />
-									<div className="text-muted-foreground text-xs">No providers configured yet</div>
+									<div className="text-muted-foreground text-xs">{t("providers.laneEmpty")}</div>
 								</div>
 							)}
 
@@ -371,6 +429,7 @@ export default function Providers() {
 										knownProviders={knownProviders}
 										onSelectKnownProvider={handleSelectKnownProvider}
 										onAddCustomProvider={() => setShowCustomProviderSheet(true)}
+										onCustomProviderPrefetch={() => void loadAddCustomProviderSheet()}
 									/>
 								</div>
 							) : null}
@@ -381,7 +440,7 @@ export default function Providers() {
 			<div className={cn("min-w-0 w-full", mobileDetailOpen ? "block" : "hidden md:block")}>
 				<Button variant="ghost" size="sm" className="mb-3 -ml-2 md:hidden" onClick={() => setMobileDetailOpen(false)}>
 					<ArrowLeft className="size-4" />
-					Providers
+					{t("providers.title")}
 				</Button>
 				{isLoadingProvider && (
 					<div className="bg-muted/10 flex w-full items-center justify-center rounded-md md:max-h-[calc(var(--app-content-viewport)_-_300px)]">
@@ -390,11 +449,15 @@ export default function Providers() {
 				)}
 				{!selectedProvider && (
 					<div className="bg-muted/10 flex w-full items-center justify-center rounded-md md:max-h-[calc(var(--app-content-viewport)_-_300px)]">
-						<div className="text-muted-foreground text-sm">Select a provider</div>
+						<div className="text-muted-foreground text-sm">{t("providers.selectProvider")}</div>
 					</div>
 				)}
 				{!isLoadingProvider && selectedProvider && (
-					<ModelProviderConfig provider={selectedProvider} onRequestDelete={() => setShowDeleteProviderDialog(true)} />
+					<ModelProviderConfig
+						provider={selectedProvider}
+						onRequestDelete={() => setShowDeleteProviderDialog(true)}
+						onDeletePrefetch={() => void loadConfirmDeleteProviderDialog()}
+					/>
 				)}
 			</div>
 		</div>
@@ -402,12 +465,13 @@ export default function Providers() {
 }
 
 function ProviderStatusBadge({ status }: { status: ProviderStatus }) {
+	const { t } = useTranslation("models");
 	return status != "active" ? (
 		<Tooltip>
 			<TooltipTrigger>
 				<AlertCircle className="h-3 w-3" />
 			</TooltipTrigger>
-			<TooltipContent>{status === "error" ? "Provider could not be initialized" : "Provider is deleted"}</TooltipContent>
+			<TooltipContent>{status === "error" ? t("providers.statusInitError") : t("providers.statusDeleted")}</TooltipContent>
 		</Tooltip>
 	) : null;
 }
@@ -420,6 +484,7 @@ function KeyDiscoveryFailedBadge({
 		description?: string;
 	};
 }) {
+	const { t } = useTranslation("models");
 	const providerFailed = provider.status === "list_models_failed";
 
 	if (!providerFailed) return null;
@@ -429,7 +494,7 @@ function KeyDiscoveryFailedBadge({
 			<TooltipTrigger>
 				<AlertCircle className="h-3 w-3" />
 			</TooltipTrigger>
-			<TooltipContent>{provider.description || "Provider model discovery failed."}</TooltipContent>
+			<TooltipContent>{provider.description || t("providers.discoveryFailed")}</TooltipContent>
 		</Tooltip>
 	);
 }
