@@ -33,6 +33,7 @@ Vertex AI is Google's unified ML platform providing access to Google's Gemini mo
 | Speech (TTS)         | ✅            | ✅ (Gemini TTS) | `/text:synthesize` (Cloud Text-to-Speech), `:generateContent` (Gemini TTS) |
 | Transcriptions (STT) | ❌            | ❌        | -                                         |
 | Realtime (Gemini Live) | -           | ✅        | `/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent` (WebSocket) |
+| Decisions            | ✅            | -         | `/decisions` (Gemini Decision models, see [Decisions](#decisions)) |
 | Files                | ❌            | ❌        | -                                         |
 | Batch                | ❌            | ❌        | -                                         |
 
@@ -1077,6 +1078,40 @@ Gemini requests with `service_tier: "priority"` or `"flex"` are sent with the `X
 Custom model IDs (all digits) skip the model check, so in a tier's regions they always get the header. When no header is sent, Vertex serves the request on its default path: Standard PayGo, or Provisioned Throughput where the project has it for the model and region. The tier that served the request is returned as `service_tier`.
 
 The tier comes from the key's or alias's `service_tier` when either sets one, in place of the request's own; otherwise from the request.
+
+## Decisions
+
+Gemini Decision models answer [`/v1/decisions`](/quickstart/gateway/decisions) on Vertex AI's `POST /v1beta1/projects/{project}/locations/{location}/decisions` endpoint. Vertex takes the Gemini API's Decisions request and returns its answers, so questions, input, files, `detail`, `processing`, usage and errors map exactly as described under [Gemini Decisions](/providers/supported-providers/gemini#12-decisions). The request also works on `/openai/v1/decisions` and `/typesafe/v1/systemone` with a `vertex/` model name.
+
+| Model | Locations | Input |
+|-------|-----------|-------|
+| `gemini-decision-2` (Preview) | `global`, `us`, `eu` | Text, images, audio, video, and PDFs |
+
+```bash
+curl -X POST http://localhost:8080/v1/decisions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "vertex/gemini-decision-2",
+    "input": [{"role": "user", "content": [
+      {"type": "input_text", "text": "Customer photo for return request #8821."},
+      {"type": "input_image", "image_url": "gs://my-bucket/returns/8821.jpg"}
+    ]}],
+    "questions": [
+      {"type": "predicate", "name": "is_damaged", "instructions": "Does the photo show the item arrived damaged?"}
+    ]
+  }'
+```
+
+Where Vertex differs from the Gemini API:
+
+- **Location**: the key's `region` is the location. Use `global`, `us` or `eu`. A single region such as `us-central1` is sent as configured and Vertex refuses it (`400`, or `501` from the region's own host); Bifrost does not move a decision to another location.
+- **Credentials**: Vertex takes OAuth credentials only (a service account, Application Default Credentials, or workload identity federation). A key's API key is never sent for a decision.
+- **Model name**: Vertex takes the bare model ID, so a `models/` prefix is removed before the call. `gemini-decision-1` is not served on Vertex and returns Vertex's own `404` with the code `not_found`.
+- **Files**: `gs://` Cloud Storage URIs are read for images, audio, video, and PDFs, with the key's credentials, which need read access to the object. Gemini Files API URIs are not.
+- **Errors**: errors Vertex answers before the request reaches Decisions, such as a refused credential or an unsupported location's host, use Vertex's usual error format.
+- **Service tier**: decision requests carry no service tier and run on Standard PayGo.
+
+Only Gemini Decision models (`gemini-decision-*`) are served on this endpoint, unless the model's datasheet entry says otherwise. Any other Vertex model returns `unsupported_operation`, or is emulated through the Responses API when the [compat plugin's](/features/compat-plugin) `convert_decision_to_responses` is on. Decisions generate no output tokens, so only input is billed: the input tokens times the model's `input_cost_per_token_decisions`, or its `input_cost_per_token` when the row has no decision rate. Google's list price is $0.10 per million input tokens.
 
 ## Streaming
 

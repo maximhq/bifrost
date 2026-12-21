@@ -29,7 +29,7 @@ TypeSafe is a specialized decision provider serving the jev family of System One
 <Note>
 **Unsupported Operations** (❌): Chat Completions, Responses API, Text Completions, Embeddings, and every other operation return `UnsupportedOperationError` - TypeSafe serves judgment models only.
 
-**Model listing**: Bifrost calls the endpoint's native `GET /v1/models` and serves its catalog as-is; a failed call is reported. api.typesafe.ai lists only its aliases (`jev-latest`, `jev-preview`), so `/v1/models` and `/typesafe/v1/models` list only those. Versioned models such as `jev-1.16.0` are still accepted on every request, and model pickers in the dashboard list them from the model datasheet. Pricing and context length also come from the datasheet.
+**Model listing**: Bifrost calls the endpoint's native `GET /v1/models` and serves its catalog as-is; a failed call is reported. api.typesafe.ai lists only its aliases (`jev-latest`, `jev-preview`), so with a key that allows every model, `/v1/models` and `/typesafe/v1/models` list only those. A key's explicitly allowed models (such as `jev-1.16.0`) and its aliases are listed as well, even when the endpoint does not list them. Versioned models are accepted on every request, and the dashboard's model pickers also list the versions in the model datasheet. Pricing and context length also come from the datasheet.
 </Note>
 
 ## Setup & Configuration
