@@ -183,7 +183,7 @@ fallbacks, and non-OpenAI models do not apply on this path. Use the
 
 The virtual key's governance still applies. Bifrost checks each turn's model
 against the key's allowed models, and budgets and rate limits count the usage
-ChatGPT reports. The model list Codex fetches for its `/model` picker is
+ChatGPT reports, unless you leave this traffic out of them (below). The model list Codex fetches for its `/model` picker is
 trimmed to the OpenAI models the key allows, so a key limited to `gpt-5.5`
 shows only `gpt-5.5`. Codex caches that list, so a change to the key's allowed
 models reaches the picker on the next refresh. Without a Bifrost credential the
@@ -201,6 +201,71 @@ Codex reads `BIFROST_VIRTUAL_KEY` once at launch and never refreshes it. After
 you rotate the virtual key, restart Codex. The desktop app needs the variable
 set on the app process itself.
 </Warning>
+
+### Leave ChatGPT plan usage out of budgets and rate limits
+
+These turns are paid by each person's ChatGPT plan, not by your OpenAI key, so
+you may want their cost in logs without it spending a budget. The setting is on
+the OpenAI provider and is off by default.
+
+<Tabs group="exclude-chatgpt-passthrough-from-limits">
+
+<Tab title="Using Web UI">
+
+1. Go to **Model Providers** → **OpenAI** → **Provider configuration** → **OpenAI Config**
+2. Turn on **Exclude ChatGPT sign-in traffic from budgets and rate limits**
+3. Save
+
+</Tab>
+
+<Tab title="Using API">
+
+`PUT /api/providers/{provider}` replaces the provider's settings with what you send, so read the current config, set the flag, and send it back.
+
+```bash
+curl -s 'http://localhost:8080/api/providers/openai' \
+  | jq 'del(.name, .keys, .provider_status, .status, .description, .config_hash) | .openai_config.exclude_chatgpt_passthrough_from_limits = true' \
+  | curl --location --request PUT 'http://localhost:8080/api/providers/openai' \
+      --header 'Content-Type: application/json' \
+      --data @-
+```
+
+</Tab>
+
+<Tab title="Using config.json">
+
+```json
+{
+  "providers": {
+    "openai": {
+      "keys": [
+        {
+          "name": "openai-key-1",
+          "value": "env.OPENAI_API_KEY",
+          "models": ["*"],
+          "weight": 1.0
+        }
+      ],
+      "openai_config": {
+        "exclude_chatgpt_passthrough_from_limits": true
+      }
+    }
+  }
+}
+```
+
+</Tab>
+
+</Tabs>
+
+With it on, a turn that carries a ChatGPT token is neither checked against nor
+charged to any budget or rate limit: the virtual key's, its team's or
+customer's, the user's, the OpenAI provider's, or a model's. Bifrost still logs
+the request with its cost, and the log shows a **Not charged to limits** badge
+(`"usage_not_charged": true` in the log's metadata). The allowed-model check
+still applies. A request on this route without a ChatGPT token runs on your
+stored OpenAI key, so it is checked and charged as usual. The setting applies
+from the next request, with no restart.
 
 ### Sign in with your identity provider (Enterprise)
 

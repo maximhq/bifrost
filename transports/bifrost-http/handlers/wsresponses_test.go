@@ -79,6 +79,8 @@ func (s testWSHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) 
 	return "", false, false
 }
 
+func (s testWSHandlerStore) IsChatGPTPassthroughExcludedFromLimits() bool { return false }
+
 type timeoutNetError struct{}
 
 func (timeoutNetError) Error() string   { return "i/o timeout" }

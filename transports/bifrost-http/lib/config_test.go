@@ -28639,6 +28639,40 @@ func TestGetCustomProviderPassthrough(t *testing.T) {
 	}
 }
 
+// TestIsChatGPTPassthroughExcludedFromLimits pins that only the openai provider's own setting leaves
+// ChatGPT sign-in passthrough calls out of limits, and that an unset or missing config leaves them in.
+func TestIsChatGPTPassthroughExcludedFromLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		providers map[schemas.ModelProvider]configstore.ProviderConfig
+		want      bool
+	}{
+		{"openai opts in", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {OpenAIConfig: &schemas.OpenAIConfig{ExcludeChatGPTPassthroughFromLimits: true}},
+		}, true},
+		{"openai leaves it off", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}},
+		}, false},
+		{"openai has no openai_config", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {},
+		}, false},
+		{"another provider opts in", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI:    {},
+			schemas.Fireworks: {OpenAIConfig: &schemas.OpenAIConfig{ExcludeChatGPTPassthroughFromLimits: true}},
+		}, false},
+		{"no openai provider", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.Anthropic: {},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &Config{Providers: tc.providers}
+			if got := store.IsChatGPTPassthroughExcludedFromLimits(); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // Directly owned limits older builds wrote move onto the key's tiers on reload, spend intact.
 func TestSQLite_DirectlyOwnedVirtualKeyLimitsAreRepairedOnReload(t *testing.T) {
 	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {

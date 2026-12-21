@@ -111,6 +111,9 @@ type HandlerStore interface {
 	// GetCustomProviderPassthrough returns a custom provider's base provider type and whether it
 	// opted in to HTTP passthrough; ok is false when provider is not a configured custom provider
 	GetCustomProviderPassthrough(provider schemas.ModelProvider) (baseProvider schemas.ModelProvider, enabled bool, ok bool)
+	// IsChatGPTPassthroughExcludedFromLimits reports whether the openai provider leaves ChatGPT sign-in
+	// passthrough calls out of budgets and rate limits (openai_config.exclude_chatgpt_passthrough_from_limits)
+	IsChatGPTPassthroughExcludedFromLimits() bool
 	// GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the
 	// redirect_uri when acting as an OAuth client to upstream MCP servers, or empty string
 	// if not configured (falls back to dynamic Host-header-based URL).
@@ -9864,6 +9867,16 @@ func (c *Config) GetCustomProviderPassthrough(provider schemas.ModelProvider) (s
 		return "", false, false
 	}
 	return config.CustomProviderConfig.BaseProviderType, config.Passthrough != nil, true
+}
+
+// IsChatGPTPassthroughExcludedFromLimits reports whether the openai provider is configured to leave
+// ChatGPT sign-in passthrough calls out of budgets and rate limits. It reads the provider config on
+// every call, so a change to the provider applies to the next request.
+func (c *Config) IsChatGPTPassthroughExcludedFromLimits() bool {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	config, exists := c.Providers[schemas.OpenAI]
+	return exists && config.OpenAIConfig != nil && config.OpenAIConfig.ExcludeChatGPTPassthroughFromLimits
 }
 
 // GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the

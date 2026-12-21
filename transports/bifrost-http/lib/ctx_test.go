@@ -66,6 +66,8 @@ func (s testHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) (s
 	return "", false, false
 }
 
+func (s testHandlerStore) IsChatGPTPassthroughExcludedFromLimits() bool { return false }
+
 func TestParseSessionIDFromBaggage(t *testing.T) {
 	tests := []struct {
 		name   string
