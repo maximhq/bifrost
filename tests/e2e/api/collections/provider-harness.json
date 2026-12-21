@@ -393885,6 +393885,177 @@
           }
         }
       ]
+    },
+    {
+      "name": "478. Classifier pairs that cannot review are refused (safeguard pair refusal)",
+      "description": "Saving a classifier pair checks that each model can do its stage: the classifier must score or chat, and the reviewer must chat. A Decisions model answers one question per call, so it cannot review, and a pair naming one as reviewer never ran a review. Both cases name the built-in Decisions model openai/gpt-6-luna as reviewer and expect a 400 naming it. The config case sends back the stored settings with only the pair changed and checks the stored pair afterwards. The provider case adds sarvam, which the harness gateway does not configure, and checks it was not created. Neither case calls a model.",
+      "item": [
+        {
+          "name": "[EXPECT-400] PUT /api/config naming the openai Decisions model gpt-6-luna as reviewer - refused and nothing saved (safeguard pair refusal)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The save sends back the stored settings, as the dashboard does, with only the pair changed, so a",
+                  "// save that is wrongly accepted changes the pair alone. A Decisions model answers one question per",
+                  "// call and cannot review, so the save is a 400 naming the model and nothing is applied.",
+                  "var auth = pm.variables.get('setupToken') ? { 'X-Bifrost-Setup-Token': pm.variables.get('setupToken') } : {};",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/config', method: 'GET', header: auth }, function (err, res) {",
+                  "  if (err) { throw err; }",
+                  "  if (res.code !== 200) { throw new Error('GET /api/config failed: ' + res.code + ' ' + res.text()); }",
+                  "  var cfg = res.json();",
+                  "  var client = Object.assign({}, cfg.client_config || {});",
+                  "  pm.variables.set('sgPairRefusalStoredPair', JSON.stringify(client.safeguards_classifier || null));",
+                  "  client.safeguards_classifier = {\"classifier\": {\"provider\": \"openai\", \"model\": \"gpt-4o-mini\"}, \"reviewer\": {\"provider\": \"openai\", \"model\": \"gpt-6-luna\"}};",
+                  "  pm.variables.set('sgPairRefusalConfigBody', JSON.stringify({ client_config: client, framework_config: cfg.framework_config || {} }));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('a Decisions reviewer is refused with a 400 naming the model - safeguard pair refusal', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(txt, 'failed: ' + txt.slice(0, 400)).to.include('reviewer openai/gpt-6-luna cannot review tool calls');",
+                  "});",
+                  "var auth = pm.variables.get('setupToken') ? { 'X-Bifrost-Setup-Token': pm.variables.get('setupToken') } : {};",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/config', method: 'GET', header: auth }, function (err, res) {",
+                  "  pm.test('the refused save left the stored pair as it was - safeguard pair refusal', function () {",
+                  "    pm.expect(err, String(err)).to.equal(null);",
+                  "    pm.expect(res.code, res.text().slice(0, 400)).to.equal(200);",
+                  "    pm.expect(JSON.stringify((res.json().client_config || {}).safeguards_classifier || null)).to.equal(pm.variables.get('sgPairRefusalStoredPair'));",
+                  "  });",
+                  "  // A wrongly accepted save is undone, so the rest of the run sees the instance's own pair.",
+                  "  if (err || res.code !== 200) { return; }",
+                  "  var stored = pm.variables.get('sgPairRefusalStoredPair');",
+                  "  if (JSON.stringify((res.json().client_config || {}).safeguards_classifier || null) === stored) { return; }",
+                  "  var restore = JSON.parse(pm.variables.get('sgPairRefusalConfigBody'));",
+                  "  restore.client_config.safeguards_classifier = JSON.parse(stored);",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/config', method: 'PUT', header: Object.assign({ 'Content-Type': 'application/json' }, auth), body: { mode: 'raw', raw: JSON.stringify(restore) } }, function (err, res) {",
+                  "    pm.test('the stored pair was restored after a wrongly accepted save - safeguard pair refusal', function () {",
+                  "      pm.expect(err, String(err)).to.equal(null);",
+                  "      pm.expect(res.code, res.text().slice(0, 400)).to.equal(200);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{sgPairRefusalConfigBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] POST /api/providers adding sarvam with the openai Decisions model gpt-6-luna as reviewer - refused and not created (safeguard pair refusal)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// sarvam is a provider the harness gateway does not configure, so a refused add leaves it absent.",
+                  "var auth = pm.variables.get('setupToken') ? { 'X-Bifrost-Setup-Token': pm.variables.get('setupToken') } : {};",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/sarvam', method: 'GET', header: auth }, function (err, res) {",
+                  "  pm.variables.set('sgPairRefusalSarvamBefore', err ? String(err) : String(res.code));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('a Decisions reviewer is refused with a 400 naming the model - safeguard pair refusal', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(txt, 'failed: ' + txt.slice(0, 400)).to.include('reviewer openai/gpt-6-luna cannot review tool calls');",
+                  "});",
+                  "var auth = pm.variables.get('setupToken') ? { 'X-Bifrost-Setup-Token': pm.variables.get('setupToken') } : {};",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/sarvam', method: 'GET', header: auth }, function (err, res) {",
+                  "  var absentBefore = pm.variables.get('sgPairRefusalSarvamBefore') === '404';",
+                  "  pm.test('sarvam was not configured before the add - safeguard pair refusal', function () {",
+                  "    pm.expect(pm.variables.get('sgPairRefusalSarvamBefore'), 'GET /api/providers/sarvam before the add').to.equal('404');",
+                  "  });",
+                  "  if (!absentBefore) { return; }",
+                  "  var created = !err && res.code === 200;",
+                  "  pm.test('the refused add created no provider - safeguard pair refusal', function () {",
+                  "    pm.expect(err, String(err)).to.equal(null);",
+                  "    pm.expect(res.code, res.text().slice(0, 400)).to.equal(404);",
+                  "  });",
+                  "  // A wrongly accepted add is removed again, so the rest of the run sees the instance unchanged. A",
+                  "  // sarvam the instance already had is never removed.",
+                  "  if (!created) { return; }",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/sarvam', method: 'DELETE', header: auth }, function (err, res) {",
+                  "    if (err || res.code !== 200) { console.error('sarvam cleanup failed, remove it by hand: ' + (err ? String(err) : res.code + ' ' + res.text().slice(0, 400))); }",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"sarvam\",\n  \"keys\": [\n    {\n      \"name\": \"safeguard-pair-refusal\",\n      \"value\": \"not-a-real-key\",\n      \"models\": [\n        \"*\"\n      ],\n      \"weight\": 1\n    }\n  ],\n  \"safeguards_classifier\": {\n    \"classifier\": {\n      \"provider\": \"openai\",\n      \"model\": \"gpt-4o-mini\"\n    },\n    \"reviewer\": {\n      \"provider\": \"openai\",\n      \"model\": \"gpt-6-luna\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

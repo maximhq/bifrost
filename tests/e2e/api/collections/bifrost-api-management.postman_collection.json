@@ -150,6 +150,13 @@
           "if (/^Safeguard Thresholds - .*\\(refused\\)$/.test(requestName) && code === 400) {",
           "  pass = true;",
           "}",
+          "// A model that cannot serve its stage is refused, and the refused provider is then not found; each request's own test asserts its status.",
+          "if (/^Safeguard Classifier Models - .*\\(refused\\)$/.test(requestName) && code === 400) {",
+          "  pass = true;",
+          "}",
+          "if (/^Safeguard Classifier Models - .*\\(not stored\\)$/.test(requestName) && code === 404) {",
+          "  pass = true;",
+          "}",
           "if (requestName === 'Get Logs Rankings (invalid group_by)' && code === 400) {",
           "  pass = true;",
           "}",
@@ -13357,6 +13364,323 @@
                 "api",
                 "config"
               ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Safeguard Classifier Models",
+      "description": "Saving a classifier pair checks that each model can serve its stage: the reviewer must be a chat model, since it reasons and names the rule it applies, while the classifier may be a decisions or chat model. A refused pair is answered 400 naming the model and leaves what was stored unchanged, on the client defaults and on a provider being added. openai/gpt-6-luna is a decisions model by default, so no catalog is needed.",
+      "item": [
+        {
+          "name": "Safeguard Classifier Models - Save Chat Pair",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Two chat models serve both stages.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier\\\": {\\\"classifier\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}, \\\"reviewer\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}}}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a pair of chat models is saved', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier\": {\n      \"classifier\": {\n        \"provider\": \"openai\",\n        \"model\": \"gpt-4o-mini\"\n      },\n      \"reviewer\": {\n        \"provider\": \"openai\",\n        \"model\": \"gpt-4o-mini\"\n      }\n    }\n  },\n  \"framework_config\": {}\n}"
+            }
+          }
+        },
+        {
+          "name": "Safeguard Classifier Models - Save Decisions Reviewer (refused)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A decisions model only answers score questions, so it cannot review.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier\\\": {\\\"classifier\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}, \\\"reviewer\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-6-luna\\\"}}}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a decisions model is refused as the reviewer', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text()).to.include('reviewer openai/gpt-6-luna cannot review tool calls');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier\": {\n      \"classifier\": {\n        \"provider\": \"openai\",\n        \"model\": \"gpt-4o-mini\"\n      },\n      \"reviewer\": {\n        \"provider\": \"openai\",\n        \"model\": \"gpt-6-luna\"\n      }\n    }\n  },\n  \"framework_config\": {}\n}"
+            }
+          }
+        },
+        {
+          "name": "Safeguard Classifier Models - Get Config (Refused Reviewer Not Stored)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refused save leaves the stored reviewer as it was', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  var pair = pm.response.json().client_config.safeguards_classifier;",
+                  "  pm.expect(pair, 'safeguards_classifier').to.be.an('object');",
+                  "  pm.expect(pair.reviewer.model).to.equal('gpt-4o-mini');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Classifier Models - Save Decisions Classifier",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A decisions model scores stage 1.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier\\\": {\\\"classifier\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-6-luna\\\"}, \\\"reviewer\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}}}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a decisions model is saved as the classifier', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier\": {\n      \"classifier\": {\n        \"provider\": \"openai\",\n        \"model\": \"gpt-6-luna\"\n      },\n      \"reviewer\": {\n        \"provider\": \"openai\",\n        \"model\": \"gpt-4o-mini\"\n      }\n    }\n  },\n  \"framework_config\": {}\n}"
+            }
+          }
+        },
+        {
+          "name": "Safeguard Classifier Models - Add Provider With Decisions Reviewer (refused)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The provider's own pair is checked the same way before anything is stored.",
+                  "pm.request.body.raw = \"{\\\"provider\\\": \\\"deepseek\\\", \\\"keys\\\": [{\\\"name\\\": \\\"safeguard-models-e2e\\\", \\\"value\\\": \\\"not-a-real-key\\\", \\\"models\\\": [\\\"*\\\"], \\\"weight\\\": 1}], \\\"safeguards_classifier\\\": {\\\"classifier\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}, \\\"reviewer\\\": {\\\"provider\\\": \\\"openai\\\", \\\"model\\\": \\\"gpt-6-luna\\\"}}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a decisions model is refused as the reviewer', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text()).to.include('reviewer openai/gpt-6-luna cannot review tool calls');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"deepseek\",\n  \"keys\": [\n    {\n      \"name\": \"safeguard-models-e2e\",\n      \"value\": \"not-a-real-key\",\n      \"models\": [\n        \"*\"\n      ],\n      \"weight\": 1\n    }\n  ],\n  \"safeguards_classifier\": {\n    \"classifier\": {\n      \"provider\": \"openai\",\n      \"model\": \"gpt-4o-mini\"\n    },\n    \"reviewer\": {\n      \"provider\": \"openai\",\n      \"model\": \"gpt-6-luna\"\n    }\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "Safeguard Classifier Models - Get Provider (not stored)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refused provider was not added', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Classifier Models - Clear Pair",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Leaves the instance without a classifier pair, as before the folder ran.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier\\\": null}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the pair is cleared', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier\": null\n  },\n  \"framework_config\": {}\n}"
             }
           }
         }
