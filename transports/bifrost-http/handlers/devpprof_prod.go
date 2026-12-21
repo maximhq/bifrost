@@ -13,8 +13,8 @@ type DevPprofHandler struct{}
 // IsDevMode always returns false in production builds.
 func IsDevMode() bool { return false }
 
-// NewDevPprofHandler returns nil in production builds.
-func NewDevPprofHandler() *DevPprofHandler { return nil }
+// NewDevPprofHandler returns no handler and no error in production builds.
+func NewDevPprofHandler() (*DevPprofHandler, error) { return nil, nil }
 
 // RegisterRoutes is a no-op in production builds.
 func (h *DevPprofHandler) RegisterRoutes(_ *router.Router, _ ...schemas.BifrostHTTPMiddleware) {}

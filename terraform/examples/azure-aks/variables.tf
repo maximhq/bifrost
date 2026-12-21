@@ -109,3 +109,9 @@ variable "max_capacity" {
   type        = number
   default     = 10
 }
+
+variable "network_policy" {
+  description = "AKS network policy engine (azure or calico). null sends none. Turning it on for a cluster that has none updates it in place. WARNING: changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads; check the plan before applying."
+  type        = string
+  default     = null
+}

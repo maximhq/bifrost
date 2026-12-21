@@ -108,8 +108,8 @@ type SpanEnrichment struct {
 	VirtualKeyName   string
 	SelectedKeyID    string
 	SelectedKeyName  string
-	RoutingRuleID    string
-	RoutingRuleName  string
+	ModelRouterID    string
+	ModelRouterName  string
 	TeamID           string
 	TeamName         string
 	CustomerID       string
@@ -118,6 +118,9 @@ type SpanEnrichment struct {
 	BusinessUnitName string
 	ProjectID        string
 	ProjectName      string
+	PromptID         string
+	PromptName       string
+	PromptVersion    string
 	UserID           string
 	UserName         string
 	UserEmail        string
