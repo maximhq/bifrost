@@ -1520,13 +1520,10 @@ func (s *RedisStore) Add(ctx context.Context, namespace string, id string, embed
 	}
 
 	if hasExpiry {
-		// Keep normalization off the no-expiry path and leave caller metadata
-		// untouched. Integers are already canonical; floats must not become
-		// scientific notation in the hash.
-		switch rawExpiry.(type) {
-		case string, float64:
-			fields["expires_at"] = strconv.FormatInt(expiresAt, 10)
-		}
+		// Store the parsed deadline: a float64 would otherwise be written in
+		// scientific notation.
+		fields["expires_at"] = strconv.FormatInt(expiresAt, 10)
+
 		// Write the hash and its native deadline in one MULTI/EXEC transaction.
 		// Once MULTI is accepted, Redis checks every queued command before EXEC
 		// runs any of them, so a denied or unavailable EXPIREAT discards the

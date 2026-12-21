@@ -572,7 +572,7 @@ func TestRedisTransactionError(t *testing.T) {
 		{"wrong type", wrongType, wrongType, nil, wrongType, false},
 		// A refused MULTI puts its own error on every command.
 		{"multi refused", multiDenied, multiDenied, multiDenied, multiDenied, true},
-		// A client-side failure is not a Redis reply; Redis discards the unfinished transaction.
+		// A client-side failure is not a Redis reply, so it does not show that MULTI was refused.
 		{"cancelled context", context.Canceled, context.Canceled, context.Canceled, context.Canceled, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1634,17 +1634,17 @@ func TestRedisStore_ExpiryWriteSafety(t *testing.T) {
 	require.True(t, redisKeyDeleted(ctx, store.client, key), "a past deadline must delete the key")
 	// Concurrent rewrites must leave matching hash metadata and native expiry.
 	var wg sync.WaitGroup
-	errors := make(chan error, 32)
+	writeErrs := make(chan error, 32)
 	for i := range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errors <- store.Add(ctx, TestNamespace, id, nil, map[string]interface{}{"expires_at": expiresAt + int64(i)})
+			writeErrs <- store.Add(ctx, TestNamespace, id, nil, map[string]interface{}{"expires_at": expiresAt + int64(i)})
 		}()
 	}
 	wg.Wait()
-	close(errors)
-	for err := range errors {
+	close(writeErrs)
+	for err := range writeErrs {
 		require.NoError(t, err)
 	}
 	stored, err := store.client.HGet(ctx, key, "expires_at").Int64()
