@@ -169,3 +169,76 @@ func TestOpenAIEmbeddingRequestContentItemsRejectInvalidParts(t *testing.T) {
 		})
 	}
 }
+
+var benchmarkEmbeddingSink interface{}
+
+// Request-path conversion cost for the three embedding input shapes, inbound
+// (OpenAI wire -> Bifrost, including the content-part validation) and
+// outbound (Bifrost -> OpenAI wire).
+func BenchmarkToBifrostEmbeddingRequest(b *testing.B) {
+	text := "a small red square"
+	imageURL := "data:image/png;base64,iVBORw0KGgo="
+	cases := map[string]*openai.OpenAIEmbeddingRequest{
+		"text": {
+			Model: "text-embedding-3-small",
+			Input: &openai.OpenAIEmbeddingInput{Texts: []string{"hello world", "a small red square"}},
+		},
+		"tokens": {
+			Model: "text-embedding-3-small",
+			Input: &openai.OpenAIEmbeddingInput{Embeddings: [][]int{{1, 2, 3, 4}, {5, 6, 7, 8}}},
+		},
+		"image": {
+			Model: "embeddinggemma-2",
+			Input: &openai.OpenAIEmbeddingInput{ContentItems: []openai.OpenAIEmbeddingContentItem{
+				{Content: []openai.OpenAIEmbeddingContentPart{
+					{Type: "text", Text: &text},
+					{Type: "image_url", ImageURL: &openai.OpenAIEmbeddingImageURL{URL: imageURL}},
+				}},
+			}},
+		},
+	}
+	for name, req := range cases {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				converted, err := req.ToBifrostEmbeddingRequest(nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkEmbeddingSink = converted
+			}
+		})
+	}
+}
+
+func BenchmarkToOpenAIEmbeddingRequest(b *testing.B) {
+	cases := map[string][]schemas.EmbeddingInputItem{
+		"text": {
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("hello world")}}},
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("a small red square")}}},
+		},
+		"tokens": {
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeTokens, Tokens: []int{1, 2, 3, 4}}}},
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeTokens, Tokens: []int{5, 6, 7, 8}}}},
+		},
+		"image": {
+			{Content: schemas.EmbeddingContent{
+				{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("a small red square")},
+				{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")}},
+			}},
+		},
+	}
+	for name, input := range cases {
+		req := &schemas.BifrostEmbeddingRequest{Provider: schemas.OpenAI, Model: "embeddinggemma-2", Input: input}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				converted, err := openai.ToOpenAIEmbeddingRequest(req, schemas.OpenAI)
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkEmbeddingSink = converted
+			}
+		})
+	}
+}
