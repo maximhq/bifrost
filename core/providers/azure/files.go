@@ -139,7 +139,7 @@ func (r *AzureFileResponse) ToBifrostFileUploadResponse(providerName schemas.Mod
 // returns the decoded response body and its content type. setBody, when set, attaches the request
 // body once authentication has succeeded, so an upload is only opened for a request that is sent.
 func (provider *AzureProvider) claudeFileStoreCall(ctx *schemas.BifrostContext, key schemas.Key, method, path string, setBody func(req *fasthttp.Request) *schemas.BifrostError) ([]byte, string, time.Duration, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, "", 0, providerUtils.NewConfigurationError("endpoint not set")
 	}
