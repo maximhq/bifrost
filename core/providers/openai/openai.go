@@ -864,8 +864,8 @@ func HandleOpenAITextCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
-					continue
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
+					return
 				}
 			}
 
@@ -1763,8 +1763,8 @@ func HandleOpenAIChatCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
-					continue
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
+					return
 				}
 			}
 
@@ -2636,8 +2636,8 @@ func HandleOpenAIResponsesStreaming(
 				}
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
-					continue
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
+					return
 				}
 
 				if postResponseConverter != nil {
@@ -3290,8 +3290,8 @@ func HandleOpenAISpeechStreamRequest(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse stream response: %v", umErr)
-				continue
+				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
+				return
 			}
 
 			if postResponseConverter != nil {
@@ -3890,8 +3890,8 @@ func HandleOpenAITranscriptionStreamRequest(
 				umErr := sonic.UnmarshalString(jsonData, response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
-					continue
+					providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil, false, umErr)
+					return
 
 				}
 			}
@@ -4371,8 +4371,8 @@ func HandleOpenAIImageGenerationStreaming(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse stream response: %v", umErr)
-				continue
+				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody, sendBackRawRequest, umErr)
+				return
 			}
 
 			// Check if response type indicates an error
@@ -6110,8 +6110,8 @@ func HandleOpenAIImageEditStreamRequest(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse stream response: %v", umErr)
-				continue
+				providerUtils.SendStreamChunkUndecodableError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil, false, umErr)
+				return
 			}
 
 			// Check if response type indicates an error
