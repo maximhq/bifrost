@@ -178,7 +178,6 @@ type Model struct {
 	PerRequestLimits    *PerRequestLimits  `json:"per_request_limits,omitempty"`
 	SupportedParameters []string           `json:"supported_parameters,omitempty"`
 	DefaultParameters   *DefaultParameters `json:"default_parameters,omitempty"`
-	Thinking            *bool              `json:"thinking,omitempty"` // provider-reported reasoning support (Gemini "thinking")
 	Reasoning           *ModelReasoning    `json:"reasoning,omitempty"`
 	HuggingFaceID       *string            `json:"hugging_face_id,omitempty"`
 	Description         *string            `json:"description,omitempty"`
@@ -241,6 +240,7 @@ type ModelReasoning struct {
 	DefaultEnabled   *bool    `json:"default_enabled,omitempty"`
 	SupportedEfforts []string `json:"supported_efforts,omitempty"`
 	DefaultEffort    *string  `json:"default_effort,omitempty"`
+	Supported        *bool    `json:"supported,omitempty"` // provider-reported reasoning support (Gemini "thinking")
 }
 
 // paginationCursor represents the internal cursor structure for pagination.

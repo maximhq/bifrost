@@ -54,10 +54,6 @@ Model:
       $ref: '#/ModelReasoning'
     hugging_face_id:
       type: string
-    thinking:
-      type: boolean
-      description: >-
-        Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it.
     description:
       type: string
     owned_by:
@@ -151,3 +147,7 @@ ModelReasoning:
         type: string
     default_effort:
       type: string
+    supported:
+      type: boolean
+      description: >-
+        Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it.

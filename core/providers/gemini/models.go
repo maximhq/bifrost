@@ -19,8 +19,8 @@ func toGeminiModelResourceName(modelID string) string {
 
 // modelSupportsThinking prefers the provider's own reasoning flag (Gemini's "thinking"), then the catalog's supports_reasoning, then the name fallback.
 func modelSupportsThinking(model *schemas.Model) bool {
-	if model.Thinking != nil {
-		return *model.Thinking
+	if model.Reasoning != nil && model.Reasoning.Supported != nil {
+		return *model.Reasoning.Supported
 	}
 	provider, bare := schemas.ParseModelString(strings.TrimPrefix(model.ID, "models/"), schemas.Gemini)
 	return schemas.ResolveModelCaps(provider, bare).SupportsReasoning(defaultSupportsReasoning(bare))
@@ -64,7 +64,7 @@ func (response *GeminiListModelsResponse) ToBifrostListModelsResponse(providerKe
 				MaxInputTokens:   schemas.Ptr(model.InputTokenLimit),
 				MaxOutputTokens:  schemas.Ptr(model.OutputTokenLimit),
 				SupportedMethods: model.SupportedGenerationMethods,
-				Thinking:         schemas.Ptr(model.Thinking),
+				Reasoning:        &schemas.ModelReasoning{Supported: schemas.Ptr(model.Thinking)},
 			}
 			if result.AliasValue != "" {
 				entry.Alias = schemas.Ptr(result.AliasValue)
@@ -95,7 +95,7 @@ func (model *GeminiModel) ToBifrostModelRetrieveResponse(providerKey schemas.Mod
 			MaxInputTokens:   schemas.Ptr(model.InputTokenLimit),
 			MaxOutputTokens:  schemas.Ptr(model.OutputTokenLimit),
 			SupportedMethods: model.SupportedGenerationMethods,
-			Thinking:         schemas.Ptr(model.Thinking),
+			Reasoning:        &schemas.ModelReasoning{Supported: schemas.Ptr(model.Thinking)},
 		},
 	}
 }

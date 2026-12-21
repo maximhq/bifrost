@@ -114,10 +114,10 @@ func TestGeminiListModels_UpstreamThinkingOverridesCatalog(t *testing.T) {
 	for _, m := range bifrostResp.Data {
 		byID[m.ID] = m
 	}
-	require.NotNil(t, byID["gemini/gemini-3-pro-image"].Thinking)
-	assert.Equal(t, true, *byID["gemini/gemini-3-pro-image"].Thinking)
-	require.NotNil(t, byID["gemini/gemini-embedding-001"].Thinking)
-	assert.Equal(t, false, *byID["gemini/gemini-embedding-001"].Thinking)
+	require.NotNil(t, byID["gemini/gemini-3-pro-image"].Reasoning)
+	assert.Equal(t, true, *byID["gemini/gemini-3-pro-image"].Reasoning.Supported)
+	require.NotNil(t, byID["gemini/gemini-embedding-001"].Reasoning)
+	assert.Equal(t, false, *byID["gemini/gemini-embedding-001"].Reasoning.Supported)
 
 	converted := ToGeminiListModelsResponse(bifrostResp)
 	got := map[string]bool{}
@@ -130,11 +130,11 @@ func TestGeminiListModels_UpstreamThinkingOverridesCatalog(t *testing.T) {
 
 	body, err := sonic.Marshal(byID["gemini/gemini-embedding-001"])
 	require.NoError(t, err)
-	assert.Contains(t, string(body), `"thinking":false`, "/v1/models carries the flag")
+	assert.Contains(t, string(body), `"reasoning":{"supported":false}`, "/v1/models carries the flag")
 
 	retrieved := (&GeminiModel{Name: "models/gemini-3-pro-image", Thinking: true}).ToBifrostModelRetrieveResponse(schemas.Gemini)
-	require.NotNil(t, retrieved.Model.Thinking)
-	assert.Equal(t, true, *retrieved.Model.Thinking)
+	require.NotNil(t, retrieved.Model.Reasoning)
+	assert.Equal(t, true, *retrieved.Model.Reasoning.Supported)
 }
 
 func TestNormalizeModelName(t *testing.T) {
