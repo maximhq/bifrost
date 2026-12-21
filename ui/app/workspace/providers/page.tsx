@@ -28,7 +28,8 @@ import { findCustomProviderCollisions, normalizeProviderName } from "@/lib/utils
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, ArrowLeft, Server } from "lucide-react";
-import { parseAsArrayOf, parseAsString, useQueryState } from "nuqs";
+import { parseAsSafeArrayOf } from "@/lib/queryParamsParser";
+import { useQueryState } from "nuqs";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import AddCustomProviderSheet from "./dialogs/addNewCustomProviderSheet";
@@ -64,7 +65,7 @@ export default function Providers() {
 	const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
 	const [provider, setProvider] = useQueryState("provider");
 	// Tag filter for the providers list only; selection and the redirects below still see every provider.
-	const [tagFilter, setTagFilter] = useQueryState("tags", parseAsArrayOf(parseAsString).withDefault([]));
+	const [tagFilter, setTagFilter] = useQueryState("tags", parseAsSafeArrayOf.withDefault([]));
 	const { dismissed: dismissedCollisions, dismiss: dismissCollision, hydrated: collisionsHydrated } = useDismissedProviderCollisions();
 	const [handledCollisions, setHandledCollisions] = useState<Set<string>>(() => new Set());
 	// Custom Databricks provider the user chose not to migrate for now; cleared on every re-selection.
