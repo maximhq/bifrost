@@ -398925,6 +398925,132 @@
           }
         }
       ]
+    },
+    {
+      "name": "476. Logs metadata boolean filter matches string and boolean values (metadata-boolean-filter)",
+      "description": "Caller-string regression test for metadataValueCondition in framework/logstore/rdb.go, run against whichever log store the gateway is configured with. A caller header x-bf-lh-<key>: true is stored as the JSON string \"true\". Before this change, SQLite (used by the harness profile tests/integrations/python/config.json) matched metadata_<key>=true only against JSON booleans via json_type(metadata, path) = 'true', so that row was not returned. Self-contained single row (like Folder 303): upserts a unique x-bf-lh-harness_bool_<ts>_<rand>: true header on /v1/chat/completions to openai/gpt-4o-mini, waits for the log row to persist via request_id, queries GET /api/logs?metadata_<key>=true and asserts the row is returned, queries GET /api/logs?metadata_<key>=false and asserts the row is absent, and deletes the log row in cleanup. Red before the rdb.go change on SQLite; green after. This item writes no JSON boolean and covers one store: TestSearchLogs_MetadataFilter_StringMatching_SQLite and TestSearchLogs_MetadataFilter_StringMatching_Postgres cover both forms on those stores, and TestLogStoreParity covers them on ClickHouse. The DELETE runs from the test callbacks, so a run aborted after the completion request leaves its log row behind; the metadata key is unique per run, so the leftover row matches no later run's filters.",
+      "item": [
+        {
+          "name": "476.1 openai gpt-4o-mini /v1/chat/completions metadata_<key>=true matches caller string 'true' and metadata_<key>=false excludes it (metadata-boolean-filter)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var metaKey = 'harness_bool_' + Date.now() + '_' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.set('metaBoolFilterKey', metaKey);",
+                  "pm.request.headers.upsert({ key: 'x-bf-lh-' + metaKey, value: 'true' });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var metaKey = pm.collectionVariables.get('metaBoolFilterKey') || '';",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var reqId = pm.response ? pm.response.headers.get('x-bifrost-request-id') : null;",
+                  "pm.test('metadata-boolean-filter: chat completion succeeds with request id', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 500)).to.eql(200);",
+                  "  pm.expect(reqId, 'missing x-bifrost-request-id header: ' + txt.slice(0, 300)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(metaKey, 'missing unique metadata key').to.be.a('string').and.not.empty;",
+                  "});",
+                  "function mgmtCall(method, path, body, cb) {",
+                  "  var headers = { 'Content-Type': 'application/json' };",
+                  "  if (managementToken) { headers['Authorization'] = 'Bearer ' + managementToken; }",
+                  "  var req = { url: BASE + path, method: method, header: headers };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { return cb(err, null, null); }",
+                  "    var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "    cb(null, res, j);",
+                  "  });",
+                  "}",
+                  "function cleanup() {",
+                  "  pm.collectionVariables.unset('metaBoolFilterKey');",
+                  "  if (!reqId) { return; }",
+                  "  mgmtCall('DELETE', '/api/logs', { ids: [reqId] }, function (err, res) {",
+                  "    if (err || !res || res.code !== 200) {",
+                  "      console.error('metadata-boolean-filter cleanup: failed to delete log row ' + reqId + ': ' + (err ? String(err) : (res ? res.code + ' ' + String(res.text() || '').slice(0, 300) : 'no response')));",
+                  "    }",
+                  "  });",
+                  "}",
+                  "if (code !== 200 || !reqId || !metaKey) { cleanup(); return; }",
+                  "// Wait for the batching log writer to persist the row first so the metadata filter check runs against a stored row.",
+                  "function waitForRow(attempt) {",
+                  "  mgmtCall('GET', '/api/logs?request_id=' + encodeURIComponent(reqId) + '&limit=5', null, function (err, res, j) {",
+                  "    var logs = (j && j.logs) || [];",
+                  "    if (!err && res && res.code === 200 && logs.length < 1 && attempt < 10) {",
+                  "      setTimeout(function () { waitForRow(attempt + 1); }, 1500);",
+                  "      return;",
+                  "    }",
+                  "    pm.test('metadata-boolean-filter: log row persisted before filtering', function () {",
+                  "      pm.expect(err, 'poll error: ' + String(err)).to.be.null;",
+                  "      pm.expect(res && res.code, 'logs list failed: ' + (res ? res.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "      pm.expect(logs.length, 'expected log row for ' + reqId + ': ' + (res ? res.text().slice(0, 500) : '')).to.be.above(0);",
+                  "    });",
+                  "    if (err || !res || res.code !== 200 || logs.length < 1) { cleanup(); return; }",
+                  "    var filterParam = 'metadata_' + encodeURIComponent(metaKey);",
+                  "    mgmtCall('GET', '/api/logs?' + filterParam + '=true&limit=10', null, function (errTrue, resTrue, jTrue) {",
+                  "      var trueIds = ((jTrue && jTrue.logs) || []).map(function (l) { return l.id; });",
+                  "      pm.test('metadata-boolean-filter: metadata_<key>=true returns the row with string value true', function () {",
+                  "        pm.expect(errTrue, 'true-filter error: ' + String(errTrue)).to.be.null;",
+                  "        pm.expect(resTrue && resTrue.code, 'true-filter failed: ' + (resTrue ? resTrue.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "        pm.expect(trueIds, 'expected [' + reqId + '] for ' + filterParam + '=true: ' + (resTrue ? resTrue.text().slice(0, 500) : '')).to.include(reqId);",
+                  "      });",
+                  "      mgmtCall('GET', '/api/logs?' + filterParam + '=false&limit=10', null, function (errFalse, resFalse, jFalse) {",
+                  "        var falseIds = ((jFalse && jFalse.logs) || []).map(function (l) { return l.id; });",
+                  "        pm.test('metadata-boolean-filter: metadata_<key>=false does not return the row', function () {",
+                  "          pm.expect(errFalse, 'false-filter error: ' + String(errFalse)).to.be.null;",
+                  "          pm.expect(resFalse && resFalse.code, 'false-filter failed: ' + (resFalse ? resFalse.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "          pm.expect(falseIds, 'expected ' + reqId + ' absent for ' + filterParam + '=false: ' + (resFalse ? resFalse.text().slice(0, 500) : '')).to.not.include(reqId);",
+                  "        });",
+                  "        cleanup();",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "}",
+                  "waitForRow(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"max_tokens\":5}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

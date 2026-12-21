@@ -792,26 +792,34 @@ func metadataValueCondition(dialect, key, value string) (string, []interface{}) 
 	switch dialect {
 	case "postgres":
 		// Use @> containment operator to leverage GIN index on metadata::jsonb.
-		// Metadata values always originate from HTTP headers and are stored as JSON
-		// strings — always match as a string to avoid type mismatch with jsonb.
-		return "metadata::jsonb @> ?::jsonb", []interface{}{fmt.Sprintf(`{%q: %q}`, key, value)}
+		// Caller metadata comes from HTTP headers and is stored as JSON strings, so
+		// match as a string to avoid a type mismatch with jsonb. "true" and "false"
+		// also match the JSON booleans that Bifrost itself writes (usage_not_charged).
+		stringFragment := fmt.Sprintf(`{%q: %q}`, key, value)
+		if isMetadataBoolValue(value) {
+			return "(metadata::jsonb @> ?::jsonb OR metadata::jsonb @> ?::jsonb)",
+				[]interface{}{stringFragment, fmt.Sprintf(`{%q: %s}`, key, value)}
+		}
+		return "metadata::jsonb @> ?::jsonb", []interface{}{stringFragment}
 	case "clickhouse":
-		// Metadata values are stored as JSON strings (see postgres note);
-		// match them as strings via JSONExtractString.
+		// Match as strings via JSONExtractString (see postgres note). JSONExtractString
+		// returns "" for a JSON boolean, so "true" and "false" also check the raw value.
+		if isMetadataBoolValue(value) {
+			return "(JSONExtractString(metadata, ?) = ? OR JSONExtractRaw(metadata, ?) = ?)",
+				[]interface{}{key, value, key, value}
+		}
 		return "JSONExtractString(metadata, ?) = ?", []interface{}{key, value}
 	default:
 		// SQLite: quote the member name so dots/hyphens stay part of the key
 		path := `$."` + key + `"`
-		switch value {
-		case "true":
-			// json_extract returns 1 for true, but json_type returns 'true'
-			return "json_type(metadata, ?) = 'true'", []interface{}{path}
-		case "false":
-			return "json_type(metadata, ?) = 'false'", []interface{}{path}
-		default:
-			// Numeric and string values: compare both as-is and as text
-			return "(json_extract(metadata, ?) = ? OR CAST(json_extract(metadata, ?) AS TEXT) = ?)", []interface{}{path, value, path, value}
+		if isMetadataBoolValue(value) {
+			// json_extract returns 1 for a JSON true, so the boolean is matched by
+			// json_type; the string form by json_extract, which returns it as text.
+			return "(json_type(metadata, ?) = ? OR json_extract(metadata, ?) = ?)",
+				[]interface{}{path, value, path, value}
 		}
+		// Numeric and string values: compare both as-is and as text
+		return "(json_extract(metadata, ?) = ? OR CAST(json_extract(metadata, ?) AS TEXT) = ?)", []interface{}{path, value, path, value}
 	}
 }
 
@@ -5378,13 +5386,17 @@ func (s *RDBLogStore) ListUserAgentMappings(ctx context.Context, activeOnly bool
 	return mappings, nil
 }
 
+// isMetadataBoolValue reports whether a metadata filter value is one of the JSON boolean
+// literals. Such values match both the JSON boolean and the string a header would carry.
+func isMetadataBoolValue(value string) bool {
+	return value == "true" || value == "false"
+}
+
 // metadataSystemKeys are metadata keys added by the system that should be excluded from filter data.
 var metadataSystemKeys = map[string]struct{}{
 	"isAsyncRequest":     {},
 	MetadataSkipRequests: {},
 	MetadataSkipTokens:   {},
-	// A bool the transport sets, not a caller label, so it is no use as a filter value.
-	MetadataUsageNotCharged: {},
 }
 
 // isMetadataSystemKey reports whether a metadata key is the system's rather than the caller's, and
