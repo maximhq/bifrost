@@ -1027,6 +1027,7 @@ MCP client operations are exported as `mcp.client.operation.duration` (histogram
 | `metrics_enabled` | `boolean` | ❌ No | Enable push-based metrics export (default: `false`) |
 | `metrics_endpoint` | `string \| EnvVar` | ✅ Yes (if enabled) | OTLP metrics endpoint URL — supports `env.VAR_NAME` |
 | `metrics_push_interval` | `integer` | ❌ No | Push interval in seconds (default: `15`, range: 1-300) |
+| `metrics_max_export_batch_size` | `integer` | ❌ No | Maximum number of metric data points sent in one export request; larger exports are split into several requests. `0` or unset sets no limit on the profile; a limit from the `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable still applies. See [Limiting export request size](#limiting-export-request-size) |
 | `metrics_headers` | `object` | ❌ No | Extra headers sent only to the metrics endpoint, overlaid on `headers`. See [Per-signal headers](#per-signal-headers) |
 | `overhead_breakdown_enabled` | `boolean` | ❌ No | Export the per-component overhead histogram `bifrost_overhead_component_microseconds`. Requires `metrics_enabled: true` (no metric is exported otherwise). Default `false`. See [Overhead breakdown](#overhead-breakdown) |
 | `custom_labels` | `string[]` | ❌ No | Extra label names added to the pushed metrics, filled per request. Requires `metrics_enabled: true`. See [Custom labels](#custom-labels) |
@@ -1169,6 +1170,42 @@ To push metrics without exporting any traces, set `traces_enabled: false` on the
   ]
 }
 ```
+
+### Limiting export request size
+
+By default, each push sends every metric data point in a single request. Some backends cap how many data points one request may carry and reject a larger one. Set `metrics_max_export_batch_size` on the profile to split each push into several requests of at most that many data points:
+
+```json
+{
+  "plugins": [
+    {
+      "enabled": true,
+      "name": "otel",
+      "config": {
+        "profiles": [
+          {
+            "service_name": "bifrost",
+            "traces_enabled": false,
+            "protocol": "http",
+            "metrics_enabled": true,
+            "metrics_endpoint": "http://otel-collector:4318/v1/metrics",
+            "metrics_push_interval": 15,
+            "metrics_max_export_batch_size": 1000
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+In the Web UI, the same setting is **Max Export Batch Size** on the profile's **Metrics** tab.
+
+The limit can also be set for every profile at once with the standard `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable on the Bifrost process. A profile with a positive `metrics_max_export_batch_size` uses its own value instead. A profile left at `0` or unset keeps the limit from the environment variable.
+
+<Note>
+The limit counts data points, not bytes. Splitting does not discard data points: a push larger than the limit is sent as several requests.
+</Note>
 
 ### Pushed Metrics
 

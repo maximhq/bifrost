@@ -1081,6 +1081,7 @@ bifrost:
         #     metrics_enabled: false
         #     metrics_endpoint: ""    # e.g., http://otel-collector:4318/v1/metrics (HTTP) or otel-collector:4317 (gRPC)
         #     metrics_push_interval: 15 # Push interval in seconds (1-300)
+        #     metrics_max_export_batch_size: 1000 # Max data points per metrics export request (0 or unset = no profile limit; OTEL_METRIC_EXPORT_MAX_BATCH_SIZE still applies)
         #     headers: {}             # Sent to both endpoints (supports env.VAR_NAME prefix)
         #     trace_headers: {}       # Sent only to the trace endpoint, on top of headers (same key overrides)
         #     metrics_headers: {}     # Sent only to the metrics endpoint, on top of headers (e.g. a Databricks table name)
@@ -1110,6 +1111,7 @@ bifrost:
         metrics_enabled: false
         metrics_endpoint: "" # e.g., http://otel-collector:4318/v1/metrics (HTTP) or otel-collector:4317 (gRPC)
         metrics_push_interval: 15 # Push interval in seconds (1-300)
+        # metrics_max_export_batch_size: 1000 # Max data points per metrics export request (0 or unset = no profile limit; OTEL_METRIC_EXPORT_MAX_BATCH_SIZE still applies)
         # Custom headers sent to both the trace and metrics endpoints (supports env.VAR_NAME prefix)
         headers: {}
         # Extra headers sent only to the trace endpoint, on top of headers (same key overrides)

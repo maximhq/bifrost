@@ -4,9 +4,13 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.54
+**Latest Version:** 2.1.55
 
 ## Changelog
+
+### Upcoming
+
+- Added `bifrost.plugins.otel.config.metrics_max_export_batch_size` (`metrics_max_export_batch_size`, also accepted per entry in `profiles`): the maximum number of metric data points in one OTLP export request, for backends that cap request size. Larger exports are split into several requests. `0` or unset sets no limit on the profile; a limit from the `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable still applies.
 
 ### 2.1.54
 

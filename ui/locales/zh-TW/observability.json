@@ -1196,6 +1196,8 @@
 			"customLabelsHelp": "要加入每個指標的標籤名稱清單，以逗號分隔。每個標籤的值取自對應的 x-bf-dim-* 請求標頭，或外掛為請求設定的值。",
 			"pushInterval": "推送間隔（秒）",
 			"pushIntervalHelp": "推送指標的頻率（1-300 秒）",
+			"maxExportBatchSize": "最大匯出批次大小",
+			"maxExportBatchSizeHelp": "每個匯出請求包含的指標資料點上限。較大的匯出會拆分為多個請求。0 表示此處不設限制；透過 OTEL_METRIC_EXPORT_MAX_BATCH_SIZE 設定的限制仍然有效。",
 			"exportRawPayloads": "匯出原始載荷",
 			"exportRawPayloadsHelp": "將供應商的原始請求與回應主體附加到匯出的 span。需要在供應商上啟用原始請求/回應儲存。"
 		},

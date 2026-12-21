@@ -1202,6 +1202,8 @@
 			"customLabelsHelp": "Lista separada por comas de nombres de etiquetas que se añaden a cada métrica. Cada etiqueta toma su valor del encabezado de solicitud x-bf-dim-* correspondiente o de un valor que un plugin establece en la solicitud.",
 			"pushInterval": "Interval de empuje (segundos)",
 			"pushIntervalHelp": "Cuán a menudo empujar métricas (1-300 segundos)",
+			"maxExportBatchSize": "Tamaño máximo de lote de exportación",
+			"maxExportBatchSizeHelp": "Número máximo de puntos de datos de métricas por solicitud de exportación. Las exportaciones más grandes se dividen en varias solicitudes. 0 no establece ningún límite aquí; un límite definido en OTEL_METRIC_EXPORT_MAX_BATCH_SIZE se sigue aplicando.",
 			"exportRawPayloads": "Exportar payloads sin procesar",
 			"exportRawPayloadsHelp": "Adjunta los cuerpos sin procesar de la solicitud y la respuesta del proveedor a los spans exportados. Requiere que el almacenamiento de solicitudes/respuestas sin procesar esté habilitado en el proveedor."
 		},

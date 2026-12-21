@@ -1196,6 +1196,8 @@
 			"customLabelsHelp": "要添加到每个指标的标签名称列表，以逗号分隔。每个标签的值取自对应的 x-bf-dim-* 请求头，或插件为请求设置的值。",
 			"pushInterval": "推送间隔（秒）",
 			"pushIntervalHelp": "推送指标的频率（1-300 秒）",
+			"maxExportBatchSize": "最大导出批量大小",
+			"maxExportBatchSizeHelp": "每个导出请求包含的指标数据点上限。更大的导出会拆分为多个请求。0 表示此处不设限制；通过 OTEL_METRIC_EXPORT_MAX_BATCH_SIZE 设置的限制仍然生效。",
 			"exportRawPayloads": "导出原始载荷",
 			"exportRawPayloadsHelp": "将原始提供商请求和响应正文附加到导出的 span。需要在提供商上启用原始请求/响应存储。"
 		},

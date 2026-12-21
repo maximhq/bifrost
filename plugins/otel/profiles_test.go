@@ -8,20 +8,28 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
+	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestConfigUnmarshalLegacySingleObject verifies that a legacy single-object config
@@ -446,6 +454,118 @@ func TestInitMetricsOnlyPushIntervalTooLarge(t *testing.T) {
 		}
 		t.Fatalf("expected error for metrics_push_interval > 300, got nil")
 	}
+}
+
+// TestInitMetricsMaxExportBatchSize verifies an export is split into requests of at
+// most the configured data points, set by metrics_max_export_batch_size or by
+// OTEL_METRIC_EXPORT_MAX_BATCH_SIZE, and that a negative value is rejected.
+func TestInitMetricsMaxExportBatchSize(t *testing.T) {
+	const batchSize, series = 10, 25
+	// An empty value reads as unset, so a limit exported in the caller's shell cannot leak in.
+	t.Setenv("OTEL_METRIC_EXPORT_MAX_BATCH_SIZE", "")
+
+	// exportSizes flushes `series` data points through a profile and returns the
+	// data point count of each export request the endpoint received.
+	exportSizes := func(t *testing.T, profileExtra string) []int {
+		var mu sync.Mutex
+		var perRequest []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req colmetricpb.ExportMetricsServiceRequest
+			if err := proto.Unmarshal(body, &req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			points := 0
+			for _, rm := range req.GetResourceMetrics() {
+				for _, sm := range rm.GetScopeMetrics() {
+					for _, m := range sm.GetMetrics() {
+						points += len(m.GetSum().GetDataPoints())
+					}
+				}
+			}
+			mu.Lock()
+			perRequest = append(perRequest, points)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/x-protobuf")
+		}))
+		t.Cleanup(srv.Close)
+
+		raw := fmt.Sprintf(`{"profiles": [
+			{"traces_enabled": false, "protocol": "http", "metrics_enabled": true, "metrics_endpoint": "%s/v1/metrics"%s}
+		]}`, srv.URL, profileExtra)
+		var cfg Config
+		if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+
+		exporter := plugin.targets[0].metricsExporter
+		for i := range series {
+			exporter.RecordUpstreamRequest(context.Background(), attribute.Int("series", i))
+		}
+		if err := exporter.provider.ForceFlush(context.Background()); err != nil {
+			t.Fatalf("ForceFlush: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(perRequest)
+	}
+
+	assertSplit := func(t *testing.T, requests []int) {
+		total := 0
+		for _, n := range requests {
+			if n > batchSize {
+				t.Errorf("export request carried %d data points, want at most %d (requests: %v)", n, batchSize, requests)
+			}
+			total += n
+		}
+		if total != series {
+			t.Errorf("exported %d data points in total, want %d (requests: %v)", total, series, requests)
+		}
+	}
+
+	t.Run("unset sends one request", func(t *testing.T) {
+		if requests := exportSizes(t, ""); len(requests) != 1 || requests[0] != series {
+			t.Errorf("requests = %v, want one request of %d data points", requests, series)
+		}
+	})
+
+	t.Run("profile setting", func(t *testing.T) {
+		assertSplit(t, exportSizes(t, fmt.Sprintf(`, "metrics_max_export_batch_size": %d`, batchSize)))
+	})
+
+	t.Run("environment variable", func(t *testing.T) {
+		t.Setenv("OTEL_METRIC_EXPORT_MAX_BATCH_SIZE", strconv.Itoa(batchSize))
+		assertSplit(t, exportSizes(t, ""))
+	})
+
+	t.Run("profile setting overrides environment variable", func(t *testing.T) {
+		t.Setenv("OTEL_METRIC_EXPORT_MAX_BATCH_SIZE", strconv.Itoa(series))
+		assertSplit(t, exportSizes(t, fmt.Sprintf(`, "metrics_max_export_batch_size": %d`, batchSize)))
+	})
+
+	t.Run("negative is rejected", func(t *testing.T) {
+		// Rejected whether or not metrics are on, so a bad value is never stored.
+		for _, metricsEnabled := range []bool{true, false} {
+			raw := fmt.Sprintf(`{"profiles": [
+				{"traces_enabled": false, "protocol": "http", "metrics_enabled": %t, "metrics_endpoint": "localhost:4318", "metrics_max_export_batch_size": -1}
+			]}`, metricsEnabled)
+			var cfg Config
+			if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+			if err == nil {
+				_ = plugin.Cleanup()
+				t.Errorf("metrics_enabled=%t: expected error for negative metrics_max_export_batch_size, got nil", metricsEnabled)
+			}
+		}
+	})
 }
 
 // TestInitTracesOnlyProfileNeedsCollectorURL verifies a traces-enabled profile still

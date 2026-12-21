@@ -1202,6 +1202,8 @@
 			"customLabelsHelp": "Kommagetrennte Liste von Label-Namen, die jeder Metrik hinzugefügt werden. Jedes Label erhält seinen Wert aus dem passenden x-bf-dim-*-Request-Header oder aus einem Wert, den ein Plugin für die Anfrage setzt.",
 			"pushInterval": "Push-Intervall (Sekunden)",
 			"pushIntervalHelp": "Wie oft Metriken gesendet werden sollen (1–300 Sekunden)",
+			"maxExportBatchSize": "Maximale Export-Batchgröße",
+			"maxExportBatchSizeHelp": "Maximale Anzahl an Metrik-Datenpunkten pro Exportanfrage. Größere Exporte werden auf mehrere Anfragen aufgeteilt. 0 setzt hier kein Limit; ein Limit aus OTEL_METRIC_EXPORT_MAX_BATCH_SIZE gilt weiterhin.",
 			"exportRawPayloads": "Rohe Payloads exportieren",
 			"exportRawPayloadsHelp": "Hängt die rohen Anfrage- und Antwort-Bodys des Anbieters an die exportierten Spans an. Erfordert, dass die Speicherung roher Anfragen/Antworten für den Anbieter aktiviert ist."
 		},

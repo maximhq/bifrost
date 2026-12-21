@@ -1950,6 +1950,8 @@ export const otelConfigSchema = z
 		overhead_breakdown_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
+		// Data points per metrics export request; 0 sets no profile limit.
+		metrics_max_export_batch_size: z.number().int().min(0).default(0),
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
 		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),

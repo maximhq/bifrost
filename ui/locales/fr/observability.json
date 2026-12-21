@@ -1202,6 +1202,8 @@
 			"customLabelsHelp": "Liste de noms de libellés, séparés par des virgules, à ajouter à chaque métrique. Chaque libellé prend sa valeur dans l'en-tête de requête x-bf-dim-* correspondant ou dans une valeur qu'un plugin définit sur la requête.",
 			"pushInterval": "Intervalle d’envoi (secondes)",
 			"pushIntervalHelp": "Fréquence d’envoi des métriques (1-300 secondes)",
+			"maxExportBatchSize": "Taille maximale du lot d’export",
+			"maxExportBatchSizeHelp": "Nombre maximal de points de données de métriques par requête d’export. Les exports plus volumineux sont répartis sur plusieurs requêtes. 0 ne définit aucune limite ici ; une limite définie par OTEL_METRIC_EXPORT_MAX_BATCH_SIZE reste appliquée.",
 			"exportRawPayloads": "Exporter les charges utiles brutes",
 			"exportRawPayloadsHelp": "Joint les corps bruts des requêtes et réponses du fournisseur aux spans exportés. Nécessite que le stockage des requêtes/réponses brutes soit activé sur le fournisseur."
 		},
