@@ -588,11 +588,23 @@ func migrationUpdateObjectColumnValues(ctx context.Context, db *gorm.DB, logger 
 	return nil
 }
 
+// migrationEnsureDeclaredIndexes backfills the struct-tag indexes that earlier
+// column migrations added their column without. Those migrations are recorded
+// and never run again, so an installation that already has the column keeps
+// scanning the table until something creates the index once.
+//
+// Postgres is skipped: ensurePerformanceIndexes raises the same set
+// CONCURRENTLY after startup, and a blocking CREATE INDEX here is what that
+// builder exists to avoid.
 func migrationEnsureDeclaredIndexes(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "logs_ensure_declared_indexes"
 	logger.Info("[logstore] starting migration %s", migrationName)
 	defer logger.Info("[logstore] finished migration %s", migrationName)
 	opts := *migrator.DefaultOptions
+	// Each CreateIndex stands on its own: an index built on a large table can take
+	// a while, and wrapping the set in one transaction holds a write lock across
+	// all of them. Leaving them unwrapped also means a failure part way through
+	// keeps the indexes already built, and the next start resumes from there.
 	opts.UseTransaction = false
 	m := migrator.New(db, &opts, []*migrator.Migration{{
 		ID: migrationName,
