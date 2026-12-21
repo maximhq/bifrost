@@ -268,9 +268,15 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
-	if oldRawKey.ConfigHash != "" && mergedKey.Name != oldRawKey.Name && isExplicitConfigHashClear(ctx.PostBody()) {
-		SendError(ctx, fasthttp.StatusBadRequest, "Cannot rename a file-backed provider key while accepting config.json; rename the key separately or omit the config_hash clear")
-		return
+	if mergedKey.Name != oldRawKey.Name {
+		if oldRawKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
+			SendError(ctx, fasthttp.StatusBadRequest, "Cannot rename a provider key while config.json acceptance is pending; restart to apply config.json before renaming the key")
+			return
+		}
+		if oldRawKey.ConfigHash != "" && isExplicitConfigHashClear(ctx.PostBody()) {
+			SendError(ctx, fasthttp.StatusBadRequest, "Cannot rename a file-backed provider key while accepting config.json; rename the key separately or omit the config_hash clear")
+			return
+		}
 	}
 	resolveConfigHashUpdate(ctx.PostBody(), *oldRawKey, &mergedKey)
 

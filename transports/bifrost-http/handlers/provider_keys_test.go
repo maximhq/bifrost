@@ -2624,8 +2624,23 @@ func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash, "explicit clear must persist the accept-file marker")
 
-	// Renaming a file-backed key while clearing config_hash would leave the accept-file marker on a
-	// row that reconciliation can no longer match by name, so reject the combined update.
+	// Renaming while config.json acceptance is pending would strand the accept-file marker on a
+	// row reconciliation can no longer match by name.
+	reqCtx = newTestRequestCtx(`{"name":"renamed-profile"}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusBadRequest, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "bedrock-profile", stored.Name, "pending-marker rename must leave the stored key unchanged")
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Once the marker is consumed, renaming while clearing config_hash still breaks the file
+	// baseline, so reject both clear forms while keeping the stored name and hash unchanged.
+	storedKey := configstore.SchemaKeyFromTableKey(*stored)
+	storedKey.ConfigHash = fileHash
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", storedKey))
 	for _, body := range []string{`{"name":"renamed-profile","config_hash":""}`, `{"name":"renamed-profile","config_hash":null}`} {
 		reqCtx = newTestRequestCtx(body)
 		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
@@ -2636,7 +2651,18 @@ func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
 	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
 	require.NoError(t, err)
 	require.Equal(t, "bedrock-profile", stored.Name, "rejected rename must leave the stored key unchanged")
-	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash)
+	require.Equal(t, fileHash, stored.ConfigHash)
+
+	// A plain rename of a consumed file-backed key is still allowed and preserves the baseline hash.
+	reqCtx = newTestRequestCtx(`{"name":"renamed-profile"}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "renamed-profile", stored.Name)
+	require.Equal(t, fileHash, stored.ConfigHash)
 }
 
 // TestProviderKeyConflictResolution_SurvivesStartupReload exercises both conflict resolution

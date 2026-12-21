@@ -395008,7 +395008,7 @@
     },
     {
       "name": "599. Bedrock named AWS profile auth (bedrock-profile-auth)",
-      "description": "A Bedrock key may select one named AWS CLI/SSO profile per key. The rejected probe combines a profile with static credentials and requires a 400 before the key is saved. The positive sequence creates a profile-only key, GETs it and checks the profile is redacted, PUTs an unrelated weight change echoing the masked placeholder and checks the profile survives, then deletes the key. No AWS login or inference call is needed.",
+      "description": "A Bedrock key may select one named AWS CLI/SSO profile per key. The rejected probe combines a profile with static credentials and requires a 400 before the key is saved. The positive sequence creates a profile-only key, GETs it and checks the profile is redacted, PUTs an unrelated weight change echoing the masked placeholder and checks the profile survives, then deletes the key. A guard sequence creates a key with a file baseline hash and verifies renaming it while clearing config_hash with either an empty string or null returns 400 and leaves the stored name and hash unchanged. No AWS login or inference call is needed.",
       "item": [
         {
           "name": "[EXPECT-400] bedrock/us.amazon.nova-lite-v1:0 profile plus static credentials rejected - bedrock-profile-auth",
@@ -395254,6 +395254,232 @@
                 "bedrock",
                 "keys",
                 "{{bedrockProfileKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "POST /api/providers/bedrock/keys - create a file-baseline key for rename guard - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('bedrockProfileGuardKeyId');",
+                  "pm.collectionVariables.unset('bedrockProfileGuardKeyName');",
+                  "pm.collectionVariables.set('bedrockProfileGuardKeyName', 'harness-bedrock-profile-guard-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock profile guard key created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.id, 'missing key id: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.config_hash, 'baseline hash missing: ' + pm.response.text()).to.eql('harness-file-baseline');",
+                  "  pm.collectionVariables.set('bedrockProfileGuardKeyId', j.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileGuardKeyName}}\",\"models\":[\"us.amazon.nova-lite-v1:0\"],\"weight\":1,\"enabled\":false,\"config_hash\":\"harness-file-baseline\",\"bedrock_key_config\":{\"region\":\"us-east-1\",\"profile\":\"team-bedrock-sso-profile\"}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] PUT /api/providers/bedrock/keys/{id} - rename with empty config_hash clear rejected - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rename with empty config_hash clear is rejected', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected rename guard 400: ' + body.slice(0, 300)).to.equal(400);",
+                  "  pm.expect(body, 'expected rename guard detail: ' + body.slice(0, 300)).to.include('Cannot rename');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileGuardKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileGuardKeyId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileGuardKeyName}}-renamed\",\"config_hash\":\"\"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] PUT /api/providers/bedrock/keys/{id} - rename with null config_hash clear rejected - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rename with null config_hash clear is rejected', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected rename guard 400: ' + body.slice(0, 300)).to.equal(400);",
+                  "  pm.expect(body, 'expected rename guard detail: ' + body.slice(0, 300)).to.include('Cannot rename');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileGuardKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileGuardKeyId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileGuardKeyName}}-renamed\",\"config_hash\":null}"
+            }
+          }
+        },
+        {
+          "name": "GET /api/providers/bedrock/keys/{id} - rejected rename leaves name and hash unchanged - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rejected rename leaves name and config_hash unchanged', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.name, 'name changed: ' + pm.response.text()).to.eql(pm.collectionVariables.get('bedrockProfileGuardKeyName'));",
+                  "  pm.expect(j.config_hash, 'config_hash changed: ' + pm.response.text()).to.eql('harness-file-baseline');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileGuardKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileGuardKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "cleanup: DELETE /api/providers/bedrock/keys/{id} - bedrock-profile-rename-guard",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('bedrockProfileGuardKeyId')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cleanup deletes the bedrock profile guard key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.collectionVariables.unset('bedrockProfileGuardKeyId');",
+                  "  pm.collectionVariables.unset('bedrockProfileGuardKeyName');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileGuardKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileGuardKeyId}}"
               ]
             }
           }
