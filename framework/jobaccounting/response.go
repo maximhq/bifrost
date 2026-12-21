@@ -66,6 +66,13 @@ func IsPendingResponseStatus(status string) bool {
 	return status == schemas.ResponsesResponseStatusQueued || status == schemas.ResponsesResponseStatusInProgress
 }
 
+// IsResponseRun reports whether run, the stored run an error that ended a stream reports, is a
+// background response, settled by this kind, rather than a stored interaction. A stream that ends
+// before the background response it created reports the response under the path it is read back at.
+func IsResponseRun(run *schemas.BifrostPassthroughJob) bool {
+	return run != nil && run.ID != "" && run.PollPath == openai.BackgroundResponsePollPath(run.ID)
+}
+
 // ResponsePoller retrieves a stored response again with the key that created it. A provider error
 // must come back as a ProviderCallError carrying the status, so a response the provider has
 // forgotten parks instead of using up its poll attempts.

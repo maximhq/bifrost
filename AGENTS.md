@@ -666,6 +666,10 @@ Every `framework/logstore` table that holds log rows (`logs`, `mcp_tool_logs`, `
 
 Two readers in `framework/logstore` rebuild budget and rate limit usage from log rows: the usage sync (`usageSourceRow` says what a row carries, `UsageRow.valueFor` what it adds to a counter) and the recovery of a node that went away (`GetNodeUsageAfter`). A change to what `plugins/governance` charges a request, or a setting on a limit that changes how it counts, such as `exclude_cached_read_tokens`, updates both in the same PR; otherwise a rebuild moves a counter away from what its requests were charged. A setting reaches them per counter, as `UsageCounter.ExcludeCachedReads` and `NodeUsageWindows.ExcludeCachedReadTokens` do, never as a rule for the whole row, since limits named by one row can count it differently. `TestUsageTotalsLeaveCachedReadsOutPerCounter` and `TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits` are the patterns to copy.
 
+### 23. A Background Response Is Charged Once
+
+A Responses create with `background: true` is charged once. A create that answers with usage, and a stream that runs to the end, are charged from that usage and leave no response job. A create that answers queued or in progress with no usage is charged when the response finishes, through the response job it recorded (`handleResponseJob`, `recordResponseJob` in `plugins/logging`; `framework/jobaccounting`), and the read that finds it finished is not charged for the usage it shows. A stream that ends before the background response it created finishes reports the response on the error that ends it, an error event the provider sent included (`backgroundStreamReporter` notes it on the context while it is queued or running and clears it once the stream shows it finished), carries no partial usage of its own, and is recorded as a response job with the tool settings a unary create keeps (`recordInterruptedResponse`); a stored run of another kind stays an interaction. A change to how a background create, its stream or a read is charged keeps both paths charging the response exactly once, with a case for each.
+
 ---
 
 ## Warp Tools Cover Every Logs Filter

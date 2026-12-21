@@ -171,6 +171,7 @@ For `plugins/governance/**`:
 - Review budget, rate-limit, virtual key, and RBAC paths for fail-closed behavior where security is involved.
 - Check that fallback and retry attempts do not double-count or undercount usage unexpectedly.
 - Usage rebuilt from logs (AGENTS.md "Usage Rebuilt from Logs Follows What Governance Charges"): flag a change to what a request is charged, or a new limit setting that changes how it counts, that does not update both log readers, the usage sync (`usageSourceRow`, `UsageRow.valueFor` in `framework/logstore/usagecursor.go`) and `GetNodeUsageAfter`, with a test for each.
+- A background response is charged once (AGENTS.md "A Background Response Is Charged Once"): a unary create and a stream that ends before its background response finishes both record it as a response job (`handleResponseJob`, `recordInterruptedResponse`), and the stream's error carries no partial usage of its own. Flag a path that charges the response from a create's, a stream's or a read's own usage as well as settling it, or that leaves a background response the stream reported unrecorded.
 - Preserve nil-versus-empty access semantics where configured lists distinguish allow-all, deny-all, and explicit allow-list behavior.
 - Ask for routing harness cases when a change alters virtual key routing or load balancing (see Routing Harness above).
 
