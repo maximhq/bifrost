@@ -9,13 +9,13 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useDebouncedValue } from "@/hooks/useDebounce";
 import { RenderProviderIcon } from "@/lib/constants/icons";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
-import { parseAsSafeString } from "@/lib/queryParamsParser";
+import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { ModelDetails, useGetModelDetailsQuery, useGetProvidersQuery } from "@/lib/store";
 import { KnownProvider } from "@/lib/types/config";
 import { tagError } from "@/lib/utils/metadataTags";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { ChevronLeft, ChevronRight, Edit, Search } from "lucide-react";
-import { parseAsArrayOf, parseAsString, useQueryStates } from "nuqs";
+import { useQueryStates } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
 import AttributeSheet from "./attributeSheet";
 import OverriddenPrice from "./overriddenPrice";
@@ -98,7 +98,7 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 		{
 			search: parseAsSafeString.withDefault(""),
 			provider: parseAsSafeString.withDefault(""),
-			tags: parseAsArrayOf(parseAsString).withDefault([]),
+			tags: parseAsSafeArrayOf.withDefault([]),
 		},
 		{ history: "replace" },
 	);
@@ -106,6 +106,8 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 	// A tag the server would refuse is left out of the query rather than failing the whole listing.
 	const tagFilter = useMemo(() => tagFilterInput.filter((tag) => !tagError(tag)), [tagFilterInput]);
 	const tagFilterKey = tagFilter.join(",");
+	// Said out loud under the filter, so a chip that is not part of the query never looks like it is.
+	const tagFilterError = useMemo(() => tagFilterInput.map((tag) => tagError(tag)).find(Boolean), [tagFilterInput]);
 
 	const [offset, setOffset] = useState(0);
 	const [editing, setEditing] = useState<ModelDetails | null>(null);
@@ -194,14 +196,22 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 						value={providerFilter || ALL_PROVIDERS_VALUE}
 						onChange={(v: string) => setUrlState({ provider: v === ALL_PROVIDERS_VALUE ? null : v })}
 					/>
-					<TagInput
-						aria-label="Filter by tags"
-						placeholder="Filter by tags..."
-						className="w-full sm:w-[260px]"
-						value={tagFilterInput}
-						onValueChange={(values) => setUrlState({ tags: values.length > 0 ? values : null })}
-						data-testid="model-catalog-tags-filter"
-					/>
+					<div className="flex w-full flex-col gap-1 sm:w-[260px]">
+						<TagInput
+							aria-label="Filter by tags"
+							placeholder="Filter by tags..."
+							className="w-full"
+							value={tagFilterInput}
+							onValueChange={(values) => setUrlState({ tags: values.length > 0 ? values : null })}
+							data-testid="model-catalog-tags-filter"
+							aria-invalid={tagFilterError ? true : undefined}
+						/>
+						{tagFilterError && (
+							<p className="text-destructive text-xs" role="alert" data-testid="model-catalog-tags-filter-error">
+								{tagFilterError}. It is left out of the filter.
+							</p>
+						)}
+					</div>
 				</div>
 
 				<div className="mb-2 min-h-0 grow overflow-hidden rounded-sm border" data-testid="model-catalog-attributes-table">

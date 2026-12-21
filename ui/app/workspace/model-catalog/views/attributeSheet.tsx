@@ -244,7 +244,7 @@ export default function AttributeSheet({ model, overrides, onClose }: AttributeS
 					},
 				]).unwrap();
 			}
-			toast.success("Attributes saved");
+			toast.success("Changes saved");
 			handleClose();
 		} catch (err) {
 			if (tagsSaved) {
