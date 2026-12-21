@@ -27,24 +27,10 @@ func (mc *ModelCatalog) UpsertLiveFromResponse(provider schemas.ModelProvider, k
 }
 
 // LiveGeneration returns the live cache's invalidation counter for the
-// provider. Read it before issuing a list-models fetch and pass it back to
-// UpsertLiveFromResponseIfCurrent when the response lands.
+// provider. Read it before a configuration snapshot and pass it back to
+// ReloadLiveModelsFromDB, which discards the reload when it has moved.
 func (mc *ModelCatalog) LiveGeneration(provider schemas.ModelProvider) uint64 {
 	return mc.live.Generation(provider)
-}
-
-// UpsertLiveFromResponseIfCurrent is UpsertLiveFromResponse with a staleness
-// guard: the write is dropped, and false returned, if the provider was
-// invalidated (key deleted or disabled, provider removed, entries pruned)
-// after gen was read. A nil resp is a no-op and also reports false, matching
-// UpsertLiveFromResponse's "never clear a cache entry with a missing
-// response" contract.
-func (mc *ModelCatalog) UpsertLiveFromResponseIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, resp *schemas.BifrostListModelsResponse, gen uint64) bool {
-	if resp == nil {
-		return false
-	}
-	models, created := extractModelIDs(resp, provider)
-	return mc.live.UpsertIfCurrent(provider, keyID, unfiltered, models, created, gen)
 }
 
 // InvalidateLive drops both filtered + unfiltered live entries for one key.
@@ -62,6 +48,23 @@ func (mc *ModelCatalog) InvalidateLiveProvider(provider schemas.ModelProvider) {
 // failed list-models call cannot empty a catalog that was valid a moment ago.
 func (mc *ModelCatalog) RetainLiveKeys(provider schemas.ModelProvider, keep map[string]struct{}) {
 	mc.live.RetainKeys(provider, keep)
+}
+
+// PruneLiveKeys drops the live entries of keys absent from keep, leaving fetches in flight valid when
+// there are none.
+func (mc *ModelCatalog) PruneLiveKeys(provider schemas.ModelProvider, keep map[string]struct{}) {
+	mc.live.PruneKeys(provider, keep)
+}
+
+// SetProviderBuildFailed records whether the provider's last build failed. Until one succeeds, the
+// instance still serving lists an older upstream, so its listings must not be saved.
+func (mc *ModelCatalog) SetProviderBuildFailed(provider schemas.ModelProvider, failed bool) {
+	mc.live.SetBuildFailed(provider, failed)
+}
+
+// ProviderBuildFailed reports whether the provider's last build failed.
+func (mc *ModelCatalog) ProviderBuildFailed(provider schemas.ModelProvider) bool {
+	return mc.live.BuildFailed(provider)
 }
 
 // SetKeyConfigForProvider replaces the keyconfig snapshot for one provider.

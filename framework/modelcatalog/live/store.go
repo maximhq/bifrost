@@ -11,8 +11,8 @@
 // every provider on the configured live_models_sync_interval unless that
 // interval is 0, which disables the refresher.
 //
-// Entries are per process and are never persisted, so every node refreshes its
-// own copy rather than electing one refresher.
+// This store remains passive; the composer can persist and reload successful
+// listings while callers supply synchronization eligibility.
 package live
 
 import (
@@ -39,6 +39,7 @@ type Key struct {
 type Entry struct {
 	Models  []string
 	Created map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
+	Partial bool             `json:"-"` // an incomplete listing, which any other listing replaces
 }
 
 // Store keeps the cached /v1/models responses and each provider's invalidation generation in
@@ -57,8 +58,10 @@ type Store struct {
 	// Never pruned. Dropping a provider's counter on delete would reset it to
 	// 0, and a fetch still holding a pre-delete generation of 0 would then
 	// look current again after the provider was re-added.
-	gen    *livestore.Table[schemas.ModelProvider, uint64]
-	logger schemas.Logger
+	gen     *livestore.Table[schemas.ModelProvider, uint64]
+	version *livestore.Table[schemas.ModelProvider, uint64] // changes on both writes and invalidations, fencing DB reloads
+	unbuilt *livestore.Table[schemas.ModelProvider, bool]   // providers whose last build failed
+	logger  schemas.Logger
 
 	// writeGen counts entry mutations across all providers; the composer's
 	// model→provider memo stamps it to detect staleness. Distinct from gen,
@@ -71,10 +74,11 @@ type Store struct {
 const (
 	entriesTable     = "model_catalog_live_entries"
 	generationsTable = "model_catalog_live_generations"
+	versionsTable    = "model_catalog_live_versions"
+	unbuiltTable     = "model_catalog_live_unbuilt_providers"
 )
 
-// New constructs an empty Store keeping its entries and generations in live,
-// which is required.
+// New constructs an empty Store keeping its tables in live, which is required.
 func New(live *livestore.Store, logger schemas.Logger) (*Store, error) {
 	if live == nil {
 		return nil, fmt.Errorf("live models: %w", livestore.ErrNoLiveStore)
@@ -91,7 +95,20 @@ func New(live *livestore.Store, logger schemas.Logger) (*Store, error) {
 		_ = live.DropTable(context.Background(), entriesTable)
 		return nil, err
 	}
-	return &Store{entries: entries, gen: gen, logger: logger}, nil
+	version, err := live.NewTable[schemas.ModelProvider, uint64](context.Background(), versionsTable)
+	if err != nil {
+		_ = live.DropTable(context.Background(), generationsTable)
+		_ = live.DropTable(context.Background(), entriesTable)
+		return nil, err
+	}
+	unbuilt, err := live.NewTable[schemas.ModelProvider, bool](context.Background(), unbuiltTable)
+	if err != nil {
+		_ = live.DropTable(context.Background(), versionsTable)
+		_ = live.DropTable(context.Background(), generationsTable)
+		_ = live.DropTable(context.Background(), entriesTable)
+		return nil, err
+	}
+	return &Store{entries: entries, gen: gen, version: version, unbuilt: unbuilt, logger: logger}, nil
 }
 
 // keysOf returns the keys of the provider's entries. Callers hold mu.
@@ -117,6 +134,7 @@ func (s *Store) Upsert(provider schemas.ModelProvider, keyID string, unfiltered 
 	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
 	s.mu.Lock()
 	s.entries.Put(k, Entry{Models: cp, Created: created})
+	s.bumpVersionLocked(provider)
 	s.mu.Unlock()
 	s.writeGen.Add(1)
 }
@@ -148,13 +166,26 @@ func (s *Store) Generation(provider schemas.ModelProvider) uint64 {
 func (s *Store) UpsertIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, models []string, created map[string]int64, gen uint64) bool {
 	cp := make([]string, len(models))
 	copy(cp, models)
-	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
+	return s.putIfCurrent(Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}, Entry{Models: cp, Created: created}, gen)
+}
+
+// UpsertPartialIfCurrent is UpsertIfCurrent for an incomplete listing: it never replaces a complete one.
+func (s *Store) UpsertPartialIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, models []string, created map[string]int64, gen uint64) bool {
+	return s.putIfCurrent(Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}, Entry{Models: slices.Clone(models), Created: created, Partial: true}, gen)
+}
+
+// putIfCurrent stores entry unless gen has passed or entry is partial and a complete listing is held.
+func (s *Store) putIfCurrent(k Key, entry Entry, gen uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if current, _ := s.gen.Get(provider); current != gen {
+	if current, _ := s.gen.Get(k.Provider); current != gen {
 		return false
 	}
-	s.entries.Put(k, Entry{Models: cp, Created: created})
+	if held, ok := s.entries.Get(k); ok && entry.Partial && !held.Partial {
+		return false
+	}
+	s.entries.Put(k, entry)
+	s.bumpVersionLocked(k.Provider)
 	s.writeGen.Add(1)
 	return true
 }
@@ -168,7 +199,14 @@ func (s *Store) UpsertIfCurrent(provider schemas.ModelProvider, keyID string, un
 func (s *Store) bumpLocked(provider schemas.ModelProvider) {
 	gen, _ := s.gen.Get(provider)
 	s.gen.Put(provider, gen+1)
+	s.bumpVersionLocked(provider)
 	s.writeGen.Add(1)
+}
+
+// bumpVersionLocked records a mutation of the provider's entries. Callers hold mu.
+func (s *Store) bumpVersionLocked(provider schemas.ModelProvider) {
+	v, _ := s.version.Get(provider)
+	s.version.Put(provider, v+1)
 }
 
 // Invalidate drops both filtered and unfiltered entries for one key. Called
@@ -218,6 +256,39 @@ func (s *Store) RetainKeys(provider schemas.ModelProvider, keep map[string]struc
 	}
 	s.bumpLocked(provider)
 	s.mu.Unlock()
+}
+
+// PruneKeys is RetainKeys for a caller that may not re-fetch: it bumps the generation only when it
+// drops an entry, so a pass that finds nothing to prune discards no fetch in flight.
+func (s *Store) PruneKeys(provider schemas.ModelProvider, keep map[string]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dropped := false
+	for _, k := range s.keysOf(provider) {
+		if _, ok := keep[k.KeyID]; !ok {
+			s.entries.Delete(k)
+			dropped = true
+		}
+	}
+	if dropped {
+		s.bumpLocked(provider)
+	}
+}
+
+// SetBuildFailed records whether the provider's last build failed, leaving an instance built from
+// older settings serving.
+func (s *Store) SetBuildFailed(provider schemas.ModelProvider, failed bool) {
+	if failed {
+		s.unbuilt.Put(provider, true)
+		return
+	}
+	s.unbuilt.Delete(provider)
+}
+
+// BuildFailed reports whether the provider's last build failed.
+func (s *Store) BuildFailed(provider schemas.ModelProvider) bool {
+	failed, _ := s.unbuilt.Get(provider)
+	return failed
 }
 
 // ModelsForProvider returns the union of filtered entries for the provider,
@@ -321,4 +392,30 @@ func (s *Store) unionForProvider(provider schemas.ModelProvider, unfiltered bool
 	}
 	slices.Sort(out)
 	return out
+}
+
+// Version captures every mutation to one provider, not just configuration invalidations.
+func (s *Store) Version(provider schemas.ModelProvider) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, _ := s.version.Get(provider)
+	return v
+}
+
+// PutIfCurrent applies a DB snapshot's entries only if no local write outlived its read. It adds or
+// overwrites the entries it is given and leaves every other entry in place: entries leave only through
+// Invalidate, InvalidateProvider and RetainKeys, so a listing with no matching snapshot stays the
+// last-known-good until discovery replaces it. Entries are owned by the caller and transferred here.
+func (s *Store) PutIfCurrent(provider schemas.ModelProvider, entries map[Key]Entry, version uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, _ := s.version.Get(provider); current != version {
+		return false
+	}
+	for key, entry := range entries {
+		s.entries.Put(key, entry)
+	}
+	s.bumpVersionLocked(provider)
+	s.writeGen.Add(1)
+	return true
 }

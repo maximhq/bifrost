@@ -155,6 +155,13 @@ test("model-catalog wiring runs the standard vLLM scenario only with a fixture U
   assert.strictEqual(run(script, { variables: { vllm_fixture_url: "http://127.0.0.1:8123" } }).state.skipped, false);
 });
 
+test("model-catalog wiring runs the discovery outage scenario only with a fixture URL", () => {
+  const folder = catalogWiring.item.find((item) => item.name === "Live model listings survive a discovery outage");
+  const script = folder.event.find((event) => event.listen === "prerequest").script.exec.join("\n");
+  assert.strictEqual(run(script, { variables: { provider_error_fixture_url: "" } }).state.skipped, true);
+  assert.strictEqual(run(script, { variables: { provider_error_fixture_url: "http://127.0.0.1:8798" } }).state.skipped, false);
+});
+
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 
 // ── Routing - Model Routers ───────────────────────────────────────────────────
