@@ -165034,7 +165034,6 @@
                   "pm.test('native shape lists bare jev model names', function () {",
                   "    pm.expect(body.models, 'body: ' + pm.response.text()).to.be.an('array');",
                   "    var names = body.models.map(function (m) { return m.name; });",
-                  "    pm.expect(names).to.include('jev-1.13.0');",
                   "    pm.expect(names).to.include('jev-latest');",
                   "    names.forEach(function (n) { pm.expect(n).to.not.include('typesafe/'); });",
                   "});"
@@ -204050,7 +204049,7 @@
                   "pm.test('native shape lists bare jev model names', function () {",
                   "    pm.expect(body.models, 'body: ' + pm.response.text()).to.be.an('array');",
                   "    var names = body.models.map(function (m) { return m.name; });",
-                  "    pm.expect(names, 'names: ' + JSON.stringify(names)).to.include('jev-1.13.0');",
+                  "    pm.expect(names, 'names: ' + JSON.stringify(names)).to.include('jev-latest');",
                   "    names.forEach(function (n) { pm.expect(n).to.not.include('/'); });",
                   "});"
                 ],

@@ -78,7 +78,7 @@ func CreateTypesafeRouteConfigs(pathPrefix string) []RouteConfig {
 	})
 
 	// Models endpoint: the endpoint's native GET /v1/models catalog in native
-	// shape (the pinned jev catalog backs the default endpoint).
+	// shape.
 	routes = append(routes, RouteConfig{
 		Type:   RouteConfigTypeTypesafe,
 		Path:   pathPrefix + "/v1/models",

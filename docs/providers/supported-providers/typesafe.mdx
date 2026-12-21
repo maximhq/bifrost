@@ -29,7 +29,7 @@ TypeSafe is a specialized decision provider serving the jev family of System One
 <Note>
 **Unsupported Operations** (❌): Chat Completions, Responses API, Text Completions, Embeddings, and every other operation return `UnsupportedOperationError` - TypeSafe serves judgment models only.
 
-**Model listing**: Bifrost calls the endpoint's native `GET /v1/models`. Against api.typesafe.ai the live listing (aliases) is merged with the pinned versioned jev entries, and the pinned catalog stands in when the call fails; a custom `base_url` serves its own catalog as-is. Pricing and context length still come from the model datasheet.
+**Model listing**: Bifrost calls the endpoint's native `GET /v1/models` and serves its catalog as-is; a failed call is reported. api.typesafe.ai lists only its aliases (`jev-latest`, `jev-preview`), so `/v1/models` and `/typesafe/v1/models` list only those. Versioned models such as `jev-1.16.0` are still accepted on every request, and model pickers in the dashboard list them from the model datasheet. Pricing and context length also come from the datasheet.
 </Note>
 
 ## Setup & Configuration
@@ -90,7 +90,7 @@ The custom provider is addressed by its own name: `typesafe-eu/jev-latest` on `/
 - **`request_path_overrides`** - `decisions` and `list_models` accept a path on `base_url` or a full URL in place of `/v1/systemone` and `/v1/models`.
 - **`is_key_less`** - for endpoints that need no bearer token.
 
-To list a custom provider's models on the native `/typesafe/v1/models` route, send `x-bf-model-provider: typesafe-eu`. Model names come back bare (`jev-latest`), as on the standard provider. The pinned jev catalog is only merged in when no `base_url` is set.
+To list a custom provider's models on the native `/typesafe/v1/models` route, send `x-bf-model-provider: typesafe-eu`. Model names come back bare (`jev-latest`), as on the standard provider.
 
 To run Laya or Nimble on your own infrastructure this way, follow [Self-Hosted Decision Models](/providers/self-hosted-decision-models), which covers model listing, allowed models, pricing, and the settings that otherwise make the provider look broken.
 
