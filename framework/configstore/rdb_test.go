@@ -7972,6 +7972,115 @@ func TestSafeguardsClassifierHashBoundary(t *testing.T) {
 	})
 }
 
+// TestSafeguardThresholdsChangeTheClientConfigHash checks that each threshold setting hashes apart
+// and that a config with no threshold set hashes as one without the fields.
+func TestSafeguardThresholdsChangeTheClientConfigHash(t *testing.T) {
+	// The hash v2.10.0 gives this config, before the thresholds existed: a stored hash must not
+	// change while no threshold is set.
+	representative := ClientConfig{
+		DropExcessRequests: true,
+		InitialPoolSize:    300,
+		PrometheusLabels:   []string{"team"},
+		LogRetentionDays:   30,
+		SafeguardsClassifier: &schemas.SafeguardsClassifier{
+			Classifier: schemas.ProviderModel{Provider: "openai", Model: "gpt-4o-mini"},
+			Reviewer:   schemas.ProviderModel{Provider: "anthropic", Model: "claude-sonnet-4"},
+		},
+	}
+	pinned, err := representative.GenerateClientConfigHash()
+	require.NoError(t, err)
+	require.Equal(t, "ff9ae09a6538a96c657aca9fa42031ab853ef0887054ffea9839d469722f9f3f", pinned, "a config with no threshold set hashes as v2.10.0 hashed it")
+	withThreshold := representative
+	withThreshold.SafeguardsClassifierThreshold = schemas.Ptr(20)
+	moved, err := withThreshold.GenerateClientConfigHash()
+	require.NoError(t, err)
+	require.NotEqual(t, pinned, moved, "setting a threshold changes the hash")
+
+	base, err := (&ClientConfig{}).GenerateClientConfigHash()
+	require.NoError(t, err)
+	hashes := map[string]bool{}
+	for _, c := range []ClientConfig{
+		{},
+		{SafeguardsClassifierThreshold: schemas.Ptr(20)},
+		{SafeguardsClassifierThreshold: schemas.Ptr(30)},
+		{SafeguardsReviewerThreshold: schemas.Ptr(20)},
+		{SafeguardsClassifierThreshold: schemas.Ptr(20), SafeguardsReviewerThreshold: schemas.Ptr(20)},
+	} {
+		got, err := c.GenerateClientConfigHash()
+		require.NoError(t, err)
+		require.False(t, hashes[got], "every threshold setting hashes apart")
+		hashes[got] = true
+	}
+	require.True(t, hashes[base], "a config without thresholds hashes as before they existed")
+}
+
+// TestSafeguardThresholdsRoundTripBesideThePair checks that the thresholds are stored in their own
+// columns, leaving the stored pair with only its models, and that clearing one reads back as unset.
+func TestSafeguardThresholdsRoundTripBesideThePair(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "quick"}, Reviewer: schemas.ProviderModel{Provider: "anthropic", Model: "deep"}}
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{SafeguardsClassifier: pair, SafeguardsClassifierThreshold: schemas.Ptr(20), SafeguardsReviewerThreshold: schemas.Ptr(60), LogRetentionDays: 30}))
+	got, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pair, got.SafeguardsClassifier)
+	require.Equal(t, 20, *got.SafeguardsClassifierThreshold)
+	require.Equal(t, 60, *got.SafeguardsReviewerThreshold)
+
+	// The stored pair holds only the models, so every released decoder reads it.
+	var stored string
+	require.NoError(t, store.db.Load().Raw("SELECT safeguards_classifier FROM config_client").Scan(&stored).Error)
+	require.JSONEq(t, `{"classifier":{"provider":"openai","model":"quick"},"reviewer":{"provider":"anthropic","model":"deep"}}`, stored)
+
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{SafeguardsClassifier: pair, LogRetentionDays: 30}))
+	got, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Nil(t, got.SafeguardsClassifierThreshold, "a cleared threshold reads as unset")
+	require.Nil(t, got.SafeguardsReviewerThreshold, "a cleared threshold reads as unset")
+}
+
+// TestSafeguardThresholdsAreBetweenOneAndOneHundred checks the range ValidateSafeguardThresholds
+// accepts for each threshold.
+func TestSafeguardThresholdsAreBetweenOneAndOneHundred(t *testing.T) {
+	for _, tc := range []struct {
+		config ClientConfig
+		valid  bool
+	}{
+		{ClientConfig{}, true},
+		{ClientConfig{SafeguardsClassifierThreshold: schemas.Ptr(1), SafeguardsReviewerThreshold: schemas.Ptr(100)}, true},
+		{ClientConfig{SafeguardsClassifierThreshold: schemas.Ptr(0)}, false},
+		{ClientConfig{SafeguardsClassifierThreshold: schemas.Ptr(101)}, false},
+		{ClientConfig{SafeguardsReviewerThreshold: schemas.Ptr(0)}, false},
+		{ClientConfig{SafeguardsReviewerThreshold: schemas.Ptr(101)}, false},
+	} {
+		err := ValidateSafeguardThresholds(&tc.config)
+		require.Equal(t, tc.valid, err == nil, "%+v: %v", tc.config, err)
+	}
+}
+
+// TestSafeguardThresholdColumnsRollback checks that the threshold columns migration adds both
+// columns, drops them on rollback and adds them again.
+func TestSafeguardThresholdColumnsRollback(t *testing.T) {
+	db := setupRDBTestStore(t).db.Load()
+	columns := []string{"safeguards_classifier_threshold", "safeguards_reviewer_threshold"}
+	for _, column := range columns {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, column))
+	}
+	runner := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{safeguardThresholdColumnsMigration(testMigrationLogger)})
+	require.NoError(t, runner.Migrate())
+	for _, column := range columns {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column))
+	}
+	require.NoError(t, runner.RollbackLast())
+	for _, column := range columns {
+		require.False(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column))
+	}
+	require.NoError(t, runner.Migrate())
+	for _, column := range columns {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column))
+	}
+}
+
 func TestSafeguardsClassifierRollback(t *testing.T) {
 	db := setupRDBTestStore(t).db.Load()
 	models := []any{&tables.TableClientConfig{}, &tables.TableProvider{}}

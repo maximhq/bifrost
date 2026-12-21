@@ -351,6 +351,8 @@
 			"safeguardsSentHelp": "공급자에게 전달한 요청에 세이프가드가 포함되었는지 여부예요. 지원하지 않는 모델에서는 Bifrost가 제거해요.",
 			"safeguardResultsReceived": "결과 수신됨",
 			"safeguardResultsReceivedHelp": "공급자의 응답에 세이프가드 결과가 포함되었는지 여부예요.",
+			"safeguardClassifierScore": "분류기 {{score}}",
+			"safeguardReviewerScore": "검토자 {{score}}",
 			"safeguardsBadge": "세이프가드: {{verdict}}",
 			"parentRequestID": "상위 요청 ID",
 			"filterThisSession": "· 이 세션 필터링",

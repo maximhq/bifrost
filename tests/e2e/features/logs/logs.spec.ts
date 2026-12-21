@@ -786,6 +786,25 @@ test.describe("LLM Logs", () => {
         await expect(section.getByTestId("logdetails-safeguards-results-received")).toHaveText("Yes");
         await expect(section.getByTestId("logdetails-safeguards-outcome")).toBeVisible();
       });
+
+      test("should show the score each review stage gave a tool call", async ({ page, logsPage }) => {
+        // Synthetic review: the classifier escalated toolu_e2e_escalated and the reviewer scored it;
+        // toolu_e2e_cleared stopped at the classifier, so it has no reviewer score.
+        await mockSafeguardsLog(page, {
+          requested: true,
+          outcome: "flagged",
+          tool_uses: { toolu_e2e_escalated: "flagged", toolu_e2e_cleared: "not_flagged" },
+          scores: { toolu_e2e_escalated: { classifier: 72, reviewer: 85 }, toolu_e2e_cleared: { classifier: 8 } },
+        });
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        await logsPage.logDetailSheet.getByText("More details", { exact: true }).click();
+        const section = logsPage.logDetailSheet.getByTestId("logdetails-safeguards");
+        await expect(section.getByTestId("logdetails-safeguards-classifier-score-toolu_e2e_escalated")).toHaveText("Classifier 72");
+        await expect(section.getByTestId("logdetails-safeguards-reviewer-score-toolu_e2e_escalated")).toHaveText("Reviewer 85");
+        await expect(section.getByTestId("logdetails-safeguards-classifier-score-toolu_e2e_cleared")).toHaveText("Classifier 8");
+        await expect(section.getByTestId("logdetails-safeguards-reviewer-score-toolu_e2e_cleared")).toHaveCount(0);
+      });
     });
   });
 

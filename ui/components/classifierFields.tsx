@@ -1,4 +1,6 @@
+import { FieldLabel } from "@/app/workspace/complexity-router/views/formPrimitives";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector } from "@/components/ui/providerSelector";
 import type { SafeguardsClassifier } from "@/lib/types/config";
@@ -7,6 +9,18 @@ import { useTranslation } from "react-i18next";
 type Value = SafeguardsClassifier | null | undefined;
 
 const emptyModel = { provider: "", model: "" };
+
+// validThreshold accepts an unset threshold (the gateway default of 50) or a whole number from 1 to 100.
+function validThreshold(threshold: number | null | undefined) {
+	return threshold == null || (Number.isInteger(threshold) && threshold >= 1 && threshold <= 100);
+}
+
+// SafeguardThresholds are the client config's two review thresholds; null means 50.
+export type SafeguardThresholds = { classifier?: number | null; reviewer?: number | null };
+
+export function validThresholds(thresholds: SafeguardThresholds | undefined) {
+	return !thresholds || (validThreshold(thresholds.classifier) && validThreshold(thresholds.reviewer));
+}
 
 export function completeClassifier(value: Value) {
 	return !value || [value.classifier, value.reviewer].every(({ provider, model }) => /^[^/\s]+$/.test(provider) && /^\S+$/.test(model));
@@ -17,16 +31,25 @@ export function ClassifierFields({
 	value,
 	disabled,
 	onChange,
+	thresholds,
+	onThresholdsChange,
 }: {
 	id: string;
 	value: Value;
 	disabled: boolean;
 	onChange: (value: SafeguardsClassifier | null) => void;
+	// The client-wide thresholds; omitted where only the models are set, as on a provider.
+	thresholds?: SafeguardThresholds;
+	onThresholdsChange?: (thresholds: SafeguardThresholds) => void;
 }) {
 	const { t } = useTranslation("config");
-	function update(field: keyof SafeguardsClassifier, provider: string, model: string) {
+	function update(field: "classifier" | "reviewer", provider: string, model: string) {
 		const next = { classifier: emptyModel, reviewer: emptyModel, ...value, [field]: { provider, model } };
 		onChange(next.classifier.provider || next.reviewer.provider ? next : null);
+	}
+	function updateThreshold(field: "classifier" | "reviewer", text: string) {
+		// An emptied field is null, so the save clears the stored threshold back to 50.
+		onThresholdsChange?.({ ...thresholds, [field]: text.trim() === "" ? null : Number(text) });
 	}
 
 	return (
@@ -62,9 +85,45 @@ export function ClassifierFields({
 					</fieldset>
 				);
 			})}
+			{thresholds && (
+				<div className="grid gap-4 sm:grid-cols-2">
+					{(["classifier", "reviewer"] as const).map((field) => {
+						const inputId = `${id}-${field}-threshold`;
+						return (
+							<div key={field} className="space-y-2">
+								<FieldLabel
+									htmlFor={inputId}
+									tooltip={t(field === "classifier" ? "clientSettings.classifierThresholdTip" : "clientSettings.reviewerThresholdTip")}
+								>
+									{t(field === "classifier" ? "clientSettings.classifierThreshold" : "clientSettings.reviewerThreshold")}
+								</FieldLabel>
+								<Input
+									id={inputId}
+									data-testid={inputId}
+									type="number"
+									inputMode="numeric"
+									min={1}
+									max={100}
+									step={1}
+									placeholder="50"
+									className="font-mono"
+									disabled={disabled}
+									value={thresholds[field] ?? ""}
+									onChange={(event) => updateThreshold(field, event.target.value)}
+								/>
+							</div>
+						);
+					})}
+				</div>
+			)}
 			{!completeClassifier(value) && (
 				<p role="status" className="text-muted-foreground text-sm">
 					{t("clientSettings.incompleteClassifier")}
+				</p>
+			)}
+			{!validThresholds(thresholds) && (
+				<p role="status" className="text-muted-foreground text-sm">
+					{t("clientSettings.invalidThreshold")}
 				</p>
 			)}
 			{value && (

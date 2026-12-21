@@ -368,6 +368,8 @@
 			"safeguardsSentHelp": "Содержал ли запрос, переданный провайдеру, меры защиты. Bifrost удаляет их для моделей, которые их не поддерживают.",
 			"safeguardResultsReceived": "Результаты получены",
 			"safeguardResultsReceivedHelp": "Содержал ли ответ провайдера результаты мер защиты.",
+			"safeguardClassifierScore": "Классификатор: {{score}}",
+			"safeguardReviewerScore": "Проверка: {{score}}",
 			"safeguardsBadge": "Меры защиты: {{verdict}}",
 			"parentRequestID": "ID родительского запроса",
 			"filterThisSession": "· Фильтр этого сеанса",

@@ -356,6 +356,8 @@
 			"safeguardsSentHelp": "Indica si la solicitud reenviada al proveedor incluía salvaguardas. Bifrost las elimina en los modelos que no las admiten.",
 			"safeguardResultsReceived": "Resultados recibidos",
 			"safeguardResultsReceivedHelp": "Indica si la respuesta del proveedor incluía resultados de las salvaguardas.",
+			"safeguardClassifierScore": "Clasificador {{score}}",
+			"safeguardReviewerScore": "Revisor {{score}}",
 			"safeguardsBadge": "Salvaguardas: {{verdict}}",
 			"parentRequestID": "ID de la solicitud principal",
 			"filterThisSession": "· Filtrar esta sesión",

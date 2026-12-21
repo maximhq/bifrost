@@ -356,6 +356,8 @@
 			"safeguardsSentHelp": "Ob die an den Anbieter weitergeleitete Anfrage Schutzmaßnahmen enthielt. Bifrost entfernt sie bei Modellen, die sie nicht unterstützen.",
 			"safeguardResultsReceived": "Ergebnisse empfangen",
 			"safeguardResultsReceivedHelp": "Ob die Antwort des Anbieters Ergebnisse der Schutzmaßnahmen enthielt.",
+			"safeguardClassifierScore": "Klassifikator {{score}}",
+			"safeguardReviewerScore": "Prüfer {{score}}",
 			"safeguardsBadge": "Schutzmaßnahmen: {{verdict}}",
 			"parentRequestID": "Übergeordnete Request-ID",
 			"filterThisSession": "· Diese Session filtern",

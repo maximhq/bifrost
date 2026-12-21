@@ -367,6 +367,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// applies live mutations (drop-excess flag, MCP tool-manager reload, compat
 	// plugin reload, in-memory MCP config) before persisting, so a late
 	// rejection would leave the process in a partially-updated state.
+	if err := configstore.ValidateSafeguardThresholds(&payload.ClientConfig); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.MCPExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_external_client_url %v", err))
 		return
@@ -999,6 +1003,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		updatedConfig.SafeguardsClassifier = model
+	}
+	// Each threshold is copied only when sent, so an omitted one keeps its stored value and null clears it.
+	if _, present := clientConfigFields["safeguards_classifier_threshold"]; present {
+		updatedConfig.SafeguardsClassifierThreshold = payload.ClientConfig.SafeguardsClassifierThreshold
+	}
+	if _, present := clientConfigFields["safeguards_reviewer_threshold"]; present {
+		updatedConfig.SafeguardsReviewerThreshold = payload.ClientConfig.SafeguardsReviewerThreshold
 	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement

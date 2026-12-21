@@ -114,6 +114,8 @@ type ClientConfig struct {
 	EnforceAuthOnInference                  bool                                  `json:"enforce_auth_on_inference"`                   // Require auth (VK, API key, or user token) on inference endpoints
 	DualCredentialConflictBehavior          tables.DualCredentialConflictBehavior `json:"dual_credential_conflict_behavior,omitempty"` // Behavior when both an IDP token and a VK are present on an inference request
 	SafeguardsClassifier                    *schemas.SafeguardsClassifier         `json:"safeguards_classifier,omitempty"`
+	SafeguardsClassifierThreshold           *int                                  `json:"safeguards_classifier_threshold,omitempty"`     // Stage 1 severity (1-100) at or above which a call goes to the reviewer; nil means 50
+	SafeguardsReviewerThreshold             *int                                  `json:"safeguards_reviewer_threshold,omitempty"`       // Stage 2 severity (1-100) at or above which a call is flagged; nil means 50
 	ExtraFieldsPlacement                    tables.ExtraFieldsPlacement           `json:"extra_fields_placement,omitempty"`              // Where inference responses carry extra_fields: "body" (default) or "headers"
 	EnforceGovernanceHeader                 bool                                  `json:"enforce_governance_header,omitempty"`           // Deprecated: use EnforceAuthOnInference
 	EnforceSCIMAuth                         bool                                  `json:"enforce_scim_auth,omitempty"`                   // Deprecated: use EnforceAuthOnInference
@@ -253,6 +255,8 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		writeLengthPrefixed(hash, "safeguardsClassifier:", c.SafeguardsClassifier.Classifier.QualifiedName())
 		writeLengthPrefixed(hash, "safeguardsReviewer:", c.SafeguardsClassifier.Reviewer.QualifiedName())
 	}
+	writeSafeguardThreshold(hash, "safeguardsClassifierThreshold:", c.SafeguardsClassifierThreshold)
+	writeSafeguardThreshold(hash, "safeguardsReviewerThreshold:", c.SafeguardsReviewerThreshold)
 	if c.ExtraFieldsPlacement != "" && c.ExtraFieldsPlacement != tables.ExtraFieldsPlacementBody {
 		hash.Write([]byte("extraFieldsPlacement:" + string(c.ExtraFieldsPlacement)))
 	}
@@ -3353,6 +3357,28 @@ func ValidateOAuth2BrowserBaseURL(oc *tables.OAuth2ServerConfig) error {
 		return fmt.Errorf("oauth2_server_config.browser_base_url %w", err)
 	}
 	return nil
+}
+
+// ValidateSafeguardThresholds checks the two safeguard thresholds: each, when set, is a whole
+// number from 1 to 100.
+func ValidateSafeguardThresholds(c *ClientConfig) error {
+	for _, t := range []struct {
+		name  string
+		value *int
+	}{{"safeguards_classifier_threshold", c.SafeguardsClassifierThreshold}, {"safeguards_reviewer_threshold", c.SafeguardsReviewerThreshold}} {
+		if t.value != nil && !schemas.ValidSafeguardThreshold(*t.value) {
+			return fmt.Errorf("%s must be a whole number from 1 to %d", t.name, schemas.MaxSafeguardThreshold)
+		}
+	}
+	return nil
+}
+
+// writeSafeguardThreshold hashes a safeguard threshold under prefix. An unset one writes
+// nothing, so a config with no threshold set hashes as one without the fields.
+func writeSafeguardThreshold(h hash.Hash, prefix string, threshold *int) {
+	if threshold != nil {
+		writeLengthPrefixed(h, prefix, strconv.Itoa(*threshold))
+	}
 }
 
 // writeLengthPrefixed writes prefix, then value preceded by its byte length, so

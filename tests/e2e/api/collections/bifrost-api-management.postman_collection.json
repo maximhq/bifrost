@@ -146,6 +146,10 @@
           "// connection_type is a 400 in both passes. An unresolvable target that an admin",
           "// may register still cannot be connected, which the server reports as a 500.",
           "// group_by only accepts model or model_provider.",
+          "// A threshold outside 1 to 100 is refused; the request's own test asserts the 400 and its message.",
+          "if (/^Safeguard Thresholds - .*\\(refused\\)$/.test(requestName) && code === 400) {",
+          "  pass = true;",
+          "}",
           "if (requestName === 'Get Logs Rankings (invalid group_by)' && code === 400) {",
           "  pass = true;",
           "}",
@@ -12946,6 +12950,412 @@
               "path": [
                 "api",
                 "providers"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Safeguard Thresholds",
+      "description": "The client config takes safeguards_classifier_threshold and safeguards_reviewer_threshold, each a whole number from 1 to 100, beside the classifier pair. Saved thresholds come back as saved while the pair keeps only its two models, which every released version can read; a save outside the range is refused and changes nothing; null clears a threshold back to the default of 50.",
+      "item": [
+        {
+          "name": "Safeguard Thresholds - Save Thresholds",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Both thresholds inside 1 to 100, beside a classifier pair.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier\\\": {\\\"classifier\\\": {\\\"provider\\\": \\\"{{provider}}\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}, \\\"reviewer\\\": {\\\"provider\\\": \\\"{{provider}}\\\", \\\"model\\\": \\\"gpt-4o-mini\\\"}}, \\\"safeguards_classifier_threshold\\\": 20, \\\"safeguards_reviewer_threshold\\\": 70}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('both thresholds are saved beside the pair', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier\": {\n      \"classifier\": {\n        \"provider\": \"{{provider}}\",\n        \"model\": \"gpt-4o-mini\"\n      },\n      \"reviewer\": {\n        \"provider\": \"{{provider}}\",\n        \"model\": \"gpt-4o-mini\"\n      }\n    },\n    \"safeguards_classifier_threshold\": 20,\n    \"safeguards_reviewer_threshold\": 70\n  },\n  \"framework_config\": {}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Get Config (Thresholds Round-Trip)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('both thresholds come back as saved', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.safeguards_classifier_threshold).to.equal(20);",
+                  "  pm.expect(cc.safeguards_reviewer_threshold).to.equal(70);",
+                  "});",
+                  "pm.test('the pair holds only its models, so every released version reads it', function () {",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(Object.keys(cc.safeguards_classifier).sort()).to.deep.equal(['classifier', 'reviewer']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Save Classifier Threshold 0 (refused)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// 0 is below the range.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier_threshold\\\": 0}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a threshold outside 1 to 100 is refused', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text()).to.include('safeguards_classifier_threshold must be a whole number from 1 to 100');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier_threshold\": 0\n  },\n  \"framework_config\": {}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Save Reviewer Threshold 101 (refused)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// 101 is above the range.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_reviewer_threshold\\\": 101}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a threshold outside 1 to 100 is refused', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text()).to.include('safeguards_reviewer_threshold must be a whole number from 1 to 100');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_reviewer_threshold\": 101\n  },\n  \"framework_config\": {}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Save Fractional Threshold (refused)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A threshold is a whole number.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier_threshold\\\": 20.5}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a threshold outside 1 to 100 is refused', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  // A fraction is not a whole number, so the body does not decode.",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier_threshold\": 20.5\n  },\n  \"framework_config\": {}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Get Config (Refused Saves Keep Thresholds)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a refused save leaves the stored thresholds as they were', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.safeguards_classifier_threshold).to.equal(20);",
+                  "  pm.expect(cc.safeguards_reviewer_threshold).to.equal(70);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Clear Thresholds",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// null returns each stage to the default of 50.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier_threshold\\\": null, \\\"safeguards_reviewer_threshold\\\": null}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('null clears both thresholds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier_threshold\": null,\n    \"safeguards_reviewer_threshold\": null\n  },\n  \"framework_config\": {}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Get Config (No Threshold Stored)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cleared thresholds read as unset', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.safeguards_classifier_threshold == null, 'classifier threshold ' + cc.safeguards_classifier_threshold).to.equal(true);",
+                  "  pm.expect(cc.safeguards_reviewer_threshold == null, 'reviewer threshold ' + cc.safeguards_reviewer_threshold).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Safeguard Thresholds - Clear Pair",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Leaves the instance without a classifier pair, as before the folder ran.",
+                  "pm.request.body.raw = \"{\\\"client_config\\\": {\\\"drop_excess_requests\\\": false, \\\"enable_logging\\\": true, \\\"log_retention_days\\\": 365, \\\"mcp_agent_depth\\\": 1, \\\"mcp_tool_execution_timeout\\\": 1, \\\"safeguards_classifier\\\": null}, \\\"framework_config\\\": {}}\";"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the pair is cleared', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"drop_excess_requests\": false,\n    \"enable_logging\": true,\n    \"log_retention_days\": 365,\n    \"mcp_agent_depth\": 1,\n    \"mcp_tool_execution_timeout\": 1,\n    \"safeguards_classifier\": null\n  },\n  \"framework_config\": {}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
               ]
             }
           }
