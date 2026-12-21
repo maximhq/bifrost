@@ -468,7 +468,7 @@ func (s *fakeRedisSearchServer) handleConn(t *testing.T, conn net.Conn) {
 		if inTransaction && !strings.EqualFold(command[0], "EXEC") {
 			queuedCommands++
 			_, _ = writer.WriteString("+QUEUED\r\n")
-			if err := writer.Flush(); err != nil {
+			if err := flushReplies(reader, writer); err != nil {
 				return
 			}
 			continue
@@ -530,10 +530,19 @@ func (s *fakeRedisSearchServer) handleConn(t *testing.T, conn net.Conn) {
 			_, _ = writer.WriteString("+OK\r\n")
 		}
 
-		if err := writer.Flush(); err != nil {
+		if err := flushReplies(reader, writer); err != nil {
 			return
 		}
 	}
+}
+
+// flushReplies sends the buffered replies once no received command is left
+// unanswered, so a client gets all replies to a pipeline together.
+func flushReplies(reader *bufio.Reader, writer *bufio.Writer) error {
+	if reader.Buffered() > 0 {
+		return nil
+	}
+	return writer.Flush()
 }
 
 // redisReplyError is an error reply from the Redis server, as go-redis reports it.
