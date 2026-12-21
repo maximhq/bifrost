@@ -12,14 +12,14 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// The OpenAI-compatible list keeps OpenAI's shape: Bifrost-only fields such as thinking stay off it.
+// The OpenAI-compatible list keeps OpenAI's shape: Bifrost-only fields such as reasoning.supported stay off it.
 func TestToOpenAIListModelsResponse_OmitsThinking(t *testing.T) {
 	resp := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{Data: []schemas.Model{
-		{ID: "gemini/gemini-2.5-pro", Thinking: schemas.Ptr(true)},
+		{ID: "gemini/gemini-2.5-pro", Reasoning: &schemas.ModelReasoning{Supported: schemas.Ptr(true)}},
 	}})
 	body, err := json.Marshal(resp)
 	require.NoError(t, err)
-	require.NotContains(t, string(body), "thinking")
+	require.NotContains(t, string(body), "reasoning")
 }
 
 func TestListModelsByKeyResponseShapes(t *testing.T) {
