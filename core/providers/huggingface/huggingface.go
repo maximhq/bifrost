@@ -392,6 +392,11 @@ func (provider *HuggingFaceProvider) listModelsByKey(ctx *schemas.BifrostContext
 			if firstError == nil {
 				firstError = result.err
 			}
+			// 403 and 404 mean the inference provider is not available to the key; anything else is a failed source.
+			status := result.err.StatusCode
+			if status == nil || (*status != fasthttp.StatusForbidden && *status != fasthttp.StatusNotFound) {
+				aggregatedResponse.IsPartial = true
+			}
 			continue
 		}
 

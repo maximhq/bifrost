@@ -309,6 +309,64 @@ func TestListModels_DecisionListingFailureKeepsOtherModels(t *testing.T) {
 	}
 }
 
+// TestListModels_SupplementalFailureMarksListingPartial pins that a supplemental
+// catalog that failed (as opposed to one not offered, 403 or 404) still serves the
+// rest of the list but marks it partial, so live discovery keeps the saved listing.
+func TestListModels_SupplementalFailureMarksListingPartial(t *testing.T) {
+	cases := map[string]struct {
+		embeddingStatus int
+		decisionStatus  int
+		wantPartial     bool
+	}{
+		"both served":            {http.StatusOK, http.StatusOK, false},
+		"embeddings not found":   {http.StatusNotFound, http.StatusOK, false},
+		"decisions forbidden":    {http.StatusOK, http.StatusForbidden, false},
+		"embeddings 500":         {http.StatusInternalServerError, http.StatusOK, true},
+		"decisions rate limited": {http.StatusOK, http.StatusTooManyRequests, true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/v1/embeddings/models":
+					w.WriteHeader(tc.embeddingStatus)
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/text-embedding-3-small"}]}`)
+				case r.URL.Path == "/v1/models" && r.URL.Query().Get("output_modalities") == "decisions":
+					w.WriteHeader(tc.decisionStatus)
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"typesafe/jev-1.13"}]}`)
+				case r.URL.Path == "/v1/models":
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			key := schemas.Key{ID: "k1", Models: []string{"*"}}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+				Provider:   schemas.OpenRouter,
+				KeyID:      &key.ID,
+				Unfiltered: true,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
+			}
+			if resp.IsPartial != tc.wantPartial {
+				t.Errorf("partial = %t, want %t", resp.IsPartial, tc.wantPartial)
+			}
+			found := false
+			for _, m := range resp.Data {
+				found = found || m.ID == "openrouter/openai/gpt-4o"
+			}
+			if !found {
+				t.Errorf("models = %+v, want the chat model served", resp.Data)
+			}
+		})
+	}
+}
+
 func TestListModels_UsesUserCatalogWithoutPublicSupplements(t *testing.T) {
 	var (
 		mu         sync.Mutex

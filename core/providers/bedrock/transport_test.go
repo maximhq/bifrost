@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -355,6 +356,101 @@ func newTestProviderWithServer(t *testing.T, ts *httptest.Server) *BedrockProvid
 	// AWS endpoint.
 	provider.streamingClient = &http.Client{Transport: redirect}
 	return provider
+}
+
+// mantleLookupFailure fails requests to the Mantle host as the guarded dialer reports a failed DNS lookup.
+type mantleLookupFailure struct {
+	next http.RoundTripper
+	err  error
+}
+
+func (f mantleLookupFailure) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.Contains(req.URL.Host, "mantle") {
+		return nil, fmt.Errorf("DNS lookup failed for %s: %w", req.URL.Hostname(), f.err)
+	}
+	return f.next.RoundTrip(req)
+}
+
+// TestBedrockListModelsPartialMantle preserves best-effort results without treating them as a complete discovery.
+func TestBedrockListModelsPartialMantle(t *testing.T) {
+	for _, failure := range []string{"", "unavailable", "malformed", "connection closed", "forbidden", "not found", "no such host", "no such custom host", "lookup timeout", "profiles unavailable", "profiles later page forbidden", "profiles page limit"} {
+		for _, unfiltered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("failure=%s/unfiltered=%t", failure, unfiltered), func(t *testing.T) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Path == "/foundation-models" {
+						_, _ = io.WriteString(w, `{"modelSummaries":[{"modelId":"amazon.nova-lite-v1:0"}]}`)
+						return
+					}
+					switch failure {
+					case "unavailable":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case "forbidden":
+						w.WriteHeader(http.StatusForbidden)
+					case "not found":
+						w.WriteHeader(http.StatusNotFound)
+					case "profiles unavailable":
+						if r.URL.Path == "/inference-profiles" {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+						_, _ = io.WriteString(w, `{"data":[{"id":"openai.gpt-5.4"}]}`)
+					case "profiles later page forbidden", "profiles page limit":
+						if r.URL.Path != "/inference-profiles" {
+							_, _ = io.WriteString(w, `{"data":[{"id":"openai.gpt-5.4"}]}`)
+							return
+						}
+						// A 403 after the first page is a failed listing, not a source the key cannot use.
+						if failure == "profiles later page forbidden" && r.URL.Query().Get("nextToken") != "" {
+							w.WriteHeader(http.StatusForbidden)
+							return
+						}
+						_, _ = io.WriteString(w, `{"inferenceProfileSummaries":[],"nextToken":"more"}`)
+					case "malformed":
+						_, _ = io.WriteString(w, `{`)
+					case "connection closed":
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err == nil {
+							_ = conn.Close()
+						}
+					default:
+						_, _ = io.WriteString(w, `{"data":[{"id":"openai.gpt-5.4"}]}`)
+					}
+				}))
+				t.Cleanup(upstream.Close)
+				provider := newTestProviderWithServer(t, upstream)
+				if failure == "no such host" || failure == "no such custom host" || failure == "lookup timeout" {
+					provider.client.Transport = mantleLookupFailure{next: provider.client.Transport,
+						err: &net.DNSError{Err: failure, IsNotFound: failure != "lookup timeout", IsTimeout: failure == "lookup timeout"}}
+				}
+				key := testBedrockKey()
+				key.ID, key.Models = "key", schemas.WhiteList{"*"}
+				if failure == "no such custom host" {
+					key.BedrockKeyConfig.Endpoints = &schemas.BedrockEndpoints{Mantle: schemas.NewSecretVar("mantle.internal.example")}
+				}
+				ctx := testBedrockCtx()
+				defer ctx.Cancel()
+				response, bfErr := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+					Provider: schemas.Bedrock, KeyID: &key.ID, Unfiltered: unfiltered,
+				})
+				require.Nil(t, bfErr, "foundation models must remain available to best-effort callers")
+				require.NotNil(t, response)
+				ids := make([]string, 0, len(response.Data))
+				for _, model := range response.Data {
+					ids = append(ids, model.ID)
+				}
+				want := []string{"bedrock/amazon.nova-lite-v1:0"}
+				if failure == "" || strings.HasPrefix(failure, "profiles") {
+					want = append(want, "bedrock/openai.gpt-5.4")
+				}
+				require.ElementsMatch(t, want, ids)
+				// 403, 404 and a default host with no DNS record mean the source is not available to the key, so the listing is complete.
+				wantPartial := !slices.Contains([]string{"", "forbidden", "not found", "no such host"}, failure)
+				require.Equal(t, wantPartial, response.IsPartial)
+				require.Nil(t, response.HasMore, "a discovery failure is not a pagination cursor")
+			})
+		}
+	}
 }
 
 // testBedrockKey returns a minimal Key with a bearer value so makeStreamingRequest

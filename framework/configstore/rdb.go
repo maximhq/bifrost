@@ -1373,12 +1373,18 @@ func (s *RDBConfigStore) GetProviderKeys(ctx context.Context, provider schemas.M
 }
 
 func (s *RDBConfigStore) getProviderKeyByName(ctx context.Context, txDB *gorm.DB, provider schemas.ModelProvider, keyID string) (*tables.TableKey, error) {
+	// The provider row is locked before the key row, as CreateProviderKey and DeleteProviderKey do; a
+	// locking join leaves the order to the query plan.
+	var dbProvider tables.TableProvider
+	if err := dbForUpdate(txDB.WithContext(ctx)).Where("name = ?", string(provider)).First(&dbProvider).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
 	var dbKey tables.TableKey
 	if err := dbForUpdate(txDB.WithContext(ctx)).
-		Table("config_keys").
-		Select("config_keys.*").
-		Joins("JOIN config_providers ON config_providers.id = config_keys.provider_id").
-		Where("config_providers.name = ? AND config_keys.key_id = ?", string(provider), keyID).
+		Where("provider_id = ? AND key_id = ?", dbProvider.ID, keyID).
 		First(&dbKey).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound

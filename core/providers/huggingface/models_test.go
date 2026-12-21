@@ -118,6 +118,40 @@ func TestListModelsByKey_DiscoversBasetenModels(t *testing.T) {
 	assert.Equal(t, "huggingface/baseten/zai-org/GLM-5.3-Flash", response.Data[0].ID)
 }
 
+// TestListModelsByKey_PartialWhenAnInferenceProviderFails marks a listing incomplete when an inference
+// provider's models could not be fetched, but not when the key has no access to it.
+func TestListModelsByKey_PartialWhenAnInferenceProviderFails(t *testing.T) {
+	t.Parallel()
+	for status, wantPartial := range map[int]bool{
+		http.StatusOK: false, http.StatusForbidden: false, http.StatusNotFound: false,
+		http.StatusTooManyRequests: true, http.StatusServiceUnavailable: true,
+	} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("inference_provider") == string(baseten) {
+				_, _ = w.Write([]byte(`[{"_id":"listed","modelId":"org/listed","pipeline_tag":"conversational"}]`))
+				return
+			}
+			if status != http.StatusOK && r.URL.Query().Get("inference_provider") == string(cerebras) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":"synthetic failure"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		provider := &HuggingFaceProvider{client: &fasthttp.Client{
+			Dial:      func(string) (net.Conn, error) { return net.Dial("tcp", server.Listener.Addr().String()) },
+			TLSConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // Test server certificate.
+		}}
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		response, bifrostErr := provider.listModelsByKey(ctx, schemas.Key{Value: *schemas.NewSecretVar(""), Models: schemas.WhiteList{"*"}}, &schemas.BifrostListModelsRequest{})
+		server.Close()
+		require.Nil(t, bifrostErr, "status %d", status)
+		require.Len(t, response.Data, 1, "status %d", status)
+		require.Equal(t, wantPartial, response.IsPartial, "status %d", status)
+	}
+}
+
 // Allowlist entries prefixed with the "auto" policy must not be re-prefixed
 // with an inference provider: "auto" is owned by no provider pass (the listing
 // loop iterates INFERENCE_PROVIDERS, which excludes it). To keep the entry from
