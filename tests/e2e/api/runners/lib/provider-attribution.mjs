@@ -137,8 +137,25 @@ export function providerOfItem(item, ancestors, matchProvider) {
     providerOfFolder(leafFolder, matchProvider) ||
     matchProvider(url.toLowerCase()) ||
     matchProvider(String(item.name || "").toLowerCase()) ||
-    matchProvider(stripBase64Blobs(JSON.stringify(item) + " " + ancestors.join(" ")).toLowerCase())
+    matchProvider(stripBase64Blobs(JSON.stringify(withoutAlchemyProse(item)) + " " + ancestors.join(" ")).toLowerCase())
   );
+}
+
+// withoutAlchemyProse drops the word "alchemy" from a request body that does not name an
+// alchemy/ model, so a prompt mentioning Alchemy cannot claim the row. Same identity rule as
+// filter-collection.mjs: a row is Alchemy by its model prefix, name, URL or folder, never by
+// prose in its body.
+function withoutAlchemyProse(item) {
+  const body = item.request?.body;
+  if (!body) return item;
+  const raw = typeof body.raw === "string" ? body.raw : "";
+  const namesAlchemyModel =
+    /"model"\s*:\s*"alchemy\//i.test(raw) ||
+    (Array.isArray(body.formdata) &&
+      body.formdata.some((f) => f?.key === "model" && typeof f.value === "string" && f.value.toLowerCase().startsWith("alchemy/")));
+  if (namesAlchemyModel) return item;
+  const scrubbed = JSON.parse(JSON.stringify(body).replace(/alchemy/gi, ""));
+  return { ...item, request: { ...item.request, body: scrubbed } };
 }
 
 // providerOfLogLine attributes a newman output line (the numerator side).

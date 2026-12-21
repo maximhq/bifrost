@@ -176,3 +176,26 @@ test("Alchemy rows stay with alchemy even when the model id names openai", () =>
 });
 
 console.log(`\n${passed} passed`);
+
+// Body prose is not identity: an OpenAI row whose prompt mentions Alchemy stays with openai,
+// matching filter-collection.mjs, while a body that names an alchemy/ model still counts.
+test("a prompt that mentions Alchemy does not move a row to alchemy", () => {
+  const m = makeMatchProvider((p) => ["openai", "alchemy"].includes(p));
+  const row = (model) => ({
+    name: "cross-cut chat row",
+    request: {
+      url: { raw: "{{baseUrl}}/v1/chat/completions" },
+      body: { mode: "raw", raw: JSON.stringify({ model, messages: [{ role: "user", content: "Explain Alchemy Inference" }] }) },
+    },
+  });
+  assert.strictEqual(providerOfItem(row("openai/gpt-4o-mini"), ["cross-cut"], m), "openai");
+  assert.strictEqual(providerOfItem(row("alchemy/zai-org/GLM-5.3"), ["cross-cut"], m), "alchemy");
+  const form = {
+    name: "cross-cut transcription row",
+    request: {
+      url: { raw: "{{baseUrl}}/v1/audio/transcriptions" },
+      body: { mode: "formdata", formdata: [{ key: "model", value: "alchemy/openai/whisper-large-v3-turbo" }] },
+    },
+  };
+  assert.strictEqual(providerOfItem(form, ["cross-cut"], m), "alchemy");
+});
