@@ -226,9 +226,11 @@ func TestResolveAPIVersion_NoAlias(t *testing.T) {
 // Lets one Azure credential cover deployments hosted on multiple cognitive-
 // services resources.
 func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
-	keyEndpoint := "https://primary.openai.azure.com"
-	aliasEndpoint := "https://anthropic-resource.openai.azure.com"
+	keyEndpoint := "https://primary.openai.azure.com/"
+	aliasEndpoint := "https://anthropic-resource.openai.azure.com/"
 	baseEndpoint := "https://provider.openai.azure.com"
+	wantKeyEndpoint := "https://primary.openai.azure.com"
+	wantAliasEndpoint := "https://anthropic-resource.openai.azure.com"
 	key := schemas.Key{
 		AzureKeyConfig: &schemas.AzureKeyConfig{
 			Endpoint: *schemas.NewSecretVar(keyEndpoint),
@@ -236,12 +238,12 @@ func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 	}
 
 	// No alias: falls back to key-level endpoint.
-	if got := resolveAzureEndpoint(nil, key, baseEndpoint); got != keyEndpoint {
-		t.Errorf("nil ctx: got %q, want key-level %q", got, keyEndpoint)
+	if got := resolveAzureEndpoint(nil, key, baseEndpoint); got != wantKeyEndpoint {
+		t.Errorf("nil ctx: got %q, want key-level %q", got, wantKeyEndpoint)
 	}
 	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
-	if got := resolveAzureEndpoint(ctx, key, baseEndpoint); got != keyEndpoint {
-		t.Errorf("empty ctx: got %q, want key-level %q", got, keyEndpoint)
+	if got := resolveAzureEndpoint(ctx, key, baseEndpoint); got != wantKeyEndpoint {
+		t.Errorf("empty ctx: got %q, want key-level %q", got, wantKeyEndpoint)
 	}
 
 	// With alias-level Endpoint override, alias wins.
@@ -255,8 +257,8 @@ func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 			},
 		},
 	})
-	if got := resolveAzureEndpoint(ctx, key, baseEndpoint); got != aliasEndpoint {
-		t.Errorf("alias override: got %q, want %q", got, aliasEndpoint)
+	if got := resolveAzureEndpoint(ctx, key, baseEndpoint); got != wantAliasEndpoint {
+		t.Errorf("alias override: got %q, want %q", got, wantAliasEndpoint)
 	}
 
 	// Alias with empty Endpoint value falls through to key-level — guards against
@@ -272,8 +274,8 @@ func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 			},
 		},
 	})
-	if got := resolveAzureEndpoint(ctx2, key, baseEndpoint); got != keyEndpoint {
-		t.Errorf("empty alias endpoint should fall through: got %q, want %q", got, keyEndpoint)
+	if got := resolveAzureEndpoint(ctx2, key, baseEndpoint); got != wantKeyEndpoint {
+		t.Errorf("empty alias endpoint should fall through: got %q, want %q", got, wantKeyEndpoint)
 	}
 }
 

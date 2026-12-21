@@ -2895,7 +2895,7 @@ func (provider *AzureProvider) Compaction(ctx *schemas.BifrostContext, key schem
 // Container endpoints are not per-deployment, so they use the openai/v1 prefix directly.
 // ctx carries the resolved alias so per-alias Endpoint overrides are honored.
 func (provider *AzureProvider) buildContainerURL(ctx *schemas.BifrostContext, key schemas.Key, path string) string {
-	endpoint := strings.TrimRight(resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL), "/")
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	return fmt.Sprintf("%s/openai/v1%s", endpoint, path)
 }
 
