@@ -27,6 +27,10 @@ AnthropicModel:
       default: model
     display_name:
       type: string
+      description: Human-readable name. A catalog display_name attribute wins over the provider name.
+    description:
+      type: string
+      description: Short description from the catalog description attribute or the provider. Omitted when empty.
     created_at:
       type: string
       format: date-time

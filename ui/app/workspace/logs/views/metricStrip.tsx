@@ -1,3 +1,4 @@
+import { timezoneShortName } from "@/lib/utils/bucketTime";
 import { formatFullTimestamp, formatTimestamp } from "@/app/workspace/dashboard/utils/chartUtils";
 import { MetricSegment, MetricStripCard, MetricTooltipBody, MetricTooltipRow, MetricTrailing, MetricUnit } from "@/components/metricStrip";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -6,8 +7,11 @@ import { cn } from "@/lib/utils";
 import { COMPACT_NUMBER_FORMAT, formatCurrencyNumber } from "@/lib/utils/numbers";
 import NumberFlow from "@number-flow/react";
 import { useMemo, useState } from "react";
-import { Line, LineChart, XAxis, YAxis } from "recharts";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+import i18n, { getLocale } from "@/lib/i18n";
 import {
+	buildSparkGeometry,
 	buildSparkPoints,
 	type ChangeTone,
 	formatMs,
@@ -15,7 +19,8 @@ import {
 	formatPointDelta,
 	metricsState,
 	type SeriesPoint,
-	SPARK_INSET,
+	SPARK_HEIGHT,
+	SPARK_WIDTH,
 	sparkIndexAt,
 	type SparkPoint,
 	tokenSplit,
@@ -26,13 +31,15 @@ import {
 // Tones come from the chart color system in globals.css: the semantic palette
 // for status and the teal token ramp for the split bar, so the strip matches
 // the dashboard charts in both themes.
-const positive = "text-chart-success-ink";
-const negative = "text-chart-error-ink";
-const warning = "text-chart-warning-ink";
+// They are exported so the relay strip (relay-logs/views/relayMetricStrip.tsx)
+// draws its tiles in the same palette rather than keeping a copy of it.
+export const positive = "text-chart-success-ink";
+export const negative = "text-chart-error-ink";
+export const warning = "text-chart-warning-ink";
 // The neutrals come from the theme tokens rather than the mock's own greys: the
 // strip sits inside a `bg-card` panel, and a hard-coded warm near-black surface
 // read as a foreign block against the app's cooler card colour in dark mode.
-const muted = "text-muted-foreground";
+export const muted = "text-muted-foreground";
 const track = "bg-muted";
 const fill = "bg-chart-success";
 const tokensIn = "bg-chart-token-input";
@@ -40,16 +47,7 @@ const tokensOut = "bg-chart-token-output";
 
 // The palette stays here rather than in metricStrip.utils so the formatters hold
 // no Tailwind classes and can be tested on their own.
-const toneClass: Record<ChangeTone, string> = { positive, negative, muted };
-
-// The sparkline is decorative shape, not a readable chart: it answers "which way
-// is this going" beside a number that already gives the magnitude. Fixed 56x16 to
-// match the design and to stay legible inside a 200px-wide segment.
-const sparkWidth = 56;
-const sparkHeight = 16;
-// Keeps the stroke and the active dot off the edges of the 16px box. The side
-// inset is shared with the hover maths so the two cannot drift apart.
-const sparkMargin = { top: 3, right: SPARK_INSET, bottom: 3, left: SPARK_INSET };
+export const toneClass: Record<ChangeTone, string> = { positive, negative, muted };
 
 /**
  * Labels the span a point covers. One bucket reads as a moment; an averaged
@@ -60,7 +58,8 @@ function formatSpan(point: SparkPoint, bucketSizeSeconds?: number): string {
 	// Daily buckets carry no meaningful time of day, so they drop it.
 	const daily = (bucketSizeSeconds ?? 0) >= 86400;
 	const at = (timestamp: string) => (daily ? formatTimestamp(timestamp, bucketSizeSeconds ?? 0) : formatFullTimestamp(timestamp));
-	return point.buckets === 1 ? at(point.timestamp) : `${at(point.timestamp)} - ${at(point.endTimestamp)}`;
+	const span = point.buckets === 1 ? at(point.timestamp) : `${at(point.timestamp)} - ${at(point.endTimestamp)}`;
+	return `${span} (${timezoneShortName(new Date(point.timestamp))})`;
 }
 
 /**
@@ -89,37 +88,21 @@ interface SparklineProps {
 	rows: (point: SparkPoint, index: number) => React.ReactNode;
 }
 
-/** Props recharts passes to a custom dot renderer, narrowed to what is used. */
-interface SparkDotProps {
-	cx?: number;
-	cy?: number;
-	index?: number;
-}
-
 /**
- * A recharts line at sparkline scale. Recharts owns the scales and the path, but
- * not the hover: its hit-testing never activates on a chart this short (the
- * tooltip position updates while `active` stays false), so the hovered point is
- * resolved from the pointer's own offset instead. That also keeps the readout out
- * of recharts' tooltip, which renders inside the chart wrapper and would be
- * clipped by the strip's rounded overflow-hidden surface - the app's Radix
- * tooltip portals out of the card instead.
+ * Plain SVG polyline at sparkline scale (56x16). Hover state is resolved from
+ * the pointer's offset (`sparkIndexAt`) and shown via the app's portaled Radix
+ * tooltip so the readout is never clipped by the strip's rounded overflow-hidden
+ * surface.
  */
-function Sparkline({ points, className, bucketSizeSeconds, rows }: SparklineProps) {
+export function Sparkline({ points, className, bucketSizeSeconds, rows }: SparklineProps) {
 	const [active, setActive] = useState<number | null>(null);
 
-	// A flat series has no range to scale against. Widening the domain by one
-	// draws it down the middle instead of pinning every point to the top edge.
-	const domain = useMemo<[number, number]>(() => {
-		const values = points.map((point) => point.value);
-		const min = Math.min(...values);
-		const max = Math.max(...values);
-		return min === max ? [min - 1, max + 1] : [min, max];
-	}, [points]);
+	const geometry = useMemo(() => buildSparkGeometry(points.map((point) => point.value)), [points]);
 
 	if (points.length < 2) return <div className="h-4 w-14 shrink-0" />;
 
 	const point = active !== null ? points[active] : undefined;
+	const activeCoord = active !== null ? geometry.coords[active] : undefined;
 
 	// Entering counts as much as moving: a pointer that comes to rest on the line
 	// without moving again would otherwise never resolve a point.
@@ -137,20 +120,17 @@ function Sparkline({ points, className, bucketSizeSeconds, rows }: SparklineProp
 					onMouseMove={trackPointer}
 					onMouseLeave={() => setActive(null)}
 				>
-					<LineChart width={sparkWidth} height={sparkHeight} data={points} margin={sparkMargin}>
-						<XAxis dataKey="timestamp" hide />
-						<YAxis hide domain={domain} />
-						<Line
-							dataKey="value"
+					<svg width={SPARK_WIDTH} height={SPARK_HEIGHT} viewBox={`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`} aria-hidden="true">
+						<polyline
+							points={geometry.polylinePoints}
+							fill="none"
 							stroke="currentColor"
 							strokeWidth={1.5}
 							strokeLinejoin="round"
-							isAnimationActive={false}
-							// The dot marks the hovered point. Every other point renders a
-							// zero-radius circle so recharts keeps its keyed children stable.
-							dot={({ cx, cy, index }: SparkDotProps) => <circle cx={cx} cy={cy} r={index === active ? 2 : 0} fill="currentColor" />}
+							strokeLinecap="round"
 						/>
-					</LineChart>
+						{activeCoord && <circle cx={activeCoord.x} cy={activeCoord.y} r={2} fill="currentColor" />}
+					</svg>
 				</div>
 			</TooltipTrigger>
 			<TooltipContent side="top" className="px-2.5 py-2 text-xs">
@@ -161,12 +141,16 @@ function Sparkline({ points, className, bucketSizeSeconds, rows }: SparklineProp
 }
 
 /** Marks a value the sparkline averaged, so it is not read as an exact total. */
-function averaged(point: SparkPoint, text: string): string {
-	return point.buckets > 1 ? `avg ${text}` : text;
+export function averaged(
+	point: SparkPoint,
+	text: string,
+	translate: TFunction<"observability"> = i18n.getFixedT(null, "observability"),
+): string {
+	return point.buckets > 1 ? translate("logs.stats.averaged", { value: text }) : text;
 }
 
 /** A single-value meter, used for the two success rates. */
-function RatioBar({ percent, tooltip }: { percent: number; tooltip: React.ReactNode }) {
+export function RatioBar({ percent, tooltip }: { percent: number; tooltip: React.ReactNode }) {
 	return (
 		<ShapeTooltip content={tooltip}>
 			<div className={cn("h-[5px] w-14 overflow-hidden rounded-[3px]", track)}>
@@ -200,7 +184,7 @@ function StackedBar({ first, second, tooltip }: { first: number; second: number;
  * the total are what the segment already shows, so the breakdown can never
  * contradict the number above it the way a separately queried count could.
  */
-function splitByRate(total: number, rate: number): { passed: number; failed: number } {
+export function splitByRate(total: number, rate: number): { passed: number; failed: number } {
 	const passed = Math.round((total * rate) / 100);
 	return { passed, failed: Math.max(0, total - passed) };
 }
@@ -211,7 +195,77 @@ function splitByRate(total: number, rate: number): { passed: number; failed: num
 const FOOTER_NUMBER_FORMAT = { ...COMPACT_NUMBER_FORMAT, maximumFractionDigits: 1 } as const;
 
 /** Exact figures for the readouts, where the strip itself shows compact ones. */
-const formatCount = (n: number) => Math.round(n).toLocaleString();
+export const formatCount = (n: number) => Math.round(n).toLocaleString(getLocale());
+
+interface LatencyMetricSegmentProps {
+	state: ReturnType<typeof metricsState>;
+	averageLatency?: number;
+	latencyHistogram?: LatencyHistogramResponse;
+	testId?: string;
+	trailingTestId?: string;
+}
+
+/**
+ * The Avg Latency tile: the window's average, a sparkline of the per-bucket average with the
+ * bucket p95 on hover, and an approximate window p95. Shared by the LLM and relay strips, which
+ * both read a /histogram/latency response.
+ */
+export function LatencyMetricSegment({
+	state,
+	averageLatency,
+	latencyHistogram,
+	testId,
+	trailingTestId = "logs-metric-trailing",
+}: LatencyMetricSegmentProps) {
+	const { t } = useTranslation("observability");
+	const latencyPoints = useMemo(
+		() => buildSparkPoints((latencyHistogram?.buckets ?? []).map<SeriesPoint>((b) => ({ timestamp: b.timestamp, value: b.avg_latency }))),
+		[latencyHistogram],
+	);
+	const latencyP95Points = useMemo(
+		() => buildSparkPoints((latencyHistogram?.buckets ?? []).map<SeriesPoint>((b) => ({ timestamp: b.timestamp, value: b.p95_latency }))),
+		[latencyHistogram],
+	);
+	// A request-weighted mean of the per-bucket p95s, not a true whole-window
+	// percentile - see weightedP95 for why, and note the "~" it is rendered with.
+	const p95 = useMemo(() => weightedP95(latencyHistogram?.buckets ?? []), [latencyHistogram]);
+	return (
+		<MetricSegment
+			state={state}
+			title={t("logs.stats.avgLatency")}
+			testId={testId}
+			footer={
+				<>
+					<Sparkline
+						points={latencyPoints}
+						bucketSizeSeconds={latencyHistogram?.bucket_size_seconds}
+						className={warning}
+						rows={(point, index) => (
+							<>
+								<MetricTooltipRow name={t("logs.stats.tooltipAverage")}>{averaged(point, formatMs(point.value), t)}</MetricTooltipRow>
+								{latencyP95Points[index] && (
+									<MetricTooltipRow name={t("logs.stats.p95")}>
+										{averaged(point, formatMs(latencyP95Points[index].value), t)}
+									</MetricTooltipRow>
+								)}
+							</>
+						)}
+					/>
+					{/* "~" because this is a weighted mean of bucket p95s, not the
+					    window's own 95th percentile. */}
+					{p95 > 0 && (
+						<MetricTrailing testId={trailingTestId} className={warning}>
+							p95 ~{formatMs(p95)}
+						</MetricTrailing>
+					)}
+				</>
+			}
+		>
+			<NumberFlow value={Math.round(averageLatency ?? 0)} />
+			<MetricUnit>ms</MetricUnit>
+		</MetricSegment>
+	);
+}
 
 interface MetricStripProps {
 	stats?: LogStatsResponse;
@@ -233,6 +287,7 @@ interface MetricStripProps {
  * receives, so the interactivity costs no extra request.
  */
 export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHistogram, loading, error }: MetricStripProps) {
+	const { t } = useTranslation("observability");
 	// Every readout below falls back to 0 when stats is undefined, so without this
 	// a failed request renders as a genuinely empty window.
 	const state = metricsState(stats, loading ?? false, error);
@@ -249,22 +304,10 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 			),
 		[requestHistogram],
 	);
-	const latencyPoints = useMemo(
-		() => buildSparkPoints((latencyHistogram?.buckets ?? []).map<SeriesPoint>((b) => ({ timestamp: b.timestamp, value: b.avg_latency }))),
-		[latencyHistogram],
-	);
-	const latencyP95Points = useMemo(
-		() => buildSparkPoints((latencyHistogram?.buckets ?? []).map<SeriesPoint>((b) => ({ timestamp: b.timestamp, value: b.p95_latency }))),
-		[latencyHistogram],
-	);
 	const costPoints = useMemo(
 		() => buildSparkPoints((costHistogram?.buckets ?? []).map<SeriesPoint>((b) => ({ timestamp: b.timestamp, value: b.total_cost }))),
 		[costHistogram],
 	);
-
-	// A request-weighted mean of the per-bucket p95s, not a true whole-window
-	// percentile - see weightedP95 for why, and note the "~" it is rendered with.
-	const p95 = useMemo(() => weightedP95(latencyHistogram?.buckets ?? []), [latencyHistogram]);
 
 	const previous = stats?.has_previous_period ? stats.previous : undefined;
 	const totalRequests = stats?.total_requests ?? 0;
@@ -304,7 +347,7 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 			>
 				<MetricSegment
 					state={state}
-					title="Total Requests"
+					title={t("logs.stats.totalRequests")}
 					footer={
 						<>
 							<Sparkline
@@ -313,10 +356,10 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 								className={toneClass[requestsSignal.tone]}
 								rows={(point, index) => (
 									<>
-										<MetricTooltipRow name="Requests">{averaged(point, formatCount(point.value))}</MetricTooltipRow>
+										<MetricTooltipRow name={t("logs.stats.requests")}>{averaged(point, formatCount(point.value), t)}</MetricTooltipRow>
 										{errorPoints[index] && errorPoints[index].value > 0 && (
-											<MetricTooltipRow name="Failed" className={negative}>
-												{averaged(point, formatCount(errorPoints[index].value))}
+											<MetricTooltipRow name={t("logs.stats.failed")} className={negative}>
+												{averaged(point, formatCount(errorPoints[index].value), t)}
 											</MetricTooltipRow>
 										)}
 									</>
@@ -324,7 +367,13 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 							/>
 							{requestsSignal.text && (
 								<MetricTrailing testId="logs-metric-trailing" className={toneClass[requestsSignal.tone]}>
-									{requestsSignal.text}
+									{requestsSignal.text === "↗ rising"
+										? t("logs.stats.rising")
+										: requestsSignal.text === "↘ falling"
+											? t("logs.stats.falling")
+											: requestsSignal.text === "→ steady"
+												? t("logs.stats.steady")
+												: requestsSignal.text}
 								</MetricTrailing>
 							)}
 						</>
@@ -335,21 +384,23 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 
 				<MetricSegment
 					state={state}
-					title="Success Rate"
+					title={t("logs.stats.successRate")}
 					footer={
 						<>
 							<RatioBar
 								percent={successRate}
 								tooltip={
-									<MetricTooltipBody heading="Of all requests in this window">
-										<MetricTooltipRow name="Succeeded" className={positive}>
+									<MetricTooltipBody heading={t("logs.stats.ofAllRequests")}>
+										<MetricTooltipRow name={t("logs.stats.succeeded")} className={positive}>
 											{formatCount(success.passed)}
 										</MetricTooltipRow>
-										<MetricTooltipRow name="Failed" className={negative}>
+										<MetricTooltipRow name={t("logs.stats.failed")} className={negative}>
 											{formatCount(success.failed)}
 										</MetricTooltipRow>
-										<MetricTooltipRow name="Total">{formatCount(totalRequests)}</MetricTooltipRow>
-										{previous && <MetricTooltipRow name="Previous period">{`${previous.success_rate.toFixed(2)}%`}</MetricTooltipRow>}
+										<MetricTooltipRow name={t("logs.stats.tooltipTotal")}>{formatCount(totalRequests)}</MetricTooltipRow>
+										{previous && (
+											<MetricTooltipRow name={t("logs.stats.previousPeriod")}>{`${previous.success_rate.toFixed(2)}%`}</MetricTooltipRow>
+										)}
 									</MetricTooltipBody>
 								}
 							/>
@@ -367,22 +418,24 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 
 				<MetricSegment
 					state={state}
-					title="User Success"
+					title={t("logs.stats.userSuccessRate")}
 					footer={
 						<>
 							<RatioBar
 								percent={userSuccessRate}
 								tooltip={
-									<MetricTooltipBody heading="Of user-facing requests only">
-										<MetricTooltipRow name="Succeeded" className={positive}>
+									<MetricTooltipBody heading={t("logs.stats.ofUserFacing")}>
+										<MetricTooltipRow name={t("logs.stats.succeeded")} className={positive}>
 											{formatCount(userSuccess.passed)}
 										</MetricTooltipRow>
-										<MetricTooltipRow name="Failed" className={negative}>
+										<MetricTooltipRow name={t("logs.stats.failed")} className={negative}>
 											{formatCount(userSuccess.failed)}
 										</MetricTooltipRow>
-										<MetricTooltipRow name="Total">{formatCount(userRequests)}</MetricTooltipRow>
+										<MetricTooltipRow name={t("logs.stats.tooltipTotal")}>{formatCount(userRequests)}</MetricTooltipRow>
 										{previous && (
-											<MetricTooltipRow name="Previous period">{`${previous.user_facing_success_rate.toFixed(2)}%`}</MetricTooltipRow>
+											<MetricTooltipRow
+												name={t("logs.stats.previousPeriod")}
+											>{`${previous.user_facing_success_rate.toFixed(2)}%`}</MetricTooltipRow>
 										)}
 									</MetricTooltipBody>
 								}
@@ -399,55 +452,25 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 					<MetricUnit>%</MetricUnit>
 				</MetricSegment>
 
-				<MetricSegment
-					state={state}
-					title="Avg Latency"
-					footer={
-						<>
-							<Sparkline
-								points={latencyPoints}
-								bucketSizeSeconds={latencyHistogram?.bucket_size_seconds}
-								className={warning}
-								rows={(point, index) => (
-									<>
-										<MetricTooltipRow name="Average">{averaged(point, formatMs(point.value))}</MetricTooltipRow>
-										{latencyP95Points[index] && (
-											<MetricTooltipRow name="p95">{averaged(point, formatMs(latencyP95Points[index].value))}</MetricTooltipRow>
-										)}
-									</>
-								)}
-							/>
-							{/* "~" because this is a weighted mean of bucket p95s, not the
-							    window's own 95th percentile. */}
-							{p95 > 0 && (
-								<MetricTrailing testId="logs-metric-trailing" className={warning}>
-									p95 ~{formatMs(p95)}
-								</MetricTrailing>
-							)}
-						</>
-					}
-				>
-					<NumberFlow value={Math.round(stats?.average_latency ?? 0)} />
-					<MetricUnit>ms</MetricUnit>
-				</MetricSegment>
+				<LatencyMetricSegment state={state} averageLatency={stats?.average_latency} latencyHistogram={latencyHistogram} />
 
 				<MetricSegment
 					state={state}
-					title="Total Tokens"
+					title={t("logs.stats.totalTokens")}
 					footer={
 						<>
 							<StackedBar
 								first={promptTokens}
 								second={completionTokens}
 								tooltip={
-									<MetricTooltipBody heading="Token split">
-										<MetricTooltipRow name="Input" className="text-chart-token-input">
+									<MetricTooltipBody heading={t("logs.stats.tokenSplit")}>
+										<MetricTooltipRow name={t("logs.stats.input")} className="text-chart-token-input">
 											{`${formatCount(promptTokens)}${tokenTotal > 0 ? ` (${((promptTokens / tokenTotal) * 100).toFixed(1)}%)` : ""}`}
 										</MetricTooltipRow>
-										<MetricTooltipRow name="Output" className="text-chart-token-output">
+										<MetricTooltipRow name={t("logs.stats.output")} className="text-chart-token-output">
 											{`${formatCount(completionTokens)}${tokenTotal > 0 ? ` (${((completionTokens / tokenTotal) * 100).toFixed(1)}%)` : ""}`}
 										</MetricTooltipRow>
-										<MetricTooltipRow name="Total">{formatCount(stats?.total_tokens ?? 0)}</MetricTooltipRow>
+										<MetricTooltipRow name={t("logs.stats.tooltipTotal")}>{formatCount(stats?.total_tokens ?? 0)}</MetricTooltipRow>
 									</MetricTooltipBody>
 								}
 							/>
@@ -466,14 +489,18 @@ export function MetricStrip({ stats, requestHistogram, latencyHistogram, costHis
 
 				<MetricSegment
 					state={state}
-					title="Total Cost"
+					title={t("logs.stats.totalCost")}
 					footer={
 						<>
 							<Sparkline
 								points={costPoints}
 								bucketSizeSeconds={costHistogram?.bucket_size_seconds}
 								className={costChange ? toneClass[costChange.tone] : muted}
-								rows={(point) => <MetricTooltipRow name="Cost">{averaged(point, formatCurrencyNumber(point.value))}</MetricTooltipRow>}
+								rows={(point) => (
+									<MetricTooltipRow name={t("logs.stats.tooltipCost")}>
+										{averaged(point, formatCurrencyNumber(point.value), t)}
+									</MetricTooltipRow>
+								)}
 							/>
 							{costChange?.text ? (
 								<MetricTrailing testId="logs-metric-trailing" className={toneClass[costChange.tone]}>

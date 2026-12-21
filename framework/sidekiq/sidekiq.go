@@ -3,6 +3,7 @@ package sidekiq
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,8 @@ type Store interface {
 	FinalizeCancelledSidekiqJob(ctx context.Context, id, runnerID, metadata string) error
 	// ListClaimableSidekiqJobs returns pending jobs and running jobs whose heartbeat is older than staleBefore.
 	ListClaimableSidekiqJobs(ctx context.Context, staleBefore time.Time) ([]tables.TableSidekiqJob, error)
+	// DeleteTerminalSidekiqJobs deletes up to limit finished jobs of kind last updated before the cutoff.
+	DeleteTerminalSidekiqJobs(ctx context.Context, kind string, before time.Time, limit int) (int64, error)
 }
 
 // ProgressFunc persists a checkpoint and bumps the heartbeat. Handlers call it after each unit of work.
@@ -60,6 +63,12 @@ const (
 	StaleAfter        = 15 * time.Minute
 	// MaxAttempts caps re-claims before a job is permanently failed, preventing poison-job loops.
 	MaxAttempts = 5
+	// RetentionSweepInterval is how often the dispatcher deletes finished jobs
+	// past their kind's retention.
+	RetentionSweepInterval = time.Hour
+	// retentionDeleteBatch bounds each retention delete so a large backlog never
+	// holds one long lock on the job table.
+	retentionDeleteBatch = 1000
 )
 
 // Runner owns the handler registry and job goroutine lifecycle.
@@ -69,7 +78,13 @@ type Runner struct {
 	handlers map[string]HandlerFunc
 	// summarizers holds the optional per-kind progress extractors, guarded by mu.
 	summarizers map[string]SummarizeFunc
-	mu          sync.RWMutex
+	quiet       map[string]struct{} // kinds whose completed jobs are left out of listings, guarded by mu
+	// retention maps a kind to how long its finished jobs are kept, guarded by mu.
+	retention map[string]time.Duration
+	// lastSweep is when the dispatcher last ran the retention sweep; only its goroutine touches it.
+	lastSweep time.Time
+	sweeping  atomic.Bool // set while a retention sweep goroutine runs
+	mu        sync.RWMutex
 
 	// runnerID fences job mutations to the node that claimed the job.
 	// Empty string disables the stale window so crashed jobs are immediately re-claimable.
@@ -88,6 +103,10 @@ type Runner struct {
 	// Entries exist only between claim and handler return.
 	jobCancelsMu sync.Mutex
 	jobCancels   map[string]context.CancelFunc
+
+	// hold, when it reports true, keeps this node from claiming jobs: they stay pending and the next
+	// dispatch tick tries again. Set once before any job is enqueued or the dispatcher starts.
+	hold func() bool
 
 	baseCtx context.Context
 	cancel  context.CancelFunc
@@ -108,6 +127,8 @@ func New(store Store, logger schemas.Logger, maxConcurrent int, runnerID string)
 		logger:            logger,
 		handlers:          make(map[string]HandlerFunc),
 		summarizers:       make(map[string]SummarizeFunc),
+		quiet:             make(map[string]struct{}),
+		retention:         make(map[string]time.Duration),
 		runnerID:          runnerID,
 		heartbeatInterval: HeartbeatInterval,
 		inflight:          make(map[string]struct{}),
@@ -124,6 +145,13 @@ func New(store Store, logger schemas.Logger, maxConcurrent int, runnerID string)
 	return r
 }
 
+// SetHold makes the runner leave jobs pending while held reports true. A job that already runs is not
+// stopped. Call before any Enqueue or EnqueuePartitioned call and before StartDispatcher, since
+// neither the write here nor the read in execute takes a lock.
+func (r *Runner) SetHold(held func() bool) {
+	r.hold = held
+}
+
 // Register binds a handler to a job kind. Call before enqueuing.
 func (r *Runner) Register(kind string, fn HandlerFunc) {
 	r.mu.Lock()
@@ -137,6 +165,107 @@ func (r *Runner) RegisterSummarizer(kind string, fn SummarizeFunc) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.summarizers[kind] = fn
+}
+
+// RegisterQuietOnSuccess marks a kind as routine: a job of it that completed is
+// left out of job listings, while one waiting, running, failed or cancelled is
+// still shown. For work queued on a timer, which would otherwise fill a
+// listing with runs nobody has to act on.
+func (r *Runner) RegisterQuietOnSuccess(kind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.quiet[kind] = struct{}{}
+}
+
+// RegisterRetention keeps finished (completed, failed or cancelled) jobs of a
+// kind for keep, after which the dispatcher deletes them. For work queued on
+// a timer, whose rows would otherwise grow without bound. Kinds without a
+// retention keep their jobs forever; keep <= 0 removes a registered one.
+func (r *Runner) RegisterRetention(kind string, keep time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if keep <= 0 {
+		delete(r.retention, kind)
+		return
+	}
+	r.retention[kind] = keep
+}
+
+// sweepRetentionIfDue starts SweepRetention in its own goroutine at most once
+// per RetentionSweepInterval, so a large backlog never delays the next
+// dispatcher scan. A sweep still running skips the start, and the next tick
+// retries. It returns a channel closed when the started sweep ends, or nil if
+// none started. Only the dispatcher goroutine calls it.
+func (r *Runner) sweepRetentionIfDue(ctx context.Context, now time.Time) <-chan struct{} {
+	if !r.lastSweep.IsZero() && now.Sub(r.lastSweep) < RetentionSweepInterval {
+		return nil
+	}
+	if !r.sweeping.CompareAndSwap(false, true) {
+		return nil
+	}
+	r.lastSweep = now
+	done := make(chan struct{})
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer close(done)
+		defer r.sweeping.Store(false)
+		r.SweepRetention(ctx, now)
+	}()
+	return done
+}
+
+// SweepRetention deletes, for every kind with a retention, the finished jobs
+// last updated more than its retention before now, in bounded batches.
+// Deleting is idempotent, so every node may sweep without coordination.
+// Errors are logged and the kind is retried on the next sweep.
+func (r *Runner) SweepRetention(ctx context.Context, now time.Time) {
+	r.mu.RLock()
+	kinds := make(map[string]time.Duration, len(r.retention))
+	for kind, keep := range r.retention {
+		kinds[kind] = keep
+	}
+	r.mu.RUnlock()
+	for kind, keep := range kinds {
+		before := now.Add(-keep)
+		var total int64
+		for ctx.Err() == nil {
+			n, err := r.store.DeleteTerminalSidekiqJobs(ctx, kind, before, retentionDeleteBatch)
+			if err != nil {
+				r.logger.Warn("sidekiq: retention sweep for kind %s failed: %v", kind, err)
+				break
+			}
+			total += n
+			if n < retentionDeleteBatch {
+				break
+			}
+		}
+		if total > 0 {
+			r.logger.Debug("sidekiq: deleted %d finished %s jobs older than %s", total, kind, keep)
+		}
+	}
+}
+
+// Retention returns how long finished jobs of kind are kept and whether the
+// kind has a retention registered with RegisterRetention.
+func (r *Runner) Retention(kind string) (time.Duration, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	keep, ok := r.retention[kind]
+	return keep, ok
+}
+
+// QuietOnSuccessKinds returns the kinds registered with RegisterQuietOnSuccess,
+// sorted.
+func (r *Runner) QuietOnSuccessKinds() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	kinds := make([]string, 0, len(r.quiet))
+	for kind := range r.quiet {
+		kinds = append(kinds, kind)
+	}
+	sort.Strings(kinds)
+	return kinds
 }
 
 // Summarize returns the progress of a job of the given kind and whether the kind has a summarizer.
@@ -291,6 +420,10 @@ func (r *Runner) execute(job tables.TableSidekiqJob) {
 	fn, ok := r.handlerFor(job.Kind)
 	if !ok {
 		r.logger.Warn("sidekiq: no handler for kind %s, skipping job %s", job.Kind, job.ID)
+		return
+	}
+
+	if r.hold != nil && r.hold() {
 		return
 	}
 
@@ -451,11 +584,15 @@ func (r *Runner) StartDispatcher(interval, staleAfter time.Duration) (stop func(
 	r.staleAfter.Store(int64(staleAfter))
 	ticker := time.NewTicker(interval)
 	done := make(chan struct{})
+	// sweepCtx ends an in-flight retention sweep when the dispatcher stops or the runner shuts down.
+	sweepCtx, cancelSweep := context.WithCancel(r.baseCtx)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		defer ticker.Stop()
+		defer cancelSweep()
 		r.dispatchOnce()
+		r.sweepRetentionIfDue(sweepCtx, time.Now())
 		for {
 			select {
 			case <-done:
@@ -464,6 +601,7 @@ func (r *Runner) StartDispatcher(interval, staleAfter time.Duration) (stop func(
 				return
 			case <-ticker.C:
 				r.dispatchOnce()
+				r.sweepRetentionIfDue(sweepCtx, time.Now())
 			}
 		}
 	}()

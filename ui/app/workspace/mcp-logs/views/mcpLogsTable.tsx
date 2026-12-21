@@ -7,14 +7,77 @@ import {
 	useHeaderCellRefs,
 	usePinOffsets,
 } from "@/components/table";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import type { MCPToolLogEntry, Pagination } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
-import type { ColumnOrderState, ColumnPinningState, VisibilityState } from "@tanstack/react-table";
+import type { ColumnOrderState, ColumnPinningState, Row, VisibilityState } from "@tanstack/react-table";
 import { ColumnDef, flexRender, getCoreRowModel, SortingState, useReactTable } from "@tanstack/react-table";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { getLocale } from "@/lib/i18n";
+
+interface MCPLogsTableRowProps {
+	row: Row<MCPToolLogEntry>;
+	log: MCPToolLogEntry;
+	columns: ColumnDef<MCPToolLogEntry>[];
+	columnOrder: ColumnOrderState;
+	columnVisibility: VisibilityState;
+	columnPinning: ColumnPinningState;
+	pinOffsets: Map<string, number>;
+	lastLeftPinId: string | undefined;
+	firstRightPinId: string | undefined;
+	onCellClick: (log: MCPToolLogEntry, columnId: string) => void;
+}
+
+function areMCPLogsRowPropsEqual(prev: MCPLogsTableRowProps, next: MCPLogsTableRowProps): boolean {
+	return (
+		prev.log === next.log &&
+		prev.columns === next.columns &&
+		prev.columnOrder === next.columnOrder &&
+		prev.columnVisibility === next.columnVisibility &&
+		prev.columnPinning === next.columnPinning &&
+		prev.pinOffsets === next.pinOffsets &&
+		prev.lastLeftPinId === next.lastLeftPinId &&
+		prev.firstRightPinId === next.firstRightPinId &&
+		prev.onCellClick === next.onCellClick
+	);
+}
+
+const MCPLogsTableRow = memo(function MCPLogsTableRow({
+	row,
+	log,
+	pinOffsets,
+	lastLeftPinId,
+	firstRightPinId,
+	onCellClick,
+}: MCPLogsTableRowProps) {
+	return (
+		<TableRow className="hover:bg-muted/50 group/table-row h-12 cursor-pointer">
+			{row.getVisibleCells().map((cell) => {
+				const pinned = cell.column.getIsPinned();
+				const size = cell.column.getSize();
+				return (
+					<TableCell
+						onClick={() => onCellClick(log, cell.column.id)}
+						key={cell.id}
+						style={{ width: size, minWidth: size, maxWidth: size, ...buildPinStyle(cell.column, pinOffsets) }}
+						className={cn(
+							!pinned && "overflow-hidden",
+							pinned && "bg-card",
+							cell.column.id === lastLeftPinId && PIN_SHADOW_LEFT,
+							cell.column.id === firstRightPinId && PIN_SHADOW_RIGHT,
+							"group-hover/table-row:bg-[#f7f7f7] dark:group-hover/table-row:bg-[#232327]",
+						)}
+					>
+						{flexRender(cell.column.columnDef.cell, cell.getContext())}
+					</TableCell>
+				);
+			})}
+		</TableRow>
+	);
+}, areMCPLogsRowPropsEqual);
 
 interface DataTableProps {
 	columns: ColumnDef<MCPToolLogEntry>[];
@@ -54,6 +117,7 @@ export function MCPLogsDataTable({
 	onTogglePin,
 	onReorderColumns,
 }: DataTableProps) {
+	const { t } = useTranslation("observability");
 	const [sorting, setSorting] = useState<SortingState>([{ id: pagination.sort_by, desc: pagination.order === "desc" }]);
 
 	const fixedColumnIds = useMemo(() => new Set<string>(["actions"]), []);
@@ -93,9 +157,17 @@ export function MCPLogsDataTable({
 		}
 	};
 
+	const onRowClickRef = useRef(onRowClick);
+	onRowClickRef.current = onRowClick;
+
+	const handleCellClick = useCallback((log: MCPToolLogEntry, columnId: string) => {
+		onRowClickRef.current?.(log, columnId);
+	}, []);
+
 	const table = useReactTable({
 		data,
 		columns,
+		getRowId: (row) => row.id,
 		getCoreRowModel: getCoreRowModel(),
 		manualPagination: true,
 		manualSorting: true,
@@ -165,46 +237,39 @@ export function MCPLogsDataTable({
 										{polling ? (
 											<>
 												<RefreshCw className="h-4 w-4 animate-spin" />
-												Waiting for new MCP logs...
+												{t("mcpLogs.waitingForNew")}
 											</>
 										) : (
 											<Button variant="ghost" size="sm" onClick={onRefresh} disabled={loading} data-testid="mcp-logs-table-refresh-btn">
 												<RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-												Refresh
+												{t("labels.refresh")}
 											</Button>
 										)}
 									</div>
 								</TableCell>
 							</TableRow>
 							{table.getRowModel().rows.length ? (
-								table.getRowModel().rows.map((row) => (
-									<TableRow key={row.id} className="hover:bg-muted/50 group/table-row h-12 cursor-pointer">
-										{row.getVisibleCells().map((cell) => {
-											const pinned = cell.column.getIsPinned();
-											const size = cell.column.getSize();
-											return (
-												<TableCell
-													onClick={() => onRowClick?.(row.original, cell.column.id)}
-													key={cell.id}
-													style={{ width: size, minWidth: size, maxWidth: size, ...buildPinStyle(cell.column, pinOffsets) }}
-													className={cn(
-														!pinned && "overflow-hidden",
-														pinned && "bg-card",
-														cell.column.id === lastLeftPinId && PIN_SHADOW_LEFT,
-														cell.column.id === firstRightPinId && PIN_SHADOW_RIGHT,
-														"group-hover/table-row:bg-[#f7f7f7] dark:group-hover/table-row:bg-[#232327]",
-													)}
-												>
-													{flexRender(cell.column.columnDef.cell, cell.getContext())}
-												</TableCell>
-											);
-										})}
-									</TableRow>
-								))
+								table
+									.getRowModel()
+									.rows.map((row) => (
+										<MCPLogsTableRow
+											key={row.id}
+											row={row}
+											log={row.original}
+											columns={columns}
+											columnOrder={columnOrder}
+											columnVisibility={columnVisibility}
+											columnPinning={columnPinning}
+											pinOffsets={pinOffsets}
+											lastLeftPinId={lastLeftPinId}
+											firstRightPinId={firstRightPinId}
+											onCellClick={handleCellClick}
+										/>
+									))
 							) : loading ? null : (
 								<TableRow>
 									<TableCell colSpan={columns.length} className="h-24 text-center">
-										No results found. Try adjusting your filters and/or time range.
+										{t("mcpLogs.noResults")}
 									</TableCell>
 								</TableRow>
 							)}
@@ -214,7 +279,11 @@ export function MCPLogsDataTable({
 				{/* Pagination Footer */}
 				<div className="flex items-center justify-between text-xs" data-testid="pagination">
 					<div className="text-muted-foreground flex items-center gap-2">
-						{startItemDisplay.toLocaleString()}-{endItemDisplay.toLocaleString()} of {totalItems.toLocaleString()} entries
+						{t("logs.entryRange", {
+							start: startItemDisplay.toLocaleString(getLocale()),
+							end: endItemDisplay.toLocaleString(getLocale()),
+							total: totalItems.toLocaleString(getLocale()),
+						})}
 					</div>
 
 					<div className="flex items-center gap-2">
@@ -224,16 +293,12 @@ export function MCPLogsDataTable({
 							onClick={() => goToPage(currentPage - 1)}
 							disabled={currentPage <= 1}
 							data-testid="prev-page"
-							aria-label="Previous page"
+							aria-label={t("labels.previousPage")}
 						>
 							<ChevronLeft className="size-3" />
 						</Button>
 
-						<div className="flex items-center gap-1">
-							<span>Page</span>
-							<span>{currentPage}</span>
-							<span>of {totalPages}</span>
-						</div>
+						<div className="flex items-center gap-1">{t("logs.pageRange", { page: currentPage, total: totalPages })}</div>
 
 						<Button
 							variant="ghost"
@@ -241,7 +306,7 @@ export function MCPLogsDataTable({
 							onClick={() => goToPage(currentPage + 1)}
 							disabled={totalPages === 0 || currentPage >= totalPages}
 							data-testid="next-page"
-							aria-label="Next page"
+							aria-label={t("labels.nextPage")}
 						>
 							<ChevronRight className="size-3" />
 						</Button>

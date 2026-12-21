@@ -28,6 +28,8 @@ type resolver interface {
 	// credential's connection headers. See schemas.MCPCredentialStore.AdminConnectionHeaders
 	// for the full contract.
 	AdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig) (http.Header, error)
+	// TryAdminConnectionHeaders: see schemas.MCPCredentialStore.TryAdminConnectionHeaders.
+	TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error
 }
 
 // CredStore routes credential resolution by MCPAuthType. Implements
@@ -46,12 +48,14 @@ type CredStore struct {
 func NewCredStore(oauth2Provider schemas.OAuth2Provider, headersProvider schemas.MCPHeadersProvider, logger schemas.Logger) *CredStore {
 	return &CredStore{
 		resolvers: map[schemas.MCPAuthType]resolver{
-			schemas.MCPAuthTypeNone:           &noneResolver{},
-			schemas.MCPAuthTypeHeaders:        &sharedHeadersResolver{},
-			schemas.MCPAuthTypeOauth:          &sharedOAuthResolver{provider: oauth2Provider},
-			schemas.MCPAuthTypePerUserOauth:   &perUserOAuthResolver{provider: oauth2Provider},
-			schemas.MCPAuthTypePerUserHeaders: &perUserHeadersResolver{provider: headersProvider},
-			schemas.MCPAuthTypeTokenExchange:  &tokenExchangeResolver{provider: oauth2Provider},
+			schemas.MCPAuthTypeNone:              &noneResolver{},
+			schemas.MCPAuthTypeHeaders:           &sharedHeadersResolver{},
+			schemas.MCPAuthTypeOauth:             &sharedOAuthResolver{provider: oauth2Provider},
+			schemas.MCPAuthTypePerUserOauth:      &perUserOAuthResolver{provider: oauth2Provider},
+			schemas.MCPAuthTypePerUserHeaders:    &perUserHeadersResolver{provider: headersProvider},
+			schemas.MCPAuthTypeTokenExchange:     &tokenExchangeResolver{provider: oauth2Provider},
+			schemas.MCPAuthTypeClientCredentials: &clientCredentialsResolver{provider: oauth2Provider},
+			schemas.MCPAuthTypeAWSSigV4:          &awsSigV4Resolver{},
 		},
 		logger: logger,
 	}
@@ -93,6 +97,13 @@ func (s *CredStore) RequestHeaders(ctx *schemas.BifrostContext, config *schemas.
 // ignore the flag — see needsSessionStickiness's doc comment.
 func (s *CredStore) RequiresPerCallConnection(config *schemas.MCPClientConfig) bool {
 	if config == nil {
+		return false
+	}
+	// An openapi client's "connection" is an in-process server synthesized from
+	// its spec: there is no remote transport to dial per call, so it is always
+	// sticky regardless of auth type. Per-user credentials are resolved inside
+	// the synthesized tool handler from the call's own context instead.
+	if config.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
 		return false
 	}
 	r, ok := s.resolvers[config.AuthType]
@@ -137,6 +148,25 @@ func (s *CredStore) AdminConnectionHeaders(ctx context.Context, config *schemas.
 		return nil, err
 	}
 	return r.AdminConnectionHeaders(ctx, config)
+}
+
+// TryAdminConnectionHeaders implements schemas.MCPCredentialStore.
+func (s *CredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	r, err := s.resolverFor(config)
+	if err != nil {
+		return err
+	}
+	return r.TryAdminConnectionHeaders(ctx, config, try)
+}
+
+// tryAdminHeadersOnce is TryAdminConnectionHeaders for an auth type with one admin credential to offer.
+func tryAdminHeadersOnce(ctx context.Context, config *schemas.MCPClientConfig, resolve func(context.Context, *schemas.MCPClientConfig) (http.Header, error), try func(http.Header) (rejected bool, err error)) error {
+	headers, err := resolve(ctx, config)
+	if err != nil {
+		return err
+	}
+	_, err = try(headers)
+	return err
 }
 
 // resolverFor returns the resolver matching config.AuthType, or an error if

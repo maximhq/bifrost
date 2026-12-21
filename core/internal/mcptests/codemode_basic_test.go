@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -49,21 +51,15 @@ func TestCodeMode_MultiServer_BasicCalls(t *testing.T) {
 	require.NoError(t, err)
 
 	// Now set the InProcess client as CodeMode-enabled - manual approach
-	clients := manager.GetClients()
-	for _, client := range clients {
-		if client.ExecutionConfig.ID == "bifrostInternal" {
-			config := client.ExecutionConfig
-			config.IsCodeModeClient = true
-			config.ToolsToExecute = []string{"*"}
-			err = manager.UpdateClient(config.ID, config)
-			require.NoError(t, err)
-			t.Logf("Updated InProcess client to CodeMode: ID=%s, Name=%s", config.ID, config.Name)
-			break
-		}
-	}
+	err = editInternalClient(manager, func(config *schemas.MCPClientConfig) {
+		config.IsCodeModeClient = true
+		config.ToolsToExecute = []string{"*"}
+	})
+	require.NoError(t, err)
+	t.Log("Updated InProcess client to CodeMode: ID=bifrostInternal")
 
 	// Verify the InProcess client is now a CodeMode client
-	clients = manager.GetClients()
+	clients := manager.GetClients()
 	var foundCodeModeClient bool
 	for _, client := range clients {
 		if client.ExecutionConfig.ID == "bifrostInternal" {
@@ -75,7 +71,7 @@ func TestCodeMode_MultiServer_BasicCalls(t *testing.T) {
 	require.True(t, foundCodeModeClient, "InProcess client should be a CodeMode client")
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -121,6 +117,42 @@ result = {
 	assert.Equal(t, float64(3), returnObj["servers_used"], "should use 3 servers")
 }
 
+// Nested tool calls inside code mode block on the tool's socket just like direct calls, so their
+// wait belongs in the request's upstream total. Missing it reports the wait as Bifrost overhead.
+func TestCodeMode_NestedToolWaitCountsAsUpstream(t *testing.T) {
+	t.Parallel()
+	const toolDelay = 200 * time.Millisecond
+
+	manager := setupMCPManager(t)
+	slow := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+		Name:       "slow",
+		Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+	}}
+	require.NoError(t, manager.RegisterTool("slow", "Waits, then answers", func(any) (string, error) {
+		time.Sleep(toolDelay)
+		return "done", nil
+	}, slow))
+	require.NoError(t, editInternalClient(manager, func(config *schemas.MCPClientConfig) {
+		config.IsCodeModeClient = true
+		config.ToolsToExecute = []string{"*"}
+	}))
+	client := setupBifrost(t)
+	require.NoError(t, mcpattach.Attach(client, manager))
+
+	ctx := createTestContext()
+	ctx.ResetUpstreamLatency()
+	toolCall := CreateExecuteToolCodeCall("call-nested-wait", "a = bifrostInternal.slow()\nb = bifrostInternal.slow()\nresult = [a, b]")
+	result, bifrostErr := client.ExecuteChatMCPTool(ctx, &toolCall)
+	require.Nil(t, bifrostErr, "code mode execution failed")
+	require.NotNil(t, result)
+	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	require.False(t, hasError, "code mode script failed: %s", errorMsg)
+
+	upstream, ok := schemas.GetUpstreamLatency(ctx)
+	require.True(t, ok, "no upstream accumulator on the context")
+	assert.GreaterOrEqual(t, upstream, 2*toolDelay, "upstream = %v, want >= %v: the nested tool waits were reported as Bifrost overhead", upstream, 2*toolDelay)
+}
+
 // TestCodeMode_MultiServer_ParallelExecution tests parallel execution across multiple servers
 func TestCodeMode_MultiServer_ParallelExecution(t *testing.T) {
 	t.Parallel()
@@ -150,7 +182,7 @@ func TestCodeMode_MultiServer_ParallelExecution(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, parallelClient, edgeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -224,7 +256,7 @@ func TestCodeMode_MultiServer_SequentialChaining(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -318,7 +350,7 @@ func TestCodeMode_Filtering_ServerAllowed_ToolBlocked(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -401,7 +433,7 @@ func TestCodeMode_Filtering_MultiServer_MixedFiltering(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -523,7 +555,7 @@ func TestCodeMode_Filtering_ClientFiltering(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context that only allows "TemperatureMCPServer" client (filtering by Name, matching the client's Name field)
 	ctx := CreateTestContextWithMCPFilter([]string{temperatureClient.Name}, nil)
