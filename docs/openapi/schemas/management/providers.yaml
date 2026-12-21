@@ -833,6 +833,14 @@ OpenAIConfig:
       type: boolean
       default: false
       description: When true, forces store=false on every outgoing OpenAI request
+    exclude_chatgpt_passthrough_from_limits:
+      type: boolean
+      default: false
+      description: >-
+        Read on the openai provider only. When true, requests on the ChatGPT sign-in passthrough
+        (/chatgpt_passthrough) that run on the caller's own ChatGPT token are not checked against
+        or charged to budgets and rate limits. Their cost is still logged, and their log row
+        carries metadata usage_not_charged. Access checks still apply.
 
 CacheControlInjectionPoint:
   type: object
