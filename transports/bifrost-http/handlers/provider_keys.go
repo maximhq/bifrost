@@ -236,6 +236,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", lib.ErrNoConfigStore))
 		return
 	}
+	defer h.lockProvider(provider)()
 	storedKey, err := h.config.ConfigStore.GetProviderKey(ctx, provider, keyID)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {

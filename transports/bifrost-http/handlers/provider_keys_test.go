@@ -2456,6 +2456,38 @@ func TestMergeUpdatedKey_BedrockProfile(t *testing.T) {
 	}
 }
 
+func TestUpdateProviderKey_BedrockProfileMaskedPlaceholderPersistsOriginal(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+	const profileName = "corporate-bedrock-profile-east"
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+	createCtx := newTestRequestCtx(`{"id":"k1","name":"bedrock-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"` + profileName + `"}}`)
+	createCtx.SetUserValue("provider", string(schemas.Bedrock))
+	h.createProviderKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	masked := stored.BedrockKeyConfig.Profile.Redacted()
+	require.True(t, masked.IsMaskedPlaceholder())
+	reqCtx := newTestRequestCtx(`{"name":"bedrock-profile","weight":0.5,"bedrock_key_config":{"region":"us-east-1","profile":"` + masked.GetValue() + `"}}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+
+	persisted, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.NotNil(t, persisted.BedrockKeyConfig)
+	require.NotNil(t, persisted.BedrockKeyConfig.Profile)
+	require.Equal(t, profileName, persisted.BedrockKeyConfig.Profile.GetValue(), "masked-placeholder update must persist the original profile, not the mask")
+	require.Equal(t, float64(0.5), *persisted.Weight)
+}
+
 func TestValidateProviderKeyBedrockProfile(t *testing.T) {
 	region := schemas.NewSecretVar("us-east-1")
 	cases := []struct {

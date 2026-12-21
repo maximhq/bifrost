@@ -395008,7 +395008,7 @@
     },
     {
       "name": "599. Bedrock named AWS profile auth (bedrock-profile-auth)",
-      "description": "A Bedrock key may select one named AWS CLI/SSO profile per key. The rejected probe combines a profile with static credentials and requires a 400 before the key is saved. The positive sequence creates a profile-only key, GETs it and checks the profile is redacted, PUTs an unrelated weight change echoing the masked placeholder and checks the profile survives, then deletes the key. A guard sequence creates a key with a file baseline hash and verifies renaming it while clearing config_hash with either an empty string or null returns 400 and leaves the stored name and hash unchanged. No AWS login or inference call is needed.",
+      "description": "A Bedrock key may select one named AWS CLI/SSO profile per key. The rejected probe combines a profile with static credentials and requires a 400 before the key is saved. The positive sequence creates a profile-only key, GETs it and checks the profile is redacted, PUTs an unrelated weight change echoing the masked placeholder and checks the profile stays redacted, then clears config_hash with empty and null forms on that database-only key and renames it successfully each time, checking the stored name changes while config_hash stays empty, then deletes the key. A guard sequence creates a key with a file baseline hash and verifies renaming it while clearing config_hash with either an empty string or null returns 400 and leaves the stored name and hash unchanged. No AWS login or inference call is needed.",
       "item": [
         {
           "name": "[EXPECT-400] bedrock/us.amazon.nova-lite-v1:0 profile plus static credentials rejected - bedrock-profile-auth",
@@ -395150,20 +395150,20 @@
           }
         },
         {
-          "name": "PUT /api/providers/bedrock/keys/{id} - masked placeholder preserves profile - bedrock-profile-auth",
+          "name": "PUT /api/providers/bedrock/keys/{id} - masked placeholder keeps redaction and weight - bedrock-profile-auth",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('bedrock profile survives a masked-placeholder update', function () {",
+                  "pm.test('bedrock profile stays redacted and weight updates after masked-placeholder update', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
                   "  var j = pm.response.json();",
                   "  pm.expect(j.weight, 'weight not updated: ' + pm.response.text()).to.eql(0.5);",
                   "  var p = j.bedrock_key_config && j.bedrock_key_config.profile;",
                   "  var expected = 'team' + Array(25).join('*') + 'file';",
-                  "  pm.expect(p && p.value, 'profile dropped on update: ' + pm.response.text()).to.eql(expected);",
+                  "  pm.expect(p && p.value, 'profile redaction changed: ' + pm.response.text()).to.eql(expected);",
                   "});"
                 ]
               }
@@ -395181,6 +395181,226 @@
               "mode": "raw",
               "raw": "{\"name\":\"{{bedrockProfileKeyName}}\",\"weight\":0.5,\"bedrock_key_config\":{\"region\":\"us-east-1\",\"profile\":\"{{bedrockProfileMasked}}\"}}"
             },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/bedrock/keys/{id} - database-only key clears empty config_hash - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('database-only key accepts empty config_hash clear', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.name, 'name changed: ' + pm.response.text()).to.eql(pm.collectionVariables.get('bedrockProfileKeyName'));",
+                  "  pm.expect(j.config_hash || '', 'config_hash must stay empty: ' + pm.response.text()).to.eql('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"config_hash\":\"\"}"
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/bedrock/keys/{id} - database-only key renames after empty config_hash clear - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('database-only key renames after empty config_hash clear', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var expected = pm.collectionVariables.get('bedrockProfileKeyName') + '-renamed-empty';",
+                  "  pm.expect(j.name, 'name not updated: ' + pm.response.text()).to.eql(expected);",
+                  "  pm.expect(j.config_hash || '', 'config_hash must stay empty: ' + pm.response.text()).to.eql('');",
+                  "  pm.collectionVariables.set('bedrockProfileKeyName', j.name);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileKeyName}}-renamed-empty\"}"
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/bedrock/keys/{id} - database-only key clears null config_hash - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('database-only key accepts null config_hash clear', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.name, 'name changed: ' + pm.response.text()).to.eql(pm.collectionVariables.get('bedrockProfileKeyName'));",
+                  "  pm.expect(j.config_hash || '', 'config_hash must stay empty: ' + pm.response.text()).to.eql('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"config_hash\":null}"
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/bedrock/keys/{id} - database-only key renames after null config_hash clear - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('database-only key renames after null config_hash clear', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var expected = pm.collectionVariables.get('bedrockProfileKeyName') + '-renamed-null';",
+                  "  pm.expect(j.name, 'name not updated: ' + pm.response.text()).to.eql(expected);",
+                  "  pm.expect(j.config_hash || '', 'config_hash must stay empty: ' + pm.response.text()).to.eql('');",
+                  "  pm.collectionVariables.set('bedrockProfileKeyName', j.name);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys",
+                "{{bedrockProfileKeyId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{bedrockProfileKeyName}}-renamed-null\"}"
+            }
+          }
+        },
+        {
+          "name": "GET /api/providers/bedrock/keys/{id} - database-only rename persists with empty config_hash - bedrock-profile-auth",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('database-only rename persists with empty config_hash', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.name, 'persisted name mismatch: ' + pm.response.text()).to.eql(pm.collectionVariables.get('bedrockProfileKeyName'));",
+                  "  pm.expect(j.config_hash || '', 'persisted config_hash must stay empty: ' + pm.response.text()).to.eql('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
             "url": {
               "raw": "{{baseUrl}}/api/providers/bedrock/keys/{{bedrockProfileKeyId}}",
               "host": [

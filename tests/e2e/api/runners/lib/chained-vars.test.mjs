@@ -301,6 +301,23 @@ test("guards exactly the consumers, naming the producer", () => {
   assert.match(guardOf(byName.r2), /skipRequest/);
 });
 
+test("cleanup requests keep their own prerequest lookup instead of an injected guard", () => {
+  const c = {
+    item: [
+      req("create", '{"x":1}', 'pm.collectionVariables.set("lcId", "id_1");'),
+      {
+        name: "cleanup: delete /x/{id}",
+        event: [{ listen: "prerequest", script: { type: "text/javascript", exec: ["lookupById();"] } }],
+        request: { method: "DELETE", header: [], url: { raw: "http://x/{{lcId}}" } },
+      },
+    ],
+  };
+  assert.strictEqual(injectChainedVarGuards(c), 0);
+  const cleanup = walkRequests(c.item).find(({ item }) => item.name.startsWith("cleanup:")).item;
+  assert.strictEqual(guardOf(cleanup), "lookupById();");
+  assert.strictEqual(cleanup.event.length, 1);
+});
+
 test("re-injecting replaces the guard instead of stacking a second copy", () => {
   const c = chain();
   injectChainedVarGuards(c);

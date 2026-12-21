@@ -217,6 +217,8 @@ export function injectChainedVarGuards(collection) {
   let guarded = 0;
 
   for (const { item } of entries) {
+    // A cleanup request runs its own prerequest lookup, so the guard must not skip it first.
+    if (typeof item.name === "string" && item.name.startsWith("cleanup:")) continue;
     const deps = chainedDependencies(item, producerIndex);
     if (!deps.length) continue;
 
