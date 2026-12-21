@@ -1,4 +1,5 @@
-import { Suspense, type ReactNode, useEffect, useRef, useState } from "react";
+import { extractAssetUrl, isSkewError, reportSkew } from "@/lib/utils/versionSkew";
+import { Component, Suspense, type ReactNode, useEffect, useRef, useState } from "react";
 
 /**
  * Latches true on the first render where `open` is true and stays true
@@ -69,4 +70,35 @@ export function usePrefetchWhenIdle(...loaders: Array<() => Promise<unknown>>): 
 			if (idleId !== undefined && typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(idleId);
 		};
 	}, []);
+}
+class OptionalChunkBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+	state = { failed: false };
+
+	static getDerivedStateFromError() {
+		return { failed: true };
+	}
+
+	componentDidCatch(error: unknown) {
+		// A chunk that no longer loads means the dashboard was upgraded or the asset is blocked:
+		// say so through the update banner instead of replacing the page.
+		if (isSkewError(error)) reportSkew("soft", extractAssetUrl(error));
+		else console.error(error);
+	}
+
+	render() {
+		return this.state.failed ? null : this.props.children;
+	}
+}
+
+/**
+ * Wraps optional UI whose code loads without a user action (a widget, a chart). If that code
+ * fails to load or render, the widget renders nothing and the rest of the page stays, instead of
+ * the route's error screen replacing all of it.
+ */
+export function OptionalChunk({ fallback = null, children }: { fallback?: ReactNode; children: ReactNode }) {
+	return (
+		<OptionalChunkBoundary>
+			<Suspense fallback={fallback}>{children}</Suspense>
+		</OptionalChunkBoundary>
+	);
 }

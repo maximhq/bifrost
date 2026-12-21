@@ -4,7 +4,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { LazyMount, PREFETCH_WHEN_IDLE_DELAY_MS, usePrefetchWhenIdle } from "./lazyMount";
+import { LazyMount, OptionalChunk, PREFETCH_WHEN_IDLE_DELAY_MS, usePrefetchWhenIdle } from "./lazyMount";
+
+const reportSkew = vi.fn();
+vi.mock("@/lib/utils/versionSkew", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/lib/utils/versionSkew")>()),
+	reportSkew: (...args: unknown[]) => reportSkew(...args),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -216,5 +222,35 @@ describe("lazy overlay loaders", () => {
 		}
 		expect(loaders).toBeGreaterThan(0);
 		expect(unprefetched).toEqual([]);
+	});
+});
+describe("OptionalChunk", () => {
+	it("renders nothing, keeps the rest of the page and reports the skew when the widget's code fails to load", async () => {
+		const Widget = lazy(() => Promise.reject(new TypeError("Failed to fetch dynamically imported module: http://h/assets/widget-1.js")));
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		let caught: unknown = null;
+		const onUncaughtError = (error: unknown) => {
+			caught = error;
+		};
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container, { onUncaughtError });
+		await act(async () => {
+			root!.render(
+				<div>
+					<p data-testid="page">page</p>
+					<OptionalChunk>
+						<Widget />
+					</OptionalChunk>
+				</div>,
+			);
+		});
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 0));
+		});
+		consoleError.mockRestore();
+		expect(caught).toBeNull();
+		expect(container.querySelector('[data-testid="page"]')).not.toBeNull();
+		expect(reportSkew).toHaveBeenCalledWith("soft", "http://h/assets/widget-1.js");
 	});
 });
