@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net/textproto"
 	"strings"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -31,6 +32,13 @@ type MultipartFileUpload struct {
 // NewMultipartFileUpload builds a streamed multipart body. The file part is written as
 // CreateFormFile writes it, so the bytes match a body built in memory with multipart.Writer.
 func NewMultipartFileUpload(fields []MultipartField, fileField, filename string, file schemas.BodySource) (*MultipartFileUpload, error) {
+	return NewMultipartFileUploadWithType(fields, fileField, filename, "", file)
+}
+
+// NewMultipartFileUploadWithType is NewMultipartFileUpload with the file part's Content-Type set
+// to contentType, for APIs that read the file's type from it. An empty contentType keeps the
+// application/octet-stream that CreateFormFile writes.
+func NewMultipartFileUploadWithType(fields []MultipartField, fileField, filename, contentType string, file schemas.BodySource) (*MultipartFileUpload, error) {
 	size := file.Size()
 	if size < 0 {
 		return nil, fmt.Errorf("file size must be known to stream a multipart upload")
@@ -42,8 +50,20 @@ func NewMultipartFileUpload(fields []MultipartField, fileField, filename string,
 			return nil, fmt.Errorf("failed to write %s field: %w", f.Name, err)
 		}
 	}
-	if _, err := writer.CreateFormFile(fileField, filename); err != nil {
-		return nil, fmt.Errorf("failed to create form file: %w", err)
+	if contentType == "" {
+		if _, err := writer.CreateFormFile(fileField, filename); err != nil {
+			return nil, fmt.Errorf("failed to create form file: %w", err)
+		}
+	} else {
+		if strings.ContainsAny(contentType, "\r\n") {
+			return nil, fmt.Errorf("file content type contains CR or LF")
+		}
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", multipart.FileContentDisposition(fileField, filename))
+		header.Set("Content-Type", contentType)
+		if _, err := writer.CreatePart(header); err != nil {
+			return nil, fmt.Errorf("failed to create form file: %w", err)
+		}
 	}
 	headLen := head.Len()
 	if err := writer.Close(); err != nil {

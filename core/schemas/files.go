@@ -37,6 +37,16 @@ const (
 	FileStorageMemory FileStorageBackend = "memory" // In-memory (for Anthropic virtual files)
 )
 
+// FileStore names which of a provider's file stores a file operation addresses, read from
+// BifrostContextKeyFileStore. Only Azure keeps more than one: Microsoft Foundry stores Claude
+// files apart from Azure OpenAI files.
+type FileStore string
+
+const (
+	FileStoreOpenAI    FileStore = "openai"    // Azure OpenAI files, the default
+	FileStoreAnthropic FileStore = "anthropic" // Foundry's Claude files, served by Anthropic's Files API
+)
+
 // FileObject represents a file object returned by the API.
 type FileObject struct {
 	ID            string      `json:"id"`

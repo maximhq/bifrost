@@ -1,7 +1,12 @@
 package azure
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -273,5 +278,117 @@ func TestResolveAnthropicVersion_AliasOverride(t *testing.T) {
 	})
 	if got := resolveAnthropicVersion(ctx); got != override {
 		t.Errorf("got %q, want %q", got, override)
+	}
+}
+
+// TestPassthroughAuthHeaderFollowsUpstreamSurface pins which API-key header the Azure passthrough
+// sends. Foundry's Claude surface (/anthropic/...) accepts only x-api-key on its file routes and
+// answers api-key with 401; the Azure OpenAI surface takes api-key. A file call carries no model,
+// so the /anthropic/ path alone must select x-api-key, while a model-free /openai/ call keeps api-key.
+func TestPassthroughAuthHeaderFollowsUpstreamSurface(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		stream     bool
+		method     string
+		path       string
+		model      string
+		wantHeader string
+	}{
+		{name: "anthropic file content without a model", method: http.MethodGet, path: "/anthropic/v1/files/file_01abc/content", wantHeader: "x-api-key"},
+		{name: "anthropic file metadata without a model", method: http.MethodGet, path: "/anthropic/v1/files/file_01abc", wantHeader: "x-api-key"},
+		{name: "anthropic file delete without a model", method: http.MethodDelete, path: "/anthropic/v1/files/file_01abc", wantHeader: "x-api-key"},
+		{name: "anthropic messages with a Claude model", method: http.MethodPost, path: "/anthropic/v1/messages", model: "claude-sonnet-4-5", wantHeader: "x-api-key"},
+		{name: "anthropic messages with a deployment name outside the Claude family", method: http.MethodPost, path: "/anthropic/v1/messages", model: "my-deployment", wantHeader: "x-api-key"},
+		{name: "openai file content without a model", method: http.MethodGet, path: "/openai/v1/files/file-abc/content", wantHeader: "api-key"},
+		{name: "openai chat with a GPT model", method: http.MethodPost, path: "/openai/v1/chat/completions", model: "gpt-4o", wantHeader: "api-key"},
+		{name: "openai deployment chat with a GPT model", method: http.MethodPost, path: "/openai/deployments/gpt-4o/chat/completions", model: "gpt-4o", wantHeader: "api-key"},
+		{name: "stream: anthropic messages without a model", stream: true, method: http.MethodPost, path: "/anthropic/v1/messages", wantHeader: "x-api-key"},
+		{name: "stream: anthropic messages with a Claude model", stream: true, method: http.MethodPost, path: "/anthropic/v1/messages", model: "claude-sonnet-4-5", wantHeader: "x-api-key"},
+		{name: "stream: openai chat with a GPT model", stream: true, method: http.MethodPost, path: "/openai/v1/chat/completions", model: "gpt-4o", wantHeader: "api-key"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			var called bool
+			var gotAPIKey, gotXAPIKey string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				called = true
+				gotAPIKey = r.Header.Get("api-key")
+				gotXAPIKey = r.Header.Get("x-api-key")
+				mu.Unlock()
+				if tt.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: [DONE]\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("{}"))
+			}))
+			defer server.Close()
+
+			provider, err := NewAzureProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10},
+			}, &authTestLogger{})
+			if err != nil {
+				t.Fatalf("NewAzureProvider: %v", err)
+			}
+			key := schemas.Key{
+				Models:         []string{"*"},
+				Value:          *schemas.NewSecretVar("test-key"),
+				AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar(server.URL)},
+			}
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			req := &schemas.BifrostPassthroughRequest{Method: tt.method, Path: tt.path, Model: tt.model}
+			if tt.method == http.MethodPost {
+				req.Body = []byte(`{"stream":true}`)
+			}
+			if tt.stream {
+				noHooks := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					return resp, bErr
+				}
+				ch, bErr := provider.PassthroughStream(ctx, noHooks, nil, key, req)
+				if bErr != nil {
+					t.Fatalf("PassthroughStream: %+v", bErr)
+				}
+				timeout := time.After(10 * time.Second)
+			drain:
+				for {
+					select {
+					case _, ok := <-ch:
+						if !ok {
+							break drain
+						}
+					case <-timeout:
+						t.Fatal("stream did not close")
+					}
+				}
+			} else if _, bErr := provider.Passthrough(ctx, key, req); bErr != nil {
+				t.Fatalf("Passthrough: %+v", bErr)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !called {
+				t.Fatal("upstream never received the request")
+			}
+			got := map[string]string{"api-key": gotAPIKey, "x-api-key": gotXAPIKey}
+			for header, value := range got {
+				want := ""
+				if header == tt.wantHeader {
+					want = "test-key"
+				}
+				if value != want {
+					t.Errorf("%s header: got %q, want %q", header, value, want)
+				}
+			}
+		})
 	}
 }
