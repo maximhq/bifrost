@@ -40,6 +40,7 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 	const { data: keys = [] } = useGetProviderKeysQuery(provider.name);
 	const isEditing = keyId !== null;
 	const currentKey = keyId ? keys.find((k) => k.id === keyId) : undefined;
+	const hasConfigConflict = isEditing && !!currentKey?.config_conflict;
 
 	const form = useForm({
 		resolver: zodResolver(providerKeyFormSchema),
@@ -78,11 +79,11 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 		if (!form.formState.isValid && form.formState.errors.root?.message) {
 			return form.formState.errors.root?.message;
 		}
-		if (!form.formState.isDirty) {
+		if (!form.formState.isDirty && !hasConfigConflict) {
 			return t("providers.noChanges");
 		}
 		return null;
-	}, [form?.formState.errors, form?.formState.isValid, form?.formState.isDirty, hasUpdateProviderAccess, t]);
+	}, [form?.formState.errors, form?.formState.isValid, form?.formState.isDirty, hasUpdateProviderAccess, hasConfigConflict, t]);
 
 	const onSubmit = (value: any) => {
 		if (isEditing && !currentKey) return;
@@ -126,7 +127,9 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 						baseProviderType={provider.custom_provider_config?.base_provider_type}
 						form={form}
 					/>
-					{isEditing && currentKey?.config_hash && <ConfigSyncAlert className="mt-4" />}
+					{isEditing && (currentKey?.config_conflict || currentKey?.config_hash) && (
+						<ConfigSyncAlert conflict={!!currentKey?.config_conflict} className="mt-4" />
+					)}
 				</div>
 				<div className="bg-card sticky bottom-0 border-t px-4 py-4 md:px-8">
 					<div className="flex justify-end space-x-3">
@@ -139,7 +142,7 @@ export default function ProviderKeyForm({ provider, keyId, onCancel, onSave }: P
 									<span>
 										<Button
 											type="submit"
-											disabled={!form.formState.isDirty || !hasUpdateProviderAccess}
+											disabled={(!form.formState.isDirty && !hasConfigConflict) || !hasUpdateProviderAccess}
 											isLoading={form.formState.isSubmitting || isCreatingProviderKey || isUpdatingProviderKey}
 											data-testid="key-save-btn"
 										>

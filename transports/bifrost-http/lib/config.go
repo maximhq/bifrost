@@ -2753,21 +2753,38 @@ func mergeProviderWithHash(
 	}
 }
 
+// applyAcceptFileEnabledDefault makes an omitted file enabled field active when the matched
+// stored key was accepting config.json. The file hash stays the original file key hash.
+func applyAcceptFileEnabledDefault(fileKey *schemas.Key, dbKey schemas.Key) {
+	if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker && fileKey.Enabled == nil {
+		enabled := true
+		fileKey.Enabled = &enabled
+	}
+}
+
 // mergeProviderKeys syncs keys when provider hash has changed (file is source of truth).
 // Keys in file are kept, keys only in DB are removed.
 func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys []schemas.Key) []schemas.Key {
 	mergedKeys := keysInConfigJSON
+	// Hash every file key before applying accept-file defaults: later outer iterations must see
+	// the original file hash even after an earlier key's Enabled field was defaulted.
+	fileKeyHashes := make([]string, len(keysInConfigJSON))
+	fileKeyHashErrs := make([]error, len(keysInConfigJSON))
+	for i, fileKey := range keysInConfigJSON {
+		fileKeyHashes[i], fileKeyHashErrs[i] = configstore.GenerateKeyHash(fileKey)
+	}
 	for _, dbKey := range dbKeys {
 		found := false
 		for i, fileKey := range keysInConfigJSON {
 			// Compare by hash to detect changes
-			fileKeyHash, err := configstore.GenerateKeyHash(fileKey)
+			fileKeyHash, err := fileKeyHashes[i], fileKeyHashErrs[i]
 			if err != nil {
 				logger.Warn("failed to generate key hash for file key %s (%s): %v, falling back to name comparison", fileKey.Name, provider, err)
 				if fileKey.Name == dbKey.Name {
 					keysInConfigJSON[i].ID = dbKey.ID
 					keysInConfigJSON[i].Status = dbKey.Status
 					keysInConfigJSON[i].Description = dbKey.Description
+					applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 					found = true
 					break
 				}
@@ -2781,6 +2798,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					keysInConfigJSON[i].ID = dbKey.ID
 					keysInConfigJSON[i].Status = dbKey.Status
 					keysInConfigJSON[i].Description = dbKey.Description
+					applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 					found = true
 					break
 				}
@@ -2810,6 +2828,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					Enabled:                 dbKey.Enabled,
 					UseForBatchAPI:          dbKey.UseForBatchAPI,
 					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					UseOpenAIEndpoints:      dbKey.UseOpenAIEndpoints,
 					DisableContentLogging:   dbKey.DisableContentLogging,
 					ServiceTier:             dbKey.ServiceTier,
 				})
@@ -2819,6 +2838,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 						keysInConfigJSON[i].ID = dbKey.ID
 						keysInConfigJSON[i].Status = dbKey.Status
 						keysInConfigJSON[i].Description = dbKey.Description
+						applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 						found = true
 						break
 					}
@@ -2828,6 +2848,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					keysInConfigJSON[i].ID = dbKey.ID
 					keysInConfigJSON[i].Status = dbKey.Status
 					keysInConfigJSON[i].Description = dbKey.Description
+					applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 					found = true
 					break
 				}
@@ -2860,23 +2881,91 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 				continue
 			}
 
+			// An explicit accept-file resolution takes config.json directly, even when the
+			// stored and file hashes would otherwise compare equal (for example a disabled key
+			// whose config.json omits enabled).
+			if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
+				logger.Debug("key %s for provider %s accepts config.json, using file version", fileKey.Name, provider)
+				fileKey.ID = dbKey.ID
+				// Omitting enabled in config.json means active; set it explicitly so
+				// UpdateProvidersConfig does not preserve the old disabled value.
+				applyAcceptFileEnabledDefault(&fileKey, dbKey)
+				fileKey.ConfigHash = fileKeyHash
+				fileKey.ConfigConflict = false
+				fileKey.Status = dbKey.Status
+				fileKey.Description = dbKey.Description
+				mergedKeys = append(mergedKeys, fileKey)
+				delete(fileKeysByName, dbKey.Name)
+				continue
+			}
+
+			// keepLegacyMatch preserves stored edits for a verified unchanged legacy file, but
+			// surfaces an explicit conflict when a legacy hash (which omits UseOpenAIEndpoints)
+			// matches a file whose effective endpoint flag differs from the stored key.
+			keepLegacyMatch := func() {
+				storedOpenAI := dbKey.UseOpenAIEndpoints != nil && *dbKey.UseOpenAIEndpoints
+				fileOpenAI := fileKey.UseOpenAIEndpoints != nil && *fileKey.UseOpenAIEndpoints
+				if storedOpenAI != fileOpenAI {
+					logger.Warn("key %s for provider %s has an ambiguous legacy hash across use_openai_endpoints; keeping stored key and persisting a config reconciliation conflict. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
+					dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
+					dbKey.ConfigConflict = true
+					mergedKeys = append(mergedKeys, dbKey)
+					return
+				}
+				dbKey.ConfigHash = fileKeyHash
+				dbKey.ConfigConflict = false
+				mergedKeys = append(mergedKeys, dbKey)
+			}
+
 			// Compare file hash against STORED config hash (not fresh hash from DB values)
 			// This ensures DB updates are preserved when config.json hasn't changed
 			if dbKey.ConfigHash != "" {
-				if fileKeyHash == dbKey.ConfigHash {
-					// File unchanged - keep DB version (preserves user updates)
+				if _, conflicted := configstore.ConfigConflictFileHash(dbKey.ConfigHash); conflicted {
+					// An earlier boot could not verify the legacy baseline and persisted a conflict.
+					// Keep the stored key and dashboard edits, and refresh the marker to the current
+					// file hash so the conflict remains explicit until the operator resolves it.
+					logger.Warn("key %s for provider %s has an unresolved config reconciliation conflict; keeping stored version. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
+					dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
+					dbKey.ConfigConflict = true
 					mergedKeys = append(mergedKeys, dbKey)
+				} else if fileKeyHash == dbKey.ConfigHash {
+					// File unchanged - keep DB version (preserves user updates)
+					dbKey.ConfigConflict = false
+					mergedKeys = append(mergedKeys, dbKey)
+				} else if legacySource, err := configstore.KeyHashMatchesLegacyBedrockProfileSource(fileKey, dbKey.ConfigHash); err == nil && legacySource {
+					// Same file key, hashed by the first source-based revision without the marker:
+					// keep the stored edits and upgrade the stored hash to the marked form.
+					logger.Debug("key %s for provider %s carries an unmarked source-profile hash, keeping stored version", fileKey.Name, provider)
+					keepLegacyMatch()
 				} else if legacy, err := configstore.KeyHashMatchesLegacyAliasOrder(fileKey, dbKey.ConfigHash); err == nil && legacy {
 					// Same file key, hashed by an older build with unsorted aliases: keep the stored
 					// edits and move the stored hash to the sorted form so this search runs once.
 					logger.Debug("key %s for provider %s carries a pre-sorted alias hash, keeping stored version", fileKey.Name, provider)
-					dbKey.ConfigHash = fileKeyHash
+					keepLegacyMatch()
+				} else if legacy, err := configstore.KeyHashMatchesLegacyBedrockProfile(fileKey, dbKey.ConfigHash); err == nil && legacy {
+					// Same file key, hashed by an earlier build that hashed the resolved profile value:
+					// keep the stored edits and move the stored hash to the source-based form.
+					logger.Debug("key %s for provider %s carries a resolved-profile hash, keeping stored version", fileKey.Name, provider)
+					keepLegacyMatch()
+				} else if legacy, err := configstore.KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey, dbKey.ConfigHash); err == nil && legacy {
+					// Same file key, hashed by an earlier build that did not hash use_openai_endpoints:
+					// keep the stored edits and move the stored hash to the current form.
+					logger.Debug("key %s for provider %s carries a pre-openai-endpoints hash, keeping stored version", fileKey.Name, provider)
+					keepLegacyMatch()
+				} else if ambiguous, err := configstore.KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey, dbKey.ConfigHash); err == nil && ambiguous {
+					// A secret-backed profile rotated before the first restart on source-based hashing,
+					// or a dashboard edit and a file edit both changed the key, so the legacy baseline
+					// cannot be verified. Keep the stored key and persist an explicit conflict marker.
+					logger.Warn("key %s for provider %s has an ambiguous legacy Bedrock profile hash; keeping stored key and persisting a config reconciliation conflict. Save the key to keep stored values or clear config_hash to accept config.json on next restart", fileKey.Name, provider)
+					dbKey.ConfigHash = configstore.ConfigConflictHash(fileKeyHash)
+					dbKey.ConfigConflict = true
 					mergedKeys = append(mergedKeys, dbKey)
 				} else {
 					// File changed - use file version but preserve ID and set ConfigHash
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
 					fileKey.ID = dbKey.ID
 					fileKey.ConfigHash = fileKeyHash
+					fileKey.ConfigConflict = false
 					fileKey.Status = dbKey.Status
 					fileKey.Description = dbKey.Description
 					mergedKeys = append(mergedKeys, fileKey)
@@ -2907,6 +2996,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					Enabled:                 dbKey.Enabled,
 					UseForBatchAPI:          dbKey.UseForBatchAPI,
 					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					UseOpenAIEndpoints:      dbKey.UseOpenAIEndpoints,
 					DisableContentLogging:   dbKey.DisableContentLogging,
 					ServiceTier:             dbKey.ServiceTier,
 				})
@@ -2921,6 +3011,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					logger.Debug("key %s changed in config file for provider %s, updating", fileKey.Name, provider)
 					fileKey.ID = dbKey.ID
 					fileKey.ConfigHash = fileKeyHash
+					fileKey.ConfigConflict = false
 					fileKey.Status = dbKey.Status
 					fileKey.Description = dbKey.Description
 					mergedKeys = append(mergedKeys, fileKey)
@@ -2931,7 +3022,11 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			}
 			delete(fileKeysByName, dbKey.Name) // Mark as processed
 		} else {
-			// Key only in DB - preserve it (added via dashboard)
+			// Key only in DB - preserve it (added via dashboard), but cancel a pending
+			// acceptance marker that has no matching file entry to consume it.
+			if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
+				dbKey.ConfigHash = ""
+			}
 			mergedKeys = append(mergedKeys, dbKey)
 		}
 	}

@@ -238,8 +238,8 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 	// Auth type state for Azure: 'api_key', 'entra_id', or 'default_credential'
 	const [azureAuthType, setAzureAuthType] = useState<"api_key" | "entra_id" | "default_credential">("api_key");
 
-	// Auth type state for Bedrock: 'iam_role', 'explicit', or 'api_key'
-	const [bedrockAuthType, setBedrockAuthType] = useState<"iam_role" | "explicit" | "api_key">("iam_role");
+	// Auth type state for Bedrock: inherited credentials, named profile, explicit credentials, or API key
+	const [bedrockAuthType, setBedrockAuthType] = useState<"iam_role" | "profile" | "explicit" | "api_key">("iam_role");
 
 	// Auth type state for Bedrock Mantle: 'iam_role', 'explicit', or 'api_key'
 	const [bedrockMantleAuthType, setBedrockMantleAuthType] = useState<"iam_role" | "explicit" | "api_key">("iam_role");
@@ -357,24 +357,29 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 		// resolves, for the same reason as databricksDefaults above.
 	}, [isAnthropic, form, anthropicDefaults]);
 
+	const bedrockDefaults = form.formState.defaultValues?.key?.bedrock_key_config;
 	useEffect(() => {
 		if (form.formState.isDirty) return;
 		if (isBedrock) {
 			const accessKey = form.getValues("key.bedrock_key_config.access_key");
 			const secretKey = form.getValues("key.bedrock_key_config.secret_key");
+			const profile = form.getValues("key.bedrock_key_config.profile");
 			const apiKey = form.getValues("key.value");
 			const hasExplicitCreds = accessKey?.value || accessKey?.ref || secretKey?.value || secretKey?.ref;
+			const hasProfile = profile?.value || profile?.ref;
 			const hasApiKey = apiKey?.value || apiKey?.ref;
-			let detected: "iam_role" | "explicit" | "api_key" = "iam_role";
+			let detected: "iam_role" | "profile" | "explicit" | "api_key" = "iam_role";
 			if (hasExplicitCreds) {
 				detected = "explicit";
+			} else if (hasProfile) {
+				detected = "profile";
 			} else if (hasApiKey) {
 				detected = "api_key";
 			}
 			setBedrockAuthType(detected);
 			form.setValue("key.bedrock_key_config._auth_type", detected);
 		}
-	}, [isBedrock, form]);
+	}, [isBedrock, form, bedrockDefaults]);
 
 	useEffect(() => {
 		if (form.formState.isDirty) return;
@@ -2079,17 +2084,20 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 						<Tabs
 							value={bedrockAuthType}
 							onValueChange={(v) => {
-								setBedrockAuthType(v as "iam_role" | "explicit" | "api_key");
+								setBedrockAuthType(v as "iam_role" | "profile" | "explicit" | "api_key");
 								form.setValue("key.bedrock_key_config._auth_type", v, { shouldDirty: true, shouldValidate: true });
-								if (v === "iam_role") {
-									// Clear explicit credentials and API key when switching to IAM Role
+								if (v === "iam_role" || v === "profile") {
 									form.setValue("key.bedrock_key_config.access_key", undefined, { shouldDirty: true });
 									form.setValue("key.bedrock_key_config.secret_key", undefined, { shouldDirty: true });
 									form.setValue("key.bedrock_key_config.session_token", undefined, { shouldDirty: true });
-									form.setValue("key.value", undefined, { shouldDirty: true });
+									// The update API keeps an omitted value, so clear the stored API key explicitly.
+									form.setValue("key.value", { value: "", ref: "" }, { shouldDirty: true });
+									if (v === "iam_role") {
+										form.setValue("key.bedrock_key_config.profile", undefined, { shouldDirty: true });
+									}
 								} else if (v === "explicit") {
-									// Clear API key when switching to Explicit Credentials
-									form.setValue("key.value", undefined, { shouldDirty: true });
+									form.setValue("key.value", { value: "", ref: "" }, { shouldDirty: true });
+									form.setValue("key.bedrock_key_config.profile", undefined, { shouldDirty: true });
 								} else if (v === "api_key") {
 									// Clear AWS credentials and assume-role fields when switching to API Key
 									form.setValue("key.bedrock_key_config.access_key", undefined, { shouldDirty: true });
@@ -2098,12 +2106,16 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 									form.setValue("key.bedrock_key_config.role_arn", undefined, { shouldDirty: true });
 									form.setValue("key.bedrock_key_config.external_id", undefined, { shouldDirty: true });
 									form.setValue("key.bedrock_key_config.session_name", undefined, { shouldDirty: true });
+									form.setValue("key.bedrock_key_config.profile", undefined, { shouldDirty: true });
 								}
 							}}
 						>
-							<TabsList className="flex w-full justify-start">
+							<TabsList className="flex h-auto w-full flex-wrap justify-start">
 								<TabsTrigger data-testid="apikey-bedrock-iam-role-tab" value="iam_role">
 									{t("providers.keys.iamRoleInherited")}
+								</TabsTrigger>
+								<TabsTrigger data-testid="apikey-bedrock-profile-tab" value="profile">
+									{t("providers.keys.awsProfileSso")}
 								</TabsTrigger>
 								<TabsTrigger data-testid="apikey-bedrock-explicit-credentials-tab" value="explicit">
 									{t("providers.keys.explicitCredentials")}
@@ -2114,6 +2126,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							</TabsList>
 						</Tabs>
 						{bedrockAuthType === "iam_role" && <p className="text-muted-foreground text-sm">{t("providers.keys.iamRoleHelp")}</p>}
+						{bedrockAuthType === "profile" && <p className="text-muted-foreground text-sm">{t("providers.keys.awsProfileHelp")}</p>}
 						{bedrockAuthType === "api_key" && <p className="text-muted-foreground text-sm">{t("providers.keys.bearerApiKeyHelp")}</p>}
 					</div>
 
@@ -2189,7 +2202,11 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							<FormItem>
 								<FormLabel>{t("providers.keys.regionRequired")}</FormLabel>
 								<FormControl>
-									<SecretVarInput placeholder={t("providers.keys.awsRegionPlaceholder")} {...field} />
+									<SecretVarInput
+										data-testid="apikey-bedrock-region-input"
+										placeholder={t("providers.keys.awsRegionPlaceholder")}
+										{...field}
+									/>
 								</FormControl>
 								<FormMessage />
 							</FormItem>
@@ -2213,6 +2230,26 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 							</FormItem>
 						)}
 					/>
+					{bedrockAuthType === "profile" && (
+						<FormField
+							control={control}
+							name={`key.bedrock_key_config.profile`}
+							render={({ field }) => (
+								<FormItem>
+									<FormLabel>{t("providers.keys.awsProfileRequired")}</FormLabel>
+									<FormDescription>{t("providers.keys.awsProfileDescription")}</FormDescription>
+									<FormControl>
+										<SecretVarInput
+											data-testid="apikey-bedrock-profile-input"
+											placeholder={t("providers.keys.awsProfilePlaceholder")}
+											{...field}
+										/>
+									</FormControl>
+									<FormMessage />
+								</FormItem>
+							)}
+						/>
+					)}
 					{bedrockAuthType !== "api_key" && (
 						<>
 							<FormField

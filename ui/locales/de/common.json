@@ -326,7 +326,8 @@
 		"pinRight": "Rechts anheften"
 	},
 	"configSyncAlert": {
-		"message": "Diese Konfiguration wird aus <code0>config.json</code0> synchronisiert. Künftige Änderungen an config.json überschreiben Änderungen in der Oberfläche. Wenn Du config.json nur zum Bootstrappen der Anfangskonfiguration verwendest, kannst Du diesen Hinweis ignorieren."
+		"message": "Diese Konfiguration wird aus <code0>config.json</code0> synchronisiert. Künftige Änderungen an config.json überschreiben Änderungen in der Oberfläche. Wenn Du config.json nur zum Bootstrappen der Anfangskonfiguration verwendest, kannst Du diesen Hinweis ignorieren.",
+		"conflictMessage": "Dieser Schlüssel steht im Konflikt mit config.json; bei der Abgleichung wurden die gespeicherten Werte beibehalten. Speichere diesen Schlüssel, um die gespeicherten Werte zu behalten, oder leere config_hash über die API, um config.json beim nächsten Neustart zu übernehmen."
 	},
 	"configIssuesAlert": {
 		"title": "Ein Teil der config.json-Deklaration wurde nicht angewendet",
@@ -619,6 +620,10 @@
 		"enterTheVpcEndpointDnsName": "Geben Sie den DNS-Namen des Endpunkts aus der VPC-Konsole ein, nicht seine ID",
 		"regionIsRequiredForBedrockKeys": "Für Bedrock-Schlüssel ist eine Region erforderlich",
 		"bedrockAccessKeyPair": "Für Bedrock: Geben Sie Access Key und Secret Key beide an oder lassen Sie beide für die Authentifizierung über eine IAM-Rolle leer",
+		"bedrockProfileRequired": "AWS-Profil ist erforderlich",
+		"bedrockProfileMustBeNonEmpty": "Profil darf nicht leer sein, wenn es konfiguriert ist",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "Profil kann nicht mit expliziten AWS-Zugangsdaten kombiniert werden",
+		"bedrockProfileCannotBeCombinedWithApiKey": "AWS-Profil kann nicht mit einem Bedrock-API-Schlüssel kombiniert werden",
 		"regionIsRequiredForBedrockMantleKeys": "Für Bedrock Mantle-Schlüssel ist eine Region erforderlich",
 		"bedrockMantleAccessKeyPair": "Für Bedrock Mantle: Geben Sie Access Key und Secret Key beide an oder lassen Sie beide für die Authentifizierung über eine IAM-Rolle leer",
 		"regionIsRequiredForSagemakerKeys": "Für SageMaker-Schlüssel ist eine Region erforderlich",

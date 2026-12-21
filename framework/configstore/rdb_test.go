@@ -1198,6 +1198,84 @@ func TestProviderKeyReadsReturnCreationOrder(t *testing.T) {
 	assert.Equal(t, want, ids(keys))
 }
 
+func TestUpdateProviderKey_RejectsRenameWhileConfigAcceptancePendingOrClearing(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": {}}, nil))
+
+	key := schemas.Key{
+		ID:         "key-1",
+		Name:       "old-name",
+		Value:      *schemas.NewSecretVar("sk-test"),
+		Weight:     1,
+		ConfigHash: ConfigAcceptFileHashMarker,
+	}
+	require.NoError(t, store.CreateProviderKey(ctx, "openai", key))
+
+	renamed := key
+	renamed.Name = "new-name"
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, renamed), ErrProviderKeyConfigAcceptancePending)
+	stored := storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "old-name", stored.Name)
+	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// A stale conflict resolution must not overwrite the pending marker with a file hash.
+	stale := key
+	stale.ConfigHash = "stale-file-hash"
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, stale), ErrProviderKeyConfigResolutionStale)
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Re-writing the marker itself is allowed.
+	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, key))
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Simulate startup consuming the marker, then verify a rename with a new clear marker is
+	// rejected and an ordinary rename preserves the baseline.
+	require.NoError(t, store.DB().Exec("UPDATE config_keys SET config_hash = ? WHERE key_id = ?", "baseline-hash", key.ID).Error)
+	renamed = key
+	renamed.Name = "new-name"
+	renamed.ConfigHash = ConfigAcceptFileHashMarker
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, renamed), ErrProviderKeyRenameConfigClear)
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "old-name", stored.Name)
+	require.Equal(t, "baseline-hash", stored.ConfigHash)
+
+	renamed.ConfigHash = ""
+	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, renamed))
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "new-name", stored.Name)
+	require.Equal(t, "baseline-hash", stored.ConfigHash)
+}
+
+func TestUpdateProviderKey_RejectsStaleConflictAcknowledgement(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": {}}, nil))
+
+	key := schemas.Key{
+		ID:         "key-1",
+		Name:       "conflicted",
+		Value:      *schemas.NewSecretVar("sk-test"),
+		Weight:     1,
+		ConfigHash: ConfigConflictHash("file-hash-1"),
+	}
+	require.NoError(t, store.CreateProviderKey(ctx, "openai", key))
+
+	stale := key
+	stale.ConfigHash = ConfigConflictHash("file-hash-2")
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, stale), ErrProviderKeyConfigResolutionStale)
+	stored := storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, ConfigConflictHash("file-hash-1"), stored.ConfigHash)
+
+	// Acknowledging the marker still present on the locked row persists the bare file hash.
+	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, key))
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "file-hash-1", stored.ConfigHash)
+	require.False(t, IsConfigConflictHash(stored.ConfigHash))
+}
+
 func TestProviderKeyCRUD_ProviderMustExist(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()

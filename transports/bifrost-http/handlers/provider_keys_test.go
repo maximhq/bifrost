@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +23,9 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 func TestProviderKeyReadRedactsNestedSecrets(t *testing.T) {
@@ -2420,4 +2424,482 @@ func TestProviderKey_CoreWeaveForgeProjectRoundTrip(t *testing.T) {
 	if storedCleared.CoreWeaveForgeKeyConfig != nil {
 		t.Fatalf("explicit null did not clear project: %+v", storedCleared.CoreWeaveForgeKeyConfig)
 	}
+}
+
+func TestMergeUpdatedKey_BedrockProfile(t *testing.T) {
+	const profileName = "corporate-bedrock-profile-east"
+	oldRaw := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar(profileName),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	masked := oldRaw.BedrockKeyConfig.Profile.Redacted()
+	if !masked.IsMaskedPlaceholder() {
+		t.Fatal("test setup: profile preview is not a masked placeholder")
+	}
+	update := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: masked,
+			Region:  schemas.NewSecretVar("us-west-2"),
+		},
+	}
+
+	merged, err := (&ProviderHandler{}).mergeUpdatedKey(oldRaw, update)
+	if err != nil {
+		t.Fatalf("mergeUpdatedKey returned error: %v", err)
+	}
+	if got := merged.BedrockKeyConfig.Profile.GetValue(); got != profileName {
+		t.Fatalf("profile got %q, want stored %q", got, profileName)
+	}
+	if got := merged.BedrockKeyConfig.Region.GetValue(); got != "us-west-2" {
+		t.Fatalf("region edit was lost: got %q", got)
+	}
+}
+
+func TestUpdateProviderKey_BedrockProfileMaskedPlaceholderPersistsOriginal(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+	const profileName = "corporate-bedrock-profile-east"
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+	createCtx := newTestRequestCtx(`{"id":"k1","name":"bedrock-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"` + profileName + `"}}`)
+	createCtx.SetUserValue("provider", string(schemas.Bedrock))
+	h.createProviderKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	masked := stored.BedrockKeyConfig.Profile.Redacted()
+	require.True(t, masked.IsMaskedPlaceholder())
+	reqCtx := newTestRequestCtx(`{"name":"bedrock-profile","weight":0.5,"bedrock_key_config":{"region":"us-east-1","profile":"` + masked.GetValue() + `"}}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+
+	persisted, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.NotNil(t, persisted.BedrockKeyConfig)
+	require.NotNil(t, persisted.BedrockKeyConfig.Profile)
+	require.Equal(t, profileName, persisted.BedrockKeyConfig.Profile.GetValue(), "masked-placeholder update must persist the original profile, not the mask")
+	require.Equal(t, float64(0.5), *persisted.Weight)
+}
+
+func TestValidateProviderKeyBedrockProfile(t *testing.T) {
+	region := schemas.NewSecretVar("us-east-1")
+	cases := []struct {
+		name    string
+		key     schemas.Key
+		wantErr string
+	}{
+		{
+			name: "profile only",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region,
+			}},
+		},
+		{
+			name: "profile with assume role",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region, RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/Bedrock"),
+			}},
+		},
+		{
+			name: "profile through environment reference",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("env.BIFROST_BEDROCK_PROFILE"), Region: region,
+			}},
+		},
+		{
+			name: "blank profile",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar(""), Region: region,
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "whitespace-only profile",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("   "), Region: region,
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "profile with static credentials",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region,
+				AccessKey: *schemas.NewSecretVar("AKIAEXAMPLE"), SecretKey: *schemas.NewSecretVar("secret"),
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "profile with explicit session token",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region, SessionToken: schemas.NewSecretVar("temporary-token"),
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "profile with Bedrock API key",
+			key: schemas.Key{
+				Value: *schemas.NewSecretVar("bedrock-api-key"),
+				BedrockKeyConfig: &schemas.BedrockKeyConfig{
+					Profile: schemas.NewSecretVar("team-a"), Region: region,
+				},
+			},
+			wantErr: "bedrock_key_config.profile",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateProviderKeyURL(schemas.Bedrock, tc.key)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid Bedrock key, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestResolveConfigHashUpdate(t *testing.T) {
+	conflict := schemas.Key{ConfigHash: configstore.ConfigConflictHash("file-hash")}
+
+	merged := schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{}`), conflict, &merged)
+	require.Equal(t, conflict.ConfigHash, merged.ConfigHash, "saving a conflicted key carries the full marker for store verification")
+	require.False(t, merged.ConfigConflict)
+
+	merged = schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{"config_hash":""}`), conflict, &merged)
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, merged.ConfigHash, "an explicit empty config_hash accepts config.json on the next restart")
+	require.False(t, merged.ConfigConflict)
+
+	merged = schemas.Key{}
+	resolveConfigHashUpdate([]byte(`{"config_hash":null}`), conflict, &merged)
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, merged.ConfigHash, "an explicit null config_hash accepts config.json on the next restart")
+
+	normal := schemas.Key{ConfigHash: "normal-hash"}
+	merged = schemas.Key{ConfigHash: "normal-hash"}
+	resolveConfigHashUpdate([]byte(`{}`), normal, &merged)
+	require.Empty(t, merged.ConfigHash, "ordinary updates leave hash preservation to the store's locked read")
+	require.False(t, merged.ConfigConflict)
+
+	merged = schemas.Key{ConfigHash: "normal-hash"}
+	resolveConfigHashUpdate([]byte(`{"config_hash":"client-supplied-hash"}`), normal, &merged)
+	require.Empty(t, merged.ConfigHash, "a nonempty client-supplied config_hash is ignored")
+
+	merged = schemas.Key{ConfigHash: conflict.ConfigHash}
+	resolveConfigHashUpdate([]byte(`{"config_hash":"client-supplied-hash"}`), conflict, &merged)
+	require.Equal(t, conflict.ConfigHash, merged.ConfigHash, "a nonempty client-supplied config_hash acknowledges the stored conflict marker")
+	require.False(t, merged.ConfigConflict)
+
+	// Database-only keys have no file baseline to accept, so clearing their empty
+	// config_hash must not create a pending accept-file marker.
+	databaseOnly := schemas.Key{}
+	for _, body := range []string{`{"config_hash":""}`, `{"config_hash":null}`} {
+		merged = schemas.Key{ConfigHash: "stale"}
+		resolveConfigHashUpdate([]byte(body), databaseOnly, &merged)
+		require.Empty(t, merged.ConfigHash, "database-only keys must not get an accept-file marker")
+		require.False(t, merged.ConfigConflict)
+	}
+}
+
+type staleResolutionConfigStore struct {
+	configstore.ConfigStore
+	err error
+}
+
+func (s staleResolutionConfigStore) UpdateProviderKey(context.Context, schemas.ModelProvider, string, schemas.Key, ...*gorm.DB) error {
+	return s.err
+}
+
+func TestUpdateProviderKey_StaleResolutionReturnsConflict(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+	createCtx := newTestRequestCtx(`{"id":"k1","name":"bedrock-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"team-a"}}`)
+	createCtx.SetUserValue("provider", string(schemas.Bedrock))
+	h.createProviderKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+	before, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+
+	cfg.ConfigStore = staleResolutionConfigStore{ConfigStore: cfg.ConfigStore, err: configstore.ErrProviderKeyConfigResolutionStale}
+	reqCtx := newTestRequestCtx(`{"weight":0.5}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusConflict, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	require.Contains(t, string(reqCtx.Response.Body()), configstore.ErrProviderKeyConfigResolutionStale.Error())
+
+	after, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, *before.Weight, *after.Weight, "stale-resolution rejection must leave the stored key unchanged")
+	require.Equal(t, before.Name, after.Name)
+}
+
+func TestUpdateProviderKey_DatabaseOnlyKeyCanClearConfigHashAndRename(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+	createCtx := newTestRequestCtx(`{"id":"k1","name":"database-only-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"team-a"}}`)
+	createCtx.SetUserValue("provider", string(schemas.Bedrock))
+	h.createProviderKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Empty(t, stored.ConfigHash, "database-only key must start without a file baseline")
+
+	for _, body := range []string{`{"config_hash":""}`, `{"config_hash":null}`} {
+		reqCtx := newTestRequestCtx(body)
+		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+		reqCtx.SetUserValue("key_id", "k1")
+		h.updateProviderKey(reqCtx)
+		require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+		stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		require.Empty(t, stored.ConfigHash, "database-only clear must not persist an accept-file marker")
+	}
+
+	reqCtx := newTestRequestCtx(`{"name":"database-only-profile-renamed"}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "database-only-profile-renamed", stored.Name)
+	require.Empty(t, stored.ConfigHash)
+}
+
+// TestUpdateProviderKey_ResolvesConfigConflictAndPersists pins the conflict resolution path through
+// the real update handler and database write: saving a conflicted key resolves in favor of stored
+// values and persists the acknowledged file hash, while an explicit empty config_hash persists
+// the accept-file marker for reconciliation on the next restart.
+func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	fileKey := schemas.Key{
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	fileHash, err := configstore.GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+	key := fileKey
+	key.ID = "k1"
+	key.Weight = 0.25
+	key.ConfigHash = configstore.ConfigConflictHash(fileHash)
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: {key}})
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+
+	reqCtx := newTestRequestCtx(`{"name":"bedrock-profile","weight":0.5}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, fileHash, stored.ConfigHash, "saving a conflicted key must persist the acknowledged file hash")
+	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+	require.Equal(t, 0.5, *stored.Weight)
+
+	// Re-establish the conflict and resolve it by explicitly accepting config.json.
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET config_hash = ? WHERE key_id = ?", configstore.ConfigConflictHash(fileHash), "k1").Error)
+	reqCtx = newTestRequestCtx(`{"config_hash":""}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash, "explicit clear must persist the accept-file marker")
+
+	// Renaming while config.json acceptance is pending would strand the accept-file marker on a
+	// row reconciliation can no longer match by name.
+	reqCtx = newTestRequestCtx(`{"name":"renamed-profile"}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusBadRequest, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "bedrock-profile", stored.Name, "pending-marker rename must leave the stored key unchanged")
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Once startup consumes the marker, renaming while clearing config_hash still breaks the
+	// file baseline, so reject both clear forms while keeping the stored name and hash unchanged.
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET config_hash = ? WHERE key_id = ?", fileHash, "k1").Error)
+	for _, body := range []string{`{"name":"renamed-profile","config_hash":""}`, `{"name":"renamed-profile","config_hash":null}`} {
+		reqCtx = newTestRequestCtx(body)
+		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+		reqCtx.SetUserValue("key_id", "k1")
+		h.updateProviderKey(reqCtx)
+		require.Equal(t, fasthttp.StatusBadRequest, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	}
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "bedrock-profile", stored.Name, "rejected rename must leave the stored key unchanged")
+	require.Equal(t, fileHash, stored.ConfigHash)
+
+	// A plain rename of a consumed file-backed key is still allowed and preserves the baseline hash.
+	reqCtx = newTestRequestCtx(`{"name":"renamed-profile"}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "renamed-profile", stored.Name)
+	require.Equal(t, fileHash, stored.ConfigHash)
+}
+
+// TestProviderKeyConflictResolution_SurvivesStartupReload exercises both conflict resolution
+// paths end to end: an update through the handler, then a real startup reload through
+// lib.LoadConfig. An ordinary save acknowledges the conflicted file hash and keeps stored values;
+// an explicit empty config_hash persists the accept-file marker and applies config.json on the
+// next startup.
+func TestProviderKeyConflictResolution_SurvivesStartupReload(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+	t.Setenv("BIFROST_CONFLICT_TEST_PROFILE", "team-a")
+
+	dir := t.TempDir()
+	configJSON := `{"$schema":"https://www.getbifrost.ai/schema","providers":{"bedrock":{"keys":[{"id":"k1","name":"bedrock-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"env.BIFROST_CONFLICT_TEST_PROFILE"}}]}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(configJSON), 0o600))
+
+	fileKey := schemas.Key{
+		ID:     "k1",
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("env.BIFROST_CONFLICT_TEST_PROFILE"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	fileHash, err := configstore.GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+
+	load := func() *lib.Config {
+		t.Helper()
+		cfg, err := lib.LoadConfig(ctx, dir)
+		require.NoError(t, err)
+		return cfg
+	}
+	storeKey := func(cfg *lib.Config, key schemas.Key) {
+		t.Helper()
+		require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	}
+	readKey := func(cfg *lib.Config) schemas.Key {
+		t.Helper()
+		row, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		return configstore.SchemaKeyFromTableKey(*row)
+	}
+	updateThroughHandler := func(cfg *lib.Config, body string) {
+		t.Helper()
+		h := withLiveProviders(&ProviderHandler{config: cfg, configStore: cfg.ConfigStore, manager: &mockProviderManager{}})
+		attachBifrostClient(t, cfg)
+		reqCtx := newTestRequestCtx(body)
+		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+		reqCtx.SetUserValue("key_id", "k1")
+		h.updateProviderKey(reqCtx)
+		require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	}
+
+	// Seed a persisted conflict with a dashboard weight edit.
+	cfg := load()
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET weight = ?, config_hash = ? WHERE key_id = ?", 0.25, configstore.ConfigConflictHash(fileHash), "k1").Error)
+	cfg.Close(ctx)
+
+	// Startup sees the conflict marker and preserves the dashboard edit.
+	cfg = load()
+	stored := readKey(cfg)
+	require.Equal(t, 0.25, stored.Weight)
+	require.True(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+
+	// Path 1: an ordinary save resolves the conflict in favor of stored values.
+	updateThroughHandler(cfg, `{"name":"bedrock-profile","weight":0.5}`)
+	stored = readKey(cfg)
+	require.Equal(t, fileHash, stored.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+	cfg.Close(ctx)
+
+	// Reload: the file is unchanged, so the saved stored weight survives.
+	cfg = load()
+	stored = readKey(cfg)
+	require.Equal(t, 0.5, stored.Weight, "saving the conflicted key must keep stored values across startup")
+	require.Equal(t, fileHash, stored.ConfigHash)
+
+	// Path 2: re-establish the conflict, then explicitly accept config.json through the handler.
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET weight = ?, config_hash = ? WHERE key_id = ?", 0.25, configstore.ConfigConflictHash(fileHash), "k1").Error)
+	cfg.Close(ctx)
+
+	cfg = load()
+	require.True(t, configstore.IsConfigConflictHash(readKey(cfg).ConfigHash))
+	updateThroughHandler(cfg, `{"config_hash":""}`)
+	row, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, configstore.ConfigAcceptFileHashMarker, row.ConfigHash)
+	cfg.Close(ctx)
+
+	// Reload: the accept-file marker applies the config.json weight and stores the file hash.
+	cfg = load()
+	stored = readKey(cfg)
+	require.Equal(t, float64(1), stored.Weight, "accepting config.json must apply the file version on startup")
+	require.Equal(t, fileHash, stored.ConfigHash, "accepting config.json must store the original file hash")
+	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+
+	// A dashboard edit after accepting config.json must survive another restart against the
+	// unchanged file because the stored baseline is the original file hash.
+	stored.Weight = 0.5
+	storeKey(cfg, stored)
+	cfg.Close(ctx)
+
+	cfg = load()
+	defer cfg.Close(ctx)
+	stored = readKey(cfg)
+	require.Equal(t, 0.5, stored.Weight, "dashboard edits after accepting config.json must survive restart")
+	require.Equal(t, fileHash, stored.ConfigHash)
+
+	// A delayed ordinary update based on a stale accept-file marker must not restore the
+	// consumed marker; UpdateProviderKey keeps the locked stored hash when the request omits it.
+	stale := stored
+	stale.ConfigHash = configstore.ConfigAcceptFileHashMarker
+	stale.Weight = 0.25
+	resolveConfigHashUpdate([]byte(`{"weight":0.25}`), stale, &stale)
+	require.Empty(t, stale.ConfigHash)
+	storeKey(cfg, stale)
+	stored = readKey(cfg)
+	require.Equal(t, fileHash, stored.ConfigHash, "stale accept-file marker must not be restored")
+	require.Equal(t, 0.25, stored.Weight)
 }

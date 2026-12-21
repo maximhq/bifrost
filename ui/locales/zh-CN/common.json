@@ -326,7 +326,8 @@
 		"pinRight": "固定到右侧"
 	},
 	"configSyncAlert": {
-		"message": "此配置已从 <code0>config.json</code0> 同步。今后对 config.json 的任何更新都会覆盖在界面中所做的更改。如果你只是用 config.json 引导初始配置，可以忽略此提示。"
+		"message": "此配置已从 <code0>config.json</code0> 同步。今后对 config.json 的任何更新都会覆盖在界面中所做的更改。如果你只是用 config.json 引导初始配置，可以忽略此提示。",
+		"conflictMessage": "此密钥与 config.json 冲突，协调时保留了已存储的值。保存此密钥以保留已存储的值，或通过 API 清除 config_hash 以在下次重启时接受 config.json。"
 	},
 	"configIssuesAlert": {
 		"title": "config.json 声明的部分内容未被应用",
@@ -619,6 +620,10 @@
 		"enterTheVpcEndpointDnsName": "请输入 VPC 控制台中端点的 DNS 名称，而不是其 ID",
 		"regionIsRequiredForBedrockKeys": "Bedrock 密钥需要填写区域",
 		"bedrockAccessKeyPair": "Bedrock：请同时填写 Access Key 和 Secret Key，或两者都留空以使用 IAM 角色认证",
+		"bedrockProfileRequired": "需要 AWS 配置文件",
+		"bedrockProfileMustBeNonEmpty": "配置配置文件时不能为空",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "配置文件不能与显式 AWS 凭据一起使用",
+		"bedrockProfileCannotBeCombinedWithApiKey": "AWS 配置文件不能与 Bedrock API 密钥一起使用",
 		"regionIsRequiredForBedrockMantleKeys": "Bedrock Mantle 密钥需要填写区域",
 		"bedrockMantleAccessKeyPair": "Bedrock Mantle：请同时填写 Access Key 和 Secret Key，或两者都留空以使用 IAM 角色认证",
 		"regionIsRequiredForSagemakerKeys": "SageMaker 密钥需要填写区域",

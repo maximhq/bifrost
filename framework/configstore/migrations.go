@@ -648,6 +648,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
+	{IDs: []string{"add_bedrock_profile_column"}, run: migrationAddBedrockProfileColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -7300,6 +7301,39 @@ func migrationWidenEncryptedVarcharColumns(ctx context.Context, db *gorm.DB, log
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error while running widen encrypted varchar columns migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationAddBedrockProfileColumn adds the bedrock_profile column to the config_keys
+// table so Bedrock keys can select a named profile from ~/.aws/config / ~/.aws/credentials
+// (including AWS SSO profiles) for the default credential chain.
+func migrationAddBedrockProfileColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_bedrock_profile_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableKey{}, "bedrock_profile"); err != nil {
+				return fmt.Errorf("failed to add bedrock_profile column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := dropColumnIfExists(tx, logger, &tables.TableKey{}, "bedrock_profile"); err != nil {
+				return fmt.Errorf("failed to drop bedrock_profile column: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running bedrock profile column migration: %s", err.Error())
 	}
 	return nil
 }

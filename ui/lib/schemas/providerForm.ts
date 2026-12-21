@@ -163,6 +163,7 @@ const BedrockKeyConfigSchema = z
 		secret_key: z.string(),
 		session_token: z.string().optional(),
 		region: z.string().min(1, msg("validation.regionIsRequiredForBedrockKeys")),
+		profile: z.string().optional(),
 		role_arn: z.string().optional(),
 		external_id: z.string().optional(),
 		session_name: z.string().optional(),
@@ -195,6 +196,29 @@ const BedrockKeyConfigSchema = z
 		{
 			...msg("validation.bedrockAccessKeyPair"),
 			path: ["access_key"],
+		},
+	)
+	.refine(
+		(data) => {
+			return data.profile === undefined || data.profile === "" || data.profile.trim() !== "";
+		},
+		{
+			...msg("validation.bedrockProfileMustBeNonEmpty"),
+			path: ["profile"],
+		},
+	)
+	.refine(
+		(data) => {
+			const profile = data.profile?.trim() || "";
+			if (profile === "") return true;
+			const accessKey = data.access_key?.trim() || "";
+			const secretKey = data.secret_key?.trim() || "";
+			const sessionToken = data.session_token?.trim() || "";
+			return accessKey === "" && secretKey === "" && sessionToken === "";
+		},
+		{
+			...msg("validation.bedrockProfileCannotBeCombinedWithExplicitCredentials"),
+			path: ["profile"],
 		},
 	);
 
@@ -264,32 +288,37 @@ const ReplicateKeyConfigSchema = z.object({
 	use_deployments_endpoint: z.boolean().optional(),
 });
 
-const KeySchema = z.object({
-	id: z.string(),
-	name: z.string().min(1, msg("validation.keyNameIsRequired")),
-	value: z.string(),
-	models: z.array(z.string()),
-	weight: z.number().min(0.1, msg("validation.keyWeightsMustBeBetween01And1")).max(1, msg("validation.keyWeightsMustBeBetween01And1")),
-	aliases: z
-		.record(z.string(), aliasConfigSchema)
-		.optional()
-		.refine((value) => !value || isValidAliases(value), msg("validation.deploymentsMustHaveAModelIdOnEveryRow"))
-		.refine(
-			(value) => !value || Object.entries(value).every(([name, cfg]) => !validatePatternAlias(name, cfg.model_id, cfg.model_name)),
-			msg("validation.deploymentPatternInvalid"),
-		),
-	azure_key_config: AzureKeyConfigSchema.optional(),
-	vertex_key_config: VertexKeyConfigSchema.optional(),
-	bedrock_key_config: BedrockKeyConfigSchema.optional(),
-	bedrock_mantle_key_config: BedrockMantleKeyConfigSchema.optional(),
-	sagemaker_key_config: SageMakerKeyConfigSchema.optional(),
-	replicate_key_config: ReplicateKeyConfigSchema.optional(),
-	oauth_key_config: oauthKeyConfigSchema.optional(),
-	anthropic_key_config: anthropicKeyConfigSchema.optional(),
-	use_for_batch_api: z.boolean().optional(),
-	// Tri-state: null/absent inherits, true forces content off, false forces it on.
-	disable_content_logging: z.boolean().nullable().optional(),
-});
+const KeySchema = z
+	.object({
+		id: z.string(),
+		name: z.string().min(1, msg("validation.keyNameIsRequired")),
+		value: z.string(),
+		models: z.array(z.string()),
+		weight: z.number().min(0.1, msg("validation.keyWeightsMustBeBetween01And1")).max(1, msg("validation.keyWeightsMustBeBetween01And1")),
+		aliases: z
+			.record(z.string(), aliasConfigSchema)
+			.optional()
+			.refine((value) => !value || isValidAliases(value), msg("validation.deploymentsMustHaveAModelIdOnEveryRow"))
+			.refine(
+				(value) => !value || Object.entries(value).every(([name, cfg]) => !validatePatternAlias(name, cfg.model_id, cfg.model_name)),
+				msg("validation.deploymentPatternInvalid"),
+			),
+		azure_key_config: AzureKeyConfigSchema.optional(),
+		vertex_key_config: VertexKeyConfigSchema.optional(),
+		bedrock_key_config: BedrockKeyConfigSchema.optional(),
+		bedrock_mantle_key_config: BedrockMantleKeyConfigSchema.optional(),
+		sagemaker_key_config: SageMakerKeyConfigSchema.optional(),
+		replicate_key_config: ReplicateKeyConfigSchema.optional(),
+		oauth_key_config: oauthKeyConfigSchema.optional(),
+		anthropic_key_config: anthropicKeyConfigSchema.optional(),
+		use_for_batch_api: z.boolean().optional(),
+		// Tri-state: null/absent inherits, true forces content off, false forces it on.
+		disable_content_logging: z.boolean().nullable().optional(),
+	})
+	.refine((data) => !data.bedrock_key_config?.profile?.trim() || !data.value.trim(), {
+		...msg("validation.bedrockProfileCannotBeCombinedWithApiKey"),
+		path: ["bedrock_key_config", "profile"],
+	});
 
 // Main provider form schema
 export const ProviderFormSchema = z

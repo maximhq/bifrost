@@ -385,6 +385,10 @@
 		"enterTheVpcEndpointDnsName": "Enter the endpoint's DNS name from the VPC console, not its ID",
 		"regionIsRequiredForBedrockKeys": "Region is required for Bedrock keys",
 		"bedrockAccessKeyPair": "For Bedrock: either provide both Access Key and Secret Key, or leave both empty for IAM role authentication",
+		"bedrockProfileRequired": "AWS Profile is required",
+		"bedrockProfileMustBeNonEmpty": "Profile must be non-empty when configured",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "Profile cannot be combined with explicit AWS credentials",
+		"bedrockProfileCannotBeCombinedWithApiKey": "AWS Profile cannot be combined with a Bedrock API key",
 		"regionIsRequiredForBedrockMantleKeys": "Region is required for Bedrock Mantle keys",
 		"bedrockMantleAccessKeyPair": "For Bedrock Mantle: either provide both Access Key and Secret Key, or leave both empty for IAM role authentication",
 		"regionIsRequiredForSagemakerKeys": "Region is required for SageMaker keys",
@@ -544,7 +548,8 @@
 		"pinRight": "Pin to right"
 	},
 	"configSyncAlert": {
-		"message": "This config is synced from <code0>config.json</code0>. Any future updates to config.json will overwrite UI changes. If you are using config.json to bootstrap the initial config, you can ignore this alert."
+		"message": "This config is synced from <code0>config.json</code0>. Any future updates to config.json will overwrite UI changes. If you are using config.json to bootstrap the initial config, you can ignore this alert.",
+		"conflictMessage": "This key conflicts with config.json and reconciliation kept the stored values. Save this key to keep the stored values, or clear config_hash through the API to accept config.json on the next restart."
 	},
 	"configIssuesAlert": {
 		"title": "Part of the config.json declaration was not applied",

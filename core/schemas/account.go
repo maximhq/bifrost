@@ -168,10 +168,11 @@ type Key struct {
 	// or user that decides outranks either value; inside the tier any true wins, so false holds only
 	// when no peer says true. It is stamped when core selects the key.
 	DisableContentLogging *bool               `json:"disable_content_logging,omitempty"`
-	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"` // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
-	ConfigHash            string              `json:"config_hash,omitempty"`  // Hash of config.json version, used for change detection
-	Status                KeyStatusType       `json:"status,omitempty"`       // Status of key
-	Description           string              `json:"description,omitempty"`  // Description of key
+	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"`    // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
+	ConfigHash            string              `json:"config_hash,omitempty"`     // Hash of config.json version, used for change detection
+	ConfigConflict        bool                `json:"config_conflict,omitempty"` // True when config.json reconciliation kept stored values over an unverifiable legacy hash
+	Status                KeyStatusType       `json:"status,omitempty"`          // Status of key
+	Description           string              `json:"description,omitempty"`     // Description of key
 }
 
 // SupportsVLLMModel reports whether model resolves to the key's configured vLLM
@@ -1255,6 +1256,7 @@ type BedrockKeyConfig struct {
 	AccessKey    SecretVar  `json:"access_key,omitempty"`    // AWS access key for authentication
 	SecretKey    SecretVar  `json:"secret_key,omitempty"`    // AWS secret access key for authentication
 	SessionToken *SecretVar `json:"session_token,omitempty"` // AWS session token for temporary credentials
+	Profile      *SecretVar `json:"profile,omitempty"`       // Named AWS profile, including SSO profiles
 	Region       *SecretVar `json:"region,omitempty"`        // AWS region for service access
 	ARN          *SecretVar `json:"arn,omitempty"`           // Amazon Resource Name for resource identification
 	// IAM role for STS AssumeRole
@@ -1279,6 +1281,7 @@ type BedrockKeyConfig struct {
 }
 
 // NOTE: To use Bedrock IAM role authentication, set both AccessKey and SecretKey to empty strings.
+// To use a non-default named profile (including SSO), set Profile while leaving AccessKey/SecretKey empty.
 // To use Bedrock API Key authentication, set Value in Key struct instead.
 
 // BedrockMantleKeyConfig represents the Bedrock Mantle-specific configuration. Mantle serves

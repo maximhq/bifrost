@@ -153,6 +153,17 @@ func validateKey(providerKey schemas.ModelProvider, key *schemas.Key) error {
 		if key.BedrockKeyConfig == nil {
 			key.BedrockKeyConfig = &schemas.BedrockKeyConfig{}
 		}
+		if profile := key.BedrockKeyConfig.Profile; profile != nil {
+			if !profile.IsSet() || (profile.GetValue() != "" && strings.TrimSpace(profile.GetValue()) == "") {
+				return fmt.Errorf("bedrock_key_config.profile must be non-empty when configured")
+			}
+			if key.Value.IsSet() ||
+				key.BedrockKeyConfig.AccessKey.IsSet() ||
+				key.BedrockKeyConfig.SecretKey.IsSet() ||
+				key.BedrockKeyConfig.SessionToken.IsSet() {
+				return fmt.Errorf("bedrock_key_config.profile cannot be combined with explicit credentials or a Bedrock API key")
+			}
+		}
 	case schemas.BedrockMantle:
 		// BedrockMantleKeyConfig is optional — an empty config is valid for IRSA / ambient credential auth.
 		if key.BedrockMantleKeyConfig == nil {

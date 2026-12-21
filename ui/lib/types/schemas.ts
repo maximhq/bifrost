@@ -386,10 +386,11 @@ export const bedrockEndpointsSchema = z.object({
 // Bedrock key config schema
 export const bedrockKeyConfigSchema = z
 	.object({
-		_auth_type: z.enum(["iam_role", "explicit", "api_key"]).optional(),
+		_auth_type: z.enum(["iam_role", "profile", "explicit", "api_key"]).optional(),
 		access_key: secretVarSchema.optional(),
 		secret_key: secretVarSchema.optional(),
 		session_token: secretVarSchema.optional(),
+		profile: secretVarSchema.optional(),
 		region: secretVarSchema.optional(),
 		role_arn: secretVarSchema.optional(),
 		external_id: secretVarSchema.optional(),
@@ -425,6 +426,26 @@ export const bedrockKeyConfigSchema = z
 		{
 			error: () => i18n.t("validation.bothAccessKeyAndSecretKeyAreRequiredForExplicit"),
 			path: ["access_key"],
+		},
+	)
+	.refine(
+		(data) => {
+			if (data._auth_type !== "profile") return true;
+			return isSecretVarSet(data.profile);
+		},
+		{
+			error: () => i18n.t("validation.bedrockProfileRequired"),
+			path: ["profile"],
+		},
+	)
+	.refine(
+		(data) => {
+			if (!isSecretVarSet(data.profile)) return true;
+			return !isSecretVarSet(data.access_key) && !isSecretVarSet(data.secret_key) && !isSecretVarSet(data.session_token);
+		},
+		{
+			error: () => i18n.t("validation.bedrockProfileCannotBeCombinedWithExplicitCredentials"),
+			path: ["profile"],
 		},
 	);
 
@@ -1051,6 +1072,10 @@ export const modelProviderKeySchema = z
 		// null clears a stored tier: the key update API keeps every field the payload omits.
 		service_tier: serviceTierSchema.nullable().optional(),
 		enabled: z.boolean().optional(),
+	})
+	.refine((data) => !isSecretVarSet(data.bedrock_key_config?.profile) || !isSecretVarSet(data.value), {
+		error: () => i18n.t("validation.bedrockProfileCannotBeCombinedWithApiKey"),
+		path: ["bedrock_key_config", "profile"],
 	})
 	.refine(
 		(data) => {

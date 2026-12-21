@@ -27643,6 +27643,694 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 	})
 }
 
+// TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits pins the upgrade path from
+// the legacy Bedrock profile hash that included the resolved env value. An unchanged file keeps
+// the stored profile and dashboard edits and upgrades ConfigHash to the marked source-based form.
+// When the legacy baseline is ambiguous, reconciliation keeps the stored key and persists an
+// explicit conflict marker, which survives another restart and can be resolved by clearing
+// config_hash to accept the file version. Literal profiles and differing references keep the
+// normal replacement behavior.
+func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testing.T) {
+	SetLogger(&testLogger{})
+	t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+	fileKey := func(weight float64) schemas.Key {
+		return schemas.Key{
+			Name:   "bedrock-profile",
+			Weight: weight,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("env.RECONCILE_TEST_BEDROCK_PROFILE"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+	}
+	file := fileKey(1)
+	current, err := configstore.GenerateKeyHash(file)
+	require.NoError(t, err)
+	legacy, err := configstore.LegacyBedrockProfileKeyHash(file)
+	require.NoError(t, err)
+	require.NotEqual(t, current, legacy)
+
+	t.Run("unchanged file keeps distinct stored profile and dashboard edit", func(t *testing.T) {
+		storedConfig := *file.BedrockKeyConfig // copy before editing so the file key stays untouched
+		storedConfig.Profile = schemas.NewSecretVar("stored-profile")
+		dbKey := file
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25 // edited through the API after the last sync
+		dbKey.BedrockKeyConfig = &storedConfig
+		dbKey.ConfigHash = legacy
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash format change")
+		require.Equal(t, "stored-profile", merged[0].BedrockKeyConfig.Profile.GetValue(), "the stored profile must survive the hash format change")
+		require.Equal(t, "env.RECONCILE_TEST_BEDROCK_PROFILE", file.BedrockKeyConfig.Profile.GetRawRef(), "the file key must not be mutated")
+		require.Equal(t, current, merged[0].ConfigHash, "the stored hash must be upgraded to the marked source-based form")
+		require.False(t, merged[0].ConfigConflict)
+	})
+
+	t.Run("env rotation before first restart preserves stored key and persists conflict", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v2")
+		dbKey := fileKey(1) // loaded from DB now resolves the rotated env value
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.ConfigHash = legacy // stored from the old resolved value team-v1
+		fileV2 := fileKey(1)
+		currentV2, err := configstore.GenerateKeyHash(fileV2)
+		require.NoError(t, err)
+		require.Equal(t, current, currentV2, "source-based hash is stable across env rotation")
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard edit must survive an env rotation before first restart")
+		require.True(t, merged[0].ConfigConflict, "an ambiguous baseline must persist an explicit conflict")
+		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
+
+		// Save the conflicted result, then make another dashboard edit. Reconciling the unchanged
+		// file again must keep that edit and keep the conflict marker.
+		saved := merged[0]
+		saved.Weight = 0.5
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{saved})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.5, merged[0].Weight, "a later dashboard edit must survive repeated reconciliation of the unchanged file")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
+	})
+
+	t.Run("dashboard profile and weight edit then env rotation preserves stored edits and persists conflict", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		storedConfig := *file.BedrockKeyConfig // copy before editing so the file key stays untouched
+		storedConfig.Profile = schemas.NewSecretVar("stored-profile")
+		dbKey := file
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.BedrockKeyConfig = &storedConfig
+		dbKey.ConfigHash = legacy
+
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v2")
+		fileV2 := fileKey(1)
+		currentV2, err := configstore.GenerateKeyHash(fileV2)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard weight edit must survive env rotation before first restart")
+		require.Equal(t, "stored-profile", merged[0].BedrockKeyConfig.Profile.GetValue(), "the dashboard profile edit must survive env rotation before first restart")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
+	})
+
+	t.Run("dashboard edit then file-weight edit persists conflict across restart and supports resolution", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		dbKey := fileKey(1)
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.ConfigHash = legacy // legacy baseline from file weight 1
+		edited := fileKey(2)
+		editedHash, err := configstore.GenerateKeyHash(edited)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard edit must be preserved")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(editedHash), merged[0].ConfigHash)
+
+		// Persist the conflicted result and reconcile the unchanged file again on another restart.
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{merged[0]})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the persisted conflict must keep the dashboard edit across restart")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(editedHash), merged[0].ConfigHash)
+
+		// Saving through the API resolves in favor of stored values: the conflict marker is
+		// replaced with the acknowledged file hash, so a restart keeps the stored edit.
+		resolved := merged[0]
+		resolved.ConfigHash = editedHash
+		resolved.ConfigConflict = false
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{resolved})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "a saved conflict resolution must keep the stored edit on restart")
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
+
+		// Clearing config_hash accepts the file version on the next restart.
+		cleared := merged[0]
+		cleared.ConfigHash = ""
+		cleared.ConfigConflict = false
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{cleared})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight, "clearing config_hash must accept the file version")
+		require.False(t, merged[0].ConfigConflict)
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+
+		// The handler persists an explicit accept-file marker instead of an empty hash; it must
+		// take the file key even when the stored and file hashes would otherwise match.
+		accepted := merged[0]
+		accepted.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		accepted.ConfigConflict = false
+		accepted.Weight = 0.25
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{accepted})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight, "the accept-file marker must accept the file version")
+		require.False(t, merged[0].ConfigConflict)
+		require.Equal(t, editedHash, merged[0].ConfigHash, "accepting config.json must keep the original file hash")
+
+		// A disabled stored key whose config.json omits enabled must become active when the
+		// operator accepts config.json, even though nil and false hash the same.
+		disabled := false
+		disabledKey := file
+		disabledKey.ID = "key-1"
+		disabledKey.Enabled = &disabled
+		disabledKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{disabledKey})
+		require.Len(t, merged, 1)
+		require.NotNil(t, merged[0].Enabled)
+		require.True(t, *merged[0].Enabled, "accepting config.json must take the file key even when hashes match")
+		expectedDisabledAcceptHash, err := configstore.GenerateKeyHash(file)
+		require.NoError(t, err)
+		require.Equal(t, expectedDisabledAcceptHash, merged[0].ConfigHash, "defaulting enabled must not change the acknowledged file hash")
+		require.False(t, merged[0].ConfigConflict)
+	})
+
+	t.Run("two consecutive file edits after migration are both applied", func(t *testing.T) {
+		first := fileKey(1)
+		firstHash, err := configstore.GenerateKeyHash(first)
+		require.NoError(t, err)
+		dbKey := first
+		dbKey.ID = "key-1"
+		dbKey.ConfigHash = firstHash
+
+		second := fileKey(2)
+		secondHash, err := configstore.GenerateKeyHash(second)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{second}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight)
+		require.Equal(t, secondHash, merged[0].ConfigHash)
+
+		third := fileKey(3)
+		thirdHash, err := configstore.GenerateKeyHash(third)
+		require.NoError(t, err)
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{third}, []schemas.Key{merged[0]})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(3), merged[0].Weight, "a second file edit must not be treated as an ambiguous legacy hash")
+		require.Equal(t, thirdHash, merged[0].ConfigHash)
+	})
+
+	t.Run("edited file still replaces stored key", func(t *testing.T) {
+		dbKey := file
+		dbKey.ID = "key-1"
+		dbKey.ConfigHash = legacy // stored key is the old file, env value unchanged
+		edited := fileKey(2)
+		editedHash, err := configstore.GenerateKeyHash(edited)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight, "a changed config.json must still replace the stored key")
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
+	})
+
+	t.Run("stored profile removal and weight edit survive env rotation", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		dbKey := file
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.BedrockKeyConfig = &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")}
+		dbKey.ConfigHash = legacy // stored from the old resolved value team-v1
+
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v2")
+		fileV2 := fileKey(1)
+		currentV2, err := configstore.GenerateKeyHash(fileV2)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard weight edit must survive env rotation after profile removal")
+		require.Nil(t, merged[0].BedrockKeyConfig.Profile, "the dashboard profile removal must survive env rotation")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
+	})
+
+	t.Run("file adding profile to unedited profile-less key replaces stored key", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		noProfile := file
+		noProfile.ID = "key-1"
+		noProfile.BedrockKeyConfig = &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")}
+		noProfileLegacy, err := configstore.LegacyBedrockProfileKeyHash(noProfile)
+		require.NoError(t, err)
+		noProfile.ConfigHash = noProfileLegacy
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{noProfile})
+		require.Len(t, merged, 1)
+		require.NotNil(t, merged[0].BedrockKeyConfig.Profile)
+		require.Equal(t, "team-v1", merged[0].BedrockKeyConfig.Profile.GetValue(), "adding a profile to the file must replace the unedited profile-less key")
+		require.Equal(t, float64(1), merged[0].Weight)
+		require.Equal(t, current, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
+	})
+
+	t.Run("literal profiles retain replacement behavior", func(t *testing.T) {
+		literalFile := schemas.Key{Name: "bedrock-literal", Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"), Region: schemas.NewSecretVar("us-east-1"),
+		}}
+		literalLegacy, err := configstore.LegacyBedrockProfileKeyHash(literalFile)
+		require.NoError(t, err)
+		literalDB := literalFile
+		literalDB.ID = "key-1"
+		literalDB.Weight = 0.25
+		literalDB.ConfigHash = literalLegacy
+		literalEdited := literalFile
+		literalEdited.Weight = 2
+		literalHash, err := configstore.GenerateKeyHash(literalEdited)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{literalEdited}, []schemas.Key{literalDB})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight)
+		require.Equal(t, literalHash, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
+	})
+}
+
+// TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits pins the upgrade path for
+// keys hashed before use_openai_endpoints was included: an unchanged file keeps dashboard edits
+// and upgrades the hash, while an edited file still replaces the stored key.
+func TestReconcileProviderKeys_LegacyOpenAIEndpointsHashKeepsStoredEdits(t *testing.T) {
+	SetLogger(&testLogger{})
+	trueVal := true
+	fileKey := schemas.Key{
+		Name:               "bedrock-openai-endpoints",
+		Value:              *schemas.NewSecretVar("sk"),
+		Weight:             1,
+		UseOpenAIEndpoints: &trueVal,
+		BedrockKeyConfig:   &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+	}
+	current, err := configstore.GenerateKeyHash(fileKey)
+	require.NoError(t, err)
+	legacy, err := configstore.LegacyOpenAIEndpointsKeyHash(fileKey)
+	require.NoError(t, err)
+	require.NotEqual(t, current, legacy)
+
+	t.Run("unchanged file keeps dashboard edit", func(t *testing.T) {
+		dbKey := fileKey
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.ConfigHash = legacy
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileKey}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash upgrade")
+		require.Equal(t, current, merged[0].ConfigHash)
+	})
+
+	t.Run("edited file still replaces stored key", func(t *testing.T) {
+		dbKey := fileKey
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.ConfigHash = legacy
+		edited := fileKey
+		edited.Weight = 2
+		editedHash, err := configstore.GenerateKeyHash(edited)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{edited}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, float64(2), merged[0].Weight)
+		require.Equal(t, editedHash, merged[0].ConfigHash)
+	})
+
+	t.Run("ambiguous use_openai_endpoints flag edits persist conflict", func(t *testing.T) {
+		falseVal := false
+		storedFalse := schemas.Key{
+			Name:               "bedrock-openai-endpoints",
+			Value:              *schemas.NewSecretVar("sk"),
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			BedrockKeyConfig:   &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+		}
+		storedFalse.ID = "key-1"
+		storedFalseHash, err := configstore.GenerateKeyHash(storedFalse)
+		require.NoError(t, err)
+		storedFalse.ConfigHash = storedFalseHash
+
+		fileTrue := storedFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+		require.NotEqual(t, storedFalseHash, fileTrueHash)
+
+		// Genuine false-to-true file edit: the old true baseline collides with current false,
+		// so reconciliation preserves stored false and persists a conflict instead of
+		// silently acknowledging the unapplied file change.
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.NotNil(t, merged[0].UseOpenAIEndpoints)
+		require.False(t, *merged[0].UseOpenAIEndpoints, "the stored false must be preserved as a conflict")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+
+		// Dashboard edit true-to-false before upgrade: the unchanged file is true, and the
+		// legacy hash matches; preserve the dashboard false and persist a conflict.
+		legacyTrue := storedFalse
+		legacyTrue.UseOpenAIEndpoints = &trueVal
+		legacyTrueHash, err := configstore.LegacyOpenAIEndpointsKeyHash(legacyTrue)
+		require.NoError(t, err)
+		dashboardFalse := storedFalse
+		dashboardFalse.ConfigHash = legacyTrueHash
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{legacyTrue}, []schemas.Key{dashboardFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints, "the dashboard true-to-false edit must survive migration")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+
+		// Dashboard weight edit plus false-to-true file edit: the edited stored key no longer
+		// matches the baseline hash, so preserve both edits and persist a conflict.
+		dashboardWeight := storedFalse
+		dashboardWeight.Weight = 0.25
+		dashboardWeight.ConfigHash = legacyTrueHash
+		merged = reconcileProviderKeys(schemas.Bedrock, []schemas.Key{legacyTrue}, []schemas.Key{dashboardWeight})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard weight edit must survive")
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+}
+
+// TestReconcileProviderKeys_OpenAIEndpointsAmbiguityAcrossLegacyBranches pins that every legacy
+// hash branch surfaces an explicit conflict when UseOpenAIEndpoints differs between stored and
+// file keys, instead of acknowledging the new file hash while keeping the stored flag.
+func TestReconcileProviderKeys_OpenAIEndpointsAmbiguityAcrossLegacyBranches(t *testing.T) {
+	SetLogger(&testLogger{})
+	t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-a")
+	falseVal, trueVal := false, true
+
+	t.Run("literal profile source-hash branch", func(t *testing.T) {
+		storedFalse := schemas.Key{
+			Name:               "bedrock-literal",
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			BedrockKeyConfig:   &schemas.BedrockKeyConfig{Profile: schemas.NewSecretVar("team-a"), Region: schemas.NewSecretVar("us-east-1")},
+		}
+		storedFalse.ID = "key-1"
+		storedHash, err := configstore.GenerateKeyHash(storedFalse)
+		require.NoError(t, err)
+		storedFalse.ConfigHash = storedHash
+
+		fileTrue := storedFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+
+	t.Run("alias-order legacy branch", func(t *testing.T) {
+		aliases := schemas.KeyAliases{"a": {ModelID: "model-a"}, "b": {ModelID: "model-b"}}
+		storedFalse := schemas.Key{
+			Name:               "bedrock-alias",
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			Aliases:            aliases,
+		}
+		storedFalse.ID = "key-1"
+		storedHash, err := configstore.GenerateKeyHash(storedFalse)
+		require.NoError(t, err)
+		storedFalse.ConfigHash = storedHash
+
+		fileTrue := storedFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+
+	t.Run("resolved-profile legacy branch", func(t *testing.T) {
+		fileFalse := schemas.Key{
+			Name:               "bedrock-profile",
+			Weight:             1,
+			UseOpenAIEndpoints: &falseVal,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("env.RECONCILE_TEST_BEDROCK_PROFILE"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+		legacyHash, err := configstore.LegacyBedrockProfileKeyHash(fileFalse)
+		require.NoError(t, err)
+		storedFalse := fileFalse
+		storedFalse.ID = "key-1"
+		storedFalse.ConfigHash = legacyHash
+
+		fileTrue := fileFalse
+		fileTrue.UseOpenAIEndpoints = &trueVal
+		fileTrueHash, err := configstore.GenerateKeyHash(fileTrue)
+		require.NoError(t, err)
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileTrue}, []schemas.Key{storedFalse})
+		require.Len(t, merged, 1)
+		require.False(t, *merged[0].UseOpenAIEndpoints)
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(fileTrueHash), merged[0].ConfigHash)
+	})
+}
+
+// TestLoadConfig_AcceptFileMarkerSurvivesStartup pins that the internal accept-file marker
+// survives SchemaKeyFromTableKey during registry loading and is applied by reconciliation,
+// including the equal-hash case of a disabled stored key whose config.json omits enabled.
+func TestLoadConfig_AcceptFileMarkerSurvivesStartup(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	fileKey := schemas.Key{
+		ID:     "k1",
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	providers := map[string]providerFileEntry{"bedrock": {Keys: []schemas.Key{fileKey}}}
+	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	ctx := context.Background()
+	cfg, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key := configstore.SchemaKeyFromTableKey(*stored)
+	disabled := false
+	key.Enabled = &disabled
+	key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled, "accept-file marker must survive startup loading and make the key active from config.json")
+	require.NotEmpty(t, key.ConfigHash)
+	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	baselineHash := key.ConfigHash
+
+	// A later dashboard edit must survive a restart against the unchanged file: the
+	// acknowledged baseline is the original file hash, not the defaulted enabled key hash.
+	key.Weight = 0.25
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.Equal(t, 0.25, key.Weight, "dashboard edits after accepting config.json must survive restart")
+	require.Equal(t, baselineHash, key.ConfigHash)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled)
+}
+
+// TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings pins the accept-file default in
+// mergeProviderKeys when provider settings changed and the provider hash mismatch takes the
+// mergeProviderWithHash path. The file hash stays the original file hash.
+func TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	fileKey := schemas.Key{
+		ID:     "k1",
+		Name:   "bedrock-profile-a",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	secondKey := schemas.Key{
+		ID:     "k2",
+		Name:   "bedrock-profile-b",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-b"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	providers := map[string]providerFileEntry{"bedrock": {
+		Keys:           []schemas.Key{fileKey, secondKey},
+		ProviderConfig: configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://initial.example.com"}},
+	}}
+	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	ctx := context.Background()
+	cfg, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key := configstore.SchemaKeyFromTableKey(*stored)
+	baselineHash := key.ConfigHash
+	disabled := false
+	key.Enabled = &disabled
+	key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	providers["bedrock"] = providerFileEntry{
+		Keys:           []schemas.Key{fileKey, secondKey},
+		ProviderConfig: configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://changed.example.com"}},
+	}
+	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled, "changed provider settings must still apply the accept-file enabled default")
+	require.Equal(t, baselineHash, key.ConfigHash, "the accepted baseline must stay the original file hash even with a later key processed")
+	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+
+	// A later dashboard edit to the first key must survive a restart against the unchanged file.
+	key.Weight = 0.25
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.Equal(t, 0.25, key.Weight, "dashboard edit after acceptance must survive restart with multiple keys")
+	require.Equal(t, baselineHash, key.ConfigHash)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled)
+}
+
+// TestLoadConfig_OrphanedAcceptFileMarkersCleared pins that unmatched database keys cancel a
+// pending accept-file marker that has no matching config.json entry to consume it.
+func TestLoadConfig_OrphanedAcceptFileMarkersCleared(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	t.Run("removed file entry", func(t *testing.T) {
+		tempDir := createTempDir(t)
+		fileKey := schemas.Key{
+			ID:     "k1",
+			Name:   "bedrock-profile",
+			Models: schemas.WhiteList{"*"},
+			Weight: 1,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+		providers := map[string]providerFileEntry{"bedrock": {Keys: []schemas.Key{fileKey}}}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+		cfg, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		key := configstore.SchemaKeyFromTableKey(*stored)
+		disabled := false
+		key.Enabled = &disabled
+		key.Weight = 0.25
+		key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+		cfg.Close(ctx)
+
+		providers["bedrock"] = providerFileEntry{}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+		cfg, err = LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer cfg.Close(ctx)
+		stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		key = configstore.SchemaKeyFromTableKey(*stored)
+		require.Equal(t, "bedrock-profile", key.Name, "removed file entry must preserve the database key")
+		require.Equal(t, 0.25, key.Weight)
+		require.NotNil(t, key.Enabled)
+		require.False(t, *key.Enabled)
+		require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash, "orphaned accept-file marker must be cleared when no file key matches")
+		require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	})
+
+	t.Run("api-created database-only key restarted before clear", func(t *testing.T) {
+		tempDir := createTempDir(t)
+		providers := map[string]providerFileEntry{"bedrock": {}}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+		cfg, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		apiKey := schemas.Key{
+			ID:     "k2",
+			Name:   "database-only",
+			Models: schemas.WhiteList{"*"},
+			Weight: 1,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+		require.NoError(t, cfg.ConfigStore.CreateProviderKey(ctx, schemas.Bedrock, apiKey))
+		cfg.Close(ctx)
+
+		// Restart assigns the database-only key a generated baseline hash.
+		cfg, err = LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k2")
+		require.NoError(t, err)
+		key := configstore.SchemaKeyFromTableKey(*stored)
+		require.NotEmpty(t, key.ConfigHash, "restart must assign a baseline hash to the database-only key")
+		key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k2", key))
+		cfg.Close(ctx)
+
+		cfg, err = LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer cfg.Close(ctx)
+		stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k2")
+		require.NoError(t, err)
+		key = configstore.SchemaKeyFromTableKey(*stored)
+		require.Equal(t, "database-only", key.Name)
+		require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash, "orphaned accept-file marker must be cleared for a database-only key")
+		require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	})
+}
+
 // TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys pins the upgrade path from the
 // unsorted request_path_overrides hash: a stored provider config_hash computed under any
 // override order still means "config.json unchanged", so keys added through the API survive

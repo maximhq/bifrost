@@ -326,7 +326,8 @@
 		"pinRight": "Fixar à direita"
 	},
 	"configSyncAlert": {
-		"message": "Esta configuração é sincronizada a partir de <code0>config.json</code0>. Quaisquer atualizações futuras ao config.json substituirão as alterações feitas na IU. Se estiver a usar o config.json para inicializar a configuração, pode ignorar este alerta."
+		"message": "Esta configuração é sincronizada a partir de <code0>config.json</code0>. Quaisquer atualizações futuras ao config.json substituirão as alterações feitas na IU. Se estiver a usar o config.json para inicializar a configuração, pode ignorar este alerta.",
+		"conflictMessage": "Esta chave entra em conflito com config.json e a reconciliação manteve os valores armazenados. Salve esta chave para manter os valores armazenados ou limpe config_hash pela API para aceitar config.json na próxima reinicialização."
 	},
 	"configIssuesAlert": {
 		"title": "Parte da declaração do config.json não foi aplicada",
@@ -619,6 +620,10 @@
 		"enterTheVpcEndpointDnsName": "Introduza o nome DNS do endpoint indicado na consola da VPC, não o respetivo ID",
 		"regionIsRequiredForBedrockKeys": "A região é obrigatória para chaves do Bedrock",
 		"bedrockAccessKeyPair": "Para o Bedrock: indique a Access Key e a Secret Key, ou deixe ambas vazias para a autenticação por função IAM",
+		"bedrockProfileRequired": "O perfil AWS é obrigatório",
+		"bedrockProfileMustBeNonEmpty": "O perfil não pode estar vazio quando configurado",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "O perfil não pode ser combinado com credenciais AWS explícitas",
+		"bedrockProfileCannotBeCombinedWithApiKey": "O perfil AWS não pode ser combinado com uma chave de API do Bedrock",
 		"regionIsRequiredForBedrockMantleKeys": "A região é obrigatória para chaves do Bedrock Mantle",
 		"bedrockMantleAccessKeyPair": "Para o Bedrock Mantle: indique a Access Key e a Secret Key, ou deixe ambas vazias para a autenticação por função IAM",
 		"regionIsRequiredForSagemakerKeys": "A região é obrigatória para chaves do SageMaker",

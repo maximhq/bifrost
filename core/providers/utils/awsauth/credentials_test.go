@@ -385,6 +385,63 @@ func TestCredentialsProvider_CorrectedSecretGetsItsOwnRole(t *testing.T) {
 	assert.Same(t, second, again, "the same pair still shares one provider")
 }
 
+func TestCredentialsProvider_ProfileCachedPerProfileAndSeparateFromDefaultChain(t *testing.T) {
+	f := isolate(t)
+	require.NoError(t, os.WriteFile(os.Getenv("AWS_CONFIG_FILE"), []byte(
+		"[profile team-a]\nregion = us-east-1\n[profile team-b]\nregion = us-east-1\n",
+	), 0o600))
+	require.NoError(t, os.WriteFile(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), []byte(
+		"[team-a]\naws_access_key_id = PROFILE_A\naws_secret_access_key = secret-a\n"+
+			"[team-b]\naws_access_key_id = PROFILE_B\naws_secret_access_key = secret-b\n",
+	), 0o600))
+
+	providerA, err := CredentialsProvider(context.Background(), Config{Profile: "team-a"}, "us-east-1")
+	require.NoError(t, err)
+	providerB, err := CredentialsProvider(context.Background(), Config{Profile: "team-b"}, "us-east-1")
+	require.NoError(t, err)
+	defaultProvider, err := CredentialsProvider(context.Background(), Config{}, "us-east-1")
+	require.NoError(t, err)
+	assert.NotSame(t, providerA, providerB)
+	assert.NotSame(t, providerA, defaultProvider)
+	assert.NotSame(t, providerB, defaultProvider)
+	again, err := CredentialsProvider(context.Background(), Config{Profile: "team-a"}, "us-east-1")
+	require.NoError(t, err)
+	assert.Same(t, providerA, again, "the same profile shares one cached provider")
+
+	credsA, err := providerA.Retrieve(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "PROFILE_A", credsA.AccessKeyID)
+	credsB, err := providerB.Retrieve(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "PROFILE_B", credsB.AccessKeyID)
+	defaultCreds, err := defaultProvider.Retrieve(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "ASIACHAIN", defaultCreds.AccessKeyID)
+	assert.Zero(t, f.stsCalls.Load())
+}
+
+func TestCredentialsProvider_AssumeRoleCacheIsolatedByProfile(t *testing.T) {
+	isolate(t)
+	require.NoError(t, os.WriteFile(os.Getenv("AWS_CONFIG_FILE"), []byte(
+		"[profile team-a]\nregion = us-east-1\n[profile team-b]\nregion = us-east-1\n",
+	), 0o600))
+	require.NoError(t, os.WriteFile(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), []byte(
+		"[team-a]\naws_access_key_id = PROFILE_A\naws_secret_access_key = secret-a\n"+
+			"[team-b]\naws_access_key_id = PROFILE_B\naws_secret_access_key = secret-b\n",
+	), 0o600))
+
+	roleA := Config{Profile: "team-a", RoleARN: testRole}
+	roleB := Config{Profile: "team-b", RoleARN: testRole}
+	providerA, err := CredentialsProvider(context.Background(), roleA, "us-east-1")
+	require.NoError(t, err)
+	providerB, err := CredentialsProvider(context.Background(), roleB, "us-east-1")
+	require.NoError(t, err)
+	assert.NotSame(t, providerA, providerB, "different profiles with the same role must not share an AssumeRole provider")
+	againA, err := CredentialsProvider(context.Background(), roleA, "us-east-1")
+	require.NoError(t, err)
+	assert.Same(t, providerA, againA)
+}
+
 func TestAssumeRoleKey_HoldsNoSecret(t *testing.T) {
 	cfg := Config{AccessKey: "AKIASTATIC", SecretKey: "very-secret-key", SessionToken: "very-secret-token", RoleARN: testRole}
 	key := assumeRoleKey(cfg, "us-east-1")
@@ -393,6 +450,8 @@ func TestAssumeRoleKey_HoldsNoSecret(t *testing.T) {
 	assert.True(t, strings.HasPrefix(key, "us-east-1|"+testRole+"||"+defaultSessionName+"|AKIASTATIC|"), key)
 
 	assert.Equal(t, "us-east-1|"+testRole+"|ext|s|default_chain", assumeRoleKey(Config{RoleARN: testRole, ExternalID: "ext", SessionName: "s"}, "us-east-1"))
+	assert.Equal(t, "us-east-1|"+testRole+"||"+defaultSessionName+"|profile:team-a", assumeRoleKey(Config{RoleARN: testRole, Profile: "team-a"}, "us-east-1"))
+	assert.NotEqual(t, assumeRoleKey(Config{RoleARN: testRole, Profile: "team-a"}, "us-east-1"), assumeRoleKey(Config{RoleARN: testRole, Profile: "team-b"}, "us-east-1"))
 }
 
 func TestInvalidate_RefetchesOnNextLookup(t *testing.T) {

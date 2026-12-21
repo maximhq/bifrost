@@ -26,6 +26,7 @@
 
 ## ✨ Features
 
+- **Bedrock Profile Authentication** - Validate Bedrock profile authentication and expose AWS Profile / SSO in the UI [@amirsalaar](https://github.com/amirsalaar)
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
@@ -160,6 +161,10 @@
 
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
+- **add_bedrock_profile_column** - Adds the nullable `bedrock_profile` column to `config_keys` for per-key named AWS profiles (including SSO). No existing row is rewritten. Rollback drops the column and deletes stored profile references; re-applying the migration does not restore them, so profiles must be re-entered after upgrading again.
+  <Warning>
+  Before downgrading or rolling back, disable or reconfigure every profile-backed Bedrock key to a credential source the older binary supports. Update or remove every profile-backed key entry in `config.json` before starting older nodes, including in split mode, and also disable or reconfigure its stored database copy; changing only one store is insufficient. The older binary does not read the dropped profile reference and may otherwise fall back to ambient AWS credentials, and a `config.json` entry with `enabled: true` can undo a database-only disable. Rolling back permanently deletes stored profile references; after upgrading again, re-enter the profiles before enabling those keys.
+  </Warning>
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.

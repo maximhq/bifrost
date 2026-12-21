@@ -326,7 +326,8 @@
 		"pinRight": "Anclar a la derecha"
 	},
 	"configSyncAlert": {
-		"message": "Esta configuración se sincroniza desde <code0>config.json</code0>. Cualquier actualización futura de config.json sobrescribirá los cambios hechos en la interfaz. Si usas config.json para inicializar la configuración, puedes ignorar esta alerta."
+		"message": "Esta configuración se sincroniza desde <code0>config.json</code0>. Cualquier actualización futura de config.json sobrescribirá los cambios hechos en la interfaz. Si usas config.json para inicializar la configuración, puedes ignorar esta alerta.",
+		"conflictMessage": "Esta clave entra en conflicto con config.json y la reconciliación conservó los valores almacenados. Guarda esta clave para conservar los valores almacenados o borra config_hash mediante la API para aceptar config.json en el próximo reinicio."
 	},
 	"configIssuesAlert": {
 		"title": "Parte de la declaración de config.json no se aplicó",
@@ -619,6 +620,10 @@
 		"enterTheVpcEndpointDnsName": "Introduzca el nombre DNS del endpoint que aparece en la consola de VPC, no su ID",
 		"regionIsRequiredForBedrockKeys": "La región es obligatoria para las claves de Bedrock",
 		"bedrockAccessKeyPair": "Para Bedrock: indique tanto la Access Key como la Secret Key, o deje ambas vacías para autenticarse con un rol de IAM",
+		"bedrockProfileRequired": "Se requiere un perfil de AWS",
+		"bedrockProfileMustBeNonEmpty": "El perfil no puede estar vacío cuando está configurado",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "El perfil no se puede combinar con credenciales explícitas de AWS",
+		"bedrockProfileCannotBeCombinedWithApiKey": "El perfil de AWS no se puede combinar con una clave de API de Bedrock",
 		"regionIsRequiredForBedrockMantleKeys": "La región es obligatoria para las claves de Bedrock Mantle",
 		"bedrockMantleAccessKeyPair": "Para Bedrock Mantle: indique tanto la Access Key como la Secret Key, o deje ambas vacías para autenticarse con un rol de IAM",
 		"regionIsRequiredForSagemakerKeys": "La región es obligatoria para las claves de SageMaker",

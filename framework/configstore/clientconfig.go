@@ -920,6 +920,14 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 	return &redactedConfig
 }
 
+// redactedConfigHash hides the internal accept-file marker from API responses.
+func redactedConfigHash(hash string) string {
+	if hash == ConfigAcceptFileHashMarker {
+		return ""
+	}
+	return hash
+}
+
 // RedactedKey returns a copy of key as the API shows it: identifiers readable, credentials masked,
 // Models and BlacklistedModels never nil (an empty JSON array, not null), and Enabled copied rather
 // than shared. key itself, which may be shared, is left untouched.
@@ -938,7 +946,8 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		Models:            models,
 		BlacklistedModels: blacklistedModels,
 		Weight:            key.Weight,
-		ConfigHash:        key.ConfigHash,
+		ConfigHash:        redactedConfigHash(key.ConfigHash),
+		ConfigConflict:    key.ConfigConflict,
 	}
 	if key.Enabled != nil {
 		enabled := *key.Enabled
@@ -1041,6 +1050,9 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		}
 		if key.BedrockKeyConfig.RoleSessionName != nil {
 			bedrockConfig.RoleSessionName = key.BedrockKeyConfig.RoleSessionName.Redacted()
+		}
+		if key.BedrockKeyConfig.Profile != nil {
+			bedrockConfig.Profile = key.BedrockKeyConfig.Profile.Redacted()
 		}
 		if key.BedrockKeyConfig.BatchRoleARN != nil {
 			bedrockConfig.BatchRoleARN = key.BedrockKeyConfig.BatchRoleARN.Redacted()
@@ -1425,7 +1437,11 @@ func GenerateKeyHash(key schemas.Key) (string, error) {
 		}
 		aliases = data
 	}
-	return generateKeyHash(key, aliases)
+	hash, err := generateKeyHash(key, aliases)
+	if err != nil {
+		return "", err
+	}
+	return BedrockProfileKeyHashForStorage(key, hash), nil
 }
 
 // LegacyAliasOrderKeyHash returns the config_hash a key had on builds that hashed aliases
@@ -1440,7 +1456,9 @@ func LegacyAliasOrderKeyHash(key schemas.Key, order []string) (string, error) {
 		}
 		aliases = data
 	}
-	return generateKeyHash(key, aliases)
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return generateKeyHash(legacy, aliases)
 }
 
 // maxLegacyMapPermutations bounds the upgrade searches in KeyHashMatchesLegacyAliasOrder and
@@ -1565,6 +1583,24 @@ func oauthKeyConfigHashView(cfg *schemas.OAuthKeyConfig) *schemas.OAuthKeyConfig
 	return &view
 }
 
+// bedrockKeyConfigHashView returns the copy of a Bedrock block that the key hash is computed
+// over. Its Profile field carries its source like the other secret-bearing blocks: a reference
+// as "ref:<reference>" and a literal as "val:<value>". Hashing the resolved profile value
+// instead would make an unchanged config.json look edited whenever the environment value behind
+// the reference changes, and reconciliation would replace the stored key and its edits.
+func bedrockKeyConfigHashView(cfg *schemas.BedrockKeyConfig) *schemas.BedrockKeyConfig {
+	if cfg == nil || cfg.Profile == nil {
+		return cfg
+	}
+	view := *cfg
+	if cfg.Profile.IsFromSecret() {
+		view.Profile = &schemas.SecretVar{Val: "ref:" + cfg.Profile.GetRawRef()}
+	} else {
+		view.Profile = &schemas.SecretVar{Val: "val:" + cfg.Profile.Val}
+	}
+	return &view
+}
+
 // anthropicKeyConfigHashView is oauthKeyConfigHashView for anthropic_key_config: every field
 // hashes by its source, so a rotated env identity token does not read as a config.json edit.
 func anthropicKeyConfigHashView(cfg *schemas.AnthropicKeyConfig) *schemas.AnthropicKeyConfig {
@@ -1595,6 +1631,178 @@ func anthropicKeyConfigHashView(cfg *schemas.AnthropicKeyConfig) *schemas.Anthro
 }
 
 func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
+	return generateKeyHashWithBedrockConfig(key, aliases, bedrockKeyConfigHashView(key.BedrockKeyConfig))
+}
+
+// LegacyBedrockProfileKeyHash returns the config_hash a key with a Bedrock profile had before
+// profile values were hashed by source. Reconciliation uses it to recognise a hash stored by
+// that build; tests use it to craft one.
+func LegacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return legacyBedrockProfileKeyHash(legacy)
+}
+
+// legacyBedrockProfileKeyHashWithOpenAIEndpoints computes the resolved-profile hash while
+// preserving UseOpenAIEndpoints, for recognizing baselines written after endpoint hashing
+// existed but before profile references were hashed by source.
+func legacyBedrockProfileKeyHashWithOpenAIEndpoints(key schemas.Key) (string, error) {
+	return legacyBedrockProfileKeyHash(key)
+}
+
+func legacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
+	var aliases []byte
+	if key.Aliases != nil {
+		data, err := providerUtils.MarshalSorted(key.Aliases)
+		if err != nil {
+			return "", err
+		}
+		aliases = data
+	}
+	return generateKeyHashWithBedrockConfig(key, aliases, key.BedrockKeyConfig)
+}
+
+// KeyHashMatchesLegacyBedrockProfile reports whether storedHash is this key's hash under the
+// resolved-profile-value encoding used before profile references were hashed by source. It runs
+// only after a direct compare failed, never on the request path.
+func KeyHashMatchesLegacyBedrockProfile(key schemas.Key, storedHash string) (bool, error) {
+	if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.Profile == nil {
+		return false, nil
+	}
+	legacy, err := LegacyBedrockProfileKeyHash(key)
+	if err != nil {
+		return false, err
+	}
+	return legacy == storedHash, nil
+}
+
+// LegacyBedrockProfileSourceKeyHash returns the unmarked source-based hash written by the first
+// revision of the Bedrock profile hashing fix. Reconciliation uses it to recognize that hash
+// and upgrade it to the marked form.
+func LegacyBedrockProfileSourceKeyHash(key schemas.Key) (string, error) {
+	var aliases []byte
+	if key.Aliases != nil {
+		data, err := providerUtils.MarshalSorted(key.Aliases)
+		if err != nil {
+			return "", err
+		}
+		aliases = data
+	}
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return generateKeyHash(legacy, aliases)
+}
+
+// LegacyOpenAIEndpointsKeyHash returns the config_hash a key had before UseOpenAIEndpoints was
+// included in the hash: the same key with that field omitted.
+func LegacyOpenAIEndpointsKeyHash(key schemas.Key) (string, error) {
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil
+	return GenerateKeyHash(legacy)
+}
+
+// KeyHashMatchesLegacyOpenAIEndpoints reports whether storedHash is this key's hash under the
+// encoding before UseOpenAIEndpoints was hashed.
+func KeyHashMatchesLegacyOpenAIEndpoints(fileKey, dbKey schemas.Key, storedHash string) (bool, error) {
+	legacy, err := LegacyOpenAIEndpointsKeyHash(fileKey)
+	if err != nil {
+		return false, err
+	}
+	return legacy == storedHash, nil
+}
+
+// KeyHashMatchesLegacyBedrockProfileSource reports whether storedHash is this key's hash under
+// the unmarked source-based encoding.
+func KeyHashMatchesLegacyBedrockProfileSource(key schemas.Key, storedHash string) (bool, error) {
+	if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.Profile == nil {
+		return false, nil
+	}
+	source, err := LegacyBedrockProfileSourceKeyHash(key)
+	if err != nil {
+		return false, err
+	}
+	return source == storedHash, nil
+}
+
+// BedrockProfileSourceHashMarker suffixes every source-based config_hash for a secret-backed
+// Bedrock profile, so a later mismatch is always a real file edit rather than a legacy hash.
+const BedrockProfileSourceHashMarker = ":bedrock-profile-source"
+
+// ConfigAcceptFileHashMarker is persisted when the API clears a key's config_hash to accept the
+// config.json version. Reconciliation treats it like an empty hash and then writes the accepted
+// file hash.
+const ConfigAcceptFileHashMarker = "config-accept-file"
+
+// ConfigConflictHashPrefix marks a key's stored config_hash as an unresolved reconciliation
+// conflict. The suffix is the marked source hash of the config.json key that conflicted, so
+// saving the key through the API can acknowledge that file version, while clearing config_hash
+// accepts the file version on the next restart.
+const ConfigConflictHashPrefix = "config-conflict:"
+
+// ConfigConflictHash returns the persisted config_hash for an unresolved reconciliation conflict.
+func ConfigConflictHash(fileHash string) string {
+	return ConfigConflictHashPrefix + fileHash
+}
+
+// ConfigConflictFileHash reports whether storedHash is an unresolved conflict marker and returns
+// the file hash it carries.
+func ConfigConflictFileHash(storedHash string) (string, bool) {
+	if !strings.HasPrefix(storedHash, ConfigConflictHashPrefix) {
+		return "", false
+	}
+	fileHash := strings.TrimPrefix(storedHash, ConfigConflictHashPrefix)
+	if fileHash == "" {
+		return "", false
+	}
+	return fileHash, true
+}
+
+// IsConfigConflictHash reports whether storedHash is an unresolved reconciliation conflict marker.
+func IsConfigConflictHash(storedHash string) bool {
+	_, ok := ConfigConflictFileHash(storedHash)
+	return ok
+}
+
+// BedrockProfileKeyHashForStorage returns the hash to store for a key. A secret-backed Bedrock
+// profile carries BedrockProfileSourceHashMarker so all new and updated hashes are marked.
+func BedrockProfileKeyHashForStorage(key schemas.Key, hash string) string {
+	if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Profile != nil && key.BedrockKeyConfig.Profile.IsFromSecret() {
+		return hash + BedrockProfileSourceHashMarker
+	}
+	return hash
+}
+
+// KeyHashLegacyBedrockProfileAmbiguous reports whether storedHash is an unmarked legacy hash for
+// a secret-backed Bedrock profile whose baseline cannot be verified because the stored key no
+// longer reproduces it under the current environment value. This happens when an env/vault
+// profile value rotated before the first restart on source-based hashing. Callers apply the file
+// version but keep the stored hash unacknowledged so a later restart can retry.
+func KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey schemas.Key, storedHash string) (bool, error) {
+	if storedHash == "" || strings.HasSuffix(storedHash, BedrockProfileSourceHashMarker) {
+		return false, nil
+	}
+	if fileKey.BedrockKeyConfig == nil || fileKey.BedrockKeyConfig.Profile == nil || !fileKey.BedrockKeyConfig.Profile.IsFromSecret() {
+		return false, nil
+	}
+	legacyDB, err := LegacyBedrockProfileKeyHash(dbKey)
+	if err != nil {
+		return false, err
+	}
+	if legacyDB == storedHash {
+		return false, nil
+	}
+	legacyDBOpenAI, err := legacyBedrockProfileKeyHashWithOpenAIEndpoints(dbKey)
+	if err != nil {
+		return false, err
+	}
+	// If the stored key still reproduces the legacy baseline (with or without the endpoint flag),
+	// the file changed and the normal replacement path wins. Otherwise a dashboard edit
+	// (including profile and/or weight edits) cannot be distinguished from an environment
+	// rotation, so preserve the stored key as an explicit conflict.
+	return legacyDBOpenAI != storedHash, nil
+}
+
+func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCfg *schemas.BedrockKeyConfig) (string, error) {
 	hash := sha256.New()
 	// Hash Name
 	hash.Write([]byte(key.Name))
@@ -1650,8 +1858,8 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 		hash.Write(data)
 	}
 	// Hash BedrockKeyConfig
-	if key.BedrockKeyConfig != nil {
-		data, err := sonic.Marshal(key.BedrockKeyConfig)
+	if bedrockCfg != nil {
+		data, err := sonic.Marshal(bedrockCfg)
 		if err != nil {
 			return "", err
 		}
@@ -1778,6 +1986,14 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	}
 	if useAnthropicEndpoints {
 		hash.Write([]byte("useAnthropicEndpoints:true"))
+	}
+	// Hash UseOpenAIEndpoints (nil = default false for new keys)
+	useOpenAIEndpoints := false
+	if key.UseOpenAIEndpoints != nil {
+		useOpenAIEndpoints = *key.UseOpenAIEndpoints
+	}
+	if useOpenAIEndpoints {
+		hash.Write([]byte("useOpenAIEndpoints:true"))
 	}
 	if key.ServiceTier != nil {
 		hash.Write([]byte("serviceTier:" + string(*key.ServiceTier)))

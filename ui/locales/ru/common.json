@@ -344,7 +344,8 @@
 		"pinRight": "Закрепить справа"
 	},
 	"configSyncAlert": {
-		"message": "Эта конфигурация синхронизируется из <code0>config.json</code0>. Все последующие изменения в config.json перезапишут изменения в интерфейсе. Если вы используете config.json для первоначальной настройки, это предупреждение можно проигнорировать."
+		"message": "Эта конфигурация синхронизируется из <code0>config.json</code0>. Все последующие изменения в config.json перезапишут изменения в интерфейсе. Если вы используете config.json для первоначальной настройки, это предупреждение можно проигнорировать.",
+		"conflictMessage": "Этот ключ конфликтует с config.json, и при сверке были сохранены сохранённые значения. Сохраните этот ключ, чтобы оставить сохранённые значения, или очистите config_hash через API, чтобы принять config.json при следующем перезапуске."
 	},
 	"configIssuesAlert": {
 		"title": "Часть объявления из config.json не применена",
@@ -637,6 +638,10 @@
 		"enterTheVpcEndpointDnsName": "Введите DNS-имя эндпоинта из консоли VPC, а не его ID",
 		"regionIsRequiredForBedrockKeys": "Для ключей Bedrock необходимо указать регион",
 		"bedrockAccessKeyPair": "Для Bedrock укажите и Access Key, и Secret Key или оставьте оба поля пустыми для аутентификации через роль IAM",
+		"bedrockProfileRequired": "Требуется профиль AWS",
+		"bedrockProfileMustBeNonEmpty": "Профиль не может быть пустым, если он настроен",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "Профиль нельзя использовать вместе с явными учётными данными AWS",
+		"bedrockProfileCannotBeCombinedWithApiKey": "Профиль AWS нельзя использовать вместе с API-ключом Bedrock",
 		"regionIsRequiredForBedrockMantleKeys": "Для ключей Bedrock Mantle необходимо указать регион",
 		"bedrockMantleAccessKeyPair": "Для Bedrock Mantle укажите и Access Key, и Secret Key или оставьте оба поля пустыми для аутентификации через роль IAM",
 		"regionIsRequiredForSagemakerKeys": "Для ключей SageMaker необходимо указать регион",

@@ -326,7 +326,8 @@
 		"pinRight": "오른쪽에 고정"
 	},
 	"configSyncAlert": {
-		"message": "이 구성은 <code0>config.json</code0>에서 동기화돼요. config.json을 이후에 업데이트하면 UI에서 변경한 내용을 덮어써요. config.json을 초기 구성을 부트스트랩하는 용도로만 사용한다면 이 알림은 무시해도 돼요."
+		"message": "이 구성은 <code0>config.json</code0>에서 동기화돼요. config.json을 이후에 업데이트하면 UI에서 변경한 내용을 덮어써요. config.json을 초기 구성을 부트스트랩하는 용도로만 사용한다면 이 알림은 무시해도 돼요.",
+		"conflictMessage": "이 키는 config.json과 충돌하며 조정에서 저장된 값이 유지되었습니다. 저장된 값을 유지하려면 이 키를 저장하고, config.json을 수락하려면 API에서 config_hash를 비우고 다음에 재시작하세요."
 	},
 	"configIssuesAlert": {
 		"title": "config.json 선언의 일부가 적용되지 않았습니다",
@@ -619,6 +620,10 @@
 		"enterTheVpcEndpointDnsName": "ID가 아니라 VPC 콘솔에 표시된 엔드포인트의 DNS 이름을 입력하세요",
 		"regionIsRequiredForBedrockKeys": "Bedrock 키에는 리전이 필요해요",
 		"bedrockAccessKeyPair": "Bedrock: Access Key와 Secret Key를 모두 입력하거나, IAM 역할 인증을 사용하려면 둘 다 비워 두세요",
+		"bedrockProfileRequired": "AWS 프로필이 필요해요",
+		"bedrockProfileMustBeNonEmpty": "프로필은 구성할 때 비어 있을 수 없어요",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "프로필은 명시적 AWS 자격 증명과 함께 사용할 수 없어요",
+		"bedrockProfileCannotBeCombinedWithApiKey": "AWS 프로필은 Bedrock API 키와 함께 사용할 수 없어요",
 		"regionIsRequiredForBedrockMantleKeys": "Bedrock Mantle 키에는 리전이 필요해요",
 		"bedrockMantleAccessKeyPair": "Bedrock Mantle: Access Key와 Secret Key를 모두 입력하거나, IAM 역할 인증을 사용하려면 둘 다 비워 두세요",
 		"regionIsRequiredForSagemakerKeys": "SageMaker 키에는 리전이 필요해요",

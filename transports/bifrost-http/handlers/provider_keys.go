@@ -236,6 +236,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", lib.ErrNoConfigStore))
 		return
 	}
+	defer h.lockProvider(provider)()
 	storedKey, err := h.config.ConfigStore.GetProviderKey(ctx, provider, keyID)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
@@ -268,6 +269,17 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	if mergedKey.Name != oldRawKey.Name {
+		if oldRawKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
+			SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyConfigAcceptancePending.Error())
+			return
+		}
+		if oldRawKey.ConfigHash != "" && isExplicitConfigHashClear(ctx.PostBody()) {
+			SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyRenameConfigClear.Error())
+			return
+		}
+	}
+	resolveConfigHashUpdate(ctx.PostBody(), *oldRawKey, &mergedKey)
 
 	baseProvider := provider
 	if providerConfig.CustomProviderConfig != nil && providerConfig.CustomProviderConfig.BaseProviderType != "" {
@@ -330,6 +342,21 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		}
 		if errors.Is(err, lib.ErrAlreadyExists) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
+			return
+		}
+		if errors.Is(err, configstore.ErrProviderKeyConfigResolutionStale) {
+			// Only reachable when another node replaces the stored row between this handler's read
+			// and the store write; the sequential provider harness cannot produce that concurrent
+			// change deterministically.
+			SendError(ctx, fasthttp.StatusConflict, configstore.ErrProviderKeyConfigResolutionStale.Error())
+			return
+		}
+		if errors.Is(err, configstore.ErrProviderKeyConfigAcceptancePending) || errors.Is(err, configstore.ErrProviderKeyRenameConfigClear) {
+			if errors.Is(err, configstore.ErrProviderKeyConfigAcceptancePending) {
+				SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyConfigAcceptancePending.Error())
+			} else {
+				SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyRenameConfigClear.Error())
+			}
 			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", err))
@@ -751,7 +778,7 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 	}
 
 	if mergedKey.BedrockKeyConfig != nil {
-		var accessKey, secretKey, sessionToken, region, arn, roleARN, externalID, sessionName, batchRoleARN *schemas.SecretVar
+		var accessKey, secretKey, sessionToken, region, arn, roleARN, externalID, sessionName, profile, batchRoleARN *schemas.SecretVar
 		if oldRawKey.BedrockKeyConfig != nil {
 			accessKey = &oldRawKey.BedrockKeyConfig.AccessKey
 			secretKey = &oldRawKey.BedrockKeyConfig.SecretKey
@@ -761,6 +788,7 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 			roleARN = oldRawKey.BedrockKeyConfig.RoleARN
 			externalID = oldRawKey.BedrockKeyConfig.ExternalID
 			sessionName = oldRawKey.BedrockKeyConfig.RoleSessionName
+			profile = oldRawKey.BedrockKeyConfig.Profile
 			batchRoleARN = oldRawKey.BedrockKeyConfig.BatchRoleARN
 		}
 		for _, item := range []struct {
@@ -776,6 +804,7 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 			{mergedKey.BedrockKeyConfig.RoleARN, roleARN, "bedrock_key_config.role_arn"},
 			{mergedKey.BedrockKeyConfig.ExternalID, externalID, "bedrock_key_config.external_id"},
 			{mergedKey.BedrockKeyConfig.RoleSessionName, sessionName, "bedrock_key_config.session_name"},
+			{mergedKey.BedrockKeyConfig.Profile, profile, "bedrock_key_config.profile"},
 			{mergedKey.BedrockKeyConfig.BatchRoleARN, batchRoleARN, "bedrock_key_config.batch_role_arn"},
 		} {
 			if err := preserve(item.incoming, item.stored, item.field); err != nil {
@@ -988,6 +1017,7 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 	}
 
 	mergedKey.ConfigHash = oldRawKey.ConfigHash
+	mergedKey.ConfigConflict = false
 	mergedKey.Status = oldRawKey.Status
 
 	// An update that omits name must not clear it: schemas.Key.Name is a plain
@@ -1000,6 +1030,38 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 	}
 
 	return mergedKey, nil
+}
+
+// resolveConfigHashUpdate applies the supported resolution paths for a config.json
+// reconciliation conflict. An explicit empty or null config_hash in the update body clears the
+// stored hash so the next restart accepts the config.json version. Otherwise saving the key
+// acknowledges the file version recorded in the conflict marker, resolving in favor of the stored
+// key values; updates to non-conflicted keys keep their existing ConfigHash.
+func isExplicitConfigHashClear(body []byte) bool {
+	raw := gjson.GetBytes(body, "config_hash")
+	return raw.Exists() && (raw.Type == gjson.Null || raw.String() == "")
+}
+
+func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *schemas.Key) {
+	mergedKey.ConfigConflict = false
+	if isExplicitConfigHashClear(body) {
+		if oldRawKey.ConfigHash != "" {
+			mergedKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		} else {
+			mergedKey.ConfigHash = ""
+		}
+		return
+	}
+	if _, ok := configstore.ConfigConflictFileHash(oldRawKey.ConfigHash); ok {
+		// Carry the full conflict marker so UpdateProviderKey can verify under its row lock that
+		// no other node replaced it before converting it to the bare file hash.
+		mergedKey.ConfigHash = oldRawKey.ConfigHash
+		return
+	}
+	// Leave the hash empty so UpdateProviderKey preserves the current hash under its
+	// row lock. Forwarding the previously read hash could restore a consumed
+	// accept-file marker if another node reconciled the key in between.
+	mergedKey.ConfigHash = ""
 }
 
 func getKeyIDFromCtx(ctx *fasthttp.RequestCtx) (string, error) {
@@ -1135,6 +1197,17 @@ func validateProviderKeyURL(provider schemas.ModelProvider, key schemas.Key) err
 	case schemas.Bedrock:
 		if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.Region == nil || !key.BedrockKeyConfig.Region.IsSet() {
 			return fmt.Errorf("bedrock_key_config.region is required for Bedrock keys")
+		}
+		if profile := key.BedrockKeyConfig.Profile; profile != nil {
+			if !profile.IsSet() || (profile.GetValue() != "" && strings.TrimSpace(profile.GetValue()) == "") {
+				return fmt.Errorf("bedrock_key_config.profile must be non-empty when configured")
+			}
+			if key.Value.IsSet() ||
+				key.BedrockKeyConfig.AccessKey.IsSet() ||
+				key.BedrockKeyConfig.SecretKey.IsSet() ||
+				key.BedrockKeyConfig.SessionToken.IsSet() {
+				return fmt.Errorf("bedrock_key_config.profile cannot be combined with explicit credentials or a Bedrock API key")
+			}
 		}
 	case schemas.BedrockMantle:
 		if key.BedrockMantleKeyConfig == nil || key.BedrockMantleKeyConfig.Region == nil || !key.BedrockMantleKeyConfig.Region.IsSet() {

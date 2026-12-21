@@ -385,6 +385,10 @@
 		"enterTheVpcEndpointDnsName": "請輸入 VPC 主控台中端點的 DNS 名稱，而不是其 ID",
 		"regionIsRequiredForBedrockKeys": "Bedrock 金鑰需要填寫區域",
 		"bedrockAccessKeyPair": "Bedrock：請同時填寫 Access Key 和 Secret Key，或兩者都留空以使用 IAM 角色驗證",
+		"bedrockProfileRequired": "需要 AWS 設定檔",
+		"bedrockProfileMustBeNonEmpty": "設定設定檔時不能為空",
+		"bedrockProfileCannotBeCombinedWithExplicitCredentials": "設定檔不能與明確的 AWS 憑證一起使用",
+		"bedrockProfileCannotBeCombinedWithApiKey": "AWS 設定檔不能與 Bedrock API 金鑰一起使用",
 		"regionIsRequiredForBedrockMantleKeys": "Bedrock Mantle 金鑰需要填寫區域",
 		"bedrockMantleAccessKeyPair": "Bedrock Mantle：請同時填寫 Access Key 和 Secret Key，或兩者都留空以使用 IAM 角色驗證",
 		"regionIsRequiredForSagemakerKeys": "SageMaker 金鑰需要填寫區域",
@@ -544,7 +548,8 @@
 		"pinRight": "固定到右側"
 	},
 	"configSyncAlert": {
-		"message": "此配置是從 <code0>config.json</code0> 同步而來。日後對 config.json 的任何更新都會覆蓋在 UI 中所做的更改。如果你只是用 config.json 引導初始配置，可以忽略此提示。"
+		"message": "此配置是從 <code0>config.json</code0> 同步而來。日後對 config.json 的任何更新都會覆蓋在 UI 中所做的更改。如果你只是用 config.json 引導初始配置，可以忽略此提示。",
+		"conflictMessage": "此金鑰與 config.json 衝突，協調時保留了已儲存的值。儲存此金鑰以保留已儲存的值，或透過 API 清除 config_hash 以在下次重新啟動時接受 config.json。"
 	},
 	"configIssuesAlert": {
 		"title": "config.json 宣告的部分內容未被套用",

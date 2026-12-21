@@ -202,6 +202,7 @@ func SchemaKeyFromTableKey(dbKey tables.TableKey) schemas.Key {
 		AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
 		OAuthKeyConfig:          dbKey.OAuthKeyConfig,
 		ConfigHash:              dbKey.ConfigHash,
+		ConfigConflict:          IsConfigConflictHash(dbKey.ConfigHash),
 		Status:                  schemas.KeyStatusType(dbKey.Status),
 		Description:             dbKey.Description,
 	}
@@ -279,6 +280,7 @@ func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tabl
 		dbKey.BedrockRoleARN = key.BedrockKeyConfig.RoleARN
 		dbKey.BedrockExternalID = key.BedrockKeyConfig.ExternalID
 		dbKey.BedrockRoleSessionName = key.BedrockKeyConfig.RoleSessionName
+		dbKey.BedrockProfile = key.BedrockKeyConfig.Profile
 		dbKey.BedrockBatchRoleARN = key.BedrockKeyConfig.BatchRoleARN
 		if key.BedrockKeyConfig.BatchS3Config != nil {
 			data, err := sonic.Marshal(key.BedrockKeyConfig.BatchS3Config)
@@ -995,6 +997,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				dbKey.BedrockRoleARN = key.BedrockKeyConfig.RoleARN
 				dbKey.BedrockExternalID = key.BedrockKeyConfig.ExternalID
 				dbKey.BedrockRoleSessionName = key.BedrockKeyConfig.RoleSessionName
+				dbKey.BedrockProfile = key.BedrockKeyConfig.Profile
 				dbKey.BedrockBatchRoleARN = key.BedrockKeyConfig.BatchRoleARN
 				if key.BedrockKeyConfig.BatchS3Config != nil {
 					data, err := sonic.Marshal(key.BedrockKeyConfig.BatchS3Config)
@@ -1443,6 +1446,17 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	if err != nil {
 		return err
 	}
+	if key.Name != existingKey.Name {
+		if existingKey.ConfigHash == ConfigAcceptFileHashMarker {
+			return ErrProviderKeyConfigAcceptancePending
+		}
+		if existingKey.ConfigHash != "" && key.ConfigHash == ConfigAcceptFileHashMarker {
+			return ErrProviderKeyRenameConfigClear
+		}
+	}
+	if key.ConfigHash != "" && existingKey.ConfigHash == ConfigAcceptFileHashMarker && key.ConfigHash != ConfigAcceptFileHashMarker {
+		return ErrProviderKeyConfigResolutionStale
+	}
 
 	dbKey, err := tableKeyFromSchemaKey(tables.TableProvider{
 		ID:   existingKey.ProviderID,
@@ -1455,7 +1469,16 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	dbKey.KeyID = existingKey.KeyID
 	dbKey.ProviderID = existingKey.ProviderID
 	dbKey.Provider = existingKey.Provider
-	dbKey.ConfigHash = existingKey.ConfigHash
+	if fileHash, ok := ConfigConflictFileHash(key.ConfigHash); ok {
+		if existingKey.ConfigHash != key.ConfigHash {
+			return ErrProviderKeyConfigResolutionStale
+		}
+		dbKey.ConfigHash = fileHash
+	} else if key.ConfigHash != "" {
+		dbKey.ConfigHash = key.ConfigHash
+	} else {
+		dbKey.ConfigHash = existingKey.ConfigHash
+	}
 	dbKey.EncryptionStatus = existingKey.EncryptionStatus
 	dbKey.CreatedAt = existingKey.CreatedAt // Preserve original creation timestamp
 

@@ -13,12 +13,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
+	"github.com/aws/aws-sdk-go-v2/credentials/ssocreds"
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
@@ -738,7 +740,11 @@ func signWithCredentials(ctx context.Context, req *http.Request, creds aws.Crede
 // chain, with an optional STS AssumeRole on top. Providers are cached per source and role, so a
 // warm call fetches nothing.
 func ResolveAWSCredentials(ctx *schemas.BifrostContext, keyCfg *schemas.BedrockKeyConfig, region string) (aws.Credentials, *schemas.BifrostError) {
-	provider, err := awsauth.CredentialsProvider(ctx, awsAuthConfig(keyCfg), region)
+	authConfig, bifrostErr := awsAuthConfig(keyCfg)
+	if bifrostErr != nil {
+		return aws.Credentials{}, bifrostErr
+	}
+	provider, err := awsauth.CredentialsProvider(ctx, authConfig, region)
 	if err != nil {
 		return aws.Credentials{}, providerUtils.NewBifrostOperationError("failed to load aws config", err)
 	}
@@ -757,15 +763,45 @@ func ResolveAWSCredentials(ctx *schemas.BifrostContext, keyCfg *schemas.BedrockK
 		}
 	}
 	if err != nil {
+		if isSSOSessionError(err) {
+			return aws.Credentials{}, providerUtils.NewBifrostOperationError(
+				"aws sso session expired or invalid; run aws sso login --profile <name> on the gateway host",
+				err,
+			)
+		}
 		return aws.Credentials{}, providerUtils.NewBifrostOperationError("failed to retrieve aws credentials", err)
 	}
 	return creds, nil
 }
 
-// awsAuthConfig maps a Bedrock key's AWS credential fields onto awsauth.Config.
-func awsAuthConfig(keyCfg *schemas.BedrockKeyConfig) awsauth.Config {
+// isSSOSessionError reports whether err is an expired or invalid AWS SSO session failure. Modern
+// [sso-session] profiles return token-provider errors directly (missing cache file, parse failure,
+// failed refresh) instead of ssocreds.InvalidTokenError, so match those known messages as well.
+func isSSOSessionError(err error) bool {
+	var invalidSSOToken *ssocreds.InvalidTokenError
+	if errors.As(err, &invalidSSOToken) {
+		return true
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"cached SSO token",
+		"refresh cached SSO token",
+		"unable to refresh SSO token",
+		"SSO session has expired or is invalid",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// awsAuthConfig maps a Bedrock key's AWS credential fields onto awsauth.Config. A configured
+// profile must resolve to a non-empty name and cannot be combined with explicit credentials,
+// so it never silently falls through to ambient credentials.
+func awsAuthConfig(keyCfg *schemas.BedrockKeyConfig) (awsauth.Config, *schemas.BifrostError) {
 	if keyCfg == nil {
-		return awsauth.Config{}
+		return awsauth.Config{}, nil
 	}
 	value := func(v *schemas.SecretVar) string {
 		if v == nil {
@@ -773,14 +809,35 @@ func awsAuthConfig(keyCfg *schemas.BedrockKeyConfig) awsauth.Config {
 		}
 		return v.GetValue()
 	}
+	var profile string
+	if keyCfg.Profile != nil {
+		profile = value(keyCfg.Profile)
+		if keyCfg.Profile.IsFromEnv() {
+			profile = os.Getenv(keyCfg.Profile.EnvKey())
+		}
+		profile = strings.TrimSpace(profile)
+		if profile == "" {
+			return awsauth.Config{}, providerUtils.NewBifrostOperationError(
+				"configured bedrock profile resolved to an empty value",
+				errors.New("run aws sso login after configuring a non-empty profile"),
+			)
+		}
+		if keyCfg.AccessKey.IsSet() || keyCfg.SecretKey.IsSet() || (keyCfg.SessionToken != nil && keyCfg.SessionToken.IsSet()) {
+			return awsauth.Config{}, providerUtils.NewBifrostOperationError(
+				"bedrock profile cannot be combined with explicit credentials",
+				errors.New("choose one credential source"),
+			)
+		}
+	}
 	return awsauth.Config{
 		AccessKey:    keyCfg.AccessKey.GetValue(),
 		SecretKey:    keyCfg.SecretKey.GetValue(),
 		SessionToken: value(keyCfg.SessionToken),
+		Profile:      profile,
 		RoleARN:      value(keyCfg.RoleARN),
 		ExternalID:   value(keyCfg.ExternalID),
 		SessionName:  value(keyCfg.RoleSessionName),
-	}
+	}, nil
 }
 
 // listModelsByKey performs a list models request to Bedrock's API for a single key.
