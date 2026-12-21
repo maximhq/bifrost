@@ -38,6 +38,20 @@ test("Redis storage checks require a native TTL that matches expires_at", () => 
   assert.throws(() => verifyRedisExpiry(runRedis("300000", "1793000000", "1", "1792999690"), "Scw*run*:*"), /differs from expires_at/);
   assert.throws(() => verifyRedisExpiry(runRedis("300000", "1793000000", "1", "bad"), "Scw*run*:*"), /invalid Redis TIME/);
   assert.throws(() => verifyRedisExpiry(runRedis("300000", "9223372036854775", "1", "9223372036854774"), "Scw*run*:*"), /differs from expires_at/);
+  // Every command takes 1.5s, so PTTL and TIME never see the same instant.
+  const slowRedis = (deadlineMs) => {
+    let now = 1792999700000;
+    const run = runRedis("");
+    return (...args) => {
+      now += 1500;
+      if (args[0] === "PTTL") return String(deadlineMs - now);
+      if (args[0] === "TIME") return Math.floor(now / 1000) + "\n" + (now % 1000) * 1000;
+      return run(...args);
+    };
+  };
+  assert.strictEqual(verifyRedisExpiry(slowRedis(1793000000000), "Scw*run*:*"), 1);
+  assert.throws(() => verifyRedisExpiry(slowRedis(1793000010000), "Scw*run*:*"), /differs from expires_at/);
+  assert.throws(() => verifyRedisExpiry(slowRedis(1792999990000), "Scw*run*:*"), /differs from expires_at/);
   existsChecks.length = 0;
   assert.strictEqual(verifyRedisExpiry(runRedis("300000", "1793000000", "0"), "Scw*run*:*", ["ScwDirectrun:expired"]), 1);
   assert.deepStrictEqual(existsChecks, ["ScwDirectrun:expired"]);

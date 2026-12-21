@@ -25,6 +25,14 @@ export function expiredCacheKeys(log) {
   return [...joined.matchAll(/SCW_EXPIRED_CACHE_KEY=(Scw[A-Za-z0-9]+:[A-Za-z0-9-]+)/g)].map((match) => match[1]);
 }
 
+function redisTimeMs(runRedis, key) {
+  const [seconds, micros, ...rest] = runRedis("TIME").trim().split(/\s+/);
+  if (rest.length || !/^\d+$/.test(seconds) || !/^\d+$/.test(micros)) {
+    throw new Error(`${key} received invalid Redis TIME: ${[seconds, micros, ...rest].join(" ")}`);
+  }
+  return BigInt(seconds) * 1000n + BigInt(micros) / 1000n;
+}
+
 // HTTP hit/miss checks alone pass with logical expiry but leaking Redis hashes.
 // Inspect only this run's namespaces after Newman, before any cleanup. The
 // injected redis-cli call keeps this check testable without another dependency.
@@ -32,21 +40,19 @@ export function verifyRedisExpiry(runRedis, pattern, expiredKeys = []) {
   const keys = runRedis("--scan", "--pattern", pattern).trim().split("\n").filter(Boolean);
   let checked = 0;
   for (const key of keys) {
+    // redis-cli calls can be slow, so read TIME on both sides of PTTL: the
+    // native deadline lies between the two times plus the TTL.
+    const before = redisTimeMs(runRedis, key);
     const ttl = runRedis("PTTL", key).trim();
+    const after = redisTimeMs(runRedis, key);
     if (ttl === "-2") continue; // expired after SCAN
     if (!/^\d+$/.test(ttl)) throw new Error(`${key} has no native expiry (PTTL=${ttl})`);
-    // Read TIME right after PTTL: their difference is compared to expires_at.
-    const serverTime = runRedis("TIME").trim().split(/\s+/);
     const expiresAt = runRedis("HGET", key, "expires_at").trim();
     if (!expiresAt && runRedis("EXISTS", key).trim() === "0") continue;
     if (!/^-?\d+$/.test(expiresAt)) throw new Error(`${key} has invalid expires_at: ${expiresAt}`);
-    if (serverTime.length !== 2 || !/^\d+$/.test(serverTime[0]) || !/^\d+$/.test(serverTime[1])) {
-      throw new Error(`${key} received invalid Redis TIME: ${serverTime.join(" ")}`);
-    }
-    const expectedTTL = BigInt(expiresAt) * 1000n - BigInt(serverTime[0]) * 1000n - BigInt(Math.floor(Number(serverTime[1]) / 1000));
-    const ttlDifference = BigInt(ttl) - expectedTTL;
-    if (ttlDifference < -1000n || ttlDifference > 1000n) {
-      throw new Error(`${key} PTTL ${ttl}ms differs from expires_at ${expiresAt} by ${ttlDifference}ms`);
+    const deadline = BigInt(expiresAt) * 1000n;
+    if (deadline < before + BigInt(ttl) - 1000n || deadline > after + BigInt(ttl) + 1000n) {
+      throw new Error(`${key} PTTL ${ttl}ms differs from expires_at ${expiresAt} (Redis time ${before}-${after}ms)`);
     }
     checked++;
   }
