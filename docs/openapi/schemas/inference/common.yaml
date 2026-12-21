@@ -46,6 +46,7 @@ ModelProvider:
     - kimchi
     - soniox
     - coreweave_forge
+    - alchemy
 
 Fallback:
   type: object

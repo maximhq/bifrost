@@ -95,7 +95,8 @@
 			"allTabs": "Tous les onglets",
 			"currentTab": "Onglet actuel",
 			"poweredBy": "Propulsé par",
-			"mcpUsage": "Utilisation MCP"
+			"mcpUsage": "Utilisation MCP",
+			"failed": "L'export a échoué. Réessayez."
 		},
 		"charts": {
 			"requestVolume": "Volume de requêtes",
@@ -480,6 +481,7 @@
 			"messageCount_one": "{{count}} Message",
 			"messageCount_other": "{{count}} Messages",
 			"loadingDetails": "Chargement des détails du journal",
+			"refreshStopped": "L’actualisation de ce journal a été arrêtée après des erreurs répétées.",
 			"viewSession": "Voir la session",
 			"entityLog": "journal",
 			"assessments": "Évaluations",

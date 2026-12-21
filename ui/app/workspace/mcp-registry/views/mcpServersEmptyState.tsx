@@ -7,10 +7,11 @@ const MCP_SERVERS_DOCS_URL = "https://docs.getbifrost.ai/features/mcp/overview";
 
 interface MCPServersEmptyStateProps {
 	onAddClick: () => void;
+	onAddPrefetch?: () => void;
 	canCreate?: boolean;
 }
 
-export function MCPServersEmptyState({ onAddClick, canCreate = true }: MCPServersEmptyStateProps) {
+export function MCPServersEmptyState({ onAddClick, onAddPrefetch, canCreate = true }: MCPServersEmptyStateProps) {
 	const { t } = useTranslation("mcp");
 
 	return (
@@ -32,7 +33,13 @@ export function MCPServersEmptyState({ onAddClick, canCreate = true }: MCPServer
 					>
 						{t("common.readMore")} <ArrowUpRight className="text-muted-foreground h-3 w-3" />
 					</Button>
-					<Button onClick={onAddClick} disabled={!canCreate} data-testid="create-mcp-client-btn">
+					<Button
+						onClick={onAddClick}
+						onMouseEnter={onAddPrefetch}
+						onFocus={onAddPrefetch}
+						disabled={!canCreate}
+						data-testid="create-mcp-client-btn"
+					>
 						{t("registry.addServer")}
 					</Button>
 					<Button asChild data-testid="mcp-library-empty-link-btn">
