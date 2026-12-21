@@ -2790,6 +2790,7 @@ func TestProviderLabels_CreateUpdateAndListFilters(t *testing.T) {
 		{query: "?metadata_bad%20key=x", wantStatus: fasthttp.StatusBadRequest},
 		{query: "?metadata_=x", wantStatus: fasthttp.StatusBadRequest},
 		{query: "?metadata_owner=team-a&metadata_=x", wantStatus: fasthttp.StatusBadRequest},
+		{query: "?metadata_owner=a&metadata_owner=b", wantStatus: fasthttp.StatusBadRequest},
 	}
 	for _, tc := range cases {
 		names, status := list(tc.query)

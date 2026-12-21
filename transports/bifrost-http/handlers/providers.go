@@ -1905,6 +1905,10 @@ func parseMetadataLabelFilters(args *fasthttp.Args) (map[string]string, error) {
 		if filters == nil {
 			filters = make(map[string]string)
 		}
+		if _, dup := filters[metadataKey]; dup {
+			// Every filter is ANDed, so a repeated key would otherwise silently keep only the last value.
+			return nil, fmt.Errorf("duplicate metadata filter key %q: each metadata_<key> parameter may be given once", metadataKey)
+		}
 		filters[metadataKey] = string(value)
 	}
 	if hasInvalid {
