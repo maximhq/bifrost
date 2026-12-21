@@ -707,7 +707,7 @@ function folderH() {
     items.push(write(`${id} write with x-bf-cache-ttl ${ttl}`, "chat", body(id), [H.key(v), H.ttl(ttl)], { save: v }));
     items.push(hit(`${id} hits at once`, "chat", body(id), [H.key(v)], { same: v }));
   }
-  ttlRows.forEach(([id, ttl, after], i) => {
+  ttlRows.forEach(([id, ttl, after]) => {
     const v = id.toLowerCase();
     if (id === "H1") {
       // H1 was observed to hit before expiry. Never match it again: the Redis
@@ -720,7 +720,7 @@ function folderH() {
     const label = after === "miss" ? `${id} ttl ${ttl} has expired` : `${id} ttl ${ttl} falls back to the plugin ttl`;
     const spec = after === "miss" ? { same: v } : { same: v, poll: false };
     const fnFor = after === "miss" ? miss : hit;
-    items.push(fnFor(label, "chat", body(id), [H.key(v)], spec, i === 0 ? { wait: 5 } : {}));
+    items.push(fnFor(label, "chat", body(id), [H.key(v)], spec));
   });
   const casing = (id, value, spec, opts) => infer(`${id} no-store ${value}`, "chat", body("H7"), [H.key("h7"), H.noStore(value)], { outcome: "miss", ...spec }, opts);
   items.push(

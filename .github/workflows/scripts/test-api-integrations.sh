@@ -252,9 +252,11 @@ echo "🧪 Running model-catalog-wiring newman collection..."
 
 # The semantic cache suite boots two clean servers of its own, one on the compose
 # stack's Redis and one on its Weaviate, and runs the collection against both at once.
+# Its native expiry check uses the Redis container's redis-cli, so the host needs none.
 echo ""
 echo "🧪 Running semantic cache wiring newman collection (Redis and Weaviate)..."
-"$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 11))" --store both $REPORT_ARGS
+REDIS_CLI="docker exec $(docker compose -f "$COMPOSE_FILE" ps -q redis-stack) redis-cli" \
+  "$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 11))" --store both $REPORT_ARGS
 
 # The relay harness boots a clean server on the python profile's harness-relay-* relays and the
 # local relay upstream fixture, so it calls nothing outside this machine.

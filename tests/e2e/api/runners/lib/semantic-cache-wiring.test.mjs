@@ -3,7 +3,7 @@
 // test runner configured).
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
-import { scwLib, scwLibSource, scwNamespaceSuffix, verifyRedisExpiry } from "./semantic-cache-wiring.mjs";
+import { expiredCacheKeys, scwLib, scwLibSource, scwNamespaceSuffix, verifyRedisExpiry } from "./semantic-cache-wiring.mjs";
 
 let passed = 0;
 function test(name, fn) {
@@ -42,6 +42,14 @@ test("Redis storage checks require a native TTL that matches expires_at", () => 
   assert.strictEqual(verifyRedisExpiry(runRedis("300000", "1793000000", "0"), "Scw*run*:*", ["ScwDirectrun:expired"]), 1);
   assert.deepStrictEqual(existsChecks, ["ScwDirectrun:expired"]);
   assert.throws(() => verifyRedisExpiry(runRedis("300000"), "Scw*run*:*", ["ScwDirectrun:expired"]), /ScwDirectrun:expired remains after TTL without a matching cache lookup/);
+});
+
+test("expired cache keys are read from newman's wrapped console output", () => {
+  const wrapped = "  │ 'SCW_EXPIRED_CACHE_KEY=ScwDirectscw17978461224697redis\n  │ mxx35uxh7wms:0f8fad5b-d9cb-569f-a165-70867728950e'\n  └\n";
+  const key = "ScwDirectscw17978461224697redismxx35uxh7wms:0f8fad5b-d9cb-569f-a165-70867728950e";
+  assert.deepStrictEqual(expiredCacheKeys(wrapped), [key]);
+  assert.deepStrictEqual(expiredCacheKeys(`  │ 'SCW_EXPIRED_CACHE_KEY=${key}'\n`), [key]);
+  assert.deepStrictEqual(expiredCacheKeys("  │ 'something else'\n"), []);
 });
 
 // A Postman sandbox stand-in: one response, collection variables, and the recorded pm.test calls.

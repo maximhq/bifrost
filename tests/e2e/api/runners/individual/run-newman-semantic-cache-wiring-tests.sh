@@ -39,6 +39,7 @@ BIFROST_BINARY=""
 PORT="8096"
 STORE="both"
 REDIS_ADDR="${REDIS_ADDR:-localhost:6379}"
+REDIS_CLI="${REDIS_CLI:-redis-cli}"
 WEAVIATE_HOST="${WEAVIATE_HOST:-localhost:9000}"
 PGVECTOR_HOST="${PGVECTOR_HOST:-localhost}"
 PGVECTOR_PORT="${PGVECTOR_PORT:-5432}"
@@ -104,6 +105,8 @@ while [[ $# -gt 0 ]]; do
             echo "  ${REQUIRED_ENV[*]}"
             echo "                    provider credentials, all required"
             echo "  REDIS_ADDR        default localhost:6379 (Redis Stack, for the search module)"
+            echo "  REDIS_CLI         default redis-cli: the command that checks native expiry in Redis, such as"
+            echo "                    \"docker exec <container> redis-cli\"; it must reach Redis at REDIS_ADDR"
             echo "  WEAVIATE_HOST     default localhost:9000 (HTTP only)"
             echo "  PGVECTOR_HOST, PGVECTOR_PORT, PGVECTOR_USER, PGVECTOR_PASSWORD"
             echo "                    default localhost, 5432, bifrost, bifrost_password: a Postgres with"
@@ -129,8 +132,8 @@ case "$STORE" in
 esac
 uses_pgvector() { [[ " ${STORES[*]} " == *" pgvector "* ]]; }
 
-if [[ " ${STORES[*]} " == *" redis "* ]] && cache_checks_selected && ! command -v redis-cli &>/dev/null; then
-    echo -e "${RED}Error: redis-cli is required to verify native cache expiry${NC}"
+if [[ " ${STORES[*]} " == *" redis "* ]] && cache_checks_selected && ! command -v "${REDIS_CLI%% *}" &>/dev/null; then
+    echo -e "${RED}Error: ${REDIS_CLI%% *} is required to verify native cache expiry${NC}"
     exit 1
 fi
 
@@ -383,15 +386,16 @@ for i in "${!STORES[@]}"; do
         if [ ${#FOLDERS[@]} -eq 0 ] || folder_selected "H: per-request headers"; then
             require_expired_probe=true
         fi
-        if ! node --input-type=module - "$REDIS_ADDR" "$RUN_SEED" "$report_dir/newman.log" "$require_expired_probe" > "$report_dir/redis-expiry.log" 2>&1 <<'JS'
+        if ! node --input-type=module - "$REDIS_CLI" "$REDIS_ADDR" "$RUN_SEED" "$report_dir/newman.log" "$require_expired_probe" > "$report_dir/redis-expiry.log" 2>&1 <<'JS'
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { verifyRedisExpiry } from "./runners/lib/semantic-cache-wiring.mjs";
-const [addr, seed, logPath, requireProbe] = process.argv.slice(2);
-const expiredKeys = [...readFileSync(logPath, "utf8").matchAll(/SCW_EXPIRED_CACHE_KEY=(Scw[A-Za-z0-9]+:[A-Za-z0-9-]+)/g)].map(match => match[1]);
+import { expiredCacheKeys, verifyRedisExpiry } from "./runners/lib/semantic-cache-wiring.mjs";
+const [cli, addr, seed, logPath, requireProbe] = process.argv.slice(2);
+const expiredKeys = expiredCacheKeys(readFileSync(logPath, "utf8"));
 if (requireProbe === "true" && !expiredKeys.length) throw new Error("no H1 physical-expiry probe recorded");
 if (expiredKeys.some(key => !key.includes(seed))) throw new Error("expiry probe is outside this run's namespaces");
-const runRedis = (...args) => execFileSync("redis-cli", ["-u", `redis://${addr}`, "--raw", ...args], { encoding: "utf8", timeout: 10000 });
+const [bin, ...binArgs] = cli.split(/\s+/);
+const runRedis = (...args) => execFileSync(bin, [...binArgs, "-u", `redis://${addr}`, "--raw", ...args], { encoding: "utf8", timeout: 10000 });
 const checked = verifyRedisExpiry(runRedis, `Scw*${seed}*:*`, expiredKeys);
 console.log(`Verified ${checked} matching native deadlines and ${expiredKeys.length} expired hashes without cache lookups.`);
 JS

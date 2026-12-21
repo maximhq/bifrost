@@ -1176,7 +1176,8 @@ docker compose -f ../../docker-compose.yml up -d redis-stack weaviate
 ```
 
 Reports land in `newman-reports/semantic-cache-wiring-<store>/`, with the server
-log next to a failed run's report. Redis runs also require `redis-cli` and inspect
+log next to a failed run's report. Redis runs also require `redis-cli` (or
+`REDIS_CLI`, such as `docker exec <container> redis-cli`) and inspect
 only that run's cache namespaces for native key expiry after the HTTP checks;
 `redis-expiry.log` records the result. This catches hashes that have `expires_at`
 metadata but no native TTL, which hit-before/miss-after HTTP checks cannot detect.

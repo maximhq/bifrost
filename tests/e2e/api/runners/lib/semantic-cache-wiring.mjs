@@ -18,6 +18,13 @@ export function scwNamespaceSuffix(runId) {
   return String(runId || "").replace(/[^A-Za-z0-9]/g, "");
 }
 
+// The keys H1 recorded in a newman CLI log. Without a terminal newman wraps
+// console output at a fixed width, mid-word, so join the wrapped lines first.
+export function expiredCacheKeys(log) {
+  const joined = log.replace(/\r?\n\s*│ /g, "");
+  return [...joined.matchAll(/SCW_EXPIRED_CACHE_KEY=(Scw[A-Za-z0-9]+:[A-Za-z0-9-]+)/g)].map((match) => match[1]);
+}
+
 // HTTP hit/miss checks alone pass with logical expiry but leaking Redis hashes.
 // Inspect only this run's namespaces after Newman, before any cleanup. The
 // injected redis-cli call keeps this check testable without another dependency.
@@ -28,10 +35,11 @@ export function verifyRedisExpiry(runRedis, pattern, expiredKeys = []) {
     const ttl = runRedis("PTTL", key).trim();
     if (ttl === "-2") continue; // expired after SCAN
     if (!/^\d+$/.test(ttl)) throw new Error(`${key} has no native expiry (PTTL=${ttl})`);
+    // Read TIME right after PTTL: their difference is compared to expires_at.
+    const serverTime = runRedis("TIME").trim().split(/\s+/);
     const expiresAt = runRedis("HGET", key, "expires_at").trim();
     if (!expiresAt && runRedis("EXISTS", key).trim() === "0") continue;
     if (!/^-?\d+$/.test(expiresAt)) throw new Error(`${key} has invalid expires_at: ${expiresAt}`);
-    const serverTime = runRedis("TIME").trim().split(/\s+/);
     if (serverTime.length !== 2 || !/^\d+$/.test(serverTime[0]) || !/^\d+$/.test(serverTime[1])) {
       throw new Error(`${key} received invalid Redis TIME: ${serverTime.join(" ")}`);
     }
