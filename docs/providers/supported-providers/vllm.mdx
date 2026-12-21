@@ -153,7 +153,18 @@ With `use_anthropic_endpoints: true`, Bifrost builds an Anthropic Messages reque
 
 ### Reasoning effort
 
-vLLM is a self-hosted OpenAI-compatible server. Bifrost forwards Chat Completions `reasoning_effort` and Responses `reasoning.effort` without applying OpenAI's model-name taxonomy, so values such as `xhigh` reach your checkpoint as-is. Whether a given value is accepted depends on the model loaded in vLLM (for example Qwen3.8 accepts `xhigh`, `medium`, and `low`, but not `high`).
+On vLLM's OpenAI-compatible endpoints, Bifrost forwards `max` and `xhigh` unchanged by default. Set `reasoning_effort` for Chat Completions or `reasoning.effort` for Responses to a value your checkpoint accepts.
+
+The model's [datasheet](/providers/datasheet-editor) takes precedence. For a checkpoint that accepts only `low`, `medium`, and `xhigh`, use this `params_patch` to map `max` to `xhigh` for that model. Include `supports_reasoning` so the compatibility plugin keeps the reasoning parameter.
+
+```json
+{
+  "supports_reasoning": true,
+  "reasoning_effort_levels": ["low", "medium", "xhigh"]
+}
+```
+
+To map just one label, replace `reasoning_effort_levels` with `"reasoning_effort_renames": {"max": "xhigh"}`.
 
 ---
 
@@ -276,10 +287,10 @@ Decisions are never emulated on vLLM: with `convert_decision_to_responses` on, r
 **Impact**: Requests fail without `vllm_key_config.url`, even if a provider-level `network_config.base_url` is present.
 </Accordion>
 
-<Accordion title="Reasoning effort is not remapped by model name">
+<Accordion title="Reasoning effort depends on the checkpoint">
 **Severity**: Low
-**Behavior**: Unlike hosted OpenAI, Bifrost does not rewrite `xhigh` to `high` for vLLM based on the checkpoint name.
-**Impact**: Send the effort values your loaded model actually supports. A value OpenAI would coerce (for example `xhigh` on a non-GPT-5.2 name) is forwarded unchanged and may 400 if that checkpoint rejects it.
+
+A checkpoint that rejects `max` may return HTTP 400. If you relied on the automatic conversion to `xhigh`, send `xhigh` directly or [configure the mapping for that model](#reasoning-effort).
 </Accordion>
 
 <Accordion title="Error responses with HTTP 200">

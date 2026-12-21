@@ -395005,6 +395005,124 @@
           }
         }
       ]
+    },
+    {
+      "name": "599. vLLM max effort reaches the served checkpoint [PROVIDER:vllm] (#11532)",
+      "description": "Run with providerErrorFixture=1 and the isolated provider-error-fixture.config.json profile. The local upstream requires max in reasoning_effort on Chat Completions and reasoning.effort on Responses. It returns 400 if the gateway rewrites the label to xhigh or drops it. Messages input carries the same effort in output_config.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('vLLM received max reasoning effort', function () {",
+              "  var text = pm.response.text();",
+              "  pm.expect(pm.response.code, text).to.equal(200);",
+              "  pm.expect(text).not.to.include('got xhigh');",
+              "  pm.expect(text).to.include('hello');",
+              "  if (JSON.parse(pm.request.body.raw).stream) {",
+              "    pm.expect(text).to.include('data: [DONE]');",
+              "  }",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "599.1 vllm/upstream-max-effort /v1/chat/completions preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"reasoning_effort\":\"max\"}"
+            }
+          }
+        },
+        {
+          "name": "599.2 vllm/upstream-max-effort /v1/chat/completions streaming preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"reasoning_effort\":\"max\",\"stream\":true}"
+            }
+          }
+        },
+        {
+          "name": "599.3 vllm/upstream-max-effort /openai/v1/chat/completions preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/openai/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"reasoning_effort\":\"max\"}"
+            }
+          }
+        },
+        {
+          "name": "599.4 vllm/upstream-max-effort /openai/v1/chat/completions streaming preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/openai/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"reasoning_effort\":\"max\",\"stream\":true}"
+            }
+          }
+        },
+        {
+          "name": "599.5 vllm/upstream-max-effort /v1/responses preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"input\":\"Hello\",\"reasoning\":{\"effort\":\"max\"}}"
+            }
+          }
+        },
+        {
+          "name": "599.6 vllm/upstream-max-effort /openai/v1/responses preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/openai/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"input\":\"Hello\",\"reasoning\":{\"effort\":\"max\"}}"
+            }
+          }
+        },
+        {
+          "name": "599.7 vllm/upstream-max-effort /anthropic/v1/messages preserves max - #11532",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/anthropic/v1/messages",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vllm/upstream-max-effort\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64,\"output_config\":{\"effort\":\"max\"}}"
+            }
+          }
+        }
+      ]
     }
   ]
 }

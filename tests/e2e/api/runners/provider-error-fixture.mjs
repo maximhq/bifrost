@@ -33,6 +33,7 @@ const behaviours = {
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-ok": () => completionResponse("upstream-ok"),
+	"upstream-max-effort": () => completionResponse("upstream-max-effort"),
 	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
 // Model routers classify through this fixture so their tiers are fixed by the request: a request whose text
@@ -125,7 +126,7 @@ const responsesFor = (body, count) => {
 			object: "response",
 			created_at: 1,
 			status: "completed",
-			model: "gpt-5-pro",
+			model: body.model === "upstream-max-effort" ? body.model : "gpt-5-pro",
 			output: [
 				{ id: REASONING_ID, type: "reasoning", summary: [{ type: "summary_text", text: "thought it through" }], encrypted_content: REASONING_TOKEN },
 				{ id: "msg_fixture_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] },
@@ -356,6 +357,13 @@ const server = http.createServer((req, res) => {
 		// The model's behaviour picks the response, so only an own entry may be looked up: "constructor" or
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
+		// This checkpoint requires an explicit "max" on both vLLM endpoints.
+		if (name === "upstream-max-effort") {
+			const effort = path === "/v1/responses" ? parsed.reasoning?.effort : parsed.reasoning_effort;
+			if (effort !== "max") {
+				return send(400, {}, errorBody(`expected max reasoning effort, got ${effort}`, "BadRequestError", "400"));
+			}
+		}
 		if (path === "/v1/responses") {
 			// A Responses request whose model names an error behaviour gets that error; any other model gets the
 			// fixed reasoning response below.
