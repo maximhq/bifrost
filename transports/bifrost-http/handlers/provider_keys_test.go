@@ -2555,9 +2555,18 @@ func TestResolveConfigHashUpdate(t *testing.T) {
 	require.Equal(t, configstore.ConfigAcceptFileHashMarker, merged.ConfigHash, "an explicit null config_hash accepts config.json on the next restart")
 
 	normal := schemas.Key{ConfigHash: "normal-hash"}
-	merged = schemas.Key{}
+	merged = schemas.Key{ConfigHash: "normal-hash"}
 	resolveConfigHashUpdate([]byte(`{}`), normal, &merged)
-	require.Equal(t, "normal-hash", merged.ConfigHash, "non-conflicted keys keep their stored hash")
+	require.Empty(t, merged.ConfigHash, "ordinary updates leave hash preservation to the store's locked read")
+	require.False(t, merged.ConfigConflict)
+
+	merged = schemas.Key{ConfigHash: "normal-hash"}
+	resolveConfigHashUpdate([]byte(`{"config_hash":"client-supplied-hash"}`), normal, &merged)
+	require.Empty(t, merged.ConfigHash, "a nonempty client-supplied config_hash is ignored")
+
+	merged = schemas.Key{ConfigHash: conflict.ConfigHash}
+	resolveConfigHashUpdate([]byte(`{"config_hash":"client-supplied-hash"}`), conflict, &merged)
+	require.Equal(t, "file-hash", merged.ConfigHash, "a nonempty client-supplied config_hash resolves to the conflicted file hash")
 	require.False(t, merged.ConfigConflict)
 }
 
@@ -2714,11 +2723,32 @@ func TestProviderKeyConflictResolution_SurvivesStartupReload(t *testing.T) {
 
 	// Reload: the accept-file marker applies the config.json weight and stores the file hash.
 	cfg = load()
-	defer cfg.Close(ctx)
 	stored = readKey(cfg)
 	require.Equal(t, float64(1), stored.Weight, "accepting config.json must apply the file version on startup")
-	expectedAcceptedHash, err := configstore.GenerateKeyHash(stored)
-	require.NoError(t, err)
-	require.Equal(t, expectedAcceptedHash, stored.ConfigHash)
+	require.Equal(t, fileHash, stored.ConfigHash, "accepting config.json must store the original file hash")
 	require.False(t, configstore.IsConfigConflictHash(stored.ConfigHash))
+
+	// A dashboard edit after accepting config.json must survive another restart against the
+	// unchanged file because the stored baseline is the original file hash.
+	stored.Weight = 0.5
+	storeKey(cfg, stored)
+	cfg.Close(ctx)
+
+	cfg = load()
+	defer cfg.Close(ctx)
+	stored = readKey(cfg)
+	require.Equal(t, 0.5, stored.Weight, "dashboard edits after accepting config.json must survive restart")
+	require.Equal(t, fileHash, stored.ConfigHash)
+
+	// A delayed ordinary update based on a stale accept-file marker must not restore the
+	// consumed marker; UpdateProviderKey keeps the locked stored hash when the request omits it.
+	stale := stored
+	stale.ConfigHash = configstore.ConfigAcceptFileHashMarker
+	stale.Weight = 0.25
+	resolveConfigHashUpdate([]byte(`{"weight":0.25}`), stale, &stale)
+	require.Empty(t, stale.ConfigHash)
+	storeKey(cfg, stale)
+	stored = readKey(cfg)
+	require.Equal(t, fileHash, stored.ConfigHash, "stale accept-file marker must not be restored")
+	require.Equal(t, 0.25, stored.Weight)
 }

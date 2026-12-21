@@ -1021,7 +1021,10 @@ func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *sche
 		mergedKey.ConfigHash = fileHash
 		return
 	}
-	mergedKey.ConfigHash = oldRawKey.ConfigHash
+	// Leave the hash empty so UpdateProviderKey preserves the current hash under its
+	// row lock. Forwarding the previously read hash could restore a consumed
+	// accept-file marker if another node reconciled the key in between.
+	mergedKey.ConfigHash = ""
 }
 
 func getKeyIDFromCtx(ctx *fasthttp.RequestCtx) (string, error) {

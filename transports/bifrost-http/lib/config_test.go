@@ -27791,9 +27791,7 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight, "the accept-file marker must accept the file version")
 		require.False(t, merged[0].ConfigConflict)
-		expectedAcceptedHash, err := configstore.GenerateKeyHash(merged[0])
-		require.NoError(t, err)
-		require.Equal(t, expectedAcceptedHash, merged[0].ConfigHash)
+		require.Equal(t, editedHash, merged[0].ConfigHash, "accepting config.json must keep the original file hash")
 
 		// A disabled stored key whose config.json omits enabled must become active when the
 		// operator accepts config.json, even though nil and false hash the same.
@@ -27806,9 +27804,9 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.Len(t, merged, 1)
 		require.NotNil(t, merged[0].Enabled)
 		require.True(t, *merged[0].Enabled, "accepting config.json must take the file key even when hashes match")
-		expectedDisabledAcceptHash, err := configstore.GenerateKeyHash(merged[0])
+		expectedDisabledAcceptHash, err := configstore.GenerateKeyHash(file)
 		require.NoError(t, err)
-		require.Equal(t, expectedDisabledAcceptHash, merged[0].ConfigHash)
+		require.Equal(t, expectedDisabledAcceptHash, merged[0].ConfigHash, "defaulting enabled must not change the acknowledged file hash")
 		require.False(t, merged[0].ConfigConflict)
 	})
 
@@ -28095,7 +28093,6 @@ func TestLoadConfig_AcceptFileMarkerSurvivesStartup(t *testing.T) {
 
 	cfg, err = LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
-	defer cfg.Close(ctx)
 	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
 	require.NoError(t, err)
 	key = configstore.SchemaKeyFromTableKey(*stored)
@@ -28104,7 +28101,24 @@ func TestLoadConfig_AcceptFileMarkerSurvivesStartup(t *testing.T) {
 	require.NotEmpty(t, key.ConfigHash)
 	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
 	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
-	require.Equal(t, stored.ConfigHash, key.ConfigHash)
+	baselineHash := key.ConfigHash
+
+	// A later dashboard edit must survive a restart against the unchanged file: the
+	// acknowledged baseline is the original file hash, not the defaulted enabled key hash.
+	key.Weight = 0.25
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.Equal(t, 0.25, key.Weight, "dashboard edits after accepting config.json must survive restart")
+	require.Equal(t, baselineHash, key.ConfigHash)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled)
 }
 
 // TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys pins the upgrade path from the

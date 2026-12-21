@@ -2873,13 +2873,6 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					enabled := true
 					fileKey.Enabled = &enabled
 				}
-				fileKeyHash, err = configstore.GenerateKeyHash(fileKey)
-				if err != nil {
-					logger.Warn("failed to generate key hash for accepted file key %s (%s): %v", fileKey.Name, provider, err)
-					mergedKeys = append(mergedKeys, dbKey)
-					delete(fileKeysByName, dbKey.Name)
-					continue
-				}
 				fileKey.ConfigHash = fileKeyHash
 				fileKey.ConfigConflict = false
 				fileKey.Status = dbKey.Status
