@@ -29,7 +29,7 @@ export function validateSkillName(name: string): string | null {
 	if (!SKILL_NAME_REGEX.test(name)) {
 		return i18n.t("skillsRepo.validation.nameFormat", T);
 	}
-	const reservedNames = ["all-skills", "all", "codex", "claude-code"];
+	const reservedNames = ["all-skills", "all", "codex", "claude-code", "opencode"];
 	if (reservedNames.includes(name)) {
 		return i18n.t("skillsRepo.validation.nameReserved", { ...T, name });
 	}

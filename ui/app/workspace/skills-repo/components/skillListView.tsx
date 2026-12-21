@@ -64,30 +64,42 @@ const SKILLS_REPOSITORY_DOCS_URL = "https://docs.getbifrost.ai/features/skills-r
 
 // ---------- MarketplacePopover ----------
 
-function MarketplacePopover({ baseUrl }: { baseUrl: string }) {
+function MarketplacePopover({ baseUrl, isGitAvailable }: { baseUrl: string; isGitAvailable: boolean }) {
 	const { t } = useTranslation("config");
 	const [copiedKey, setCopiedKey] = useState<string | null>(null);
 	const [open, setOpen] = useState(false);
 	const marketplaceBaseUrl = `${baseUrl}/api`;
 
+	// Claude and Codex clone their marketplaces over Git; OpenCode downloads its catalog over HTTP.
+	const gitItems = isGitAvailable
+		? [
+				{
+					key: "claude-desktop",
+					label: "Claude Desktop / Cowork", // i18n-ignore: product names
+					value: `${marketplaceBaseUrl}/skills/serve/claude-code.git`,
+					ariaLabel: t("skillsRepo.copyClaudeDesktop"),
+				},
+				{
+					key: "claude",
+					label: "Claude Code", // i18n-ignore: product name
+					value: `claude plugin marketplace add ${marketplaceBaseUrl}/skills/serve/claude-code/.claude-plugin/marketplace.json`,
+					ariaLabel: t("skillsRepo.copyClaudeCode"),
+				},
+				{
+					key: "codex",
+					label: "Codex", // i18n-ignore: product name
+					value: `codex plugin marketplace add ${marketplaceBaseUrl}/skills/serve/codex`,
+					ariaLabel: t("skillsRepo.copyCodex"),
+				},
+			]
+		: [];
 	const items = [
+		...gitItems,
 		{
-			key: "claude-desktop",
-			label: "Claude Desktop / Cowork", // i18n-ignore: product names
-			value: `${marketplaceBaseUrl}/skills/serve/claude-code.git`,
-			ariaLabel: t("skillsRepo.copyClaudeDesktop"),
-		},
-		{
-			key: "claude",
-			label: "Claude Code", // i18n-ignore: product name
-			value: `claude plugin marketplace add ${marketplaceBaseUrl}/skills/serve/claude-code/.claude-plugin/marketplace.json`,
-			ariaLabel: t("skillsRepo.copyClaudeCode"),
-		},
-		{
-			key: "codex",
-			label: "Codex", // i18n-ignore: product name
-			value: `codex plugin marketplace add ${marketplaceBaseUrl}/skills/serve/codex`,
-			ariaLabel: t("skillsRepo.copyCodex"),
+			key: "opencode",
+			label: "OpenCode", // i18n-ignore: product name
+			value: `${marketplaceBaseUrl}/skills/serve/opencode`,
+			ariaLabel: t("skillsRepo.copyOpenCode"),
 		},
 	];
 
@@ -144,6 +156,13 @@ function MarketplacePopover({ baseUrl }: { baseUrl: string }) {
 						</button>
 					))}
 				</div>
+				{!isGitAvailable && (
+					<div className="border-t px-3 py-2">
+						<p className="text-muted-foreground text-xs" data-testid="skill-marketplace-git-unavailable">
+							{t("skillsRepo.gitUnavailable")}
+						</p>
+					</div>
+				)}
 			</PopoverContent>
 		</Popover>
 	);
@@ -502,8 +521,8 @@ export function SkillsListView({
 				</div>
 				<div className="flex shrink-0 items-center gap-2 md:ml-auto">
 					<div className="grid grid-cols-3 items-center gap-2 md:flex">
-						{isGitAvailable && marketplaceBaseUrl ? (
-							<MarketplacePopover baseUrl={marketplaceBaseUrl} />
+						{marketplaceBaseUrl ? (
+							<MarketplacePopover baseUrl={marketplaceBaseUrl} isGitAvailable={isGitAvailable} />
 						) : (
 							<Tooltip>
 								<TooltipTrigger asChild>
@@ -523,23 +542,19 @@ export function SkillsListView({
 								</TooltipTrigger>
 								<TooltipContent side="bottom">
 									<p className="max-w-xs text-xs">
-										{isGitAvailable ? (
-											<Trans
-												ns="config"
-												i18nKey="skillsRepo.externalUrlRequired"
-												components={{
-													settingsLink: (
-														<Link
-															to="/workspace/config/skills"
-															data-testid="skill-marketplace-settings-link"
-															className="underline underline-offset-2"
-														/>
-													),
-												}}
-											/>
-										) : (
-											t("skillsRepo.gitUnavailable")
-										)}
+										<Trans
+											ns="config"
+											i18nKey="skillsRepo.externalUrlRequired"
+											components={{
+												settingsLink: (
+													<Link
+														to="/workspace/config/skills"
+														data-testid="skill-marketplace-settings-link"
+														className="underline underline-offset-2"
+													/>
+												),
+											}}
+										/>
 									</p>
 								</TooltipContent>
 							</Tooltip>

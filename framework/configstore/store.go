@@ -90,6 +90,9 @@ type SkillListQueryParams struct {
 	Search string
 	SortBy string // name, updated_at, created_at (default: created_at)
 	Order  string // asc, desc (default: desc)
+	// IncludeFiles fills each skill's Files with its served version's file rows, without blob
+	// data, in one query for the whole page instead of one read per skill.
+	IncludeFiles bool
 }
 
 type SkillVersionListQueryParams struct {

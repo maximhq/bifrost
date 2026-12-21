@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "Copiar URL Git do marketplace Claude Desktop e Cowork",
 		"copyClaudeCode": "Copiar comando Claude Code",
 		"copyCodex": "Copiar comando Codex",
+		"copyOpenCode": "Copiar URL do catálogo de skills do OpenCode",
 		"deleteConfirmation": "Esta ação não pode ser anulada. A competência, os seus ficheiros e o histórico de versões serão eliminados permanentemente.",
 		"loadFailed": "Falha ao carregar competências",
 		"readMoreAria": "Ler mais sobre competências (abre num novo separador)",

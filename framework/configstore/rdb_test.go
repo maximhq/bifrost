@@ -717,6 +717,59 @@ func TestUpdateSkillWithoutServeKeepsServingVersion(t *testing.T) {
 	assert.Equal(t, "body 2", version.SkillMDBody)
 }
 
+// IncludeFiles lists the files of the version each skill serves, never a saved but unserved one,
+// and leaves blob data unloaded.
+func TestListSkillsIncludeFilesListsServedFilesWithoutBlobs(t *testing.T) {
+	store := setupSkillTestStore(t)
+	ctx := context.Background()
+
+	content := "stored in a blob"
+	served := &tables.TableSkill{
+		Name:        "served-files",
+		Description: "first",
+		SkillMDBody: "body 1",
+		Files: []tables.TableSkillFile{
+			{Path: "references/b.md", SourceType: tables.SkillSourceTypeText, InlineContent: &content},
+			skillURLFile("references/a.md"),
+		},
+	}
+	require.NoError(t, store.CreateSkill(ctx, served, "1.0.0", nil))
+	require.NoError(t, store.UpdateSkill(ctx, &tables.TableSkill{
+		ID:          served.ID,
+		Name:        served.Name,
+		Description: "second",
+		SkillMDBody: "body 2",
+		Files:       []tables.TableSkillFile{skillURLFile("references/draft.md")},
+	}, "1.1.0", false, nil))
+	require.NoError(t, store.CreateSkill(ctx, &tables.TableSkill{Name: "no-files", Description: "none", SkillMDBody: "body"}, "1.0.0", nil))
+
+	skills, _, err := store.ListSkills(ctx, SkillListQueryParams{SortBy: "name", Order: "asc", IncludeFiles: true})
+	require.NoError(t, err)
+	require.Len(t, skills, 2)
+	assert.Equal(t, "no-files", skills[0].Name)
+	assert.Empty(t, skills[0].Files)
+	assert.Equal(t, "served-files", skills[1].Name)
+	require.Len(t, skills[1].Files, 2)
+	assert.Equal(t, "references/a.md", skills[1].Files[0].Path)
+	assert.Equal(t, "references/b.md", skills[1].Files[1].Path)
+	require.NotNil(t, skills[1].Files[1].BlobID)
+	assert.Nil(t, skills[1].Files[1].Blob)
+
+	skills, _, err = store.ListSkills(ctx, SkillListQueryParams{SortBy: "name", Order: "asc"})
+	require.NoError(t, err)
+	require.Len(t, skills, 2)
+	assert.Nil(t, skills[1].Files)
+	assert.EqualValues(t, 2, skills[1].FileCount)
+}
+
+// A skill named after a static serving route would have its routes shadowed by it.
+func TestValidateSkillNameRefusesServingRouteNames(t *testing.T) {
+	for _, name := range []string{"all", "all-skills", "claude-code", "codex", "opencode"} {
+		assert.ErrorContains(t, ValidateSkillName(name), "reserved name", name)
+	}
+	assert.NoError(t, ValidateSkillName("opencode-tips"))
+}
+
 // =============================================================================
 // Provider and Key Tests
 // =============================================================================

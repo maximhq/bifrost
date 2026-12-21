@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "복사 Claude 데스크톱 및 Cowork 마켓플레이스 Git URL",
 		"copyClaudeCode": "Claude 코드 명령 복사",
 		"copyCodex": "코덱스 복사 명령",
+		"copyOpenCode": "OpenCode 스킬 카탈로그 URL 복사",
 		"deleteConfirmation": "이 작업은 취소할 수 없어요. 스킬, 해당 파일, 버전 기록이 영구적으로 삭제돼요.",
 		"loadFailed": "스킬을 로드하지 못했어요.",
 		"readMoreAria": "기술에 대해 자세히 알아보기(새 탭에서 열림)",
