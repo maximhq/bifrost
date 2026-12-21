@@ -1878,17 +1878,18 @@ func TestListModels_DecisionsBasetenListsDecisionModels(t *testing.T) {
 
 // TestListModels_DecisionsGeminiListsDecisionModels pins that decisions=true lists
 // Gemini's Decision models, which its Decision call serves on /v1beta/decisions, and
-// not its chat models, for Gemini itself and for a custom provider on the Gemini
-// base, which its Decision gates by the same name.
+// not its chat models, for Gemini itself, for a custom provider on the Gemini
+// base, which its Decision gates by the same name, and for Vertex, which serves
+// them on its own decisions endpoint and gates them the same way.
 func TestListModels_DecisionsGeminiListsDecisionModels(t *testing.T) {
 	SetLogger(&mockLogger{})
 	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
 	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
 
-	for _, provider := range []schemas.ModelProvider{schemas.Gemini, "my-gemini"} {
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, "my-gemini", schemas.Vertex} {
 		models := []string{"gemini-decision-1", "gemini-3-flash", "gemini-embedding-001"}
 		h := providerHandlerForTest(provider, []schemas.Key{{ID: "key-a"}}, models, models)
-		if provider != schemas.Gemini {
+		if provider == "my-gemini" {
 			config := h.inMemoryStore.Providers[provider]
 			config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini, AllowedRequests: &schemas.AllowedRequests{ListModels: true, Decision: true}}
 			h.inMemoryStore.Providers[provider] = config
