@@ -1,5 +1,12 @@
-import { describe, test, expect } from "vitest";
-import { DEFAULT_SEMANTIC_TIMEOUT_MS, formatSemanticTimeout, parseSemanticTimeoutMs } from "./modelRouters";
+import { describe, expect, it, test } from "vitest";
+import {
+	DEFAULT_SEMANTIC_TIMEOUT_MS,
+	formatSemanticTimeout,
+	keepsInboundModel,
+	parseSemanticTimeoutMs,
+	sameTargetSelection,
+	withInboundModel,
+} from "./modelRouters";
 
 describe("parseSemanticTimeoutMs", () => {
 	test("parses single-unit durations", () => {
@@ -37,5 +44,20 @@ describe("parseSemanticTimeoutMs", () => {
 		expect(parseSemanticTimeoutMs("-5s")).toBe(DEFAULT_SEMANTIC_TIMEOUT_MS);
 		// Partially valid input must not be read as the part that happened to parse.
 		expect(parseSemanticTimeoutMs("1m30x")).toBe(DEFAULT_SEMANTIC_TIMEOUT_MS);
+	});
+});
+describe("target selection helpers", () => {
+	it("turn inbound_model on and off and keep every other preference in its place", () => {
+		expect(keepsInboundModel(undefined)).toBe(false);
+		expect(keepsInboundModel(["inbound_model"])).toBe(true);
+		expect(withInboundModel(undefined, true)).toEqual(["inbound_model"]);
+		expect(withInboundModel(["inbound_model"], false)).toEqual([]);
+		expect(withInboundModel(["inbound_model"], true)).toEqual(["inbound_model"]);
+	});
+
+	it("compare lists in order, reading omitted as empty", () => {
+		expect(sameTargetSelection(undefined, [])).toBe(true);
+		expect(sameTargetSelection(["inbound_model"], undefined)).toBe(false);
+		expect(sameTargetSelection(["inbound_model"], ["inbound_model"])).toBe(true);
 	});
 });

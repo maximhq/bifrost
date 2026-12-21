@@ -1,4 +1,4 @@
-import type { ModelRouter, ModelRouterRouting } from "@/lib/types/modelRouters";
+import { sameTargetSelection, type ModelRouter, type ModelRouterRouting } from "@/lib/types/modelRouters";
 import { RoutingScope } from "@/lib/types/routing";
 import type { ModelRouterSheetFormSchema } from "@/lib/types/schemas";
 import type { RuleGroupType } from "react-querybuilder";
@@ -31,6 +31,7 @@ export function routerSheetDefaults(router: ModelRouter): ModelRouterSheetFormSc
 		enabled: router.routing.enabled,
 		chain: router.routing.chain ?? false,
 		empty_target: router.routing.empty_target ?? "original_model",
+		target_selection: router.routing.target_selection ?? [],
 		scope: router.routing.scope,
 		scope_id: router.routing.scope_id ?? "",
 		priority: String(router.routing.priority),
@@ -73,6 +74,7 @@ export function routerSheetChanges(
 	if (values.enabled !== saved.enabled) routing.enabled = values.enabled;
 	if (values.chain !== (saved.chain ?? false)) routing.chain = values.chain;
 	if (values.empty_target !== (saved.empty_target ?? "original_model")) routing.empty_target = values.empty_target;
+	if (!sameTargetSelection(values.target_selection, saved.target_selection)) routing.target_selection = values.target_selection;
 
 	const changes: RouterSheetChanges = {};
 	if (Object.keys(routing).length > 0) changes.routing = routing;
@@ -113,6 +115,8 @@ export function withSavedRouting(baseline: ModelRouter, sent: Partial<ModelRoute
 	if (sent.enabled !== undefined) routing.enabled = sent.enabled;
 	if (sent.chain !== undefined) routing.chain = sent.chain;
 	if (sent.empty_target !== undefined) routing.empty_target = sent.empty_target;
+	// The gateway omits an empty list, as it does an empty_target of original_model.
+	if (sent.target_selection !== undefined) routing.target_selection = sent.target_selection.length > 0 ? sent.target_selection : undefined;
 	return { ...baseline, routing };
 }
 

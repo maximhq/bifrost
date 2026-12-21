@@ -13,7 +13,13 @@ import {
 	useUpdateModelRouterMutation,
 } from "@/lib/store/apis/governanceApi";
 import { useGetAllKeysQuery, useGetProvidersQuery } from "@/lib/store/apis/providersApi";
-import { isConditionalRouter, MODEL_ROUTER_EMPTY_TARGETS, ModelRouter } from "@/lib/types/modelRouters";
+import {
+	isConditionalRouter,
+	keepsInboundModel,
+	MODEL_ROUTER_EMPTY_TARGETS,
+	ModelRouter,
+	withInboundModel,
+} from "@/lib/types/modelRouters";
 import { RoutingScope } from "@/lib/types/routing";
 import { modelRouterSheetSchema, type ModelRouterSheetFormSchema } from "@/lib/types/schemas";
 import { validateRateLimitAndBudgetRules, validateRoutingRegexes } from "@/lib/utils/celConverterRouting";
@@ -435,6 +441,20 @@ function ClassifierRouterSheet({ router, onClose, canUpdate, onSaved }: RouterSh
 						checked={values.chain}
 						onCheckedChange={(chain) => form.setValue("chain", chain)}
 						data-testid="model-router-routing-chain-switch"
+					/>
+				</div>
+
+				<div className="flex items-center justify-between gap-4 rounded-lg border p-4">
+					<div className="min-w-0 flex-1 space-y-0.5">
+						<Label htmlFor="model-router-routing-keep-inbound-model">{tcr("keepInboundModelLabel")}</Label>
+						<p className="text-muted-foreground text-sm">{tcr("keepInboundModelHelp")}</p>
+					</div>
+					<Switch
+						className="shrink-0"
+						id="model-router-routing-keep-inbound-model"
+						checked={keepsInboundModel(values.target_selection)}
+						onCheckedChange={(on) => form.setValue("target_selection", withInboundModel(values.target_selection, on))}
+						data-testid="model-router-routing-keep-inbound-model-switch"
 					/>
 				</div>
 

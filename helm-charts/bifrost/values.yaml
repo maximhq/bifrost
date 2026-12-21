@@ -2167,6 +2167,7 @@ bifrost:
   #       # scope_id: "team-1"           # Required for non-global scopes: the entity's ID, not its name
   #       priority: 0                    # Lower = tried first; unique within the scope among model routers
   #       # empty_target: "next_router"  # No target for the tier: original_model (default) keeps the request's model and ends the walk, next_router passes it on
+  #       # target_selection: ["inbound_model"]  # Route down to a cheaper tier, not up past the request's own model when a target serves it; else pick by weight
   #   - id: "gpt-to-azure"
   #     name: "GPT to Azure"
   #     mode: "conditional"              # classifies nothing: no keywords or classifier settings, and its targets name no tier

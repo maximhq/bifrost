@@ -496,10 +496,11 @@ bifrost:
           weight: 1
       routing:
         enabled: true
-        cel_expression: "model == 'coding-assistant'"
+        cel_expression: "model in ['gpt-4o-mini', 'claude-sonnet-4-5']"
         scope: "global"
         priority: 2
         empty_target: "next_router"                # no target for the tier: pass the request to the next router
+        target_selection: ["inbound_model"]        # a target serves the requested model: never route up past it
 ```
 
 `session.enabled` is optional and defaults to `false`. When enabled, an identified session retains its highest observed tier for 24 hours of inactivity; normally sequential turns can escalate while lower proposals keep the stored tier. Overlapping requests for the same session are best-effort and resolve by last writer wins.

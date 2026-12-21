@@ -202,7 +202,7 @@ Full documentation: [Governance](/deployment-guides/config-json/governance).
 
 ## `model_routers`
 
-Top-level array of routers. Each entry needs an `id` and a `name`; `mode` is `classifier` (the default) or `conditional`. A conditional router sends the requests its `routing.cel_expression` matches to weighted `targets`. A classifier router classifies each request it takes as `SIMPLE`, `MEDIUM`, or `COMPLEX` with its own settings (`keywords`, `classifier`, `semantic`, `decision`, `llm`, `session`, `suggestions`) and sends it to that tier's `targets`. `routing` sets `enabled`, `scope`, `scope_id`, `cel_expression`, `priority`, `chain`, and `empty_target`. Routers are stored in the config store, so the section is skipped without one.
+Top-level array of routers. Each entry needs an `id` and a `name`; `mode` is `classifier` (the default) or `conditional`. A conditional router sends the requests its `routing.cel_expression` matches to weighted `targets`. A classifier router classifies each request it takes as `SIMPLE`, `MEDIUM`, or `COMPLEX` with its own settings (`keywords`, `classifier`, `semantic`, `decision`, `llm`, `session`, `suggestions`) and sends it to that tier's `targets`. `routing` sets `enabled`, `scope`, `scope_id`, `cel_expression`, `priority`, `chain`, `empty_target`, and `target_selection`. Routers are stored in the config store, so the section is skipped without one.
 
 `governance.routing_rules`, `governance.complexity_analyzer_config`, and `tier_boundaries` on a router were removed in v3.0.0. Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 

@@ -3,6 +3,7 @@ package rules
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -116,8 +117,8 @@ func TestModelRouterMatcherWalk(t *testing.T) {
 }
 
 // TestModelRouterMatcherWalkCarriesEachRoutersRouting pins that the walk hands
-// each router over with the chain and empty_target of the routing it was set
-// with, and that setting the routing again replaces them.
+// each router over with the chain, empty_target and target_selection of the
+// routing it was set with, and that setting the routing again replaces them.
 func TestModelRouterMatcherWalkCarriesEachRoutersRouting(t *testing.T) {
 	matcher := newTestModelRouterMatcher(t)
 	chained := routerRouting("global", "", 0, "")
@@ -127,6 +128,10 @@ func TestModelRouterMatcherWalkCarriesEachRoutersRouting(t *testing.T) {
 	require.NoError(t, matcher.Set("chained", "Chained", chained))
 	require.NoError(t, matcher.Set("passing", "Passing", passing))
 	require.NoError(t, matcher.Set("plain", "Plain", routerRouting("global", "", 2, "")))
+	keeping := routerRouting("global", "", 3, "")
+	keeping.TargetSelection = []string{configstoreTables.ModelRouterTargetSelectionInboundModel}
+	require.NoError(t, matcher.Set("keeping", "Keeping", keeping))
+	keeping.TargetSelection[0] = "changed after Set"
 	evaluation := &EvaluationContext{Model: "gpt-4o"}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
@@ -143,7 +148,8 @@ func TestModelRouterMatcherWalkCarriesEachRoutersRouting(t *testing.T) {
 		{ID: "chained", Chain: true},
 		{ID: "passing", NextRouter: true},
 		{ID: "plain"},
-	}, walk())
+		{ID: "keeping", TargetSelection: []string{configstoreTables.ModelRouterTargetSelectionInboundModel}},
+	}, walk(), "the matcher keeps its own copy of the preferences")
 
 	require.NoError(t, matcher.Set("chained", "Chained", routerRouting("global", "", 0, "")))
 	assert.Equal(t, MatchedRouter{ID: "chained"}, walk()[0], "the routing set last is the one carried")
@@ -201,20 +207,79 @@ func TestSelectModelRouterTarget(t *testing.T) {
 		{Tier: configstoreTables.ModelRouterTierComplex, Model: bifrost.Ptr("opus"), Weight: 0.5},
 		{Tier: configstoreTables.ModelRouterTierComplex, Model: bifrost.Ptr("sonnet"), Weight: 0.5},
 	}
-	got, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierSimple)
+	got, _, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierSimple, TargetPreferences{})
 	require.True(t, ok)
 	assert.Equal(t, "mini", *got.Model)
 
-	_, ok = SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierMedium)
+	_, _, ok = SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierMedium, TargetPreferences{})
 	assert.False(t, ok, "a tier without targets keeps the request's model")
 
 	seen := map[string]bool{}
 	for range 200 {
-		got, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex)
+		got, _, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex, TargetPreferences{})
 		require.True(t, ok)
 		seen[*got.Model] = true
 	}
 	assert.Equal(t, map[string]bool{"opus": true, "sonnet": true}, seen, "both weighted targets are used and no other tier's")
+}
+
+// TestSelectModelRouterTargetPreferences pins how target preferences narrow
+// a tier's targets before the weighted pick: inbound_model keeps the targets
+// that leave the request on the model it arrived with, a preference no target
+// meets is skipped so the router still has its whole pool, and a preference
+// this version does not know, or one without its check, changes nothing.
+func TestSelectModelRouterTargetPreferences(t *testing.T) {
+	targets := []configstoreTables.TableModelRouterTarget{
+		{Tier: configstoreTables.ModelRouterTierMedium, Model: bifrost.Ptr("haiku"), Weight: 1},
+		{Tier: configstoreTables.ModelRouterTierComplex, Model: bifrost.Ptr("opus"), Weight: 0.9},
+		{Tier: configstoreTables.ModelRouterTierComplex, Model: bifrost.Ptr("sonnet"), Weight: 0.1},
+	}
+	stored := slices.Clone(targets)
+	inbound := func(model string) TargetPreferences {
+		return TargetPreferences{
+			Selection:         []string{configstoreTables.ModelRouterTargetSelectionInboundModel},
+			KeepsInboundModel: func(t configstoreTables.TableModelRouterTarget) bool { return *t.Model == model },
+		}
+	}
+
+	for range 200 {
+		got, applied, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex, inbound("sonnet"))
+		require.True(t, ok)
+		require.Equal(t, "sonnet", *got.Model, "the inbound model wins over a heavier target in the same tier")
+		require.Equal(t, []string{configstoreTables.ModelRouterTargetSelectionInboundModel}, applied)
+	}
+
+	got, applied, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierMedium, inbound("sonnet"))
+	require.True(t, ok)
+	assert.Equal(t, "haiku", *got.Model, "a tier whose pool lacks the inbound model still takes the request")
+	assert.Nil(t, applied, "a preference no target meets is skipped")
+
+	seen := map[string]bool{}
+	for range 400 {
+		got, applied, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex, inbound("gpt-4o"))
+		require.True(t, ok)
+		require.Nil(t, applied)
+		seen[*got.Model] = true
+	}
+	assert.Equal(t, map[string]bool{"opus": true, "sonnet": true}, seen, "with no match the tier's targets split by weight as before")
+
+	_, _, ok = SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierSimple, inbound("haiku"))
+	assert.False(t, ok, "a preference never gives a tier a target it does not have")
+
+	for _, prefs := range []TargetPreferences{
+		{Selection: []string{"from a later version"}, KeepsInboundModel: inbound("sonnet").KeepsInboundModel},
+		{Selection: []string{configstoreTables.ModelRouterTargetSelectionInboundModel}},
+	} {
+		_, applied, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex, prefs)
+		require.True(t, ok)
+		assert.Nil(t, applied, "%v", prefs.Selection)
+	}
+	assert.Equal(t, stored, targets, "selection never reorders the router's stored targets")
+
+	allocs := testing.AllocsPerRun(100, func() {
+		SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex, TargetPreferences{})
+	})
+	assert.LessOrEqual(t, allocs, 1.0, "a router without preferences pays nothing for them")
 }
 
 // BenchmarkModelRouterMatcher measures the per-request model router step's
@@ -521,7 +586,7 @@ func TestSelectModelRouterTargetFollowsWeights(t *testing.T) {
 	const requests = 4000
 	picked := map[string]int{}
 	for range requests {
-		got, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex)
+		got, _, ok := SelectModelRouterTarget(targets, configstoreTables.ModelRouterTierComplex, TargetPreferences{})
 		require.True(t, ok)
 		picked[*got.Model]++
 	}
@@ -529,7 +594,7 @@ func TestSelectModelRouterTargetFollowsWeights(t *testing.T) {
 	assert.InDelta(t, 0.9*requests, picked["mostly"], 0.035*requests)
 	assert.Equal(t, requests, picked["mostly"]+picked["rarely"])
 
-	_, ok := SelectModelRouterTarget(nil, configstoreTables.ModelRouterTierComplex)
+	_, _, ok := SelectModelRouterTarget(nil, configstoreTables.ModelRouterTierComplex, TargetPreferences{})
 	assert.False(t, ok, "a router without targets keeps every request's model")
 }
 
@@ -616,12 +681,12 @@ func TestConditionalTargetSelection(t *testing.T) {
 		{Weight: -1},
 		{Model: bifrost.Ptr("only"), Weight: 0},
 	}
-	got, ok := SelectModelRouterTarget(targets, "")
+	got, _, ok := SelectModelRouterTarget(targets, "", TargetPreferences{})
 	require.True(t, ok)
 	require.Equal(t, targets[2], got)
-	_, ok = SelectModelRouterTarget(targets[:2], "")
+	_, _, ok = SelectModelRouterTarget(targets[:2], "", TargetPreferences{})
 	require.False(t, ok)
-	allocs := testing.AllocsPerRun(100, func() { SelectModelRouterTarget(targets, "") })
+	allocs := testing.AllocsPerRun(100, func() { SelectModelRouterTarget(targets, "", TargetPreferences{}) })
 	require.LessOrEqual(t, allocs, 1.0, "filter tier and weight in a single pass")
 }
 
@@ -634,7 +699,7 @@ func BenchmarkSelectModelRouterTarget(b *testing.B) {
 		b.Run(fmt.Sprintf("targets=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				SelectModelRouterTarget(targets, "")
+				SelectModelRouterTarget(targets, "", TargetPreferences{})
 			}
 		})
 	}

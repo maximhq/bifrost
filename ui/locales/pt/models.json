@@ -2614,6 +2614,8 @@
 				"enabledHelp": "O roteador estará ativo e será aplicado aos pedidos correspondentes",
 				"chainLabel": "Encadear roteador",
 				"chainHelp": "Após este roteador corresponder, reavaliar os roteadores usando o fornecedor/modelo resolvido como novo contexto. Útil para compor roteadores, p. ex. normalizar primeiro um alias de modelo e depois encaminhar com base no nome canónico.",
+				"keepInboundModelLabel": "Manter o modelo pedido",
+				"keepInboundModelHelp": "O modelo solicitado funciona como teto. Um pedido classificado abaixo dele continua a descer para um nível mais barato, mas um classificado acima fica no modelo que pediu. Se nenhum destino servir esse modelo, o router escolhe por peso como de costume.",
 				"priorityPlaceholder": "Depois dos outros no mesmo escopo",
 				"priorityHelp": "Números mais baixos = prioridade mais alta (0 é a mais alta)",
 				"conditionHelp": "Construa condições para determinar quando este roteador deve aplicar-se. Deixe vazio para aplicar este roteador a todos os pedidos.",

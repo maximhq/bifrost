@@ -2614,6 +2614,8 @@
 				"enabledHelp": "Router will be active and applied to matching requests",
 				"chainLabel": "Chain Router",
 				"chainHelp": "After this router matches, re-evaluate routers using the resolved provider/model as the new context. Useful for composing routers, e.g. normalize a model alias first, then route based on the canonical name.",
+				"keepInboundModelLabel": "Keep the requested model",
+				"keepInboundModelHelp": "The requested model is a ceiling. A request classified below it still goes down to a cheaper tier, but a request classified above it stays on the model it asked for. If no target serves that model, the router picks by weight as usual.",
 				"priorityPlaceholder": "After the others in its scope",
 				"priorityHelp": "Lower numbers = higher priority (0 is highest)",
 				"conditionHelp": "Build conditions to determine when this router should apply. Leave empty to apply this router to all requests.",

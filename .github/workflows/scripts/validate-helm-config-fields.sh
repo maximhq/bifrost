@@ -572,6 +572,8 @@ bifrost:
         scope: "global"
         priority: 3
         empty_target: "next_router"
+        target_selection:
+          - "inbound_model"
     - id: "gpt-to-azure"
       name: "GPT to Azure"
       mode: "conditional"
@@ -610,6 +612,7 @@ assert_field_value 'model_routers[0].routing.scope' '.model_routers.[0].routing.
 assert_field_value 'model_routers[0].routing.priority' '.model_routers.[0].routing.priority' '3'
 assert_field_value 'model_routers[0].routing.empty_target' '.model_routers.[0].routing.empty_target' '"next_router"'
 assert_field_value 'model_routers[1].mode' '.model_routers.[1].mode' '"conditional"'
+assert_field_value 'model_routers[0].routing.target_selection' '.model_routers.[0].routing.target_selection' '["inbound_model"]'
 assert_field_value 'model_routers[1].targets[0].provider' '.model_routers.[1].targets.[0].provider' '"azure"'
 assert_field_value 'model_routers[1].targets[0].key_id' '.model_routers.[1].targets.[0].key_id' '"key-azure-1"'
 assert_field_value 'model_routers[1].targets[0].fallbacks[0] (string)' '.model_routers.[1].targets.[0].fallbacks.[0]' '"anthropic/claude-sonnet-4-5"'

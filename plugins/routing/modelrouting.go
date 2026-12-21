@@ -2,6 +2,7 @@ package routing
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,13 +67,16 @@ const (
 // and model the request has once it is applied. A target field left unset
 // keeps what the request had when the router took it.
 type routerChoice struct {
-	routerID   string
-	routerName string
-	ruleKey    string // the routing rule a chained router made from one is remembered by once it has fired: see routerRuleFireKey
-	chain      bool   // the routers are walked again on the provider and model chosen
-	provider   schemas.ModelProvider
-	model      string
-	target     configstoreTables.TableModelRouterTarget
+	routerID       string
+	routerName     string
+	ruleKey        string // the routing rule a chained router made from one is remembered by once it has fired: see routerRuleFireKey
+	chain          bool   // the routers are walked again on the provider and model chosen
+	provider       schemas.ModelProvider
+	model          string
+	target         configstoreTables.TableModelRouterTarget
+	selection      []string // the router's target_selection, for the routing trail
+	applied        []string // the preferences in selection that narrowed the router's targets
+	classifiedTier string   // the tier the classifier gave, when inbound_model held the request below it
 }
 
 // applyModelRouters is the routing step. The
@@ -94,6 +98,12 @@ type routerChoice struct {
 // that chose a target are applied. A router that keeps the request after a
 // chained one changes nothing: the request goes on with the chained router's
 // choice and is recorded under that router.
+//
+// A router whose routing lists target preferences (target_selection) narrows
+// its targets with them before it picks one by weight. inbound_model keeps the
+// targets that leave the request on the model it arrived with, before any
+// chained router changed it, so a request keeps the model its caller chose
+// whenever the router's pool for the tier holds it.
 //
 // largePayload is the path that routes a request whose body is not parsed.
 // There is nothing to classify on it, so a classifier router decides only
@@ -131,7 +141,7 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
 				fmt.Sprintf("Chain step %d: re-evaluating with provider=%s, model=%s", step, provider, model))
 		}
-		choice, tookThisPass, err := p.walkModelRouters(ctx, req, scope, provider, model, largePayload, fired)
+		choice, tookThisPass, err := p.walkModelRouters(ctx, req, scope, provider, model, arrivedModel, largePayload, fired)
 		took = took || tookThisPass
 		if err != nil {
 			p.logger.Error("failed to match model routers: %v", err)
@@ -178,6 +188,7 @@ func (p *RoutingPlugin) walkModelRouters(
 	scope rules.GovernanceScope,
 	provider schemas.ModelProvider,
 	model string,
+	arrivedModel string,
 	largePayload bool,
 	fired map[string]struct{},
 ) (choice *routerChoice, took bool, err error) {
@@ -206,7 +217,7 @@ func (p *RoutingPlugin) walkModelRouters(
 	}
 	err = p.routerMatcher.Walk(ctx, evaluation, skip, func(matched rules.MatchedRouter) bool {
 		var outcome routerStep
-		choice, outcome = p.visitModelRouter(ctx, req, matched, provider, model, largePayload, fired)
+		choice, outcome = p.visitModelRouter(ctx, req, matched, provider, model, arrivedModel, largePayload, fired)
 		if outcome == routerPassed {
 			return false
 		}
@@ -230,8 +241,9 @@ func rememberFired(fired map[string]struct{}, choice *routerChoice) map[string]s
 }
 
 // visitModelRouter lets one router whose routing matched decide on the
-// request, which has provider and model at this point of the walk. matched
-// carries the chain and empty_target of the routing it matched under. It
+// request, which has provider and model at this point of the walk and arrived
+// on arrivedModel. matched carries the chain, empty_target and target_selection
+// of the routing it matched under. It
 // returns the router's choice when it picked a target, and what the walk does
 // next. A router decides in three steps:
 //
@@ -250,6 +262,7 @@ func (p *RoutingPlugin) visitModelRouter(
 	matched rules.MatchedRouter,
 	provider schemas.ModelProvider,
 	model string,
+	arrivedModel string,
 	largePayload bool,
 	fired map[string]struct{},
 ) (*routerChoice, routerStep) {
@@ -273,7 +286,19 @@ func (p *RoutingPlugin) visitModelRouter(
 		}
 		tier = result.Tier
 	}
-	target, ok := rules.SelectModelRouterTarget(router.Targets, tier)
+	// Target preferences narrow a classifier router's chosen tier; a conditional router has
+	// no tier and picks by weight alone.
+	var prefs rules.TargetPreferences
+	var selection []string
+	classified := tier
+	if !conditional {
+		selection = matched.TargetSelection
+		prefs = p.targetPreferences(selection, model, arrivedModel)
+		if prefs.KeepsInboundModel != nil {
+			tier = inboundModelTier(router.Targets, tier, prefs.KeepsInboundModel)
+		}
+	}
+	target, applied, ok := rules.SelectModelRouterTarget(router.Targets, tier, prefs)
 	if !ok {
 		if conditional {
 			return passOrKeep(ctx, router.ID, name, "has no target", true, provider, model)
@@ -283,6 +308,10 @@ func (p *RoutingPlugin) visitModelRouter(
 	}
 
 	choice := newRouterChoice(router, name, matched.Chain, target, provider, model)
+	choice.selection, choice.applied = selection, applied
+	if tier != classified {
+		choice.classifiedTier = classified
+	}
 	recordModelRouter(ctx, router.ID, name)
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo, matchedRouterLine(router, name, tier, choice))
 	return choice, routerApplied
@@ -404,8 +433,110 @@ func matchedRouterLine(router *configstore.ModelRouter, name, tier string, choic
 	if choice.chain {
 		chained = " [chain, continuing]"
 	}
-	return fmt.Sprintf("Model router '%s'%s → matched, %sselected target (weight=%.2f): provider=%s, model=%s, fallbacks=%v%s%s",
-		name, condition, tier, choice.target.Weight, choice.provider, choice.model, configstoreTables.RoutingFallbackStrings(choice.target.ParsedFallbacks), deadline, chained)
+	return fmt.Sprintf("Model router '%s'%s → matched, %sselected target (weight=%.2f%s): provider=%s, model=%s, fallbacks=%v%s%s",
+		name, condition, tier, choice.target.Weight, targetSelectionNote(choice), choice.provider, choice.model, configstoreTables.RoutingFallbackStrings(choice.target.ParsedFallbacks), deadline, chained)
+}
+
+// targetSelectionNote is the routing trail's account of a router's target
+// preferences: for each, whether it narrowed the targets the router picked
+// from by weight. It is empty for a router that lists none.
+func targetSelectionNote(choice *routerChoice) string {
+	if len(choice.selection) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, preference := range choice.selection {
+		b.WriteString(", ")
+		b.WriteString(preference)
+		if slices.Contains(choice.applied, preference) {
+			b.WriteString("=applied")
+			if preference == configstoreTables.ModelRouterTargetSelectionInboundModel && choice.classifiedTier != "" {
+				b.WriteString(" (classified ")
+				b.WriteString(choice.classifiedTier)
+				b.WriteString(")")
+			}
+		} else {
+			b.WriteString("=no matching target")
+		}
+	}
+	return b.String()
+}
+
+// classifierTierRank orders a classifier router's tiers from cheapest to
+// most capable; a tier it does not know ranks -1.
+func classifierTierRank(tier string) int {
+	switch tier {
+	case complexity.TierSimple:
+		return 0
+	case complexity.TierMedium:
+		return 1
+	case complexity.TierComplex:
+		return 2
+	}
+	return -1
+}
+
+// inboundModelTier is the tier a classifier router that keeps the requested
+// model serves the request from. The requested model is a ceiling, not a
+// floor: a request classified below every tier that lists it goes down to the
+// tier it was classified as, and one classified at or above such a tier stays
+// on the requested model, served from the highest tier at or below the
+// classified one that lists it. A tier outside the known order, or a router
+// that lists the requested model nowhere, keeps the classified tier.
+func inboundModelTier(targets []configstoreTables.TableModelRouterTarget, tier string, keeps func(configstoreTables.TableModelRouterTarget) bool) string {
+	limit := classifierTierRank(tier)
+	if limit < 0 {
+		return tier
+	}
+	best, bestRank := tier, -1
+	for i := range targets {
+		rank := classifierTierRank(targets[i].Tier)
+		if rank < 0 || rank > limit || rank <= bestRank || targets[i].Weight < 0 || !keeps(targets[i]) {
+			continue
+		}
+		best, bestRank = targets[i].Tier, rank
+		if rank == limit {
+			break
+		}
+	}
+	return best
+}
+
+// targetPreferences builds the preferences a router narrows its targets with:
+// none when its routing lists none, so a router without them pays nothing.
+// model is the request's model at this point of the walk, which a target that
+// names no model keeps, and arrivedModel the one it arrived with.
+func (p *RoutingPlugin) targetPreferences(selection []string, model, arrivedModel string) rules.TargetPreferences {
+	if len(selection) == 0 {
+		return rules.TargetPreferences{}
+	}
+	prefs := rules.TargetPreferences{Selection: selection}
+	if slices.Contains(selection, configstoreTables.ModelRouterTargetSelectionInboundModel) {
+		prefs.KeepsInboundModel = func(target configstoreTables.TableModelRouterTarget) bool {
+			resolved := model
+			if target.Model != nil && strings.TrimSpace(*target.Model) != "" {
+				resolved = strings.TrimSpace(*target.Model)
+			}
+			return p.sameModel(resolved, arrivedModel)
+		}
+	}
+	return prefs
+}
+
+// sameModel reports whether two model names name the same model: the same
+// name, or the same base model once a provider prefix and a version or date
+// suffix are dropped. With a model catalog it also reads a cloud host's model
+// IDs (Bedrock, Vertex) as the base model they serve.
+func (p *RoutingPlugin) sameModel(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if p.modelNames != nil {
+		return p.modelNames.IsSameModel(a, b)
+	}
+	_, baseA := schemas.ParseModelString(a, "")
+	_, baseB := schemas.ParseModelString(b, "")
+	return schemas.BaseModelName(baseA) == schemas.BaseModelName(baseB)
 }
 
 // applyModelRouterChoice writes the walk's last choice onto the request and

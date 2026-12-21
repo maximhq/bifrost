@@ -15,6 +15,13 @@ const (
 	ModelRouterEmptyTargetNextRouter    = "next_router"    // passes the request to the next router
 )
 
+// Preferences a router applies, in order, to the targets it may choose from
+// before it picks one by weight. Each keeps only the targets that meet it,
+// and is skipped when none does.
+const (
+	ModelRouterTargetSelectionInboundModel = "inbound_model" // targets that leave the request on the model it arrived with
+)
+
 // NormalizeModelRouterMode reads a stored or submitted mode, taking an empty
 // one as classifier: routers saved before modes existed are classifiers.
 func NormalizeModelRouterMode(mode string) string {
@@ -60,14 +67,15 @@ type TableModelRouter struct {
 	// Routing: which requests the router takes, and what the walk does after
 	// it. These columns do carry defaults, each the value a router without
 	// routing gets, so they can be added to existing rows.
-	Enabled       bool    `gorm:"not null;default:false" json:"-"`
-	Scope         string  `gorm:"type:varchar(50);not null;default:'global'" json:"-"` // "global" | "team" | "customer" | "virtual_key" | "user"
-	ScopeID       *string `gorm:"type:varchar(255)" json:"-"`                          // nil for global, otherwise the entity's id
-	CelExpression string  `gorm:"type:text" json:"-"`                                  // empty takes every request in scope
-	Query         *string `gorm:"type:text" json:"-"`                                  // the dashboard's condition builder state, JSON; never evaluated
-	Priority      int     `gorm:"not null;default:0" json:"-"`                         // lower is tried first within a scope
-	ChainRouter   bool    `gorm:"not null;default:false" json:"-"`                     // the routers are walked again after this one applies a target
-	EmptyTarget   string  `gorm:"type:varchar(20);not null;default:''" json:"-"`       // classifier routers: "next_router", or empty for original_model
+	Enabled         bool    `gorm:"not null;default:false" json:"-"`
+	Scope           string  `gorm:"type:varchar(50);not null;default:'global'" json:"-"` // "global" | "team" | "customer" | "virtual_key" | "user"
+	ScopeID         *string `gorm:"type:varchar(255)" json:"-"`                          // nil for global, otherwise the entity's id
+	CelExpression   string  `gorm:"type:text" json:"-"`                                  // empty takes every request in scope
+	Query           *string `gorm:"type:text" json:"-"`                                  // the dashboard's condition builder state, JSON; never evaluated
+	Priority        int     `gorm:"not null;default:0" json:"-"`                         // lower is tried first within a scope
+	ChainRouter     bool    `gorm:"not null;default:false" json:"-"`                     // the routers are walked again after this one applies a target
+	EmptyTarget     string  `gorm:"type:varchar(20);not null;default:''" json:"-"`       // classifier routers: "next_router", or empty for original_model
+	TargetSelection string  `gorm:"type:varchar(255);not null;default:''" json:"-"`      // comma-separated target preferences, applied in order; empty picks by weight alone
 
 	// Lexical tier boundaries, no longer a router setting: kept for a rolled-back release, which reads them.
 	SimpleMediumBoundary  float64 `json:"-"`

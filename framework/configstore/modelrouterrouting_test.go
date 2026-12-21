@@ -207,6 +207,12 @@ func TestGenerateModelRouterHashRouting(t *testing.T) {
 	passesOn.Routing = &ModelRouterRouting{Scope: "global", Priority: 1, EmptyTarget: tables.ModelRouterEmptyTargetNextRouter}
 	assert.NotEqual(t, GenerateModelRouterHash(withRouting), GenerateModelRouterHash(passesOn))
 	assert.NotEqual(t, GenerateModelRouterHash(chained), GenerateModelRouterHash(passesOn))
+	keepsInbound := withRouting
+	keepsInbound.Routing = &ModelRouterRouting{Scope: "global", Priority: 1, TargetSelection: []string{tables.ModelRouterTargetSelectionInboundModel}}
+	assert.NotEqual(t, GenerateModelRouterHash(withRouting), GenerateModelRouterHash(keepsInbound), "target_selection is part of the hash once set")
+	noPreferences := withRouting
+	noPreferences.Routing = &ModelRouterRouting{Scope: "global", Priority: 1, TargetSelection: []string{}}
+	assert.Equal(t, GenerateModelRouterHash(withRouting), GenerateModelRouterHash(noPreferences), "an empty target_selection hashes as one never set")
 }
 
 // createTestModelRouters saves one router per id, each with the default
@@ -272,6 +278,23 @@ func TestValidateModelRouterRouting(t *testing.T) {
 		require.ErrorContains(t, ValidateModelRouterRouting(&ModelRouterRouting{Scope: "global", EmptyTarget: "skip"}),
 			`invalid empty_target "skip": must be one of: next_router, original_model`)
 	})
+
+	// target_selection is read in any letter case and keeps its order; an
+	// empty list is none, as a routing saved before the field existed has.
+	t.Run("target_selection", func(t *testing.T) {
+		routing := ModelRouterRouting{Scope: "global", TargetSelection: []string{" Inbound_Model "}}
+		require.NoError(t, ValidateModelRouterRouting(&routing))
+		assert.Equal(t, []string{tables.ModelRouterTargetSelectionInboundModel}, routing.TargetSelection)
+
+		routing = ModelRouterRouting{Scope: "global", TargetSelection: []string{}}
+		require.NoError(t, ValidateModelRouterRouting(&routing))
+		assert.Nil(t, routing.TargetSelection)
+
+		require.ErrorContains(t, ValidateModelRouterRouting(&ModelRouterRouting{Scope: "global", TargetSelection: []string{"cheapest"}}),
+			`invalid target_selection value "cheapest": must be one of: inbound_model`)
+		require.ErrorContains(t, ValidateModelRouterRouting(&ModelRouterRouting{Scope: "global", TargetSelection: []string{"inbound_model", "INBOUND_MODEL"}}),
+			`target_selection lists "inbound_model" more than once`)
+	})
 }
 
 // TestModelRouterDisabledRouterHoldsItsPriority pins that turning a router off
@@ -307,24 +330,25 @@ func TestModelRouterDisabledRouterHoldsItsPriority(t *testing.T) {
 // TestSetModelRouterRoutingReplacesTheWholeRouting pins that a routing save is
 // a replace, not a merge: moving a scoped, conditioned, enabled, chained
 // router back to a bare global routing clears its scope id, condition,
-// builder state, enabled flag, chaining and passing on, even though each new
+// builder state, enabled flag, chaining, passing on and target preferences, even though each new
 // value is a zero value.
 func TestSetModelRouterRoutingReplacesTheWholeRouting(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 	createTestModelRouters(t, store, "support")
 	full := ModelRouterRouting{
-		Enabled:       true,
-		Scope:         "team",
-		ScopeID:       bifrost.Ptr("team-1"),
-		CelExpression: `model == "gpt-4o"`,
-		Query:         map[string]any{"combinator": "and"},
-		Priority:      3,
-		Chain:         true,
-		EmptyTarget:   tables.ModelRouterEmptyTargetNextRouter,
+		Enabled:         true,
+		Scope:           "team",
+		ScopeID:         bifrost.Ptr("team-1"),
+		CelExpression:   `model == "gpt-4o"`,
+		Query:           map[string]any{"combinator": "and"},
+		Priority:        3,
+		Chain:           true,
+		EmptyTarget:     tables.ModelRouterEmptyTargetNextRouter,
+		TargetSelection: []string{tables.ModelRouterTargetSelectionInboundModel},
 	}
 	require.NoError(t, store.SetModelRouterRouting(ctx, " support ", full), "the router id is trimmed")
-	require.Equal(t, full, storedModelRouterRouting(t, store, "support"), "every part of the routing is stored, chaining and passing on included")
+	require.Equal(t, full, storedModelRouterRouting(t, store, "support"), "every part of the routing is stored, chaining, passing on and target preferences included")
 
 	require.NoError(t, store.SetModelRouterRouting(ctx, "support", ModelRouterRouting{Scope: "global"}))
 	assert.Equal(t, ModelRouterRouting{Scope: "global"}, storedModelRouterRouting(t, store, "support"))

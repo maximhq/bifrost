@@ -35,6 +35,7 @@ describe("routerSheetDefaults", () => {
 			enabled: false,
 			chain: false,
 			empty_target: "original_model",
+			target_selection: [],
 			scope: "team",
 			scope_id: "team-1",
 			priority: "7",
@@ -49,6 +50,21 @@ describe("routerSheetDefaults", () => {
 });
 
 describe("routerSheetChanges", () => {
+	it("sends target_selection only when the switch moved it, and an empty list to turn it off", () => {
+		const saved = router();
+		const on = routerSheetChanges(saved, { ...routerSheetDefaults(saved), target_selection: ["inbound_model"] }, condition(), "builder");
+		expect(on).toEqual({ routing: { target_selection: ["inbound_model"] } });
+
+		const keeping = withSavedRouting(saved, on.routing!);
+		expect(keeping.routing.target_selection).toEqual(["inbound_model"]);
+		expect(routerSheetDefaults(keeping).target_selection).toEqual(["inbound_model"]);
+		expect(routerSheetChanges(keeping, routerSheetDefaults(keeping), condition(), "builder")).toEqual({});
+
+		const off = routerSheetChanges(keeping, { ...routerSheetDefaults(keeping), target_selection: [] }, condition(), "builder");
+		expect(off).toEqual({ routing: { target_selection: [] } });
+		expect(withSavedRouting(keeping, off.routing!).routing.target_selection).toBeUndefined();
+	});
+
 	it("sends nothing when nothing changed", () => {
 		const saved = router();
 		const changes = routerSheetChanges(saved, routerSheetDefaults(saved), condition(), "builder");

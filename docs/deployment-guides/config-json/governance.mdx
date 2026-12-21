@@ -344,6 +344,7 @@ A classifier router stays off until its routing sets `"enabled": true`. Apps rea
 | `priority` | No | Order within the scope; lower numbers are tried first. Each router in a scope needs its own priority |
 | `chain` | No | If `true`, the routers are walked again on the provider and model this router chose, at most `client.routing_chain_max_depth` times per request. See [Chaining](/features/routers#chaining) |
 | `empty_target` | No | Classifier routers: what happens when the request gets no tier, or its tier has no target. `original_model` (default) keeps the request's provider and model; `next_router` passes it to the next router |
+| `target_selection` | No | Classifier routers: preferences applied, in order, before the router picks one of the chosen tier's targets by weight. `["inbound_model"]` makes the requested model a ceiling when a target serves it: a request goes down to a cheaper tier, not up past the model it asked for; when no target serves it, the router picks by weight. See [Keeping the requested model](/features/routers#keeping-the-requested-model) |
 
 ### Fallback Fields
 

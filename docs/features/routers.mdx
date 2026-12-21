@@ -131,6 +131,7 @@ Routers that the v3.0.0 upgrade made from routing rules carry a **Migrated** tag
 - **Name** and **Description**.
 - **Enable Router**. While it is off, the router takes no requests.
 - **Chain Router**: after this router picks a target, evaluate the routers again on the new provider and model. See [Chaining](#chaining).
+- **Keep the requested model** (classifier routers): when a target serves the model a request asked for, the request does not move up past it. It still goes down to a cheaper tier when it is classified below the tiers that list that model. See [Keeping the requested model](#keeping-the-requested-model).
 - **Scope**: global, or a team, customer, or virtual key (and a user, on Enterprise).
 - **Priority**: lower is tried first within a scope.
 - **Condition Builder**: build the condition visually, or switch to **CEL** to write it. Leave it empty to take every request in the scope. See [Router conditions](/features/router-conditions).
@@ -426,6 +427,33 @@ A pin stays with its provider when [session affinity](/providers/session-affinit
 
 ---
 
+### Keeping the requested model
+
+By default a classifier router picks one of the chosen tier's targets at random, by weight, whatever model the request asked for. With `target_selection: ["inbound_model"]`, the requested model is a ceiling whenever a target serves it: a request can go down to a cheaper tier, but not up past the model it asked for. When no target serves it, the router picks by weight from the classified tier, which can be a larger model.
+
+- **Classified below every tier that lists the requested model**: the request goes to the tier it was classified as, which picks by weight as usual. An easy request still goes to a cheaper model.
+- **Classified at or above a tier that lists the requested model**: the request stays on that model. It is served from the highest tier at or below the classified one that lists it, picking by weight among that tier's targets for the model.
+- **No tier lists the requested model**: the router picks by weight from the classified tier, as without the setting.
+
+The setting applies to classifier routers only. A conditional router picks by weight whatever it lists.
+
+Use it when callers choose their model on purpose, such as engineers picking a model in a coding agent. Suppose the SIMPLE tier lists `claude-haiku-4-5`, MEDIUM lists `claude-sonnet-4-5` and COMPLEX lists `claude-opus-4-1`. A request for `claude-sonnet-4-5` classified as SIMPLE goes to Haiku; classified as MEDIUM or COMPLEX, it stays on Sonnet. A request for `claude-opus-4-1` follows the classifier to any tier.
+
+The requested model is the one the request arrived with, before any [chained](#chaining) router changed it. Names of the same model match: a dated name (`claude-sonnet-4-5-20250929`), a `provider/` prefix, or a cloud host's model ID that the model catalog maps to it. A target that names no model keeps the request's model, so it matches, unless a chained router already changed the model: it then keeps the changed model, which is not the requested one, and does not match. The routing decision log says, for each preference, `applied` or `no matching target`, and shows the tier the request was served from; when the requested model held it below the classified tier, `inbound_model=applied (classified COMPLEX)` names the tier the classifier gave.
+
+```json
+{
+  "routing": {
+    "enabled": true,
+    "scope": "global",
+    "priority": 0,
+    "target_selection": ["inbound_model"]
+  }
+}
+```
+
+---
+
 ## Routing
 
 A router's routing decides which requests it takes.
@@ -439,6 +467,7 @@ A router's routing decides which requests it takes.
 | `priority` | Order within the scope, lower first. `0` or higher; unique among the routers in the same scope |
 | `chain` | Evaluate the routers again on this router's choice. See [Chaining](#chaining). Default `false` |
 | `empty_target` | Classifier routers only: `original_model` (the default) keeps the request's model when the router produces no tier or the tier has no target; `next_router` passes the request on |
+| `target_selection` | Classifier routers only: preferences that narrow the chosen tier's targets before the router picks one by weight, applied in order. `["inbound_model"]` makes the requested model a ceiling when a target serves it: a request goes down to a cheaper tier, not up past the model it asked for; when no target serves it, the router picks by weight. See [Keeping the requested model](#keeping-the-requested-model). Default: none |
 
 ### Conditions
 
@@ -772,6 +801,7 @@ A classifier router sends a request to a model that fits how hard the request is
 - **Classifier**: a [decision model](#decision-model-classifier), [semantic reference phrases](#semantic-classifier), or an [LLM classifier](#llm-classifier). Each router classifies a request at most once, and routers with the same classifier settings share one classification of a request.
 - **Targets per tier**: a tier can split traffic across several weighted models, each with its own API key and fallbacks.
 - **When a tier has no model**: a tier without a target, or a request the router cannot classify, keeps the request's model (`empty_target: original_model`, the default) or tries the next router (`next_router`). Use `next_router` for a router that only handles some tiers, such as one with only a Complex target, so other routers can take the rest.
+- **Keep the requested model**: with `target_selection: ["inbound_model"]`, a request goes down to a cheaper tier but not up past the model it asked for, when a target serves that model. See [Keeping the requested model](#keeping-the-requested-model).
 
 For example, a support router can use a decision model and cheap models for the Simple and Medium tiers, while a router for your engineering team uses semantic phrases written from real coding prompts and a frontier model for Complex.
 

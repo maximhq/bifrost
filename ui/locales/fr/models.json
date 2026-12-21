@@ -2614,6 +2614,8 @@
 				"enabledHelp": "Le routeur sera actif et appliqué aux requêtes correspondantes",
 				"chainLabel": "Chaîner le routeur",
 				"chainHelp": "Lorsque ce routeur correspond, réévaluez les routeurs en utilisant le fournisseur/modèle résolu comme nouveau contexte. Utile pour composer des routeurs, par ex. normaliser d'abord un alias de modèle, puis router en fonction du nom canonique.",
+				"keepInboundModelLabel": "Conserver le modèle demandé",
+				"keepInboundModelHelp": "Le modèle demandé sert de plafond. Une requête classée en dessous descend toujours vers un niveau moins cher, mais une requête classée au-dessus reste sur le modèle demandé. Si aucune cible ne sert ce modèle, le routeur choisit par poids comme d'habitude.",
 				"priorityPlaceholder": "Après les autres de sa portée",
 				"priorityHelp": "Nombre plus bas = priorité plus élevée (0 est la plus haute)",
 				"conditionHelp": "Définissez des conditions pour déterminer quand ce routeur doit s'appliquer. Laissez vide pour appliquer ce routeur à toutes les requêtes.",

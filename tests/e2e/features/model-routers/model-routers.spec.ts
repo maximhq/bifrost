@@ -720,6 +720,18 @@ test.describe('Routers', () => {
     expect(updateBodies).toHaveLength(0)
   })
 
+  test('should send only target_selection when a classifier router keeps the requested model', async ({ page }) => {
+    const sheet = await openRouterSheet(page, 'support')
+    const keep = sheet.getByTestId('model-router-routing-keep-inbound-model-switch')
+    await expect(keep).toHaveAttribute('aria-checked', 'false')
+    await keep.click()
+    await page.getByTestId('model-router-sheet-save-button').click()
+    await expect.poll(() => routingBodies.length).toBe(1)
+    expect(routingBodies[0]).toEqual({ target_selection: ['inbound_model'] })
+    await expect(page.getByTestId('model-router-sheet')).toHaveCount(0)
+    expect(targetBodies).toHaveLength(0)
+  })
+
   test('should turn off cutoffs that differ when one is typed and cleared in the sheet', async ({ page }) => {
     // Cutoffs set per target through the API: the field opens empty and marked mixed.
     const router = routers.find((candidate) => candidate.id === 'eu-azure') as MockRouter & { targets: Record<string, unknown>[] }

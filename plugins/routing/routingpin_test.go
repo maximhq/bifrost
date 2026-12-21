@@ -12,6 +12,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -552,4 +553,213 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 	for b.Loop() {
 		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", "router", fallbacks)
 	}
+}
+
+// inboundRouterPlugin builds a routing plugin whose routers are saved and served as given, a
+// router without a mode as a classifier router, with config as the plugin's config.
+func inboundRouterPlugin(t *testing.T, config *Config, routers ...*configstore.ModelRouter) *RoutingPlugin {
+	t.Helper()
+	ctx := context.Background()
+	store, err := rules.NewTestStores(ctx, t.TempDir(), rules.NewMockLogger())
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	plugin, err := Init(ctx, config, rules.NewMockLogger(), nil, store.Live(), NewMockGovernance())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	for _, router := range routers {
+		if router.Mode == "" {
+			// The tier comes from routeModel; the classifier only has to be valid to be saved.
+			router.Mode = configstoreTables.ModelRouterModeClassifier
+			router.ComplexityAnalyzerConfig = complexity.AnalyzerConfig{
+				Classifier: complexity.ClassifierDecision,
+				Keywords: complexity.EditableKeywordConfig{
+					SimpleKeywords: []string{"papaya amber"}, MediumKeywords: []string{"cedar cobalt"}, ComplexKeywords: []string{"obsidian comet"},
+				},
+			}
+		}
+		require.NoError(t, store.SaveModelRouter(ctx, router))
+		record, ok := store.Live().Collections.ModelRouters.Get(router.ID)
+		require.True(t, ok)
+		require.NoError(t, plugin.ReloadModelRouter(&record.Router))
+	}
+	return plugin
+}
+
+// inboundPool is a classifier router taking every request. Its MEDIUM tier holds a light target on
+// one model and a heavy one on another, so a plain weighted pick almost always lands on the heavy
+// one; its SIMPLE tier holds simple alone.
+func inboundPool(id string, priority int, selection []string, light, heavy, simple string) *configstore.ModelRouter {
+	return &configstore.ModelRouter{
+		ID: id, Name: id,
+		Targets: []configstoreTables.TableModelRouterTarget{
+			{Tier: "MEDIUM", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr(light), Weight: 0.01},
+			{Tier: "MEDIUM", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr(heavy), Weight: 0.99},
+			{Tier: "SIMPLE", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr(simple), Weight: 1},
+		},
+		Routing: &configstore.ModelRouterRouting{Enabled: true, Scope: "global", Priority: priority, TargetSelection: selection},
+	}
+}
+
+// routeModel sends one chat request for provider/model through the plugin, with each classifier
+// router in tiers answering its tier, and returns the model it leaves with and the request's
+// routing trail.
+func routeModel(t *testing.T, plugin *RoutingPlugin, provider schemas.ModelProvider, model string, tiers map[string]string) (string, string) {
+	t.Helper()
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: provider, Model: model},
+	}
+	root, scoped := restrictedContext()
+	for routerID, tier := range tiers {
+		cacheRouterTier(scoped, routerID, &complexity.ComplexityResult{Tier: tier})
+	}
+	require.NoError(t, plugin.PreRequestHook(scoped, req))
+	_, routed, _ := req.GetRequestFields()
+	var trail strings.Builder
+	for _, entry := range root.GetRoutingEngineLogs() {
+		trail.WriteString(entry.Message + "\n")
+	}
+	return routed, trail.String()
+}
+
+// TestRouterTarget_InboundModelPreference pins the inbound_model target preference: a classifier
+// router that lists it keeps the model the request arrived with whenever a target of the tier it
+// chose serves that model, a dated name included, and otherwise picks by weight as a router without
+// it does, so a tier without that model still takes the request. A conditional router picks by
+// weight whatever it lists. The routing trail says which happened.
+func TestRouterTarget_InboundModelPreference(t *testing.T) {
+	inbound := []string{configstoreTables.ModelRouterTargetSelectionInboundModel}
+	medium := map[string]string{"pool": "MEDIUM"}
+
+	t.Run("without the preference the weights decide", func(t *testing.T) {
+		plugin := inboundRouterPlugin(t, nil, inboundPool("pool", 0, nil, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"))
+		picked := map[string]int{}
+		for range 50 {
+			routed, trail := routeModel(t, plugin, schemas.Anthropic, "claude-sonnet-4-5", medium)
+			picked[routed]++
+			require.NotContains(t, trail, "inbound_model")
+		}
+		assert.Greater(t, picked["claude-opus-4-1"], 40, "%v", picked)
+	})
+
+	t.Run("a tier holding the inbound model keeps it", func(t *testing.T) {
+		plugin := inboundRouterPlugin(t, nil, inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"))
+		for _, arrived := range []string{"claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "anthropic/claude-sonnet-4-5"} {
+			for range 50 {
+				routed, trail := routeModel(t, plugin, schemas.Anthropic, arrived, medium)
+				require.Equal(t, "claude-sonnet-4-5", routed, "arrived as %q", arrived)
+				require.Contains(t, trail, "inbound_model=applied")
+			}
+		}
+	})
+
+	t.Run("a tier without the inbound model still takes the request", func(t *testing.T) {
+		plugin := inboundRouterPlugin(t, nil, inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"))
+		routed, trail := routeModel(t, plugin, schemas.Anthropic, "claude-sonnet-4-5", map[string]string{"pool": "SIMPLE"})
+		require.Equal(t, "claude-haiku-4-5", routed)
+		require.Contains(t, trail, "inbound_model=no matching target")
+	})
+
+	t.Run("a request classified below the inbound model's tier picks by weight there", func(t *testing.T) {
+		router := inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5")
+		router.Targets[0].Weight, router.Targets[1].Weight = 0.5, 0.5
+		router.Targets = append(router.Targets, configstoreTables.TableModelRouterTarget{Tier: "COMPLEX", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-opus-4-5"), Weight: 1})
+		plugin := inboundRouterPlugin(t, nil, router)
+		seen := map[string]bool{}
+		for range 400 {
+			routed, trail := routeModel(t, plugin, schemas.Anthropic, "claude-opus-4-5", medium)
+			require.Contains(t, trail, "inbound_model=no matching target")
+			require.Contains(t, trail, "tier=MEDIUM")
+			seen[routed] = true
+		}
+		assert.Equal(t, map[string]bool{"claude-sonnet-4-5": true, "claude-opus-4-1": true}, seen)
+	})
+
+	t.Run("a request classified above the inbound model's tier stays on the inbound model", func(t *testing.T) {
+		router := inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5")
+		router.Targets = append(router.Targets, configstoreTables.TableModelRouterTarget{Tier: "COMPLEX", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-opus-4-5"), Weight: 1})
+		plugin := inboundRouterPlugin(t, nil, router)
+		for _, c := range []struct{ arrived, tier, servedFrom string }{
+			{"claude-sonnet-4-5", "COMPLEX", "MEDIUM"},
+			{"claude-haiku-4-5", "COMPLEX", "SIMPLE"},
+			{"claude-haiku-4-5", "MEDIUM", "SIMPLE"},
+		} {
+			for range 50 {
+				routed, trail := routeModel(t, plugin, schemas.Anthropic, c.arrived, map[string]string{"pool": c.tier})
+				require.Equal(t, c.arrived, routed, "classified %s", c.tier)
+				require.Contains(t, trail, "tier="+c.servedFrom+",")
+				require.Contains(t, trail, "inbound_model=applied (classified "+c.tier+")")
+			}
+		}
+	})
+
+	t.Run("a request classified above a tier listing the inbound model is served from the highest such tier", func(t *testing.T) {
+		router := inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-sonnet-4-5")
+		router.Targets[2].Provider = bifrost.Ptr("bedrock")
+		router.Targets = append(router.Targets, configstoreTables.TableModelRouterTarget{Tier: "COMPLEX", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-opus-4-5"), Weight: 1})
+		plugin := inboundRouterPlugin(t, nil, router)
+		for range 50 {
+			routed, trail := routeModel(t, plugin, schemas.Anthropic, "claude-sonnet-4-5", map[string]string{"pool": "COMPLEX"})
+			require.Equal(t, "claude-sonnet-4-5", routed)
+			require.Contains(t, trail, "tier=MEDIUM,")
+			require.Contains(t, trail, "provider=anthropic")
+		}
+	})
+
+	t.Run("a target that names no model keeps the inbound model", func(t *testing.T) {
+		router := inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5")
+		router.Targets[0].Model = nil
+		plugin := inboundRouterPlugin(t, nil, router)
+		for range 50 {
+			routed, _ := routeModel(t, plugin, schemas.Anthropic, "claude-3-5-haiku", medium)
+			require.Equal(t, "claude-3-5-haiku", routed)
+		}
+	})
+
+	t.Run("the model compared is the one the request arrived with, not a chained router's", func(t *testing.T) {
+		chained := &configstore.ModelRouter{
+			ID: "rewrite", Name: "rewrite", Mode: configstoreTables.ModelRouterModeConditional,
+			Targets: []configstoreTables.TableModelRouterTarget{{Model: bifrost.Ptr("claude-opus-4-1"), Weight: 1}},
+			Routing: &configstore.ModelRouterRouting{Enabled: true, Scope: "global", Priority: 0, Chain: true, CelExpression: `model == "claude-sonnet-4-5"`},
+		}
+		plugin := inboundRouterPlugin(t, nil, chained, inboundPool("pool", 1, inbound, "claude-sonnet-4-5", "claude-3-5-haiku", "claude-haiku-4-5"))
+		for range 50 {
+			routed, _ := routeModel(t, plugin, schemas.Anthropic, "claude-sonnet-4-5", medium)
+			require.Equal(t, "claude-sonnet-4-5", routed)
+		}
+	})
+
+	t.Run("a model catalog reads a cloud host's model id as the model it serves", func(t *testing.T) {
+		const bedrockSonnet = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+		names := sameModelNames{bedrockSonnet: "claude-sonnet-4-5", "claude-sonnet-4-5": "claude-sonnet-4-5"}
+		plugin := inboundRouterPlugin(t, &Config{ModelNames: names}, inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"))
+		for range 50 {
+			routed, _ := routeModel(t, plugin, schemas.Bedrock, bedrockSonnet, medium)
+			require.Equal(t, "claude-sonnet-4-5", routed)
+		}
+	})
+
+	t.Run("a conditional router picks by weight whatever it lists", func(t *testing.T) {
+		router := inboundPool("pool", 0, inbound, "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5")
+		router.Mode = configstoreTables.ModelRouterModeConditional
+		router.Targets = router.Targets[:2]
+		router.Targets[0].Tier, router.Targets[1].Tier = "", ""
+		plugin := inboundRouterPlugin(t, nil, router)
+		picked := map[string]int{}
+		for range 50 {
+			routed, trail := routeModel(t, plugin, schemas.Anthropic, "claude-sonnet-4-5", nil)
+			picked[routed]++
+			require.NotContains(t, trail, "inbound_model")
+		}
+		assert.Greater(t, picked["claude-opus-4-1"], 40, "%v", picked)
+	})
+}
+
+// sameModelNames is a model catalog that maps each name it holds to a base model.
+type sameModelNames map[string]string
+
+func (n sameModelNames) IsSameModel(a, b string) bool {
+	baseA, okA := n[a]
+	baseB, okB := n[b]
+	return okA && okB && baseA == baseB
 }
