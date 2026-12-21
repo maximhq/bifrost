@@ -52,7 +52,6 @@
 		"@tanstack/react-router": "1.170.5",
 		"@tanstack/react-table": "8.21.3",
 		"@xyflow/react": "12.10.1",
-		"axios": "1.20.0",
 		"canvas-confetti": "1.9.3",
 		"class-variance-authority": "0.7.1",
 		"clsx": "2.1.1",
@@ -102,7 +101,7 @@
 		"oxlint": "1.60.0",
 		"tailwindcss": "4.1.12",
 		"typescript": "5.9.2",
-		"vite": "8.1.6",
+		"vite": "8.1.7",
 		"vite-plugin-monaco-editor": "1.1.0",
 		"vitest": "4.1.12"
 	},
