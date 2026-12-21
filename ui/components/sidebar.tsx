@@ -20,7 +20,8 @@ import { HIDDEN_UNTIL_NAV_COOKIE, REMIND_LATER_COOKIE, useOnboardingChecklist } 
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useBranding } from "@/lib/hooks/useBranding";
-import { useGetCoreConfigQuery, useGetLatestReleaseQuery, useGetVersionQuery, useIsAuthEnabledQuery } from "@/lib/store";
+import { useGetCoreConfigQuery, useGetLatestReleaseQuery, useGetVersionQuery } from "@/lib/store/apis/configApi";
+import { useIsAuthEnabledQuery } from "@/lib/store/apis/sessionApi";
 import { withBasePath } from "@/lib/utils/basePath";
 import PoweredByBifrost from "@enterprise/components/branding/poweredByBifrost";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
