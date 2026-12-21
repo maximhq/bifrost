@@ -1282,6 +1282,15 @@ bifrost:
           url:
             env_var: SUMO_HTTP_SOURCE_URL
             from_env: true
+      - type: datadog
+        enabled: true
+        config:
+          site: "datadoghq.eu"
+          api_key:
+            env_var: DD_API_KEY
+            from_env: true
+          service: "bifrost-prod"
+          ddtags: "env:prod"
       - type: securitylake
         enabled: true
         config:
@@ -1306,8 +1315,12 @@ assert_field_value 'audit_logs.connectors[0].enabled' '.audit_logs.connectors.[0
 assert_field_value 'audit_logs.connectors[0].config.token' '.audit_logs.connectors.[0].config.token' '"env.SPLUNK_HEC_TOKEN"'
 assert_field_value 'audit_logs.connectors[0].config.indexer_ack' '.audit_logs.connectors.[0].config.indexer_ack' 'true'
 assert_field_value 'audit_logs.connectors[1].config.url.env_var' '.audit_logs.connectors.[1].config.url.env_var' '"SUMO_HTTP_SOURCE_URL"'
-assert_field_value 'audit_logs.connectors[2].config.account_id' '.audit_logs.connectors.[2].config.account_id' '"123456789012"'
-assert_field_value 'audit_logs.connectors[2].config.flush_interval_seconds' '.audit_logs.connectors.[2].config.flush_interval_seconds' '300'
+assert_field_value 'audit_logs.connectors[2].type' '.audit_logs.connectors.[2].type' '"datadog"'
+assert_field_value 'audit_logs.connectors[2].config.site' '.audit_logs.connectors.[2].config.site' '"datadoghq.eu"'
+assert_field_value 'audit_logs.connectors[2].config.api_key.env_var' '.audit_logs.connectors.[2].config.api_key.env_var' '"DD_API_KEY"'
+assert_field_value 'audit_logs.connectors[2].config.service' '.audit_logs.connectors.[2].config.service' '"bifrost-prod"'
+assert_field_value 'audit_logs.connectors[3].config.account_id' '.audit_logs.connectors.[3].config.account_id' '"123456789012"'
+assert_field_value 'audit_logs.connectors[3].config.flush_interval_seconds' '.audit_logs.connectors.[3].config.flush_interval_seconds' '300'
 
 # An explicit empty list must render, so a config.json source of truth can prune stored connectors.
 render_config <(printf 'bifrost:\n  auditLogs:\n    connectors: []\n')
@@ -1338,9 +1351,11 @@ done << 'CASES'
 audit_logs.connectors with two splunk entries|more than one entry of type 'splunk'|--set bifrost.auditLogs.connectors[0].type=splunk --set bifrost.auditLogs.connectors[1].type=splunk
 audit_logs.connectors enabled splunk without token|token|--set bifrost.auditLogs.connectors[0].type=splunk --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.endpoint=https://splunk.example.com:8088
 audit_logs.connectors enabled splunk on http without allow_http|allow_http|--set bifrost.auditLogs.connectors[0].type=splunk --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.endpoint=http://splunk.example.com:8088 --set bifrost.auditLogs.connectors[0].config.token=env.T
-audit_logs.connectors unknown type|value must be one of 'splunk'|--set bifrost.auditLogs.connectors[0].type=datadog
+audit_logs.connectors unknown type|value must be one of 'splunk'|--set bifrost.auditLogs.connectors[0].type=elastic
 audit_logs.connectors unknown splunk field|additional properties|--set bifrost.auditLogs.connectors[0].type=splunk --set bifrost.auditLogs.connectors[0].config.hec_url=x
 audit_logs.connectors enabled sumologic url with from_env false|url|--set bifrost.auditLogs.connectors[0].type=sumologic --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.url.env_var=SUMO_URL --set bifrost.auditLogs.connectors[0].config.url.from_env=false
+audit_logs.connectors enabled datadog without api_key|api_key|--set bifrost.auditLogs.connectors[0].type=datadog --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.site=datadoghq.com
+audit_logs.connectors enabled datadog on http intake_url without allow_http|allow_http|--set bifrost.auditLogs.connectors[0].type=datadog --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.api_key=env.DD_API_KEY --set bifrost.auditLogs.connectors[0].config.intake_url=http://opw.internal:8282/api/v2/logs
 audit_logs two hmac_keys without activeKeyId|activeKeyId|--set bifrost.auditLogs.hmacKeys[0].id=k1 --set bifrost.auditLogs.hmacKeys[0].key=env.AK_ONE --set bifrost.auditLogs.hmacKeys[1].id=k2 --set bifrost.auditLogs.hmacKeys[1].key=env.AK_TWO
 audit_logs hmacKey plus one hmac_keys entry without activeKeyId|activeKeyId|--set bifrost.auditLogs.hmacKey=env.AK_DEFAULT --set bifrost.auditLogs.hmacKeys[0].id=k1 --set bifrost.auditLogs.hmacKeys[0].key=env.AK_ONE
 CASES
