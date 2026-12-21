@@ -1202,6 +1202,8 @@
 			"customLabelsHelp": "Lista separada por vírgulas de nomes de rótulos a adicionar a cada métrica. Cada rótulo obtém seu valor do cabeçalho de requisição x-bf-dim-* correspondente ou de um valor que um plugin define na requisição.",
 			"pushInterval": "Intervalo de empurrar (segundos)",
 			"pushIntervalHelp": "Com que frequência empurrar métricas (1-300 segundos)",
+			"maxExportBatchSize": "Tamanho máximo do lote de exportação",
+			"maxExportBatchSizeHelp": "Número máximo de pontos de dados de métricas por solicitação de exportação. Exportações maiores são divididas em várias solicitações. 0 não define nenhum limite aqui; um limite definido em OTEL_METRIC_EXPORT_MAX_BATCH_SIZE continua valendo.",
 			"exportRawPayloads": "Exportar payloads em bruto",
 			"exportRawPayloadsHelp": "Anexa os corpos em bruto do pedido e da resposta do fornecedor aos spans exportados. Requer que o armazenamento de pedidos/respostas em bruto esteja ativado no fornecedor."
 		},

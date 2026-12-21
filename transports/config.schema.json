@@ -7062,6 +7062,12 @@
           "minimum": 1,
           "maximum": 300
         },
+        "metrics_max_export_batch_size": {
+          "type": "integer",
+          "description": "Maximum number of metric data points sent in one export request; larger exports are split into several requests. 0 or unset sets no limit on the profile; a limit from the OTEL_METRIC_EXPORT_MAX_BATCH_SIZE environment variable still applies.",
+          "default": 0,
+          "minimum": 0
+        },
         "overhead_breakdown_enabled": {
           "type": "boolean",
           "description": "Export the per-component overhead histogram bifrost_overhead_component_microseconds (overhead latency split by the overhead_component attribute). Off by default. Requires metrics_enabled and an active trace, since the breakdown is computed from completed spans.",

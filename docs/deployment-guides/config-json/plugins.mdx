@@ -133,6 +133,7 @@ Exports distributed traces to any OTel-compatible collector (Jaeger, Zipkin, Tem
 | `config.metrics_enabled` | No | `false` | Enable push-based OTLP metrics export |
 | `config.metrics_endpoint` | Yes (if `metrics_enabled`) | - | OTLP metrics endpoint URL |
 | `config.metrics_push_interval` | No | `15` | Metrics push interval in seconds |
+| `config.metrics_max_export_batch_size` | No | `0` | Maximum number of metric data points sent in one export request; larger exports are split into several requests. `0` or unset sets no limit on the profile; a limit from the `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable still applies |
 | `config.custom_labels` | No | - | Extra label names added to pushed metrics, filled per request from the `x-bf-dim-<label>` header or a plugin-set value. Requires `metrics_enabled` |
 | `config.headers` | No | - | Custom headers sent to both the trace and metrics endpoints (supports `env.` prefix) |
 | `config.trace_headers` | No | - | Extra headers sent only to the trace endpoint, overlaid on `headers` (supports `env.` prefix) |

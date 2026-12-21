@@ -41,6 +41,7 @@ interface StoredOtelProfile {
 	overhead_breakdown_enabled?: boolean;
 	metrics_endpoint?: string | SecretVar;
 	metrics_push_interval?: number;
+	metrics_max_export_batch_size?: number;
 	custom_labels?: string[];
 	export_timeout?: number;
 	request_headers?: string[];
@@ -115,6 +116,7 @@ const emptyProfile = (): ProfileForm => ({
 	overhead_breakdown_enabled: false,
 	metrics_endpoint: emptySecretVar(),
 	metrics_push_interval: 15,
+	metrics_max_export_batch_size: 0,
 	custom_labels: [],
 	export_timeout: 5,
 	request_headers: [],
@@ -142,6 +144,7 @@ const toProfileForm = (p?: StoredOtelProfile): ProfileForm => ({
 	overhead_breakdown_enabled: p?.overhead_breakdown_enabled ?? false,
 	metrics_endpoint: toSecretVarFormValue(p?.metrics_endpoint),
 	metrics_push_interval: p?.metrics_push_interval ?? 15,
+	metrics_max_export_batch_size: p?.metrics_max_export_batch_size ?? 0,
 	custom_labels: p?.custom_labels ?? [],
 	export_timeout: p?.export_timeout ?? 5,
 	request_headers: p?.request_headers ?? [],
@@ -358,7 +361,7 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 	const profileErrors = form.formState.errors?.profiles?.[index];
 	const hasError = Boolean(profileErrors);
 	const tracesFields = ["traces_enabled", "collector_url", "trace_type", "export_timeout", "request_headers"] as const;
-	const metricsFields = ["metrics_endpoint", "metrics_push_interval"] as const;
+	const metricsFields = ["metrics_endpoint", "metrics_push_interval", "metrics_max_export_batch_size"] as const;
 	const hasTracesError = tracesFields.some((f) => Boolean(profileErrors?.[f]));
 	const hasMetricsError = metricsFields.some((f) => Boolean(profileErrors?.[f]));
 
@@ -902,28 +905,53 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 										)}
 									/>
 
-									<FormField
-										control={control}
-										name={`${base}.metrics_push_interval`}
-										render={({ field }) => (
-											<FormItem className="w-full max-w-xs">
-												<FormLabel>{t("connectors.otel.pushInterval")}</FormLabel>
-												<FormControl>
-													<Input
-														type="number"
-														min={1}
-														max={300}
-														disabled={!hasOtelAccess}
-														{...field}
-														value={field.value ?? ""}
-														onChange={(e) => field.onChange(e.target.value === "" ? null : Number(e.target.value))}
-													/>
-												</FormControl>
-												<FormDescription>{t("connectors.otel.pushIntervalHelp")}</FormDescription>
-												<FormMessage />
-											</FormItem>
-										)}
-									/>
+									<div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
+										<FormField
+											control={control}
+											name={`${base}.metrics_push_interval`}
+											render={({ field }) => (
+												<FormItem className="w-full">
+													<FormLabel>{t("connectors.otel.pushInterval")}</FormLabel>
+													<FormControl>
+														<Input
+															type="number"
+															min={1}
+															max={300}
+															disabled={!hasOtelAccess}
+															{...field}
+															value={field.value ?? ""}
+															onChange={(e) => field.onChange(e.target.value === "" ? null : Number(e.target.value))}
+														/>
+													</FormControl>
+													<FormDescription>{t("connectors.otel.pushIntervalHelp")}</FormDescription>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+
+										<FormField
+											control={control}
+											name={`${base}.metrics_max_export_batch_size`}
+											render={({ field }) => (
+												<FormItem className="w-full">
+													<FormLabel>{t("connectors.otel.maxExportBatchSize")}</FormLabel>
+													<FormControl>
+														<Input
+															type="number"
+															min={0}
+															disabled={!hasOtelAccess}
+															data-testid={`otel-metrics-max-export-batch-size-input-${index}`}
+															{...field}
+															value={field.value ?? ""}
+															onChange={(e) => field.onChange(e.target.value === "" ? 0 : Number(e.target.value))}
+														/>
+													</FormControl>
+													<FormDescription>{t("connectors.otel.maxExportBatchSizeHelp")}</FormDescription>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+									</div>
 
 									<FormField
 										control={control}

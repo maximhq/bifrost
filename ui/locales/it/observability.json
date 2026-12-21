@@ -1202,6 +1202,8 @@
 			"customLabelsHelp": "Elenco separato da virgole di nomi di etichette da aggiungere a ogni metrica. Ogni etichetta prende il valore dall'header di richiesta x-bf-dim-* corrispondente o da un valore impostato da un plugin sulla richiesta.",
 			"pushInterval": "Intervallo di push (secondi)",
 			"pushIntervalHelp": "Frequenza di push delle metriche (1-300 secondi)",
+			"maxExportBatchSize": "Dimensione massima del batch di esportazione",
+			"maxExportBatchSizeHelp": "Numero massimo di punti dati delle metriche per richiesta di esportazione. Le esportazioni più grandi vengono suddivise in più richieste. 0 non imposta alcun limite qui; un limite definito in OTEL_METRIC_EXPORT_MAX_BATCH_SIZE resta valido.",
 			"exportRawPayloads": "Esporta payload grezzi",
 			"exportRawPayloadsHelp": "Allega ai trace esportati i corpi grezzi delle richieste e delle risposte del provider. Richiede che l'archiviazione di richieste e risposte grezze sia abilitata per il provider."
 		},
