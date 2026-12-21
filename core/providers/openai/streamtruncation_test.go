@@ -1179,6 +1179,67 @@ func TestResponsesStreamTruncatedBeforeCompleted(t *testing.T) {
 	assertTruncationError(t, chunks[len(chunks)-1].BifrostError)
 }
 
+// A Responses body that ends on [DONE] without a terminal event is a clean
+// close, not a truncation. While a converted chat stream on the context holds
+// text it has not written, the handler sends one last chunk through the
+// post-hooks so that text can go out; otherwise it adds nothing.
+func TestResponsesStreamCleanDoneSendsHeldOutput(t *testing.T) {
+	body := `data: {"type":"response.created","sequence_number":0,"response":{"id":"r1","object":"response","created_at":1,"model":"repro-model","status":"in_progress"}}
+
+` + `data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello"}
+
+` + "data: [DONE]\n\n"
+	request := &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}},
+	}
+	for _, holds := range []bool{true, false} {
+		t.Run(map[bool]string{true: "holding text", false: "holding nothing"}[holds], func(t *testing.T) {
+			server := completeSSEServer(t, body)
+			defer server.Close()
+			// Stands in for the chat converter: it holds the delta's text.
+			hook := func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if holds && resp != nil && resp.ResponsesStreamResponse != nil && resp.ResponsesStreamResponse.Delta != nil && *resp.ResponsesStreamResponse.Delta == "Hello" {
+					providerUtils.SetStreamHoldsOutput(ctx, true)
+				}
+				return resp, err
+			}
+			ctx := newStreamTestContext()
+			stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, hook, nil, testKey(), request)
+			if bifrostErr != nil {
+				t.Fatalf("stream setup failed: %v", bifrostErr)
+			}
+			chunks := collectChunks(t, stream)
+			for _, chunk := range chunks {
+				if chunk.BifrostError != nil {
+					t.Fatalf("a [DONE] close must not be reported as an error: %+v", chunk.BifrostError.Error)
+				}
+			}
+			if !holds {
+				if len(chunks) != 2 {
+					t.Fatalf("a stream holding nothing must get no extra chunk, got %d chunks", len(chunks))
+				}
+				return
+			}
+			if len(chunks) != 3 {
+				t.Fatalf("expected the two events plus one closing chunk, got %d chunks", len(chunks))
+			}
+			last := chunks[2].BifrostResponsesStreamResponse
+			if last == nil || last.Type != schemas.ResponsesStreamResponseTypeOutputTextDelta || last.Delta != nil {
+				t.Fatalf("closing chunk = %+v, want an empty output_text delta", last)
+			}
+			if ended, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); !ended {
+				t.Fatal("the closing chunk must be the stream's final chunk")
+			}
+		})
+	}
+}
+
 // Azure/OpenAI Responses can accept a request with HTTP 200, emit lifecycle
 // events, and then report a semantic failure in a terminal SSE event. The
 // transport status is already committed, so the shared decoder must preserve

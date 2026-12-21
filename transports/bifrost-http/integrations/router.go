@@ -66,9 +66,11 @@ import (
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -642,6 +644,12 @@ type modelCatalogProvider interface {
 	GetModelCatalog() *modelcatalog.ModelCatalog
 }
 
+// clientSettingsProvider is implemented by lib.Config; the models listing reads whether auth is
+// enforced on inference from it.
+type clientSettingsProvider interface {
+	ClientSettings() *configstore.ClientConfig
+}
+
 // SetLargePayloadHook sets the hook for large payload detection and streaming.
 // This is used by enterprise to inject large payload optimization without
 // embedding the logic in the OSS router.
@@ -1090,6 +1098,16 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			bifrostReq.ListModelsRequest.Provider = ""
 		default:
 			bifrostReq.ListModelsRequest.Provider = schemas.ModelProvider(listModelsProvider)
+		}
+
+		// Refuse an anonymous listing once, as the native models route does: past this point
+		// governance refuses it again for every configured provider and core logs one warning
+		// per provider.
+		if settings, ok := g.handlerStore.(clientSettingsProvider); ok {
+			if refusal := governance.AnonymousListingRefusal(bifrostCtx, settings.ClientSettings().EnforceAuthOnInference); refusal != nil {
+				g.sendError(ctx, bifrostCtx, config.ErrorConverter, refusal)
+				return
+			}
 		}
 
 		var listModelsResponse *schemas.BifrostListModelsResponse
@@ -3099,7 +3117,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			sendHeartbeat := func() bool {
 				return reader.SendHeartbeatWithFraming(heartbeatFraming)
 			}
-			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, cancel)
+			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 		}
 
 		defer func() {
@@ -3231,6 +3249,14 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			shouldSendDoneMarker = false
 		}
 
+		// Drain before trace completion and the deferred review cleanup, which
+		// cancels the context. A kept generation still needs to report final usage.
+		drainDisconnected := func() {
+			lib.CancelOnClientDisconnect(bifrostCtx, cancel)
+			for range streamChan {
+			}
+		}
+
 		// Process streaming responses
 		var reviewStream *safeguardStream
 		reviewChecked := false
@@ -3251,11 +3277,15 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				case <-bifrostCtx.Done():
 					return
 				case <-reader.Closed():
-					cancel()
+					drainDisconnected()
 					return
 				case verdicts := <-completed:
 					if err := reviewStream.settled(verdicts); err != nil {
-						cancel()
+						if errors.Is(err, context.Canceled) {
+							drainDisconnected()
+						} else {
+							cancel()
+						}
 						return
 					}
 					completed = reviewStream.complete
@@ -3418,6 +3448,10 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 				if reviewStream != nil {
 					if err := reviewStream.converted(eventType, convertedResponse, stripExtraFields); err != nil {
+						if errors.Is(err, context.Canceled) {
+							drainDisconnected()
+							return
+						}
 						sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
 						cancel()
 						return
@@ -3431,7 +3465,12 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					// We need to cast to BedrockStreamEvent to determine event type and structure
 					if bedrockEvent, ok := convertedResponse.(*bedrock.BedrockStreamEvent); ok {
 						if !sendBedrockEventStream(reader, eventStreamEncoder, bedrockEvent, g.logger) {
-							cancel()
+							select {
+							case <-reader.Closed():
+								drainDisconnected()
+							default:
+								cancel() // encoder failure
+							}
 							return
 						}
 					}
@@ -3480,13 +3519,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 
 				if !sent {
-					cancel() // Client disconnected, cancel upstream stream
-					// Drain remaining chunks so the provider goroutine's defer
-					// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
-					// before our own defer fires traceCompleter. Without this, Inject runs
-					// against an empty pendingLogsToInject and the cancellation log is orphaned.
-					for range streamChan {
-					}
+					drainDisconnected()
 					return
 				}
 				clientWriteNs += time.Since(writeStart).Nanoseconds()

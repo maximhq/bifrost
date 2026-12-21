@@ -69,6 +69,16 @@ func waitForUploads(t *testing.T, done func() bool) {
 	t.Fatal("timed out waiting for upload state")
 }
 
+// waitForUploadsDrained waits until no upload is queued or in flight. A check
+// that an upload did NOT happen must run after it: pendingBytes drops only once
+// the worker has finished the write, so a wrongly queued upload has landed by
+// then rather than racing the assertion.
+func waitForUploadsDrained(t *testing.T, h *HybridLogStore) {
+	t.Helper()
+	waitForUploads(t, func() bool { return h.pendingBytes.Load() == 0 })
+	require.Zero(t, h.pendingBytes.Load(), "uploads still in flight")
+}
+
 // waitForOffload waits until the offload is fully complete for id: the payload is in
 // object storage AND the row's has_object flag has been committed.
 //
@@ -2802,7 +2812,8 @@ func TestHybrid_HiddenRelayLogRetainsObjectWithoutHydration(t *testing.T) {
 
 // TestHybrid_HiddenRelayLogRetainsQueryAndRawErrorInObject pins that hidden content with no body
 // column (the query string, a raw error) reaches the object, while the database row keeps the
-// stripped path and the error without raw payloads; a hidden row with no body still offloads.
+// stripped path and the cut-down error; a hidden row with no body still offloads what it retains,
+// and one that retains nothing offloads nothing.
 func TestHybrid_HiddenRelayLogRetainsQueryAndRawErrorInObject(t *testing.T) {
 	hybrid, inner, objStore := newTestHybrid(t)
 	defer hybrid.Close(context.Background())
@@ -2827,9 +2838,12 @@ func TestHybrid_HiddenRelayLogRetainsQueryAndRawErrorInObject(t *testing.T) {
 	dbOnly, err := inner.FindRelayLog(ctx, entry.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "/search", dbOnly.Path)
-	assert.Nil(t, dbOnly.ErrorDetailsParsed, "a hidden row keeps no error in the database, as an LLM row's ClearPayload leaves none")
+	require.NotNil(t, dbOnly.ErrorDetailsParsed, "a hidden row keeps its cut-down error in the database, as an LLM row does")
+	assert.Equal(t, "upstream failed", dbOnly.ErrorDetailsParsed.Error.Message)
+	assert.Nil(t, dbOnly.ErrorDetailsParsed.ExtraFields.RawRequest)
 
-	// A hidden row with only the sanitized error (nothing retained raw) keeps it in the object too.
+	// A hidden row with only the sanitized error (content dropped, nothing retained) keeps it in the
+	// row and uploads nothing.
 	sanitizedOnly := &RelayLog{
 		ID: "relay-hidden-sanitized", RequestID: "relay-hidden-sanitized", Timestamp: ts, RelayName: "r", Kind: RelayLogKindCall,
 		Status: RelayLogStatusError, Path: "/search", ContentHidden: true,
@@ -2837,13 +2851,14 @@ func TestHybrid_HiddenRelayLogRetainsQueryAndRawErrorInObject(t *testing.T) {
 	}
 	_, err = hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{sanitizedOnly})
 	require.NoError(t, err)
-	waitForRelayOffload(t, inner, sanitizedOnly.ID)
-	data, err = objStore.Get(ctx, RelayLogObjectKey("test", ts, sanitizedOnly.ID))
-	require.NoError(t, err)
-	assert.Contains(t, string(data), "sanitized failure")
 	dbOnly, err = inner.FindRelayLog(ctx, sanitizedOnly.ID)
 	require.NoError(t, err)
-	assert.Nil(t, dbOnly.ErrorDetailsParsed)
+	require.NotNil(t, dbOnly.ErrorDetailsParsed)
+	assert.Equal(t, "sanitized failure", dbOnly.ErrorDetailsParsed.Error.Message)
+	assert.Nil(t, dbOnly.PayloadReference, "nothing retained, so the row points at no object")
+	waitForUploadsDrained(t, hybrid)
+	_, err = objStore.Get(ctx, RelayLogObjectKey("test", ts, sanitizedOnly.ID))
+	assert.Error(t, err, "nothing retained, so nothing is uploaded")
 }
 
 // TestHybrid_HiddenRelayReconcileKeepsRetainedContent pins the eviction path of hidden content: the
@@ -2880,17 +2895,19 @@ func TestHybrid_HiddenRelayReconcileKeepsRetainedContent(t *testing.T) {
 	assert.Equal(t, RelayLogStatusError, row.Status)
 	assert.Equal(t, "/search", row.Path)
 
-	// A hidden reconcile carrying a sanitized error moves it to the object and blanks the column.
+	// A hidden reconcile carrying an error keeps it in the column, cut down, and adds nothing to the
+	// object.
 	require.NoError(t, hybrid.UpdateRelayLog(ctx, partial.ID, map[string]any{
-		"status": RelayLogStatusError, "content_hidden": true, "error_details": `{"error":{"message":"sanitized reconcile"}}`,
+		"status": RelayLogStatusError, "content_hidden": true, "error_details": `{"error":{"message":"sanitized reconcile","param":"PARAM_MARKER"}}`,
 	}))
-	waitForUploads(t, func() bool {
-		data, err := objStore.Get(ctx, key)
-		return err == nil && strings.Contains(string(data), "sanitized reconcile")
-	})
 	row, err = inner.FindRelayLog(ctx, partial.ID)
 	require.NoError(t, err)
-	assert.Empty(t, row.ErrorDetails, "the database row keeps no error for a hidden row")
+	assert.Contains(t, row.ErrorDetails, "sanitized reconcile", "the database row keeps the hidden row's error")
+	assert.NotContains(t, row.ErrorDetails, "PARAM_MARKER", "and only its cut-down form")
+	waitForUploadsDrained(t, hybrid)
+	data, err = objStore.Get(ctx, key)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "sanitized reconcile")
 
 	// A store without objects strips the reserved keys instead of writing them as columns.
 	require.NoError(t, inner.UpdateRelayLog(ctx, partial.ID, map[string]any{"status": RelayLogStatusSuccess, RelayRetainedPathUpdate: schemas.Ptr("/x?y=1")}))

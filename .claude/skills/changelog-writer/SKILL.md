@@ -111,17 +111,29 @@ git log ${BASE}..HEAD --oneline --no-merges -- <module>/
 
 #### Detect Database Migrations and Reversibility
 
-Check whether `framework/configstore/migrations.go` changed in the release window - this is where every gorm-migrator DB migration for config/log stores is registered:
+Migrations live in several registries. Check every one of them, not only the config store: the log tables are migrated in `framework/logstore`, and those are the tables most likely to need a low-traffic window.
 
 ```bash
-git diff ${BASE}..HEAD --name-only -- framework/configstore/migrations.go
+git diff ${BASE}..HEAD --name-only -- \
+  framework/configstore/migrations.go \
+  framework/logstore/migrations.go framework/logstore/matviews.go \
+  framework/queue/sqlmigrations.go
 ```
 
-If it changed, find the new migration entries added to the registry list (each is `{IDs: []string{"..."}, run: migrationXxx}`):
+For each file that changed, find the new migration entries. The config store registers them as `{IDs: []string{"..."}, run: migrationXxx}`; the others use `migrator.Migration{ID: ...}` or a named constant, so read the added migration funcs when the grep finds nothing:
 
 ```bash
 git diff ${BASE}..HEAD -- framework/configstore/migrations.go | grep '^+.*IDs:'
+git diff ${BASE}..HEAD -- framework/logstore/ framework/queue/ | grep -E '^\+func migration|^\+.*ID: +"'
 ```
+
+For each new migration, record **every table it touches**. Resolve each `&tables.TableXxx{}` (or logstore struct) through its `TableName()`:
+
+```bash
+grep -rn "func (.*TableXxx) TableName" -A1 framework/configstore/tables framework/logstore
+```
+
+Then check each table against the **Lock Tables** list below.
 
 For each new migration, read its `migrationXxx` function and inspect the `Rollback:` closure inside its `migrator.Migration` - this codebase requires every migration to define one, and it is the authoritative signal for reversibility:
 
@@ -134,7 +146,69 @@ grep -n "^func migrationXxx" -A 30 framework/configstore/migrations.go | sed -n 
 
 Also check whether the migration only adds nullable columns/new tables (safe for a rolling deploy - older binaries ignore the new columns) versus drops/renames/backfills existing data (unsafe to run concurrently with an older binary during a rolling upgrade).
 
-Summarize findings for the user before writing the changelog - one line per new migration: name, reversible or not, and the one-line reason.
+Summarize findings for the user before writing the changelog - one line per new migration: name, the tables it touches, reversible or not with the one-line reason, and whether it touches a lock table.
+
+#### Lock Tables
+
+A lock table is one large enough that an `ALTER TABLE`, index build or backfill on it holds locks long enough to stall live traffic. **Any release with a migration that touches a lock table tells operators to deploy during a low-traffic window**, inside a `<Warning>` in the Database Migrations section. This applies whatever the migration does: adding a nullable column still needs a short `ACCESS EXCLUSIVE` lock, which waits behind in-flight writes and queues every later query behind it.
+
+This list mirrors the large families (100k rows and up) in the enterprise `pg-scale-audit` scale sheet (`bifrost-enterprise/.claude/skills/pg-scale-audit/SKILL.md`, Step 0). When a family there changes, change it here too.
+
+| Family | Tables |
+|---|---|
+| Request logs | `logs`, `mcp_tool_logs`, `agent_logs`, `relay_logs` |
+| Append-only history (enterprise) | `enterprise_audit_logs`, `enterprise_alert_history`, `webhook_deliveries`, `async_jobs`, `warp_messages` |
+| Users | `governance_users`, `enterprise_virtual_key_users`, `enterprise_mcp_tool_group_users` |
+| Virtual keys | `governance_virtual_keys` |
+| Per-key children | `governance_budgets`, `governance_rate_limits`, `governance_virtual_key_provider_configs`, `governance_virtual_key_provider_config_keys`, `governance_virtual_key_mcp_configs`, `governance_model_configs`, `governance_virtual_key_agent_grants`, `enterprise_user_access_profiles`, `enterprise_entity_access_profiles` |
+
+A table the code adds later that belongs to one of these families (a new log table, a new per-key child) is a lock table too, even before this list names it. Add it here in the same change. Org entities (teams, customers, projects) and config tables (providers, keys, pricing, plugins, MCP clients, OAuth flows and tokens, client config) stay under 10k rows and are not lock tables.
+
+Severity of the notice:
+
+- **Low-traffic window**: any migration on a lock table.
+- **Also call out boot time**: an index build, a backfill or a matview rebuild on a lock table inline in the migration (not in the background `ensure...` path). Its runtime grows with row count and blocks startup. Say how long it can take and that pods wait on the migration advisory lock meanwhile. Run `/release-checklist` for the full audit.
+
+#### Detect Breaking Changes
+
+A breaking change is anything that can make a working integration fail, or return different data, after the upgrade with no change on the caller's side. Find them from four sources and verify each one in the code:
+
+1. **Declared in PR bodies.** The PR template has a "Breaking changes" section. Read every filled one in the window:
+
+   ```bash
+   for c in $(git rev-list --no-merges ${BASE}..HEAD); do
+     b=$(git log -1 --format=%B $c | awk 'BEGIN{IGNORECASE=1} /^#+ *Breaking/{f=1;next} /^#+ /{f=0} f' \
+       | grep -vE '^\s*$|^\s*- \[ \]|If yes, describe impact')
+     [ -n "$b" ] && { echo "=== $(git log -1 --format='%h %s' $c)"; echo "$b"; }
+   done
+   ```
+
+   "None", "additive" or "defaults to off" answers are not breaking. Anything naming a changed signature, a removed field or a changed response is.
+
+2. **Go SDK surface** (core, framework and plugin modules are imported as libraries). Look for exported functions and types that were removed or renamed, exported function signatures that changed, and methods added to or changed on an exported interface (that breaks every out-of-tree implementation and mock):
+
+   ```bash
+   git diff ${BASE}..HEAD -- core framework plugins ':(exclude)*_test.go' \
+     | grep -E '^-func (\([^)]*\) )?[A-Z]|^-type [A-Z]|^[+-]\s+[A-Z][A-Za-z]+\(.*\) '
+   ```
+
+   Most `-` hits are re-aligned struct fields. Grep for each removed name at HEAD before you count it.
+
+3. **Wire-visible behaviour.** Read the release's fixes and features for any of these:
+   - a request that used to succeed now gets a 4xx (new validation)
+   - a response that used to be a success is now an error, or the other way round
+   - a field removed, renamed or moved, or a value that changes meaning
+   - an ID format or the item layout of a response changing
+   - a changed default
+   - bucketing, ordering or pagination that changes what an existing query returns
+
+   A fix for a bug that was itself breaking clients is not a breaking change. A changed output that a client could reasonably depend on is, even when the new output is more correct.
+
+4. **Mixed-version clusters.** Anything an older node cannot read during a rolling upgrade, such as a new enum value written to a shared row or a new cluster message, is breaking until every node is upgraded. Say so and tell operators to finish the upgrade before using the feature.
+
+Deprecations are not breaking: they keep working and get a `<Note>` with the replacement and when the old form goes away.
+
+Present the list to the user with the migration summary, one line each: what breaks, who is affected, and what to do.
 
 ### Step 3: Classify Changes and Determine Bump Types
 
@@ -304,7 +378,7 @@ If only one upstream changed, mention just that one (e.g., `- chore: upgraded co
 **Formatting rules for per-module changelogs:**
 - Each entry starts with `- ` followed by the type prefix and colon
 - Use `fix:`, `feat:`, `hotfix:`, or `chore:` prefixes
-- Breaking changes get a `<Note>` or `<Warning>` block indented under the entry
+- Every breaking change (see "Detect Breaking Changes") gets a `<Warning>` block indented under the entry that introduced it, in the module where it lives: Go API breaks in the module that exports the symbol, behaviour breaks in the module that changed it. Deprecations get a `<Note>`
 - Keep entries concise - 1 line per change unless a breaking change note is needed
 - No PR numbers: never append `(#1234)`. Only outside contributors get a `(thanks [@username](https://github.com/username)!)` credit
 - One entry per feature: follow-up fixes and additions to a feature introduced in the same window fold into that feature's `feat:` entry, and `fix:` is reserved for bugs that existed in the previous release (see "One Entry Per Feature" above)
@@ -319,6 +393,13 @@ The transports changelog uses a categorized format with bold names. Write it usi
 - **Feature Name** - Description of the feature
 - **Feature Name** - Description of the feature
 
+## ⚠️ Breaking Changes
+
+- **Breaking Change Name** - One line on what changed.
+  <Warning>
+  Who is affected, what they see now versus before, and exactly what to do (the new call, field or setting to use).
+  </Warning>
+
 ## 🐞 Fixed
 
 - **Bug Name** - Description of what was fixed
@@ -327,6 +408,12 @@ The transports changelog uses a categorized format with bold names. Write it usi
 ## 🗄️ Database Migrations
 
 - **migration_id** - What it changes. Reversible: rolls back cleanly by dropping the added column/table. / Non-reversible: <reason from the Rollback closure>.
+- **Lock tables** - None of these migrations touches a lock table. They change <tables>, so no low-traffic window is needed.
+
+<!-- or, when any migration touches a lock table: -->
+<Warning>
+This release changes lock tables: `migration_id` alters `logs` and `mcp_tool_logs`. On large tables the change takes locks that block writes while it waits and runs. Deploy during a low-traffic window.
+</Warning>
 
 ## 🐙 Closed GitHub Issues
 
@@ -335,17 +422,19 @@ The transports changelog uses a categorized format with bold names. Write it usi
 ```
 
 **Formatting rules for transports/changelog.md:**
-- Use `## ✨ Features` and `## 🐞 Fixed` section headers
+- Section order: `## ✨ Features`, `## ⚠️ Breaking Changes`, `## 🐞 Fixed`, then the remaining sections
 - Each entry uses **bold name** followed by a spaced hyphen ( - ) and description
 - **Never use em dashes (—) or en dashes (–)** anywhere in changelog output - not in transports/changelog.md, per-module changelog.md files, or docs MDX. Use a spaced hyphen ( - ), a colon, or a sentence break instead. This applies to every section, including issue titles copied from GitHub: rewrite em and en dashes in a copied title to a spaced hyphen. Leave ordinary hyphens alone - they are part of the words themselves (`tool-use`, `non-WAV`, `openai-go`), and rewriting them corrupts the title.
 - Keep descriptions concise - 1-2 lines max per bullet
 - **No PR numbers** anywhere in changelog output - not as `(#1234)` suffixes, not as `PR #1234`, not in prose ("added in #1234"). This applies to transports/changelog.md, per-module changelog.md files and docs MDX. Outside contributors still get `(thanks [@username](https://github.com/username)!)`; internal authors get nothing. Issue links in `## 🐙 Closed GitHub Issues` are issues, not PRs, and stay
 - Group related commits into a single bullet point: one bullet per feature, with its in-window follow-up fixes and additions folded in (see "One Entry Per Feature" above); `## 🐞 Fixed` is reserved for bugs that existed in the previous release
 - Include changes from ALL modules (transports is the top-level summary)
-- Breaking changes get a `<Warning>` or `<Note>` block indented under the entry
-- Omit sections that have no entries (e.g., if there are no features, skip the Features section)
+- Always include a `## ⚠️ Breaking Changes` section, placed after `## ✨ Features` and before `## 🐞 Fixed` (directly before Fixed when there are no features), and never omit it. List every breaking change found in "Detect Breaking Changes" (Go SDK and HTTP alike) as its own bullet, each with a `<Warning>` block that says who is affected, what changes, and what to do. A breaking change is never only a footnote under a feature or fix: if the feature or fix also has a bullet, that bullet says "See Breaking Changes" and the `<Warning>` lives in this section. If nothing breaks, write the single line `- No breaking changes in this release.`
+- Deprecations are not breaking: a `<Note>` under the feature or fix bullet, naming the replacement and when the old form is removed
+- Omit sections that have no entries (e.g., if there are no features, skip the Features section); Breaking Changes and Database Migrations are the exceptions and always appear
 - If the release has only cascading bumps and no meaningful features or fixes, add a `## 🔧 Maintenance` section with an entry like: `- **Dependency Upgrades** - Bumped core to v1.5.0 and framework to v1.3.0 across all modules`
-- Always include a `## 🗄️ Database Migrations` section (see "Detect Database Migrations and Reversibility" above) - unlike the other sections, this one is never omitted. If `framework/configstore/migrations.go` changed in the release window, add one bullet per new migration, named by its migration ID, stating what it changes, and explicitly saying **Reversible** or **Non-reversible** with the one-line reason pulled from the `Rollback:` closure. Non-reversible migrations should stand out - consider a `<Warning>` block for any that drop or transform existing data, since those are unsafe to roll back mid-deploy. If `migrations.go` did NOT change in the release window, still add the section with a single line: `- No new database migrations in this release.`
+- Always include a `## 🗄️ Database Migrations` section (see "Detect Database Migrations and Reversibility" above) - unlike the other sections, this one is never omitted. If `framework/configstore/migrations.go` changed in the release window, add one bullet per new migration, named by its migration ID, stating what it changes, and explicitly saying **Reversible** or **Non-reversible** with the one-line reason pulled from the `Rollback:` closure. Non-reversible migrations should stand out - consider a `<Warning>` block for any that drop or transform existing data, since those are unsafe to roll back mid-deploy. If no migration registry changed in the release window, still add the section with a single line: `- No new database migrations in this release.`
+- When there are migrations, always state the lock-table verdict (see "Lock Tables"). If any migration touches a lock table, add a `<Warning>` that names each such migration and its tables and tells operators to deploy during a low-traffic window, plus the boot-time note when the work runs inline. If none does, end the list with a `**Lock tables**` bullet naming the tables touched and saying no low-traffic window is needed. Copy the same `<Warning>` under the migration's entry in `framework/changelog.md`
 - Add a `## 🐙 Closed GitHub Issues` section listing **every** issue closed in this release (see "Collect Closed GitHub Issues" above). Each entry MUST be a markdown link to the issue: `- [#NUMBER](https://github.com/maximhq/bifrost/issues/NUMBER) - Issue title`. Omit the section only if no issues were closed.
 
 ### Step 6: Update Version Files
@@ -377,6 +466,12 @@ After all files are written, present a summary:
 
 ### Version Bumps:
 {table of old → new versions}
+
+### Breaking Changes:
+{one line per breaking change, or "None"}
+
+### Lock Tables:
+{migrations that touch a lock table and their tables, with "deploy during a low-traffic window", or "No migration touches a lock table"}
 
 ### Next Steps:
 1. Review the changelogs
