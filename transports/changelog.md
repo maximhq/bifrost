@@ -161,9 +161,9 @@
 
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
-- **add_bedrock_profile_column** - Adds the nullable `bedrock_profile` column to `config_keys` for per-key named AWS profiles (including SSO). No existing row is rewritten. Rollback drops the column and deletes stored profile references; re-applying the migration does not restore them, so operators must re-enter the profiles.
+- **add_bedrock_profile_column** - Adds the nullable `bedrock_profile` column to `config_keys` for per-key named AWS profiles (including SSO). No existing row is rewritten. Rollback drops the column and deletes stored profile references; re-applying the migration does not restore them, so profiles must be re-entered after upgrading again.
   <Warning>
-  Rolling back this migration permanently removes every configured Bedrock profile reference. Re-applying the migration leaves those references empty; re-enter them before restarting traffic.
+  Before downgrading or rolling back, disable or reconfigure every profile-backed Bedrock key to a credential source the older binary supports. The older binary does not read the dropped profile reference and may otherwise fall back to ambient AWS credentials. Rolling back permanently deletes stored profile references; after upgrading again, re-enter the profiles before enabling those keys.
   </Warning>
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
