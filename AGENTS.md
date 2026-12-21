@@ -654,6 +654,10 @@ Tests to extend, never duplicate: Go sets the prefix with `lib.SetBasePath("/bif
 
 Every `framework/logstore` table that holds log rows (`logs`, `mcp_tool_logs`, `agent_logs`, `relay_logs`, any new `*_logs`) needs a nullable `inc_number` column fed by its own `<table>_inc_number_seq` sequence, and a btree index on it in `performanceIndexes`, both added when the table is created. Use `incNumberStep`: one migration step per table, so each table's lock is held briefly. The usage sync reads rows by `inc_number` ranges, and without the index each range read scans the whole table.
 
+### 22. Usage Rebuilt from Logs Follows What Governance Charges
+
+Two readers in `framework/logstore` rebuild budget and rate limit usage from log rows: the usage sync (`usageSourceRow` says what a row carries, `UsageRow.valueFor` what it adds to a counter) and the recovery of a node that went away (`GetNodeUsageAfter`). A change to what `plugins/governance` charges a request, or a setting on a limit that changes how it counts, such as `exclude_cached_read_tokens`, updates both in the same PR; otherwise a rebuild moves a counter away from what its requests were charged. A setting reaches them per counter, as `UsageCounter.ExcludeCachedReads` and `NodeUsageWindows.ExcludeCachedReadTokens` do, never as a rule for the whole row, since limits named by one row can count it differently. `TestUsageTotalsLeaveCachedReadsOutPerCounter` and `TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits` are the patterns to copy.
+
 ---
 
 ## Warp Tools Cover Every Logs Filter
