@@ -1807,7 +1807,12 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// would make polling consume a caller's request allowance for nothing. Charging what was measured
 	// keeps the two apart without this having to know one provider's route shapes from another's.
 	chargeablePassthrough := result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.PassthroughUsage != nil
-	if requestedModel != "" || chargeablePassthrough {
+	// A request the transport marked as paid outside the gateway (a ChatGPT sign-in passthrough call
+	// on a deployment that leaves those out of limits) is charged to nothing, and no budget or rate
+	// limit id is recorded for it, so the usage sync never rebuilds a counter from its log row. Its
+	// cost is still logged: the logging plugin prices it on its own.
+	usageNotCharged := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyUsageNotCharged)
+	if (requestedModel != "" || chargeablePassthrough) && !usageNotCharged {
 		// Collect the affected budget and rate-limit IDs synchronously (fast in-memory
 		// lookups) and attach them to the context. The logging plugin reads these keys
 		// when building the log entry, enabling ghost-node usage reconciliation to

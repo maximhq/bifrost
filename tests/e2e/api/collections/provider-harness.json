@@ -398176,6 +398176,130 @@
           }
         }
       ]
+    },
+    {
+      "name": "480. Logging strips caller-supplied usage_not_charged metadata (usage-not-charged-strip)",
+      "description": "Pins mergeUsageNotChargedMetadata in plugins/logging/utils.go. Only the transport's reserved BifrostContextKeyUsageNotCharged context key may mark a log row as usage_not_charged: a caller-supplied x-bf-lh-usage_not_charged header on a normal request must be stripped before persistence while unrelated caller x-bf-lh-* labels are still recorded. Self-contained single row (like Folders 238 and 303): sends /v1/chat/completions to openai/gpt-4o-mini carrying both x-bf-lh-usage_not_charged: true and a unique sibling x-bf-lh-harness_strip_run label, polls /api/logs until the row lands, reads the row via /api/logs/{id}, asserts the sibling label is present and usage_not_charged is absent, and deletes the log row in cleanup. Red before the logging strip change (row keeps metadata.usage_not_charged === 'true'); green after.",
+      "item": [
+        {
+          "name": "474.1 openai gpt-4o-mini /v1/chat/completions strips caller x-bf-lh-usage_not_charged from log metadata (usage-not-charged-strip)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var run = 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.set('usageNotChargedStripRun', run);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var run = pm.collectionVariables.get('usageNotChargedStripRun') || '';",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var reqId = pm.response ? pm.response.headers.get('x-bifrost-request-id') : null;",
+                  "pm.test('usage-not-charged-strip: chat completion succeeds with request id', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 500)).to.eql(200);",
+                  "  pm.expect(reqId, 'missing x-bifrost-request-id header: ' + txt.slice(0, 300)).to.be.a('string').and.not.empty;",
+                  "});",
+                  "function mgmtCall(method, path, body, cb) {",
+                  "  var headers = { 'Content-Type': 'application/json' };",
+                  "  if (managementToken) { headers['Authorization'] = 'Bearer ' + managementToken; }",
+                  "  var req = { url: BASE + path, method: method, header: headers };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { return cb(err, null, null); }",
+                  "    var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "    cb(null, res, j);",
+                  "  });",
+                  "}",
+                  "function cleanup() {",
+                  "  pm.collectionVariables.unset('usageNotChargedStripRun');",
+                  "  if (!reqId) { return; }",
+                  "  mgmtCall('DELETE', '/api/logs', { ids: [reqId] }, function (err, res) {",
+                  "    if (err || !res || res.code !== 200) {",
+                  "      console.error('usage-not-charged-strip cleanup: failed to delete log row ' + reqId + ': ' + (err ? String(err) : (res ? res.code + ' ' + String(res.text() || '').slice(0, 300) : 'no response')));",
+                  "    }",
+                  "  });",
+                  "}",
+                  "if (code !== 200 || !reqId) { cleanup(); return; }",
+                  "// The log writer batches writes, so poll /api/logs by request_id until the row appears (10 attempts, 1.5s apart).",
+                  "function pollLog(attempt) {",
+                  "  mgmtCall('GET', '/api/logs?request_id=' + encodeURIComponent(reqId) + '&limit=5', null, function (err, res, j) {",
+                  "    var logs = (j && j.logs) || [];",
+                  "    if (!err && res && res.code === 200 && logs.length < 1 && attempt < 10) {",
+                  "      setTimeout(function () { pollLog(attempt + 1); }, 1500);",
+                  "      return;",
+                  "    }",
+                  "    pm.test('usage-not-charged-strip: log row persisted', function () {",
+                  "      pm.expect(err, 'poll error: ' + String(err)).to.be.null;",
+                  "      pm.expect(res && res.code, 'logs list failed: ' + (res ? res.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "      pm.expect(logs.length, 'expected log row for ' + reqId + ': ' + (res ? res.text().slice(0, 500) : '')).to.be.above(0);",
+                  "    });",
+                  "    if (err || !res || res.code !== 200 || logs.length < 1) { cleanup(); return; }",
+                  "    mgmtCall('GET', '/api/logs/' + encodeURIComponent(reqId), null, function (err2, res2, row) {",
+                  "      var md = (row && row.metadata) || {};",
+                  "      pm.test('usage-not-charged-strip: caller usage_not_charged header is stripped while sibling label is kept', function () {",
+                  "        pm.expect(err2, 'log read error: ' + String(err2)).to.be.null;",
+                  "        pm.expect(res2 && res2.code, 'log read failed: ' + (res2 ? res2.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "        pm.expect(md.harness_strip_run, 'expected sibling x-bf-lh label in metadata: ' + JSON.stringify(md)).to.eql(run);",
+                  "        pm.expect(Object.prototype.hasOwnProperty.call(md, 'usage_not_charged'), 'caller-supplied usage_not_charged must be stripped from metadata: ' + JSON.stringify(md)).to.eql(false);",
+                  "      });",
+                  "      cleanup();",
+                  "    });",
+                  "  });",
+                  "}",
+                  "pollLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-lh-usage_not_charged",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-lh-harness_strip_run",
+                "value": "{{usageNotChargedStripRun}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"max_tokens\":5}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

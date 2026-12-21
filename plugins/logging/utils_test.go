@@ -149,6 +149,25 @@ func TestMergeClientDisconnectMetadata(t *testing.T) {
 	require.Equal(t, map[string]any{"other": "value", "client_disconnected": true}, mergeClientDisconnectMetadata(m, ctx))
 }
 
+// TestMergeUsageNotChargedMetadata pins that only the transport's context key marks a row as not
+// charged: a caller's metadata of the same name is dropped, whatever value it carries.
+func TestMergeUsageNotChargedMetadata(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	require.Nil(t, mergeUsageNotChargedMetadata(nil, ctx))
+	m := map[string]any{"usage_not_charged": true, "other": "value"}
+	require.Equal(t, map[string]any{"other": "value"}, mergeUsageNotChargedMetadata(m, ctx))
+	ctx.SetValue(schemas.BifrostContextKeyUsageNotCharged, true)
+	require.Equal(t, map[string]any{"usage_not_charged": true}, mergeUsageNotChargedMetadata(nil, ctx))
+	require.Equal(t, map[string]any{"other": "value", "usage_not_charged": true}, mergeUsageNotChargedMetadata(map[string]any{"other": "value", "usage_not_charged": "no"}, ctx))
+}
+
+func BenchmarkMergeUsageNotChargedMetadata(b *testing.B) {
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	for b.Loop() {
+		mergeUsageNotChargedMetadata(nil, ctx)
+	}
+}
+
 func BenchmarkMergeClientDisconnectMetadata(b *testing.B) {
 	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
 	for b.Loop() {

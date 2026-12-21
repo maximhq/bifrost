@@ -1,0 +1,1 @@
+- feat: a log row of a request left out of budgets and rate limits carries `usage_not_charged: true` in its metadata; a caller-supplied key of that name is dropped

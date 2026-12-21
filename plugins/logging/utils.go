@@ -1293,3 +1293,18 @@ func mergeClientDisconnectMetadata(metadata map[string]any, ctx *schemas.Bifrost
 	metadata["client_disconnected"] = true
 	return metadata
 }
+
+// Only the transport can mark a request as paid outside the gateway (a ChatGPT
+// sign-in passthrough call left out of limits). A logging header or a virtual
+// key with the same metadata name must not make a charged row read as uncharged.
+func mergeUsageNotChargedMetadata(metadata map[string]any, ctx *schemas.BifrostContext) map[string]any {
+	if !bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyUsageNotCharged) {
+		delete(metadata, logstore.MetadataUsageNotCharged)
+		return metadata
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	metadata[logstore.MetadataUsageNotCharged] = true
+	return metadata
+}
