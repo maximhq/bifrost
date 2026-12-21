@@ -940,6 +940,77 @@ test.describe("Providers", () => {
       await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
     });
 
+    test("should save a conflicted key without edits and keep clean keys unsavable", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("openai"))) {
+        await providersPage.addKnownProviderFromDropdown("openai");
+        createdProviders.push("openai");
+      }
+      await expect(providersPage.getProviderItem("openai")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("openai");
+
+      const conflictKeyName = `Conflict-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const cleanKeyName = `Clean-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      createdKeys.push(
+        { provider: "openai", keyName: conflictKeyName },
+        { provider: "openai", keyName: cleanKeyName },
+      );
+
+      const createKey = async (name: string, configHash?: string) => {
+        const response = await page.request.post("/api/providers/openai/keys", {
+          data: {
+            name,
+            value: "sk-e2e-config-conflict",
+            models: ["*"],
+            weight: 1,
+            ...(configHash ? { config_hash: configHash } : {}),
+          },
+        });
+        expect(response.ok(), await response.text()).toBeTruthy();
+      };
+      await createKey(conflictKeyName, "config-conflict:file-baseline");
+      await createKey(cleanKeyName);
+
+      await page.reload();
+      await providersPage.selectProvider("openai");
+
+      const openKeyEditor = async (name: string) => {
+        await providersPage.dismissToasts();
+        const keyRow = providersPage.getKeyRow(name);
+        await keyRow.scrollIntoViewIfNeeded();
+        await keyRow.getByTestId("key-actions-trigger").click();
+        await page.getByRole("menuitem", { name: /Edit/i }).click();
+        await expect(providersPage.keyForm).toBeVisible();
+      };
+
+      await openKeyEditor(conflictKeyName);
+      await expect(page.getByText(/This key conflicts with config\.json/)).toBeVisible();
+      await expect(providersPage.keySaveBtn).toBeEnabled();
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+
+      const keysResponse = await page.request.get("/api/providers/openai/keys");
+      expect(keysResponse.ok()).toBeTruthy();
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; config_hash?: string; config_conflict?: boolean; weight?: number }[];
+      };
+      const savedConflict = provider.keys.find((k) => k.name === conflictKeyName);
+      expect(savedConflict, "conflicted key must still be listed").toBeTruthy();
+      expect(savedConflict?.config_conflict).toBeFalsy();
+      expect(savedConflict?.config_hash).toBe("file-baseline");
+      expect(savedConflict?.weight).toBe(1);
+
+      await openKeyEditor(cleanKeyName);
+      await expect(providersPage.keySaveBtn).toBeDisabled();
+      await providersPage.keyCancelBtn.click();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+    });
+
   test.describe("Custom Providers", () => {
     test("should open custom provider creation sheet", async ({
       providersPage,

@@ -1249,6 +1249,33 @@ func TestUpdateProviderKey_RejectsRenameWhileConfigAcceptancePendingOrClearing(t
 	require.Equal(t, "baseline-hash", stored.ConfigHash)
 }
 
+func TestUpdateProviderKey_RejectsStaleConflictAcknowledgement(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": {}}, nil))
+
+	key := schemas.Key{
+		ID:         "key-1",
+		Name:       "conflicted",
+		Value:      *schemas.NewSecretVar("sk-test"),
+		Weight:     1,
+		ConfigHash: ConfigConflictHash("file-hash-1"),
+	}
+	require.NoError(t, store.CreateProviderKey(ctx, "openai", key))
+
+	stale := key
+	stale.ConfigHash = ConfigConflictHash("file-hash-2")
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, stale), ErrProviderKeyConfigResolutionStale)
+	stored := storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, ConfigConflictHash("file-hash-1"), stored.ConfigHash)
+
+	// Acknowledging the marker still present on the locked row persists the bare file hash.
+	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, key))
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "file-hash-1", stored.ConfigHash)
+	require.False(t, IsConfigConflictHash(stored.ConfigHash))
+}
+
 func TestProviderKeyCRUD_ProviderMustExist(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()

@@ -161,6 +161,7 @@
 
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
+- **add_bedrock_profile_column** - Adds the nullable `bedrock_profile` column to `config_keys` for per-key named AWS profiles (including SSO). No existing row is rewritten. Reversible: rolls back by dropping the column.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.

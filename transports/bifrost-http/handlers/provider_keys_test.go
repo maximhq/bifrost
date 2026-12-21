@@ -2575,7 +2575,7 @@ func TestResolveConfigHashUpdate(t *testing.T) {
 
 	merged := schemas.Key{}
 	resolveConfigHashUpdate([]byte(`{}`), conflict, &merged)
-	require.Equal(t, "file-hash", merged.ConfigHash, "saving a conflicted key resolves in favor of stored values")
+	require.Equal(t, conflict.ConfigHash, merged.ConfigHash, "saving a conflicted key carries the full marker for store verification")
 	require.False(t, merged.ConfigConflict)
 
 	merged = schemas.Key{}
@@ -2599,7 +2599,7 @@ func TestResolveConfigHashUpdate(t *testing.T) {
 
 	merged = schemas.Key{ConfigHash: conflict.ConfigHash}
 	resolveConfigHashUpdate([]byte(`{"config_hash":"client-supplied-hash"}`), conflict, &merged)
-	require.Equal(t, "file-hash", merged.ConfigHash, "a nonempty client-supplied config_hash resolves to the conflicted file hash")
+	require.Equal(t, conflict.ConfigHash, merged.ConfigHash, "a nonempty client-supplied config_hash acknowledges the stored conflict marker")
 	require.False(t, merged.ConfigConflict)
 
 	// Database-only keys have no file baseline to accept, so clearing their empty
@@ -2731,8 +2731,7 @@ func TestUpdateProviderKey_ResolvesConfigConflictAndPersists(t *testing.T) {
 	require.Equal(t, 0.5, *stored.Weight)
 
 	// Re-establish the conflict and resolve it by explicitly accepting config.json.
-	key.ConfigHash = configstore.ConfigConflictHash(fileHash)
-	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET config_hash = ? WHERE key_id = ?", configstore.ConfigConflictHash(fileHash), "k1").Error)
 	reqCtx = newTestRequestCtx(`{"config_hash":""}`)
 	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
 	reqCtx.SetUserValue("key_id", "k1")
@@ -2839,10 +2838,7 @@ func TestProviderKeyConflictResolution_SurvivesStartupReload(t *testing.T) {
 
 	// Seed a persisted conflict with a dashboard weight edit.
 	cfg := load()
-	conflict := readKey(cfg)
-	conflict.Weight = 0.25
-	conflict.ConfigHash = configstore.ConfigConflictHash(fileHash)
-	storeKey(cfg, conflict)
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET weight = ?, config_hash = ? WHERE key_id = ?", 0.25, configstore.ConfigConflictHash(fileHash), "k1").Error)
 	cfg.Close(ctx)
 
 	// Startup sees the conflict marker and preserves the dashboard edit.
@@ -2865,9 +2861,7 @@ func TestProviderKeyConflictResolution_SurvivesStartupReload(t *testing.T) {
 	require.Equal(t, fileHash, stored.ConfigHash)
 
 	// Path 2: re-establish the conflict, then explicitly accept config.json through the handler.
-	stored.Weight = 0.25
-	stored.ConfigHash = configstore.ConfigConflictHash(fileHash)
-	storeKey(cfg, stored)
+	require.NoError(t, cfg.ConfigStore.DB().Exec("UPDATE config_keys SET weight = ?, config_hash = ? WHERE key_id = ?", 0.25, configstore.ConfigConflictHash(fileHash), "k1").Error)
 	cfg.Close(ctx)
 
 	cfg = load()

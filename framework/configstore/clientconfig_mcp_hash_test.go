@@ -390,6 +390,27 @@ func TestKeyHashLegacyBedrockProfileAmbiguous(t *testing.T) {
 	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileKey, storedEdited, legacy)
 	require.NoError(t, err)
 	require.True(t, ambiguous, "a profile and weight dashboard edit must be preserved across env rotation")
+	storedRemoved := noProfile
+	storedRemoved.Weight = 0.25
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileKey, storedRemoved, legacy)
+	require.NoError(t, err)
+	require.True(t, ambiguous, "stored profile removal plus a weight edit must be preserved across env rotation")
+
+	// Control: adding a profile to an unedited profile-less key is a real file change.
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileV1, noProfile, noProfileLegacy)
+	require.NoError(t, err)
+	require.False(t, ambiguous, "adding a profile to an unedited profile-less key is a file edit")
+
+	// A legacy resolved-profile baseline that included the endpoint flag is also unchanged.
+	openAIKey := build("env.HASH_TEST_BEDROCK_PROFILE", "us-east-1", 1)
+	openAIKey.UseOpenAIEndpoints = new(true)
+	openAILegacy, err := legacyBedrockProfileKeyHashWithOpenAIEndpoints(openAIKey)
+	require.NoError(t, err)
+	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v2")
+	ambiguous, err = KeyHashLegacyBedrockProfileAmbiguous(fileKey, openAIKey, openAILegacy)
+	require.NoError(t, err)
+	require.False(t, ambiguous, "the openai-endpoints legacy variant must match an unchanged stored key")
 	t.Setenv("HASH_TEST_BEDROCK_PROFILE", "team-v1")
 
 	literal := build("team-a", "us-east-1", 1)

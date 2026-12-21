@@ -2753,6 +2753,15 @@ func mergeProviderWithHash(
 	}
 }
 
+// applyAcceptFileEnabledDefault makes an omitted file enabled field active when the matched
+// stored key was accepting config.json. The file hash stays the original file key hash.
+func applyAcceptFileEnabledDefault(fileKey *schemas.Key, dbKey schemas.Key) {
+	if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker && fileKey.Enabled == nil {
+		enabled := true
+		fileKey.Enabled = &enabled
+	}
+}
+
 // mergeProviderKeys syncs keys when provider hash has changed (file is source of truth).
 // Keys in file are kept, keys only in DB are removed.
 func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys []schemas.Key) []schemas.Key {
@@ -2768,6 +2777,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					keysInConfigJSON[i].ID = dbKey.ID
 					keysInConfigJSON[i].Status = dbKey.Status
 					keysInConfigJSON[i].Description = dbKey.Description
+					applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 					found = true
 					break
 				}
@@ -2781,6 +2791,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					keysInConfigJSON[i].ID = dbKey.ID
 					keysInConfigJSON[i].Status = dbKey.Status
 					keysInConfigJSON[i].Description = dbKey.Description
+					applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 					found = true
 					break
 				}
@@ -2820,6 +2831,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 						keysInConfigJSON[i].ID = dbKey.ID
 						keysInConfigJSON[i].Status = dbKey.Status
 						keysInConfigJSON[i].Description = dbKey.Description
+						applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 						found = true
 						break
 					}
@@ -2829,6 +2841,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					keysInConfigJSON[i].ID = dbKey.ID
 					keysInConfigJSON[i].Status = dbKey.Status
 					keysInConfigJSON[i].Description = dbKey.Description
+					applyAcceptFileEnabledDefault(&keysInConfigJSON[i], dbKey)
 					found = true
 					break
 				}
@@ -2869,10 +2882,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 				fileKey.ID = dbKey.ID
 				// Omitting enabled in config.json means active; set it explicitly so
 				// UpdateProvidersConfig does not preserve the old disabled value.
-				if fileKey.Enabled == nil {
-					enabled := true
-					fileKey.Enabled = &enabled
-				}
+				applyAcceptFileEnabledDefault(&fileKey, dbKey)
 				fileKey.ConfigHash = fileKeyHash
 				fileKey.ConfigConflict = false
 				fileKey.Status = dbKey.Status
@@ -3005,7 +3015,11 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			}
 			delete(fileKeysByName, dbKey.Name) // Mark as processed
 		} else {
-			// Key only in DB - preserve it (added via dashboard)
+			// Key only in DB - preserve it (added via dashboard), but cancel a pending
+			// acceptance marker that has no matching file entry to consume it.
+			if dbKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
+				dbKey.ConfigHash = ""
+			}
 			mergedKeys = append(mergedKeys, dbKey)
 		}
 	}

@@ -1431,6 +1431,36 @@ func TestSignAWSRequest_ExpiredSSOProfileExplainsLogin(t *testing.T) {
 	assert.Empty(t, req.Header.Get("Authorization"))
 }
 
+func TestSignAWSRequest_ModernSSOSessionExplainsLogin(t *testing.T) {
+	fixtureDir := t.TempDir()
+	configFile := filepath.Join(fixtureDir, "config")
+	credentialsFile := filepath.Join(fixtureDir, "credentials")
+	require.NoError(t, os.WriteFile(configFile, []byte(
+		"[default]\nregion = us-east-1\n"+
+			"[sso-session modern-session]\nsso_start_url = https://127.0.0.1:1/start\nsso_region = us-east-1\n"+
+			"sso_registration_scopes = sso:account:access\n"+
+			"[profile modern-sso]\nsso_session = modern-session\n"+
+			"sso_account_id = 123456789012\nsso_role_name = BedrockInvoke\nregion = us-east-1\n",
+	), 0o600))
+	require.NoError(t, os.WriteFile(credentialsFile, nil, 0o600))
+	t.Setenv("HOME", fixtureDir)
+	t.Setenv("AWS_CONFIG_FILE", configFile)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", credentialsFile)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AMBIENT_ACCESS_KEY")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+	t.Setenv("AWS_PROFILE", "default")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	keyCfg := &schemas.BedrockKeyConfig{Profile: schemas.NewSecretVar("modern-sso"), Region: schemas.NewSecretVar("us-east-1")}
+	req, err := http.NewRequest(http.MethodPost, "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	signErr := signAWSRequest(ctx, req, keyCfg, "us-east-1", bedrockSigningService)
+	require.NotNil(t, signErr)
+	assert.Contains(t, signErr.Error.Message, "aws sso login --profile")
+	assert.Empty(t, req.Header.Get("Authorization"))
+}
+
 func TestResolveAWSCredentials_AssumeRoleCacheIsolatedByProfile(t *testing.T) {
 	configureBedrockProfileTestCredentials(t)
 	roleARN := schemas.NewSecretVar("arn:aws:iam::123456789012:role/Bedrock")
@@ -1738,6 +1768,45 @@ func BenchmarkResolveAWSCredentials(b *testing.B) {
 		fakeContainerCredentials(b)
 		fakeSTS(b)
 		run(b, &schemas.BedrockKeyConfig{RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/bench")}, "us-bench-assume-role-1")
+	})
+	configureProfile := func(b *testing.B) {
+		b.Helper()
+		dir := b.TempDir()
+		configFile := filepath.Join(dir, "config")
+		credentialsFile := filepath.Join(dir, "credentials")
+		if err := os.WriteFile(configFile, []byte("[default]\nregion = us-east-1\n[profile bench-profile]\nregion = us-east-1\n"), 0o600); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(credentialsFile, []byte("[default]\naws_access_key_id = DEFAULT_ACCESS_KEY\naws_secret_access_key = default-secret\n[bench-profile]\naws_access_key_id = BENCH_PROFILE_ACCESS_KEY\naws_secret_access_key = bench-profile-secret\n"), 0o600); err != nil {
+			b.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"AWS_ACCESS_KEY_ID":                  "",
+			"AWS_SECRET_ACCESS_KEY":              "",
+			"AWS_SESSION_TOKEN":                  "",
+			"AWS_PROFILE":                        "default",
+			"AWS_CONFIG_FILE":                    configFile,
+			"AWS_SHARED_CREDENTIALS_FILE":        credentialsFile,
+			"AWS_EC2_METADATA_DISABLED":          "true",
+			"AWS_CONTAINER_CREDENTIALS_FULL_URI": "",
+		} {
+			b.Setenv(k, v)
+		}
+	}
+	b.Run("literal_profile", func(b *testing.B) {
+		configureProfile(b)
+		run(b, &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("bench-profile"),
+			Region:  schemas.NewSecretVar("us-bench-profile-literal-1"),
+		}, "us-bench-profile-literal-1")
+	})
+	b.Run("environment_profile", func(b *testing.B) {
+		configureProfile(b)
+		b.Setenv("BIFROST_BENCH_BEDROCK_PROFILE", "bench-profile")
+		run(b, &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("env.BIFROST_BENCH_BEDROCK_PROFILE"),
+			Region:  schemas.NewSecretVar("us-bench-profile-env-1"),
+		}, "us-bench-profile-env-1")
 	})
 }
 

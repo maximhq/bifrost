@@ -27849,6 +27849,44 @@ func TestReconcileProviderKeys_LegacyBedrockProfileHashKeepsStoredEdits(t *testi
 		require.False(t, merged[0].ConfigConflict)
 	})
 
+	t.Run("stored profile removal and weight edit survive env rotation", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		dbKey := file
+		dbKey.ID = "key-1"
+		dbKey.Weight = 0.25
+		dbKey.BedrockKeyConfig = &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")}
+		dbKey.ConfigHash = legacy // stored from the old resolved value team-v1
+
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v2")
+		fileV2 := fileKey(1)
+		currentV2, err := configstore.GenerateKeyHash(fileV2)
+		require.NoError(t, err)
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{fileV2}, []schemas.Key{dbKey})
+		require.Len(t, merged, 1)
+		require.Equal(t, 0.25, merged[0].Weight, "the dashboard weight edit must survive env rotation after profile removal")
+		require.Nil(t, merged[0].BedrockKeyConfig.Profile, "the dashboard profile removal must survive env rotation")
+		require.True(t, merged[0].ConfigConflict)
+		require.Equal(t, configstore.ConfigConflictHash(currentV2), merged[0].ConfigHash)
+	})
+
+	t.Run("file adding profile to unedited profile-less key replaces stored key", func(t *testing.T) {
+		t.Setenv("RECONCILE_TEST_BEDROCK_PROFILE", "team-v1")
+		noProfile := file
+		noProfile.ID = "key-1"
+		noProfile.BedrockKeyConfig = &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")}
+		noProfileLegacy, err := configstore.LegacyBedrockProfileKeyHash(noProfile)
+		require.NoError(t, err)
+		noProfile.ConfigHash = noProfileLegacy
+
+		merged := reconcileProviderKeys(schemas.Bedrock, []schemas.Key{file}, []schemas.Key{noProfile})
+		require.Len(t, merged, 1)
+		require.NotNil(t, merged[0].BedrockKeyConfig.Profile)
+		require.Equal(t, "team-v1", merged[0].BedrockKeyConfig.Profile.GetValue(), "adding a profile to the file must replace the unedited profile-less key")
+		require.Equal(t, float64(1), merged[0].Weight)
+		require.Equal(t, current, merged[0].ConfigHash)
+		require.False(t, merged[0].ConfigConflict)
+	})
+
 	t.Run("literal profiles retain replacement behavior", func(t *testing.T) {
 		literalFile := schemas.Key{Name: "bedrock-literal", Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
 			Profile: schemas.NewSecretVar("team-a"), Region: schemas.NewSecretVar("us-east-1"),
@@ -28119,6 +28157,153 @@ func TestLoadConfig_AcceptFileMarkerSurvivesStartup(t *testing.T) {
 	require.Equal(t, baselineHash, key.ConfigHash)
 	require.NotNil(t, key.Enabled)
 	require.True(t, *key.Enabled)
+}
+
+// TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings pins the accept-file default in
+// mergeProviderKeys when provider settings changed and the provider hash mismatch takes the
+// mergeProviderWithHash path. The file hash stays the original file hash.
+func TestLoadConfig_AcceptFileMarkerWithChangedProviderSettings(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	fileKey := schemas.Key{
+		ID:     "k1",
+		Name:   "bedrock-profile",
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Profile: schemas.NewSecretVar("team-a"),
+			Region:  schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	providers := map[string]providerFileEntry{"bedrock": {
+		Keys:           []schemas.Key{fileKey},
+		ProviderConfig: configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://initial.example.com"}},
+	}}
+	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	ctx := context.Background()
+	cfg, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key := configstore.SchemaKeyFromTableKey(*stored)
+	baselineHash := key.ConfigHash
+	disabled := false
+	key.Enabled = &disabled
+	key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+	require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+	cfg.Close(ctx)
+
+	providers["bedrock"] = providerFileEntry{
+		Keys:           []schemas.Key{fileKey},
+		ProviderConfig: configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://changed.example.com"}},
+	}
+	createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+	cfg, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	key = configstore.SchemaKeyFromTableKey(*stored)
+	require.NotNil(t, key.Enabled)
+	require.True(t, *key.Enabled, "changed provider settings must still apply the accept-file enabled default")
+	require.Equal(t, baselineHash, key.ConfigHash, "the accepted baseline must stay the original file hash")
+	require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash)
+	require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+}
+
+// TestLoadConfig_OrphanedAcceptFileMarkersCleared pins that unmatched database keys cancel a
+// pending accept-file marker that has no matching config.json entry to consume it.
+func TestLoadConfig_OrphanedAcceptFileMarkersCleared(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	t.Run("removed file entry", func(t *testing.T) {
+		tempDir := createTempDir(t)
+		fileKey := schemas.Key{
+			ID:     "k1",
+			Name:   "bedrock-profile",
+			Models: schemas.WhiteList{"*"},
+			Weight: 1,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+		providers := map[string]providerFileEntry{"bedrock": {Keys: []schemas.Key{fileKey}}}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+		cfg, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		key := configstore.SchemaKeyFromTableKey(*stored)
+		disabled := false
+		key.Enabled = &disabled
+		key.Weight = 0.25
+		key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k1", key))
+		cfg.Close(ctx)
+
+		providers["bedrock"] = providerFileEntry{}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+		cfg, err = LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer cfg.Close(ctx)
+		stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		key = configstore.SchemaKeyFromTableKey(*stored)
+		require.Equal(t, "bedrock-profile", key.Name, "removed file entry must preserve the database key")
+		require.Equal(t, 0.25, key.Weight)
+		require.NotNil(t, key.Enabled)
+		require.False(t, *key.Enabled)
+		require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash, "orphaned accept-file marker must be cleared when no file key matches")
+		require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	})
+
+	t.Run("api-created database-only key restarted before clear", func(t *testing.T) {
+		tempDir := createTempDir(t)
+		providers := map[string]providerFileEntry{"bedrock": {}}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+
+		cfg, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		apiKey := schemas.Key{
+			ID:     "k2",
+			Name:   "database-only",
+			Models: schemas.WhiteList{"*"},
+			Weight: 1,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"),
+				Region:  schemas.NewSecretVar("us-east-1"),
+			},
+		}
+		require.NoError(t, cfg.ConfigStore.CreateProviderKey(ctx, schemas.Bedrock, apiKey))
+		cfg.Close(ctx)
+
+		// Restart assigns the database-only key a generated baseline hash.
+		cfg, err = LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k2")
+		require.NoError(t, err)
+		key := configstore.SchemaKeyFromTableKey(*stored)
+		require.NotEmpty(t, key.ConfigHash, "restart must assign a baseline hash to the database-only key")
+		key.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		require.NoError(t, cfg.ConfigStore.UpdateProviderKey(ctx, schemas.Bedrock, "k2", key))
+		cfg.Close(ctx)
+
+		cfg, err = LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer cfg.Close(ctx)
+		stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k2")
+		require.NoError(t, err)
+		key = configstore.SchemaKeyFromTableKey(*stored)
+		require.Equal(t, "database-only", key.Name)
+		require.NotEqual(t, configstore.ConfigAcceptFileHashMarker, key.ConfigHash, "orphaned accept-file marker must be cleared for a database-only key")
+		require.False(t, configstore.IsConfigConflictHash(key.ConfigHash))
+	})
 }
 
 // TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys pins the upgrade path from the

@@ -763,8 +763,7 @@ func ResolveAWSCredentials(ctx *schemas.BifrostContext, keyCfg *schemas.BedrockK
 		}
 	}
 	if err != nil {
-		var invalidSSOToken *ssocreds.InvalidTokenError
-		if errors.As(err, &invalidSSOToken) {
+		if isSSOSessionError(err) {
 			return aws.Credentials{}, providerUtils.NewBifrostOperationError(
 				"aws sso session expired or invalid; run aws sso login --profile <name> on the gateway host",
 				err,
@@ -773,6 +772,28 @@ func ResolveAWSCredentials(ctx *schemas.BifrostContext, keyCfg *schemas.BedrockK
 		return aws.Credentials{}, providerUtils.NewBifrostOperationError("failed to retrieve aws credentials", err)
 	}
 	return creds, nil
+}
+
+// isSSOSessionError reports whether err is an expired or invalid AWS SSO session failure. Modern
+// [sso-session] profiles return token-provider errors directly (missing cache file, parse failure,
+// failed refresh) instead of ssocreds.InvalidTokenError, so match those known messages as well.
+func isSSOSessionError(err error) bool {
+	var invalidSSOToken *ssocreds.InvalidTokenError
+	if errors.As(err, &invalidSSOToken) {
+		return true
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"cached SSO token",
+		"refresh cached SSO token",
+		"unable to refresh SSO token",
+		"SSO session has expired or is invalid",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // awsAuthConfig maps a Bedrock key's AWS credential fields onto awsauth.Config. A configured

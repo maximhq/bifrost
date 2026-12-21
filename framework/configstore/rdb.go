@@ -1469,7 +1469,12 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	dbKey.KeyID = existingKey.KeyID
 	dbKey.ProviderID = existingKey.ProviderID
 	dbKey.Provider = existingKey.Provider
-	if key.ConfigHash != "" {
+	if fileHash, ok := ConfigConflictFileHash(key.ConfigHash); ok {
+		if existingKey.ConfigHash != key.ConfigHash {
+			return ErrProviderKeyConfigResolutionStale
+		}
+		dbKey.ConfigHash = fileHash
+	} else if key.ConfigHash != "" {
 		dbKey.ConfigHash = key.ConfigHash
 	} else {
 		dbKey.ConfigHash = existingKey.ConfigHash

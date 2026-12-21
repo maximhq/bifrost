@@ -346,8 +346,8 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		}
 		if errors.Is(err, configstore.ErrProviderKeyConfigResolutionStale) {
 			// Only reachable when another node replaces the stored row between this handler's read
-			// and the store write; sequential API requests clear ConfigHash before the store check,
-			// so the provider harness cannot exercise this 409 deterministically.
+			// and the store write; the sequential provider harness cannot produce that concurrent
+			// change deterministically.
 			SendError(ctx, fasthttp.StatusConflict, configstore.ErrProviderKeyConfigResolutionStale.Error())
 			return
 		}
@@ -1052,8 +1052,10 @@ func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *sche
 		}
 		return
 	}
-	if fileHash, ok := configstore.ConfigConflictFileHash(oldRawKey.ConfigHash); ok {
-		mergedKey.ConfigHash = fileHash
+	if _, ok := configstore.ConfigConflictFileHash(oldRawKey.ConfigHash); ok {
+		// Carry the full conflict marker so UpdateProviderKey can verify under its row lock that
+		// no other node replaced it before converting it to the bare file hash.
+		mergedKey.ConfigHash = oldRawKey.ConfigHash
 		return
 	}
 	// Leave the hash empty so UpdateProviderKey preserves the current hash under its

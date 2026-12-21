@@ -1638,6 +1638,19 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 // profile values were hashed by source. Reconciliation uses it to recognise a hash stored by
 // that build; tests use it to craft one.
 func LegacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
+	legacy := key
+	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
+	return legacyBedrockProfileKeyHash(legacy)
+}
+
+// legacyBedrockProfileKeyHashWithOpenAIEndpoints computes the resolved-profile hash while
+// preserving UseOpenAIEndpoints, for recognizing baselines written after endpoint hashing
+// existed but before profile references were hashed by source.
+func legacyBedrockProfileKeyHashWithOpenAIEndpoints(key schemas.Key) (string, error) {
+	return legacyBedrockProfileKeyHash(key)
+}
+
+func legacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
 	var aliases []byte
 	if key.Aliases != nil {
 		data, err := providerUtils.MarshalSorted(key.Aliases)
@@ -1646,9 +1659,7 @@ func LegacyBedrockProfileKeyHash(key schemas.Key) (string, error) {
 		}
 		aliases = data
 	}
-	legacy := key
-	legacy.UseOpenAIEndpoints = nil // older builds did not hash this field
-	return generateKeyHashWithBedrockConfig(legacy, aliases, legacy.BedrockKeyConfig)
+	return generateKeyHashWithBedrockConfig(key, aliases, key.BedrockKeyConfig)
 }
 
 // KeyHashMatchesLegacyBedrockProfile reports whether storedHash is this key's hash under the
@@ -1773,18 +1784,22 @@ func KeyHashLegacyBedrockProfileAmbiguous(fileKey, dbKey schemas.Key, storedHash
 	if fileKey.BedrockKeyConfig == nil || fileKey.BedrockKeyConfig.Profile == nil || !fileKey.BedrockKeyConfig.Profile.IsFromSecret() {
 		return false, nil
 	}
-	if dbKey.BedrockKeyConfig == nil || dbKey.BedrockKeyConfig.Profile == nil {
-		return false, nil
-	}
 	legacyDB, err := LegacyBedrockProfileKeyHash(dbKey)
 	if err != nil {
 		return false, err
 	}
-	// If the stored key still reproduces the legacy baseline, the file changed and the normal
-	// replacement path wins. Otherwise a dashboard edit (including profile and/or weight edits)
-	// cannot be distinguished from an environment rotation, so preserve the stored key as an
-	// explicit conflict.
-	return legacyDB != storedHash, nil
+	if legacyDB == storedHash {
+		return false, nil
+	}
+	legacyDBOpenAI, err := legacyBedrockProfileKeyHashWithOpenAIEndpoints(dbKey)
+	if err != nil {
+		return false, err
+	}
+	// If the stored key still reproduces the legacy baseline (with or without the endpoint flag),
+	// the file changed and the normal replacement path wins. Otherwise a dashboard edit
+	// (including profile and/or weight edits) cannot be distinguished from an environment
+	// rotation, so preserve the stored key as an explicit conflict.
+	return legacyDBOpenAI != storedHash, nil
 }
 
 func generateKeyHashWithBedrockConfig(key schemas.Key, aliases []byte, bedrockCfg *schemas.BedrockKeyConfig) (string, error) {
