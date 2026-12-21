@@ -73,6 +73,26 @@
         "default_request_timeout_in_seconds": 10
       }
     },
+    "vllm": {
+      "keys": [
+        {
+          "name": "local-error-fixture-vllm",
+          "value": "test-key",
+          "models": [
+            "upstream-transcribe-chunks",
+            "upstream-transcribe-chunks-usage"
+          ],
+          "weight": 1,
+          "vllm_key_config": {
+            "url": "http://127.0.0.1:8791"
+          }
+        }
+      ],
+      "network_config": {
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10
+      }
+    },
     "voyage_fixture": {
       "keys": [
         {

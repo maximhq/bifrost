@@ -125,3 +125,22 @@ func TestTranscriptionStream_EOFAfterStopReportsTruncation(t *testing.T) {
 		t.Error("the last chunk is not an error")
 	}
 }
+
+func BenchmarkParseVLLMTranscriptionStreamChunk(b *testing.B) {
+	chunks := []struct{ name, event string }{
+		{name: "delta", event: vllmTranscriptionDeltaOne},
+		{name: "stop", event: vllmTranscriptionStopOne},
+		{name: "usage", event: vllmTranscriptionUsage},
+	}
+	for _, chunk := range chunks {
+		data := []byte(strings.TrimSpace(strings.TrimPrefix(chunk.event, "data: ")))
+		b.Run(chunk.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, ok := parseVLLMTranscriptionStreamChunk(data); !ok {
+					b.Fatal("chunk was not parsed")
+				}
+			}
+		})
+	}
+}

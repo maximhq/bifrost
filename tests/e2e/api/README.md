@@ -481,7 +481,10 @@ other bearer is refused with 401, as a provider refuses a caller's direct key.
 The fixture also answers `POST /v1/audio/transcriptions` the way OpenAI answers audio with no
 speech: `upstream-transcribe-empty` returns 200 with an empty body and `upstream-transcribe-newline`
 returns 200 with `"\n"`, whatever the `response_format`. Folder 341 runs on these, so swap its name
-into `--folder` above to run it.
+into `--folder` above to run it. The gateway config registers a vLLM key for
+`upstream-transcribe-chunks` and `upstream-transcribe-chunks-usage`, which stream two audio chunks as
+vLLM does, each ending with `finish_reason: "stop"`; the second also sends a usage frame. Folder 599
+runs on these.
 The same gateway config also registers an Azure key; the fixture answers model `azure-filtered` on
 `/openai/v1/chat/completions` with Azure `prompt_filter_results` and per-choice `content_filter_results`,
 which is how the dropped-annotation defect was measured.
