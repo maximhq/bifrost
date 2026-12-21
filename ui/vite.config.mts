@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { renderBuiltUrl } from "./lib/utils/builtUrl";
 import { devServerProxy } from "./viteDevProxy";
+import { precompress } from "./vitePrecompress";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isEnterpriseBuild = fs.existsSync(path.join(__dirname, "app", "enterprise"));
@@ -36,6 +37,8 @@ export default defineConfig({
 		}),
 		react(),
 		tailwindcss(),
+		// Brotli and gzip copies of each text asset; the Go server sends one when the browser accepts it.
+		precompress(),
 	],
 	resolve: {
 		// Enterprise UI source is symlinked into ./app/enterprise; preserving symlinks
