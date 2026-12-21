@@ -3363,19 +3363,25 @@ func unresolvedClientCredential(cc *schemas.MCPClientCredentialsConfig) string {
 	return ""
 }
 
-// pinnedPerUserDiscoveryError checks fileClient's per_user_discovery against the
-// auth and connection types its existing client keeps, which
-// pinMCPClientImmutableFields will pin it to. Loading checked it against the
-// types the file declares; a block that declares others would otherwise store
-// the flag on a client it cannot apply to, which then fails to load at every
-// boot. An unset flag stays valid: it keeps or clears the stored value.
+// pinnedPerUserDiscoveryError checks fileClient's per_user_discovery and
+// last_user_credential against the auth and connection types its existing
+// client keeps, which pinMCPClientImmutableFields will pin it to. Loading
+// checked them against the types the file declares; a block that declares
+// others would otherwise store a setting on a client it cannot apply to, which
+// then fails to load at every boot. An unset setting stays valid: it keeps or
+// clears the stored value.
 func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) error {
-	return mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{
-		Name:             fileClient.Name,
-		AuthType:         existing.AuthType,
-		ConnectionType:   existing.ConnectionType,
-		PerUserDiscovery: fileClient.PerUserDiscovery,
-	})
+	pinned := &schemas.MCPClientConfig{
+		Name:               fileClient.Name,
+		AuthType:           existing.AuthType,
+		ConnectionType:     existing.ConnectionType,
+		PerUserDiscovery:   fileClient.PerUserDiscovery,
+		LastUserCredential: fileClient.LastUserCredential,
+	}
+	if err := mcp.ValidatePerUserDiscovery(pinned); err != nil {
+		return err
+	}
+	return mcp.ValidateLastUserCredential(pinned)
 }
 
 // pinMCPClientImmutableFields rewrites a file-declared client so that fields

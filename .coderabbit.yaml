@@ -554,6 +554,10 @@ reviews:
         - The whole sync is retried from a fresh parse. Flag an error a step logs or turns fatal instead of returning
           (a prune guard's, which keeps the rows it was asked about, aside), and a load-time rewrite of the governance
           section outside `prepareGovernance`.
+
+        Rule: A stored MCP client that config.json edits keeps its auth and connection types (AGENTS.md, beside the
+        hash rule). Flag a setting whose validity depends on those types that `pinnedPerUserDiscoveryError` does not
+        check against the stored client before the sync stores it.
     - path: "transports/bifrost-http/handlers/**"
       instructions: |
         Audit commit point: a handler that saves config must record its typed audit event with `lib.RecordAuditChange` right after the write commits, before any step that can still fail (reload, read-back, rebuild, broadcast, key or cache reload). Flag an error return between a successful write and the record call, including a step a PR inserts above an existing, unchanged record call, so review the whole handler and not just the diff. Also flag a record placed before the write, a handler that saves config with no typed event, and a snapshot that carries a secret.
