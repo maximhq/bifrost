@@ -164,9 +164,9 @@ func NewChatGPTCodexTurn(bifrostCtx *schemas.BifrostContext, frame []byte, safeH
 }
 
 // NewChatGPTPassthroughRouter creates a passthrough router for /chatgpt_passthrough.
-// Restricted to the Codex model list and responses endpoints, the two routes Codex calls
-// through a gateway when users sign in with ChatGPT; this is not a general-purpose
-// ChatGPT backend proxy.
+// Restricted to the Codex endpoints under /backend-api/codex that Codex calls through a
+// gateway when users sign in with ChatGPT; this is not a general-purpose ChatGPT backend
+// proxy. Any other path under the prefix gets a JSON 404.
 func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
 	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
 		Provider:    schemas.OpenAI,
@@ -191,11 +191,32 @@ func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 			chatGPTPassthroughPrefix,
 		},
 		// The GET upgrade on the responses path is registered by the Codex WebSocket relay.
-		AllowedRoutes: []PassthroughRoute{
-			{Method: fasthttp.MethodGet, Path: chatGPTPassthroughPrefix + chatGPTCodexModelsPath},
-			{Method: fasthttp.MethodPost, Path: ChatGPTCodexResponsesRoute},
-		},
+		AllowedRoutes: chatGPTCodexAllowedRoutes(),
 	})
+}
+
+// chatGPTCodexPostRoutes are the Codex endpoints besides responses that Codex calls under its
+// ChatGPT base URL when users sign in with ChatGPT: image generation and edits, realtime voice
+// calls, memory summaries and remote compaction. Each is a POST.
+var chatGPTCodexPostRoutes = [...]string{
+	"/backend-api/codex/images/generations",
+	"/backend-api/codex/images/edits",
+	"/backend-api/codex/realtime/calls",
+	"/backend-api/codex/memories/trace_summarize",
+	chatGPTCodexResponsesPath + "/compact",
+}
+
+// chatGPTCodexAllowedRoutes lists the method and path pairs the ChatGPT passthrough router forwards.
+func chatGPTCodexAllowedRoutes() []PassthroughRoute {
+	routes := make([]PassthroughRoute, 0, 2+len(chatGPTCodexPostRoutes))
+	routes = append(routes,
+		PassthroughRoute{Method: fasthttp.MethodGet, Path: chatGPTPassthroughPrefix + chatGPTCodexModelsPath},
+		PassthroughRoute{Method: fasthttp.MethodPost, Path: ChatGPTCodexResponsesRoute},
+	)
+	for _, path := range chatGPTCodexPostRoutes {
+		routes = append(routes, PassthroughRoute{Method: fasthttp.MethodPost, Path: chatGPTPassthroughPrefix + path})
+	}
+	return routes
 }
 
 // NewAzurePassthroughRouter creates a passthrough router for /azure_passthrough.

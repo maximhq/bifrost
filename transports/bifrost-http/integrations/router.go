@@ -597,7 +597,8 @@ func (c *PassthroughConfig) streams(method, path string, bodyStream bool) bool {
 
 // PassthroughRoute is an exact method+path pair a restricted passthrough router
 // (see PassthroughConfig.AllowedRoutes) will forward; any other request under
-// StripPrefix gets no route match (404) instead of being forwarded upstream.
+// StripPrefix gets a JSON 404 (405 for an allowed path called with another method)
+// instead of being forwarded upstream.
 type PassthroughRoute struct {
 	Method string
 	Path   string // full path including the StripPrefix, matched exactly — no wildcard
@@ -746,6 +747,15 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 			// Restricted mode: only the explicitly allowed method+path pairs are forwarded.
 			for _, allowed := range g.passthroughCfg.AllowedRoutes {
 				r.Handle(strings.ToUpper(allowed.Method), allowed.Path, catchAll)
+			}
+			// Without this, a path outside the list falls through to the dashboard's GET catch-all,
+			// which answers a GET with the HTML shell and any other method with a plain-text 405.
+			// Exact routes, including ones registered elsewhere under the prefix, take precedence.
+			for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodPut, fasthttp.MethodDelete, fasthttp.MethodPatch, fasthttp.MethodHead} {
+				for _, prefix := range g.passthroughCfg.StripPrefix {
+					r.Handle(method, prefix, g.handleUnmatchedPassthroughRoute)
+					r.Handle(method, prefix+"/{path:*}", g.handleUnmatchedPassthroughRoute)
+				}
 			}
 		} else {
 			// Register for all methods that need forwarding
@@ -3958,6 +3968,27 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 		safeHeaders[key] += ", " + strings.Join(values, ", ")
 	}
 	return safeHeaders, callerAuth
+}
+
+// handleUnmatchedPassthroughRoute answers a request under a restricted passthrough prefix
+// that matches none of its AllowedRoutes. Nothing is forwarded.
+func (g *GenericRouter) handleUnmatchedPassthroughRoute(ctx *fasthttp.RequestCtx) {
+	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+		return err
+	}
+	path := string(ctx.Path())
+	var allow []string
+	for _, allowed := range g.passthroughCfg.AllowedRoutes {
+		if allowed.Path == path {
+			allow = append(allow, strings.ToUpper(allowed.Method))
+		}
+	}
+	if len(allow) > 0 {
+		ctx.Response.Header.Set(fasthttp.HeaderAllow, strings.Join(allow, ", "))
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "method "+string(ctx.Method())+" is not allowed on this passthrough route", fasthttp.StatusMethodNotAllowed))
+		return
+	}
+	g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "no passthrough route matches the request path", fasthttp.StatusNotFound))
 }
 
 func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
