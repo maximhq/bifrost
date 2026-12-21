@@ -569,7 +569,9 @@
 			"disableStoreHelp": "Avec l’API Responses, store est défini sur true par défaut ; lorsqu’il est activé, la réponse générée est stockée pour être récupérée ultérieurement via l’API. OpenAI expose des points de terminaison pour récupérer et supprimer les réponses stockées, de sorte que vos ID de réponse deviennent des objets durables côté serveur plutôt que des ID à usage unique.",
 			"disableStoreHelpFireworks": "Avec l’API Responses, store vaut true par défaut et, lorsqu’il est activé, la réponse générée est stockée pour être récupérée plus tard via l’API. Désactivez store pour fireworks.",
 			"disableStoreHelpBedrock": "Sur Bedrock, l’API Responses stocke les réponses par défaut, sauf si le mode de conservation des données est none. Activez cette option pour envoyer store=false sur les requêtes Responses qui passent par les endpoints compatibles OpenAI (Mantle, ou bedrock-runtime avec use_openai_endpoints).",
-			"disableStoreHelpVertex": "Sur Vertex AI, les modèles GPT-6 et Meta Muse sont servis par la Responses API de l'éditeur, qui stocke les réponses par défaut. Activez cette option pour envoyer store=false dans ces requêtes Responses."
+			"disableStoreHelpVertex": "Sur Vertex AI, les modèles GPT-6 et Meta Muse sont servis par la Responses API de l'éditeur, qui stocke les réponses par défaut. Activez cette option pour envoyer store=false dans ces requêtes Responses.",
+			"excludeChatgptPassthroughFromLimits": "Exclure le trafic connecté avec ChatGPT des budgets et limites de débit",
+			"excludeChatgptPassthroughFromLimitsHelp": "Les requêtes Codex utilisant la connexion ChatGPT s'exécutent sur le forfait ChatGPT de l'utilisateur. Lorsque cette option est activée, elles ne sont ni vérifiées ni décomptées des budgets et limites de débit. Leur coût reste journalisé."
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "La limite de budget doit être un nombre",

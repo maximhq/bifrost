@@ -647,6 +647,7 @@ export interface CustomProviderConfig {
 // OpenAIConfig holds OpenAI-specific provider configuration.
 export interface OpenAIConfig {
 	disable_store?: boolean;
+	exclude_chatgpt_passthrough_from_limits?: boolean;
 }
 
 // CacheControlInjectionPoint names one place to add a cache breakpoint.

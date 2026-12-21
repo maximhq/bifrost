@@ -328,6 +328,8 @@
 			"copyRequestBody": "リクエストボディをコピー",
 			"deleteLog": "ログを削除",
 			"clientDisconnect": "クライアント切断",
+			"notChargedToLimits": "制限対象外",
+			"notChargedToLimitsTooltip": "呼び出し元の ChatGPT プランで支払われるため、予算やレート制限にはカウントされません。",
 			"async": "非同期",
 			"directCache": "ダイレクトキャッシュ",
 			"semanticCache": "セマンティックキャッシュ",

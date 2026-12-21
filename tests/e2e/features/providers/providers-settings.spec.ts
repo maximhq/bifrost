@@ -893,6 +893,9 @@ test.describe("Provider Settings", () => {
           await page.reload();
           await openTab();
           await expect(storeSwitch).toHaveAttribute("data-state", "checked");
+          if (provider !== "openai") {
+            await expect(providerSettingsPage.getExcludeChatGPTPassthroughSwitch()).toBeHidden();
+          }
         } finally {
           if (created) {
             await providersPage.goto();
@@ -909,6 +912,52 @@ test.describe("Provider Settings", () => {
         }
       });
     }
+
+    test("should enable exclude_chatgpt_passthrough_from_limits on openai and keep it after a reload", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const page = providerSettingsPage.page;
+      const excludeSwitch = providerSettingsPage.getExcludeChatGPTPassthroughSwitch();
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("openai-config");
+      };
+
+      await openTab();
+      await expect(page.getByTestId("provider-config-openai-content")).toBeVisible();
+      await expect(excludeSwitch).toBeVisible();
+      const original = (await excludeSwitch.getAttribute("data-state")) === "checked";
+
+      try {
+        // Start from off so the test always exercises turning it on.
+        if (original) {
+          await excludeSwitch.click();
+          await providerSettingsPage.saveOpenAIConfig("openai");
+        }
+        await expect(excludeSwitch).toHaveAttribute("data-state", "unchecked");
+        await excludeSwitch.click();
+        const body = await providerSettingsPage.saveOpenAIConfig("openai");
+        expect(body.openai_config?.exclude_chatgpt_passthrough_from_limits).toBe(true);
+
+        await page.reload();
+        await openTab();
+        await expect(excludeSwitch).toHaveAttribute("data-state", "checked");
+      } finally {
+        // A failed restore is logged, not thrown, so it never hides the test's own failure.
+        try {
+          await openTab();
+          const checked = (await excludeSwitch.getAttribute("data-state")) === "checked";
+          if (checked !== original) {
+            await excludeSwitch.click();
+            await providerSettingsPage.saveOpenAIConfig("openai");
+          }
+        } catch (error) {
+          console.error("[CLEANUP] failed to restore exclude_chatgpt_passthrough_from_limits on openai:", error);
+        }
+      }
+    });
   });
 });
 
