@@ -34,6 +34,9 @@ models:
         provider's response through unparsed, the filter cannot be applied and the request is
         rejected with a 400. A single-provider listing reads at most 20 pages from the provider;
         a provider with more pages is rejected with a 502 rather than filtered from a partial list.
+        Without `provider`, the listing spans all providers and stops at the same cap with only a
+        server-side warning, filtering whatever it read, so the two paths do not carry the same
+        completeness guarantee.
       schema:
         type: string
     responses:

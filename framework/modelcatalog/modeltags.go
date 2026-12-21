@@ -7,6 +7,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
 // modelTagsIndex maps provider -> model name -> tags. It is replaced as a whole on every reload
@@ -89,11 +90,41 @@ func (mc *ModelCatalog) ApplyModelTags(model *schemas.Model) {
 		return
 	}
 	provider, name := schemas.ParseModelString(model.ID, "")
-	tags := mc.GetModelTags(provider, name)
-	if tags == nil && model.Alias != nil {
-		tags = mc.GetModelTags(provider, *model.Alias)
+	model.Tags = mc.ModelTagsFor(provider, name, model.Alias)
+}
+
+// HasModelTags reports whether any model carries tags, so a listing with no tags configured can
+// skip the per-model lookup entirely.
+func (mc *ModelCatalog) HasModelTags() bool {
+	if mc == nil {
+		return false
 	}
-	model.Tags = tags
+	index := mc.modelTags.Load()
+	return index != nil && len(*index) > 0
+}
+
+// ModelTagsFor returns the tags of a model already split into provider and name, falling back to
+// its alias when the name has none, as a caller-owned copy (nil when untagged). Callers that have
+// parsed the model ID already use this to avoid parsing it again.
+func (mc *ModelCatalog) ModelTagsFor(provider schemas.ModelProvider, name string, alias *string) []string {
+	tags := mc.GetModelTags(provider, name)
+	if tags == nil && alias != nil {
+		tags = mc.GetModelTags(provider, *alias)
+	}
+	return tags
+}
+
+// ModelHasAllTags reports whether the model carries every tag in want, without copying the stored
+// slice. The published index is immutable, so reading it in place is safe.
+func (mc *ModelCatalog) ModelHasAllTags(provider schemas.ModelProvider, model string, want []string) bool {
+	if mc == nil {
+		return len(want) == 0
+	}
+	index := mc.modelTags.Load()
+	if index == nil {
+		return len(want) == 0
+	}
+	return tables.HasAllTags((*index)[provider][model], want)
 }
 
 // NewTestCatalogWithConfigStore is NewTestCatalog backed by a config store, so tests in other

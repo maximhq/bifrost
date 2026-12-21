@@ -84,6 +84,11 @@ func TestApplyModelTags(t *testing.T) {
 	nilCatalog.ApplyModelTags(cleared)
 	assert.Nil(t, cleared.Tags, "without a catalog a model carries no tags")
 	nilCatalog.ApplyModelTags(nil)
+
+	assert.True(t, mc.HasModelTags())
+	assert.False(t, nilCatalog.HasModelTags())
+	assert.False(t, (&ModelCatalog{}).HasModelTags(), "an unloaded overlay has no tags")
+	assert.Equal(t, []string{"pinned"}, mc.ModelTagsFor(schemas.OpenAI, "my-deployment", &alias), "ModelTagsFor falls back to the alias")
 }
 
 // sequencedModelTagsStore returns snapshots[i] on the i-th GetModelTags call. The first call
