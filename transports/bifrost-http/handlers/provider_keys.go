@@ -345,6 +345,9 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if errors.Is(err, configstore.ErrProviderKeyConfigResolutionStale) {
+			// Only reachable when another node replaces the stored row between this handler's read
+			// and the store write; sequential API requests clear ConfigHash before the store check,
+			// so the provider harness cannot exercise this 409 deterministically.
 			SendError(ctx, fasthttp.StatusConflict, configstore.ErrProviderKeyConfigResolutionStale.Error())
 			return
 		}

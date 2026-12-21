@@ -25,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 func TestProviderKeyReadRedactsNestedSecrets(t *testing.T) {
@@ -2610,6 +2611,44 @@ func TestResolveConfigHashUpdate(t *testing.T) {
 		require.Empty(t, merged.ConfigHash, "database-only keys must not get an accept-file marker")
 		require.False(t, merged.ConfigConflict)
 	}
+}
+
+type staleResolutionConfigStore struct {
+	configstore.ConfigStore
+	err error
+}
+
+func (s staleResolutionConfigStore) UpdateProviderKey(context.Context, schemas.ModelProvider, string, schemas.Key, ...*gorm.DB) error {
+	return s.err
+}
+
+func TestUpdateProviderKey_StaleResolutionReturnsConflict(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+	createCtx := newTestRequestCtx(`{"id":"k1","name":"bedrock-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"team-a"}}`)
+	createCtx.SetUserValue("provider", string(schemas.Bedrock))
+	h.createProviderKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+	before, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+
+	cfg.ConfigStore = staleResolutionConfigStore{ConfigStore: cfg.ConfigStore, err: configstore.ErrProviderKeyConfigResolutionStale}
+	reqCtx := newTestRequestCtx(`{"weight":0.5}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusConflict, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	require.Contains(t, string(reqCtx.Response.Body()), configstore.ErrProviderKeyConfigResolutionStale.Error())
+
+	after, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, *before.Weight, *after.Weight, "stale-resolution rejection must leave the stored key unchanged")
+	require.Equal(t, before.Name, after.Name)
 }
 
 func TestUpdateProviderKey_DatabaseOnlyKeyCanClearConfigHashAndRename(t *testing.T) {
