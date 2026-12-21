@@ -88,7 +88,7 @@ func TestAzureCountTokensPrefersKeyEndpointOverNetworkBaseURL(t *testing.T) {
 	key := schemas.Key{
 		Value: *schemas.NewSecretVar("test-key"),
 		AzureKeyConfig: &schemas.AzureKeyConfig{
-			Endpoint: *schemas.NewSecretVar(endpointServer.URL),
+			Endpoint: *schemas.NewSecretVar(" " + endpointServer.URL + "/ "),
 		},
 	}
 	resp, bifrostErr := provider.CountTokens(newAzureCountTokensTestContext(), key, newAzureCountTokensTestRequest())

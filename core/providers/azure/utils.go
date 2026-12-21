@@ -57,12 +57,12 @@ func resolveAPIVersion(ctx *schemas.BifrostContext, defaultVersion string) strin
 // different Azure resources (e.g. OpenAI on east-us, Anthropic on west-us2).
 func resolveAzureEndpoint(ctx *schemas.BifrostContext, key schemas.Key, baseURL string) string {
 	if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.AzureAliasCfg != nil && ra.Config.AzureAliasCfg.Endpoint != nil {
-		if v := ra.Config.AzureAliasCfg.Endpoint.GetValue(); v != "" {
+		if v := strings.TrimRight(strings.TrimSpace(ra.Config.AzureAliasCfg.Endpoint.GetValue()), "/"); v != "" {
 			return v
 		}
 	}
 	if key.AzureKeyConfig != nil {
-		if v := key.AzureKeyConfig.Endpoint.GetValue(); v != "" {
+		if v := strings.TrimRight(strings.TrimSpace(key.AzureKeyConfig.Endpoint.GetValue()), "/"); v != "" {
 			return v
 		}
 	}
