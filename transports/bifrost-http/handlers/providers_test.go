@@ -2887,6 +2887,8 @@ func TestSetModelTags_ValidatesBeforeWriting(t *testing.T) {
 	}
 	overCapTags = append(overCapTags, `"t0"`)
 
+	oversizedBatch := "[" + strings.TrimSuffix(strings.Repeat(`{"provider":"openai","model":"gpt-5.1","tags":["prod"]},`, maxModelTagsBatch+1), ",") + "]"
+
 	cases := []struct {
 		name       string
 		body       string
@@ -2901,6 +2903,7 @@ func TestSetModelTags_ValidatesBeforeWriting(t *testing.T) {
 		{name: "unknown entry field", body: `[{"provider":"openai","model":"gpt-5.1","tags":["prod"],"tgas":["eu"]}]`, wantStatus: fasthttp.StatusBadRequest},
 		{name: "trailing json value", body: `[{"provider":"openai","model":"gpt-5.1","tags":["prod"]}] []`, wantStatus: fasthttp.StatusBadRequest},
 		{name: "empty batch", body: `[]`, wantStatus: fasthttp.StatusBadRequest},
+		{name: "batch over the entry cap", body: oversizedBatch, wantStatus: fasthttp.StatusBadRequest},
 		{name: "missing model", body: `[{"provider":"openai","tags":["prod"]}]`, wantStatus: fasthttp.StatusBadRequest},
 		{name: "missing tags", body: `[{"provider":"openai","model":"gpt-5.1"}]`, wantStatus: fasthttp.StatusBadRequest},
 		{name: "null tags", body: `[{"provider":"openai","model":"gpt-5.1","tags":null}]`, wantStatus: fasthttp.StatusBadRequest},

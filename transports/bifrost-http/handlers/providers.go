@@ -88,6 +88,10 @@ type ModelPricingAttributesEntry struct {
 	AdditionalAttributes map[string]string `json:"additional_attributes,omitempty"`
 }
 
+// maxModelTagsBatch caps the entries in one PUT /api/models/tags: the batch is written in a single
+// transaction, so an unbounded one would hold the write lock for its whole length.
+const maxModelTagsBatch = 1000
+
 // ModelTagsEntry is the wire shape for PUT /api/models/tags. Tags replace the model's tags as a
 // whole; an empty list clears them, and a missing or null tags field is rejected.
 type ModelTagsEntry struct {
@@ -1257,12 +1261,14 @@ func (h *ProviderHandler) listManagementModels(query modelListQuery) ([]listedMo
 
 	for i := range models {
 		models[i].IsDeprecated = h.isModelDeprecated(models[i].Name, models[i].Provider)
-		models[i].Tags = h.inMemoryStore.ModelCatalog.GetModelTags(models[i].Provider, models[i].Name)
 	}
 	// Filtered before the deprecation handling and pagination below, so total and the
-	// offset/limit window count only matching models.
+	// offset/limit window count only matching models. The check reads the overlay in place;
+	// tags are copied onto the returned page only, after pagination.
 	if len(query.Tags) > 0 {
-		models = slices.DeleteFunc(models, func(m listedModel) bool { return !tables.HasAllTags(m.Tags, query.Tags) })
+		models = slices.DeleteFunc(models, func(m listedModel) bool {
+			return !h.inMemoryStore.ModelCatalog.ModelHasAllTags(m.Provider, m.Name, query.Tags)
+		})
 	}
 
 	// Browsing with nothing typed is someone looking for a model to use, so the retired
@@ -1294,6 +1300,9 @@ func (h *ProviderHandler) listManagementModels(query modelListQuery) ([]listedMo
 	}
 	if query.Limit > 0 && query.Limit < len(models) {
 		models = models[:query.Limit]
+	}
+	for i := range models {
+		models[i].Tags = h.inMemoryStore.ModelCatalog.GetModelTags(models[i].Provider, models[i].Name)
 	}
 
 	return models, total, nil
@@ -1749,6 +1758,12 @@ func (h *ProviderHandler) setModelTags(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "model tags require a config store")
 		return
 	}
+	if len(payload) > maxModelTagsBatch {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("at most %d model tags entries are allowed per request", maxModelTagsBatch))
+		return
+	}
+	// Each provider is looked up once per batch, not once per entry.
+	checkedProviders := make(map[string]struct{})
 	for i := range payload {
 		payload[i].Provider = strings.TrimSpace(payload[i].Provider)
 		payload[i].Model = strings.TrimSpace(payload[i].Model)
@@ -1760,13 +1775,16 @@ func (h *ProviderHandler) setModelTags(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("model name for provider %s can be at most %d bytes", payload[i].Provider, tables.MaxModelNameLength))
 			return
 		}
-		if _, err := h.inMemoryStore.GetProviderConfigRaw(schemas.ModelProvider(payload[i].Provider)); err != nil {
-			if errors.Is(err, lib.ErrNotFound) {
-				SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("provider %s not found", payload[i].Provider))
+		if _, checked := checkedProviders[payload[i].Provider]; !checked {
+			if _, err := h.inMemoryStore.GetProviderConfigRaw(schemas.ModelProvider(payload[i].Provider)); err != nil {
+				if errors.Is(err, lib.ErrNotFound) {
+					SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("provider %s not found", payload[i].Provider))
+					return
+				}
+				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get provider %s: %v", payload[i].Provider, err))
 				return
 			}
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get provider %s: %v", payload[i].Provider, err))
-			return
+			checkedProviders[payload[i].Provider] = struct{}{}
 		}
 		// A missing or null tags field is refused rather than read as "clear": an explicit []
 		// is the only way to clear a model's tags.

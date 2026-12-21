@@ -7,6 +7,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
 // modelTagsIndex maps provider -> model name -> tags. It is replaced as a whole on every reload
@@ -79,6 +80,19 @@ func (mc *ModelCatalog) GetModelTags(provider schemas.ModelProvider, model strin
 		return nil
 	}
 	return slices.Clone((*index)[provider][model])
+}
+
+// ModelHasAllTags reports whether the model carries every tag in want, without copying the stored
+// slice. The published index is immutable, so reading it in place is safe.
+func (mc *ModelCatalog) ModelHasAllTags(provider schemas.ModelProvider, model string, want []string) bool {
+	if mc == nil {
+		return len(want) == 0
+	}
+	index := mc.modelTags.Load()
+	if index == nil {
+		return len(want) == 0
+	}
+	return tables.HasAllTags((*index)[provider][model], want)
 }
 
 // NewTestCatalogWithConfigStore is NewTestCatalog backed by a config store, so tests in other
