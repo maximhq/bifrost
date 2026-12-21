@@ -2568,6 +2568,54 @@ func TestResolveConfigHashUpdate(t *testing.T) {
 	resolveConfigHashUpdate([]byte(`{"config_hash":"client-supplied-hash"}`), conflict, &merged)
 	require.Equal(t, "file-hash", merged.ConfigHash, "a nonempty client-supplied config_hash resolves to the conflicted file hash")
 	require.False(t, merged.ConfigConflict)
+
+	// Database-only keys have no file baseline to accept, so clearing their empty
+	// config_hash must not create a pending accept-file marker.
+	databaseOnly := schemas.Key{}
+	for _, body := range []string{`{"config_hash":""}`, `{"config_hash":null}`} {
+		merged = schemas.Key{ConfigHash: "stale"}
+		resolveConfigHashUpdate([]byte(body), databaseOnly, &merged)
+		require.Empty(t, merged.ConfigHash, "database-only keys must not get an accept-file marker")
+		require.False(t, merged.ConfigConflict)
+	}
+}
+
+func TestUpdateProviderKey_DatabaseOnlyKeyCanClearConfigHashAndRename(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
+	attachBifrostClient(t, cfg)
+	createCtx := newTestRequestCtx(`{"id":"k1","name":"database-only-profile","models":["*"],"weight":1,"bedrock_key_config":{"region":"us-east-1","profile":"team-a"}}`)
+	createCtx.SetUserValue("provider", string(schemas.Bedrock))
+	h.createProviderKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Empty(t, stored.ConfigHash, "database-only key must start without a file baseline")
+
+	for _, body := range []string{`{"config_hash":""}`, `{"config_hash":null}`} {
+		reqCtx := newTestRequestCtx(body)
+		reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+		reqCtx.SetUserValue("key_id", "k1")
+		h.updateProviderKey(reqCtx)
+		require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+		stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+		require.NoError(t, err)
+		require.Empty(t, stored.ConfigHash, "database-only clear must not persist an accept-file marker")
+	}
+
+	reqCtx := newTestRequestCtx(`{"name":"database-only-profile-renamed"}`)
+	reqCtx.SetUserValue("provider", string(schemas.Bedrock))
+	reqCtx.SetUserValue("key_id", "k1")
+	h.updateProviderKey(reqCtx)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	stored, err = cfg.ConfigStore.GetProviderKey(ctx, schemas.Bedrock, "k1")
+	require.NoError(t, err)
+	require.Equal(t, "database-only-profile-renamed", stored.Name)
+	require.Empty(t, stored.ConfigHash)
 }
 
 // TestUpdateProviderKey_ResolvesConfigConflictAndPersists pins the conflict resolution path through

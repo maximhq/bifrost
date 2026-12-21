@@ -395281,8 +395281,8 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
                   "  var j = pm.response.json();",
                   "  pm.expect(j.id, 'missing key id: ' + pm.response.text()).to.be.a('string').and.not.empty;",
-                  "  pm.expect(j.config_hash, 'baseline hash missing: ' + pm.response.text()).to.eql('harness-file-baseline');",
                   "  pm.collectionVariables.set('bedrockProfileGuardKeyId', j.id);",
+                  "  pm.expect(j.config_hash, 'baseline hash missing: ' + pm.response.text()).to.eql('harness-file-baseline');",
                   "});"
                 ]
               }
@@ -395447,7 +395447,22 @@
                 "type": "text/javascript",
                 "exec": [
                   "if (!pm.collectionVariables.get('bedrockProfileGuardKeyId')) {",
-                  "  pm.execution.skipRequest();",
+                  "  var name = pm.collectionVariables.get('bedrockProfileGuardKeyName');",
+                  "  if (!name) {",
+                  "    pm.execution.skipRequest();",
+                  "  } else {",
+                  "    pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/bedrock/keys', method: 'GET' }, function (err, res) {",
+                  "      var j = null; try { j = res.json(); } catch (e) { j = null; }",
+                  "      if (err || !res || res.code !== 200 || !j || !Array.isArray(j.keys)) {",
+                  "        var why = err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response');",
+                  "        pm.test('cleanup finds the bedrock profile guard key by name', function () { throw new Error('key lookup failed, key ' + name + ' may be left behind: ' + why); });",
+                  "        pm.execution.skipRequest();",
+                  "        return;",
+                  "      }",
+                  "      var key = j.keys.filter(function (k) { return k.name === name; })[0];",
+                  "      if (key) { pm.collectionVariables.set('bedrockProfileGuardKeyId', key.id); } else { pm.execution.skipRequest(); }",
+                  "    });",
+                  "  }",
                   "}"
                 ]
               }

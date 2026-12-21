@@ -1029,7 +1029,11 @@ func isExplicitConfigHashClear(body []byte) bool {
 func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *schemas.Key) {
 	mergedKey.ConfigConflict = false
 	if isExplicitConfigHashClear(body) {
-		mergedKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		if oldRawKey.ConfigHash != "" {
+			mergedKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
+		} else {
+			mergedKey.ConfigHash = ""
+		}
 		return
 	}
 	if fileHash, ok := configstore.ConfigConflictFileHash(oldRawKey.ConfigHash); ok {
