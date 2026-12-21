@@ -138262,6 +138262,10 @@
           "hugging_face_id": {
             "type": "string"
           },
+          "thinking": {
+            "type": "boolean",
+            "description": "Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it. Not returned on /openai/v1/models."
+          },
           "description": {
             "type": "string"
           },
