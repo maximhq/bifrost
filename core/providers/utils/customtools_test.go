@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
@@ -428,17 +430,23 @@ func TestWrapCustomToolRestorePostHookRunner(t *testing.T) {
 	}
 	require.Equal(t, []schemas.ResponsesStreamResponseType{
 		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
 		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, // an unrelated call passes through
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
 		schemas.ResponsesStreamResponseTypeCustomToolCallInputDone,
 		schemas.ResponsesStreamResponseTypeOutputItemDone,
 		schemas.ResponsesStreamResponseTypeCompleted,
-	}, types, "argument deltas of a restored call are dropped")
-	require.Equal(t, "fc_other", *sent[1].ItemID)
+	}, types)
+	require.Equal(t, "ab", *sent[1].Delta)
+	require.Equal(t, "fc_other", *sent[2].ItemID)
+	require.Equal(t, "c\n", *sent[3].Delta)
+	require.Equal(t, "d", *sent[4].Delta)
 	require.Equal(t, schemas.ResponsesMessageTypeCustomToolCall, *sent[0].Item.Type)
-	require.Equal(t, "abc\nd", *sent[2].Input)
-	require.Nil(t, sent[2].Arguments)
-	require.Equal(t, "abc\nd", sent[3].Item.ResponsesCustomToolCall.Input)
-	require.Equal(t, schemas.ResponsesMessageTypeCustomToolCall, *sent[4].Response.Output[0].Type)
+	require.Nil(t, sent[5].Arguments)
+	require.Equal(t, "abc\nd", *sent[5].Input)
+	require.Equal(t, "abc\nd", sent[6].Item.ResponsesCustomToolCall.Input)
+	require.Equal(t, "abc\nd", sent[7].Response.Output[0].ResponsesCustomToolCall.Input)
 }
 
 // A stored response only carries the rewritten tools, so the names are rebuilt from the schema
@@ -524,7 +532,7 @@ func BenchmarkRewriteResponsesCustomTools_Rewrite(b *testing.B) {
 	}
 }
 
-// BenchmarkCustomToolStreamRestore measures dropping one argument delta of a restored custom call.
+// BenchmarkCustomToolStreamRestore measures processing one argument delta of a restored custom call.
 func BenchmarkCustomToolStreamRestore(b *testing.B) {
 	names := map[string]struct{}{"apply_patch": {}}
 	runner := wrapCustomToolRestorePostHookRunner(func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -536,6 +544,9 @@ func BenchmarkCustomToolStreamRestore(b *testing.B) {
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: schemas.Ptr("apply_patch")},
 	}}
 	_, _ = runner(nil, &schemas.BifrostResponse{ResponsesStreamResponse: added}, nil)
+	_, _ = runner(nil, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, ItemID: itemID, Delta: schemas.Ptr(`{"input":"`),
+	}}, nil)
 	b.ReportAllocs()
 	for b.Loop() {
 		event := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, ItemID: itemID, Delta: schemas.Ptr("+ line of patch\\n")}
@@ -601,8 +612,7 @@ func TestRestoreChatCustomToolCalls(t *testing.T) {
 }
 
 // Streamed function calls of a rewritten custom tool reach the caller as a custom call: the
-// header becomes a custom delta, argument fragments are held back, and the unwrapped input
-// is sent with the finish chunk.
+// header identifies the call and subsequent deltas carry decoded input.
 func TestWrapChatCustomToolRestorePostHookRunner(t *testing.T) {
 	inner := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		return r, e
@@ -641,7 +651,7 @@ func TestWrapChatCustomToolRestorePostHookRunner(t *testing.T) {
 		return sent, skipped
 	}
 
-	t.Run("fragment chunks are skipped", func(t *testing.T) {
+	t.Run("only structural chunks are skipped", func(t *testing.T) {
 		sent, skipped := run(
 			chunk(nil, fn(0, schemas.Ptr("call_1"), schemas.Ptr("ApplyPatch"), "")),
 			chunk(nil, fn(0, nil, nil, `{"inp`)),
@@ -649,8 +659,8 @@ func TestWrapChatCustomToolRestorePostHookRunner(t *testing.T) {
 			chunk(nil, fn(0, nil, nil, `b"}`)),
 			chunk(schemas.Ptr("tool_calls")),
 		)
-		require.Equal(t, 3, skipped)
-		require.Len(t, sent, 2)
+		require.Equal(t, 1, skipped)
+		require.Len(t, sent, 4)
 
 		header := sent[0].Choices[0].Delta.ToolCalls
 		require.Len(t, header, 1)
@@ -659,15 +669,14 @@ func TestWrapChatCustomToolRestorePostHookRunner(t *testing.T) {
 		require.Equal(t, "ApplyPatch", *header[0].Custom.Name)
 		require.Equal(t, "", header[0].Custom.Input)
 
-		final := sent[1].Choices[0]
-		require.Equal(t, "tool_calls", *final.FinishReason)
-		require.Len(t, final.Delta.ToolCalls, 1)
-		require.Equal(t, uint16(0), final.Delta.ToolCalls[0].Index)
-		require.Nil(t, final.Delta.ToolCalls[0].Custom.Name)
-		require.Equal(t, "a\nb", final.Delta.ToolCalls[0].Custom.Input)
+		require.Equal(t, "a\n", sent[1].Choices[0].Delta.ToolCalls[0].Custom.Input)
+		require.Equal(t, "b", sent[2].Choices[0].Delta.ToolCalls[0].Custom.Input)
+		require.Nil(t, sent[2].Choices[0].Delta.ToolCalls[0].Custom.Name)
+		require.Equal(t, "tool_calls", *sent[3].Choices[0].FinishReason)
+		require.Empty(t, sent[3].Choices[0].Delta.ToolCalls)
 	})
 
-	t.Run("a fragment chunk with content is sent without tool calls", func(t *testing.T) {
+	t.Run("content and custom text share a chunk", func(t *testing.T) {
 		withContent := chunk(nil, fn(0, nil, nil, `{"input":"x"}`))
 		withContent.Choices[0].Delta.Content = schemas.Ptr("thinking out loud")
 		sent, skipped := run(
@@ -677,9 +686,27 @@ func TestWrapChatCustomToolRestorePostHookRunner(t *testing.T) {
 		)
 		require.Equal(t, 0, skipped)
 		require.Len(t, sent, 3)
-		require.Nil(t, sent[1].Choices[0].Delta.ToolCalls)
+		require.Empty(t, sent[2].Choices[0].Delta.ToolCalls)
 		require.Equal(t, "thinking out loud", *sent[1].Choices[0].Delta.Content)
-		require.Equal(t, "x", sent[2].Choices[0].Delta.ToolCalls[0].Custom.Input)
+		require.Equal(t, "x", sent[1].Choices[0].Delta.ToolCalls[0].Custom.Input)
+	})
+
+	t.Run("parallel calls include text in the header and finish chunks", func(t *testing.T) {
+		sent, skipped := run(
+			chunk(nil, fn(0, schemas.Ptr("a"), schemas.Ptr("ApplyPatch"), `{"input":"left\uD83D`),
+				fn(1, schemas.Ptr("b"), schemas.Ptr("ApplyPatch"), `{"input":"right\`)),
+			chunk(schemas.Ptr("tool_calls"), fn(1, nil, nil, `n"}`), fn(0, nil, nil, `\uDE00"}`)),
+		)
+		require.Zero(t, skipped)
+		headers := sent[0].Choices[0].Delta.ToolCalls
+		require.Equal(t, "left", headers[0].Custom.Input)
+		require.Equal(t, "right", headers[1].Custom.Input)
+		last := sent[1].Choices[0].Delta.ToolCalls
+		require.Len(t, last, 2)
+		require.Equal(t, uint16(1), last[0].Index)
+		require.Equal(t, "\n", last[0].Custom.Input)
+		require.Equal(t, uint16(0), last[1].Index)
+		require.Equal(t, "😀", last[1].Custom.Input)
 	})
 
 	t.Run("an ordinary call streams unchanged", func(t *testing.T) {
@@ -765,4 +792,90 @@ func TestRestoreRetrievedCustomToolCalls(t *testing.T) {
 	require.Equal(t, schemas.ResponsesMessageTypeCustomToolCall, *resp.Output[0].Type)
 	require.Equal(t, "x", resp.Output[0].ResponsesCustomToolCall.Input)
 	RestoreRetrievedCustomToolCalls(nil)
+}
+
+func TestCustomInputDecoderSplits(t *testing.T) {
+	for _, raw := range []string{
+		`{"input":""}`, " \t{ \n\"input\" \r: \"a b\" }",
+		`{"input":"\b\f\n\r\t\/\\\"\u0000\u2028\uD83D\ude00\udbff\uDFFF"}`,
+		`{"input":"你好😀é\\n\r\n{\"input\":\"hello\"}\\\\"}`,
+		wrapCustomToolInput(strings.Repeat("新\n", 60)),
+	} {
+		var want struct{ Input string }
+		require.NoError(t, json.Unmarshal([]byte(raw), &want))
+		for i := 0; i <= len(raw); i++ {
+			var d customInputDecoder
+			first := d.push(raw[:i])
+			require.True(t, utf8.ValidString(first))
+			require.Empty(t, d.push(""))
+			require.Equal(t, want.Input, first+d.push(raw[i:]), "split %d of %q", i, raw)
+			require.Empty(t, d.push("late"))
+		}
+		var d customInputDecoder
+		var got strings.Builder
+		for i := 0; i < len(raw); i++ {
+			got.WriteString(d.push(raw[i : i+1]))
+		}
+		require.Equal(t, want.Input, got.String())
+	}
+}
+
+func TestCustomInputDecoderInterleaved(t *testing.T) {
+	var a, b customInputDecoder
+	require.Equal(t, "first", a.push(`{"input":"first\uD83D`))
+	require.Equal(t, "second", b.push(`{"input":"second\`))
+	require.Equal(t, "😀", a.push(`\uDE00`))
+	require.Equal(t, "\n", b.push(`n"}`))
+	require.Empty(t, a.push(`\q"}`))
+	require.Empty(t, a.push("late"))
+}
+
+func TestChatCustomInputFallback(t *testing.T) {
+	for _, raw := range []string{`{"other":1,"input":"fallback"}`, `{"in\u0070ut":"escaped key"}`, `{"input":42}`, `raw`, `{"input":""}`} {
+		var c chatCustomInput
+		require.Empty(t, c.push(raw))
+		key := chatStreamCallKey{}
+		r := chatCustomToolStreamRestorer{calls: map[chatStreamCallKey]*chatCustomInput{key: &c}, order: []chatStreamCallKey{key}}
+		got := r.flush(0)
+		require.Equal(t, unwrapCustomToolInput(raw), got[0].Custom.Input)
+		require.Empty(t, r.flush(0))
+	}
+}
+
+func FuzzCustomInputDecoder(f *testing.F) {
+	f.Add("hello\n😀\\\"", uint8(1))
+	f.Add("", uint8(0))
+	f.Fuzz(func(t *testing.T, input string, width uint8) {
+		if !utf8.ValidString(input) {
+			t.Skip()
+		}
+		raw := wrapCustomToolInput(input)
+		var d customInputDecoder
+		var got strings.Builder
+		for len(raw) > 0 {
+			n := min(len(raw), int(width)+1)
+			text := d.push(raw[:n])
+			if !utf8.ValidString(text) {
+				t.Fatal("invalid UTF-8 fragment")
+			}
+			got.WriteString(text)
+			raw = raw[n:]
+		}
+		if got.String() != input {
+			t.Fatalf("got %q, want %q", got.String(), input)
+		}
+	})
+}
+
+func BenchmarkCustomInputDecoder(b *testing.B) {
+	for _, tc := range []struct{ name, fragment string }{{"plain", "a line of patch"}, {"escaped", `a line of patch\n`}, {"unicode", `\uD83D\uDE00`}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var d customInputDecoder
+			d.push(customInputPrefix)
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = d.push(tc.fragment)
+			}
+		})
+	}
 }

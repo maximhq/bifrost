@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math/rand"
 	"net"
 	"net/url"
@@ -979,8 +980,8 @@ func isPromptOptionalVideoEditType(t *string) bool {
 func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType) schemas.PostHookRunner {
 	roleSent := false
 	var identity chatStreamIdentity
-	var streamedInput map[string]struct{} // custom calls whose input arrived as deltas
-	var toolIndexes map[int]uint16        // chat tool call index by Responses output index
+	var streamedInput map[string]*streamedCustomInput
+	var toolIndexes map[int]uint16 // chat tool call index by Responses output index
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -1034,29 +1035,56 @@ func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.Bif
 	return indexes
 }
 
-// customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
-// carried that call's input, which is how a restored custom call arrives.
-func customInputAsDelta(event *schemas.BifrostResponsesStreamResponse, streamed map[string]struct{}) (*schemas.BifrostResponsesStreamResponse, map[string]struct{}) {
+// Responses can finish an input with a snapshot containing more text than
+// its deltas. Track a fingerprint so Chat can recover a matching suffix
+// without retaining a second copy of the entire input.
+type streamedCustomInput struct {
+	hash maphash.Hash
+	size int
+}
+
+// A nil entry marks a finished item. Keep only its ID to suppress repeated snapshots.
+func customInputAsDelta(event *schemas.BifrostResponsesStreamResponse, streamed map[string]*streamedCustomInput) (*schemas.BifrostResponsesStreamResponse, map[string]*streamedCustomInput) {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta:
-		if event.ItemID != nil {
+		if event.ItemID == nil || event.Delta == nil || *event.Delta == "" {
+			break
+		}
+		id := *event.ItemID
+		state, exists := streamed[id]
+		if !exists {
 			if streamed == nil {
-				streamed = make(map[string]struct{})
+				streamed = make(map[string]*streamedCustomInput)
 			}
-			streamed[*event.ItemID] = struct{}{}
+			state = &streamedCustomInput{}
+			streamed[id] = state
+		}
+		if state != nil {
+			state.hash.WriteString(*event.Delta)
+			state.size += len(*event.Delta)
 		}
 	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDone:
 		if event.Input == nil {
 			break
 		}
+		input := *event.Input
 		if event.ItemID != nil {
-			if _, ok := streamed[*event.ItemID]; ok {
-				break
+			id := *event.ItemID
+			state, exists := streamed[id]
+			if streamed == nil {
+				streamed = make(map[string]*streamedCustomInput)
+			}
+			streamed[id] = nil
+			if exists {
+				if state == nil || len(input) <= state.size || maphash.String(state.hash.Seed(), input[:state.size]) != state.hash.Sum64() {
+					break
+				}
+				input = input[state.size:]
 			}
 		}
 		delta := *event
 		delta.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
-		delta.Delta = event.Input
+		delta.Delta = &input
 		return &delta, streamed
 	}
 	return event, streamed

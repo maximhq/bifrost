@@ -1291,3 +1291,24 @@ func TestWrapConvertedStreamPostHookRunner_ToolCallIndexes(t *testing.T) {
 		assert.Equal(t, []uint16{0, 0, 1, 1}, got)
 	})
 }
+
+func TestCustomInputAsDelta(t *testing.T) {
+	for _, tc := range []struct{ prefix, final, want string }{
+		{"", "complete", "complete"}, {"a😀", "a😀bc", "bc"}, {"abc", "abc", ""}, {"abc", "ab", ""}, {"abc", "xyzdef", ""},
+	} {
+		var state map[string]*streamedCustomInput
+		id := "item"
+		for _, r := range tc.prefix {
+			_, state = customInputAsDelta(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta, ItemID: &id, Delta: schemas.Ptr(string(r))}, state)
+		}
+		done := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCustomToolCallInputDone, ItemID: &id, Input: &tc.final}
+		got, state := customInputAsDelta(done, state)
+		if tc.want == "" {
+			require.Same(t, done, got)
+		} else {
+			require.Equal(t, tc.want, *got.Delta)
+		}
+		repeated, _ := customInputAsDelta(done, state)
+		require.Same(t, done, repeated)
+	}
+}

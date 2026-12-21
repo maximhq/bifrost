@@ -10444,10 +10444,13 @@ func TestDispatchResponsesStream_RestoresCustomToolCallEvents(t *testing.T) {
 		t.Fatalf("dispatch failed: %v", bifrostErr.Error.Message)
 	}
 	var types []schemas.ResponsesStreamResponseType
-	input := ""
+	input, streamed := "", ""
 	for chunk := range stream {
 		event := chunk.BifrostResponsesStreamResponse
 		types = append(types, event.Type)
+		if event.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta {
+			streamed += *event.Delta
+		}
 		if event.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDone {
 			input = *event.Input
 		}
@@ -10457,11 +10460,16 @@ func TestDispatchResponsesStream_RestoresCustomToolCallEvents(t *testing.T) {
 	}
 	want := []schemas.ResponsesStreamResponseType{
 		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
 		schemas.ResponsesStreamResponseTypeCustomToolCallInputDone,
 		schemas.ResponsesStreamResponseTypeCompleted,
 	}
 	if !slices.Equal(types, want) {
 		t.Fatalf("event types:\n got  %v\n want %v", types, want)
+	}
+	if streamed != input {
+		t.Fatalf("streamed %q, done %q", streamed, input)
 	}
 	if input != "*** Begin Patch" {
 		t.Fatalf("the done event must carry the raw input, got %q", input)
