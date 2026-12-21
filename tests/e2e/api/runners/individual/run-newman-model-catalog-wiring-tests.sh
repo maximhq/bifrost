@@ -8,9 +8,11 @@
 # for the run (CI does this); without it, it runs against BIFROST_BASE_URL, else
 # the environment file's base_url, and skips the vLLM fixture scenario.
 #
-# Usage: run-newman-model-catalog-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
+# Usage: run-newman-model-catalog-wiring-tests.sh [--binary <bifrost-http> [--port <port>]] [--fixture-port <port>]
 # SILENT_UPSTREAM_URL overrides the loopback upstream the runner otherwise serves for the
 # list-models-timeout scenario (one that accepts connections and never answers).
+# PROVIDER_ERROR_FIXTURE_URL likewise overrides the discovery outage upstream (provider-error-fixture.mjs),
+# for a Bifrost that cannot reach this machine's loopback.
 
 set -e
 set -o pipefail
@@ -41,14 +43,17 @@ NC='\033[0m'
 
 BIFROST_BINARY=""
 PORT="8095"
+FIXTURE_PORT="8798"
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) BIFROST_BINARY="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
+        --fixture-port) FIXTURE_PORT="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]]"
+            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]] [--fixture-port <port>]"
             echo "  --binary <path>   Boot a clean server from this binary for the run"
             echo "  --port <port>     Port for that server (default: 8095)"
+            echo "  --fixture-port <port>  Port for the discovery outage upstream (default: 8798)"
             exit 0 ;;
         *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
     esac
@@ -116,6 +121,7 @@ mkdir -p "$REPORT_DIR"
 VLLM_FIXTURE_LOG=""
 VLLM_FIXTURE_PID=""
 SILENT_UPSTREAM_PID=""
+PROVIDER_ERROR_FIXTURE_PID=""
 source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
 # shellcheck disable=SC2317 # Invoked by the EXIT trap.
 cleanup() {
@@ -130,6 +136,10 @@ cleanup() {
     if [ -n "$SILENT_UPSTREAM_PID" ]; then
         kill "$SILENT_UPSTREAM_PID" 2>/dev/null || true
         wait "$SILENT_UPSTREAM_PID" 2>/dev/null || true
+    fi
+    if [ -n "$PROVIDER_ERROR_FIXTURE_PID" ]; then
+        kill "$PROVIDER_ERROR_FIXTURE_PID" 2>/dev/null || true
+        wait "$PROVIDER_ERROR_FIXTURE_PID" 2>/dev/null || true
     fi
 }
 trap 'cleanup' EXIT
@@ -189,6 +199,28 @@ if [ -z "${SILENT_UPSTREAM_URL:-}" ]; then
     fi
 fi
 cmd+=(--env-var "silent_upstream_url=$SILENT_UPSTREAM_URL")
+
+# The discovery outage scenario's upstream, on loopback like the silent one.
+if [ -z "${PROVIDER_ERROR_FIXTURE_URL:-}" ]; then
+    if (echo >"/dev/tcp/127.0.0.1/$FIXTURE_PORT") 2>/dev/null; then
+        echo -e "${RED}Error: fixture port $FIXTURE_PORT is already in use; pass --fixture-port${NC}" >&2
+        exit 1
+    fi
+    PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$API_DIR/runners/provider-error-fixture.mjs" > "$REPORT_DIR/provider-error-fixture.log" 2>&1 &
+    PROVIDER_ERROR_FIXTURE_PID=$!
+    for ((attempt = 0; attempt < 50; attempt++)); do
+        (echo >"/dev/tcp/127.0.0.1/$FIXTURE_PORT") 2>/dev/null && break
+        kill -0 "$PROVIDER_ERROR_FIXTURE_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    if ! (echo >"/dev/tcp/127.0.0.1/$FIXTURE_PORT") 2>/dev/null; then
+        echo -e "${RED}Error: the provider error fixture did not start${NC}" >&2
+        cat "$REPORT_DIR/provider-error-fixture.log" >&2
+        exit 1
+    fi
+    PROVIDER_ERROR_FIXTURE_URL="http://127.0.0.1:$FIXTURE_PORT"
+fi
+cmd+=(--env-var "provider_error_fixture_url=$PROVIDER_ERROR_FIXTURE_URL")
 
 VLLM_FIXTURE_URL=""
 if [ -n "$BIFROST_BINARY" ]; then

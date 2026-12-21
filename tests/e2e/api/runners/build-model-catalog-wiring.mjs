@@ -807,6 +807,88 @@ function vllmServedNamesScenario() {
   };
 }
 
+// The runner supplies provider-error-fixture.mjs, whose /catalog/<scope> upstream lists two synthetic
+// models until POST /__models/<scope> makes its discovery fail.
+function discoveryOutageScenario() {
+  const sid = "discovery-outage";
+  const seg = providerSeg(sid);
+  const cleanupName = `cleanup: delete provider [${sid}]`;
+  const items = [];
+  const add = (tag, method, target, body, script) => {
+    const name = `${tag} [${sid}]`;
+    items.push(item(`catwiring-${sid}-${tag}`, name, request(method, target, body), events(null, script(name))));
+  };
+  const outageUrl = {
+    raw: `{{provider_error_fixture_url}}/__models/${seg}`,
+    host: ["{{provider_error_fixture_url}}"],
+    path: ["__models", seg],
+  };
+  const assertNames = (tag, wrap, expected, unfiltered, { path = ["api", "models"], byKey = false } = {}) => {
+    const query = [{ key: "provider", value: seg }, { key: "limit", value: "100" }];
+    if (byKey) query.push({ key: "keys", value: keyId(sid, "k1") });
+    if (unfiltered) query.push({ key: "unfiltered", value: "true" });
+    add(tag, "GET", url(path, query), null, (name) => wrap(name, [
+      "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ': ' + pm.response.text()); }",
+      "var names = pm.response.json().models.map(function (m) { return m.name; }).sort();",
+      `var expected = ${JSON.stringify([...expected].sort())};`,
+      "if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+      // A listing names the keys that grant each model only when it is filtered to those keys.
+      `var keys = ${JSON.stringify(byKey && !unfiltered ? [keyId(sid, "k1")] : null)};`,
+      "if (keys) { keys = keys.map(function (k) { return pm.variables.replaceIn(k); }); }",
+      "pm.response.json().models.forEach(function (m) {",
+      "  if (keys ? JSON.stringify(m.accessible_by_keys) !== JSON.stringify(keys) : 'accessible_by_keys' in m) {",
+      "    throw new Error(m.name + ' accessible_by_keys ' + JSON.stringify(m.accessible_by_keys) + ', expected ' + JSON.stringify(keys));",
+      "  }",
+      "});",
+    ], cleanupName));
+  };
+  const assertListings = (when) => {
+    for (const [endpoint, path] of [["listing", ["api", "models"]], ["details", ["api", "models", "details"]]]) {
+      assertNames(`filtered-${endpoint}-${when}`, singleTest, ["persist-visible"], false, { path });
+      assertNames(`key-filtered-${endpoint}-${when}`, singleTest, ["persist-visible"], false, { path, byKey: true });
+      assertNames(`unfiltered-${endpoint}-${when}`, singleTest, ["persist-hidden", "persist-visible"], true, { path, byKey: true });
+    }
+  };
+  const refresh = (tag, expectation, failsWhen) => add(tag, "POST", url(["api", "providers", seg, "refresh-models"]), null, (name) => singleTest(name, [
+    "if (pm.response.code !== 200) { throw new Error('refresh status ' + pm.response.code + ': ' + pm.response.text()); }",
+    "var keys = pm.response.json().keys || [];",
+    `if (keys.length !== 1 || ${failsWhen}) {`,
+    `  throw new Error('expected one ${expectation} key status, got ' + pm.response.text());`,
+    "}",
+  ], cleanupName));
+
+  add("create-provider", "POST", url(["api", "providers"]), {
+    provider: seg,
+    custom_provider_config: { base_provider_type: "openai", is_key_less: false },
+    network_config: { base_url: `{{provider_error_fixture_url}}/catalog/${seg}`, allow_private_network: true, max_retries: 0 },
+  }, (name) => mutationTest(name, [200, 201], cleanupName));
+  // A pattern, not an exact name: an exact allow-list is listed even when nothing was discovered.
+  add("create-key", "POST", url(["api", "providers", seg, "keys"]), {
+    id: keyId(sid, "k1"), name: keyName(sid, "k1"), value: "synthetic-credential", weight: 1, models: ["regex:^persist-visible$"],
+  }, (name) => mutationTest(name, [200, 201], cleanupName));
+  assertNames("discovered-filtered-listing", pollTest, ["persist-visible"], false);
+  assertNames("discovered-unfiltered-listing", pollTest, ["persist-hidden", "persist-visible"], true);
+  add("start-outage", "POST", outageUrl, null, (name) => mutationTest(name, [200], cleanupName));
+  refresh("refresh-during-outage", "failed", "keys[0].status !== 'list_models_failed' || String(keys[0].description).indexOf('synthetic discovery outage') < 0");
+  assertListings("during-outage");
+  add("end-outage", "DELETE", outageUrl, null, (name) => mutationTest(name, [200], cleanupName));
+  refresh("refresh-after-recovery", "successful", "keys[0].status !== 'success'");
+  assertListings("after-recovery");
+
+  return {
+    name: "Live model listings survive a discovery outage",
+    description:
+      "A local upstream lists two models and the key's pattern allows one. After discovery starts failing, a manual " +
+      "refresh reports the failed key status, and the filtered and unfiltered listings each keep what they held. Once " +
+      "discovery works again, a refresh reports success and both listings are still served.",
+    event: events(folderPrerequest(["provider_error_fixture_url"]), null),
+    item: [...items, { name: "Cleanup", item: [
+      item(`catwiring-${sid}-cleanup`, cleanupName, request("DELETE", url(["api", "providers", seg]), null), events(null, cleanupTest(cleanupName))),
+      item(`catwiring-${sid}-end-outage`, `cleanup: end outage [${sid}]`, request("DELETE", outageUrl, null), events(null, cleanupTest(`cleanup: end outage [${sid}]`))),
+    ] }],
+  };
+}
+
 const collection = buildCollection({
   id: "bifrost-model-catalog-wiring",
   name: "Bifrost Model Catalog Wiring",
@@ -814,14 +896,18 @@ const collection = buildCollection({
     "End-to-end wiring tests between the management API and the model catalog. Live-upstream scenarios use " +
     "isolated, run-namespaced custom providers backed by a real upstream (OpenAI, Anthropic, or Gemini). The vLLM " +
     "scenarios use the standard vLLM provider on a dedicated gateway with a local fixture, both started by the runner. " +
+    "The discovery outage scenario uses a custom provider backed by the runner's provider error fixture. " +
     "Scenarios mutate their providers and keys and assert the catalog read endpoints reflect each mutation. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",
-  expandedScenarios: [...SCENARIOS.map(expandScenario), vllmKeyFilterScenario(), vllmServedNamesScenario()],
-  extraVariables: [{ key: "vllm_fixture_url", value: "", type: "string" }],
+  expandedScenarios: [...SCENARIOS.map(expandScenario), vllmKeyFilterScenario(), vllmServedNamesScenario(), discoveryOutageScenario()],
+  extraVariables: [
+    { key: "vllm_fixture_url", value: "", type: "string" },
+    { key: "provider_error_fixture_url", value: "", type: "string" },
+  ],
   clearProviders: false,
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });
 
-writeCollection(resolveOutPath(DEFAULT_OUT), collection, [...SCENARIOS.map((s) => s.id), "vllm-management-key-filter", "vllm-served-names"]);
+writeCollection(resolveOutPath(DEFAULT_OUT), collection, [...SCENARIOS.map((s) => s.id), "vllm-management-key-filter", "vllm-served-names", "discovery-outage"]);

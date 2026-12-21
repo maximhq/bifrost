@@ -1073,7 +1073,7 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 		}
 		return fmt.Errorf("bifrost client not found")
 	}
-	buildErr := lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider))
+	buildErr := s.buildProvider(provider)
 	if !ok {
 		// The refresh dropped a provider whose row is gone, and the build stopped its instance.
 		return errors.Join(fmt.Errorf("failed to read provider keys for %s: %w", provider, lib.ErrNotFound), buildErr)
@@ -1110,26 +1110,38 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 		// can briefly describe the previous upstream. That is strictly the
 		// smaller blast radius, since an emptied catalog makes every model
 		// unroutable rather than just the ones that moved.
-		keep := make(map[string]struct{}, len(inMemoryKeys)+1)
-		if isKeylessProvider {
-			// Keyless providers cache only under the empty-string sentinel,
-			// which is also what the OnKey* helpers write under. Entries under
-			// a residual key's ID are never refetched, so they are pruned.
-			keep[""] = struct{}{}
-		} else {
-			for _, key := range inMemoryKeys {
-				// Mirror RefreshLiveModelsForProvider's skip rule: a disabled key
-				// is never refetched, so retaining its entries would serve models
-				// for a key core rejects at routing time.
-				if keyEnabled(key) {
-					keep[key.ID] = struct{}{}
-				}
-			}
+		s.Config.ModelCatalog.RetainLiveKeys(provider, liveModelKeys(inMemoryKeys, isKeylessProvider))
+		if err := s.RefreshLiveModelsForProvider(ctx, provider); err != nil {
+			logger.Warn("failed to refresh live models for provider %s: %v", provider, err)
 		}
-		s.Config.ModelCatalog.RetainLiveKeys(provider, keep)
-		s.RefreshLiveModelsForProvider(ctx, provider, inMemoryKeys)
 	}
 	return buildErr
+}
+
+// buildProvider has the client build the provider's instance from its record. A failed build leaves an
+// older instance serving, so the catalog is told and nothing is discovered through it until one succeeds.
+func (s *BifrostHTTPServer) buildProvider(provider schemas.ModelProvider) error {
+	err := s.Client.ReloadProvider(provider)
+	if s.Config != nil && s.Config.ModelCatalog != nil {
+		s.Config.ModelCatalog.SetProviderBuildFailed(provider, err != nil)
+	}
+	return lib.NotApplied(livestore.KindProvider, string(provider), err)
+}
+
+// liveModelKeys returns the key IDs whose live listings a provider may hold: its enabled keys, since core
+// rejects a disabled one at routing time, or for a keyless provider the "" sentinel alone, whatever keys
+// are still stored.
+func liveModelKeys(keys []schemas.Key, keyless bool) map[string]struct{} {
+	if keyless {
+		return map[string]struct{}{"": {}}
+	}
+	ids := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		if keyEnabled(key) {
+			ids[key.ID] = struct{}{}
+		}
+	}
+	return ids
 }
 
 // syncIgnoreProviderCost pushes the provider's ignore_provider_cost setting into the model catalog.
@@ -1157,6 +1169,7 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 		s.Config.ModelCatalog.InvalidateLiveProvider(provider)
 		s.Config.ModelCatalog.RemoveKeyConfigForProvider(provider)
 		s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
+		s.Config.ModelCatalog.SetProviderBuildFailed(provider, false)
 	}()
 	err := s.removeRecord(ctx, livestore.KindProvider, string(provider))
 	if stopErr := s.Client.RemoveProvider(provider); stopErr != nil {
@@ -1221,7 +1234,7 @@ func (s *BifrostHTTPServer) refreshProviderKey(ctx context.Context, provider sch
 	if s.Client == nil {
 		return fmt.Errorf("bifrost client not found")
 	}
-	return lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider))
+	return s.buildProvider(provider)
 }
 
 // ReloadProviderKey makes memory and the runtime follow a key the caller added or updated: the key
@@ -1265,7 +1278,9 @@ func (s *BifrostHTTPServer) ReloadProviderKey(ctx context.Context, provider sche
 	if !keyEnabled(key) {
 		return buildErr
 	}
-	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
+	if err := s.FetchAndStoreLiveForKey(ctx, provider, keyID); err != nil {
+		logger.Warn("failed to persist live models for provider %s key %s: %v", provider, keyID, err)
+	}
 	return buildErr
 }
 
@@ -1287,7 +1302,7 @@ func (s *BifrostHTTPServer) RemoveProviderKey(ctx context.Context, provider sche
 		followErr = fmt.Errorf("failed to refresh provider key %s: %w", keyID, err)
 	}
 	if _, held := s.Config.LiveStore.Collections.Providers.Get(string(provider)); held && s.Client != nil {
-		followErr = errors.Join(followErr, lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider)))
+		followErr = errors.Join(followErr, s.buildProvider(provider))
 	}
 	defer s.rearmComplexitySemanticClassifier(provider)
 	if s.Config.ModelCatalog == nil {
@@ -1883,16 +1898,50 @@ func (s *BifrostHTTPServer) RefreshAllLiveModels(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, stored := range providers {
 		provider := stored.Name
-		keys := s.Config.GetProviderKeys(provider)
 		wg.Add(1)
-		go func(p schemas.ModelProvider, k []schemas.Key) {
+		go func(p schemas.ModelProvider) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			s.RefreshLiveModelsForProvider(ctx, p, k)
-		}(provider, keys)
+			if err := s.RefreshLiveModelsForProvider(ctx, p); err != nil {
+				logger.Warn("failed to refresh live models for provider %s: %v", p, err)
+			}
+		}(provider)
 	}
 	wg.Wait()
+}
+
+// LiveModelsStartupWait is how long startup waits for discovery: the timeout of one list-models request.
+const LiveModelsStartupWait = 15 * time.Second
+
+// LoadLiveModelsAtStartup loads every provider's persisted listings, then waits up to wait for discovery,
+// which goes on in the background under ctx after that, so unreachable providers cannot hold up startup.
+func (s *BifrostHTTPServer) LoadLiveModelsAtStartup(ctx context.Context, wait time.Duration) {
+	if s.Config == nil || s.Config.ModelCatalog == nil {
+		return
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	var providers []schemas.ModelProvider
+	s.Config.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
+		providers = append(providers, p.Name)
+		return true
+	})
+	for _, provider := range providers {
+		if err := s.ReloadLiveModelsFromDB(waitCtx, provider); err != nil {
+			logger.Warn("failed to load persisted live models for provider %s at startup: %v", provider, err)
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.RefreshAllLiveModels(ctx)
+	}()
+	select {
+	case <-done:
+	case <-waitCtx.Done():
+		logger.Warn("live model discovery is still running after %v; startup continues with the persisted listings", wait)
+	}
 }
 
 // liveRefreshJitterFraction spreads each refresh cycle over
@@ -1924,10 +1973,8 @@ func (s *BifrostHTTPServer) LiveModelsSyncInterval() time.Duration {
 // returns a func that stops it. A non-positive interval disables the refresher
 // and returns a no-op, which is the documented opt-out.
 //
-// Deliberately takes no distributed lock, unlike the pricing sync worker: the
-// live model cache is per-process in-memory, so every node has to refresh its
-// own copy. Electing a single refresher would leave every other node serving
-// its boot-time snapshot indefinitely.
+// Discovery uses the catalog synchronization gate and per-key database leases.
+// Processes whose gate is closed reload persisted listings without upstream calls.
 func (s *BifrostHTTPServer) startLiveModelRefresher(ctx context.Context, interval time.Duration) func() {
 	if interval <= 0 {
 		logger.Info("background live model refresh is disabled")
@@ -2058,8 +2105,14 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForKey(ctx context.Context, provide
 	}
 	defer release()
 
-	s.FetchAndStoreLiveForKey(ctx, provider, keyID)
-	return nil
+	// Another node may have edited the key or its provider; discovery skips a key whose record is behind its row.
+	if err := s.ReloadLiveModelsFromDB(ctx, provider); err != nil {
+		if lib.IsNotApplied(err) {
+			return err
+		}
+		logger.Warn("failed to load persisted live models for provider %s; keeping the current catalog: %v", provider, err)
+	}
+	return refreshAnswer(s.FetchAndStoreLiveForKey(ctx, provider, keyID))
 }
 
 // RefreshLiveModelsForAllKeys re-fetches list-models across every enabled key
@@ -2072,40 +2125,129 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForAllKeys(ctx context.Context, pro
 	if _, found := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !found {
 		return lib.ErrNotFound
 	}
-	keys := s.Config.GetProviderKeys(provider)
 	release, ok := s.beginAllKeysRefresh(provider)
 	if !ok {
 		return handlers.ErrRefreshInProgress
 	}
 	defer release()
 
-	s.RefreshLiveModelsForProvider(ctx, provider, keys)
-	return nil
+	return refreshAnswer(s.RefreshLiveModelsForProvider(ctx, provider))
 }
 
-// RefreshLiveModelsForProvider runs filtered + unfiltered list-models for the
-// provider, fanning out per key in parallel so the live cache ends up with
-// per-(provider, keyID) entries. Keyless providers cache under the "" sentinel.
-//
-// Callers are responsible for invalidating stale entries first when keys
-// have been removed from the provider's set.
-func (s *BifrostHTTPServer) RefreshLiveModelsForProvider(ctx context.Context, provider schemas.ModelProvider, keys []schemas.Key) {
+// refreshAnswer reports an on-demand refresh that waited out another node's or the scheduled
+// refresher's lease on the same key as a refresh already in progress.
+func refreshAnswer(err error) error {
+	if onlyLeaseContention(err) {
+		return handlers.ErrRefreshInProgress
+	}
+	return err
+}
+
+// onlyLeaseContention reports whether err, or every error it joins, is a lease that could not be taken,
+// so a storage error joined with one stays visible.
+func onlyLeaseContention(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if !onlyLeaseContention(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, configstore.ErrLockNotAcquired)
+}
+
+// ReloadLiveModelsFromDB applies provider or key listings and statuses without discovering models.
+// The discovery statuses another node wrote are re-read into the live store first (the key's row, or the
+// provider's with its keys), then the catalog loads the persisted listings that match the local scopes.
+// When that read brings in provider settings another node changed, or the last build failed, the provider is
+// rebuilt, so discovery never runs an instance built from older settings; a failed build is a
+// *lib.NotAppliedError. The catalog follows the keys it brings in: listings of deleted or disabled keys go,
+// and a provider whose row is gone is removed.
+// Both reads retry a failed read with lib.RefreshRetry, except a listing this version cannot read; when
+// the listing read still fails, the catalog keeps what it held and the error is returned.
+func (s *BifrostHTTPServer) ReloadLiveModelsFromDB(ctx context.Context, provider schemas.ModelProvider, keyIDs ...string) error {
+	if s.Config == nil || s.Config.ModelCatalog == nil || !s.Config.ModelCatalog.HasLiveModelPersistence() {
+		return nil
+	}
+	ref := livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)}
+	if len(keyIDs) > 0 && keyIDs[0] != "" && !isKeylessProvider(provider, s.Config) {
+		ref = livestore.Ref{Kind: livestore.KindProviderKey, ID: keyIDs[0]}
+	}
+	previous, held := s.Config.LiveStore.Collections.Providers.Get(string(provider))
+	if err := s.refreshRows(ctx, []livestore.Ref{ref}); err != nil {
+		return err
+	}
+	if _, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); !ok {
+		if held && s.Client != nil {
+			return s.RemoveProvider(ctx, provider)
+		}
+		return nil
+	}
+	current, keyless := s.Config.GetProviderKeys(provider), isKeylessProvider(provider, s.Config)
+	setKeyConfig(s.Config.ModelCatalog, provider, current, keyless)
+	s.Config.ModelCatalog.PruneLiveKeys(provider, liveModelKeys(current, keyless))
+	// Captured before the records below are read, so an invalidation after it discards this reload.
+	generation := s.Config.ModelCatalog.LiveGeneration(provider)
+	stored, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider))
+	if !ok {
+		return nil
+	}
+	var buildErr error
+	if held && s.Client != nil {
+		previousHash, err := configstore.LiveModelProviderHash(&previous.Config)
+		if err != nil {
+			return err
+		}
+		storedHash, err := configstore.LiveModelProviderHash(&stored.Config)
+		if err != nil {
+			return err
+		}
+		if previousHash != storedHash || s.Config.ModelCatalog.ProviderBuildFailed(provider) {
+			buildErr = s.buildProvider(provider)
+		}
+	}
+	keys := s.Config.GetProviderKeys(provider)
+	_, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, s.Config.ModelCatalog.ReloadLiveModelsFromDB(ctx, provider, &stored.Config, keys, generation, keyIDs...)
+	})
+	return errors.Join(buildErr, err)
+}
+
+// RefreshLiveModelsForProvider reloads durable data before independently refreshing the enabled keys that
+// reload left in memory. A closed synchronization gate makes this a DB-only reload; keyless providers use
+// the empty sentinel. The keys are read after the reload, so any the caller passes are ignored.
+func (s *BifrostHTTPServer) RefreshLiveModelsForProvider(ctx context.Context, provider schemas.ModelProvider, _ ...[]schemas.Key) error {
+	reloadErr := s.ReloadLiveModelsFromDB(ctx, provider)
+	// Nothing follows a closed gate, and an instance that could not be rebuilt would list the old upstream,
+	// so in both cases the reload is the pass's result.
+	if !s.Config.ModelCatalog.ShouldSync(ctx) || lib.IsNotApplied(reloadErr) {
+		return reloadErr
+	}
+	if reloadErr != nil {
+		logger.Warn("failed to load persisted live models for provider %s; keeping the current catalog: %v", provider, reloadErr)
+	}
 	// Keyless providers fetch once under the "" sentinel whatever keys are
 	// still stored: core skips key selection for them entirely, and a provider
 	// switched from keyed to keyless keeps its old (often disabled) keys, which
 	// must not decide whether discovery runs.
 	if isKeylessProvider(provider, s.Config) {
-		s.FetchAndStoreLiveForKey(ctx, provider, "")
-		return
+		return s.FetchAndStoreLiveForKey(ctx, provider, "")
 	}
+	keys := s.Config.GetProviderKeys(provider)
 	if len(keys) == 0 {
 		// Empty key slice + non-keyless provider would write under the "" sentinel
 		// reserved for keyless providers — colliding with the keyless namespace and
 		// triggering an unauthenticated fetch for a provider that requires a key.
 		logger.Warn("model discovery skipped for provider %s: no keys configured", provider)
-		return
+		return nil
 	}
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var refreshErr error
 	enabledCount := 0
 	for _, key := range keys {
 		// Skip disabled keys — core rejects list-models calls scoped to a
@@ -2119,28 +2261,54 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForProvider(ctx context.Context, pr
 		wg.Add(1)
 		go func(keyID string) {
 			defer wg.Done()
-			s.FetchAndStoreLiveForKey(ctx, provider, keyID)
+			if err := s.FetchAndStoreLiveForKey(ctx, provider, keyID); err != nil {
+				mu.Lock()
+				refreshErr = errors.Join(refreshErr, err)
+				mu.Unlock()
+			}
 		}(key.ID)
 	}
 	if enabledCount == 0 {
 		logger.Warn("model discovery skipped for provider %s: no enabled keys configured", provider)
-		return
 	}
 	wg.Wait()
+	return refreshErr
 }
 
-// FetchAndStoreLiveForKey issues the filtered and unfiltered list-models
-// calls for one (provider, keyID) in parallel and writes the results into
-// the catalog. Errors are logged and surfaced via updateKeyStatus when the
-// provider returns per-key statuses, but they do not abort the other call.
-// keyID="" scopes to "no specific key" — used for keyless providers and as
-// the legacy sentinel. Always validates keys for the providers that opt into
-// the check (today: OpenRouter, whose /v1/models is unauthenticated) so the
-// routing graph is the same at boot, after a key add, and after a reload —
-// stale-but-routable behavior would diverge otherwise.
-func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return
+// liveModelRequestSource snapshots the local request configuration so a fetch cannot cross key scopes.
+// It reads the live store's records without changing them.
+func (s *BifrostHTTPServer) liveModelRequestSource(provider schemas.ModelProvider, keyID string) (*configstore.LiveModelSource, error) {
+	stored, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider))
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	config := &stored.Config
+	var key schemas.Key
+	if config.CustomProviderConfig != nil && config.CustomProviderConfig.IsKeyLess {
+		keyID = ""
+	} else {
+		rec, found := s.Config.LiveStore.Collections.ProviderKeys.Get(keyID)
+		if keyID == "" || !found || rec.Provider != provider || !keyEnabled(rec.Key) {
+			return nil, configstore.ErrNotFound
+		}
+		key = rec.Key
+	}
+	hash, err := configstore.LiveModelSourceHash(provider, config, key)
+	if err != nil {
+		return nil, err
+	}
+	providerHash, err := configstore.LiveModelProviderHash(config)
+	if err != nil {
+		return nil, err
+	}
+	return &configstore.LiveModelSource{Provider: provider, KeyID: keyID, Hash: hash, ProviderHash: providerHash}, nil
+}
+
+// FetchAndStoreLiveForKey keeps the provider request path unchanged while making successful results durable.
+// Provider failures retain last-known-good data and statuses; persistence failures use existing error paths.
+func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
+	if s.Config == nil || s.Config.ModelCatalog == nil || s.Client == nil {
+		return nil
 	}
 	// Skip the fetch entirely when the provider has disabled list_models via
 	// allowed_requests — every per-(provider,keyID) call would just bounce with
@@ -2148,85 +2316,60 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 	if stored, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); ok &&
 		stored.Config.CustomProviderConfig != nil &&
 		!stored.Config.CustomProviderConfig.IsOperationAllowed(schemas.ListModelsRequest) {
-		return
+		return nil
 	}
-	// Captured before the upstream calls go out, and checked again by the
-	// catalog when each response commits. list-models can take seconds; a key
-	// deleted or disabled in that window has already had its entries dropped by
-	// the CRUD handler, and no later refresh pass fetches or prunes a key that
-	// is no longer configured — so an unguarded commit here would re-add that
-	// key's models and advertise them until the process restarted.
-	gen := s.Config.ModelCatalog.LiveGeneration(provider)
-	// One BifrostContext per goroutine. BifrostContext.SetValue mutates state
-	// in place, so the request-scoped metadata core sets during a routing pass
-	// (RequestID, FallbackIndex, span IDs, ...) would otherwise bleed between
-	// the filtered and unfiltered calls and conflate them in logs/billing.
-	newListModelsCtx := func() *schemas.BifrostContext {
-		c := schemas.NewBifrostContext(ctx, time.Now().Add(15*time.Second))
-		c.SetValue(schemas.BifrostContextKeySkipPluginPipeline, true)
-		c.SetValue(schemas.BifrostContextKeyValidateKeys, true)
-		return c
+	if synced := s.Config.ModelCatalog.ShouldSync(ctx); !synced || s.Config.ModelCatalog.ProviderBuildFailed(provider) {
+		// The reload builds a provider whose last build failed; discovery goes on only once that succeeds.
+		if err := s.ReloadLiveModelsFromDB(ctx, provider, keyID); err != nil || !synced {
+			return err
+		}
 	}
-
+	expected, err := s.liveModelRequestSource(provider, keyID)
+	if errors.Is(err, configstore.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	keyID = expected.KeyID
 	var keyIDPtr *string
 	if keyID != "" {
 		keyIDPtr = &keyID
 	}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		bfCtx := newListModelsCtx()
-		defer bfCtx.Cancel()
-		resp, bfErr := s.Client.ListModelsRequest(bfCtx, &schemas.BifrostListModelsRequest{
-			Provider: provider,
-			KeyID:    keyIDPtr,
-		})
-		if bfErr != nil {
-			logger.Warn("filtered list-models failed for provider %s key %s: %v: falling back onto the static datasheet", provider, keyID, bifrost.GetErrorMessage(bfErr))
-			if len(bfErr.ExtraFields.KeyStatuses) > 0 && s.Config.ConfigStore != nil {
-				s.updateKeyStatus(ctx, bfErr.ExtraFields.KeyStatuses)
+	statuses, notify, err := s.Config.ModelCatalog.SyncLiveModelsForKey(ctx, *expected,
+		func(parent context.Context, unfiltered bool) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+			bfCtx := schemas.NewBifrostContext(parent, time.Now().Add(15*time.Second))
+			defer bfCtx.Cancel()
+			bfCtx.SetValue(schemas.BifrostContextKeySkipPluginPipeline, true)
+			bfCtx.SetValue(schemas.BifrostContextKeyValidateKeys, true)
+			resp, bfErr := s.Client.ListModelsRequest(bfCtx, &schemas.BifrostListModelsRequest{
+				Provider: provider, KeyID: keyIDPtr, Unfiltered: unfiltered,
+			})
+			current, sourceErr := s.liveModelRequestSource(provider, keyID)
+			if sourceErr != nil || current.Hash != expected.Hash || current.ProviderHash != expected.ProviderHash {
+				logger.Debug("discarding stale list-models result for provider %s key %s: configuration changed", provider, keyID)
+				return nil, nil
 			}
-			return
-		}
-		if resp == nil {
-			return
-		}
-		if !s.Config.ModelCatalog.UpsertLiveFromResponseIfCurrent(provider, keyID, false, resp, gen) {
-			// The key or provider changed while this call was in flight, so the
-			// result describes a configuration that no longer exists. Dropping
-			// the key statuses with it is deliberate: they are keyed by the same
-			// key ID and would write validity back onto a row that was just
-			// deleted or replaced.
-			logger.Debug("discarding stale filtered list-models result for provider %s key %s: the provider's keys changed while the fetch was in flight", provider, keyID)
-			return
-		}
-		if len(resp.KeyStatuses) > 0 && s.Config.ConfigStore != nil {
-			s.updateKeyStatus(ctx, resp.KeyStatuses)
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		bfCtx := newListModelsCtx()
-		defer bfCtx.Cancel()
-		resp, bfErr := s.Client.ListModelsRequest(bfCtx, &schemas.BifrostListModelsRequest{
-			Provider:   provider,
-			KeyID:      keyIDPtr,
-			Unfiltered: true,
+			if bfErr != nil {
+				mode := "filtered"
+				if unfiltered {
+					mode = "unfiltered"
+				}
+				logger.Warn("%s list-models failed for provider %s key %s: %v; retaining last-known-good data or datasheet fallback", mode, provider, keyID, bifrost.GetErrorMessage(bfErr))
+			}
+			return resp, bfErr
 		})
-		if bfErr != nil {
-			logger.Warn("unfiltered list-models failed for provider %s key %s: %v: falling back onto the static datasheet", provider, keyID, bifrost.GetErrorMessage(bfErr))
-			return
+	if len(statuses) > 0 && s.Config.ConfigStore != nil {
+		current, sourceErr := s.liveModelRequestSource(provider, keyID)
+		if sourceErr == nil && current.Hash == expected.Hash && current.ProviderHash == expected.ProviderHash {
+			s.updateKeyStatus(ctx, statuses)
+			notify = true // other nodes follow the statuses whether or not a listing is saved
 		}
-		if resp == nil {
-			return
-		}
-		if !s.Config.ModelCatalog.UpsertLiveFromResponseIfCurrent(provider, keyID, true, resp, gen) {
-			logger.Debug("discarding stale unfiltered list-models result for provider %s key %s: the provider's keys changed while the fetch was in flight", provider, keyID)
-		}
-	}()
-	wg.Wait()
+	}
+	if notify {
+		s.Config.ModelCatalog.NotifyLiveModelsSynced(ctx, provider, keyID)
+	}
+	return err
 }
 
 // ForceReloadPricing triggers an immediate pricing sync and resets the sync
@@ -2810,7 +2953,7 @@ func (s *BifrostHTTPServer) rebuildProxyInheritingProviders() error {
 	}
 	var errs []error
 	for _, provider := range s.Config.ProxyInheritingProviders() {
-		errs = append(errs, lib.NotApplied(livestore.KindProvider, string(provider), s.Client.ReloadProvider(provider)))
+		errs = append(errs, s.buildProvider(provider))
 	}
 	return errors.Join(errs...)
 }
@@ -4029,7 +4172,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	logger.Info("listing all models and adding to model catalog")
 	if s.Config.ModelCatalog != nil {
 		SeedModelCatalog(s.Config.ModelCatalog, s.Config.LiveStore)
-		s.RefreshAllLiveModels(ctx)
+		s.LoadLiveModelsAtStartup(s.backgroundCtx(), LiveModelsStartupWait)
 	}
 	logger.Info("models added to catalog")
 	s.Config.SetBifrostClient(s.Client)

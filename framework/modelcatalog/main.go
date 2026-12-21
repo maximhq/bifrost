@@ -65,8 +65,9 @@ type ModelCatalog struct {
 	lastMCPLibrarySyncedAt  time.Time
 	syncMu                  sync.RWMutex
 
-	shouldSyncGate func(ctx context.Context) bool
-	afterSyncHook  func(ctx context.Context)
+	shouldSyncGate    func(ctx context.Context) bool
+	afterSyncHook     func(ctx context.Context)
+	afterLiveSyncHook func(context.Context, schemas.ModelProvider, string)
 
 	// Background sync orchestration. The ticker, distributed lock, and gossip
 	// hook live at this level — datasheet.Store has no internal scheduler.
@@ -147,14 +148,17 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	// are not surprised that setting interval=1h does not mean checks happen every second.
 	logger.Info("pricing sync interval set to %v (scheduler checks every %v)", syncInterval, syncWorkerTickerPeriod)
 
+	const lockTTL = 30 * time.Second
 	mc := &ModelCatalog{
 		mcpLibraryURL:           mcpLibraryURL,
 		mcpLibraryURLPublicOnly: urlRules.mcpLibrary,
 		mcpLibrarySyncInterval:  mcpLibrarySyncInterval,
 		configStore:             configStore,
 		logger:                  logger,
-		distributedLockManager:  configstore.NewDistributedLockManager(configStore, logger, configstore.WithDefaultTTL(30*time.Second)),
-		done:                    make(chan struct{}),
+		distributedLockManager: configstore.NewDistributedLockManager(configStore, logger, configstore.WithDefaultTTL(lockTTL),
+			// A wait outlasts the lock a stopped process left behind, which lives for its TTL.
+			configstore.WithMaxRetries(int((lockTTL+5*time.Second)/configstore.DefaultRetryInterval))),
+		done: make(chan struct{}),
 	}
 	var err error
 	if mc.datasheet, err = datasheet.New(configStore, live, logger, datasheet.Config{
@@ -339,8 +343,11 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	return mc, nil
 }
 
+// SetShouldSyncGate supplies the eligibility policy shared by automatic catalog synchronizations.
 func (mc *ModelCatalog) SetShouldSyncGate(fn func(ctx context.Context) bool) {
+	mc.syncMu.Lock()
 	mc.shouldSyncGate = fn
+	mc.syncMu.Unlock()
 }
 
 // SetAfterSyncHook registers a callback invoked after a successful URL → DB
@@ -564,7 +571,7 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 	// reload each cycle, so N nodes cost N*(N-1) full catalog reads instead of
 	// N-1. Leaving lastSyncedAt untouched means a node that later becomes leader
 	// finds the sync overdue and runs it on its next tick.
-	if pricingDue && !mc.syncGateOpen(ctx) {
+	if pricingDue && !mc.ShouldSync(ctx) {
 		mc.logger.Debug("model catalog pricing sync skipped by sync gate")
 		pricingDue = false
 	}
@@ -640,17 +647,19 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 	mc.logger.Debug("model catalog background sync completed")
 }
 
-// syncGateOpen reports whether this node may run the URL → DB sync. With no
-// gate installed (single node) it always may.
-func (mc *ModelCatalog) syncGateOpen(ctx context.Context) bool {
-	return mc.shouldSyncGate == nil || mc.shouldSyncGate(ctx)
+// ShouldSync reports whether this process may discover upstream catalog data; an absent gate permits it.
+func (mc *ModelCatalog) ShouldSync(ctx context.Context) bool {
+	mc.syncMu.RLock()
+	gate := mc.shouldSyncGate
+	mc.syncMu.RUnlock()
+	return gate == nil || gate(ctx)
 }
 
 // runPricingSync wraps the datasheet pricing sync with the gate check. ran is
 // false when the gate skipped the sync, so callers can tell a skip from a
 // sync that succeeded.
 func (mc *ModelCatalog) runPricingSync(ctx context.Context) (ran bool, err error) {
-	if !mc.syncGateOpen(ctx) {
+	if !mc.ShouldSync(ctx) {
 		return false, nil
 	}
 	return true, mc.datasheet.SyncFromURL(ctx)
@@ -660,7 +669,7 @@ func (mc *ModelCatalog) runPricingSync(ctx context.Context) (ran bool, err error
 // gateways. ran is false when the gate skips the sync, including after a lock
 // wait, so callers do not publish a skipped update.
 func (mc *ModelCatalog) runParamsSync(ctx context.Context) (ran bool, err error) {
-	if !mc.syncGateOpen(ctx) {
+	if !mc.ShouldSync(ctx) {
 		mc.logger.Debug("model parameters sync cancelled by custom gate")
 		return false, nil
 	}
@@ -672,7 +681,7 @@ func (mc *ModelCatalog) runParamsSync(ctx context.Context) (ran bool, err error)
 		return false, fmt.Errorf("failed to acquire model parameters sync lock: %w", err)
 	}
 	defer release()
-	if !mc.syncGateOpen(heldCtx) {
+	if !mc.ShouldSync(heldCtx) {
 		return false, nil
 	}
 	return true, mc.datasheet.SyncModelParamsFromURL(heldCtx)
