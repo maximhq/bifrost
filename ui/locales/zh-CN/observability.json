@@ -498,6 +498,7 @@
 			"messageCount_one": "{{count}} 条消息",
 			"messageCount_other": "{{count}} 条消息",
 			"loadingDetails": "正在加载日志详情",
+			"refreshStopped": "由于多次出错，已停止刷新此日志。",
 			"viewSession": "查看会话",
 			"entityLog": "日志",
 			"assessments": "评估",

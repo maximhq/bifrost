@@ -481,6 +481,7 @@
 			"messageCount_one": "{{count}} Message",
 			"messageCount_other": "{{count}} Messages",
 			"loadingDetails": "Chargement des détails du journal",
+			"refreshStopped": "L’actualisation de ce journal a été arrêtée après des erreurs répétées.",
 			"viewSession": "Voir la session",
 			"entityLog": "journal",
 			"assessments": "Évaluations",

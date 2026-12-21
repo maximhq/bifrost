@@ -503,6 +503,7 @@
 			"messageCount_one": "{{count}} Nachricht",
 			"messageCount_other": "{{count}} Nachrichten",
 			"loadingDetails": "Protokolldetails werden geladen",
+			"refreshStopped": "Die Aktualisierung dieses Logs wurde nach wiederholten Fehlern beendet.",
 			"viewSession": "Sitzung anzeigen",
 			"entityLog": "Protokoll",
 			"assessments": "Bewertungen",
