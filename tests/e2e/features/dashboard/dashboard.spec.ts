@@ -682,3 +682,123 @@ test.describe('Config-file-only mode', () => {
     await expect(page.getByTestId('config-store-documentation-link')).toBeVisible()
   })
 })
+
+test.describe('Dashboard user ranking sources', () => {
+  // Stubs the user rankings so the default source does not depend on the governance data in the database.
+  // An uncapped (export) request calls `hold.onStart` and waits for `hold.released` when a hold is given,
+  // so a test can act while the export request is in flight.
+  async function stubUserRankings(page: Page, governanceID: string, hold?: { onStart: () => void; released: Promise<void> }) {
+    await page.route(
+      (url) => url.pathname.endsWith('/api/logs/rankings/by-dimension'),
+      async (route) => {
+        const params = new URL(route.request().url()).searchParams
+        const dimension = params.get('dimension')
+        const id = dimension === 'metadata_user' ? 'metadata-bob' : governanceID
+        const row = {
+          id, name: id, total_requests: 2, total_tokens: 25, total_cost: 0.03,
+          trend: { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null },
+        }
+        const all = params.get('all') === 'true'
+        if (all && hold) {
+          hold.onStart()
+          await hold.released
+        }
+        const rankings = all ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
+        await route.fulfill({ json: { dimension, rankings } })
+      },
+    )
+  }
+
+  async function exportCSV(page: Page, item: 'export-csv-current-tab' | 'export-csv-all-tabs'): Promise<string> {
+    const download = page.waitForEvent('download')
+    await page.getByTestId('dashboard-export-trigger').click()
+    await page.getByTestId('export-csv-item').hover()
+    await page.getByTestId(item).click()
+    return readFileSync(await (await download).path(), 'utf8')
+  }
+
+  const table = (page: Page) => page.getByTestId('dashboard-user-rankings-table')
+
+  for (const governanceID of ['unassigned', 'governance-alice']) {
+    test.describe(`with governance user ${governanceID}`, () => {
+      test.beforeEach(async ({ page }) => {
+        await stubUserRankings(page, governanceID)
+        await page.goto('/workspace/dashboard?tab=user-rankings')
+      })
+
+      test('selects the default and exports the selected source', async ({ page }) => {
+        await expect(table(page)).toContainText(governanceID === 'unassigned' ? 'metadata-bob' : governanceID)
+        await page.getByTestId('dashboard-user-rankings-user').click()
+        await expect(table(page)).toContainText(governanceID)
+        await page.getByTestId('dashboard-user-rankings-metadata_user').click()
+        await expect(table(page)).toContainText('metadata-bob')
+
+        const csv = await exportCSV(page, 'export-csv-current-tab')
+        expect(csv).toContain('metadata-bob')
+        expect(csv).toContain('extra')
+        expect(csv).not.toContain(governanceID)
+      })
+    })
+  }
+
+  test.describe('a chosen source', () => {
+    test.beforeEach(async ({ page }) => {
+      await stubUserRankings(page, 'governance-alice')
+      await page.goto('/workspace/dashboard?tab=user-rankings')
+    })
+
+    test('survives a tab switch and an all-tabs export', async ({ page }) => {
+      await expect(table(page)).toContainText('governance-alice')
+      await page.getByTestId('dashboard-user-rankings-metadata_user').click()
+      await expect(page).toHaveURL(/user_source=metadata_user/)
+
+      await page.getByTestId('dashboard-tab-overview').click()
+      // Tabs that don't fit collapse into an overflow menu without their testid.
+      const userTab = page.getByTestId('dashboard-tab-user-rankings')
+      if (await userTab.isVisible()) {
+        await userTab.click()
+      } else {
+        await page.getByTestId('tabs-overflow-trigger').click()
+        await page.getByRole('menuitem', { name: /user rankings/i }).click()
+      }
+      await expect(page.getByTestId('dashboard-user-rankings-metadata_user')).toHaveAttribute('aria-pressed', 'true')
+      await expect(table(page)).toContainText('metadata-bob')
+
+      const csv = await exportCSV(page, 'export-csv-all-tabs')
+      const section = csv.split('# user-rankings')[1]?.split('\n# ')[0] ?? ''
+      expect(section).toContain('metadata-bob')
+      expect(section).toContain('extra')
+      expect(section).not.toContain('governance-alice')
+    })
+  })
+
+  test.describe('during an export', () => {
+    let release = () => {}
+    let started: Promise<void>
+    test.beforeEach(async ({ page }) => {
+      let markStarted = () => {}
+      started = new Promise<void>((resolve) => { markStarted = resolve })
+      const released = new Promise<void>((resolve) => { release = resolve })
+      await stubUserRankings(page, 'governance-alice', { onStart: () => markStarted(), released })
+      await page.goto('/workspace/dashboard?tab=user-rankings')
+    })
+
+    test('locks the source buttons until the export finishes', async ({ page }) => {
+      const metadataButton = page.getByTestId('dashboard-user-rankings-metadata_user')
+      await expect(table(page)).toContainText('governance-alice')
+      await expect(metadataButton).toBeEnabled()
+
+      const csv = exportCSV(page, 'export-csv-current-tab')
+      // Check the lock while the uncapped request is in flight, not just when the export starts.
+      await started
+      await expect(metadataButton).toBeDisabled()
+      await expect(page.getByTestId('dashboard-user-rankings-user')).toBeDisabled()
+      release()
+
+      const text = await csv
+      expect(text).toContain('governance-alice')
+      expect(text).toContain('extra')
+      await expect(metadataButton).toBeEnabled()
+    })
+  })
+})
