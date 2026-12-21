@@ -287,6 +287,8 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 			SendBackRawRequest:       true, SendBackRawResponse: true, StoreRawRequestResponse: true, IgnoreProviderCost: true,
 			RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly,
 			OpenAIConfig:           &schemas.OpenAIConfig{DisableStore: true},
+			Metadata:               map[string]string{"owner": "team-a"},
+			Tags:                   []string{"prod"},
 			SafeguardsClassifier: &schemas.SafeguardsClassifier{
 				Classifier: schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"},
 				Reviewer:   schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-sonnet-4-5"},

@@ -29959,11 +29959,6 @@ func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
 	}
 }
 
-// TestProcessProvider_NormalizesLabelsBeforeHashing pins that config.json provider labels are
-// normalized before the config hash is computed, so reordering or repeating tags in the file does
-// not register as drift, and that invalid labels skip the provider instead of failing the store
-// write. The authoritative path drops only the invalid label field and keeps the provider and the
-// other, valid field.
 // TestProviderSync_KeepsStoredLabelsWhenFileOmitsThem pins the label rule for config.json sync:
 // a provider entry without metadata or tags keeps the labels already stored (set through the API
 // or UI), on both the hash-reconciled and the authoritative path; explicit empty values clear them.
@@ -30018,6 +30013,11 @@ func TestProviderSync_KeepsStoredLabelsWhenFileOmitsThem(t *testing.T) {
 	assert.Equal(t, []string{"prod"}, providers[schemas.OpenAI].Tags)
 }
 
+// TestProcessProvider_NormalizesLabelsBeforeHashing pins that config.json provider labels are
+// normalized before the config hash is computed, so reordering or repeating tags in the file does
+// not register as drift, and that invalid labels skip the provider instead of failing the store
+// write. The authoritative path drops only the invalid label field and keeps the provider and the
+// other, valid field.
 func TestProcessProvider_NormalizesLabelsBeforeHashing(t *testing.T) {
 	SetLogger(&testLogger{})
 	hashFor := func(tags []string) string {
