@@ -268,6 +268,10 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	if oldRawKey.ConfigHash != "" && mergedKey.Name != oldRawKey.Name && isExplicitConfigHashClear(ctx.PostBody()) {
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot rename a file-backed provider key while accepting config.json; rename the key separately or omit the config_hash clear")
+		return
+	}
 	resolveConfigHashUpdate(ctx.PostBody(), *oldRawKey, &mergedKey)
 
 	baseProvider := provider
@@ -1011,9 +1015,14 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 // stored hash so the next restart accepts the config.json version. Otherwise saving the key
 // acknowledges the file version recorded in the conflict marker, resolving in favor of the stored
 // key values; updates to non-conflicted keys keep their existing ConfigHash.
+func isExplicitConfigHashClear(body []byte) bool {
+	raw := gjson.GetBytes(body, "config_hash")
+	return raw.Exists() && (raw.Type == gjson.Null || raw.String() == "")
+}
+
 func resolveConfigHashUpdate(body []byte, oldRawKey schemas.Key, mergedKey *schemas.Key) {
 	mergedKey.ConfigConflict = false
-	if raw := gjson.GetBytes(body, "config_hash"); raw.Exists() && (raw.Type == gjson.Null || raw.String() == "") {
+	if isExplicitConfigHashClear(body) {
 		mergedKey.ConfigHash = configstore.ConfigAcceptFileHashMarker
 		return
 	}
