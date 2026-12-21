@@ -2,6 +2,7 @@ package entitycutover
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -11,11 +12,7 @@ import (
 // Core is the contributor every build runs: teams and customers become records, a team's customer
 // column becomes its primary link, and keys, budgets and rate limits get owners from the columns that
 // name them today.
-type Core struct {
-	// OwnersOnly collects owner claims without copying records or links, for a later cutover that
-	// settles owners again together with the claims its own contributors add.
-	OwnersOnly bool
-}
+type Core struct{}
 
 // Name names the contributor in reports.
 func (Core) Name() string { return "core" }
@@ -47,7 +44,13 @@ type coreKey struct {
 	ID                                 string
 	TeamID, CustomerID, BusinessUnitID *string
 	RateLimitID                        *string
+	OwnerType, OwnerID                 *string
 	CreatedAt                          time.Time
+}
+
+// owned reports whether the key already names an owner.
+func (k coreKey) owned() bool {
+	return k.OwnerType != nil && *k.OwnerType != "" && k.OwnerID != nil && *k.OwnerID != ""
 }
 
 type coreBudget struct {
@@ -70,7 +73,8 @@ type coreProviderConfig struct {
 	CreatedAt   time.Time
 }
 
-// Plan copies teams and customers and collects the owners of keys, budgets and rate limits.
+// Plan copies teams and customers and collects the owners of keys, budgets and rate limits. A record
+// stored already and a key that has an owner are left as they are.
 func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 	var teams []coreTeam
 	if err := tx.Table("governance_teams").Order("created_at, id").Find(&teams).Error; err != nil {
@@ -83,7 +87,7 @@ func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 	customerIDs := map[string]bool{}
 	for _, cu := range customers {
 		customerIDs[cu.ID] = true
-		if c.OwnersOnly {
+		if plan.Stored(tables.EntityTypeCustomer, cu.ID) {
 			continue
 		}
 		plan.Entities = append(plan.Entities, tables.TableEntity{
@@ -96,14 +100,13 @@ func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 		if t.RateLimitID != nil {
 			rateLimits.Add(*t.RateLimitID, tables.EntityTypeTeam, t.ID, t.CreatedAt)
 		}
-		if c.OwnersOnly {
-			continue
+		if !plan.Stored(tables.EntityTypeTeam, t.ID) {
+			plan.Entities = append(plan.Entities, tables.TableEntity{
+				EntityType: tables.EntityTypeTeam, ID: t.ID, Name: t.Name, SourceID: t.SourceID,
+				Profile: t.Profile, Config: t.Config, Claims: t.Claims, DisableContentLogging: t.DisableContentLogging,
+				CalendarAligned: t.CalendarAligned, ConfigHash: t.ConfigHash, CreatedByUserID: t.CreatedByUserID, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
+			})
 		}
-		plan.Entities = append(plan.Entities, tables.TableEntity{
-			EntityType: tables.EntityTypeTeam, ID: t.ID, Name: t.Name, SourceID: t.SourceID,
-			Profile: t.Profile, Config: t.Config, Claims: t.Claims, DisableContentLogging: t.DisableContentLogging,
-			CalendarAligned: t.CalendarAligned, ConfigHash: t.ConfigHash, CreatedByUserID: t.CreatedByUserID, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
-		})
 		if t.CustomerID != nil && *t.CustomerID != "" {
 			if !customerIDs[*t.CustomerID] {
 				plan.Add(SeverityStop, "missing_customer", "team %s names customer %s, which does not exist", t.ID, *t.CustomerID)
@@ -124,6 +127,7 @@ func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 	}
 	for _, k := range keys {
 		switch {
+		case k.owned():
 		case k.TeamID != nil && *k.TeamID != "":
 			SetKeyOwner(plan, k.ID, tables.EntityTypeTeam, *k.TeamID)
 		case k.CustomerID != nil && *k.CustomerID != "":
@@ -193,11 +197,9 @@ func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 }
 
 // Verify checks every team and customer became one record with the same name, and every team's
-// customer column became its primary link.
+// customer column became its primary link. A team stored before the cutover may have changed since, so
+// it is not compared.
 func (c Core) Verify(ctx context.Context, tx *gorm.DB, plan *Plan) error {
-	if c.OwnersOnly {
-		return nil
-	}
 	var teams []coreTeam
 	if err := tx.Table("governance_teams").Find(&teams).Error; err != nil {
 		return err
@@ -213,6 +215,9 @@ func (c Core) Verify(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 		}
 	}
 	for _, t := range teams {
+		if plan.Stored(tables.EntityTypeTeam, t.ID) {
+			continue
+		}
 		e, ok := byKey[[2]string{tables.EntityTypeTeam, t.ID}]
 		if !ok || e.Name != t.Name {
 			plan.Add(SeverityStop, "team_not_copied", "team %s did not become a record with the same name", t.ID)
@@ -221,26 +226,57 @@ func (c Core) Verify(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 			plan.Add(SeverityStop, "primary_customer_changed", "team %s's customer %s is not its primary link", t.ID, *t.CustomerID)
 		}
 	}
-	var customerCount int64
-	if err := tx.Table("governance_customers").Count(&customerCount).Error; err != nil {
+	var customers []coreCustomer
+	if err := tx.Table("governance_customers").Find(&customers).Error; err != nil {
 		return err
 	}
-	planned := 0
-	for _, e := range plan.Entities {
-		if e.EntityType == tables.EntityTypeCustomer {
-			planned++
+	for _, cu := range customers {
+		if plan.Stored(tables.EntityTypeCustomer, cu.ID) {
+			continue
+		}
+		if e, ok := byKey[[2]string{tables.EntityTypeCustomer, cu.ID}]; !ok || e.Name != cu.Name {
+			plan.Add(SeverityStop, "customer_not_copied", "customer %s did not become a record with the same name", cu.ID)
 		}
 	}
-	if int64(planned) != customerCount {
-		plan.Add(SeverityStop, "customer_count", "%d customers but %d customer records planned", customerCount, planned)
+	return nil
+}
+
+// Apply clears the old rows' rate limit pointers once the limits name their owner. Nothing reads them
+// again, and their foreign key would refuse deleting a copied record's rate limit.
+func (Core) Apply(ctx context.Context, tx *gorm.DB, _ *Plan) error {
+	for _, table := range []string{"governance_teams", "governance_customers"} {
+		if err := ReleaseRateLimits(ctx, tx, table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReleaseRateLimits clears rate_limit_id on every row of a retired table.
+func ReleaseRateLimits(ctx context.Context, tx *gorm.DB, table string) error {
+	if err := tx.WithContext(ctx).Table(table).Where("rate_limit_id IS NOT NULL").UpdateColumn("rate_limit_id", nil).Error; err != nil {
+		return fmt.Errorf("release the rate limits of %s: %w", table, err)
 	}
 	return nil
 }
 
 // AddLink plans a link, keeping one link per child and parent; a repeat that marks it primary makes
-// it primary. A child's first parent of a type is primary unless one is already marked.
+// it primary. A child's first parent of a type is primary unless one is already marked. A link that is
+// stored already is left as it is, and a stored primary parent stays the primary one.
 func AddLink(plan *Plan, childType, childID, parentType, parentID string, primary bool) {
 	hasPrimary := false
+	for _, l := range plan.storedLinks {
+		if l.ChildType != childType || l.ChildID != childID || l.ParentType != parentType {
+			continue
+		}
+		if l.ParentID == parentID {
+			return
+		}
+		hasPrimary = hasPrimary || l.IsPrimary
+	}
+	if hasPrimary {
+		primary = false
+	}
 	for i := range plan.Links {
 		l := &plan.Links[i]
 		if l.ChildType != childType || l.ChildID != childID || l.ParentType != parentType {
@@ -258,7 +294,7 @@ func AddLink(plan *Plan, childType, childID, parentType, parentID string, primar
 	})
 }
 
-// hasPrimaryOther reports whether the child already has a different primary parent of the type.
+// hasPrimaryOther reports whether the plan already gives the child a different primary parent of the type.
 func hasPrimaryOther(plan *Plan, childType, childID, parentType, parentID string) bool {
 	for _, l := range plan.Links {
 		if l.ChildType == childType && l.ChildID == childID && l.ParentType == parentType && l.ParentID != parentID && l.IsPrimary {

@@ -9,6 +9,54 @@ Teams, customers and business units are now records of [entity types](/features/
   The per-kind `/api/governance/teams*`, `/customers*` and `/business-units*` routes, and the legacy `/api/teams*` aliases, have been removed and answer 404. Update API clients, scripts and Terraform before upgrading.
 </Warning>
 
+## Upgrade steps
+
+<Warning>
+  Mixed versions and downgrades are not supported. Stop every v2 server before the first v3 server starts, and never start v2 on an upgraded database.
+</Warning>
+
+1. **Convert config.json** as described [below](#before-you-upgrade-convert-config-json).
+2. **Check what the upgrade opens up** (Enterprise): [tools on keys](#mcp-tools), [business unit keys](#virtual-key-owner) and [data access](#data-access).
+3. **Stop every server.** On Kubernetes, scale to zero first, because a normal rollout runs both versions side by side (use `statefulset/` if your release has one):
+
+   ```bash
+   kubectl scale deployment/bifrost --replicas=0
+   ```
+
+4. **Back up the database**, the log store included if it is separate.
+5. **Start v3** with the converted config.json. The data upgrade runs once, on one server at a time, before config.json is applied. Other servers wait for it.
+
+To go back to v2, stop every v3 server and restore the backup together with your old config.json. Changes made after the backup are lost.
+
+## Before you upgrade: convert config.json
+
+<Warning>
+  Bifrost refuses to start with a config.json that still uses the old organization fields. If yours declares teams, customers, business units, or a team, customer or business unit on a virtual key or budget, convert it with the new version's binary or image **before** you upgrade the running gateway.
+</Warning>
+
+The new version ships a converter as a flag on the gateway binary. It rewrites the file and exits without starting the server; it needs no license, database or network:
+
+```bash
+# Write the converted file next to the old one
+bifrost-http -convert-config ./config.json -out ./config.new.json
+
+# Or print it to stdout
+bifrost-http -convert-config ./config.json > config.new.json
+
+# In the container image (the binary is /app/main)
+docker run --rm -v "$PWD:/data" --entrypoint /app/main maximhq/bifrost \
+  -convert-config /data/config.json -out /data/config.new.json
+```
+
+Review the converted file, then deploy it together with the new version. A file with none of the old fields needs no change.
+
+- Enterprise deployments run the converter from the Enterprise image or binary. The OSS one does not convert `business_units`.
+- Without `-out` the converted file goes to stdout. With `-out` pointing at the input file, the original is kept as `<file>.bak`.
+- `teams`, `customers` and `business_units` become the `team`, `customer` and `business_unit` sections of `governance.entities`. An empty list stays an empty section, so it still says that the type has no records.
+- Records keep their IDs, names, budgets (with their IDs), rate limit, `calendar_aligned`, `disable_content_logging`, `access_profile`, `profile`, `config` and `claims`, so the first start after the upgrade matches the stored records. Each one is rewritten once, since its stored hash changes with the new shape.
+- Fields that were never applied, or that records do not have, are dropped with a note on stderr: a team's `budget_id` and a listed budget's `business_unit_id` (both ignored before), and a team's `business_unit_id` and a business unit's `team_ids` (business units take people, not teams).
+- Keys are written in alphabetical order. Comments are not supported in config.json, so none are lost.
+
 ## Routes
 
 | Old route | New route |
@@ -35,7 +83,12 @@ Teams, customers and business units are now records of [entity types](/features/
 | `GET /api/governance/{teams,customers,business-units}/access-profiles` | `GET /api/governance/entity-access-profiles/{entity_type}` |
 | `/api/teams*`, `/api/users/{id}/teams` (deprecated aliases) | Removed; use the routes above |
 
+If you tried a preview of the entity API: `GET /api/governance/entities/{type}/{id}/why/{user_id}` and the CLI's `why` command are gone. `GET /api/governance/users/{id}/entities` lists every record a user belongs to and how.
+
 Response shapes change with the routes: a record is `{entity_type, id, name, budgets, rate_limit, parents, virtual_key_count, ...}`, lists return `{entities, total_count, limit, offset}`, and the users list returns `entities: [{entity_type, id, name}]` instead of `teams` and `business_units`.
+
+- Add `from_memory=true` to a record list or a single record read to see what the server holds in memory instead of the database.
+- `dry_run` on structure and attachment changes accepts only `true` or `false`; anything else answers 400. Without it the change is only previewed.
 
 ## Virtual key owner
 
@@ -56,31 +109,77 @@ Virtual key create and update take one `owner` object instead of `team_id`, `cus
 
 Budgets and rate limits returned by the API name their owner the same way, with `owner_type` and `owner_id`.
 
+In Enterprise:
+
+- A key assigned to a user shows `owner_type: "user"` and the user's ID in `owner_id`. Assigning a key to a user who does not exist answers 404.
+- SQL reports that join users to virtual keys through the old assignment table must read `owner_type` and `owner_id` on `governance_virtual_keys`. The old table stays but is no longer updated.
+- Someone without a key or access profile of their own is now offered the keys of their business units, and of any custom type that holds people, as well as their teams' keys. Before upgrading, check for business unit keys that were made for servers and that people should not use.
+
 ## Logs
 
 Log rows keep their `team_id`, `customer_id` and `business_unit_id` columns and filters. They also carry `entity_ids` (every record a request is attributed to, as `<entity_type>:<id>`), and every log endpoint accepts a repeatable `entity=<entity_type>:<id>` filter, which also works for custom types.
+
+Logs, log filters, routers and guardrail rules now see every team, customer and business unit above a key, also when a custom type sits between them. For example, with team → department → customer, a request from the team is logged under the customer and matches the customer's rules.
+
+A refused request names each team, customer or other record that refused it by its own type.
+
+### Content logging
+
+Records of custom types that hold people can turn content logging on or off, like teams. Types that hold other records, such as customers, have no such setting, and setting it answers 400.
+
+## Routers
+
+A [router](/features/routers) can be scoped to a record of any type. Records closest to people are tried first, and types at the same level in alphabetical order, so a business unit's routers run before a team's. Nothing changes if you use only teams and customers.
+
+## MCP tools
+
+In Enterprise, a virtual key now gets the tools of Virtual MCPs attached to **any** record above its owner, including records of custom types and every customer it reaches. Each record is its own grant, and only tools are added, never models or providers.
+
+Some keys can therefore gain tools. Review your Virtual MCP attachments before you upgrade. A key governed by an access profile gains nothing this way, and a user's own teams do not add tools to a key the user holds.
 
 ## Identity providers (Enterprise)
 
 `attributeTeamMappings` and `attributeBusinessUnitMappings` are still accepted and converted to `attributeEntityMappings` rules with `entityType` `team` or `business_unit`. New rules should use `attributeEntityMappings`. Mapping collision and reconcile preview payloads name the entity type (`entity_type`, and `entities: {<entity_type>: {...}}`) instead of team- and business-unit-specific fields.
 
+- A mapping rule for a type that does not exist is refused. Turn on business units in the Structure tab before you add rules for them.
+- A business unit membership with no recorded source counts as coming from the identity provider after the upgrade, so the user's next sign-in can remove it. Add it again by hand to keep it.
+
 ## Permissions (Enterprise)
 
 Records answer to a resource per type, `Entities:<entity_type>`. Roles that granted `Teams`, `Customers` or `BusinessUnits` are translated to `Entities:team`, `Entities:customer` and `Entities:business_unit`. Defining types requires `EntityTypes`, and the org chart `OrgUnits`.
 
+- Roles that could view teams, customers or business units can now open the org chart. They still see only the records they may see.
+- `Users:Update` alone no longer changes memberships. Adding a user to a record also needs `Entities:<type>:Create`, and removing one needs `Entities:<type>:Delete`. For example, moving someone between teams needs `Users:Update`, `Entities:team:Create` and `Entities:team:Delete`.
+- A structure change that creates links also needs `Update` on the child type, such as `Entities:team:Update` to place teams under a new type.
+- The rankings tabs need `EntityTypes:View`.
+- Users no longer see the names, or the access profiles inherited from, records whose type their role cannot view.
+
+### Data access
+
+- A role limited to team data also covers custom types that hold people. A role limited to customer data also covers custom types that hold records, including records above a customer.
+- Routers and tool groups scoped to a business unit or a custom record are visible to callers whose data covers that record.
+
+### Org chart
+
+Records without a parent and users in no record appear in **Unassigned** groups. Counts include only what the viewer can open. In the API, the first page of `/api/governance/org-chart/children` returns `unassigned`; list one group with `parent_type=unassigned-group&parent_id=team`. Search results carry a `route`, the nodes to open to reach the result.
+
+### Audit events
+
+Membership and placement events have new names, the same for every type: `business_unit.user_added` is now `entity.member_added`, for example. Update SIEM rules and saved searches from the [full table of old and new names](/enterprise/audit-logs#organization-records-and-projects). Events recorded before the upgrade keep their old names.
+
 ## config.json and Helm
 
 <Warning>
-  This is a breaking change. Bifrost refuses to start with a config.json that still uses the old organization fields, and the error names every field it found and the command that converts the file.
+  This is a breaking change. Bifrost refuses to start with a config.json that still uses the old organization fields, and the error names the fields it found and the command that converts the file. See [Before you upgrade](#before-you-upgrade-convert-config-json).
 </Warning>
 
-config.json declares the organization in two sections, `governance.entity_types` and `governance.entities`, and a virtual key names its owner with `owner`. These are no longer read:
+config.json declares the organization in `governance.entity_types` and `governance.entities`, and a virtual key names its owner with `owner`. `governance.entities` is an object with one section per entity type, keyed by the type's slug. These are no longer read:
 
 | Old | New |
 | --- | --- |
-| `governance.teams[]` | `governance.entities[]` with `"type": "team"` |
-| `governance.customers[]` | `governance.entities[]` with `"type": "customer"` |
-| `governance.business_units[]` (Enterprise) | `governance.entities[]` with `"type": "business_unit"` |
+| `governance.teams[]` | `governance.entities.team[]` |
+| `governance.customers[]` | `governance.entities.customer[]` |
+| `governance.business_units[]` (Enterprise) | `governance.entities.business_unit[]` |
 | A team's `customer_id` | `"parents": [{"type": "customer", "id": "...", "primary": true}]` on the team's record |
 | A customer's or business unit's `budget_id` | `"owner_type"` and `"owner_id"` on that `governance.budgets` entry, or the budget listed inline under the record's `budgets` |
 | `team_id`, `customer_id`, `business_unit_id` (and `owner_type` / `owner_id`) on `governance.virtual_keys[]` | `"owner": {"type": "team", "id": "..."}` |
@@ -100,40 +199,49 @@ config.json declares the organization in two sections, `governance.entity_types`
 // After
 {
   "governance": {
-    "entities": [
-      { "type": "customer", "id": "acme", "name": "Acme" },
-      { "type": "team", "id": "platform", "name": "Platform", "parents": [{ "type": "customer", "id": "acme", "primary": true }], "budgets": [{ "id": "platform-monthly", "max_limit": 100, "reset_duration": "1M" }] }
-    ],
+    "entities": {
+      "customer": [
+        { "id": "acme", "name": "Acme" }
+      ],
+      "team": [
+        { "id": "platform", "name": "Platform", "parents": [{ "type": "customer", "id": "acme", "primary": true }], "budgets": [{ "id": "platform-monthly", "max_limit": 100, "reset_duration": "1M" }] }
+      ]
+    },
     "budgets": [{ "id": "acme-monthly", "max_limit": 1000, "reset_duration": "1M", "owner_type": "customer", "owner_id": "acme" }],
     "virtual_keys": [{ "id": "vk-platform", "name": "platform", "owner": { "type": "team", "id": "platform" } }]
   }
 }
 ```
 
-### Converting an older config.json
-
-Every image ships a converter as a flag on the gateway binary. It rewrites the file and exits without starting the server; it needs no license, database or network:
-
-```bash
-# Write the converted file next to the old one
-bifrost-http -convert-config ./config.json -out ./config.new.json
-
-# Or print it to stdout
-bifrost-http -convert-config ./config.json > config.new.json
-
-# In the container image (the binary is /app/main)
-docker run --rm -v "$PWD:/data" --entrypoint /app/main maximhq/bifrost \
-  -convert-config /data/config.json -out /data/config.new.json
-```
-
-- Without `-out` the converted file goes to stdout. With `-out` pointing at the input file, the original is kept as `<file>.bak`.
-- Records keep their IDs, names, budgets (with their IDs), rate limit, `calendar_aligned`, `disable_content_logging`, `access_profile`, `profile`, `config` and `claims`, so the first start after the upgrade matches the stored records. Each one is rewritten once, since its stored hash changes with the new shape.
-- Fields that were never applied, or that records do not have, are dropped with a note on stderr: a team's `budget_id` and a listed budget's `business_unit_id` (both ignored before), and a team's `business_unit_id` and a business unit's `team_ids` (business units take people, not teams).
-- Keys are written in alphabetical order. Comments are not supported in config.json, so none are lost.
-
 ### Source of truth and pruning
 
-Under `source_of_truth: "config.json"`, records are pruned per type: records of the types the file lists in `entities` or `entity_types` that the file does not declare are deleted. An old file that declared `"teams": []` to delete every team now does it by listing the type: `"entity_types": [{"slug": "team", "name": "Team", "attachment": "users"}]`.
+Under `source_of_truth: "config.json"`, each section of `governance.entities` speaks for its own type:
+
+| In the file | What happens to stored records of that type |
+| --- | --- |
+| `"team": [...]` | Teams the section does not declare are deleted |
+| `"team": []` | Every team is deleted |
+| No `team` section | Teams are left alone |
+
+An old `"teams": []` converts to `"team": []` and means the same. In `split` mode records are never deleted by the file.
+
+In Enterprise, `governance.entity_types` works the same way. When the section is present, a custom type it leaves out is deleted in the background with all its records. Virtual keys those records owned stay, without an owner, and admins get a notification. Built-in types are never deleted this way.
+
+Budgets and rate limits follow one rule for every type: when the file has a `budgets` or `rate_limits` section, a limit it declares neither there nor on a record is deleted, whoever holds it. Business unit limits used to be kept, so add them to the file before upgrading. Without the section, none of that kind are deleted. Limits of access profiles, projects and users are not affected.
+
+An OSS build reads the `team` and `customer` sections. It skips any other section with a warning and leaves that type's stored records and their limits alone.
+
+### Who holds a budget or rate limit
+
+- A model config or provider cannot link a budget or rate limit that a record of any type owns. Before, only team-owned ones were refused.
+- A rate limit belongs to one record. If two records in the file name the same one, the later record takes it.
+- Removing `budgets` from a record keeps its stored budgets, unless the [rule above](#source-of-truth-and-pruning) deletes them. To delete them in either mode, set `"budgets": []`.
+- Removing the owner from an entry in `governance.budgets` does not release the budget; its record keeps it.
+- A budget listed on a record needs an `id`. One without is skipped with a warning.
+
+### Budgets and rate limits held by something else
+
+A record does not take a budget or rate limit that belongs to something the file does not declare, such as a virtual key made in the dashboard. The current owner keeps it, startup goes on, and a warning names the limit, its owner and the record. The record tries again at every start, so give the limit another ID in config.json, or remove it from its owner first. A limit that belongs to nothing goes to the record, and one whose owner is declared in the same file moves to the record that declares it.
 
 ### Helm
 
@@ -146,6 +254,6 @@ The upgrade migrates existing data once, on first start:
 - Every team, customer and business unit becomes a record with the same id and name.
 - Team-to-customer and business-unit-to-customer associations become links; a team's customer becomes its primary link.
 - Team and business unit memberships keep their source (`manual`, synced from the identity provider, and so on).
-- Virtual keys, budgets and rate limits move to the owner pair.
+- Virtual keys, budgets and rate limits move to the owner pair. A limit that already has an owner keeps it.
 
 The old tables are kept for the migration only; nothing reads or writes them afterwards. The `business_unit` type is registered only when the deployment uses business units; deployments without any do not see it. Built-in types can be deleted from the Structure tab of the org chart once nothing depends on them.

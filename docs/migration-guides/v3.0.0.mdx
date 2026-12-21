@@ -9,6 +9,25 @@ v3.0.0 replaces routing rules and the Complexity Router with [routers](/features
 **Running Bifrost Enterprise?** Each breaking change below ends with what it means for Enterprise features.
 </Note>
 
+<Warning>
+v3.0.0 does not support rolling upgrades or mixed versions. Stop every v2 server and back up the database before the first v3.0.0 server starts. Once upgraded, a database cannot be used by v2 again: to go back, [restore the backup](#rolling-back-to-v29x).
+</Warning>
+
+## Before You Upgrade: Convert config.json
+
+v3.0.0 also makes teams, customers and business units records of [entity types](/migration-guides/entity-types), declared in `governance.entities` with one section per type. It refuses to start with a `config.json` that still declares `teams`, `customers` or `business_units`, or names a virtual key's or budget's owner with `team_id`, `customer_id` or `business_unit_id`. Convert the file first, with the v3.0.0 image or binary:
+
+```bash
+# Image
+docker run --rm -v "$PWD:/data" --entrypoint /app/main maximhq/bifrost:v3.0.0 \
+  -convert-config /data/config.json -out /data/config.new.json
+
+# Binary
+bifrost-http -convert-config ./config.json -out ./config.new.json
+```
+
+Enterprise deployments use the Enterprise image or binary, which also converts `business_units`. The command only rewrites the file: it does not start the server or touch a database. Review `config.new.json`, use it in the steps below, and deploy it together with v3.0.0. See [Migrating to entity types](/migration-guides/entity-types) for every changed route and field, and for the changes to roles, virtual keys, MCP tools and audit events.
+
 ---
 
 ## Breaking Change 1: Routing Rules and the Complexity Router Are Now Routers
@@ -45,7 +64,7 @@ The first time v3.0.0 starts, it turns every routing rule in the config store in
 
 - A rule that converts to one router normally keeps its ID, name, scope, condition, and targets. The migration preserves evaluation order and keeps the priority when available. Existing routers in the same scope follow the converted rules and keep their order.
 - A rule that reads `complexity_tier` becomes a classifier router set to **Try the next router**, so a request on another tier goes on to the next router, as it went on to the next rule. Neighbouring tier rules can share one classifier router, and a rule with a more involved tier condition can become up to four routers chained as one.
-- The routing rule rows stay in the store, unused, for a [rollback](#rolling-back-to-v29x). Routers made from rules carry a **Migrated** tag.
+- The routing rule rows stay in the store, unused. Routers made from rules carry a **Migrated** tag.
 
 ### Migrate a config.json
 
@@ -111,7 +130,7 @@ The router API answers `400` for `tier_boundaries`. See [Routers](/features/rout
 
 ### Rolling back to v2.9.x
 
-Restore the config store backup and your original `config.json` or values file, then start v2.9.x. Without a backup, delete the routers marked **Migrated** first: the rule rows are still in the store, and v2.9.x would run the classifier routers made from rules alongside the rules themselves.
+Stop every v3.0.0 server, restore the database backup and your original `config.json` or values file, then start v2.9.x. Changes made after the backup are lost. Starting v2.9.x on the upgraded database is not supported.
 
 ### Enterprise
 
@@ -139,8 +158,12 @@ Incidents last updated more than 90 days ago are not copied. Nothing is deleted 
 ## Migration Checklist
 
 <Steps>
-<Step title="Back up the config store before the first v3.0.0 start">
-For SQLite, stop all processes using the config store before copying `config.db` and any `-wal` and `-shm` files. For PostgreSQL, take a `pg_dump`. Keep the backup for rollback.
+<Step title="Convert config.json">
+Run [`-convert-config`](#before-you-upgrade-convert-config-json) on a file that declares teams, customers or business units, before you upgrade.
+</Step>
+
+<Step title="Stop every server and back up the database">
+Stop every v2 server; on Kubernetes, scale to zero replicas instead of rolling out. For SQLite, copy `config.db` and any `-wal` and `-shm` files. For PostgreSQL, take a `pg_dump`. Keep the backup: it is the only way back to v2.
 </Step>
 
 <Step title="Rewrite config.json and Helm values that declare routing rules">
@@ -149,6 +172,14 @@ Run the [migration CLI](#migrate-a-configjson) and deploy the file it writes.
 
 <Step title="Move API clients to /api/routing/model-routers">
 Replace the removed endpoints using the [endpoint table](#update-api-clients), and stop sending `tier_boundaries`.
+</Step>
+
+<Step title="Move API clients to the entity routes">
+Replace the team, customer and business unit routes, and the owner fields on virtual keys, using the [route table](/migration-guides/entity-types#routes).
+</Step>
+
+<Step title="Review access (Enterprise)">
+Check [tools on virtual keys](/migration-guides/entity-types#mcp-tools), [business unit keys](/migration-guides/entity-types#virtual-key-owner) and [custom roles](/migration-guides/entity-types#permissions-enterprise), and update SIEM rules to the [new audit event names](/enterprise/audit-logs#organization-records-and-projects).
 </Step>
 
 <Step title="Update dashboards and alerts">

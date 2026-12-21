@@ -70,6 +70,34 @@ type Plan struct {
 	Findings []Finding
 	// Data lets contributors hand state from planning to checking.
 	Data map[string]any
+	// storedEntities and storedLinks are what the entity tables held before planning, so a cutover that
+	// runs after another plans only what is missing.
+	storedEntities map[recordKey]bool
+	storedLinks    []tables.TableEntityLink
+	// plannedEntities indexes the first indexed records of Entities.
+	plannedEntities map[recordKey]bool
+	indexed         int
+}
+
+// recordKey names a record by its type and id.
+type recordKey struct{ entityType, id string }
+
+// HasRecord reports whether the record is stored already, or planned.
+func (p *Plan) HasRecord(entityType, id string) bool {
+	// Contributors append to Entities directly, so the index catches up here.
+	if p.plannedEntities == nil {
+		p.plannedEntities = map[recordKey]bool{}
+	}
+	for ; p.indexed < len(p.Entities); p.indexed++ {
+		e := &p.Entities[p.indexed]
+		p.plannedEntities[recordKey{e.EntityType, e.ID}] = true
+	}
+	return p.storedEntities[recordKey{entityType, id}] || p.plannedEntities[recordKey{entityType, id}]
+}
+
+// Stored reports whether the record was stored before this cutover.
+func (p *Plan) Stored(entityType, id string) bool {
+	return p.storedEntities[recordKey{entityType, id}]
 }
 
 // Add records a finding.
@@ -157,63 +185,80 @@ func Run(ctx context.Context, db *gorm.DB, logger schemas.Logger, contributors .
 }
 
 // RunAs is Run recorded under its own migration id, for a deployment that copies the parts of the
-// organization it owns after the core cutover has run.
+// organization it owns after the core cutover has run. It holds the cluster's migration lock, so of
+// several servers starting together one copies and the others find it done.
 func RunAs(ctx context.Context, db *gorm.DB, logger schemas.Logger, migrationID string, contributors ...Contributor) (*Report, error) {
 	if done, err := doneAs(ctx, db, migrationID); err != nil || done {
 		return &Report{Applied: done}, err
 	}
 	var report *Report
-	err := configstore.RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
-		ID: migrationID,
-		Migrate: func(tx *gorm.DB) error {
-			plan, err := buildAndVerify(ctx, tx, contributors)
-			if err != nil {
+	err := configstore.WithMigrationLock(ctx, db, logger, func() error {
+		if done, err := doneAs(ctx, db, migrationID); err != nil || done {
+			report = &Report{Applied: done}
+			return err
+		}
+		return configstore.RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+			ID: migrationID,
+			Migrate: func(tx *gorm.DB) error {
+				var err error
+				report, err = migrate(ctx, tx, logger, contributors)
 				return err
-			}
-			report = reportOf(plan, false)
-			if plan.Stops() {
-				for _, f := range plan.Findings {
-					logger.Error("[entity cutover] %s %s: %s", f.Severity, f.Code, f.Message)
-				}
-				return ErrStopped
-			}
-			if err := apply(ctx, tx, plan); err != nil {
-				return err
-			}
-			for _, c := range contributors {
-				if a, ok := c.(Applier); ok {
-					if err := a.Apply(ctx, tx, plan); err != nil {
-						return fmt.Errorf("%s: apply: %w", c.Name(), err)
-					}
-				}
-			}
-			report = reportOf(plan, true)
-			for _, f := range plan.Findings {
-				logger.Warn("[entity cutover] %s %s: %s", f.Severity, f.Code, f.Message)
-			}
-			return nil
-		},
-		Rollback: func(tx *gorm.DB) error { return nil },
+			},
+			Rollback: func(tx *gorm.DB) error { return nil },
+		})
 	})
-	if err != nil {
-		return report, err
+	// Without a lock to wait on, another process may apply the migration after the check above.
+	if err == nil && report == nil {
+		report = &Report{Applied: true}
 	}
-	return report, nil
+	return report, err
+}
+
+// migrate builds, checks and applies the plan inside the migration's transaction.
+func migrate(ctx context.Context, tx *gorm.DB, logger schemas.Logger, contributors []Contributor) (*Report, error) {
+	plan, err := buildAndVerify(ctx, tx, contributors)
+	if err != nil {
+		return nil, err
+	}
+	if plan.Stops() {
+		for _, f := range plan.Findings {
+			logger.Error("[entity cutover] %s %s: %s", f.Severity, f.Code, f.Message)
+		}
+		return reportOf(plan, false), ErrStopped
+	}
+	if err := apply(ctx, tx, plan); err != nil {
+		return reportOf(plan, false), err
+	}
+	for _, c := range contributors {
+		if a, ok := c.(Applier); ok {
+			if err := a.Apply(ctx, tx, plan); err != nil {
+				return reportOf(plan, false), fmt.Errorf("%s: apply: %w", c.Name(), err)
+			}
+		}
+	}
+	for _, f := range plan.Findings {
+		logger.Warn("[entity cutover] %s %s: %s", f.Severity, f.Code, f.Message)
+	}
+	return reportOf(plan, true), nil
 }
 
 // buildAndVerify runs every contributor's planning, then every contributor's check.
 func buildAndVerify(ctx context.Context, tx *gorm.DB, contributors []Contributor) (*Plan, error) {
-	plan := &Plan{Data: map[string]any{}}
+	plan := &Plan{Data: map[string]any{}, storedEntities: map[recordKey]bool{}}
+	if err := loadStored(tx, plan); err != nil {
+		return nil, err
+	}
 	for _, c := range contributors {
 		if err := c.Plan(ctx, tx, plan); err != nil {
 			return nil, fmt.Errorf("%s: plan: %w", c.Name(), err)
 		}
 	}
-	AssignClaims(plan)
-	assignKeyOwners(plan)
-	if err := checkPlanShape(tx, plan); err != nil {
+	if err := dropOwnedClaims(tx, plan); err != nil {
 		return nil, err
 	}
+	AssignClaims(plan)
+	assignKeyOwners(plan)
+	checkPlanShape(plan)
 	for _, c := range contributors {
 		if err := c.Verify(ctx, tx, plan); err != nil {
 			return nil, fmt.Errorf("%s: verify: %w", c.Name(), err)
@@ -222,22 +267,57 @@ func buildAndVerify(ctx context.Context, tx *gorm.DB, contributors []Contributor
 	return plan, nil
 }
 
-// checkPlanShape stops on records that would collide inside one type, and on links to records the
-// plan does not create.
-func checkPlanShape(tx *gorm.DB, plan *Plan) error {
-	type key struct{ t, v string }
-	ids, names, sources := map[key]bool{}, map[key]bool{}, map[key]bool{}
-	// Records an earlier cutover already copied are valid link ends.
-	existing := map[key]bool{}
-	var rows []struct{ EntityType, ID string }
+// loadStored reads the records and links the entity tables already hold.
+func loadStored(tx *gorm.DB, plan *Plan) error {
 	if tx.Migrator().HasTable(&tables.TableEntity{}) {
+		var rows []struct{ EntityType, ID string }
 		if err := tx.Table("governance_entities").Select("entity_type, id").Find(&rows).Error; err != nil {
-			return err
+			return fmt.Errorf("read stored records: %w", err)
+		}
+		for _, r := range rows {
+			plan.storedEntities[recordKey{r.EntityType, r.ID}] = true
 		}
 	}
-	for _, r := range rows {
-		existing[key{r.EntityType, r.ID}] = true
+	if tx.Migrator().HasTable(&tables.TableEntityLink{}) {
+		if err := tx.Find(&plan.storedLinks).Error; err != nil {
+			return fmt.Errorf("read stored links: %w", err)
+		}
 	}
+	return nil
+}
+
+// dropOwnedClaims leaves a budget or rate limit that has an owner with it: whatever an earlier cutover
+// or a later write settled stands. A claim by another owner is reported.
+func dropOwnedClaims(tx *gorm.DB, plan *Plan) error {
+	for key, value := range plan.Data {
+		table, isClaims := strings.CutPrefix(key, "claims:")
+		claims, _ := value.(Claims)
+		if !isClaims || len(claims) == 0 {
+			continue
+		}
+		var rows []struct{ ID, OwnerType, OwnerID string }
+		if err := tx.Table(table).Select("id, owner_type, owner_id").
+			Where("owner_type IS NOT NULL AND owner_type <> '' AND owner_id IS NOT NULL AND owner_id <> ''").Find(&rows).Error; err != nil {
+			return fmt.Errorf("read the owners of %s: %w", table, err)
+		}
+		for _, r := range rows {
+			for _, c := range claims[r.ID] {
+				if c.OwnerType != r.OwnerType || c.OwnerID != r.OwnerID {
+					plan.Add(SeverityApplied, "owner_kept_"+table, "%s %s belongs to %s %s, which keeps it; %s %s held it too",
+						table, r.ID, r.OwnerType, r.OwnerID, c.OwnerType, c.OwnerID)
+				}
+			}
+			delete(claims, r.ID)
+		}
+	}
+	return nil
+}
+
+// checkPlanShape stops on records that would collide inside one type, and on links to records that
+// neither exist nor are planned.
+func checkPlanShape(plan *Plan) {
+	type key = recordKey
+	ids, names, sources := map[key]bool{}, map[key]bool{}, map[key]bool{}
 	for _, e := range plan.Entities {
 		if ids[key{e.EntityType, e.ID}] {
 			plan.Add(SeverityStop, "duplicate_id", "two %s records have id %q", e.EntityType, e.ID)
@@ -247,27 +327,31 @@ func checkPlanShape(tx *gorm.DB, plan *Plan) error {
 			plan.Add(SeverityStop, "duplicate_name", "two %s records are named %q", e.EntityType, e.Name)
 		}
 		names[key{e.EntityType, e.Name}] = true
-		if e.SourceID != nil && strings.TrimSpace(*e.SourceID) != "" {
-			if sources[key{e.EntityType, *e.SourceID}] {
-				plan.Add(SeverityStop, "duplicate_source_id", "two %s records have source id %q", e.EntityType, *e.SourceID)
+		// Compared as they are written, trimmed.
+		if source := trimmedOrNil(e.SourceID); source != nil {
+			if sources[key{e.EntityType, *source}] {
+				plan.Add(SeverityStop, "duplicate_source_id", "two %s records have source id %q", e.EntityType, *source)
 			}
-			sources[key{e.EntityType, *e.SourceID}] = true
+			sources[key{e.EntityType, *source}] = true
 		}
 	}
 	for _, l := range plan.Links {
-		known := func(k key) bool { return ids[k] || existing[k] }
+		known := func(k key) bool { return ids[k] || plan.storedEntities[k] }
 		if !known(key{l.ChildType, l.ChildID}) || !known(key{l.ParentType, l.ParentID}) {
 			plan.Add(SeverityStop, "dangling_link", "%s %s is linked to %s %s, which does not exist", l.ChildType, l.ChildID, l.ParentType, l.ParentID)
 		}
 	}
-	return nil
 }
 
 // apply writes the plan: records, then links, then owners.
 func apply(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 	tx = tx.WithContext(ctx)
 	if len(plan.Entities) > 0 {
-		if err := tx.CreateInBatches(plan.Entities, 500).Error; err != nil {
+		for i := range plan.Entities {
+			plan.Entities[i].SourceID = trimmedOrNil(plan.Entities[i].SourceID)
+		}
+		// Written without hooks, which would rebuild the JSON fields from parsed maps the plan does not fill.
+		if err := tx.Session(&gorm.Session{SkipHooks: true}).CreateInBatches(plan.Entities, 500).Error; err != nil {
 			return fmt.Errorf("copy entity records: %w", err)
 		}
 	}
@@ -283,6 +367,18 @@ func apply(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 		}
 	}
 	return nil
+}
+
+// trimmedOrNil trims a source id as a record's save does, and returns nil for a blank one.
+func trimmedOrNil(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*s)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 // reportOf summarizes a plan.

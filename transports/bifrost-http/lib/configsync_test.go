@@ -36,7 +36,10 @@ func squadTypeConfig() configstore.EntityTypeConfig {
 
 // onConfigStoreReady runs fn with the store the next boots open, before config.json's governance is written.
 func onConfigStoreReady(fn func(ctx context.Context, store configstore.ConfigStore)) {
-	RegisterConfigStoreReadyHook(fn)
+	RegisterConfigStoreReadyHook(func(ctx context.Context, config *Config) error {
+		fn(ctx, config.ConfigStore)
+		return nil
+	})
 }
 
 // syncedConfig is a loaded config with the governance section the sync left for the rest of the boot,

@@ -14609,9 +14609,10 @@ func TestConfigStoreReadyHook_RunsBeforeGovernanceIsWritten(t *testing.T) {
 
 	calls := 0
 	teamsAtHook := int64(-1)
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(ctx context.Context, config *Config) error {
 		calls++
-		require.NoError(t, store.DB().Model(&tables.TableEntity{}).Where("entity_type = ?", tables.EntityTypeTeam).Count(&teamsAtHook).Error)
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableEntity{}).Where("entity_type = ?", tables.EntityTypeTeam).Count(&teamsAtHook).Error)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 
@@ -14640,8 +14641,9 @@ func TestSQLite_Team_MigratedToProfile_SplitDoesNotRecreateItsBudget(t *testing.
 	require.NoError(t, config1.ConfigStore.DB().Where("id = ?", "team-1-budget").Delete(&tables.TableBudget{}).Error)
 	config1.Close(ctx)
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14836,8 +14838,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_SplitCreatesItBare(t *testing.
 	tempDir := createTempDir(t)
 	createConfigFile(t, tempDir, governedKeyConfig(tempDir))
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14866,8 +14869,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_ConfigJSONAppliesItsLimits(t *
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
 	createConfigFile(t, tempDir, configData)
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -15011,8 +15015,9 @@ func TestSQLite_VirtualKey_RateLimitSharedWithAnotherKey(t *testing.T) {
 			})
 			createConfigFile(t, tempDir, configData)
 			if governed {
-				RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+				RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 					governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 				defer governance.RegisterLegacyLimitGuard(nil)
@@ -15058,8 +15063,9 @@ func TestSQLite_VirtualKey_ProviderConfigBudgetByID(t *testing.T) {
 				tables.TableBudget{ID: "pc-budget", MaxLimit: 2, ResetDuration: "1d", ProviderConfigID: schemas.Ptr(uint(4242))})
 			createConfigFile(t, tempDir, configData)
 			if governed {
-				RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+				RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 					governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 				defer governance.RegisterLegacyLimitGuard(nil)
@@ -15299,8 +15305,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_UnresolvedNewKeySkipsItsBudget
 	patched := strings.Replace(string(raw), `"sk-bf-governed-key-1"`, `"env.BIFROST_TEST_UNSET_GOVERNED_KEY_VALUE"`, 1)
 	require.NotEqual(t, string(raw), patched)
 	require.NoError(t, os.WriteFile(configPath, []byte(patched), 0644))
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -17513,7 +17520,8 @@ func governedOwnerLinkChangedAfterTheSnapshot(t *testing.T, linked *string) {
 	// The sync's snapshot (its first read of model configs inside the transaction comes after the rate limits) still sees
 	// the old link; the relink commits right after it, before anything locks t1.
 	var once sync.Once
-	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		store := config.ConfigStore
 		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:relink_after_snapshot", func(tx *gorm.DB) {
 			if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx || tx.Statement.Table != "governance_model_configs" {
 				return
@@ -17522,6 +17530,7 @@ func governedOwnerLinkChangedAfterTheSnapshot(t *testing.T, linked *string) {
 				require.NoError(t, relinkTeamRateLimit(store.DB(), "t1", from, "r2"))
 			})
 		}))
+		return nil
 	})
 	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
 
@@ -17561,7 +17570,8 @@ func TestPostgres_CustomerDeletedWhileTheSyncLocksItsAlignedOwners(t *testing.T)
 
 	deleted := make(chan error, 1)
 	var once sync.Once
-	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		store := config.ConfigStore
 		// The first owner lock of the sync is held when the delete starts, and it gets time to take its own first lock.
 		locked := func(tx *gorm.DB) {
 			sql := tx.Statement.SQL.String()
@@ -17575,6 +17585,7 @@ func TestPostgres_CustomerDeletedWhileTheSyncLocksItsAlignedOwners(t *testing.T)
 		}
 		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:delete_customer", locked))
 		require.NoError(t, store.DB().Callback().Row().After("gorm:row").Register("test:delete_customer", locked))
+		return nil
 	})
 	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
 
@@ -17613,7 +17624,10 @@ func TestPostgres_PeriodChangedBeforeTheLockIsTheOneAWindowIsMovedOn(t *testing.
 
 	// The guard is asked about the edited team once the team is locked and before any limit is.
 	var writer *gorm.DB
-	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) { writer = store.DB() })
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		writer = config.ConfigStore.DB()
+		return nil
+	})
 	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
 	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, _, _ string) (string, error) {
 		return "", writer.Model(&tables.TableRateLimit{}).Where("id = ?", "r1").UpdateColumn("token_reset_duration", "1Y").Error

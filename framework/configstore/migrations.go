@@ -124,6 +124,18 @@ func (l *migrationLock) release(ctx context.Context) {
 	l.conn.Close()
 }
 
+// WithMigrationLock runs fn while holding the lock that serializes migrations across servers sharing
+// a Postgres database; elsewhere it only runs fn. fn must check again whether its work is still pending,
+// since another server may have done it during the wait, and must not run migrations that take the lock.
+func WithMigrationLock(ctx context.Context, db *gorm.DB, logger schemas.Logger, fn func() error) error {
+	lock, err := acquireMigrationLock(ctx, db, logger)
+	if err != nil {
+		return err
+	}
+	defer lock.release(context.WithoutCancel(ctx))
+	return fn()
+}
+
 // RunSingleMigration applies a single gormigrate migration on the given
 // *gorm.DB. Mirrors (*RDBConfigStore).RunMigration but takes the *gorm.DB
 // directly, so downstream consumers (bifrost-enterprise, plugins) can run

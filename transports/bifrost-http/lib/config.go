@@ -1718,7 +1718,6 @@ func initStores(ctx context.Context, config *Config, configData *ConfigData, con
 			return err
 		}
 	}
-	runConfigStoreReadyHook(ctx, config.ConfigStore)
 
 	// Clear restart required flag on server startup
 	if config.ConfigStore != nil {
@@ -1802,6 +1801,10 @@ func initStores(ctx context.Context, config *Config, configData *ConfigData, con
 	}
 
 	attachWarpHistoryLock(config)
+
+	if err := runConfigStoreReadyHook(ctx, config); err != nil {
+		return err
+	}
 
 	// Initialize vector store (only if explicitly configured)
 	if configData.VectorStoreConfig != nil && configData.VectorStoreConfig.Enabled {
@@ -5554,19 +5557,18 @@ func RegisterGovernanceLimitPruneGuard(fn GovernanceLimitPruneGuard) {
 	governanceLimitPruneGuardMu.Unlock()
 }
 
-// ConfigStoreReadyHook runs once LoadConfig has opened the config store, before anything from
-// config.json is written to it. Enterprise registers one to install the governance plugin's legacy
-// limit guard against this store, so the governance reconcile below can already tell which records
-// an access profile governs; the enterprise store wrapper does not exist yet at this point.
-// Nil in OSS.
-type ConfigStoreReadyHook func(ctx context.Context, store configstore.ConfigStore)
+// ConfigStoreReadyHook runs once LoadConfig has opened its config and logs stores and applied its own
+// upgrades, before config.json's governance is written. A build that keeps tables of its own upgrades them
+// here, so the config.json sync finds every record, owner and guard in place. An error stops startup. It
+// is not called without a config store.
+type ConfigStoreReadyHook func(ctx context.Context, config *Config) error
 
 var (
 	configStoreReadyHookMu sync.RWMutex
 	configStoreReadyHook   ConfigStoreReadyHook
 )
 
-// RegisterConfigStoreReadyHook installs the hook LoadConfig calls once its config store is open.
+// RegisterConfigStoreReadyHook installs the hook LoadConfig calls once its stores are open.
 // Must be called before LoadConfig. Passing nil clears it.
 func RegisterConfigStoreReadyHook(fn ConfigStoreReadyHook) {
 	configStoreReadyHookMu.Lock()
@@ -5574,15 +5576,15 @@ func RegisterConfigStoreReadyHook(fn ConfigStoreReadyHook) {
 	configStoreReadyHookMu.Unlock()
 }
 
-// runConfigStoreReadyHook calls the registered hook with the store LoadConfig just opened.
-func runConfigStoreReadyHook(ctx context.Context, store configstore.ConfigStore) {
+// runConfigStoreReadyHook calls the registered hook with the config whose stores LoadConfig just opened.
+func runConfigStoreReadyHook(ctx context.Context, config *Config) error {
 	configStoreReadyHookMu.RLock()
 	hook := configStoreReadyHook
 	configStoreReadyHookMu.RUnlock()
-	if hook == nil || store == nil {
-		return
+	if hook == nil || config.ConfigStore == nil {
+		return nil
 	}
-	hook(ctx, store)
+	return hook(ctx, config)
 }
 
 // droppedVirtualKeys lists the stored virtual keys config.json drops: prune candidates other than those
