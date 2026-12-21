@@ -1446,6 +1446,14 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	if err != nil {
 		return err
 	}
+	if key.Name != existingKey.Name {
+		if existingKey.ConfigHash == ConfigAcceptFileHashMarker {
+			return ErrProviderKeyConfigAcceptancePending
+		}
+		if existingKey.ConfigHash != "" && key.ConfigHash == ConfigAcceptFileHashMarker {
+			return ErrProviderKeyRenameConfigClear
+		}
+	}
 
 	dbKey, err := tableKeyFromSchemaKey(tables.TableProvider{
 		ID:   existingKey.ProviderID,

@@ -271,11 +271,11 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	}
 	if mergedKey.Name != oldRawKey.Name {
 		if oldRawKey.ConfigHash == configstore.ConfigAcceptFileHashMarker {
-			SendError(ctx, fasthttp.StatusBadRequest, "Cannot rename a provider key while config.json acceptance is pending; restart to apply config.json before renaming the key")
+			SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyConfigAcceptancePending.Error())
 			return
 		}
 		if oldRawKey.ConfigHash != "" && isExplicitConfigHashClear(ctx.PostBody()) {
-			SendError(ctx, fasthttp.StatusBadRequest, "Cannot rename a file-backed provider key while accepting config.json; rename the key separately or omit the config_hash clear")
+			SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyRenameConfigClear.Error())
 			return
 		}
 	}
@@ -342,6 +342,14 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		}
 		if errors.Is(err, lib.ErrAlreadyExists) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
+			return
+		}
+		if errors.Is(err, configstore.ErrProviderKeyConfigAcceptancePending) || errors.Is(err, configstore.ErrProviderKeyRenameConfigClear) {
+			if errors.Is(err, configstore.ErrProviderKeyConfigAcceptancePending) {
+				SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyConfigAcceptancePending.Error())
+			} else {
+				SendError(ctx, fasthttp.StatusBadRequest, configstore.ErrProviderKeyRenameConfigClear.Error())
+			}
 			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", err))

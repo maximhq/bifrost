@@ -1198,6 +1198,46 @@ func TestProviderKeyReadsReturnCreationOrder(t *testing.T) {
 	assert.Equal(t, want, ids(keys))
 }
 
+func TestUpdateProviderKey_RejectsRenameWhileConfigAcceptancePendingOrClearing(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": {}}, nil))
+
+	key := schemas.Key{
+		ID:         "key-1",
+		Name:       "old-name",
+		Value:      *schemas.NewSecretVar("sk-test"),
+		Weight:     1,
+		ConfigHash: ConfigAcceptFileHashMarker,
+	}
+	require.NoError(t, store.CreateProviderKey(ctx, "openai", key))
+
+	renamed := key
+	renamed.Name = "new-name"
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, renamed), ErrProviderKeyConfigAcceptancePending)
+	stored := storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "old-name", stored.Name)
+	require.Equal(t, ConfigAcceptFileHashMarker, stored.ConfigHash)
+
+	// Consume the marker with a same-name update, then verify a rename with a new clear marker
+	// is rejected and an ordinary rename preserves the baseline.
+	key.ConfigHash = "baseline-hash"
+	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, key))
+	renamed = key
+	renamed.Name = "new-name"
+	renamed.ConfigHash = ConfigAcceptFileHashMarker
+	require.ErrorIs(t, store.UpdateProviderKey(ctx, "openai", key.ID, renamed), ErrProviderKeyRenameConfigClear)
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "old-name", stored.Name)
+	require.Equal(t, "baseline-hash", stored.ConfigHash)
+
+	renamed.ConfigHash = ""
+	require.NoError(t, store.UpdateProviderKey(ctx, "openai", key.ID, renamed))
+	stored = storedProviderKey(t, store, "openai", key.ID)
+	require.Equal(t, "new-name", stored.Name)
+	require.Equal(t, "baseline-hash", stored.ConfigHash)
+}
+
 func TestProviderKeyCRUD_ProviderMustExist(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()

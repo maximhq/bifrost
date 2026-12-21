@@ -62,3 +62,12 @@ func (e *ErrUnresolvedKeys) Error() string {
 
 // ErrOAuthConfigChanged is returned when an oauth config was rebound by another caller first.
 var ErrOAuthConfigChanged = errors.New("oauth config was changed concurrently")
+
+// ErrProviderKeyConfigAcceptancePending is returned when an update tries to rename a key
+// while its stored row still carries the accept-file marker. The marker must be consumed by
+// a restart before the row's name changes, or reconciliation can no longer match it.
+var ErrProviderKeyConfigAcceptancePending = errors.New("cannot rename a provider key while config.json acceptance is pending; restart to apply config.json before renaming the key")
+
+// ErrProviderKeyRenameConfigClear is returned when an update tries to rename a file-backed key
+// while setting the accept-file marker in the same write.
+var ErrProviderKeyRenameConfigClear = errors.New("cannot rename a file-backed provider key while accepting config.json; rename the key separately or omit the config_hash clear")
