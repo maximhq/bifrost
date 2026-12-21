@@ -442,6 +442,8 @@ jobs:
             proxy.golang.org:443
             registry.npmjs.org:443
             release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
             router.huggingface.co:443
             storage.googleapis.com:443
             sum.golang.org:443
@@ -492,6 +494,15 @@ jobs:
 
       - name: Start Weaviate
         run: ./.github/workflows/scripts/start-weaviate.sh
+
+      # Per-request timings the harness shards are sized from. A miss falls back to the
+      # committed tests/e2e/api/collections/harness-timings.json.
+      - name: Restore provider harness timings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/harness-timings.json
+          key: harness-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: harness-timings-
 
       - name: Run core tests
         env:
@@ -560,6 +571,15 @@ jobs:
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
         run: ./.github/workflows/scripts/test-core.sh
+
+      # Saved even when the harness failed. The timings are still measured, and the next
+      # run merges onto them.
+      - name: Save provider harness timings
+        if: ${{ !cancelled() && hashFiles('tmp/harness-timings.json') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/harness-timings.json
+          key: harness-timings-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload provider harness reports
         if: ${{ !cancelled() }}
@@ -1147,7 +1167,6 @@ jobs:
       - name: Mark as approved
         id: approve
         run: echo "approved=true" >> $GITHUB_OUTPUT
-
 
   # Memory-regression gate.
   #
@@ -3684,7 +3703,13 @@ jobs:
 
   # Finalize: changelog, tagging, GitHub release, R2 latest copy
   bifrost-http-release:
-    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep]
+    needs:
+      [
+        build-binaries-x86,
+        build-binaries-arm64,
+        detect-changes,
+        bifrost-http-prep,
+      ]
     if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:
@@ -4305,7 +4330,13 @@ jobs:
 
   # Docker UBI9 manifest — merges amd64 + arm64 into a single multi-arch tag
   docker-manifest-ubi9:
-    needs: [check-skip, detect-changes, docker-build-ubi9-amd64, docker-build-ubi9-arm64]
+    needs:
+      [
+        check-skip,
+        detect-changes,
+        docker-build-ubi9-amd64,
+        docker-build-ubi9-arm64,
+      ]
     if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.check-skip.outputs.tests-only != 'true' && needs.docker-build-ubi9-amd64.result == 'success' && needs.docker-build-ubi9-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:

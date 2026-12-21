@@ -160,6 +160,8 @@ jobs:
             registry.npmjs.org:443
             release-assets.githubusercontent.com:443
             releases.astral.sh:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
             router.huggingface.co:443
             storage.googleapis.com:443
             sum.golang.org:443
@@ -236,8 +238,25 @@ jobs:
         with:
           version: "575.0.1"
 
+      # Per-request timings the harness shards are sized from. A miss falls back to the
+      # committed tests/e2e/api/collections/harness-timings.json.
+      - name: Restore provider harness timings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/harness-timings.json
+          key: harness-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: harness-timings-
+
       - name: test-core
         run: ./.github/workflows/scripts/test-core.sh
+
+      # Saved even when test-core failed, the timings are still measured.
+      - name: Save provider harness timings
+        if: ${{ !cancelled() && hashFiles('tmp/harness-timings.json') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/harness-timings.json
+          key: harness-timings-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: test-cli-harness
         run: ./.github/workflows/scripts/test-cli-harness.sh
