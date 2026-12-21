@@ -244,7 +244,8 @@ func writeGovernanceConfig(t *testing.T, dir, governance string) {
 // naming the fields and the converter, before anything is written.
 func TestLoadConfigRefusesTheRetiredOrganization(t *testing.T) {
 	initTestLogger()
-	dir := createTempDir(t)
+	// Not createTempDir, which puts a database in the directory.
+	dir := t.TempDir()
 	writeGovernanceConfig(t, dir, retiredOrganizationJSON)
 	_, err := LoadConfig(context.Background(), dir)
 	require.Error(t, err)

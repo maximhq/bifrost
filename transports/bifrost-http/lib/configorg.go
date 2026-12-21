@@ -327,42 +327,40 @@ func entityTypeDefs(types []configstoreTables.TableEntityType) []entitygraph.Typ
 }
 
 // saveEntityConfig writes a config.json record and the rate limit it holds. Inline budgets are written
-// by the caller once the record exists, and parents once every record exists. It reports whether the
-// declaration switches a stored record's calendar alignment on.
-func saveEntityConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, e configstore.EntityConfig) (bool, error) {
+// by the caller once the record exists, and parents once every record exists.
+func saveEntityConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, e configstore.EntityConfig) error {
 	// The type may have been deleted; declaring a record of a built-in type brings it back.
 	if err := ensureRecordType(ctx, tx, e.Type); err != nil {
-		return false, err
+		return err
 	}
 	record := &configstoreTables.TableEntity{EntityType: e.Type, ID: e.ID, Name: e.Name, SourceID: e.SourceID,
 		CalendarAligned: e.CalendarAligned, ParsedProfile: e.ParsedProfile, ParsedConfig: e.ParsedConfig,
 		ParsedClaims: e.ParsedClaims, DisableContentLogging: e.DisableContentLogging, ConfigHash: e.ConfigHash}
-	adopt, err := saveRecord(ctx, store, tx, record)
-	if err != nil {
-		return false, err
+	if err := saveRecord(ctx, store, tx, record); err != nil {
+		return err
 	}
 	rateLimitID, err := writeInlineRateLimit(ctx, store, tx, e.RateLimitID, e.RateLimit)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return adopt, setRateLimitOwner(tx, e.Type, e.ID, rateLimitID)
+	return setRateLimitOwner(tx, e.Type, e.ID, rateLimitID)
 }
 
 // saveRecord creates a record, or updates the stored one keeping when it was created and who created
-// it. It reports whether the update switches the record's calendar alignment on.
-func saveRecord(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, record *configstoreTables.TableEntity) (bool, error) {
+// it.
+func saveRecord(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, record *configstoreTables.TableEntity) error {
 	now := time.Now()
 	record.UpdatedAt = now
 	existing, err := store.GetEntity(ctx, record.EntityType, record.ID, tx)
 	switch {
 	case errors.Is(err, configstore.ErrNotFound):
 		record.CreatedAt = now
-		return false, store.CreateEntity(ctx, record, tx)
+		return store.CreateEntity(ctx, record, tx)
 	case err != nil:
-		return false, err
+		return err
 	}
 	record.CreatedAt, record.CreatedByUserID = existing.CreatedAt, existing.CreatedByUserID
-	return !existing.CalendarAligned && record.CalendarAligned, store.UpdateEntity(ctx, record, tx)
+	return store.UpdateEntity(ctx, record, tx)
 }
 
 // setRecordParents makes the record's declared parents its links. A declared primary parent replaces
@@ -402,45 +400,6 @@ func setRecordParents(ctx context.Context, store configstore.ConfigStore, tx *go
 			IsPrimary: p.Primary, Source: configstoreTables.EntityLinkSourceManual, CreatedAt: time.Now(),
 		}, tx); err != nil {
 			return fmt.Errorf("parent %s %s: %w", p.Type, p.ID, err)
-		}
-	}
-	return nil
-}
-
-// adoptRecordCalendarAlignment keeps the spend in a record's open windows when its calendar alignment
-// is switched on. An aligned window is due whenever its calendar boundary is later than its last
-// reset, so a window that opened on a rolling schedule before the current boundary would be reset on
-// the next sweep and its usage cleared. Moving each window's last reset onto the boundary keeps the
-// window current and its usage intact until the next real boundary.
-func adoptRecordCalendarAlignment(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, entityType, id string, now time.Time) error {
-	var budgets []configstoreTables.TableBudget
-	if err := tx.WithContext(ctx).Where("owner_type = ? AND owner_id = ?", entityType, id).Find(&budgets).Error; err != nil {
-		return fmt.Errorf("failed to read the budgets of %s %s: %w", entityType, id, err)
-	}
-	for i := range budgets {
-		budget := &budgets[i]
-		budget.IsCalendarAligned = true
-		if !budget.AdoptCalendarAlignment(now) {
-			continue
-		}
-		if err := tx.WithContext(ctx).Model(&configstoreTables.TableBudget{}).Where("id = ?", budget.ID).
-			UpdateColumn("last_reset", budget.LastReset).Error; err != nil {
-			return fmt.Errorf("failed to keep the open window of budget %s of %s %s: %w", budget.ID, entityType, id, err)
-		}
-	}
-	var rateLimits []configstoreTables.TableRateLimit
-	if err := tx.WithContext(ctx).Where("owner_type = ? AND owner_id = ?", entityType, id).Find(&rateLimits).Error; err != nil {
-		return fmt.Errorf("failed to read the rate limit of %s %s: %w", entityType, id, err)
-	}
-	for i := range rateLimits {
-		rateLimit := &rateLimits[i]
-		rateLimit.IsCalendarAligned = true
-		if !rateLimit.AdoptCalendarAlignment(now) {
-			continue
-		}
-		if err := tx.WithContext(ctx).Model(&configstoreTables.TableRateLimit{}).Where("id = ?", rateLimit.ID).
-			UpdateColumns(map[string]any{"token_last_reset": rateLimit.TokenLastReset, "request_last_reset": rateLimit.RequestLastReset}).Error; err != nil {
-			return fmt.Errorf("failed to keep the open windows of rate limit %s of %s %s: %w", rateLimit.ID, entityType, id, err)
 		}
 	}
 	return nil

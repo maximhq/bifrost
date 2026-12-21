@@ -363,6 +363,10 @@ func (s *RDBConfigStore) UpdateEntity(ctx context.Context, entity *tables.TableE
 // in one transaction.
 func (s *RDBConfigStore) DeleteEntity(ctx context.Context, entityType, id string, tx ...*gorm.DB) error {
 	run := func(db *gorm.DB) error {
+		// The record before what it owns, the order the config.json sync locks them in.
+		if err := lockEntityRow(ctx, db, entityType, id); err != nil {
+			return err
+		}
 		entityCleanersMu.RLock()
 		cleaners := slices.Clone(entityCleaners)
 		entityCleanersMu.RUnlock()
