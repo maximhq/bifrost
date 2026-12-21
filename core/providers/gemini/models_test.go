@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,6 +44,97 @@ func TestToGeminiListModelsResponse_UsesNativeModelResourceName(t *testing.T) {
 		assert.Equal(t, "models/gemini-2.5-pro", converted.Models[0].Name)
 		assert.Equal(t, "models/gemini-2.5-flash", converted.Models[1].Name)
 	}
+}
+
+func TestToGeminiListModelsResponse_SetsThinking(t *testing.T) {
+	catalog := map[string]bool{
+		"gemini-2.5-pro":               true,
+		"gemini-3-flash-preview":       true,
+		"gemini-embedding-001":         false,
+		"gemini-2.5-flash-preview-tts": false,
+		"gemini-2.5-flash-image":       false,
+		"gpt-5":                        true,
+	}
+	schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		v, ok := catalog[model]
+		if !ok {
+			return nil
+		}
+		return &schemas.ModelCapabilities{SupportsReasoning: schemas.Ptr(v)}
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	tests := []struct {
+		id   string
+		want bool
+	}{
+		{id: "gemini/gemini-2.5-pro", want: true},
+		{id: "models/gemini-3-flash-preview", want: true},
+		{id: "gemini/gemini-embedding-001", want: false},
+		{id: "gemini/gemini-2.5-flash-preview-tts", want: false},
+		{id: "gemini/gemini-2.5-flash-image", want: false},
+		{id: "openai/gpt-5", want: true},
+		// No catalog row: falls back to the name-based check the request path uses.
+		{id: "gemini/gemini-2.5-flash-lite", want: true},
+		{id: "gemini/gemini-2.0-flash", want: false},
+	}
+
+	data := make([]schemas.Model, 0, len(tests))
+	for _, tc := range tests {
+		data = append(data, schemas.Model{ID: tc.id})
+	}
+	converted := ToGeminiListModelsResponse(&schemas.BifrostListModelsResponse{Data: data})
+	require.Len(t, converted.Models, len(tests))
+	for i, tc := range tests {
+		assert.Equal(t, tc.want, converted.Models[i].Thinking, tc.id)
+	}
+}
+
+// Gemini's own thinking flag survives the round trip and outranks the catalog;
+// entries without it (backfilled, other providers) still use the catalog.
+func TestGeminiListModels_UpstreamThinkingOverridesCatalog(t *testing.T) {
+	schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		switch model {
+		case "gemini-3-pro-image", "gemini-embedding-001":
+			return &schemas.ModelCapabilities{SupportsReasoning: schemas.Ptr(false)}
+		case "gemini-2.5-pro":
+			return &schemas.ModelCapabilities{SupportsReasoning: schemas.Ptr(true)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	upstream := &GeminiListModelsResponse{Models: []GeminiModel{
+		{Name: "models/gemini-3-pro-image", Thinking: true},
+		{Name: "models/gemini-embedding-001"},
+	}}
+	bifrostResp := upstream.ToBifrostListModelsResponse(schemas.Gemini, []string{"gemini-3-pro-image", "gemini-embedding-001", "gemini-2.5-pro"}, nil, nil, false)
+
+	byID := map[string]schemas.Model{}
+	for _, m := range bifrostResp.Data {
+		byID[m.ID] = m
+	}
+	require.NotNil(t, byID["gemini/gemini-3-pro-image"].Thinking)
+	assert.Equal(t, true, *byID["gemini/gemini-3-pro-image"].Thinking)
+	require.NotNil(t, byID["gemini/gemini-embedding-001"].Thinking)
+	assert.Equal(t, false, *byID["gemini/gemini-embedding-001"].Thinking)
+
+	converted := ToGeminiListModelsResponse(bifrostResp)
+	got := map[string]bool{}
+	for _, m := range converted.Models {
+		got[m.Name] = m.Thinking
+	}
+	assert.Equal(t, true, got["models/gemini-3-pro-image"], "upstream true beats catalog false")
+	assert.Equal(t, false, got["models/gemini-embedding-001"], "upstream omission means false")
+	assert.Equal(t, true, got["models/gemini-2.5-pro"], "backfilled entry falls back to catalog")
+
+	body, err := sonic.Marshal(byID["gemini/gemini-embedding-001"])
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"thinking":false`, "/v1/models carries the flag")
+
+	retrieved := (&GeminiModel{Name: "models/gemini-3-pro-image", Thinking: true}).ToBifrostModelRetrieveResponse(schemas.Gemini)
+	require.NotNil(t, retrieved.Model.Thinking)
+	assert.Equal(t, true, *retrieved.Model.Thinking)
 }
 
 func TestNormalizeModelName(t *testing.T) {

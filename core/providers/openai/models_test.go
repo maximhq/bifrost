@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +11,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
+
+// The OpenAI-compatible list keeps OpenAI's shape: Bifrost-only fields such as thinking stay off it.
+func TestToOpenAIListModelsResponse_OmitsThinking(t *testing.T) {
+	resp := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{Data: []schemas.Model{
+		{ID: "gemini/gemini-2.5-pro", Thinking: schemas.Ptr(true)},
+	}})
+	body, err := json.Marshal(resp)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "thinking")
+}
 
 func TestListModelsByKeyResponseShapes(t *testing.T) {
 	t.Parallel()
