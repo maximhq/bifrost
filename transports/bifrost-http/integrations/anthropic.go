@@ -125,8 +125,12 @@ func anthropicRefuseThreadContinue(ctx *fasthttp.RequestCtx, bifrostCtx *schemas
 // omitting it is accepted and defaulted on egress. rawBody is used solely to
 // detect that presence (the parsed field is a plain int, so absent and 0 collide).
 func validateAnthropicMessageRequest(req *anthropic.AnthropicMessageRequest, rawBody []byte) *schemas.BifrostError {
-	if maxTokens := gjson.GetBytes(rawBody, "max_tokens"); maxTokens.Exists() && maxTokens.Type != gjson.Null && req.MaxTokens < 1 {
-		return newAnthropicInvalidRequestError("max_tokens: Input should be greater than or equal to 1")
+	// The parsed value is checked first so a valid request never scans the raw body;
+	// the lookup only runs when max_tokens parsed as below 1 (sent as 0/negative, or absent).
+	if req.MaxTokens < 1 {
+		if maxTokens := gjson.GetBytes(rawBody, "max_tokens"); maxTokens.Exists() && maxTokens.Type != gjson.Null {
+			return newAnthropicInvalidRequestError("max_tokens: Input should be greater than or equal to 1")
+		}
 	}
 	if len(req.Messages) == 0 {
 		return newAnthropicInvalidRequestError("messages: at least one message is required")
