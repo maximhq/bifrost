@@ -330,3 +330,24 @@ func TestConvertBifrostMessagesToGemini_SkipsEmptyText(t *testing.T) {
 		})
 	}
 }
+
+// TestConvertContentBlockToGeminiPart_EmptyRefusalYieldsNoPart pins that an empty
+// refusal block is skipped like empty text, while a non-empty refusal still becomes
+// a text part.
+func TestConvertContentBlockToGeminiPart_EmptyRefusalYieldsNoPart(t *testing.T) {
+	refusal := func(text string) schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{
+			Type:                                 schemas.ResponsesOutputMessageContentTypeRefusal,
+			ResponsesOutputMessageContentRefusal: &schemas.ResponsesOutputMessageContentRefusal{Refusal: text},
+		}
+	}
+
+	part, err := convertContentBlockToGeminiPart(refusal(""))
+	require.NoError(t, err)
+	assert.Nil(t, part, "an empty refusal must not produce a Part (it would marshal to {})")
+
+	part, err = convertContentBlockToGeminiPart(refusal("I can't help with that."))
+	require.NoError(t, err)
+	require.NotNil(t, part)
+	assert.Equal(t, "I can't help with that.", part.Text)
+}

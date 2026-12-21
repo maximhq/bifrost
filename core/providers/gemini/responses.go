@@ -6333,8 +6333,9 @@ func buildGeminiPartFromContentBlock(block schemas.ResponsesMessageContentBlock,
 		}
 
 	case schemas.ResponsesOutputMessageContentTypeRefusal:
-		// Refusals are treated as regular text in Gemini
-		if block.ResponsesOutputMessageContentRefusal != nil {
+		// Refusals are treated as regular text in Gemini. An empty refusal is skipped
+		// like empty text: Part{Text:""} marshals to `{}`, which Gemini rejects.
+		if block.ResponsesOutputMessageContentRefusal != nil && block.ResponsesOutputMessageContentRefusal.Refusal != "" {
 			return &Part{
 				Text: block.ResponsesOutputMessageContentRefusal.Refusal,
 			}, nil
