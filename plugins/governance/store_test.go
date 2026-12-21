@@ -3488,18 +3488,22 @@ func calendarOwners() map[string]calendarOwner {
 	}
 }
 
-// openWindow returns limits with usage in a window opened before this month's boundary.
+// openWindow returns limits with usage in a window opened before this week's boundary. The reload and
+// the sweep read the wall clock, so the fixture is weekly: the gap back to Monday is always shorter than
+// the rolling week, where a 30-day month cannot reach back to the 1st on the 31st.
 func openWindow() (time.Time, configstoreTables.TableBudget, configstoreTables.TableRateLimit) {
-	month, day := "1M", "1d"
+	week, day := "1w", "1d"
 	now := time.Now().UTC()
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	opened := monthStart.Add(-10 * 24 * time.Hour)
-	budget := configstoreTables.TableBudget{ID: "budget", MaxLimit: 100, CurrentUsage: 7, ResetDuration: month, CreatedAt: opened, LastReset: opened}
+	weekStart := configstoreTables.GetCalendarPeriodStart(week, now, configstoreTables.QuarterStartNotApplicable)
+	// Just before the boundary and inside the rolling week, even in the last minute before next Monday.
+	opened := weekStart.Add(-min(time.Minute, weekStart.Add(7*24*time.Hour).Sub(now)/2))
+	budget := configstoreTables.TableBudget{ID: "budget", MaxLimit: 100, CurrentUsage: 7, ResetDuration: week, CreatedAt: opened, LastReset: opened}
 	rate := *buildRateLimit("rate", 100, 100)
-	rate.TokenResetDuration, rate.RequestResetDuration = &month, &day
+	rate.TokenResetDuration, rate.RequestResetDuration = &week, &day
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
-	rate.TokenLastReset, rate.RequestLastReset = opened, opened
-	return monthStart, budget, rate
+	// The daily counter opened an hour ago, inside its rolling day, so adoption does not leave it overdue.
+	rate.TokenLastReset, rate.RequestLastReset = opened, now.Add(-time.Hour)
+	return weekStart, budget, rate
 }
 
 // calendarHarness returns an empty live harness and a governance store following it.
@@ -3516,7 +3520,7 @@ func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			h, store := calendarHarness(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			reload(h, false, budget, rate)
 			reload(h, true, budget, rate)
 
@@ -3525,11 +3529,11 @@ func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
 			require.True(t, liveBudget.IsCalendarAligned)
 			require.Equal(t, 7.0, liveBudget.CurrentUsage)
-			require.True(t, liveBudget.LastReset.Equal(monthStart))
+			require.True(t, liveBudget.LastReset.Equal(weekStart))
 			require.Zero(t, liveBudget.UsageResetEpoch)
 			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
 			require.Equal(t, int64(19), liveRate.RequestCurrentUsage)
-			require.True(t, liveRate.TokenLastReset.Equal(monthStart))
+			require.True(t, liveRate.TokenLastReset.Equal(weekStart))
 			require.Zero(t, liveRate.TokenUsageResetEpoch)
 			require.Zero(t, liveRate.RequestUsageResetEpoch)
 		})
@@ -3543,7 +3547,7 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			h, store := calendarHarness(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			hourly := budget
 			hourly.ResetDuration = "1h"
 			reload(h, false, hourly, rate)
@@ -3552,7 +3556,7 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
 			live := store.LoadBudget(ctx, budget.ID)
 			require.Equal(t, 7.0, live.CurrentUsage)
-			require.True(t, live.LastReset.Equal(monthStart))
+			require.True(t, live.LastReset.Equal(weekStart))
 		})
 	}
 }
@@ -3565,14 +3569,14 @@ func TestReloadKeepsDueCalendarReset(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			h, store := calendarHarness(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			reload(h, true, budget, rate)
 			// A changed setting is what makes the reload bring the limits in again.
 			raised := int64(101)
 			budget.MaxLimit, rate.TokenMaxLimit = 101, &raised
 			reload(h, true, budget, rate)
 
-			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(monthStart))
+			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(weekStart))
 			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID), 1)
 			require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID), 1)
 			require.Zero(t, store.LoadBudget(ctx, budget.ID).CurrentUsage)
@@ -3702,7 +3706,7 @@ func buildOwnerStore(t *testing.T) (*LocalGovernanceStore, *livestore.Store, *go
 
 // TestBuildOwnerCalendarSwitchAdoptsItsLimits checks that a holder a build adds switches its limits
 // onto the calendar grid as the registry's holders do: a widget turning its flag on, in the same
-// edit as a new budget duration or not, has its open windows moved onto this month's boundary when
+// edit as a new budget duration or not, has its open windows moved onto this week's boundary when
 // its refresh brings the limits in aligned, with their usage kept; a widget first seen aligned, or
 // an aligned widget taking over limits another widget held unaligned, adopts nothing and keeps the
 // resets that are due.
@@ -3713,15 +3717,15 @@ func TestBuildOwnerCalendarSwitchAdoptsItsLimits(t *testing.T) {
 		takenOver     bool   // whether the edit hands the limits to another, aligned widget
 		adopts        bool
 	}{
-		"switch on":                    {firstDuration: "1M", adopts: true},
+		"switch on":                    {firstDuration: "1w", adopts: true},
 		"switch on with new duration":  {firstDuration: "1h", adopts: true},
-		"first seen aligned":           {firstDuration: "1M", firstAligned: true},
-		"taken over by an aligned one": {firstDuration: "1M", takenOver: true},
+		"first seen aligned":           {firstDuration: "1w", firstAligned: true},
+		"taken over by an aligned one": {firstDuration: "1w", takenOver: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			store, live, db := buildOwnerStore(t)
-			monthStart, budget, rate := openWindow()
+			weekStart, budget, rate := openWindow()
 			budget.ResetDuration = tc.firstDuration
 			require.NoError(t, db.Create(&budget).Error)
 			require.NoError(t, db.Create(&rate).Error)
@@ -3732,8 +3736,8 @@ func TestBuildOwnerCalendarSwitchAdoptsItsLimits(t *testing.T) {
 			require.NotNil(t, store.LoadBudget(ctx, budget.ID), "the widget's budget is in memory")
 			require.NotNil(t, store.LoadRateLimit(ctx, rate.ID), "the widget's rate limit is in memory")
 
-			// The edit: a monthly budget, and the widget's flag on or the limits handed to the aligned widget.
-			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", budget.ID).UpdateColumn("reset_duration", "1M").Error)
+			// The edit: a weekly budget, and the widget's flag on or the limits handed to the aligned widget.
+			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", budget.ID).UpdateColumn("reset_duration", "1w").Error)
 			widget := func(id string) *gorm.DB { return db.Model(&buildWidgetRow{}).Where("id = ?", id) }
 			if tc.takenOver {
 				require.NoError(t, db.Model(&buildWidgetBudget{}).Where("budget_id = ?", budget.ID).UpdateColumn("widget_id", "w-2").Error)
@@ -3755,9 +3759,9 @@ func TestBuildOwnerCalendarSwitchAdoptsItsLimits(t *testing.T) {
 			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID))
 			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
 			require.Equal(t, 7.0, liveBudget.CurrentUsage)
-			require.True(t, liveBudget.LastReset.Equal(monthStart), "the budget window moved onto %s, not %s", monthStart, liveBudget.LastReset)
+			require.True(t, liveBudget.LastReset.Equal(weekStart), "the budget window moved onto %s, not %s", weekStart, liveBudget.LastReset)
 			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
-			require.True(t, liveRate.TokenLastReset.Equal(monthStart), "the rate limit window moved onto %s, not %s", monthStart, liveRate.TokenLastReset)
+			require.True(t, liveRate.TokenLastReset.Equal(weekStart), "the rate limit window moved onto %s, not %s", weekStart, liveRate.TokenLastReset)
 		})
 	}
 }

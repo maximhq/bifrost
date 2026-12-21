@@ -378,7 +378,7 @@ On every startup each entry in `model_routers` is matched to a stored router by 
 
 ## Entity types and records
 
-Teams, customers, business units (Enterprise) and any custom types are records of [entity types](/features/governance/entity-types). `governance.entity_types` declares types, and `governance.entities` declares records of every type, each with the records it sits in (`parents`) and the budgets and rate limit it holds:
+Teams, customers, business units (Enterprise) and any custom types are records of [entity types](/features/governance/entity-types). `governance.entity_types` declares types, and `governance.entities` declares their records, in one section per type keyed by the type's slug, each record with the records it sits in (`parents`) and the budgets and rate limit it holds:
 
 ```json
 {
@@ -386,27 +386,31 @@ Teams, customers, business units (Enterprise) and any custom types are records o
     "entity_types": [
       { "slug": "department", "name": "Department", "attachment": "entities", "member_types": ["team"] }
     ],
-    "entities": [
-      {
-        "type": "customer",
-        "id": "customer-acme",
-        "name": "Acme Corp",
-        "rate_limit_id": "rl-acme-hourly",
-        "budgets": [{ "id": "budget-acme-monthly", "max_limit": 2000.00, "reset_duration": "1M" }]
-      },
-      { "type": "department", "id": "dept-research", "name": "Research" },
-      {
-        "type": "team",
-        "id": "team-ml",
-        "name": "ML Team",
-        "parents": [
-          { "type": "customer", "id": "customer-acme", "primary": true },
-          { "type": "department", "id": "dept-research" }
-        ],
-        "budgets": [{ "id": "budget-team-ml", "max_limit": 500.00, "reset_duration": "1M" }],
-        "calendar_aligned": true
-      }
-    ],
+    "entities": {
+      "customer": [
+        {
+          "id": "customer-acme",
+          "name": "Acme Corp",
+          "rate_limit_id": "rl-acme-hourly",
+          "budgets": [{ "id": "budget-acme-monthly", "max_limit": 2000.00, "reset_duration": "1M" }]
+        }
+      ],
+      "department": [
+        { "id": "dept-research", "name": "Research" }
+      ],
+      "team": [
+        {
+          "id": "team-ml",
+          "name": "ML Team",
+          "parents": [
+            { "type": "customer", "id": "customer-acme", "primary": true },
+            { "type": "department", "id": "dept-research" }
+          ],
+          "budgets": [{ "id": "budget-team-ml", "max_limit": 500.00, "reset_duration": "1M" }],
+          "calendar_aligned": true
+        }
+      ]
+    },
     "virtual_keys": [
       { "id": "vk-ml", "name": "ml-key", "owner": { "type": "team", "id": "team-ml" } }
     ]
@@ -425,13 +429,13 @@ Teams, customers, business units (Enterprise) and any custom types are records o
 | `icon` | No | Icon name shown in the dashboard |
 | `display_order` | No | Position among the types. Omit to keep the stored position, or to put a new type last |
 
-`team` and `customer` are built in (and `business_unit` in Enterprise). Declare a built-in type only to change its name, icon, position or member types. Types are created and updated from the file, never deleted by it. An entry that changes a stored type's `attachment`, drops a member type that links still use, or would make types contain each other in a loop is skipped with an error in the log; change those from the Structure tab of the org chart, which shows what moves.
+`team` and `customer` are built in (and `business_unit` in Enterprise). Declare a built-in type only to change its name, icon, position or member types. Types are created and updated from the file. In Enterprise, under `source_of_truth: "config.json"`, a custom type missing from a present `entity_types` section is deleted in the background after startup, with all its records; virtual keys they owned stay, without an owner. Built-in types, and a type another declared type still holds, are kept. An entry that changes a stored type's `attachment`, drops a member type that links still use, or would make types contain each other in a loop is skipped with an error in the log; change those from the Structure tab of the org chart, which shows what moves.
 
 ### Record fields
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `type` | Yes | Entity type slug |
+| `type` | No | The slug of the section the record is in. Startup fails when it names another type |
 | `id` | No | Record ID. A record without one is matched to the stored record of its type with the same name, or gets a new ID |
 | `name` | Yes | Record name, unique within its type |
 | `parents` | No | Records this record sits in, as `{type, id, primary}`. The parent's type must contain this record's type. A `primary` parent replaces the record's primary link of that type; a primary link the entry no longer names is removed. Links an identity provider made are left alone |
@@ -444,10 +448,14 @@ Teams, customers, business units (Enterprise) and any custom types are records o
 | `access_profile` | No | Enterprise. Name of an access profile the record holds instead of budgets and a rate limit of its own (see below) |
 | `profile`, `config`, `claims` | No | Free-form objects stored on the record |
 
-Under `source_of_truth: "config.json"`, records of the types the file lists in `entities` or `entity_types` that the file does not declare are deleted at startup. Records of other types, for example ones an identity provider created, are left alone.
+Under `source_of_truth: "config.json"`, a section that is present manages its type: stored records it does not declare are deleted at startup, and an empty section (`"team": []`) deletes them all. A type without a section is left alone, so leave out the section of a type whose records come from an identity provider or the dashboard. In `split` mode records are never deleted by the file.
+
+OSS builds read the `team` and `customer` sections. Any other type is skipped with a warning, and its stored records and limits stay as they are. Enterprise reads every type.
+
+A record does not take a budget or rate limit that belongs to something the file does not declare, such as a virtual key made in the dashboard. The current owner keeps it and startup logs a warning naming both.
 
 <Warning>
-`governance.teams`, `governance.customers`, `governance.business_units`, `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, and `owner_type` / `owner_id` on virtual keys are no longer read. Bifrost refuses to start with a config.json that still has them, and names the converter in the error. See [Converting an older config.json](/migration-guides/entity-types#configjson-and-helm).
+`governance.teams`, `governance.customers`, `governance.business_units`, `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, and `owner_type` / `owner_id` on virtual keys are no longer read. Bifrost refuses to start with a config.json that still has them, and names the converter in the error. See [Converting an older config.json](/migration-guides/entity-types#before-you-upgrade-convert-config-json).
 </Warning>
 
 ### Access profiles on records
@@ -462,11 +470,17 @@ A record of any type can hold one [access profile](/enterprise/access-profiles) 
     { "name": "Engineering Baseline", "budgets": [{ "id": "budget-engineering-baseline", "max_limit": 500, "reset_duration": "1M" }] }
   ],
   "governance": {
-    "entities": [
-      { "type": "customer", "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering Baseline" },
-      { "type": "team", "id": "team-ml", "name": "ML Team", "access_profile": "Engineering Baseline" },
-      { "type": "business_unit", "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering Baseline" }
-    ]
+    "entities": {
+      "customer": [
+        { "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering Baseline" }
+      ],
+      "team": [
+        { "id": "team-ml", "name": "ML Team", "access_profile": "Engineering Baseline" }
+      ],
+      "business_unit": [
+        { "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering Baseline" }
+      ]
+    }
   }
 }
 ```

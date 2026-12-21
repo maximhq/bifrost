@@ -3904,8 +3904,8 @@ func VirtualKeySearchTerm(search string) string {
 // a substring of the stored JSON).
 //
 // It returns the condition rather than applying it so downstream stores can OR in
-// clauses of their own (enterprise adds the assigned user, whose link table it
-// alone knows about) without restating these three.
+// clauses of their own (a build with users matches the name of the user who owns
+// a key) without restating these.
 //
 // A subquery rather than a join: a join against the owner records would multiply rows and collide
 // with the budget_spent sort join.
@@ -4028,9 +4028,8 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 
 	// A virtual key is assigned to at most one of customer / team / user, so
 	// combining assignment filters ORs them rather than narrowing to nothing.
-	// UserID has no meaning in the OSS build (the VK↔user link lives in an
-	// enterprise table), so it fails closed instead of silently widening the
-	// result set; the enterprise store overrides this method to honour it.
+	// UserID has no meaning in a build without users, so it fails closed instead of
+	// silently widening the result set; a build with users passes it as an owner.
 	var assignmentClauses []string
 	var assignmentArgs []interface{}
 	for _, owner := range params.Owners {
@@ -4263,6 +4262,10 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 			virtualKey.PreviousValueHash = existing.PreviousValueHash
 			virtualKey.PreviousValueExpiresAt = existing.PreviousValueExpiresAt
 			virtualKey.RotatedAt = existing.RotatedAt
+		}
+		// A user owner is assigned and released by its own writes, so an update that names no owner keeps it.
+		if virtualKey.OwnerType == nil && virtualKey.OwnerID == nil && existing.OwnerType != nil && *existing.OwnerType == "user" {
+			virtualKey.OwnerType, virtualKey.OwnerID = existing.OwnerType, existing.OwnerID
 		}
 		// Preserve NULL when a VK-scoped MC already owns the rate limit; prevents config sync from reverting migration.
 		if existing.RateLimitID == nil && virtualKey.RateLimitID != nil {
@@ -5395,6 +5398,11 @@ func (s *RDBConfigStore) UpdateRateLimit(ctx context.Context, rateLimit *tables.
 		// saved in between survives. Callers passing a full row mean the value they pass.
 		if rateLimit.KeepStoredExcludeCachedReadTokens {
 			rateLimit.ExcludeCachedReadTokens = existing.ExcludeCachedReadTokens
+		}
+		// As in UpdateBudget, a write that names no owner keeps the stored one, so writing a rate limit
+		// by id never detaches it from the record that holds it.
+		if rateLimit.OwnerType == nil || rateLimit.OwnerID == nil {
+			rateLimit.OwnerType, rateLimit.OwnerID = existing.OwnerType, existing.OwnerID
 		}
 		// created_at is immutable: Save writes every column, so a caller passing a row
 		// it didn't read from the DB (e.g. a config.json reload) would zero it out.

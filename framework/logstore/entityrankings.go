@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // entityRankingDimensionPrefix marks a ranking dimension that groups by the records of one entity
@@ -47,12 +48,20 @@ func IsValidRankingDimension(d RankingDimension) bool {
 
 // getEntityRankings ranks the records of entityType by requests, with trends, from the entity_ids
 // each LLM log carries. A request belonging to several records of the type counts for each, so the
-// attributed total can exceed the actual one, as for teams. There is no Unassigned bucket: a
-// request without a record of the type simply does not appear.
+// attributed total can exceed the actual one, as for teams. Records the caller may not be shown are
+// summed into one Other row. There is no Unassigned bucket: a request without a record of the type
+// simply does not appear.
 func (s *RDBLogStore) getEntityRankings(ctx context.Context, filters SearchFilters, dimension RankingDimension, entityType string) (*DimensionRankingResult, error) {
 	entries, err := s.GetEntityUsage(ctx, filters, entityType, nil, true)
 	if err != nil {
 		return nil, err
+	}
+	hidden, err := s.hiddenEntityUsage(ctx, filters, entityType)
+	if err != nil {
+		return nil, err
+	}
+	if hidden != nil {
+		entries = append(entries, *hidden)
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].TotalRequests != entries[j].TotalRequests {
@@ -72,9 +81,14 @@ func (s *RDBLogStore) getEntityRankings(ctx context.Context, filters SearchFilte
 		entries = entries[:limit]
 	}
 	for _, entry := range entries {
+		name := ""
+		if entry.ID == otherDimensionID {
+			name = otherDimensionName
+		}
 		result.Rankings = append(result.Rankings, DimensionRankingWithTrend{
 			DimensionRankingEntry: DimensionRankingEntry{
 				ID:            entry.ID,
+				Name:          name,
 				TotalRequests: entry.TotalRequests,
 				TotalTokens:   entry.TotalTokens,
 				TotalCost:     entry.TotalCost,
@@ -89,4 +103,45 @@ func (s *RDBLogStore) getEntityRankings(ctx context.Context, filters SearchFilte
 		return nil, fmt.Errorf("failed to count requests for %s rankings: %w", dimension, err)
 	}
 	return result, nil
+}
+
+// hiddenEntityUsage sums the usage of the records of entityType the caller may not be shown, with its
+// trend, or returns nil when there is none.
+func (s *RDBLogStore) hiddenEntityUsage(ctx context.Context, filters SearchFilters, entityType string) (*DimensionUsageEntry, error) {
+	read, err := s.entityUsageRead(entityType, nil, filters)
+	if err != nil {
+		return nil, err
+	}
+	totals, ok, err := s.hiddenDimensionTotals(ctx, read.src, read.ceiling, filters)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get hidden %s totals: %w", entityType, err)
+	}
+	if !ok {
+		return nil, nil
+	}
+	entry := &DimensionUsageEntry{
+		ID:            otherDimensionID,
+		TotalRequests: totals.TotalRequests,
+		TotalTokens:   totals.TotalTokens.Int64,
+		TotalCost:     totals.TotalCost.Float64,
+	}
+	if filters.StartTime == nil || filters.EndTime == nil {
+		return entry, nil
+	}
+	previous := filters
+	start, end := prevWindowStart(*filters.StartTime, *filters.EndTime), filters.StartTime.Add(-time.Nanosecond)
+	previous.StartTime, previous.EndTime = &start, &end
+	prev, ok, err := s.hiddenDimensionTotals(ctx, read.src, read.ceiling, previous)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get previous period hidden %s totals: %w", entityType, err)
+	}
+	if ok {
+		entry.Trend = DimensionRankingTrend{
+			HasPreviousPeriod: true,
+			RequestsTrend:     pctChange(float64(prev.TotalRequests), float64(entry.TotalRequests)),
+			TokensTrend:       metricTrend(float64(prev.TotalTokens.Int64), float64(entry.TotalTokens)),
+			CostTrend:         metricTrend(prev.TotalCost.Float64, entry.TotalCost),
+		}
+	}
+	return entry, nil
 }

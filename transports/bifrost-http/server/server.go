@@ -2,6 +2,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -937,17 +939,29 @@ func (s *BifrostHTTPServer) RemoveEntity(ctx context.Context, entityType, id str
 	return s.removeGoverned(ctx, livestore.KindEntity, registry.EntityKey(entityType, id))
 }
 
-// RemoveEntityLink drops a deleted link from the live store without reading its row; the graph
-// subscriber rebuilds the organization graph from what is left.
-func (s *BifrostHTTPServer) RemoveEntityLink(ctx context.Context, linkID string) error {
-	return s.removeGoverned(ctx, livestore.KindEntityLink, linkID)
+// RemoveEntityLink drops a deleted link from the live store without reading its row, and re-reads the
+// child record it placed, whose links the write changed. The link goes whatever that read returns; the
+// graph subscriber rebuilds the organization graph from what is left.
+func (s *BifrostHTTPServer) RemoveEntityLink(ctx context.Context, linkID, childType, childID string) error {
+	_, pluginErr := s.getGovernancePlugin()
+	err := s.refreshRows(ctx, []livestore.Ref{
+		{Kind: livestore.KindEntityLink, ID: linkID, Remove: true},
+		{Kind: livestore.KindEntity, ID: registry.EntityKey(childType, childID)},
+	}, lib.RefreshRetry()...)
+	if pluginErr != nil {
+		return pluginErr
+	}
+	return err
 }
 
 // ReloadEntityGraph re-reads every entity type and link into the live store, which rebuilds the
 // organization graph from them: for changes to the types themselves, which name no single record.
-// Each kind's read is retried with lib.RefreshRetry, and a read that still fails is a
+// Each kind's read is retried with opts, or lib.RefreshRetry when given none, and a read that still fails is a
 // SavedNotAppliedError, leaving memory as it was for that kind.
-func (s *BifrostHTTPServer) ReloadEntityGraph(ctx context.Context) error {
+func (s *BifrostHTTPServer) ReloadEntityGraph(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if len(opts) == 0 {
+		opts = lib.RefreshRetry()
+	}
 	live, err := s.liveStore()
 	if err != nil {
 		return &lib.SavedNotAppliedError{Err: err}
@@ -955,7 +969,7 @@ func (s *BifrostHTTPServer) ReloadEntityGraph(ctx context.Context) error {
 	for _, kind := range []livestore.Kind{livestore.KindEntityType, livestore.KindEntityLink} {
 		if _, err := livestore.RetryRead(ctx, func(ctx context.Context) (bool, error) {
 			return true, live.RefreshKind(ctx, kind)
-		}, lib.RefreshRetry()...); err != nil {
+		}, opts...); err != nil {
 			return &lib.SavedNotAppliedError{Err: err}
 		}
 	}
@@ -1365,6 +1379,56 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 		return nil
 	}
 	return rows
+}
+
+// EntitiesInMemory returns the records of entityType the live store holds, in ID order, each with its
+// budgets, rate limit and their live usage and how many keys it owns, and the links placing them. A
+// record in memory has no profile, config, claims or timestamps. ok is false before the live store is
+// loaded.
+func (s *BifrostHTTPServer) EntitiesInMemory(ctx context.Context, entityType string) (records []tables.TableEntity, links []tables.TableEntityLink, ok bool) {
+	live, err := s.liveStore()
+	if err != nil {
+		return nil, nil, false
+	}
+	c := live.Collections
+	c.Entities.Range(func(e *registry.Entity) bool {
+		if e.Type != entityType {
+			return true
+		}
+		record := tables.TableEntity{
+			EntityType: e.Type, ID: e.ID, Name: e.Name, CalendarAligned: e.CalendarAligned, DisableContentLogging: e.DisableContentLogging,
+			VirtualKeyCount: int64(len(c.VirtualKeys.List(registry.VirtualKeyByOwner, e.Key))),
+		}
+		for _, id := range e.BudgetIDs {
+			if budget, held := c.Budgets.Get(id); held {
+				record.Budgets = append(record.Budgets, budget.TableBudget)
+			}
+		}
+		if rateLimit, held := c.RateLimits.Get(e.RateLimitID); held {
+			row := rateLimit.TableRateLimit
+			record.RateLimit = &row
+		}
+		records = append(records, record)
+		return true
+	})
+	c.EntityLinks.Range(func(l *registry.EntityLink) bool {
+		if l.ChildType == entityType {
+			links = append(links, tables.TableEntityLink{ChildType: l.ChildType, ChildID: l.ChildID, ParentType: l.ParentType, ParentID: l.ParentID, IsPrimary: l.Primary})
+		}
+		return true
+	})
+	slices.SortFunc(records, func(a, b tables.TableEntity) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(links, func(a, b tables.TableEntityLink) int {
+		return cmp.Or(strings.Compare(a.ChildID, b.ChildID), strings.Compare(a.ParentType, b.ParentType), strings.Compare(a.ParentID, b.ParentID))
+	})
+	budgets := make([][]tables.TableBudget, 0, len(records))
+	rateLimits := make([]*tables.TableRateLimit, 0, len(records))
+	for i := range records {
+		budgets = append(budgets, records[i].Budgets)
+		rateLimits = append(rateLimits, records[i].RateLimit)
+	}
+	s.OverlayLiveUsage(ctx, budgets, rateLimits)
+	return records, links, true
 }
 
 // VirtualKeyID answers the async job executor's key lookups: it returns the ID of the loaded key

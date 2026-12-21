@@ -43050,7 +43050,7 @@
           "metadata": {
             "tag": "Enterprise"
           },
-          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Users:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Users:Update` | RBAC role or API key scope |\n| `Entities:<entity_type>:Create` | RBAC role or API key scope, for each type the request adds the user to |\n| `Entities:<entity_type>:Delete` | RBAC role or API key scope, for each type the request removes the user from |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Replace a user's manual memberships",
         "description": "Replaces the user's manual memberships across every type that takes users. Memberships an\nidentity provider synced, and records the caller cannot see, are kept.\n",
@@ -43107,6 +43107,16 @@
               }
             }
           },
+          "403": {
+            "description": "The request adds or removes a membership of a type the caller may not change; nothing is saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "User or record not found",
             "content": {
@@ -43118,7 +43128,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61221,7 +61231,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61309,7 +61319,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61385,7 +61395,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61404,7 +61414,7 @@
           "metadata": {
             "tag": "Enterprise"
           },
-          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `EntityTypes:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `EntityTypes:Update` | RBAC role or API key scope |\n| `Entities:<child_type>:Update` | RBAC role or API key scope, for each link in `links` |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Change what an entity type holds",
         "description": "Switches a type between taking users and containing records of other types. Previews by\ndefault: the response lists the users who keep, lose or gain membership, the links and\ndirect memberships that would be removed, budget changes and mapping rules affected. Send\n`dry_run=false` to apply. `links` places existing records under the type's records when it\nstarts to contain them.\n",
@@ -61425,7 +61435,7 @@
           {
             "name": "dry_run",
             "in": "query",
-            "description": "Preview the change without applying it (the default). Send `false` to apply it; the response then carries the same impact under `impact`.",
+            "description": "Preview the change without applying it (the default). Send `false` to apply it; the response then carries the same impact under `impact`. Any other value is a 400.",
             "schema": {
               "type": "boolean",
               "default": true
@@ -61499,7 +61509,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61518,7 +61528,7 @@
           "metadata": {
             "tag": "Enterprise"
           },
-          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `EntityTypes:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `EntityTypes:Create` | RBAC role or API key scope |\n| `Entities:<child_type>:Update` | RBAC role or API key scope, for each link in `links` |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Let an entity type contain another type",
         "description": "Adds a member type to a type that contains records. Previews by default; send\n`dry_run=false` to apply. `links` places existing records under this type's records.\n",
@@ -61539,7 +61549,7 @@
           {
             "name": "dry_run",
             "in": "query",
-            "description": "Preview the change without applying it (the default). Send `false` to apply it; the response then carries the same impact under `impact`.",
+            "description": "Preview the change without applying it (the default). Send `false` to apply it; the response then carries the same impact under `impact`. Any other value is a 400.",
             "schema": {
               "type": "boolean",
               "default": true
@@ -61613,7 +61623,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61662,7 +61672,7 @@
           {
             "name": "dry_run",
             "in": "query",
-            "description": "Preview the change without applying it (the default). Send `false` to apply it; the response then carries the same impact under `impact`.",
+            "description": "Preview the change without applying it (the default). Send `false` to apply it; the response then carries the same impact under `impact`. Any other value is a 400.",
             "schema": {
               "type": "boolean",
               "default": true
@@ -61726,7 +61736,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61801,6 +61811,15 @@
               "type": "integer",
               "minimum": 0,
               "default": 0
+            }
+          },
+          {
+            "name": "from_memory",
+            "in": "query",
+            "description": "If true, answers from the memory of the instance that serves the request instead of the database, to check what that instance enforces. `search`, the parent filters and paging still apply; access profile, config, claims and timestamps are left out.",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           }
         ],
@@ -61917,7 +61936,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -61958,6 +61977,15 @@
             "description": "Record ID",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "from_memory",
+            "in": "query",
+            "description": "If true, answers from the memory of the instance that serves the request instead of the database, to check what that instance enforces. Access profile, config, claims and timestamps are left out.",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           }
         ],
@@ -62103,7 +62131,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -62175,7 +62203,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -62341,7 +62369,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -62433,7 +62461,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -62644,7 +62672,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -62740,83 +62768,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BifrostError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/governance/entities/{entity_type}/{entity_id}/why/{user_id}": {
-      "get": {
-        "operationId": "explainEntityMembership",
-        "x-mint": {
-          "metadata": {
-            "tag": "Enterprise"
-          },
-          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:<entity_type>:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
-        },
-        "summary": "Explain why a user belongs to a record",
-        "description": "Returns every path through which the user belongs to the record: a one-step path is a\ndirect membership, a longer one runs from a record the user belongs to up through its\nparents.\n",
-        "tags": [
-          "Governance"
-        ],
-        "parameters": [
-          {
-            "name": "entity_type",
-            "in": "path",
-            "required": true,
-            "description": "Entity type slug, for example `team`, `customer`, `business_unit` or a custom type.",
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9_]{0,31}$"
-            }
-          },
-          {
-            "name": "entity_id",
-            "in": "path",
-            "required": true,
-            "description": "Record ID",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "user_id",
-            "in": "path",
-            "required": true,
-            "description": "User ID",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "ManagementBearerAuth": []
-          },
-          {
-            "BasicAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EntityMembershipExplanation"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -62940,7 +62892,7 @@
           "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `OrgUnits:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List org chart children",
-        "description": "One page of the children of a node, ranked by the sort order, with usage, budget and the\nsum of the children not on the page (`rest`). Without parent_type the roots are returned:\nrecords of types nothing contains. Children of a record that takes users are its users.\nNodes of types the caller may not view are left out.\n",
+        "description": "One page of the children of a node, ranked by the sort order, with usage, budget and the\nsum of the children not on the page (`rest`). Without parent_type the roots are returned:\nrecords of types nothing contains. `unassigned` then counts, per type, the records no parent\nholds, and the users in no record; list one with `parent_type=unassigned-group` and the type\nslug (or `user`) as `parent_id`. When there are no roots at all, records without a parent are\nreturned as the roots. Children of a record that takes users are its users. Nodes the caller\nmay not view are left out of lists and counts.\n",
         "tags": [
           "Governance"
         ],
@@ -62948,7 +62900,7 @@
           {
             "name": "parent_type",
             "in": "query",
-            "description": "Entity type slug of the parent. Omit for the roots.",
+            "description": "Entity type slug of the parent, or `unassigned-group`. Omit for the roots.",
             "schema": {
               "type": "string"
             }
@@ -62956,7 +62908,7 @@
           {
             "name": "parent_id",
             "in": "query",
-            "description": "Parent record ID; required with parent_type",
+            "description": "Parent record ID, or the kind an unassigned group lists; required with parent_type",
             "schema": {
               "type": "string"
             }
@@ -63144,7 +63096,7 @@
           "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `OrgUnits:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Search the org chart",
-        "description": "Finds records and users by name or email, each with its path from the root.\n",
+        "description": "Finds records and users by name or email, each with the records above it and the nodes to open to reach it.\n",
         "tags": [
           "Governance"
         ],
@@ -135604,7 +135556,8 @@
           "baseten",
           "kimchi",
           "soniox",
-          "coreweave_forge"
+          "coreweave_forge",
+          "alchemy"
         ]
       },
       "Fallback": {
@@ -161916,7 +161869,7 @@
               "boolean",
               "null"
             ],
-            "description": "The record's own content-logging decision. Absent or null inherits, true forces content off for the record's traffic, false forces it on. Teams take part in content logging in every build; enterprise builds also apply business units."
+            "description": "The record's own content-logging decision. Absent or null inherits, true forces content off for the record's traffic, false forces it on. Only records of types that hold people have one: business units decide first, then teams and every other such type together, where one record that turns content off wins."
           },
           "profile": {
             "type": "object",
@@ -162052,7 +162005,7 @@
               "boolean",
               "null"
             ],
-            "description": "The record's content-logging decision. Omit to leave it, null to inherit, true or false to set it."
+            "description": "The record's content-logging decision. Omit to leave it, null to inherit, true or false to set it. Setting it on a record of a type that holds other records, such as a customer, answers 400."
           }
         },
         "example": {
@@ -162233,24 +162186,6 @@
         "properties": {
           "user_id": {
             "type": "string"
-          }
-        }
-      },
-      "EntityMembershipExplanation": {
-        "type": "object",
-        "properties": {
-          "member": {
-            "type": "boolean"
-          },
-          "paths": {
-            "type": "array",
-            "description": "Each path starts at a record the user belongs to directly and ends at the asked record",
-            "items": {
-              "type": "array",
-              "items": {
-                "$ref": "#/components/schemas/EntityRef"
-              }
-            }
           }
         }
       },
@@ -162500,6 +162435,22 @@
           "truncated": {
             "type": "boolean",
             "description": "The parent has more children than one query ranks; reach the rest through search"
+          },
+          "unassigned": {
+            "type": "array",
+            "description": "On the first page of the roots, without a search or filter: how many records of each type no parent holds, and how many users are in no record. Kinds with none are left out.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "description": "Entity type slug, or `user`"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         }
       },
@@ -162535,7 +162486,14 @@
                   "properties": {
                     "path": {
                       "type": "array",
-                      "description": "Ancestors from the root, leaving out kinds the caller may not view",
+                      "description": "Ancestors from the root, leaving out records the caller may not view",
+                      "items": {
+                        "$ref": "#/components/schemas/OrgChartPathEntry"
+                      }
+                    },
+                    "route": {
+                      "type": "array",
+                      "description": "The nodes to open from the top of the chart to reach the result. An entry of kind `unassigned-group` is the group of the kind its id names.",
                       "items": {
                         "$ref": "#/components/schemas/OrgChartPathEntry"
                       }

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -86,5 +87,75 @@ func TestDistinctEntityIDsListRecordsSeenInLogs(t *testing.T) {
 	capped, err := store.GetDistinctEntityIDs(ctx, 1, "")
 	require.NoError(t, err)
 	assert.Len(t, capped, 1)
-	assert.Equal(t, []string{"a:b"}, splitEntityIDValues([]string{`["a:b"]`, "not json"}, "", 0), "a malformed row is skipped")
+	assert.Equal(t, []string{"a:b"}, splitEntityIDValues([]string{`["a:b"]`, "not json"}, "", 0, nil), "a malformed row is skipped")
+}
+
+// TestEntityReadsRespectTheDimensionCeiling reads rows a caller may see that also carry records it may
+// not: usage and tool counts leave those records out, rankings sum them into one Other row, and the
+// filter list never names them.
+func TestEntityReadsRespectTheDimensionCeiling(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	cost := 0.5
+	team := "t1"
+	require.NoError(t, store.BatchCreateIfNotExists(context.Background(), []*Log{
+		{ID: "a", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 10, TeamID: &team, EntityIDsParsed: []string{"team:t1", "region:emea", "region:apac"}},
+		{ID: "b", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 5, EntityIDsParsed: []string{"region:latam"}},
+		{ID: "c", Timestamp: now.Add(-90 * time.Minute), Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 5, EntityIDsParsed: []string{"region:latam"}},
+	}))
+	require.NoError(t, store.BatchCreateMCPToolLogsIfNotExists(context.Background(), []*MCPToolLog{
+		{ID: "m1", Timestamp: now, ToolName: "search", ServerLabel: "s", Status: "success", EntityIDsParsed: []string{"region:emea", "region:apac"}},
+	}))
+	ctx := queryscope.WithDimensionScope(context.Background(), func(col string) ([]string, bool) {
+		switch col {
+		case "entity:region":
+			return []string{"emea"}, true
+		case "team_id":
+			return nil, true
+		}
+		return nil, false
+	})
+	start, end := now.Add(-time.Hour), now.Add(time.Second)
+	filters := SearchFilters{StartTime: &start, EndTime: &end}
+
+	usage, err := store.GetEntityUsage(ctx, filters, "region", nil, false)
+	require.NoError(t, err)
+	require.Len(t, usage, 1)
+	assert.Equal(t, "emea", usage[0].ID)
+	usage, err = store.GetEntityUsage(ctx, filters, "region", []string{"apac"}, false)
+	require.NoError(t, err)
+	assert.Empty(t, usage, "asking for a hidden record by id returns nothing")
+	usage, err = store.GetEntityUsage(ctx, filters, "team", nil, false)
+	require.NoError(t, err)
+	assert.Empty(t, usage, "a built-in type is bounded by its own column's ceiling")
+
+	tools, err := store.GetMCPToolCountsByEntity(ctx, MCPToolLogSearchFilters{StartTime: &start, EndTime: &end}, "region", nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"emea": 1}, tools)
+
+	result, err := store.GetDimensionRankings(ctx, filters, EntityRankingDimension("region"))
+	require.NoError(t, err)
+	require.Len(t, result.Rankings, 2)
+	other := result.Rankings[0]
+	assert.Equal(t, otherDimensionID, other.ID)
+	assert.Equal(t, otherDimensionName, other.Name)
+	assert.EqualValues(t, 2, other.TotalRequests)
+	assert.EqualValues(t, 15, other.TotalTokens)
+	assert.True(t, other.Trend.HasPreviousPeriod)
+	assert.InDelta(t, 100, other.Trend.RequestsTrend, 1e-9)
+	assert.Equal(t, "emea", result.Rankings[1].ID)
+	assert.EqualValues(t, 3, result.TotalAttributedRequests)
+
+	keys, err := store.GetDistinctEntityIDs(ctx, 50, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"region:emea"}, keys)
+
+	keys, err = store.GetDistinctEntityIDs(context.Background(), 50, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"region:apac", "region:emea", "region:latam", "team:t1"}, keys, "no ceiling lists every record")
+	result, err = store.GetDimensionRankings(context.Background(), filters, EntityRankingDimension("region"))
+	require.NoError(t, err)
+	for _, row := range result.Rankings {
+		assert.NotEqual(t, otherDimensionID, row.ID, "nothing is hidden from an unbounded caller")
+	}
 }

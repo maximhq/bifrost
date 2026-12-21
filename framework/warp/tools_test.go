@@ -1641,7 +1641,7 @@ func TestWarpDescribeFilterSpaceDescriptionMatchesResult(t *testing.T) {
 		// so the hierarchy it enumerates is advertised the same way.
 		"teams":                "teams",
 		"customers":            "customers",
-		"business_units":       "business units",
+		"business_units":       "business_units",
 		"entity_types":         "entity types",
 		"entities":             "entities",
 		"caller_is_identified": "who is asking",

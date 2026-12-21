@@ -29,38 +29,39 @@
     }
   },
   "governance": {
-    "entities": [
-      {
-        "type": "customer",
-        "id": "cust-acme",
-        "name": "Acme Corporation",
-        "rate_limit_id": "rl-cust-acme"
-      },
-      {
-        "type": "team",
-        "id": "team-eng",
-        "name": "Engineering",
-        "parents": [
-          {
-            "type": "customer",
-            "id": "cust-acme",
-            "primary": true
-          }
-        ]
-      },
-      {
-        "type": "team",
-        "id": "team-sales",
-        "name": "Sales",
-        "parents": [
-          {
-            "type": "customer",
-            "id": "cust-acme",
-            "primary": true
-          }
-        ]
-      }
-    ],
+    "entities": {
+      "customer": [
+        {
+          "id": "cust-acme",
+          "name": "Acme Corporation",
+          "rate_limit_id": "rl-cust-acme"
+        }
+      ],
+      "team": [
+        {
+          "id": "team-eng",
+          "name": "Engineering",
+          "parents": [
+            {
+              "type": "customer",
+              "id": "cust-acme",
+              "primary": true
+            }
+          ]
+        },
+        {
+          "id": "team-sales",
+          "name": "Sales",
+          "parents": [
+            {
+              "type": "customer",
+              "id": "cust-acme",
+              "primary": true
+            }
+          ]
+        }
+      ]
+    },
     "virtual_keys": [
       {
         "id": "vk-eng-1",

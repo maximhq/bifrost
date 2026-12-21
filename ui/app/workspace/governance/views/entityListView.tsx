@@ -24,6 +24,8 @@ import { getLocale } from "@/lib/i18n";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage } from "@/lib/store";
 import { useDeleteEntityMutation, useGetEntitiesQuery, useLazyGetEntitiesQuery } from "@/lib/store/apis/entitiesApi";
+import { isSavedNotApplied } from "@/lib/store/apis/baseApi";
+import { pollWhileVisible } from "@/lib/store/polling";
 import type { EntityRecord, EntityType } from "@/lib/types/entities";
 import { entityLogSearch, entityRbacResource, entityTestIdPrefix } from "@/lib/utils/entityRbac";
 import { useEntityProfileLimits } from "@enterprise/components/access-profiles/fragments/entityAccessProfileSection";
@@ -39,8 +41,10 @@ import { CreateEntitySheet } from "./createEntitySheet";
 import { EntitiesEmptyState } from "./entitiesEmptyState";
 import { BudgetSummary, ParentBadges } from "./entityRecordCells";
 import { typePlural } from "@/lib/utils/entityTypeName";
+import { toastWriteError } from "@/lib/utils/writeError";
 
 const PAGE_SIZE = 20;
+const POLLING_INTERVAL = 5000;
 const ACTIONS_COLUMN_CLASS = `sticky right-0 z-10 w-[56px] min-w-[56px] text-right ${PIN_SHADOW_RIGHT}`;
 
 /** The list every entity type shares; the type comes from the route. */
@@ -69,9 +73,8 @@ export function EntityListView({ entityType }: { entityType: string }) {
 	const listArgs = { entityType, limit: PAGE_SIZE, offset: (urlState.page - 1) * PAGE_SIZE, search: urlState.search || undefined };
 	const { data, isLoading, error } = useGetEntitiesQuery(listArgs, {
 		skip: !canView,
-		// Hold the poll while the detail sheet is open so a refetch cannot reset an edit in progress.
-		pollingInterval: urlState.record ? 0 : 5000,
-		skipPollingIfUnfocused: true,
+		// Hold the poll and the focus refetch while a sheet is open so a refetch cannot reset an edit in progress.
+		...pollWhileVisible(urlState.record || isCreateOpen ? 0 : POLLING_INTERVAL),
 	});
 	const [fetchPage] = useLazyGetEntitiesQuery();
 	const [deleteEntity, { isLoading: isDeleting }] = useDeleteEntityMutation();
@@ -127,7 +130,8 @@ export function EntityListView({ entityType }: { entityType: string }) {
 			toast.success(t("entities.deleted", { name: confirmDelete.name }));
 			setConfirmDelete(null);
 		} catch (err) {
-			toast.error(t("entities.deleteFailed", { message: getErrorMessage(err) }));
+			toastWriteError(err, t("entities.deleteFailed", { message: getErrorMessage(err) }));
+			if (isSavedNotApplied(err)) setConfirmDelete(null);
 		}
 	}, [isDeleting, confirmDelete, deleteEntity, entityType, t]);
 
@@ -225,7 +229,10 @@ export function EntityListView({ entityType }: { entityType: string }) {
 														<Badge variant={record.virtual_key_count > 0 ? "secondary" : "outline"}>{record.virtual_key_count ?? 0}</Badge>
 													</TableCell>
 													<TableCell>
-														<BudgetSummary budgets={profile?.budgets ?? record.budgets ?? []} />
+														<BudgetSummary
+															budgets={profile?.budgets ?? record.budgets ?? []}
+															calendarAligned={profile ? profile.calendarAligned : record.calendar_aligned}
+														/>
 													</TableCell>
 													<TableCell>
 														<RateLimitDisplay

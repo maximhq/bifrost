@@ -707,7 +707,10 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ID:   registry.EntityTypeSlug,
 		Page: registry.EntityTypesPage,
 		ByID: registry.EntityTypesBySlug,
-	}); err != nil {
+	},
+		// A deleted type leaves the member lists that named it, so the types holding it are re-read.
+		References(KindEntityType, func(t *registry.EntityType) []string { return t.MemberTypes }, SetNull),
+	); err != nil {
 		return err
 	}
 	if c.Entities, err = s.Register(KindEntity, []Kind{KindBudget, KindRateLimit, KindEntityType}, Loader[registry.Entity]{

@@ -2846,94 +2846,101 @@
               }
             },
             "entities": {
-              "type": "array",
-              "description": "Organization records of every type: teams, customers, business units (Enterprise) and custom types, matched by type and id (or by type and name when id is omitted). Renders into governance.entities.",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "description": "Entity type slug, e.g. 'team', 'customer', 'business_unit' or a custom type"
-                  },
-                  "id": {
-                    "type": "string",
-                    "description": "Record ID"
-                  },
-                  "name": {
-                    "type": "string",
-                    "description": "Record name, unique within its type"
-                  },
-                  "source_id": {
-                    "type": "string",
-                    "description": "Optional external source identifier (e.g. an identity provider group ID), unique within the type"
-                  },
-                  "parents": {
-                    "type": "array",
-                    "description": "Records this record sits in. The parent's type must contain this record's type.",
-                    "items": {
+              "type": "object",
+              "description": "Organization records, in one section per entity type keyed by the type's slug: team, customer, business_unit (Enterprise) and custom types (Enterprise). Records are matched by type and id (or by type and name when id is omitted). Under source_of_truth \"config.json\" a section that is present, empty included, manages its type, and a type without a section is left alone. Renders into governance.entities.",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]{0,31}$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "description": "The records of one entity type. An empty list declares that the type has no records.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "description": "Optional: the slug of the section the record is in. A record that names another type is refused at startup."
+                    },
+                    "id": {
+                      "type": "string",
+                      "description": "Record ID"
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "Record name, unique within its type"
+                    },
+                    "source_id": {
+                      "type": "string",
+                      "description": "Optional external source identifier (e.g. an identity provider group ID), unique within the type"
+                    },
+                    "parents": {
+                      "type": "array",
+                      "description": "Records this record sits in. The parent's type must contain this record's type.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "description": "Parent's entity type slug"
+                          },
+                          "id": {
+                            "type": "string",
+                            "description": "Parent record ID"
+                          },
+                          "primary": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Marks the record's primary parent of that type"
+                          }
+                        },
+                        "required": ["type", "id"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "budgets": {
+                      "type": "array",
+                      "description": "Budgets the record holds, matched to stored budgets by id",
+                      "items": {
+                        "$ref": "#/$defs/budget_line"
+                      }
+                    },
+                    "rate_limit_id": {
+                      "type": "string",
+                      "description": "ID of a rate limit declared in rateLimits that the record holds"
+                    },
+                    "rate_limit": {
+                      "$ref": "#/$defs/rate_limit_line",
+                      "description": "Rate limit the record holds, declared inline"
+                    },
+                    "calendar_aligned": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Snap the record's budget and rate-limit reset windows to calendar boundaries"
+                    },
+                    "disable_content_logging": {
+                      "type": ["boolean", "null"],
+                      "description": "The record's own say on content logging for requests made by or through it. Omit to inherit."
+                    },
+                    "profile": {
                       "type": "object",
-                      "properties": {
-                        "type": {
-                          "type": "string",
-                          "description": "Parent's entity type slug"
-                        },
-                        "id": {
-                          "type": "string",
-                          "description": "Parent record ID"
-                        },
-                        "primary": {
-                          "type": "boolean",
-                          "default": false,
-                          "description": "Marks the record's primary parent of that type"
-                        }
-                      },
-                      "required": ["type", "id"],
-                      "additionalProperties": false
+                      "description": "Record profile data"
+                    },
+                    "config": {
+                      "type": "object",
+                      "description": "Record configuration data"
+                    },
+                    "claims": {
+                      "type": "object",
+                      "description": "Record claims data"
+                    },
+                    "access_profile": {
+                      "type": "string",
+                      "description": "Enterprise: name of the access profile (declared under accessProfiles) this record holds, in place of budgets and a rate limit of its own. Under source_of_truth split it applies when new or changed and dashboard changes are kept otherwise; under config.json it is enforced on every startup and an entry without it has its profile removed."
                     }
                   },
-                  "budgets": {
-                    "type": "array",
-                    "description": "Budgets the record holds, matched to stored budgets by id",
-                    "items": {
-                      "$ref": "#/$defs/budget_line"
-                    }
-                  },
-                  "rate_limit_id": {
-                    "type": "string",
-                    "description": "ID of a rate limit declared in rateLimits that the record holds"
-                  },
-                  "rate_limit": {
-                    "$ref": "#/$defs/rate_limit_line",
-                    "description": "Rate limit the record holds, declared inline"
-                  },
-                  "calendar_aligned": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Snap the record's budget and rate-limit reset windows to calendar boundaries"
-                  },
-                  "disable_content_logging": {
-                    "type": ["boolean", "null"],
-                    "description": "The record's own say on content logging for requests made by or through it. Omit to inherit."
-                  },
-                  "profile": {
-                    "type": "object",
-                    "description": "Record profile data"
-                  },
-                  "config": {
-                    "type": "object",
-                    "description": "Record configuration data"
-                  },
-                  "claims": {
-                    "type": "object",
-                    "description": "Record claims data"
-                  },
-                  "access_profile": {
-                    "type": "string",
-                    "description": "Enterprise: name of the access profile (declared under accessProfiles) this record holds, in place of budgets and a rate limit of its own. Under source_of_truth split it applies when new or changed and dashboard changes are kept otherwise; under config.json it is enforced on every startup and an entry without it has its profile removed."
-                  }
-                },
-                "required": ["type", "name"],
-                "additionalProperties": false
+                  "required": ["name"],
+                  "additionalProperties": false
+                }
               }
             },
             "roles": {

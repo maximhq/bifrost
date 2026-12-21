@@ -78,14 +78,11 @@
 			"providerUsage": "공급자 사용량",
 			"modelRankings": "모델 순위",
 			"mcpUsage": "MCP 사용법",
-			"teamRankings": "팀 순위",
+			"entityTypeRankings": "{{name}} 순위",
 			"userRankings": "사용자 순위",
 			"virtualKeyRankings": "가상 키 순위",
-			"customerRankings": "고객 순위",
-			"buRankings": "BU 순위",
 			"projectRankings": "프로젝트 순위",
-			"appRankings": "앱 순위",
-			"entityRankings": "유형별 순위"
+			"appRankings": "앱 순위"
 		},
 		"export": {
 			"export": "수출",
@@ -148,7 +145,6 @@
 			"groupByModelProvider": "모델 + 공급자",
 			"servedBy": "제공: {{providers}}",
 			"newBadge": "신규",
-			"entityType": "엔터티 유형",
 			"requestsCount_other": "{{formattedCount}}개 요청"
 		},
 		"noModelUsage": "이 기간 동안 사용할 수 있는 모델 사용 데이터가 없어요."

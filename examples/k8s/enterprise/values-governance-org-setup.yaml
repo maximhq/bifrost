@@ -35,24 +35,24 @@ bifrost:
     # profile/config/claims are metadata blocks frequently used with SSO/SCIM mappings.
     # This file intentionally avoids implying users can be created from config.json.
     entities:
-      - type: "customer"
-        id: "customer-enterprise-org"
-        name: "Enterprise Org"
-        rate_limit_id: "rl-org-default"
-      - type: "team"
-        id: "team-platform-core"
-        name: "Platform Core"
-        parents:
-          - type: "customer"
-            id: "customer-enterprise-org"
-            primary: true
-        rate_limit_id: "rl-power-users"
-        profile:
-          business_units:
-            - id: "bu-platform"
-              name: "Platform Engineering"
-            - id: "bu-security"
-              name: "Security Engineering"
+      customer:
+        - id: "customer-enterprise-org"
+          name: "Enterprise Org"
+          rate_limit_id: "rl-org-default"
+      team:
+        - id: "team-platform-core"
+          name: "Platform Core"
+          parents:
+            - type: "customer"
+              id: "customer-enterprise-org"
+              primary: true
+          rate_limit_id: "rl-power-users"
+          profile:
+            business_units:
+              - id: "bu-platform"
+                name: "Platform Engineering"
+              - id: "bu-security"
+                name: "Security Engineering"
 
     # Virtual key bound to platform team.
     virtualKeys:

@@ -658,20 +658,20 @@ curl -X DELETE http://localhost:8080/api/governance/entities/team/{team_id}
 ```json
 {
   "governance": {
-    "entities": [
-      {
-        "type": "team",
-        "id": "team-eng-001",
-        "name": "Engineering Team",
-        "parents": [{ "type": "customer", "id": "customer-acme-corp", "primary": true }]
-      },
-      {
-        "type": "team",
-        "id": "team-sales-001",
-        "name": "Sales Team",
-        "parents": [{ "type": "customer", "id": "customer-acme-corp", "primary": true }]
-      }
-    ],
+    "entities": {
+      "team": [
+        {
+          "id": "team-eng-001",
+          "name": "Engineering Team",
+          "parents": [{ "type": "customer", "id": "customer-acme-corp", "primary": true }]
+        },
+        {
+          "id": "team-sales-001",
+          "name": "Sales Team",
+          "parents": [{ "type": "customer", "id": "customer-acme-corp", "primary": true }]
+        }
+      ]
+    },
     "budgets": [
       {
         "id": "budget-team-eng",
@@ -791,20 +791,20 @@ curl -X DELETE http://localhost:8080/api/governance/entities/customer/{customer_
 ```json
 {
   "governance": {
-    "entities": [
-      {
-        "type": "customer",
-        "id": "customer-acme-corp",
-        "name": "Acme Corporation",
-        "budgets": [{ "id": "budget-customer-acme", "max_limit": 2000.00, "reset_duration": "1M" }]
-      },
-      {
-        "type": "customer",
-        "id": "customer-beta-inc",
-        "name": "Beta Inc",
-        "budgets": [{ "id": "budget-customer-beta", "max_limit": 1500.00, "reset_duration": "1M" }]
-      }
-    ]
+    "entities": {
+      "customer": [
+        {
+          "id": "customer-acme-corp",
+          "name": "Acme Corporation",
+          "budgets": [{ "id": "budget-customer-acme", "max_limit": 2000.00, "reset_duration": "1M" }]
+        },
+        {
+          "id": "customer-beta-inc",
+          "name": "Beta Inc",
+          "budgets": [{ "id": "budget-customer-beta", "max_limit": 1500.00, "reset_duration": "1M" }]
+        }
+      ]
+    }
   }
 }
 ```

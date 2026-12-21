@@ -97,6 +97,8 @@ export interface CreateEntityRequest {
 	calendar_aligned?: boolean;
 	budgets?: CreateBudgetRequest[];
 	rate_limit?: EntityRateLimitRequest;
+	/** The record's own content-logging decision; only types that hold people take one. */
+	disable_content_logging?: boolean;
 }
 
 /** Omitted fields stay as they are; an empty budgets array removes every budget and a rate limit

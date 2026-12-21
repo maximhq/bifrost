@@ -918,15 +918,16 @@ func TestValidateConfigSchema_RateLimit_MissingId(t *testing.T) {
 // Governance Entity Required Fields Tests
 // =============================================================================
 
-// TestValidateConfigSchema_Entity_Valid checks that customer and team records with a type, an id, a
-// name and a primary parent pass validation.
+// TestValidateConfigSchema_Entity_Valid checks that sections of records with an id, a name and a primary
+// parent, an empty section, and a record repeating its section's type pass validation.
 func TestValidateConfigSchema_Entity_Valid(t *testing.T) {
 	validConfig := `{
 		"governance": {
-			"entities": [
-				{"type": "customer", "id": "customer-1", "name": "Acme Corp"},
-				{"type": "team", "id": "team-1", "name": "Engineering", "parents": [{"type": "customer", "id": "customer-1", "primary": true}]}
-			]
+			"entities": {
+				"customer": [{"type": "customer", "id": "customer-1", "name": "Acme Corp"}],
+				"team": [{"id": "team-1", "name": "Engineering", "parents": [{"type": "customer", "id": "customer-1", "primary": true}]}],
+				"business_unit": []
+			}
 		}
 	}`
 
@@ -937,9 +938,9 @@ func TestValidateConfigSchema_Entity_Valid(t *testing.T) {
 }
 
 // TestValidateConfigSchema_Entity_WithoutIDValid checks that a record may omit its id, which the
-// loader matches by type and name.
+// loader matches by its section and name.
 func TestValidateConfigSchema_Entity_WithoutIDValid(t *testing.T) {
-	validConfig := `{"governance": {"entities": [{"type": "team", "name": "Engineering"}]}}`
+	validConfig := `{"governance": {"entities": {"team": [{"name": "Engineering"}]}}}`
 
 	err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t))
 	if err != nil {
@@ -947,19 +948,23 @@ func TestValidateConfigSchema_Entity_WithoutIDValid(t *testing.T) {
 	}
 }
 
-// TestValidateConfigSchema_Entity_MissingType checks that a record without a type fails validation.
-func TestValidateConfigSchema_Entity_MissingType(t *testing.T) {
-	invalidConfig := `{"governance": {"entities": [{"id": "team-1", "name": "Engineering"}]}}`
-
-	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
-	if err == nil {
-		t.Error("expected config missing 'type' in entity to fail validation")
+// TestValidateConfigSchema_Entity_SectionShape checks that entities must be an object of lists keyed by
+// a valid type slug.
+func TestValidateConfigSchema_Entity_SectionShape(t *testing.T) {
+	for name, entities := range map[string]string{
+		"a flat list":                `[{"type": "team", "id": "team-1", "name": "Engineering"}]`,
+		"a section that is no list":  `{"team": {"id": "team-1", "name": "Engineering"}}`,
+		"a section named by no slug": `{"Bad Slug": []}`,
+	} {
+		if err := ValidateConfigSchema([]byte(`{"governance": {"entities": `+entities+`}}`), loadLocalSchema(t)); err == nil {
+			t.Errorf("expected %s to fail validation", name)
+		}
 	}
 }
 
 // TestValidateConfigSchema_Entity_MissingName checks that a record without a name fails validation.
 func TestValidateConfigSchema_Entity_MissingName(t *testing.T) {
-	invalidConfig := `{"governance": {"entities": [{"type": "team", "id": "team-1"}]}}`
+	invalidConfig := `{"governance": {"entities": {"team": [{"id": "team-1"}]}}}`
 
 	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
 	if err == nil {
@@ -970,7 +975,7 @@ func TestValidateConfigSchema_Entity_MissingName(t *testing.T) {
 // TestValidateConfigSchema_Entity_ParentNeedsTypeAndID checks that a parent naming only an id fails
 // validation.
 func TestValidateConfigSchema_Entity_ParentNeedsTypeAndID(t *testing.T) {
-	invalidConfig := `{"governance": {"entities": [{"type": "team", "id": "team-1", "name": "Engineering", "parents": [{"id": "customer-1"}]}]}}`
+	invalidConfig := `{"governance": {"entities": {"team": [{"id": "team-1", "name": "Engineering", "parents": [{"id": "customer-1"}]}]}}}`
 
 	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
 	if err == nil {
@@ -4551,8 +4556,7 @@ func TestSchemaBudgetQuarterStartMonth(t *testing.T) {
 		lineConfig := func(month string) string {
 			return `{
 				"governance": {
-					"entities": [{
-						"type": "customer",
+					"entities": {"customer": [{
 						"id": "c-1",
 						"name": "Acme",
 						"budgets": [{
@@ -4561,7 +4565,7 @@ func TestSchemaBudgetQuarterStartMonth(t *testing.T) {
 							"reset_duration": "1Q",
 							"reset_config": {"quarter_start_month": ` + month + `}
 						}]
-					}]
+					}]}
 				}
 			}`
 		}
@@ -4593,7 +4597,7 @@ func TestSchemaResetConfigRequiresQuarterlyDuration(t *testing.T) {
 			return `{"governance": {"budgets": [` + budget + `]}}`
 		},
 		"$defs/budget_line via entities": func(budget string) string {
-			return `{"governance": {"entities": [{"type": "customer", "id": "c-1", "name": "Acme", "budgets": [` + budget + `]}]}}`
+			return `{"governance": {"entities": {"customer": [{"id": "c-1", "name": "Acme", "budgets": [` + budget + `]}]}}}`
 		},
 	}
 
@@ -4864,7 +4868,7 @@ func TestSchemaContentLoggingLayersAcceptNull(t *testing.T) {
 	compiled := compileSchema(t)
 	layers := map[string]func(value string) string{
 		"team": func(value string) string {
-			return fmt.Sprintf(`{"governance": {"entities": [{"type": "team", "id": "t1", "name": "t1", "disable_content_logging": %s}]}}`, value)
+			return fmt.Sprintf(`{"governance": {"entities": {"team": [{"id": "t1", "name": "t1", "disable_content_logging": %s}]}}}`, value)
 		},
 		"virtual key": func(value string) string {
 			return fmt.Sprintf(`{"governance": {"virtual_keys": [{"id": "vk1", "name": "vk1", "disable_content_logging": %s}]}}`, value)

@@ -5,6 +5,7 @@ import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { useAppDispatch, useAppSelector, useGetMCPAvailableFilterDataQuery } from "@/lib/store";
@@ -24,10 +25,17 @@ import { ExportPopover } from "./components/exportPopover";
 import type { DimensionRankingsTabViewHandle } from "./components/tabViews/dimensionRankingsTabView";
 import type { MCPTabViewHandle } from "./components/tabViews/mcpTabView";
 import type { ModelRankingsTabViewHandle } from "./components/tabViews/modelRankingsTabView";
-import { EntityRankingsTabView } from "./components/tabViews/entityRankingsTabView";
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import type { ProviderUsageTabViewHandle } from "./components/tabViews/providerUsageTabView";
-import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
+import {
+	type DashboardData,
+	type DashboardTab,
+	type ExportTab,
+	dashboardExportTabs,
+	entityRankingsLabel,
+	entityRankingsTab,
+	resolveDashboardTab,
+} from "./utils/exportUtils";
 import { refreshStillRunning } from "./utils/refreshState";
 import { waitForAttachedRefs } from "./utils/waitForRefs";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -173,7 +181,6 @@ export default function DashboardPage() {
 			complexity_mechanisms: parseAsSafeArrayOf.withDefault([]),
 			topic_ids: parseAsSafeArrayOf.withDefault([]),
 			entity: parseAsSafeArrayOf.withDefault([]),
-			entity_type: parseAsString.withDefault(""),
 		},
 		{
 			history: "push",
@@ -181,7 +188,11 @@ export default function DashboardPage() {
 		},
 	);
 
-	const activeTab = (urlState.tab || "overview") as DashboardTab;
+	const { types: entityTypes, isLoading: entityTypesLoading } = useEntityTypes();
+	const linkedTab = resolveDashboardTab(urlState.tab, entityTypes);
+	const activeTab: DashboardTab = linkedTab ?? "overview";
+	// Until the types load, a link to a type's rankings cannot be told from a tab that does not exist.
+	const resolvingTab = !linkedTab && entityTypesLoading;
 
 	// Only fetch MCP filter options while the MCP tab is active.
 	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery(undefined, {
@@ -326,28 +337,29 @@ export default function DashboardPage() {
 	const providerRef = useRef<ProviderUsageTabViewHandle>(null);
 	const mcpRef = useRef<MCPTabViewHandle>(null);
 	const modelRankingsRef = useRef<ModelRankingsTabViewHandle>(null);
-	const teamRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
-	const customerRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
-	const buRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const projectRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const userRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const virtualKeyRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const appRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
-	const entityRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
+	const entityRankingsRefs = useRef(new Map<string, RefObject<DimensionRankingsTabViewHandle | null>>());
+	/** The ref of one entity type's rankings tab, made on first use because types come and go. */
+	const entityRankingsRef = useCallback((slug: string) => {
+		const existing = entityRankingsRefs.current.get(slug);
+		if (existing) return existing;
+		const created: RefObject<DimensionRankingsTabViewHandle | null> = { current: null };
+		entityRankingsRefs.current.set(slug, created);
+		return created;
+	}, []);
 
 	const allRefs = [
 		overviewRef,
 		providerRef,
 		mcpRef,
 		modelRankingsRef,
-		teamRankingsRef,
-		customerRankingsRef,
-		buRankingsRef,
 		projectRankingsRef,
 		userRankingsRef,
 		virtualKeyRankingsRef,
 		appRankingsRef,
-		entityRankingsRef,
 	];
 
 	const getDashboardData = useCallback((): DashboardData => {
@@ -365,20 +377,21 @@ export default function DashboardPage() {
 			providerTokenData: null,
 			providerLatencyData: null,
 			rankingsData: null,
-			teamRankingsData: null,
-			customerRankingsData: null,
-			buRankingsData: null,
+			entityRankings: entityTypes.map((type) => ({
+				tab: entityRankingsTab(type.slug),
+				typeName: type.name,
+				data: entityRankingsRef(type.slug).current?.getRankings() ?? null,
+			})),
 			projectRankingsData: null,
 			userRankingsData: null,
 			virtualKeyRankingsData: null,
 			appRankingsData: null,
-			entityRankingsData: null,
 			mcpHistogramData: null,
 			mcpCostData: null,
 			mcpTopToolsData: null,
 			...merged,
 		};
-	}, []);
+	}, [entityTypes, entityRankingsRef]);
 
 	// Which scope the in-flight export covers; null when not exporting.
 	// "all" force-mounts every tab, a single tab exports only what is open.
@@ -390,42 +403,43 @@ export default function DashboardPage() {
 	/** True while this tab is part of the running export, so rankings render their uncapped snapshot. */
 	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
 
-	const handlePreloadData = useCallback(async (scope: ExportTab) => {
-		// Ensure lazy tab chunks are loaded before force-mounting so every tab ref
-		// attaches in time for export data loading and PDF DOM capture.
-		await preloadTabChunks(scope);
-		// For an all-tabs export, force-mount every tab before loading: Radix
-		// unmounts inactive TabsContent, so an inactive tab view has no ref yet
-		// and would never load its export snapshot - the report would only cover
-		// the tab that happened to be open. A single-tab export deliberately
-		// skips this, so only the open tab's data reaches the export.
-		setExportScope(scope);
-		await nextFrames();
+	const handlePreloadData = useCallback(
+		async (scope: ExportTab) => {
+			// Ensure lazy tab chunks are loaded before force-mounting so every tab ref
+			// attaches in time for export data loading and PDF DOM capture.
+			await preloadTabChunks(scope);
+			// For an all-tabs export, force-mount every tab before loading: Radix
+			// unmounts inactive TabsContent, so an inactive tab view has no ref yet
+			// and would never load its export snapshot - the report would only cover
+			// the tab that happened to be open. A single-tab export deliberately
+			// skips this, so only the open tab's data reaches the export.
+			setExportScope(scope);
+			await nextFrames();
 
-		const refsByTab: Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>> = {
-			overview: overviewRef,
-			"provider-usage": providerRef,
-			mcp: mcpRef,
-			rankings: modelRankingsRef,
-			"team-rankings": teamRankingsRef,
-			"customer-rankings": customerRankingsRef,
-			"bu-rankings": buRankingsRef,
-			"project-rankings": projectRankingsRef,
-			"user-rankings": userRankingsRef,
-			"virtual-key-rankings": virtualKeyRankingsRef,
-			"app-rankings": appRankingsRef,
-			"entity-rankings": entityRankingsRef,
-		};
+			const refsByTab: Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>> = {
+				overview: overviewRef,
+				"provider-usage": providerRef,
+				mcp: mcpRef,
+				rankings: modelRankingsRef,
+				...Object.fromEntries(entityTypes.map((type) => [entityRankingsTab(type.slug), entityRankingsRef(type.slug)])),
+				"project-rankings": projectRankingsRef,
+				"user-rankings": userRankingsRef,
+				"virtual-key-rankings": virtualKeyRankingsRef,
+				"app-rankings": appRankingsRef,
+			};
 
-		const selected: Partial<Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>>> =
-			scope === "all" ? refsByTab : { [scope]: refsByTab[scope] };
-		await waitForAttachedRefs(selected);
-		await Promise.all(Object.values(selected).map((r) => r?.current?.loadData()));
+			const selected: Record<string, RefObject<{ loadData: () => Promise<void> } | null>> = scope === "all"
+				? refsByTab
+				: { [scope]: refsByTab[scope] };
+			await waitForAttachedRefs(selected);
+			await Promise.all(Object.values(selected).map((r) => r.current?.loadData()));
 
-		// Let the loaded snapshots commit before the caller reads getData() or
-		// captures the DOM.
-		await nextFrames();
-	}, []);
+			// Let the loaded snapshots commit before the caller reads getData() or
+			// captures the DOM.
+			await nextFrames();
+		},
+		[entityTypes, entityRankingsRef],
+	);
 
 	// Tab change handler
 	const handleTabChange = useCallback(
@@ -588,12 +602,12 @@ export default function DashboardPage() {
 			window.dispatchEvent(new Event("resize"));
 			await nextFrames();
 
-			const tabs = scope === "all" ? DASHBOARD_EXPORT_TABS : DASHBOARD_EXPORT_TABS.filter((t) => t.value === scope);
+			const tabs = dashboardExportTabs(entityTypes).filter((tab) => scope === "all" || tab.value === scope);
 			return tabs
 				.map(({ sectionId, label }) => ({ element: document.getElementById(sectionId), label }))
 				.filter((s): s is { element: HTMLElement; label: string } => s.element !== null);
 		},
-		[handlePreloadData],
+		[handlePreloadData, entityTypes],
 	);
 
 	const handleExportDone = useCallback(() => {
@@ -654,10 +668,10 @@ export default function DashboardPage() {
 			<ScrollArea className="bg-card flex min-w-0 flex-1 flex-col gap-4 rounded-md border" viewportClassName="no-table">
 				<div className="p-4">
 					{/* Tabs */}
-					<Tabs value={activeTab} onValueChange={handleTabChange}>
+					<Tabs value={resolvingTab ? "" : activeTab} onValueChange={handleTabChange}>
 						<div className="mb-2 flex flex-col gap-2 lg:flex-row lg:items-center">
 							{/* min-w-0 keeps the tab strip from pushing the filters off the row —
-							    there are eleven tabs. TabsList collapses whatever does not fit
+							    every entity type adds a tab. TabsList collapses whatever does not fit
 							    into its own dropdown, so no horizontal scrolling is needed. */}
 							<div className="max-w-full min-w-0 flex-1">
 								{/* Stays w-max: TabsTrigger is flex-1, so a full-width list would
@@ -693,15 +707,21 @@ export default function DashboardPage() {
 									>
 										{t("dashboard.tabs.mcpUsage")}
 									</TabsTrigger>
-									<TabsTrigger
-										className="shrink-0"
-										value="team-rankings"
-										data-testid="dashboard-tab-team-rankings"
-										onMouseEnter={() => void loadDimensionRankingsTabView()}
-										onFocus={() => void loadDimensionRankingsTabView()}
-									>
-										{t("dashboard.tabs.teamRankings")}
-									</TabsTrigger>
+									{entityTypes.map((type) => {
+										const tab = entityRankingsTab(type.slug);
+										return (
+											<TabsTrigger
+												key={type.slug}
+												className="shrink-0"
+												value={tab}
+												data-testid={`dashboard-tab-${tab}`}
+												onMouseEnter={() => void loadDimensionRankingsTabView()}
+												onFocus={() => void loadDimensionRankingsTabView()}
+											>
+												{entityRankingsLabel(type)}
+											</TabsTrigger>
+										);
+									})}
 									<TabsTrigger
 										className="shrink-0"
 										value="user-rankings"
@@ -722,24 +742,6 @@ export default function DashboardPage() {
 									</TabsTrigger>
 									<TabsTrigger
 										className="shrink-0"
-										value="customer-rankings"
-										data-testid="dashboard-tab-customer-rankings"
-										onMouseEnter={() => void loadDimensionRankingsTabView()}
-										onFocus={() => void loadDimensionRankingsTabView()}
-									>
-										{t("dashboard.tabs.customerRankings")}
-									</TabsTrigger>
-									<TabsTrigger
-										className="shrink-0"
-										value="bu-rankings"
-										data-testid="dashboard-tab-bu-rankings"
-										onMouseEnter={() => void loadDimensionRankingsTabView()}
-										onFocus={() => void loadDimensionRankingsTabView()}
-									>
-										{t("dashboard.tabs.buRankings")}
-									</TabsTrigger>
-									<TabsTrigger
-										className="shrink-0"
 										value="project-rankings"
 										data-testid="dashboard-tab-project-rankings"
 										onMouseEnter={() => void loadDimensionRankingsTabView()}
@@ -754,9 +756,6 @@ export default function DashboardPage() {
 										onFocus={() => void loadDimensionRankingsTabView()}
 									>
 										{t("dashboard.tabs.appRankings")}
-									</TabsTrigger>
-									<TabsTrigger value="entity-rankings" data-testid="dashboard-tab-entity-rankings">
-										{t("dashboard.tabs.entityRankings")}
 									</TabsTrigger>
 								</TabsList>
 							</div>
@@ -780,6 +779,7 @@ export default function DashboardPage() {
 								<ExportPopover
 									getData={getDashboardData}
 									activeTab={activeTab}
+									activeTabLabel={dashboardExportTabs(entityTypes).find((tab) => tab.value === activeTab)?.label ?? ""}
 									onPreloadData={handlePreloadData}
 									onPdfExport={handlePdfExport}
 									onExportStart={handleExportStart}
@@ -835,13 +835,14 @@ export default function DashboardPage() {
 								/>
 							</div>
 						</div>
+						{resolvingTab && <TabViewLoading />}
 						{/* Overview Tab */}
 						<TabsContent value="overview" {...(exportingAll && { forceMount: true })}>
 							<div id="dashboard-section-overview">
 								<OverviewTabView
 									ref={overviewRef}
 									filters={filters}
-									active={activeTab === "overview" || exportingAll}
+									active={(activeTab === "overview" && !resolvingTab) || exportingAll}
 									startTime={urlState.start_time}
 									endTime={urlState.end_time}
 									volumeChartType={toChartType(urlState.volume_chart)}
@@ -934,59 +935,27 @@ export default function DashboardPage() {
 							</div>
 						</TabsContent>
 
-						{/* Team Rankings Tab */}
-						<TabsContent value="team-rankings" {...(exportingAll && { forceMount: true })}>
-							<div id="dashboard-section-team-rankings">
-								<Suspense fallback={<TabViewLoading />}>
-									<DimensionRankingsTabView
-										ref={teamRankingsRef}
-										filters={filters}
-										active={activeTab === "team-rankings" || exportingAll}
-										dimension="team"
-										dimensionLabel={t("labels.team")}
-										testIdPrefix="dashboard-team-rankings"
-										dataKey="teamRankingsData"
-										pdfMode={isExportingTab("team-rankings")}
-									/>
-								</Suspense>
-							</div>
-						</TabsContent>
-
-						{/* Customer Rankings Tab */}
-						<TabsContent value="customer-rankings" {...(exportingAll && { forceMount: true })}>
-							<div id="dashboard-section-customer-rankings">
-								<Suspense fallback={<TabViewLoading />}>
-									<DimensionRankingsTabView
-										ref={customerRankingsRef}
-										filters={filters}
-										active={activeTab === "customer-rankings" || exportingAll}
-										dimension="customer"
-										dimensionLabel={t("labels.customer")}
-										testIdPrefix="dashboard-customer-rankings"
-										dataKey="customerRankingsData"
-										pdfMode={isExportingTab("customer-rankings")}
-									/>
-								</Suspense>
-							</div>
-						</TabsContent>
-
-						{/* Business Unit Rankings Tab */}
-						<TabsContent value="bu-rankings" {...(exportingAll && { forceMount: true })}>
-							<div id="dashboard-section-bu-rankings">
-								<Suspense fallback={<TabViewLoading />}>
-									<DimensionRankingsTabView
-										ref={buRankingsRef}
-										filters={filters}
-										active={activeTab === "bu-rankings" || exportingAll}
-										dimension="business_unit"
-										dimensionLabel={t("labels.businessUnit")}
-										testIdPrefix="dashboard-bu-rankings"
-										dataKey="buRankingsData"
-										pdfMode={isExportingTab("bu-rankings")}
-									/>
-								</Suspense>
-							</div>
-						</TabsContent>
+						{/* One rankings tab per entity type */}
+						{entityTypes.map((type) => {
+							const tab = entityRankingsTab(type.slug);
+							return (
+								<TabsContent key={type.slug} value={tab} {...(exportingAll && { forceMount: true })}>
+									<div id={`dashboard-section-${tab}`}>
+										<Suspense fallback={<TabViewLoading />}>
+											<DimensionRankingsTabView
+												ref={entityRankingsRef(type.slug)}
+												filters={filters}
+												active={activeTab === tab || exportingAll}
+												dimension={`entity:${type.slug}`}
+												dimensionLabel={type.name}
+												testIdPrefix={`dashboard-${tab}`}
+												pdfMode={isExportingTab(tab)}
+											/>
+										</Suspense>
+									</div>
+								</TabsContent>
+							);
+						})}
 
 						{/* Project Rankings Tab */}
 						<TabsContent value="project-rankings" {...(exportingAll && { forceMount: true })}>
@@ -1056,19 +1025,6 @@ export default function DashboardPage() {
 										pdfMode={isExportingTab("app-rankings")}
 									/>
 								</Suspense>
-							</div>
-						</TabsContent>
-						{/* Rankings for the records of any entity type */}
-						<TabsContent value="entity-rankings" {...(isExportingTab("entity-rankings") && { forceMount: true })}>
-							<div id="dashboard-section-entity-rankings">
-								<EntityRankingsTabView
-									ref={entityRankingsRef}
-									filters={filters}
-									active={activeTab === "entity-rankings" || isExportingTab("entity-rankings")}
-									entityType={urlState.entity_type}
-									onEntityTypeChange={(entityType) => setUrlState({ entity_type: entityType })}
-									pdfMode={isExportingTab("entity-rankings")}
-								/>
 							</div>
 						</TabsContent>
 					</Tabs>

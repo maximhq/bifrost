@@ -39,7 +39,7 @@ export type VirtualKeyAssignee = Pick<User, "id" | "name" | "email">;
  * resolve for a whole page at a time. The per-VK /users request is only a fallback for rows
  * that came from a path which does not populate that field, so the common case costs no extra
  * request per row. Either source yields at most one user: the enterprise schema enforces a
- * uniqueIndex on TableVirtualKeyUser.virtual_key_id.
+ * key's single owner.
  */
 export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	assignedUsers: VirtualKeyAssignee[];

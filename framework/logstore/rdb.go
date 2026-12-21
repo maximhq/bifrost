@@ -240,10 +240,42 @@ func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) 
 	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
 }
 
-// entityIDsFilterSQL matches rows attributed to every one of keys ("<entity_type>:<id>") in
-// entity_ids. Postgres uses one containment test guarded like the other array filters, so the
-// partial GIN index applies; SQLite and ClickHouse read the JSON text with their own functions.
+// sqliteEntityIDsArrayExpr reads entity_ids as a JSON array, [] when it holds none. The guard picks
+// what json_each reads, as in dimensionMembershipFilterSQL.
+const sqliteEntityIDsArrayExpr = "CASE WHEN entity_ids IS NOT NULL AND json_valid(entity_ids) AND json_type(entity_ids) = 'array' THEN entity_ids ELSE '[]' END"
+
+// entityIDsFilterSQL matches rows attributed to every one of keys ("<entity_type>:<id>"). Teams,
+// customers and business units are matched on their own columns, which rows written before entity_ids
+// existed carry too; every other type is matched in entity_ids.
 func entityIDsFilterSQL(dialect string, keys []string) (string, []interface{}) {
+	var conds []string
+	var args []interface{}
+	var rest []string
+	for _, key := range keys {
+		entityType, id, _ := strings.Cut(key, ":")
+		columns, ok := builtinEntityColumns[entityType]
+		if !ok || id == "" {
+			rest = append(rest, key)
+			continue
+		}
+		sql, sqlArgs := dimensionMembershipFilterSQL(dialect, columns.scalar, columns.array, []string{id})
+		conds = append(conds, sql)
+		args = append(args, sqlArgs...)
+	}
+	if len(rest) > 0 {
+		sql, sqlArgs := entityIDsColumnFilterSQL(dialect, rest)
+		conds = append(conds, sql)
+		args = append(args, sqlArgs...)
+	}
+	if len(conds) == 1 {
+		return conds[0], args
+	}
+	return "(" + strings.Join(conds, " AND ") + ")", args
+}
+
+// entityIDsColumnFilterSQL matches rows whose entity_ids holds every one of keys. Postgres uses one containment test guarded like the other array filters, so the
+// partial GIN index applies; SQLite and ClickHouse read the JSON text with their own functions.
+func entityIDsColumnFilterSQL(dialect string, keys []string) (string, []interface{}) {
 	switch dialect {
 	case "postgres":
 		frag, _ := sonic.Marshal(keys)
@@ -257,12 +289,10 @@ func entityIDsFilterSQL(dialect string, keys []string) (string, []interface{}) {
 		}
 		return fmt.Sprintf("hasAll(%s, [%s])", chEntityIDsArrayExpr, placeholders), args
 	case "sqlite":
-		// The guard picks what json_each reads, as in dimensionMembershipFilterSQL.
-		source := "CASE WHEN entity_ids IS NOT NULL AND json_valid(entity_ids) AND json_type(entity_ids) = 'array' THEN entity_ids ELSE '[]' END"
 		conds := make([]string, len(keys))
 		args := make([]interface{}, len(keys))
 		for i, key := range keys {
-			conds[i] = "EXISTS (SELECT 1 FROM json_each(" + source + ") WHERE value = ?)"
+			conds[i] = "EXISTS (SELECT 1 FROM json_each(" + sqliteEntityIDsArrayExpr + ") WHERE value = ?)"
 			args[i] = key
 		}
 		return "(" + strings.Join(conds, " AND ") + ")", args
@@ -1739,7 +1769,7 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 			// with the (always-raw) row list rendered alongside it. Long windows
 			// keep the matview win because raw COUNT over multi-day ranges is the
 			// expensive path.
-			if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+			if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 				c, err := s.getCountFromMatView(gCtx, filters)
 				if !s.fallBackToRaw(err) {
 					totalCount = c
@@ -2427,7 +2457,7 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 	// the raw table even if matview-eligible, so /api/logs/stats stays
 	// consistent with the real-time /api/logs row list. See
 	// canUseMatViewForFreshAggregate.
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if stats, err := s.getStatsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return stats, err
 		}
@@ -3618,7 +3648,7 @@ func (s *RDBLogStore) buildLatencyHistogramResult(ctx context.Context, computedB
 // buckets, which visibly inflates rankings against the raw-path stats and
 // cost-histogram totals shown on the same dashboard.
 func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilters) (*ModelRankingResult, error) {
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if res, err := s.getModelRankingsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3819,7 +3849,7 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 // buckets, which visibly inflates rankings against the raw-path stats and
 // cost-histogram totals shown on the same dashboard.
 func (s *RDBLogStore) GetUserRankings(ctx context.Context, filters SearchFilters) (*UserRankingResult, error) {
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if res, err := s.getUserRankingsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3941,7 +3971,7 @@ func (s *RDBLogStore) GetUserRankings(ctx context.Context, filters SearchFilters
 // from the raw table, so the totals stay exactly inside the window; everything else
 // reads the raw logs table with the same status and user filters as GetUserRankings.
 func (s *RDBLogStore) GetUserSpend(ctx context.Context, filters SearchFilters) ([]UserSpendEntry, error) {
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) &&
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) &&
 		!isDegenerateHybridWindow(filters.StartTime, filters.EndTime) {
 		entries, err := s.getUserSpendHybrid(ctx, filters)
 		if !s.fallBackToRaw(err) {
@@ -4058,7 +4088,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 	// cost-histogram totals shown on the same dashboard. Bucketed dimensions
 	// always use the raw path — the matview reader has neither an Unassigned
 	// bucket nor the array columns the fan-out needs.
-	if !src.Bucketed && !dimensionColumns[dimension].RawOnly && s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if !src.Bucketed && !dimensionColumns[dimension].RawOnly && s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if res, err := s.getDimensionRankingsFromMatView(ctx, filters, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4101,9 +4131,13 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		return nil, fmt.Errorf("failed to get dimension rankings for %s: %w", dimension, err)
 	}
 
-	hidden, hasHidden, err := s.hiddenDimensionTotals(ctx, src, idCol, filters)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get hidden dimension totals for %s: %w", dimension, err)
+	var hidden dimensionTotals
+	var hasHidden bool
+	if src.Bucketed {
+		var err error
+		if hidden, hasHidden, err = s.hiddenDimensionTotals(ctx, src, idCol, filters); err != nil {
+			return nil, fmt.Errorf("failed to get hidden dimension totals for %s: %w", dimension, err)
+		}
 	}
 
 	if len(currentResults) == 0 && !hasHidden {
@@ -7821,13 +7855,10 @@ type dimensionTotals struct {
 }
 
 // hiddenDimensionTotals sums the caller's rows in the window whose id on this
-// dimension it may not be shown, which become the Other ranking row. ok is
-// false when nothing is hidden.
+// dimension it may not be shown, which become the Other ranking row. idCol is
+// the dimension the ceiling is looked up by. ok is false when nothing is hidden.
 func (s *RDBLogStore) hiddenDimensionTotals(ctx context.Context, src dimensionReadSource, idCol string, filters SearchFilters) (dimensionTotals, bool, error) {
 	var totals dimensionTotals
-	if !src.Bucketed {
-		return totals, false, nil
-	}
 	q := src.base(s.scopedLogsDB(ctx))
 	q = s.applyFilters(q, filters)
 	q = q.Where("status IN ?", terminalLogStatuses)

@@ -111,7 +111,7 @@ entity-types:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-type-by-slug:
   put:
@@ -164,7 +164,7 @@ entity-type-by-slug:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   delete:
     operationId: deleteEntityType
@@ -216,7 +216,7 @@ entity-type-by-slug:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-type-attachment:
   put:
@@ -234,6 +234,7 @@ entity-type-attachment:
         | Permission | Granted via |
         | --- | --- |
         | `EntityTypes:Update` | RBAC role or API key scope |
+        | `Entities:<child_type>:Update` | RBAC role or API key scope, for each link in `links` |
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Change what an entity type holds
@@ -251,7 +252,7 @@ entity-type-attachment:
         in: query
         description: >-
           Preview the change without applying it (the default). Send `false` to apply it; the response
-          then carries the same impact under `impact`.
+          then carries the same impact under `impact`. Any other value is a 400.
         schema:
           type: boolean
           default: true
@@ -290,7 +291,7 @@ entity-type-attachment:
             schema:
               $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-type-relations:
   post:
@@ -308,6 +309,7 @@ entity-type-relations:
         | Permission | Granted via |
         | --- | --- |
         | `EntityTypes:Create` | RBAC role or API key scope |
+        | `Entities:<child_type>:Update` | RBAC role or API key scope, for each link in `links` |
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Let an entity type contain another type
@@ -322,7 +324,7 @@ entity-type-relations:
         in: query
         description: >-
           Preview the change without applying it (the default). Send `false` to apply it; the response
-          then carries the same impact under `impact`.
+          then carries the same impact under `impact`. Any other value is a 400.
         schema:
           type: boolean
           default: true
@@ -361,7 +363,7 @@ entity-type-relations:
             schema:
               $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-type-relation-by-member:
   delete:
@@ -399,7 +401,7 @@ entity-type-relation-by-member:
         in: query
         description: >-
           Preview the change without applying it (the default). Send `false` to apply it; the response
-          then carries the same impact under `impact`.
+          then carries the same impact under `impact`. Any other value is a 400.
         schema:
           type: boolean
           default: true
@@ -432,7 +434,7 @@ entity-type-relation-by-member:
             schema:
               $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entities:
   get:
@@ -485,6 +487,15 @@ entities:
           type: integer
           minimum: 0
           default: 0
+      - name: from_memory
+        in: query
+        description: >-
+          If true, answers from the memory of the instance that serves the request instead of the
+          database, to check what that instance enforces. `search`, the parent filters and paging still apply; access profile, config, claims and
+          timestamps are left out.
+        schema:
+          type: boolean
+          default: false
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -548,7 +559,7 @@ entities:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entities-by-id:
   get:
@@ -570,6 +581,15 @@ entities-by-id:
     parameters:
       - $ref: "#/_parameters/entity_type"
       - $ref: "#/_parameters/entity_id"
+      - name: from_memory
+        in: query
+        description: >-
+          If true, answers from the memory of the instance that serves the request instead of the
+          database, to check what that instance enforces. Access profile, config, claims and timestamps are left
+          out.
+        schema:
+          type: boolean
+          default: false
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -648,7 +668,7 @@ entities-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   delete:
     operationId: deleteEntity
@@ -687,7 +707,7 @@ entities-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-links:
   get:
@@ -774,7 +794,7 @@ entity-links:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-link-by-parent:
   delete:
@@ -825,7 +845,7 @@ entity-link-by-parent:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-members:
   get:
@@ -954,7 +974,7 @@ entity-members:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 entity-member-by-id:
   delete:
@@ -1007,49 +1027,7 @@ entity-member-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
-
-entity-membership-why:
-  get:
-    operationId: explainEntityMembership
-    x-mint:
-      metadata:
-        tag: Enterprise
-      content: |
-        <Note>
-          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
-        </Note>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `Entities:<entity_type>:View` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Explain why a user belongs to a record
-    description: |
-      Returns every path through which the user belongs to the record: a one-step path is a
-      direct membership, a longer one runs from a record the user belongs to up through its
-      parents.
-    tags:
-      - Governance
-    parameters:
-      - $ref: "#/_parameters/entity_type"
-      - $ref: "#/_parameters/entity_id"
-      - $ref: "#/_parameters/user_id"
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      "200":
-        description: Successful response
-        content:
-          application/json:
-            schema:
-              $ref: "../../schemas/management/entities.yaml#/EntityMembershipExplanation"
-      "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 user-entities:
   get:
@@ -1111,6 +1089,8 @@ user-entities:
         | Permission | Granted via |
         | --- | --- |
         | `Users:Update` | RBAC role or API key scope |
+        | `Entities:<entity_type>:Create` | RBAC role or API key scope, for each type the request adds the user to |
+        | `Entities:<entity_type>:Delete` | RBAC role or API key scope, for each type the request removes the user from |
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Replace a user's manual memberships
@@ -1143,6 +1123,12 @@ user-entities:
           application/json:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "403":
+        description: The request adds or removes a membership of a type the caller may not change; nothing is saved
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "404":
         description: User or record not found
         content:
@@ -1150,4 +1136,4 @@ user-entities:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"

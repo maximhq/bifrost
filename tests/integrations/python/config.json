@@ -1873,14 +1873,15 @@
         "virtual_key_id": "vk-harness-relay-budget"
       }
     ],
-    "entities": [
-      {
-        "type": "team",
-        "id": "team-nocontent",
-        "name": "Test Team (content logging off)",
-        "disable_content_logging": true
-      }
-    ],
+    "entities": {
+      "team": [
+        {
+          "id": "team-nocontent",
+          "name": "Test Team (content logging off)",
+          "disable_content_logging": true
+        }
+      ]
+    },
     "virtual_keys": [
       {
         "name": "Harness config.json budget key",

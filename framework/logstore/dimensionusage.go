@@ -1,6 +1,7 @@
 package logstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -38,6 +39,8 @@ type usageRead struct {
 	src     dimensionReadSource
 	idCol   string
 	filters SearchFilters
+	// ceiling is the dimension the caller's ceiling is looked up by, when it is not idCol.
+	ceiling string
 	// ownIDs holds the filter on the dimension's own ids when it is applied to
 	// the fanned-out id rather than to each row's id columns.
 	ownIDs []string
@@ -125,7 +128,7 @@ func (s *RDBLogStore) rollupUsageQuery(ctx context.Context, read usageRead) *gor
 	q := read.src.base(s.scopedLogsDB(ctx))
 	q = s.applyFilters(q, read.filters)
 	q = q.Where("status IN ?", terminalLogStatuses)
-	q = applyDimensionCeiling(ctx, q, read.src, read.idCol)
+	q = applyDimensionCeiling(ctx, q, read.src, cmp.Or(read.ceiling, read.idCol))
 	if !read.src.Bucketed {
 		q = q.Where(fmt.Sprintf("%s IS NOT NULL AND %s != ''", read.idCol, read.idCol))
 	}

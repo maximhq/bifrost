@@ -132,7 +132,6 @@ var resourceRegistry = map[string]resourceDescriptor{
 		"members":       {Method: http.MethodGet, Path: "/api/governance/entities/{entity_type}/{entity_id}/members", Arguments: []string{"entity-type", "entity-id"}, Auth: client.AuthManagement},
 		"add-member":    {Method: http.MethodPost, Path: "/api/governance/entities/{entity_type}/{entity_id}/members", Arguments: []string{"entity-type", "entity-id"}, Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
 		"remove-member": {Method: http.MethodDelete, Path: "/api/governance/entities/{entity_type}/{entity_id}/members/{user_id}", Arguments: []string{"entity-type", "entity-id", "user-id"}, Auth: client.AuthManagement, Destructive: true},
-		"why":           {Method: http.MethodGet, Path: "/api/governance/entities/{entity_type}/{entity_id}/why/{user_id}", Arguments: []string{"entity-type", "entity-id", "user-id"}, Auth: client.AuthManagement},
 
 		"access-profile":                       {Method: http.MethodGet, Path: "/api/governance/entities/{entity_type}/{entity_id}/access-profile", Arguments: []string{"entity-type", "entity-id"}, Auth: client.AuthManagement},
 		"attach-access-profile":                {Method: http.MethodPost, Path: "/api/governance/entities/{entity_type}/{entity_id}/access-profile", Arguments: []string{"entity-type", "entity-id"}, Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},

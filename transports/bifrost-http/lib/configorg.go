@@ -20,37 +20,90 @@ import (
 // key names its owner with owner {type, id}. These helpers validate those declarations and turn them
 // into what is stored: entity types, records, links, and owner pairs.
 
-// EntityTypeEnsurer registers a built-in entity type a build ships, when it is missing, inside tx.
-type EntityTypeEnsurer func(ctx context.Context, tx *gorm.DB) error
+// EntityTypeEnsurer registers the entity type a slug names, inside tx, when it is a built-in type the
+// build ships and it is missing. It does nothing for any other type.
+type EntityTypeEnsurer func(ctx context.Context, tx *gorm.DB, entityType string) error
 
 var (
-	entityTypeEnsurersMu sync.RWMutex
-	entityTypeEnsurers   = map[string]EntityTypeEnsurer{}
+	entityTypeEnsurerMu sync.RWMutex
+	entityTypeEnsurer   EntityTypeEnsurer
 )
 
-// RegisterEntityTypeEnsurer tells the config.json sync how to register a built-in type beyond team and
-// customer, so a file declaring records of that type brings the type back after it was deleted, as
-// it does for teams and customers. Register before LoadConfig.
-func RegisterEntityTypeEnsurer(slug string, ensure EntityTypeEnsurer) {
-	entityTypeEnsurersMu.Lock()
-	defer entityTypeEnsurersMu.Unlock()
-	entityTypeEnsurers[slug] = ensure
+// RegisterConfigEntityTypes makes the config.json sync read entity types beyond team and customer, for
+// a build that has them. Without it a file's other types are skipped with a warning and what the
+// database holds of them is left alone. nil unregisters. Register before LoadConfig.
+func RegisterConfigEntityTypes(ensure EntityTypeEnsurer) {
+	entityTypeEnsurerMu.Lock()
+	defer entityTypeEnsurerMu.Unlock()
+	entityTypeEnsurer = ensure
 }
 
-// ensureRecordType registers the record's type when it is a built-in type that is missing. A type
-// that is neither built in nor registered must already exist, or be declared in entity_types.
+// registeredEntityTypeEnsurer returns the registered ensurer, or nil.
+func registeredEntityTypeEnsurer() EntityTypeEnsurer {
+	entityTypeEnsurerMu.RLock()
+	defer entityTypeEnsurerMu.RUnlock()
+	return entityTypeEnsurer
+}
+
+// configReadsEntityType reports whether this build syncs records of the type from config.json.
+func configReadsEntityType(entityType string) bool {
+	switch entityType {
+	case schemas.EntityTypeTeam, schemas.EntityTypeCustomer:
+		return true
+	}
+	return registeredEntityTypeEnsurer() != nil
+}
+
+// ensureRecordType registers the record's type when it is a built-in type that is missing. Any other
+// type must already exist, or be declared in entity_types.
 func ensureRecordType(ctx context.Context, tx *gorm.DB, entityType string) error {
 	switch entityType {
 	case schemas.EntityTypeTeam, schemas.EntityTypeCustomer:
 		return configstoreTables.EnsureBuiltInEntityTypes(tx.WithContext(ctx), entityType)
 	}
-	entityTypeEnsurersMu.RLock()
-	ensure := entityTypeEnsurers[entityType]
-	entityTypeEnsurersMu.RUnlock()
-	if ensure == nil {
-		return nil
+	if ensure := registeredEntityTypeEnsurer(); ensure != nil {
+		return ensure(ctx, tx.WithContext(ctx), entityType)
 	}
-	return ensure(ctx, tx.WithContext(ctx))
+	return nil
+}
+
+// dropUnreadEntityTypes removes, with one warning per type, the types this build does not read from
+// config.json: their declarations, their records, the links the remaining records name to them, the
+// listed limits they own, and their ownership of virtual keys.
+func dropUnreadEntityTypes(gov *configstore.GovernanceConfig, warn func(string, ...any)) {
+	if gov == nil || registeredEntityTypeEnsurer() != nil {
+		return
+	}
+	warned := map[string]bool{}
+	unread := func(entityType string) bool {
+		// A missing type is reported by validateEntityConfigs.
+		if entityType == "" || configReadsEntityType(entityType) {
+			return false
+		}
+		if !warned[entityType] {
+			warned[entityType] = true
+			warn("config.json uses entity type %q, which this build does not have: only teams and customers are read, so it is skipped", entityType)
+		}
+		return true
+	}
+	gov.EntityTypes = slices.DeleteFunc(gov.EntityTypes, func(t configstore.EntityTypeConfig) bool { return unread(t.Slug) })
+	for i := range gov.EntityTypes {
+		gov.EntityTypes[i].MemberTypes = slices.DeleteFunc(gov.EntityTypes[i].MemberTypes, unread)
+	}
+	gov.Entities = slices.DeleteFunc(gov.Entities, func(e configstore.EntityConfig) bool { return unread(e.Type) })
+	for i := range gov.Entities {
+		gov.Entities[i].Parents = slices.DeleteFunc(gov.Entities[i].Parents, func(p configstore.EntityParentConfig) bool { return unread(p.Type) })
+	}
+	unreadOwner := func(ownerType *string) bool {
+		return ownerType != nil && isRecordOwnerType(*ownerType) && unread(*ownerType)
+	}
+	gov.Budgets = slices.DeleteFunc(gov.Budgets, func(b configstoreTables.TableBudget) bool { return unreadOwner(b.OwnerType) })
+	gov.RateLimits = slices.DeleteFunc(gov.RateLimits, func(r configstoreTables.TableRateLimit) bool { return unreadOwner(r.OwnerType) })
+	for i := range gov.VirtualKeys {
+		if unreadOwner(gov.VirtualKeys[i].OwnerType) {
+			gov.VirtualKeys[i].OwnerType, gov.VirtualKeys[i].OwnerID = nil, nil
+		}
+	}
 }
 
 // translateConfigOwners turns the owner {type, id} of config.json keys into the owner pair the store
@@ -161,21 +214,208 @@ func validateEntityConfigs(gov *configstore.GovernanceConfig, warn func(string, 
 	gov.Entities = records
 }
 
-// prunedEntityTypes are the types whose records source_of_truth config.json prunes to the file: the
-// types the file declares records of, or declares in entity_types. Records of other types, such as
-// ones an identity provider created, are left alone.
-func prunedEntityTypes(gov *configstore.GovernanceConfig) map[string]bool {
-	pruned := map[string]bool{}
-	if gov == nil {
-		return pruned
+// entitySectionPresent reports whether governance.entities has a section for the type. A present
+// section, empty included, speaks for every record of its type; a missing one leaves the type alone.
+// It is false for a type this build does not read.
+func (cd *ConfigData) entitySectionPresent(entityType string) bool {
+	if cd == nil || cd.Governance == nil || !configReadsEntityType(entityType) {
+		return false
 	}
-	for _, t := range gov.EntityTypes {
-		pruned[t.Slug] = true
+	if cd.presentEntitySections != nil {
+		return cd.presentEntitySections[entityType]
 	}
-	for _, e := range gov.Entities {
-		pruned[e.Type] = true
+	return slices.ContainsFunc(cd.Governance.Entities, func(e configstore.EntityConfig) bool { return e.Type == entityType })
+}
+
+// limitHolder names what holds a budget or a rate limit; the zero value is nothing.
+type limitHolder struct{ kind, id string }
+
+const (
+	limitHolderVirtualKey  = "virtual_key"
+	limitHolderModelConfig = "model_config"
+	limitHolderProvider    = "provider"
+)
+
+// fileLimitHolders answers whether config.json speaks for the holder of a limit, so a record the file
+// declares never takes a limit that belongs to something outside it.
+type fileLimitHolders struct {
+	data      *ConfigData
+	forceFile bool
+	// declared is keyed by kind and ID, as limitHolder is.
+	declared map[limitHolder]bool
+}
+
+// newFileLimitHolders indexes the holders config.json declares. forceFile is source_of_truth
+// config.json, where a holder missing from a present section is about to be deleted.
+func newFileLimitHolders(data *ConfigData, forceFile bool) *fileLimitHolders {
+	h := &fileLimitHolders{data: data, forceFile: forceFile, declared: map[limitHolder]bool{}}
+	if data == nil || data.Governance == nil {
+		return h
 	}
-	return pruned
+	for _, e := range data.Governance.Entities {
+		h.declared[limitHolder{e.Type, e.ID}] = true
+	}
+	for i := range data.Governance.VirtualKeys {
+		h.declared[limitHolder{limitHolderVirtualKey, data.Governance.VirtualKeys[i].ID}] = true
+	}
+	for i := range data.Governance.ModelConfigs {
+		h.declared[limitHolder{limitHolderModelConfig, data.Governance.ModelConfigs[i].ID}] = true
+	}
+	for i := range data.Governance.Providers {
+		h.declared[limitHolder{limitHolderProvider, data.Governance.Providers[i].Name}] = true
+	}
+	return h
+}
+
+// speaksFor reports whether the file declares the holder, or lets go of it in this sync.
+func (h *fileLimitHolders) speaksFor(holder limitHolder) bool {
+	if h.declared[holder] {
+		return true
+	}
+	if !h.forceFile {
+		return false
+	}
+	switch holder.kind {
+	case limitHolderVirtualKey:
+		return h.data.governanceSectionPresent("virtual_keys")
+	case limitHolderModelConfig:
+		return h.data.governanceSectionPresent("model_configs")
+	case limitHolderProvider:
+		return h.data.governanceSectionPresent("providers")
+	}
+	return h.data.entitySectionPresent(holder.kind)
+}
+
+// refuses reports whether a record may not take a limit its current holder has, and says so. The sync
+// goes on without the limit.
+func (h *fileLimitHolders) refuses(limit, limitID string, holder limitHolder, entityType, id string) bool {
+	if h == nil || holder == (limitHolder{}) || holder == (limitHolder{entityType, id}) || h.speaksFor(holder) {
+		return false
+	}
+	logger.Warn("%s %q belongs to %s %q, which config.json does not declare, so %s %q does not take it: give the %s another id in config.json, or remove it from its owner first",
+		limit, limitID, holder.kind, holder.id, entityType, id, limit)
+	return true
+}
+
+// ownerPairHolder reads an owner pair as a holder, answering with the key for a provider config, or for
+// a model config scoped to one.
+func ownerPairHolder(tx *gorm.DB, ownerType, ownerID string) (limitHolder, error) {
+	switch ownerType {
+	case "provider_config":
+		return firstLimitHolder(tx, limitHolderVirtualKey, &configstoreTables.TableVirtualKeyProviderConfig{}, "virtual_key_id", "id = ?", ownerID)
+	case limitHolderModelConfig:
+		return modelConfigHolder(tx, "id = ?", ownerID)
+	}
+	return limitHolder{ownerType, ownerID}, nil
+}
+
+// budgetHolderOf returns what holds a stored budget. A provider config, or a model config scoped to a
+// key, answers with the key.
+func budgetHolderOf(tx *gorm.DB, b *configstoreTables.TableBudget) (limitHolder, error) {
+	switch {
+	case b.OwnerType != nil && b.OwnerID != nil && *b.OwnerType != "" && *b.OwnerID != "":
+		return ownerPairHolder(tx, *b.OwnerType, *b.OwnerID)
+	case b.VirtualKeyID != nil:
+		return limitHolder{limitHolderVirtualKey, *b.VirtualKeyID}, nil
+	case b.ProviderConfigID != nil:
+		return firstLimitHolder(tx, limitHolderVirtualKey, &configstoreTables.TableVirtualKeyProviderConfig{}, "virtual_key_id", "id = ?", *b.ProviderConfigID)
+	case b.ModelConfigID != nil:
+		return modelConfigHolder(tx, "id = ?", *b.ModelConfigID)
+	}
+	holder, err := modelConfigHolder(tx, "budget_id = ?", b.ID)
+	if err != nil || holder != (limitHolder{}) {
+		return holder, err
+	}
+	return firstLimitHolder(tx, limitHolderProvider, &configstoreTables.TableProvider{}, "name", "budget_id = ?", b.ID)
+}
+
+// rateLimitHolderOf returns what holds a stored rate limit: its owner pair, or the key, model config or
+// provider whose row links it.
+func rateLimitHolderOf(tx *gorm.DB, id string) (limitHolder, error) {
+	var rows []configstoreTables.TableRateLimit
+	if err := tx.Select("id", "owner_type", "owner_id").Where("id = ?", id).Limit(1).Find(&rows).Error; err != nil {
+		return limitHolder{}, err
+	}
+	if len(rows) == 0 {
+		return limitHolder{}, nil
+	}
+	if r := rows[0]; r.OwnerType != nil && r.OwnerID != nil && *r.OwnerType != "" && *r.OwnerID != "" {
+		return ownerPairHolder(tx, *r.OwnerType, *r.OwnerID)
+	}
+	holder, err := firstLimitHolder(tx, limitHolderVirtualKey, &configstoreTables.TableVirtualKey{}, "id", "rate_limit_id = ?", id)
+	if err != nil || holder != (limitHolder{}) {
+		return holder, err
+	}
+	holder, err = firstLimitHolder(tx, limitHolderVirtualKey, &configstoreTables.TableVirtualKeyProviderConfig{}, "virtual_key_id", "rate_limit_id = ?", id)
+	if err != nil || holder != (limitHolder{}) {
+		return holder, err
+	}
+	holder, err = modelConfigHolder(tx, "rate_limit_id = ?", id)
+	if err != nil || holder != (limitHolder{}) {
+		return holder, err
+	}
+	return firstLimitHolder(tx, limitHolderProvider, &configstoreTables.TableProvider{}, "name", "rate_limit_id = ?", id)
+}
+
+// releaseBudgetFromHolder clears what ties a budget to a key, model config or provider, so deleting that
+// holder leaves the budget, and its usage, with the record that takes it.
+func releaseBudgetFromHolder(tx *gorm.DB, id string) error {
+	if err := tx.Model(&configstoreTables.TableBudget{}).Where("id = ?", id).
+		UpdateColumns(map[string]any{"virtual_key_id": nil, "provider_config_id": nil, "model_config_id": nil}).Error; err != nil {
+		return err
+	}
+	for _, holder := range []any{&configstoreTables.TableModelConfig{}, &configstoreTables.TableProvider{}} {
+		if err := tx.Model(holder).Where("budget_id = ?", id).UpdateColumn("budget_id", nil).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// releaseRateLimitFromHolder does the same for a rate limit, which its holder links.
+func releaseRateLimitFromHolder(tx *gorm.DB, id string) error {
+	for _, holder := range []any{
+		&configstoreTables.TableVirtualKey{}, &configstoreTables.TableVirtualKeyProviderConfig{},
+		&configstoreTables.TableModelConfig{}, &configstoreTables.TableProvider{},
+	} {
+		if err := tx.Model(holder).Where("rate_limit_id = ?", id).UpdateColumn("rate_limit_id", nil).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// firstLimitHolder reads one holder ID of a kind from a column of model's table.
+func firstLimitHolder(tx *gorm.DB, kind string, model any, column, where string, arg any) (limitHolder, error) {
+	var ids []string
+	if err := tx.Model(model).Where(where, arg).Limit(1).Pluck(column, &ids).Error; err != nil {
+		return limitHolder{}, err
+	}
+	if len(ids) == 0 || ids[0] == "" {
+		return limitHolder{}, nil
+	}
+	return limitHolder{kind, ids[0]}, nil
+}
+
+// modelConfigHolder returns the key a model config holds limits for, or the model config itself.
+func modelConfigHolder(tx *gorm.DB, where string, arg any) (limitHolder, error) {
+	var rows []configstoreTables.TableModelConfig
+	if err := tx.Select("id", "scope", "scope_id").Where(where, arg).Limit(1).Find(&rows).Error; err != nil {
+		return limitHolder{}, err
+	}
+	if len(rows) == 0 {
+		return limitHolder{}, nil
+	}
+	if rows[0].Scope == configstoreTables.ModelConfigScopeVirtualKey && rows[0].ScopeID != nil {
+		return limitHolder{limitHolderVirtualKey, *rows[0].ScopeID}, nil
+	}
+	return limitHolder{limitHolderModelConfig, rows[0].ID}, nil
+}
+
+// clearRecordHash makes the next sync read the record's declaration again, whatever its hash says.
+func clearRecordHash(tx *gorm.DB, entityType, id string) error {
+	return tx.Model(&configstoreTables.TableEntity{}).Where("entity_type = ? AND id = ?", entityType, id).
+		UpdateColumn("config_hash", "").Error
 }
 
 // recordOwnerOf returns the entity type of the record a budget names as its owner, or "".
@@ -327,8 +567,9 @@ func entityTypeDefs(types []configstoreTables.TableEntityType) []entitygraph.Typ
 }
 
 // saveEntityConfig writes a config.json record and the rate limit it holds. Inline budgets are written
-// by the caller once the record exists, and parents once every record exists.
-func saveEntityConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, e configstore.EntityConfig) error {
+// by the caller once the record exists, and parents once every record exists. A rate limit that belongs
+// to something the file does not declare is left with it, and the record keeps the one it has.
+func saveEntityConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, e configstore.EntityConfig, holders *fileLimitHolders) error {
 	// The type may have been deleted; declaring a record of a built-in type brings it back.
 	if err := ensureRecordType(ctx, tx, e.Type); err != nil {
 		return err
@@ -338,6 +579,20 @@ func saveEntityConfig(ctx context.Context, store configstore.ConfigStore, tx *go
 		ParsedClaims: e.ParsedClaims, DisableContentLogging: e.DisableContentLogging, ConfigHash: e.ConfigHash}
 	if err := saveRecord(ctx, store, tx, record); err != nil {
 		return err
+	}
+	if ref := e.RateLimitRef(); ref != nil && *ref != "" {
+		holder, err := rateLimitHolderOf(tx, *ref)
+		if err != nil {
+			return fmt.Errorf("failed to read who holds rate limit %s: %w", *ref, err)
+		}
+		if holders.refuses("rate limit", *ref, holder, e.Type, e.ID) {
+			return clearRecordHash(tx, e.Type, e.ID)
+		}
+		if holder != (limitHolder{}) && holder != (limitHolder{e.Type, e.ID}) {
+			if err := releaseRateLimitFromHolder(tx, *ref); err != nil {
+				return fmt.Errorf("failed to release rate limit %s from %s %s: %w", *ref, holder.kind, holder.id, err)
+			}
+		}
 	}
 	rateLimitID, err := writeInlineRateLimit(ctx, store, tx, e.RateLimitID, e.RateLimit)
 	if err != nil {

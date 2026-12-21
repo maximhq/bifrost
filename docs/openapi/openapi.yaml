@@ -980,8 +980,6 @@ paths:
     $ref: "./paths/management/entities.yaml#/entity-members"
   /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}:
     $ref: "./paths/management/entities.yaml#/entity-member-by-id"
-  /api/governance/entities/{entity_type}/{entity_id}/why/{user_id}:
-    $ref: "./paths/management/entities.yaml#/entity-membership-why"
 
   # Governance - Org chart (Enterprise)
   /api/governance/org-chart/summary:
@@ -2428,8 +2426,6 @@ components:
       $ref: "./schemas/management/entities.yaml#/ListEntityMembersResponse"
     AddEntityMemberRequest:
       $ref: "./schemas/management/entities.yaml#/AddEntityMemberRequest"
-    EntityMembershipExplanation:
-      $ref: "./schemas/management/entities.yaml#/EntityMembershipExplanation"
     UserEntityMembership:
       $ref: "./schemas/management/entities.yaml#/UserEntityMembership"
     UserEntitiesResponse:

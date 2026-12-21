@@ -1339,7 +1339,7 @@ func (s *RDBLogStore) canUseMatView(f SearchFilters) bool {
 // canUseMatViewHistogram reports whether a histogram can read mv_logs_hourly: its buckets must be
 // whole hours on whole-hour boundaries, which a zone offset like +05:30 breaks.
 func (s *RDBLogStore) canUseMatViewHistogram(ctx context.Context, f SearchFilters, bucketSizeSeconds int64) bool {
-	return s.canUseMatView(f) && bucketSizeSeconds >= 3600 &&
+	return !rawLogReads(ctx) && s.canUseMatView(f) && bucketSizeSeconds >= 3600 &&
 		newBucketGrid(ctx, f.StartTime, f.EndTime, bucketSizeSeconds).hourAligned() && s.matViewHoursOnUTCHours(ctx)
 }
 
@@ -1393,6 +1393,12 @@ func (s *RDBLogStore) canUseMatViewForFreshAggregate(f SearchFilters) bool {
 		return false
 	}
 	return f.EndTime.Sub(*f.StartTime) >= freshAggregateMatViewMinWindow
+}
+
+// canServeFreshAggregate is canUseMatViewForFreshAggregate for one caller: a row scope the views
+// cannot apply (see WithRawLogReads) reads the raw table.
+func (s *RDBLogStore) canServeFreshAggregate(ctx context.Context, f SearchFilters) bool {
+	return !rawLogReads(ctx) && s.canUseMatViewForFreshAggregate(f)
 }
 
 // ---------------------------------------------------------------------------

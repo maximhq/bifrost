@@ -26,6 +26,11 @@ func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Contex
 	return nil
 }
 
+// EntitiesInMemory reports no memory: the fake holds no records.
+func (pricingOverrideTestGovernanceManager) EntitiesInMemory(context.Context, string) ([]configstoreTables.TableEntity, []configstoreTables.TableEntityLink, bool) {
+	return nil, nil, false
+}
+
 // OverlayLiveUsage changes nothing: the fake has no governance store.
 func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
 	return false
@@ -206,10 +211,10 @@ func (m pricingOverrideTestGovernanceManager) ReloadEntity(context.Context, stri
 }
 
 // ReloadEntityGraph is a no-op: these tests change no entity graph.
-func (m pricingOverrideTestGovernanceManager) ReloadEntityGraph(context.Context) error { return nil }
+func (m pricingOverrideTestGovernanceManager) ReloadEntityGraph(context.Context, ...livestore.RefreshOption) error { return nil }
 
 // RemoveEntityLink is a no-op: these tests delete no entity links.
-func (m pricingOverrideTestGovernanceManager) RemoveEntityLink(context.Context, string) error {
+func (m pricingOverrideTestGovernanceManager) RemoveEntityLink(context.Context, string, string, string) error {
 	return nil
 }
 

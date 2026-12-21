@@ -5,7 +5,7 @@ interface Props {
 	entityType: AccessProfileEntityKind;
 	entityId: string;
 	entityName: string;
-	legacyLimits?: { budgets: unknown[]; rateLimit?: unknown };
+	legacyLimits?: { budgets: unknown[]; rateLimit?: unknown; calendarAligned?: boolean };
 	canManage: boolean;
 	enabled: boolean;
 }

@@ -419,34 +419,36 @@ bifrost:
         member_types: ["team"]
         display_order: 3
     entities:
-      - type: "customer"
-        id: "cust-1"
-        name: "Acme Corp"
-        rate_limit_id: "rl-1"
-        budgets:
-          - id: "budget-cust-1"
-            max_limit: 500
-            reset_duration: "1M"
-      - type: "team"
-        id: "team-1"
-        name: "Engineering"
-        source_id: "idp-eng"
-        parents:
-          - type: "customer"
-            id: "cust-1"
-            primary: true
-        rate_limit:
-          id: "rl-team-1"
-          request_max_limit: 10
-          request_reset_duration: "1h"
-        calendar_aligned: true
-        disable_content_logging: true
-        profile:
-          department: "eng"
-        config:
-          max_tokens: 4096
-        claims:
-          role: "admin"
+      customer:
+        - id: "cust-1"
+          name: "Acme Corp"
+          rate_limit_id: "rl-1"
+          budgets:
+            - id: "budget-cust-1"
+              max_limit: 500
+              reset_duration: "1M"
+      team:
+        - type: "team"
+          id: "team-1"
+          name: "Engineering"
+          source_id: "idp-eng"
+          parents:
+            - type: "customer"
+              id: "cust-1"
+              primary: true
+          rate_limit:
+            id: "rl-team-1"
+            request_max_limit: 10
+            request_reset_duration: "1h"
+          calendar_aligned: true
+          disable_content_logging: true
+          profile:
+            department: "eng"
+          config:
+            max_tokens: 4096
+          claims:
+            role: "admin"
+      business_unit: []
     virtualKeys:
       - id: "vk-1"
         name: "Test VK"
@@ -528,21 +530,21 @@ assert_field_value 'governance.entity_types[0].member_types' '.governance.entity
 assert_field_value 'governance.entity_types[0].display_order' '.governance.entity_types.[0].display_order' '3'
 
 # Entities
-assert_field_value 'governance.entities[0].type' '.governance.entities.[0].type' '"customer"'
-assert_field_value 'governance.entities[0].id' '.governance.entities.[0].id' '"cust-1"'
-assert_field_value 'governance.entities[0].name' '.governance.entities.[0].name' '"Acme Corp"'
-assert_field_value 'governance.entities[0].rate_limit_id' '.governance.entities.[0].rate_limit_id' '"rl-1"'
-assert_field_value 'governance.entities[0].budgets[0].id' '.governance.entities.[0].budgets.[0].id' '"budget-cust-1"'
-assert_field_value 'governance.entities[1].type' '.governance.entities.[1].type' '"team"'
-assert_field_value 'governance.entities[1].source_id' '.governance.entities.[1].source_id' '"idp-eng"'
-assert_field_value 'governance.entities[1].parents[0].id' '.governance.entities.[1].parents.[0].id' '"cust-1"'
-assert_field_value 'governance.entities[1].parents[0].primary' '.governance.entities.[1].parents.[0].primary' 'true'
-assert_field_value 'governance.entities[1].rate_limit.id' '.governance.entities.[1].rate_limit.id' '"rl-team-1"'
-assert_field_value 'governance.entities[1].calendar_aligned' '.governance.entities.[1].calendar_aligned' 'true'
-assert_field_value 'governance.entities[1].disable_content_logging' '.governance.entities.[1].disable_content_logging' 'true'
-assert_field 'governance.entities[1].profile' '.governance.entities.[1].profile'
-assert_field 'governance.entities[1].config' '.governance.entities.[1].config'
-assert_field 'governance.entities[1].claims' '.governance.entities.[1].claims'
+assert_field_value 'governance.entities.customer[0].id' '.governance.entities.customer.[0].id' '"cust-1"'
+assert_field_value 'governance.entities.customer[0].name' '.governance.entities.customer.[0].name' '"Acme Corp"'
+assert_field_value 'governance.entities.customer[0].rate_limit_id' '.governance.entities.customer.[0].rate_limit_id' '"rl-1"'
+assert_field_value 'governance.entities.customer[0].budgets[0].id' '.governance.entities.customer.[0].budgets.[0].id' '"budget-cust-1"'
+assert_field_value 'governance.entities.team[0].type' '.governance.entities.team.[0].type' '"team"'
+assert_field_value 'governance.entities.team[0].source_id' '.governance.entities.team.[0].source_id' '"idp-eng"'
+assert_field_value 'governance.entities.team[0].parents[0].id' '.governance.entities.team.[0].parents.[0].id' '"cust-1"'
+assert_field_value 'governance.entities.team[0].parents[0].primary' '.governance.entities.team.[0].parents.[0].primary' 'true'
+assert_field_value 'governance.entities.team[0].rate_limit.id' '.governance.entities.team.[0].rate_limit.id' '"rl-team-1"'
+assert_field_value 'governance.entities.team[0].calendar_aligned' '.governance.entities.team.[0].calendar_aligned' 'true'
+assert_field_value 'governance.entities.team[0].disable_content_logging' '.governance.entities.team.[0].disable_content_logging' 'true'
+assert_field 'governance.entities.team[0].profile' '.governance.entities.team.[0].profile'
+assert_field 'governance.entities.team[0].config' '.governance.entities.team.[0].config'
+assert_field 'governance.entities.team[0].claims' '.governance.entities.team.[0].claims'
+assert_field_value 'governance.entities.business_unit (empty)' '.governance.entities.business_unit' '[]'
 
 # Virtual keys
 assert_field_value 'governance.virtual_keys[0].id' '.governance.virtual_keys.[0].id' '"vk-1"'

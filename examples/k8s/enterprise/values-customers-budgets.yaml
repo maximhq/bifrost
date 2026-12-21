@@ -52,15 +52,13 @@ bifrost:
 
     # Customer records. Each budget above names its customer as owner.
     entities:
-      - type: "customer"
-        id: "customer-enterprise-org"
-        name: "Enterprise Org"
-        rate_limit_id: "rl-org-default"
-      - type: "customer"
-        id: "customer-gold-acme"
-        name: "Acme Gold"
-        rate_limit_id: "rl-customer-gold"
-      - type: "customer"
-        id: "customer-silver-beta"
-        name: "Beta Silver"
-        rate_limit_id: "rl-customer-silver"
+      customer:
+        - id: "customer-enterprise-org"
+          name: "Enterprise Org"
+          rate_limit_id: "rl-org-default"
+        - id: "customer-gold-acme"
+          name: "Acme Gold"
+          rate_limit_id: "rl-customer-gold"
+        - id: "customer-silver-beta"
+          name: "Beta Silver"
+          rate_limit_id: "rl-customer-silver"

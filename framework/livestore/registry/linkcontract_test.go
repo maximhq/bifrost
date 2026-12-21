@@ -107,6 +107,9 @@ var unlinkedReferences = map[string]string{
 // records cannot be deleted, and a link joins two records.
 const typeDeleteRefused = "an entity type that still has records cannot be deleted, so nothing naming it outlives it"
 
+// retiredTables hold the organization as it was before records. Only the upgrade reads the columns naming them.
+var retiredTables = map[string]bool{"governance_teams": true, "governance_customers": true}
+
 // foreignKeys lists the foreign keys of every table in a migrated SQLite database.
 func foreignKeys(t *testing.T, db *gorm.DB) []reference {
 	t.Helper()
@@ -162,7 +165,7 @@ func TestEveryReferenceIsALink(t *testing.T) {
 	used := map[string]bool{}
 	for _, ref := range append(foreignKeys(t, cs.DB()), unkeyedReferences...) {
 		from, ok := heldTables[ref.table]
-		if !ok {
+		if !ok || retiredTables[ref.target] {
 			continue
 		}
 		to, ok := heldTables[ref.target]

@@ -354,9 +354,19 @@ func (s *RDBConfigStore) CreateEntity(ctx context.Context, entity *tables.TableE
 	return s.parseGormError(db.Create(entity).Error)
 }
 
-// UpdateEntity saves a record's fields.
+// UpdateEntity saves a record's fields, keeping the stored created_at. A name another record of the
+// type holds is ErrAlreadyExists.
 func (s *RDBConfigStore) UpdateEntity(ctx context.Context, entity *tables.TableEntity, tx ...*gorm.DB) error {
-	return s.txOrDB(ctx, tx...).Save(entity).Error
+	db := s.txOrDB(ctx, tx...)
+	// Save writes every column, so a row the caller built itself would zero created_at.
+	var existing tables.TableEntity
+	err := db.Select("created_at").First(&existing, "entity_type = ? AND id = ?", entity.EntityType, entity.ID).Error
+	if err == nil {
+		entity.CreatedAt = existing.CreatedAt
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	return s.parseGormError(db.Save(entity).Error)
 }
 
 // DeleteEntity deletes a record, its links in both directions, and what registered cleaners remove,

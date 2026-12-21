@@ -108,6 +108,11 @@ func cloneTestVirtualKey(vk *configstoreTables.TableVirtualKey) *configstoreTabl
 	return &clone
 }
 
+// AttachVirtualKeyOwners leaves the owners unnamed.
+func (m *mockRotateConfigStore) AttachVirtualKeyOwners(context.Context, []configstoreTables.TableVirtualKey) error {
+	return nil
+}
+
 func (m *mockRotateConfigStore) GetVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
 	vk, ok := m.virtualKeys[id]
 	if !ok {
@@ -6611,7 +6616,7 @@ func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) co
 			require.Contains(t, string(rc.Response.Body()), SavedNotAppliedCode, "the answer says the write was saved but not applied")
 			return rc.Response.Body()
 		}
-		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		require.Contains(t, []int{fasthttp.StatusOK, fasthttp.StatusCreated}, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
 		return rc.Response.Body()
 	}
 	idOf := func(t *testing.T, body []byte, key string) string {
@@ -6887,7 +6892,7 @@ func TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute(t *testing.T) {
 			rc.SetUserValue(k, v)
 		}
 		run(rc)
-		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		require.Contains(t, []int{fasthttp.StatusOK, fasthttp.StatusCreated}, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
 		return rc.Response.Body()
 	}
 	idOf := func(t *testing.T, body []byte, key string) string {

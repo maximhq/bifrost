@@ -68,36 +68,33 @@ bifrost:
     # Customers, teams and business units are records in entities.
     # Business units take people, so teams are not listed under them.
     entities:
-      - type: "customer"
-        id: "customer-acme-gold"
-        name: "Acme Gold"
-        rate_limit_id: "rl-customer-acme"
-      - type: "customer"
-        id: "customer-beta-silver"
-        name: "Beta Silver"
-        rate_limit_id: "rl-customer-beta"
-      - type: "team"
-        id: "team-acme-platform"
-        name: "Acme Platform Team"
-        parents:
-          - type: "customer"
-            id: "customer-acme-gold"
-            primary: true
-        rate_limit_id: "rl-team-acme-platform"
-      - type: "team"
-        id: "team-beta-research"
-        name: "Beta Research Team"
-        parents:
-          - type: "customer"
-            id: "customer-beta-silver"
-            primary: true
-        rate_limit_id: "rl-team-beta-research"
-      - type: "business_unit"
-        id: "bu-acme-platform"
-        name: "Acme Platform BU"
-      - type: "business_unit"
-        id: "bu-beta-ai-research"
-        name: "Beta AI Research BU"
+      customer:
+        - id: "customer-acme-gold"
+          name: "Acme Gold"
+          rate_limit_id: "rl-customer-acme"
+        - id: "customer-beta-silver"
+          name: "Beta Silver"
+          rate_limit_id: "rl-customer-beta"
+      team:
+        - id: "team-acme-platform"
+          name: "Acme Platform Team"
+          parents:
+            - type: "customer"
+              id: "customer-acme-gold"
+              primary: true
+          rate_limit_id: "rl-team-acme-platform"
+        - id: "team-beta-research"
+          name: "Beta Research Team"
+          parents:
+            - type: "customer"
+              id: "customer-beta-silver"
+              primary: true
+          rate_limit_id: "rl-team-beta-research"
+      business_unit:
+        - id: "bu-acme-platform"
+          name: "Acme Platform BU"
+        - id: "bu-beta-ai-research"
+          name: "Beta AI Research BU"
 
     virtualKeys:
       - id: "vk-acme-platform-primary"

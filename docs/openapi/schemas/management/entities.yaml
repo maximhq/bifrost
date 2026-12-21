@@ -289,8 +289,9 @@ Entity:
       type: [boolean, 'null']
       description: >-
         The record's own content-logging decision. Absent or null inherits, true forces content off for
-        the record's traffic, false forces it on. Teams take part in content logging in every build;
-        enterprise builds also apply business units.
+        the record's traffic, false forces it on. Only records of types that hold people have one:
+        business units decide first, then teams and every other such type together, where one record
+        that turns content off wins.
     profile:
       type: object
       additionalProperties: true
@@ -389,7 +390,9 @@ EntityRequest:
       description: Zero the current usage of the budgets this request sets
     disable_content_logging:
       type: [boolean, 'null']
-      description: The record's content-logging decision. Omit to leave it, null to inherit, true or false to set it.
+      description: >-
+        The record's content-logging decision. Omit to leave it, null to inherit, true or false to set
+        it. Setting it on a record of a type that holds other records, such as a customer, answers 400.
   example:
     name: Platform
     budgets:
@@ -521,19 +524,6 @@ AddEntityMemberRequest:
   properties:
     user_id:
       type: string
-
-EntityMembershipExplanation:
-  type: object
-  properties:
-    member:
-      type: boolean
-    paths:
-      type: array
-      description: Each path starts at a record the user belongs to directly and ends at the asked record
-      items:
-        type: array
-        items:
-          $ref: '#/EntityRef'
 
 UserEntityMembership:
   type: object
@@ -708,6 +698,19 @@ OrgChartChildrenResponse:
     truncated:
       type: boolean
       description: The parent has more children than one query ranks; reach the rest through search
+    unassigned:
+      type: array
+      description: >-
+        On the first page of the roots, without a search or filter: how many records of each type no
+        parent holds, and how many users are in no record. Kinds with none are left out.
+      items:
+        type: object
+        properties:
+          kind:
+            type: string
+            description: Entity type slug, or `user`
+          count:
+            type: integer
 
 OrgChartPathEntry:
   type: object
@@ -733,7 +736,14 @@ OrgChartSearchResponse:
             properties:
               path:
                 type: array
-                description: Ancestors from the root, leaving out kinds the caller may not view
+                description: Ancestors from the root, leaving out records the caller may not view
+                items:
+                  $ref: '#/OrgChartPathEntry'
+              route:
+                type: array
+                description: >-
+                  The nodes to open from the top of the chart to reach the result. An entry of kind
+                  `unassigned-group` is the group of the kind its id names.
                 items:
                   $ref: '#/OrgChartPathEntry'
 

@@ -57972,6 +57972,15 @@
               "minimum": 0,
               "default": 0
             }
+          },
+          {
+            "name": "from_memory",
+            "in": "query",
+            "description": "If true, answers from the memory of the instance that serves the request instead of the database, to check what that instance enforces. `search`, the parent filters and paging still apply; access profile, config, claims and timestamps are left out.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "security": [
@@ -58087,7 +58096,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58128,6 +58137,15 @@
             "description": "Record ID",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "from_memory",
+            "in": "query",
+            "description": "If true, answers from the memory of the instance that serves the request instead of the database, to check what that instance enforces. Access profile, config, claims and timestamps are left out.",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           }
         ],
@@ -58273,7 +58291,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58345,7 +58363,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58511,7 +58529,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58603,7 +58621,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -98337,7 +98355,8 @@
           "baseten",
           "kimchi",
           "soniox",
-          "coreweave_forge"
+          "coreweave_forge",
+          "alchemy"
         ]
       },
       "Fallback": {
@@ -124649,7 +124668,7 @@
               "boolean",
               "null"
             ],
-            "description": "The record's own content-logging decision. Absent or null inherits, true forces content off for the record's traffic, false forces it on. Teams take part in content logging in every build; enterprise builds also apply business units."
+            "description": "The record's own content-logging decision. Absent or null inherits, true forces content off for the record's traffic, false forces it on. Only records of types that hold people have one: business units decide first, then teams and every other such type together, where one record that turns content off wins."
           },
           "profile": {
             "type": "object",
@@ -124785,7 +124804,7 @@
               "boolean",
               "null"
             ],
-            "description": "The record's content-logging decision. Omit to leave it, null to inherit, true or false to set it."
+            "description": "The record's content-logging decision. Omit to leave it, null to inherit, true or false to set it. Setting it on a record of a type that holds other records, such as a customer, answers 400."
           }
         },
         "example": {
@@ -124966,24 +124985,6 @@
         "properties": {
           "user_id": {
             "type": "string"
-          }
-        }
-      },
-      "EntityMembershipExplanation": {
-        "type": "object",
-        "properties": {
-          "member": {
-            "type": "boolean"
-          },
-          "paths": {
-            "type": "array",
-            "description": "Each path starts at a record the user belongs to directly and ends at the asked record",
-            "items": {
-              "type": "array",
-              "items": {
-                "$ref": "#/components/schemas/EntityRef"
-              }
-            }
           }
         }
       },
@@ -125233,6 +125234,22 @@
           "truncated": {
             "type": "boolean",
             "description": "The parent has more children than one query ranks; reach the rest through search"
+          },
+          "unassigned": {
+            "type": "array",
+            "description": "On the first page of the roots, without a search or filter: how many records of each type no parent holds, and how many users are in no record. Kinds with none are left out.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "description": "Entity type slug, or `user`"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         }
       },
@@ -125268,7 +125285,14 @@
                   "properties": {
                     "path": {
                       "type": "array",
-                      "description": "Ancestors from the root, leaving out kinds the caller may not view",
+                      "description": "Ancestors from the root, leaving out records the caller may not view",
+                      "items": {
+                        "$ref": "#/components/schemas/OrgChartPathEntry"
+                      }
+                    },
+                    "route": {
+                      "type": "array",
+                      "description": "The nodes to open from the top of the chart to reach the result. An entry of kind `unassigned-group` is the group of the kind its id names.",
                       "items": {
                         "$ref": "#/components/schemas/OrgChartPathEntry"
                       }

@@ -384,6 +384,31 @@ func TestEntityLinksFollowBothEnds(t *testing.T) {
 	require.Empty(t, s.Views.EntityGraph().Links())
 }
 
+// TestARemovedEntityTypeLeavesTheTypesThatHeldIt checks that removing a type by its slug re-reads the
+// types whose member lists named it, so the organization graph keeps validating without it.
+func TestARemovedEntityTypeLeavesTheTypesThatHeldIt(t *testing.T) {
+	ctx := context.Background()
+	store := governanceDB(t)
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "squad", Name: "Squad", Attachment: tables.EntityAttachmentUsers, DisplayOrder: 10}))
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "crew", Name: "Crew", Attachment: tables.EntityAttachmentUsers, DisplayOrder: 11}))
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "tribe", Name: "Tribe", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{"squad", "crew"}, DisplayOrder: 12}))
+	s := loadedGovernance(t, store.DB())
+	_, held := s.Views.EntityGraph().Type("squad")
+	require.True(t, held, "fixture check")
+
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "tribe", Name: "Tribe", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{"crew"}, DisplayOrder: 12}))
+	require.NoError(t, store.DeleteEntityType(ctx, "squad"))
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindEntityType, ID: "squad", Remove: true}}))
+
+	_, held = s.Collections.EntityTypes.Get("squad")
+	require.False(t, held)
+	tribe, held := s.Collections.EntityTypes.Get("tribe")
+	require.True(t, held)
+	require.Equal(t, []string{"crew"}, tribe.MemberTypes)
+	_, held = s.Views.EntityGraph().Type("squad")
+	require.False(t, held, "the graph follows")
+}
+
 // TestKeysAreFoundByCreatorAndOwner checks the key indexes by creator and by owning entity record,
 // that a user-owned key is not listed by owner, and that a key edited to another creator moves
 // between them.

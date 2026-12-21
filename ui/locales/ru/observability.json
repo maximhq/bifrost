@@ -78,14 +78,11 @@
 			"providerUsage": "Использование провайдеров",
 			"modelRankings": "Рейтинг моделей",
 			"mcpUsage": "Использование MCP",
-			"teamRankings": "Рейтинг команд",
+			"entityTypeRankings": "Рейтинг: {{name}}",
 			"userRankings": "Рейтинг пользователей",
 			"virtualKeyRankings": "Рейтинг виртуальных ключей",
-			"customerRankings": "Рейтинг клиентов",
-			"buRankings": "Рейтинг БЕ",
 			"projectRankings": "Рейтинг проектов",
-			"appRankings": "Рейтинг приложений",
-			"entityRankings": "Рейтинг по типу"
+			"appRankings": "Рейтинг приложений"
 		},
 		"export": {
 			"export": "Экспорт",
@@ -151,7 +148,6 @@
 			"groupByModelProvider": "Модель + провайдер",
 			"servedBy": "Обслуживается: {{providers}}",
 			"newBadge": "новое",
-			"entityType": "Тип сущности",
 			"requestsCount_one": "{{formattedCount}} запрос",
 			"requestsCount_other": "{{formattedCount}} запроса",
 			"requestsCount_few": "{{formattedCount}} запроса",

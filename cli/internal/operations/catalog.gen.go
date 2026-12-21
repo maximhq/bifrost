@@ -252,7 +252,6 @@ var Catalog = []Operation{
 	{ID: "editMCPClient", Method: "PUT", Path: "/api/mcp/client/{id}", Summary: "Edit MCP client", Tags: []string{"MCP"}, Deprecated: false},
 	{ID: "estimateComplexitySuggestionRun", Method: "GET", Path: "/api/routing/model-routers/{router_id}/suggestions/runs/estimate", Summary: "Estimate a phrase suggestion run", Tags: []string{"Routing"}, Deprecated: false},
 	{ID: "executeMCPTool", Method: "POST", Path: "/v1/mcp/tool/execute", Summary: "Execute MCP tool", Tags: []string{"MCP"}, Deprecated: false},
-	{ID: "explainEntityMembership", Method: "GET", Path: "/api/governance/entities/{entity_type}/{entity_id}/why/{user_id}", Summary: "Explain why a user belongs to a record", Tags: []string{"Governance"}, Deprecated: false},
 	{ID: "exportAuditLogs", Method: "GET", Path: "/api/governance/audit-logs/export", Summary: "Export audit logs", Tags: []string{"Audit Logs"}, Deprecated: false},
 	{ID: "exportAuditLogsLegacy", Method: "GET", Path: "/api/audit-logs/export", Summary: "Export audit logs (deprecated path)", Tags: []string{"Audit Logs"}, Deprecated: true},
 	{ID: "fetchRelayOpenAPISpec", Method: "POST", Path: "/api/relays/openapi-spec", Summary: "Fetch an OpenAPI document for route import", Tags: []string{"Relays"}, Deprecated: false},

@@ -302,11 +302,13 @@ type ConfigData struct {
 
 	presentSections           map[string]bool
 	presentGovernanceSections map[string]bool
-	presentMCPSections        map[string]bool
-	governanceInputs          *fileGovernanceInputs // what a retried governance sync parses the section from again
-	SkillsRegistry            *SkillsRegistryConfig `json:"skills_registry,omitempty"`
-	rejectedMCPClients        map[string]bool       // file clients dropped while loading, by name; a config.json sync keeps their stored clients
-	rejectedMCPClientIDs      map[string]bool       // the same clients by their declared client_id, for a renamed entry
+	// presentEntitySections names the types governance.entities has a section for.
+	presentEntitySections map[string]bool
+	presentMCPSections    map[string]bool
+	SkillsRegistry        *SkillsRegistryConfig `json:"skills_registry,omitempty"`
+	rejectedMCPClients    map[string]bool       // file clients dropped while loading, by name; a config.json sync keeps their stored clients
+	rejectedMCPClientIDs  map[string]bool       // the same clients by their declared client_id, for a renamed entry
+	governanceInputs      *fileGovernanceInputs // what re-preparing the governance section for a retried sync reads
 }
 
 // rejectMCPClient records a file client dropped while loading, so a config.json
@@ -714,6 +716,13 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 			for key := range rawGovernanceFields {
 				cd.presentGovernanceSections[key] = true
 			}
+			var sections map[string]json.RawMessage
+			if err := json.Unmarshal(rawGovernanceFields["entities"], &sections); err == nil {
+				cd.presentEntitySections = make(map[string]bool, len(sections))
+				for entityType, records := range sections {
+					cd.presentEntitySections[entityType] = string(records) != "null"
+				}
+			}
 		}
 	}
 	cd.presentMCPSections = nil
@@ -770,6 +779,20 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		}
 		cd.LogsStoreConfig = &logsStoreConfig
 	}
+	return nil
+}
+
+// dropRecordsOfMissingTypes takes out of a file sync the records whose entity type does not exist, which
+// the sync skipped.
+func dropRecordsOfMissingTypes(tx *gorm.DB, fileSync *GovernanceFileSync) error {
+	if len(fileSync.Entities) == 0 {
+		return nil
+	}
+	var slugs []string
+	if err := tx.Model(&configstoreTables.TableEntityType{}).Pluck("slug", &slugs).Error; err != nil {
+		return fmt.Errorf("failed to read entity types: %w", err)
+	}
+	fileSync.Entities = slices.DeleteFunc(fileSync.Entities, func(e configstore.EntityConfig) bool { return !slices.Contains(slugs, e.Type) })
 	return nil
 }
 
@@ -4742,6 +4765,12 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			}
 			configData.Governance = governance
 		}
+		// Only the first attempt warns about what this build leaves out.
+		warn := logger.Warn
+		if attempt > 1 {
+			warn = func(string, ...any) {}
+		}
+		dropUnreadEntityTypes(configData.Governance, warn)
 		// The key lookup reads the store too, so a conflict there is retried like one in the merge.
 		err := resolveGovernanceKeyReferences(ctx, config, configData.Governance)
 		if err != nil && !configstore.IsRetryableTransactionError(err) {
@@ -5460,8 +5489,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			forceFileSync,
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance,
+			newFileLimitHolders(configData, forceFileSync),
 			alignmentBefore)
 		if err != nil {
+			return nil, err
+		}
+		if err := dropRecordsOfMissingTypes(tx, &fileSync); err != nil {
 			return nil, err
 		}
 	}
@@ -5953,6 +5986,17 @@ func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, 
 		}
 	}
 	markInlineGovernanceLimits(configData.Governance, budgets, rateLimits)
+	// A record of a type this build does not read keeps its limits: the file's say on it was skipped.
+	for _, budget := range existing.Budgets {
+		if owner := recordOwnerOf(&budget); owner != "" && !configReadsEntityType(owner) {
+			budgets[budget.ID] = true
+		}
+	}
+	for _, rateLimit := range existing.RateLimits {
+		if rateLimit.OwnerType != nil && isRecordOwnerType(*rateLimit.OwnerType) && !configReadsEntityType(*rateLimit.OwnerType) {
+			rateLimits[rateLimit.ID] = true
+		}
+	}
 
 	var budgetCandidates, rateLimitCandidates []string
 	if configData.governanceSectionPresent("budgets") {
@@ -6117,20 +6161,17 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 			}
 		}
 	}
-	if configData.governanceSectionPresent("entities") {
-		// Only records of the types the file speaks for are pruned; records of other types are left alone.
-		pruned := prunedEntityTypes(configData.Governance)
-		keep := make(map[string]bool, len(configData.Governance.Entities))
-		for _, row := range configData.Governance.Entities {
-			keep[row.Key()] = true
+	// A record its type's section does not declare is deleted; a type without a section is left alone.
+	keepRecords := make(map[string]bool, len(configData.Governance.Entities))
+	for _, row := range configData.Governance.Entities {
+		keepRecords[row.Key()] = true
+	}
+	for _, existing := range config.boot.governance.Entities {
+		if existing.ID == "" || keepRecords[existing.Key()] || !configData.entitySectionPresent(existing.Type) {
+			continue
 		}
-		for _, existing := range config.boot.governance.Entities {
-			if existing.ID == "" || keep[existing.Key()] || !pruned[existing.Type] {
-				continue
-			}
-			if err := config.ConfigStore.DeleteEntity(ctx, existing.Type, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("failed to delete %s record %s: %w", existing.Type, existing.ID, err)
-			}
+		if err := config.ConfigStore.DeleteEntity(ctx, existing.Type, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return fmt.Errorf("failed to delete %s record %s: %w", existing.Type, existing.ID, err)
 		}
 	}
 	if configData.governanceSectionPresent("providers") {
@@ -6215,6 +6256,7 @@ func updateGovernanceConfigInStore(
 	isConfigJSONSourceOfTruth bool,
 	budgetIDsInConfigJSON map[string]bool,
 	governanceInConfigJSON *configstore.GovernanceConfig,
+	holders *fileLimitHolders,
 	alignmentBefore *limitAlignment,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
@@ -6320,18 +6362,37 @@ func updateGovernanceConfigInStore(
 		if governed.rateLimits[rateLimit.ID] {
 			continue
 		}
+		// Who holds a stored rate limit is settled where its record is saved, which refuses to take
+		// one from a holder the file does not declare.
+		rateLimit.OwnerType, rateLimit.OwnerID = nil, nil
 		if err := config.ConfigStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
 			return fmt.Errorf("failed to update rate limit %s: %w", rateLimit.ID, err)
 		}
 	}
 
 	writeBudget := func(write budgetWrite) error {
-		if write.inline {
+		if owner := recordOwnerOf(&write.budget); owner != "" && !write.create {
+			ownerID := *write.budget.OwnerID
 			existing, err := config.ConfigStore.GetBudget(ctx, write.budget.ID, tx)
 			switch {
 			case err == nil:
+				holder, err := budgetHolderOf(tx, existing)
+				if err != nil {
+					return fmt.Errorf("failed to read who holds budget %s: %w", write.budget.ID, err)
+				}
+				if holders.refuses("budget", write.budget.ID, holder, owner, ownerID) {
+					if err := clearRecordHash(tx, owner, ownerID); err != nil {
+						return fmt.Errorf("failed to update %s record %s: %w", owner, ownerID, err)
+					}
+					return nil
+				}
+				if holder != (limitHolder{}) && holder != (limitHolder{owner, ownerID}) {
+					if err := releaseBudgetFromHolder(tx, write.budget.ID); err != nil {
+						return fmt.Errorf("failed to release budget %s from %s %s: %w", write.budget.ID, holder.kind, holder.id, err)
+					}
+				}
 				write.budget.CreatedAt = existing.CreatedAt
-			case errors.Is(err, configstore.ErrNotFound):
+			case errors.Is(err, configstore.ErrNotFound) && write.inline:
 				write.create = true
 				if write.budget.LastReset.IsZero() {
 					write.budget.LastReset = time.Now()
@@ -6379,6 +6440,7 @@ func updateGovernanceConfigInStore(
 			}
 		}
 	}
+	skippedRecords := map[string]bool{}
 	// saveRecords writes records with their inline budgets held back until every record exists.
 	saveRecords := func(records []configstore.EntityConfig, update bool) error {
 		for i := range records {
@@ -6401,16 +6463,23 @@ func updateGovernanceConfigInStore(
 					return err
 				}
 			}
-			for _, budget := range inline {
-				budgetWrites = append(budgetWrites, budgetWrite{budget: budget, inline: true})
-			}
 			record.Budgets = nil
-			if err := saveEntityConfig(ctx, config.ConfigStore, tx, *record); err != nil {
+			err := saveEntityConfig(ctx, config.ConfigStore, tx, *record, holders)
+			if errors.Is(err, configstore.ErrUnknownEntityType) {
+				// Its declaration was refused above, or never made.
+				logger.Error("config.json declares %s record %s, but there is no entity type %s: the record is skipped", record.Type, record.ID, record.Type)
+				skippedRecords[key] = true
+				continue
+			}
+			if err != nil {
 				verb := "create"
 				if update {
 					verb = "update"
 				}
 				return fmt.Errorf("failed to %s %s record %s: %w", verb, record.Type, record.ID, err)
+			}
+			for _, budget := range inline {
+				budgetWrites = append(budgetWrites, budgetWrite{budget: budget, inline: true})
 			}
 		}
 		return nil
@@ -6424,6 +6493,9 @@ func updateGovernanceConfigInStore(
 	// Links once every parent exists.
 	for _, records := range [][]configstore.EntityConfig{entitiesToAdd, entitiesToUpdate} {
 		for _, record := range records {
+			if skippedRecords[record.Key()] {
+				continue
+			}
 			if err := setRecordParents(ctx, config.ConfigStore, tx, record); err != nil {
 				return fmt.Errorf("failed to link %s record %s: %w", record.Type, record.ID, err)
 			}
@@ -7267,7 +7339,7 @@ func validateBudgetLinkOwnership(tx *gorm.DB, budgetID *string, ownerType, owner
 		return fmt.Errorf("failed to validate budget ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	if (budget.OwnerType != nil && *budget.OwnerType == schemas.EntityTypeTeam) || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
+	if (budget.OwnerType != nil && isRecordOwnerType(*budget.OwnerType)) || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
 		return fmt.Errorf("budget_id %q is already owned by another governance entity and cannot be linked to %s %q", id, ownerType, ownerID)
 	}
 
@@ -7309,7 +7381,7 @@ func validateRateLimitLinkOwnership(tx *gorm.DB, rateLimitID *string, ownerType,
 	}
 
 	var rateLimit configstoreTables.TableRateLimit
-	if err := tx.Select("id").Where("id = ?", id).First(&rateLimit).Error; err != nil {
+	if err := tx.Select("id", "owner_type", "owner_id").Where("id = ?", id).First(&rateLimit).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("rate_limit_id %q referenced by %s %q does not exist", id, ownerType, ownerID)
 		}
@@ -7338,14 +7410,8 @@ func validateRateLimitLinkOwnership(tx *gorm.DB, rateLimitID *string, ownerType,
 		return fmt.Errorf("failed to validate rate_limit ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	var teamOwner configstoreTables.TableRateLimit
-	if err := tx.Model(&configstoreTables.TableRateLimit{}).
-		Where("id = ? AND owner_type = ?", id, schemas.EntityTypeTeam).
-		Select("id", "owner_id").
-		First(&teamOwner).Error; err == nil {
-		return fmt.Errorf("rate_limit_id %q is already linked to team %q; cannot link to %s %q", id, *teamOwner.OwnerID, ownerType, ownerID)
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return fmt.Errorf("failed to validate rate_limit ownership for %s %q: %w", ownerType, ownerID, err)
+	if rateLimit.OwnerType != nil && rateLimit.OwnerID != nil && isRecordOwnerType(*rateLimit.OwnerType) {
+		return fmt.Errorf("rate_limit_id %q is already linked to %s %q; cannot link to %s %q", id, *rateLimit.OwnerType, *rateLimit.OwnerID, ownerType, ownerID)
 	}
 
 	var vkOwner configstoreTables.TableVirtualKeyProviderConfig
@@ -8674,7 +8740,8 @@ func rateLimitSharedBeyondTier(ctx context.Context, tx *gorm.DB, rateLimitID, mc
 		{&configstoreTables.TableModelConfig{}, "rate_limit_id = ? AND id <> ?", []any{rateLimitID, mcID}},
 		{&configstoreTables.TableVirtualKey{}, "rate_limit_id = ?", []any{rateLimitID}},
 		{&configstoreTables.TableVirtualKeyProviderConfig{}, "rate_limit_id = ?", []any{rateLimitID}},
-		{&configstoreTables.TableRateLimit{}, "id = ? AND owner_type IN ?", []any{rateLimitID, []string{schemas.EntityTypeTeam, schemas.EntityTypeCustomer}}},
+		// An owner pair naming a record, or a holder another build adds.
+		{&configstoreTables.TableRateLimit{}, "id = ? AND owner_type IS NOT NULL AND owner_type NOT IN ?", []any{rateLimitID, []string{"", limitHolderVirtualKey, "provider_config", limitHolderModelConfig, limitHolderProvider}}},
 		{&configstoreTables.TableProvider{}, "rate_limit_id = ?", []any{rateLimitID}},
 	}
 	for _, owner := range owners {
@@ -11883,7 +11950,7 @@ func runEntityCutover(ctx context.Context, store configstore.ConfigStore, logger
 // key, a provider or model config, or a user.
 func isRecordOwnerType(ownerType string) bool {
 	switch ownerType {
-	case "", "user", "virtual_key", "provider_config", "model_config":
+	case "", "user", "virtual_key", "provider_config", "model_config", "provider":
 		return false
 	}
 	return true

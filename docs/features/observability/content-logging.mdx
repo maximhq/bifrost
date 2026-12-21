@@ -70,14 +70,16 @@ Error messages stay visible on failed requests that Bifrost records an error for
 
 ### 2. Admin layers: team, provider key, and virtual key
 
-Teams, provider keys, and virtual keys each carry their own tri-state `disable_content_logging`. The enterprise build adds the same field on business units, users, and access profiles. Set it in the entity's editor under **Content logging**, through its API, or in `config.json`:
+Teams, provider keys, and virtual keys each carry their own tri-state `disable_content_logging`. So does a record of any custom entity type that holds people; customers and other types that hold records have no such setting, and the API refuses it with a 400. The enterprise build adds the same field on business units, users, and access profiles. Set it in the entity's editor under **Content logging**, through its API, or in `config.json`:
 
 ```json
 {
   "governance": {
-    "entities": [
-      { "type": "team", "id": "team-legal", "name": "legal", "disable_content_logging": true }
-    ],
+    "entities": {
+      "team": [
+        { "id": "team-legal", "name": "legal", "disable_content_logging": true }
+      ]
+    },
     "virtual_keys": [
       {
         "id": "vk-support-bot",
@@ -107,7 +109,7 @@ The layers resolve top down. The first one that sets a value decides, and a lowe
 | Order | Layer | Set on |
 |-------|-------|--------|
 | 1 | Business unit | The business units the caller belongs to (Enterprise) |
-| 2 | Team | The virtual key's team, or the caller's teams |
+| 2 | Team | The virtual key's team, or the caller's teams. Records of custom entity types that hold people count here too: if any says `true`, content is off |
 | 3 | User | The calling user (Enterprise) |
 | 4 | Credential | The virtual key, the provider key that serves the request, and the caller's access profiles (Enterprise). These are peers: if any says `true`, content is off |
 | 5 | Client | `client.disable_content_logging` |

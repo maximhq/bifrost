@@ -948,8 +948,7 @@ func testTypeDepths(entityType string) (int, bool) {
 	return depth, ok
 }
 
-// Every record is its own level, ordered by type depth, then by the type's first arrival, then by
-// arrival; the scalar team and customer lead their type.
+// Every record is its own level, ordered by type depth, then alphabetically by type, then by arrival; the scalar team and customer lead their type.
 func TestBuildScopeChain_EntityRecordsOrderedByTypeDepth(t *testing.T) {
 	chain := buildScopeChain(GovernanceScope{
 		VirtualKeyID:    "vk-1",
@@ -961,7 +960,7 @@ func TestBuildScopeChain_EntityRecordsOrderedByTypeDepth(t *testing.T) {
 	})
 
 	assert.Equal(t, []string{
-		"virtual_key(vk-1)", "user(user-1)", "team(team-1)", "team(team-2)", "department(eng)", "department(ops)",
+		"virtual_key(vk-1)", "user(user-1)", "department(eng)", "department(ops)", "team(team-1)", "team(team-2)",
 		"customer(cust-1)", "region(emea)", "global",
 	}, scopeChainToStrings(chain))
 }
@@ -975,7 +974,7 @@ func TestBuildScopeChain_EntityRecordsWithoutDepthsComeLast(t *testing.T) {
 	})
 
 	assert.Equal(t, []string{
-		"team(team-1)", "team(team-2)", "customer(cust-1)", "customer(cust-2)", "region(emea)", "department(eng)", "global",
+		"team(team-1)", "team(team-2)", "customer(cust-1)", "customer(cust-2)", "department(eng)", "region(emea)", "global",
 	}, scopeChainToStrings(chain))
 }
 

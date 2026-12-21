@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1950,4 +1951,54 @@ func TestEvaluateSkipsASettlingErrorWhenSpendingChecksAreSkipped(t *testing.T) {
 		assert.Nil(t, bifrostErr, "a read-only request was blocked by a settling failure it does not depend on")
 		assert.Equal(t, DecisionAllow, result.Decision)
 	})
+}
+
+// TestDenialReasonNamesEachPermitByItsOwnKind checks a refusal by permits of several kinds.
+func TestDenialReasonNamesEachPermitByItsOwnKind(t *testing.T) {
+	permit := func(kind grant.PermitType, name string) schemas.Permit {
+		return grant.NewPermit(kind, name, name, true, false)
+	}
+	key := permit(grant.PermitVirtualKey, "k")
+	teamA := permit(grant.EntityVirtualMCPPermit("team"), "A")
+	teamB := permit(grant.EntityVirtualMCPPermit("team"), "B")
+	assert.Equal(t, "no for virtual key 'k'", denialReason("no", []schemas.Permit{key}))
+	assert.Equal(t, "no for virtual key 'k' and teams 'A', 'B'", denialReason("no", []schemas.Permit{key, teamA, teamB}))
+	assert.Equal(t, "no", denialReason("no", nil))
+}
+
+// A decision counts in the layer of its record's type: business units on their own, every other type
+// that holds people together, and types that hold records nowhere.
+func TestStampContentLoggingFollowsTheTypeOfTheRecord(t *testing.T) {
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, &liveFixture{})
+	for slug, attachment := range map[string]string{"squad": configstoreTables.EntityAttachmentUsers, "division": configstoreTables.EntityAttachmentEntities} {
+		entityType := &configstoreTables.TableEntityType{Slug: slug, Name: slug, Attachment: attachment}
+		if attachment == configstoreTables.EntityAttachmentEntities {
+			entityType.ParsedMemberTypes = []string{schemas.EntityTypeTeam}
+		}
+		require.NoError(t, h.configStore.UpsertEntityType(h.ctx, entityType))
+		h.refresh(livestore.Ref{Kind: livestore.KindEntityType, ID: slug})
+	}
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	for entityType, layer := range map[string]schemas.BifrostContextKey{
+		schemas.EntityTypeTeam:         schemas.BifrostContextKeyTeamDisableContentLogging,
+		"squad":                        schemas.BifrostContextKeyTeamDisableContentLogging,
+		schemas.EntityTypeBusinessUnit: schemas.BifrostContextKeyBusinessUnitDisableContentLogging,
+		schemas.EntityTypeCustomer:     "",
+		"division":                     "",
+	} {
+		ctx := emptyCtx()
+		store.StampContentLoggingOfType(ctx, entityType, new(true))
+		for _, key := range []schemas.BifrostContextKey{schemas.BifrostContextKeyTeamDisableContentLogging, schemas.BifrostContextKeyBusinessUnitDisableContentLogging} {
+			if key == layer {
+				assert.Equal(t, true, ctx.Value(key), entityType)
+			} else {
+				assert.Nil(t, ctx.Value(key), entityType)
+			}
+		}
+	}
+
+	ctx := emptyCtx()
+	store.StampContentLoggingOfType(ctx, "squad", new(true))
+	store.StampContentLoggingOfType(ctx, schemas.EntityTypeTeam, new(false))
+	assert.Equal(t, true, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging), "off wins between records of one layer")
 }

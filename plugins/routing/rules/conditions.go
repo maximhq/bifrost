@@ -50,7 +50,7 @@ type GovernanceScope struct {
 	EntityNames []string
 	// EntityTypeDepth reports how far an entity type sits from people (1 holds people directly), so
 	// routers scoped to records are tried most specific first. Nil, or false for a type, puts team at
-	// 1, customer at 2 and any other type after every typed level, in the order they were stamped.
+	// 1, customer at 2 and any other type after every typed level.
 	EntityTypeDepth func(entityType string) (int, bool)
 }
 
@@ -83,8 +83,8 @@ type GovernanceStore interface {
 //
 // Every organization record the request belongs to is its own level, team and customer records
 // included, so a member of two teams matches the first team's routers and then the second's. Records
-// are ordered by how far their type sits from people (team 1, customer 2 by default), then by the
-// order their type first arrives, then by the order the records arrive. The scalar team and customer
+// are ordered by how far their type sits from people (team 1, customer 2 by default), then
+// alphabetically by type, then by the order the records arrive. The scalar team and customer
 // (the key owner's, or the user's first) lead their type, so a single-team request reads as before.
 //
 // A request attributed to several teams matches at each of them: the primary team (TeamID) first, then
@@ -113,13 +113,12 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 }
 
 // recordLevels lists one level per organization record the request belongs to, each once, ordered
-// by type depth, then by the type's first arrival, then by arrival. A type with no known depth sorts
+// by type depth, then alphabetically by type slug, then by arrival. A type with no known depth sorts
 // after every typed one; without depths, team and customer default to 1 and 2.
 func recordLevels(scope GovernanceScope) []ScopeLevel {
 	type recordLevel struct {
-		level     ScopeLevel
-		depth     int
-		typeOrder int
+		level ScopeLevel
+		depth int
 	}
 	const unknownDepth = math.MaxInt
 	depthOf := func(entityType string) int {
@@ -137,7 +136,6 @@ func recordLevels(scope GovernanceScope) []ScopeLevel {
 		return unknownDepth
 	}
 	var records []recordLevel
-	var typeOrder []string
 	add := func(entityType, id string) {
 		if entityType == "" || id == "" {
 			return
@@ -146,12 +144,7 @@ func recordLevels(scope GovernanceScope) []ScopeLevel {
 		if slices.ContainsFunc(records, func(r recordLevel) bool { return r.level == level }) {
 			return
 		}
-		order := slices.Index(typeOrder, entityType)
-		if order < 0 {
-			order = len(typeOrder)
-			typeOrder = append(typeOrder, entityType)
-		}
-		records = append(records, recordLevel{level, depthOf(entityType), order})
+		records = append(records, recordLevel{level, depthOf(entityType)})
 	}
 	add("team", scope.TeamID)
 	add("customer", scope.CustomerID)
@@ -171,7 +164,7 @@ func recordLevels(scope GovernanceScope) []ScopeLevel {
 		add(entityType, id)
 	}
 	slices.SortStableFunc(records, func(a, b recordLevel) int {
-		return cmp.Or(cmp.Compare(a.depth, b.depth), cmp.Compare(a.typeOrder, b.typeOrder))
+		return cmp.Or(cmp.Compare(a.depth, b.depth), cmp.Compare(a.level.ScopeName, b.level.ScopeName))
 	})
 	levels := make([]ScopeLevel, len(records))
 	for i, r := range records {

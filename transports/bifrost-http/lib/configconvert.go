@@ -75,7 +75,7 @@ func checkRetiredConfigFields(doc map[string]any, path string) error {
 	if len(listed) > shown {
 		listed, more = listed[:shown], fmt.Sprintf(" and %d more", len(retired)-shown)
 	}
-	return fmt.Errorf("config file %s uses fields this version no longer reads: %s%s. Organization records are declared in governance.entity_types and governance.entities, and a virtual key names its owner with owner {type, id}. Convert the file with: %s",
+	return fmt.Errorf("config file %s uses fields this version no longer reads: %s%s. Organization records are declared in governance.entities, in one section per entity type, and a virtual key names its owner with owner {type, id}. Convert the file with: %s",
 		path, strings.Join(listed, ", "), more, ConvertConfigCommand)
 }
 
@@ -242,8 +242,9 @@ var recordFields = []string{"name", "source_id", "budgets", "rate_limit_id", "ra
 // response; they are dropped without a note.
 var readOnlyRecordFields = []string{"virtual_key_count", "team_count", "member_count", "config_hash", "created_at", "updated_at"}
 
-// ConvertRecords turns the entries of a retired per-type section into records of entityType appended
-// to governance.entities, and removes the section. parents names, for an entry, the parents it
+// ConvertRecords turns the entries of a retired per-type section into the records of entityType's
+// section in governance.entities, and removes the retired one. An empty section stays an empty section,
+// so it still speaks for its type. parents names, for an entry, the parents it
 // declares through its own fields (handled names those fields); every other field the record shape
 // lacks is dropped with a note. An entry's budget_id names a governance.budgets row it holds, which
 // is given the record as owner. Converters of other retired sections call it the same way.
@@ -253,9 +254,16 @@ func ConvertRecords(gov map[string]any, section, entityType string, parents func
 		return
 	}
 	delete(gov, section)
-	entities, _ := gov["entities"].([]any)
+	sections, _ := gov["entities"].(map[string]any)
+	if sections == nil {
+		sections = map[string]any{}
+	}
+	entities, _ := sections[entityType].([]any)
+	if entities == nil {
+		entities = []any{}
+	}
 	for i, entry := range ConfigObjects(raw) {
-		record := map[string]any{"type": entityType}
+		record := map[string]any{}
 		id, hasID := entry["id"]
 		if hasID {
 			record["id"] = id
@@ -293,7 +301,8 @@ func ConvertRecords(gov map[string]any, section, entityType string, parents func
 		}
 		entities = append(entities, record)
 	}
-	gov["entities"] = entities
+	sections[entityType] = entities
+	gov["entities"] = sections
 }
 
 // ownListedBudget makes the governance.budgets row with this id owned by the record.

@@ -18,7 +18,7 @@
   }
   ```
 
-  An allowed route still passes governance's object ownership checks when `client.enforce_vk_object_ownership` is on (the default) and a config store is present: then listing files or reading another key's batch stays refused to a virtual key whatever the policy lists. During a rolling upgrade, nodes on the previous version keep forwarding every route to virtual keys until they are upgraded, so set the explicit policy before the first node upgrades, or upgrade every node before relying on the default.
+  An allowed route still passes governance's object ownership checks when `client.enforce_vk_object_ownership` is on (the default) and a config store is present: then listing files or reading another key's batch stays refused to a virtual key whatever the policy lists.
   </Warning>
 - **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.
 - **Session-cookie writes and WebSocket upgrades are accepted only from the dashboard origin** - A state-changing request or WebSocket upgrade whose only credential is the dashboard session cookie (or the setup session cookie) must now come from the gateway's own origin, so a page on another port or a sibling subdomain is not treated as the dashboard. Requests with an `Origin: null`, a foreign `Origin`, or a `Sec-Fetch-Site` naming another site get a 403. Requests authenticated by an `Authorization` header, a virtual key or the setup token header, and API clients that send no browser headers, are unaffected. A dashboard served from a different origin keeps working when that origin is listed exactly in `client_config.allowed_origins`; the bare `*` and wildcard patterns such as `https://*.example.com` do not count for this check, even though CORS still honors them. Behind a reverse proxy that rewrites the `Host` header, the dashboard's origin no longer matches the gateway's, so its writes pass only on the browser's `Sec-Fetch-Site: same-origin` header (older browsers without Fetch Metadata are refused): forward the original `Host`, or list the public dashboard origin in `allowed_origins`. The same rule now applies when the MCP sign-in page starts a per-user OAuth flow, which no longer trusts other localhost ports or wildcard patterns. In development the dashboard reaches the gateway through the Vite dev server's proxy (`/api/`, `/oauth2/device/verify`, `/ws`) on its own origin, and the proxy keeps the page's `Host` so WebSocket upgrades, which carry no `Sec-Fetch-Site`, still match.
@@ -38,8 +38,6 @@
   ```
 
   Virtual-key batch jobs that set `role_arn` in `extra_params`: set that role as the key's `batch_role_arn`. Another caller role is refused with a 403.
-
-  In a cluster, upgrade every serving node before relying on the refusal: nodes still on the old version keep accepting any bucket.
   </Warning>
 - **Bifrost User-Agent** - HTTP requests to provider APIs carry a `bifrost/<version>` User-Agent instead of the HTTP library default, so a provider can identify Bifrost traffic. A User-Agent a request already has is kept. Relay requests whose caller sends no User-Agent (or Go's default `Go-http-client/1.1`) carry it too, and on Bedrock Go's default is replaced as well. Sign-in token requests and WebSocket connections are not covered. Turn it off with `client.disable_bifrost_user_agent` or the new switch in the dashboard client settings; a change takes a restart (thanks [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)!)
 - **Model Routers** - Named model routers classify each request into SIMPLE, MEDIUM or COMPLEX with a semantic, decision-model or LLM classifier, and send each tier to its own weighted provider/model/key targets with fallbacks. A router takes the requests its routing matches (global, team, customer, virtual key or user scope, an optional CEL condition and a priority) after the routing rules run. Routers are managed from the new Routers section in the dashboard, under `/api/routing/model-routers`, or in config.json, and request logs record which router routed each request. The existing Complexity Router config keeps filling `complexity_tier` for routing rules unchanged, and the router page warns about routing rules that still read `complexity_tier`
@@ -81,10 +79,23 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
-- **Every Record Is a Routing Level** - Routing rules and model routers match at every record a request belongs to, teams and customers included, not only one team and one customer. A user in two teams is checked against the first team's rules, then the second's. Record levels are ordered by type depth, then by the order records arrive, with the virtual key's own team (or the user's first team) leading its type, so single-team requests route as before
+- **Model Routers for Any Record** - Model routers can be scoped to business units and to records of any custom entity type, beside teams and customers. Record levels are tried from the one closest to people upwards, and types on the same level alphabetically, so a business unit's routers come before a team's. Routing with only teams and customers does not change
+
+- **Entity Types** - Teams and customers are now records of entity types, managed through one API at `/api/governance/entities/{type}`. A virtual key, budget or rate limit names one owner of any type. [Docs](https://docs.getbifrost.ai/features/governance/entity-types)
   <Warning>
-  A user in several teams or under several customers can now match rules scoped to any of them. Review team and customer scoped rules and routers before upgrading if your users belong to more than one team.
+  Breaking. Before upgrading:
+
+  1. Convert config.json with the new version: `bifrost-http -convert-config ./config.json -out ./config.new.json`. The gateway refuses to start on the old fields.
+  2. Stop every server on the old version. Rolling upgrades and mixed versions are not supported.
+  3. Back up the database. To go back to v2, restore that backup; v2 cannot run on the upgraded database.
+
+  The team and customer routes answer 404, and `team_id` and `customer_id` in virtual key requests are ignored: send `"owner": {"type": "team", "id": "..."}`. See the [migration guide](https://docs.getbifrost.ai/migration-guides/entity-types).
   </Warning>
+- **Entity Types in config.json** - `governance.entities` has one section per type, such as `"team": [...]`. With `source_of_truth: "config.json"`, a section deletes the stored records it does not declare, and a missing section leaves that type alone. A customer's `budget_id` is gone: set `owner_type` and `owner_id` on the budget
+  <Warning>
+  A model config or provider can no longer link a budget or rate limit that any record owns; before, only team-owned ones were refused. A record does not take a limit owned by something outside the file: a warning names the owner, and it is retried at each start. A budget listed on a record without an `id` is skipped with a warning. See [who holds a budget or rate limit](https://docs.getbifrost.ai/migration-guides/entity-types#who-holds-a-budget-or-rate-limit).
+  </Warning>
+- **Records Read from Memory** - `from_memory=true` on the entity list and read routes returns what the server holds in memory
 
 ## 🐞 Fixed
 
@@ -197,7 +208,9 @@ This release adds columns to the `logs` table (`logs_add_model_routing_columns`)
 - **logs_tune_retention_autovacuum** - Sets `autovacuum_vacuum_scale_factor=0.01` and `autovacuum_vacuum_threshold=10000` on the Postgres retention tables. Reversible: rolls back by resetting the options.
 - **MCP client config hash includes tool pricing** (boot-time data update, no schema change) - On the first boot, each config.json MCP client that declares `tool_pricing` and whose config.json entry is unchanged keeps its stored row, including dashboard edits, gets any tool price the row lacks filled from config.json (a stored price wins), and has its stored config hash moved to the new form once. Clients without `tool_pricing` are not touched. Rolling back, or a node on an earlier release booting after an upgraded node has, re-applies those clients from config.json once, because the earlier hash no longer matches, which overwrites dashboard edits to their other fields. From this release, changing a price a config.json MCP client already declares in `tool_pricing` counts as a change to that client, so the next boot applies the client from config.json, as for any other field. Adding `tool_pricing` to a config.json client that declared none only adds the prices the stored client lacks: a price already set from the dashboard or API is kept, as in earlier releases.
 
-All new migrations add tables, nullable columns or indexes and never rewrite existing rows, so they are safe for a rolling deploy. The MCP client hash update above is the one boot-time row write: on the first boot, each such client with a tool price to fill gets one row update, through the normal MCP client update, that carries its stored fields, the filled prices and the new hash; a client with nothing to fill only has its stored hash moved.
+- **Entity records** (one-time data upgrade) - Teams and customers are copied into entity records, their associations into links, and virtual keys, budgets and rate limits get an owner type and ID. It runs on one server at a time, before config.json is applied. A limit that already has an owner keeps it. The old tables stay but are no longer used. Not reversible: restore a backup to go back.
+
+Apart from the entity records upgrade, new migrations add tables, nullable columns or indexes. A rolling deploy to this release is not supported. The MCP client hash update above writes rows at boot: on the first boot, each such client with a tool price to fill gets one row update, through the normal MCP client update, that carries its stored fields, the filled prices and the new hash; a client with nothing to fill only has its stored hash moved.
 
 ## 🐙 Closed GitHub Issues
 

@@ -78,14 +78,11 @@
 			"providerUsage": "提供商用量",
 			"modelRankings": "模型排行",
 			"mcpUsage": "MCP 用量",
-			"teamRankings": "团队排行",
+			"entityTypeRankings": "{{name}}排行",
 			"userRankings": "用户排行",
 			"virtualKeyRankings": "虚拟密钥排行",
-			"customerRankings": "客户排行",
-			"buRankings": "业务单元排行",
 			"projectRankings": "项目排行",
-			"appRankings": "应用排行",
-			"entityRankings": "按类型排名"
+			"appRankings": "应用排行"
 		},
 		"export": {
 			"export": "导出",
@@ -148,7 +145,6 @@
 			"groupByModelProvider": "模型 + 提供商",
 			"servedBy": "服务提供商：{{providers}}",
 			"newBadge": "新增",
-			"entityType": "实体类型",
 			"requestsCount_other": "{{formattedCount}} 个请求"
 		},
 		"noModelUsage": "该时间段内暂无模型用量数据。"

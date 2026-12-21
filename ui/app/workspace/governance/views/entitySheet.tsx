@@ -1,5 +1,4 @@
 import { CalendarAlignmentNotice } from "@/components/calendarAlignmentNotice";
-import { ContentLoggingSelect } from "@/components/contentLoggingSelect";
 import { type ContentLoggingChoice, contentLoggingChoice, contentLoggingValue } from "@/components/contentLoggingSelect.utils";
 import { calendarWindowDurations, isMultiUnitDuration } from "@/lib/constants/governance";
 import {
@@ -18,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import BudgetUsageResetDialog from "@/components/ui/budgetUsageResetDialog";
 import { useBudgetUsageResetPrompt } from "@/hooks/useBudgetUsageResetPrompt";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
 import MultiBudgetLines, { BudgetLineEntry } from "@/components/ui/multibudgets";
 import NumberAndSelect from "@/components/ui/numberAndSelect";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -25,8 +25,9 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { getErrorMessage } from "@/lib/store";
+import { isSavedNotApplied } from "@/lib/store/apis/baseApi";
 import { useUpdateEntityMutation } from "@/lib/store/apis/entitiesApi";
-import { ENTITY_TYPE_TEAM, type EntityRecord, type UpdateEntityRequest } from "@/lib/types/entities";
+import type { EntityRecord, UpdateEntityRequest } from "@/lib/types/entities";
 import type { CreateBudgetRequest } from "@/lib/types/governance";
 import { entityRbacResource, entityRenameable, entityTestIdPrefix } from "@/lib/utils/entityRbac";
 import { Validator } from "@/lib/utils/validation";
@@ -35,6 +36,7 @@ import isEqual from "lodash.isequal";
 import { useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { EntityContentLoggingField } from "./entityContentLoggingField";
 
 interface EntitySheetProps {
 	open: boolean;
@@ -79,6 +81,8 @@ const createInitialState = (record?: EntityRecord | null): Omit<EntityFormData, 
 // as the record's detail; a record is created by name first and gets its limits here.
 export default function EntitySheet({ open, onOpenChange, entityType, typeName, record, onSuccess }: EntitySheetProps) {
 	const renameable = entityRenameable(entityType);
+	const { typeOf } = useEntityTypes();
+	const holdsPeople = typeOf(entityType)?.attachment === "users";
 	const prefix = entityTestIdPrefix(entityType);
 	const { t } = useTranslation("governance");
 	const { t: tCommon } = useTranslation("common");
@@ -252,8 +256,8 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 				entityId: record.id,
 				...(renameable && formData.name.trim() !== record.name ? { name: formData.name.trim() } : {}),
 				calendar_aligned: formData.calendarAligned,
-				// Only teams carry a content-logging layer in this build.
-				...(entityType === ENTITY_TYPE_TEAM ? { disable_content_logging: contentLoggingValue(formData.contentLogging) } : {}),
+				// The API refuses a content-logging decision on types that hold other records.
+				...(holdsPeople ? { disable_content_logging: contentLoggingValue(formData.contentLogging) } : {}),
 				budgets: budgetRequests,
 				// Only sent when the operator explicitly chose to clear spend.
 				reset_budget_usage: resetBudgetUsage || undefined,
@@ -277,6 +281,12 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 			onOpenChange(false);
 			onSuccess?.();
 		} catch (error: any) {
+			if (isSavedNotApplied(error)) {
+				toast.warning(getErrorMessage(error));
+				onOpenChange(false);
+				onSuccess?.();
+				return;
+			}
 			// A 409 is a name clash only on a rename; otherwise it is the route refusing limits, a toast.
 			const nameCouldClash = formData.name.trim() !== (record?.name ?? "").trim();
 			if (error?.status === 409 && nameCouldClash) {
@@ -357,22 +367,13 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 									options={resetDurationOptions}
 								/>
 
-								{entityType === ENTITY_TYPE_TEAM && (
-									<div className="space-y-2">
-										<Label htmlFor={`${prefix}-content-logging`}>{t("sheet.contentLogging")}</Label>
-										<ContentLoggingSelect
-											id={`${prefix}-content-logging`}
-											value={formData.contentLogging}
-											onValueChange={(choice) => updateField("contentLogging", choice)}
-											labels={{
-												inherit: t("sheet.contentLoggingInherit"),
-												off: t("sheet.contentLoggingOff"),
-												on: t("sheet.contentLoggingOn"),
-											}}
-											testIdPrefix={`${prefix}-content-logging`}
-										/>
-										<p className="text-muted-foreground text-xs">{t("sheet.contentLoggingHelp")}</p>
-									</div>
+								{holdsPeople && (
+									<EntityContentLoggingField
+										entityType={entityType}
+										typeName={typeName}
+										value={formData.contentLogging}
+										onValueChange={(choice) => updateField("contentLogging", choice)}
+									/>
 								)}
 
 								<CalendarAlignmentNotice

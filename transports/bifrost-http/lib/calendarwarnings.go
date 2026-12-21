@@ -31,6 +31,16 @@ func warnMultiUnitCalendarConfig(data []byte, warn func(string, ...any)) {
 			}
 		}
 	}
+	// A record's type is the section it is in, so it is written on the record for the walks below.
+	sections, _ := governance["entities"].(map[string]any)
+	for entityType, records := range sections {
+		rows, _ := records.([]any)
+		for _, row := range rows {
+			if record, ok := row.(map[string]any); ok {
+				record["type"] = entityType
+			}
+		}
+	}
 	// Owner-linked top-level budgets inherit alignment even without nesting. A record is keyed by
 	// "type:id", as a budget's owner_type/owner_id names it; other owners by their id.
 	alignedOwners := make(map[string]bool)

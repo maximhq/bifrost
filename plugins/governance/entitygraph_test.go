@@ -8,6 +8,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/entitygraph"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
@@ -188,6 +189,47 @@ func TestKeyChainFollowsTheGraphForAnyType(t *testing.T) {
 
 	budgets, _ = store.organizationLimitsForVirtualKey(ctx(), &registry.VirtualKey{ID: "vk-none"})
 	assert.Empty(t, budgets, "a key no record owns answers to no organization")
+}
+
+// A key's request names every record above its owner in the list fields, through types a deployment
+// defined, and keeps the single fields for the owner and its primary customer. A plain team under one
+// customer needs no lists.
+func TestKeyOrganizationListsTheWholeChain(t *testing.T) {
+	store := chainHarness(t)
+	list := func(ctx *schemas.BifrostContext, key schemas.BifrostContextKey) []string {
+		ids, _ := ctx.Value(key).([]string)
+		return ids
+	}
+	stamped := func(vk *registry.VirtualKey, scope string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+		ctx.SetGrant(grant.New())
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, "sk"), nil, nil, nil, nil, nil, nil))
+		if scope != "" {
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceScopedCustomerID, scope)
+		}
+		store.StampVirtualKeyScope(ctx, vk)
+		return ctx
+	}
+
+	teamKey := &registry.VirtualKey{ID: "vk-team", OwnerType: schemas.EntityTypeTeam, OwnerID: "payments"}
+	ctx := stamped(teamKey, "")
+	assert.Equal(t, "payments", ctx.Value(schemas.BifrostContextKeyGovernanceTeamID))
+	assert.Equal(t, []string{"payments"}, list(ctx, schemas.BifrostContextKeyGovernanceTeamIDs))
+	assert.Equal(t, []string{"acme", "globex"}, list(ctx, schemas.BifrostContextKeyGovernanceCustomerIDs))
+	assert.Equal(t, []string{"Acme", "Globex"}, list(ctx, schemas.BifrostContextKeyGovernanceCustomerNames))
+	assert.Contains(t, schemas.ContextEntityKeys(ctx), "region:emea")
+	assert.Len(t, ctx.Grant().Identity().Customers(), 2)
+
+	assert.Equal(t, []string{"globex"}, list(stamped(teamKey, "globex"), schemas.BifrostContextKeyGovernanceCustomerIDs))
+
+	ctx = stamped(&registry.VirtualKey{ID: "vk-unit", OwnerType: schemas.EntityTypeBusinessUnit, OwnerID: "eng"}, "")
+	assert.Equal(t, []string{"eng"}, list(ctx, schemas.BifrostContextKeyGovernanceBusinessUnitIDs))
+	assert.Equal(t, []string{"globex"}, list(ctx, schemas.BifrostContextKeyGovernanceCustomerIDs))
+
+	_, store = newGraphHarness(t)
+	ctx = stamped(teamKey, "")
+	assert.Equal(t, "acme", ctx.Value(schemas.BifrostContextKeyGovernanceCustomerID))
+	assert.Empty(t, list(ctx, schemas.BifrostContextKeyGovernanceCustomerIDs))
 }
 
 // Stored links reach the graph through the live store: a link row is read with the team it places,

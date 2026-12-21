@@ -182,7 +182,7 @@ Full documentation: [Provider Setup](/deployment-guides/config-json/providers).
 
 ## `governance`
 
-Seeds governance resources at startup. All sub-keys are optional arrays.
+Seeds governance resources at startup. All sub-keys are optional; `auth_config` and `entities` are objects, the others are arrays.
 
 | Sub-key | Description |
 |---------|-------------|
@@ -191,7 +191,7 @@ Seeds governance resources at startup. All sub-keys are optional arrays.
 | `budgets` | Spend caps in USD over a rolling window |
 | `rate_limits` | Request and token rate limits |
 | `entity_types` | Entity types: built-in ones to adjust, custom ones to create |
-| `entities` | Records of every entity type (teams, customers, business units, custom types), with their parents, budgets and rate limit |
+| `entities` | Records with their parents, budgets and rate limit, in one section per entity type: `team`, `customer`, and in Enterprise `business_unit` and custom types |
 | `pricing_overrides` | Scoped per-model pricing overrides |
 | `model_configs` | Per-model rate limit and budget configurations |
 | `projects` | Projects: access gates and accounting scopes that requests opt into, with budgets divisible between members *(enterprise only)* |
@@ -333,19 +333,20 @@ The `access_profiles` list is the full set of profiles the role grants. On each 
 
 ## `governance.entities` with business units
 
-Enterprise. Business units are records of the `business_unit` type in `governance.entities`; declaring one registers the type when it is missing.
+Enterprise. Business units are the records of the `business_unit` section of `governance.entities`; declaring one registers the type when it is missing. OSS builds skip the section with a warning.
 
 ```json
 {
   "governance": {
-    "entities": [
-      {
-        "type": "business_unit",
-        "id": "bu-platform",
-        "name": "Platform",
-        "access_profile": "Engineering Baseline"
-      }
-    ]
+    "entities": {
+      "business_unit": [
+        {
+          "id": "bu-platform",
+          "name": "Platform",
+          "access_profile": "Engineering Baseline"
+        }
+      ]
+    }
   }
 }
 ```

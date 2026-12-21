@@ -66,9 +66,29 @@ func EntityOfAccessProfilePermit(t PermitType) (string, bool) {
 	return entityType, found && entityType != ""
 }
 
+// virtualMCPSuffix ends the permit kind of the Virtual MCPs a record or provider gives a caller.
+const virtualMCPSuffix = "_virtual_mcp"
+
+// PermitProviderVirtualMCP marks the permit of the Virtual MCPs attached to a request's provider.
+const PermitProviderVirtualMCP PermitType = "provider" + virtualMCPSuffix
+
+// EntityVirtualMCPPermit is the permit kind for the Virtual MCPs attached to a record of the given
+// entity type. Such a permit holds MCP tools and nothing else.
+func EntityVirtualMCPPermit(entityType string) PermitType {
+	return PermitType(entityType + virtualMCPSuffix)
+}
+
+// IsVirtualMCPPermit reports whether a permit kind grants MCP tools only, so it can neither pay for a
+// model request nor be what refused one.
+func IsVirtualMCPPermit(t PermitType) bool {
+	holder, found := strings.CutSuffix(string(t), virtualMCPSuffix)
+	return found && holder != ""
+}
+
 // PrettyString is what a refusal calls this permit kind: "your team's access profile", not
 // "team_access_profile". An entity's profile is named after its type's slug in words, so a type a
-// deployment defines reads as well as the built-in ones. Any other kind with no case renders as its
+// deployment defines reads as well as the built-in ones, and a Virtual MCP permit after its holder
+// alone, whose name follows it. Any other kind with no case renders as its
 // identifier, which is ugly but still says what ran out.
 func (t PermitType) PrettyString() string {
 	switch t {
@@ -79,6 +99,9 @@ func (t PermitType) PrettyString() string {
 	}
 	if entityType, ok := EntityOfAccessProfilePermit(t); ok {
 		return strings.ReplaceAll(entityType, "_", " ") + " access profile"
+	}
+	if IsVirtualMCPPermit(t) {
+		return strings.ReplaceAll(strings.TrimSuffix(string(t), virtualMCPSuffix), "_", " ")
 	}
 	// PermitProject lands here on purpose: the identifier already reads as prose.
 	return string(t)

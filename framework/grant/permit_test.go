@@ -348,6 +348,8 @@ func TestPermitTypePrettyStringNamesEveryKind(t *testing.T) {
 		{PermitCustomerAccessProfile, "customer access profile"},
 		// Unlabelled on purpose: "project" is already the word a refusal should say.
 		{PermitProject, "project"},
+		{EntityVirtualMCPPermit(schemas.EntityTypeBusinessUnit), "business unit"},
+		{PermitProviderVirtualMCP, "provider"},
 	} {
 		assert.Equal(t, tc.want, tc.kind.PrettyString())
 		assert.NotContains(t, tc.kind.PrettyString(), "_", "a refusal must not read as an identifier")
@@ -377,4 +379,28 @@ func TestEntityAccessProfilePermit(t *testing.T) {
 		_, ok := EntityOfAccessProfilePermit(kind)
 		assert.False(t, ok, "%q names no entity's profile", kind)
 	}
+}
+
+// A permit holding only MCP tools adds those tools beside a key's own permit and nothing else: it
+// neither admits a model nor is named as what refused one, and Restrict mode still reads both at the
+// key's level.
+func TestVirtualMCPPermitGrantsToolsOnly(t *testing.T) {
+	key := NewPermit(PermitVirtualKey, "vk", "key", true, false,
+		WithProviderPermits([]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{Wildcard}, KeyIDs: []string{Wildcard}}}))
+	tools := []schemas.MCPPermit{{Client: "c1", ClientName: "github", Tools: []string{"search"}}}
+	team := NewPermit(EntityVirtualMCPPermit(schemas.EntityTypeTeam), "t1", "Platform", true, false, WithMCPPermits(tools))
+	department := NewPermit(EntityVirtualMCPPermit("department"), "d1", "R&D", true, false, WithMCPPermits(tools))
+
+	for _, mode := range []CompositionMode{Union, Intersect} {
+		access := NewAccess([]schemas.Permit{key, team, department}, mode, nil, "", nil)
+		assert.Equal(t, []string{"github-search"}, access.MCPToolIncludeList(), "a tool two records give is listed once")
+		assert.True(t, access.IsMCPToolAllowed("github-search"))
+		assert.Equal(t, []schemas.Permit{key}, access.PermitsForModel("openai", "gpt-4o"), "only the key pays for a model")
+		assert.False(t, access.IsProviderAllowed("anthropic"))
+		assert.Equal(t, []schemas.Permit{key}, access.DeniedPermitsForModel("anthropic", ""))
+		assert.Equal(t, []schemas.Permit{key}, access.DeniedPermitsForAgent("agent"))
+		assert.Equal(t, []schemas.Permit{key, team, department}, access.DeniedPermitsForMCPTool("github-delete"))
+	}
+	assert.False(t, IsVirtualMCPPermit(PermitVirtualKey))
+	assert.False(t, IsVirtualMCPPermit(EntityAccessProfilePermit("department")))
 }

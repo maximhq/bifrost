@@ -98,16 +98,16 @@ func limitOwnerRouter(t *testing.T, server *BifrostHTTPServer, gs *governance.Lo
 	return r
 }
 
-// contractRateLimit is a monthly token and request rate limit request in JSON, with maximum n.
+// contractRateLimit is a weekly token and request rate limit request in JSON, with maximum n.
 func contractRateLimit(n int) string {
-	return `{"token_max_limit":` + jsonNumber(n*10) + `,"token_reset_duration":"1M","request_max_limit":` + jsonNumber(n) + `,"request_reset_duration":"1M"}`
+	return `{"token_max_limit":` + jsonNumber(n*10) + `,"token_reset_duration":"1w","request_max_limit":` + jsonNumber(n) + `,"request_reset_duration":"1w"}`
 }
 
-// contractKeyBody is a virtual key create body holding a monthly budget and rate limit on every
+// contractKeyBody is a virtual key create body holding a weekly budget and rate limit on every
 // tier: the key's own, the openai provider's and gpt-4o's under it.
-var contractKeyBody = `{"name":"app","budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) +
-	`,"provider_configs":[{"provider":"openai","budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) +
-	`,"model_budgets":[{"model_name":"gpt-4o","budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) + `}]}]}`
+var contractKeyBody = `{"name":"app","budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) +
+	`,"provider_configs":[{"provider":"openai","budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) +
+	`,"model_budgets":[{"model_name":"gpt-4o","budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) + `}]}]}`
 
 // limitOwner is one owner a contract row created: its update route, and reads of what the
 // database holds for it.
@@ -122,7 +122,7 @@ type limitOwner struct {
 // limitOwnerRow is one owner kind of the contract.
 type limitOwnerRow struct {
 	name string
-	// create creates the owner through its create route, holding a monthly budget and a monthly
+	// create creates the owner through its create route, holding a weekly budget and a weekly
 	// rate limit on every tier.
 	create func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner
 }
@@ -183,7 +183,7 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "team",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/team", `{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/team", `{"name":"Platform","budgets":[`+budget(10, "1w")+`],"rate_limit":`+contractRateLimit(100)+`}`)
 				require.Equal(t, fasthttp.StatusCreated, status, body)
 				id := createdID(t, body, "entity")
 				read := func(t *testing.T) *configstoreTables.TableEntity {
@@ -204,7 +204,7 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "customer",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/customer", `{"name":"Acme","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/customer", `{"name":"Acme","budgets":[`+budget(10, "1w")+`],"rate_limit":`+contractRateLimit(100)+`}`)
 				require.Equal(t, fasthttp.StatusCreated, status, body)
 				id := createdID(t, body, "entity")
 				read := func(t *testing.T) *configstoreTables.TableEntity {
@@ -226,7 +226,7 @@ func limitOwnerRows() []limitOwnerRow {
 			name: "provider governance",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
 				libtest.SetProvider(t, server.Config, schemas.OpenAI, configstore.ProviderConfig{}, nil)
-				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/providers/openai", `{"budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/providers/openai", `{"budgets":[`+budget(10, "1w")+`],"rate_limit":`+contractRateLimit(100)+`}`)
 				require.Equal(t, fasthttp.StatusOK, status, body)
 				provider := string(schemas.OpenAI)
 				read := func(t *testing.T) *configstoreTables.TableModelConfig {
@@ -325,7 +325,7 @@ func requireFlags(t *testing.T, owner limitOwner, want bool) {
 // TestEveryLimitOwnerTakesTheCalendarSwitchOnEveryTier checks contract column (a): a calendar
 // switch through an owner's update route that names no limits, with reset_budget_usage set,
 // reaches every limit the owner holds on every tier. Switched on, each window opened before this
-// month's boundary moves onto it with its usage kept in memory and in the database and no reset
+// week's boundary moves onto it with its usage kept in memory and in the database and no reset
 // epoch; switched off, the owner, every tier and every limit is rolling again, and the write leaves
 // the usage, windows and reset epochs memory held as they were.
 func TestEveryLimitOwnerTakesTheCalendarSwitchOnEveryTier(t *testing.T) {
@@ -333,8 +333,9 @@ func TestEveryLimitOwnerTakesTheCalendarSwitchOnEveryTier(t *testing.T) {
 		t.Run(name, func(t *testing.T) { t.Skip(reason) })
 	}
 	now := time.Now().UTC()
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	opened := monthStart.Add(-10 * 24 * time.Hour)
+	// Weekly and just before Monday, so the window is still inside its rolling week on any day.
+	weekStart := configstoreTables.GetCalendarPeriodStart("1w", now, configstoreTables.QuarterStartNotApplicable)
+	opened := weekStart.Add(-min(time.Minute, weekStart.Add(7*24*time.Hour).Sub(now)/2)).Truncate(time.Second)
 	for _, row := range limitOwnerRows() {
 		t.Run(row.name, func(t *testing.T) {
 			server, gs := governedServer(t)
@@ -350,7 +351,7 @@ func TestEveryLimitOwnerTakesTheCalendarSwitchOnEveryTier(t *testing.T) {
 			require.Equal(t, fasthttp.StatusOK, status, body)
 			requireFlags(t, owner, true)
 			requireRecordsAligned(t, server, true, budgetIDs, rateLimitIDs)
-			requireWindowsAdopted(t, server, gs, monthStart, budgetIDs, rateLimitIDs)
+			requireWindowsAdopted(t, server, gs, weekStart, budgetIDs, rateLimitIDs)
 			adopted := limitsHeld(t, gs, budgetIDs, rateLimitIDs)
 
 			status, body = callGovernanceRoute(r, fasthttp.MethodPut, owner.path, `{"calendar_aligned":false}`)
@@ -533,11 +534,11 @@ func responseRows() []responseRow {
 		}
 		return answer, countUsage(t, gs, budgetIDs, rateLimitIDs)
 	}
-	teamBody := `{"name":"Platform","budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) + `}`
-	customerBody := `{"name":"Acme","budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) + `}`
-	modelBody := `{"model_name":"gpt-4o","budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) + `}`
-	providerBody := `{"budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100) + `}`
-	raised := `"budgets":[` + budget(20, "1M") + `],"rate_limit":` + contractRateLimit(200)
+	teamBody := `{"name":"Platform","budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) + `}`
+	customerBody := `{"name":"Acme","budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) + `}`
+	modelBody := `{"model_name":"gpt-4o","budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) + `}`
+	providerBody := `{"budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100) + `}`
+	raised := `"budgets":[` + budget(20, "1w") + `],"rate_limit":` + contractRateLimit(200)
 	openai := func(t *testing.T, server *BifrostHTTPServer) {
 		libtest.SetProvider(t, server.Config, schemas.OpenAI, configstore.ProviderConfig{}, nil)
 	}
@@ -695,8 +696,8 @@ func responseRows() []responseRow {
 // memory plus the baselines, with memory's last resets and reset epochs, so a read right after the
 // write shows the same figure.
 func TestAUsageResetAnswersTheUsageTheResetLeft(t *testing.T) {
-	reset := `"reset_budget_usage":true,"budgets":[` + budget(20, "1M") + `],"rate_limit":` + contractRateLimit(200)
-	owned := `"budgets":[` + budget(10, "1M") + `],"rate_limit":` + contractRateLimit(100)
+	reset := `"reset_budget_usage":true,"budgets":[` + budget(20, "1w") + `],"rate_limit":` + contractRateLimit(200)
+	owned := `"budgets":[` + budget(10, "1w") + `],"rate_limit":` + contractRateLimit(100)
 	rows := []struct {
 		name, createPath, createBody, createdKey, updateMethod, updatePath, updateBody string
 		openai                                                                         bool

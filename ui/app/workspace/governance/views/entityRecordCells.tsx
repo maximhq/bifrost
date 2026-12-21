@@ -1,9 +1,9 @@
 // Table cells the entity list and the entity type sheet share, so a record reads the same in both.
 
+import { formatResetDuration } from "@/components/budgetDisplay";
 import { EntityTypeIcon } from "@/components/entities/entityTypeIcon";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
-import { resetDurationLabels } from "@/lib/constants/governance";
 import type { EntityRecord } from "@/lib/types/entities";
 import type { Budget } from "@/lib/types/governance";
 import { formatCurrency } from "@/lib/utils/governance";
@@ -29,9 +29,10 @@ export function ParentBadges({ record }: { record: EntityRecord }) {
 	);
 }
 
-/** The budget closest to its limit, with how many others the record holds. */
-export function BudgetSummary({ budgets }: { budgets: Budget[] }) {
+/** The budget closest to its limit, with how many others the record holds. Pass the calendar flag of whatever owns the budgets. */
+export function BudgetSummary({ budgets, calendarAligned }: { budgets: Budget[]; calendarAligned?: boolean }) {
 	const { t } = useTranslation("governance");
+	const { t: tCommon } = useTranslation("common");
 	if (budgets.length === 0) return <span className="text-muted-foreground text-sm">—</span>;
 	const pct = (b: Budget) => (b.max_limit > 0 ? (b.current_usage / b.max_limit) * 100 : 0);
 	const tightest = [...budgets].sort((a, b) => pct(b) - pct(a))[0];
@@ -42,7 +43,7 @@ export function BudgetSummary({ budgets }: { budgets: Budget[] }) {
 				<span>
 					{formatCurrency(tightest.current_usage)} / {formatCurrency(tightest.max_limit)}
 				</span>
-				<span className="text-muted-foreground">{resetDurationLabels[tightest.reset_duration] ?? tightest.reset_duration}</span>
+				<span className="text-muted-foreground">{formatResetDuration(tCommon, tightest.reset_duration, calendarAligned)}</span>
 			</div>
 			<Progress value={used} className="h-1.5" />
 			{budgets.length > 1 && <p className="text-muted-foreground text-xs">{t("entities.moreBudgets", { count: budgets.length - 1 })}</p>}

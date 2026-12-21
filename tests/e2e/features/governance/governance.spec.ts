@@ -29,14 +29,14 @@ async function withSortRows(
   const entityIds: string[] = []
   const keyIds: string[] = []
   const createEntity = async (data: unknown) => {
-    const created = (await api.create(request, data)) as { team?: { id: string }; customer?: { id: string } }
-    const id = (kind === 'team' ? created.team : created.customer)!.id
+    const created = (await api.create(request, data)) as { entity: { id: string } }
+    const id = created.entity.id
     entityIds.push(id)
     return id
   }
   const createKey = async (owner: string) => {
     const name = `${prefix} key ${keyIds.length}`
-    const data = kind === 'team' ? { name, team_id: owner } : { name, customer_id: owner }
+    const data = { name, owner: { type: kind, id: owner } }
     const created = (await virtualKeysApi.create(request, data)) as { virtual_key: { id: string } }
     keyIds.push(created.virtual_key.id)
   }

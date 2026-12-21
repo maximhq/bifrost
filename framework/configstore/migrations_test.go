@@ -7242,11 +7242,11 @@ func TestRoutingRulesMigrationMergesTargetsHeaviestFirst(t *testing.T) {
 
 // TestRoutingRulesBecomeModelRoutersAtStartUp pins the upgrade itself: a database that holds
 // routing rules and has not run the migration yet gets its routers from the ordinary migration
-// run at start-up, the migration being the last step of the list.
+// run at start-up.
 func TestRoutingRulesBecomeModelRoutersAtStartUp(t *testing.T) {
 	ctx := context.Background()
 	const step = "routing_rules_to_model_routers"
-	assert.Equal(t, []string{step}, configstoreMigrationSteps[len(configstoreMigrationSteps)-1].IDs)
+	assert.True(t, slices.ContainsFunc(configstoreMigrationSteps, func(s migrationStep) bool { return slices.Equal(s.IDs, []string{step}) }))
 
 	store, db := setupFullMigrationDB(t)
 	// The state of a gateway on the release before: rules stored, the step not applied.

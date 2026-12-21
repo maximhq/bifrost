@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2232,21 +2233,22 @@ func TestGovernanceWritesAnswerAFailedReadBackAsSavedNotApplied(t *testing.T) {
 		run   func(h *GovernanceHandler) *fasthttp.RequestCtx
 		saved string
 		event string
+		ok    int // the status of a success, 200 when zero
 	}{
-		{"virtual key create", nil, request(`{"name":"read-back-vk","owner":{"type":"customer","id":"cust-audit"}}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createVirtualKey }), "Virtual key created", "virtual_key.created"},
-		{"team create", nil, request(`{"name":"read-back-team"}`, map[string]string{"entity_type": "team"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createEntity }), "Team created", "team.created"},
+		{"virtual key create", nil, request(`{"name":"read-back-vk","owner":{"type":"customer","id":"cust-audit"}}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createVirtualKey }), "Virtual key created", "virtual_key.created", 0},
+		{"team create", nil, request(`{"name":"read-back-team"}`, map[string]string{"entity_type": "team"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createEntity }), "Team created", "team.created", fasthttp.StatusCreated},
 		{"team update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateEntity(context.Background(), &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: "team-1", Name: "before"}))
-		}, request(`{"name":"after"}`, map[string]string{"entity_type": "team", "entity_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }), "Team updated", "team.updated"},
-		{"customer create", nil, request(`{"name":"read-back-customer"}`, map[string]string{"entity_type": "customer"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createEntity }), "Customer created", "customer.created"},
-		{"customer update", nil, request(`{"name":"Renamed Customer"}`, map[string]string{"entity_type": "customer", "entity_id": "cust-audit"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }), "Customer updated", "customer.updated"},
-		{"model config create", nil, request(`{"model_name":"gpt-4.1"}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }), "Model config created", "model_config.created"},
+		}, request(`{"name":"after"}`, map[string]string{"entity_type": "team", "entity_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }), "Team updated", "team.updated", 0},
+		{"customer create", nil, request(`{"name":"read-back-customer"}`, map[string]string{"entity_type": "customer"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createEntity }), "Customer created", "customer.created", fasthttp.StatusCreated},
+		{"customer update", nil, request(`{"name":"Renamed Customer"}`, map[string]string{"entity_type": "customer", "entity_id": "cust-audit"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }), "Customer updated", "customer.updated", 0},
+		{"model config create", nil, request(`{"model_name":"gpt-4.1"}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }), "Model config created", "model_config.created", 0},
 		{"model config update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateModelConfig(context.Background(), &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
-		}, request(`{"model_name":"gpt-4.1"}`, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }), "Model config updated", "model_config.updated"},
+		}, request(`{"model_name":"gpt-4.1"}`, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }), "Model config updated", "model_config.updated", 0},
 		{"provider governance update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}))
-		}, request(`{"budgets":[{"max_limit":10,"reset_duration":"1d"}]}`, map[string]string{"provider_name": "openai"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateProviderGovernance }), "Provider governance updated", "provider_governance.updated"},
+		}, request(`{"budgets":[{"max_limit":10,"reset_duration":"1d"}]}`, map[string]string{"provider_name": "openai"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateProviderGovernance }), "Provider governance updated", "provider_governance.updated", 0},
 	} {
 		for _, failOnce := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s fails once=%v", tc.name, failOnce), func(t *testing.T) {
@@ -2260,7 +2262,7 @@ func TestGovernanceWritesAnswerAFailedReadBackAsSavedNotApplied(t *testing.T) {
 				h := &GovernanceHandler{configStore: failing, manager: readBackArmingManager{commitPointTestManager: &commitPointTestManager{}, store: failing}}
 				ctx := tc.run(h)
 				if failOnce {
-					requireStatus(t, ctx, fasthttp.StatusOK)
+					requireStatus(t, ctx, cmp.Or(tc.ok, fasthttp.StatusOK))
 				} else {
 					requireSavedNotLoaded(t, ctx, tc.saved)
 				}
@@ -2289,10 +2291,10 @@ func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *te
 	}{
 		{"team update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateEntity(context.Background(), &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: "team-1", Name: "Team"}))
-		}, map[string]string{"entity_type": "team", "entity_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }, "Team updated", 1},
+		}, map[string]string{"entity_type": "team", "entity_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }, "Team updated", 0},
 		{"customer update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateEntity(context.Background(), &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: "cust-1", Name: "Customer"}))
-		}, map[string]string{"entity_type": "customer", "entity_id": "cust-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }, "Customer updated", 1},
+		}, map[string]string{"entity_type": "customer", "entity_id": "cust-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateEntity }, "Customer updated", 0},
 		{"model config update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateModelConfig(context.Background(), &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
 		}, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }, "Model config updated", 0},

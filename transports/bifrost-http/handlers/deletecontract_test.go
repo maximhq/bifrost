@@ -122,9 +122,9 @@ func (g deleteContractGovernance) RemoveEntity(ctx context.Context, entityType, 
 	return g.e.refresh(ctx, removeRef(livestore.KindEntity, registry.EntityKey(entityType, id)))
 }
 
-// RemoveEntityLink drops the link.
-func (g deleteContractGovernance) RemoveEntityLink(ctx context.Context, linkID string) error {
-	return g.e.refresh(ctx, removeRef(livestore.KindEntityLink, linkID))
+// RemoveEntityLink drops the link and re-reads the record it placed.
+func (g deleteContractGovernance) RemoveEntityLink(ctx context.Context, linkID, childType, childID string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindEntityLink, linkID), livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey(childType, childID)})
 }
 
 // RemoveModelConfig drops the model config.

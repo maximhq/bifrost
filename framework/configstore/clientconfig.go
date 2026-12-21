@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"maps"
@@ -3401,7 +3402,7 @@ type GovernanceConfig struct {
 	// every record with its parents and the limits it holds. Read from the file, and from the store in
 	// the same shape for the config.json merge to compare against.
 	EntityTypes []EntityTypeConfig `json:"entity_types,omitempty"`
-	Entities    []EntityConfig     `json:"entities,omitempty"`
+	Entities    EntityConfigs      `json:"entities,omitempty"`
 	// Records and RecordLinks are the organization as it is stored: every record with the budgets and
 	// rate limit it holds, and every link. Never read from the file.
 	Records                  []tables.TableEntity          `json:"-"`
@@ -3590,8 +3591,8 @@ func secretVarHashForm(v *schemas.SecretVar) string {
 }
 
 // EntityTypeConfig is one entity type config.json declares in governance.entity_types: a new type,
-// or the shape of an existing one (built-in types included). Types are created and updated from the
-// file, never deleted by it.
+// or the shape of an existing one (built-in types included). The sync creates and updates types from
+// the file and never deletes one itself.
 type EntityTypeConfig struct {
 	Slug       string `json:"slug"`
 	Name       string `json:"name"`
@@ -3612,10 +3613,63 @@ type EntityParentConfig struct {
 	Primary bool `json:"primary,omitempty"`
 }
 
+// EntityConfigs are the records of governance.entities. config.json writes them as an object with one
+// section per entity type, keyed by the type's slug, and the records of a section are of that type.
+type EntityConfigs []EntityConfig
+
+// UnmarshalJSON reads the sections into one list, in file order. A record may repeat its type, but
+// naming another type than its section's is refused, since either reading could delete a stored record.
+func (e *EntityConfigs) UnmarshalJSON(data []byte) error {
+	*e = nil
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		return nil
+	}
+	if token != json.Delim('{') {
+		return errors.New(`governance.entities must be an object with one section per entity type, such as {"team": [...], "customer": [...]}`)
+	}
+	records := EntityConfigs{}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		entityType, _ := key.(string)
+		var section []EntityConfig
+		if err := decoder.Decode(&section); err != nil {
+			return fmt.Errorf("governance.entities.%s: %w", entityType, err)
+		}
+		for i := range section {
+			if section[i].Type != "" && section[i].Type != entityType {
+				return fmt.Errorf("governance.entities.%s[%d] names type %q: a record belongs in the section of its type", entityType, i, section[i].Type)
+			}
+			section[i].Type = entityType
+		}
+		records = append(records, section...)
+	}
+	*e = records
+	return nil
+}
+
+// MarshalJSON writes the records as one section per entity type.
+func (e EntityConfigs) MarshalJSON() ([]byte, error) {
+	sections := map[string][]EntityConfig{}
+	for _, record := range e {
+		entityType := record.Type
+		record.Type = ""
+		sections[entityType] = append(sections[entityType], record)
+	}
+	return json.Marshal(sections)
+}
+
 // EntityConfig is one record config.json declares in governance.entities: its type, its parents, and
 // the budgets and rate limit it holds.
 type EntityConfig struct {
-	Type     string               `json:"type"`
+	Type     string               `json:"type,omitempty"`
 	ID       string               `json:"id"`
 	Name     string               `json:"name"`
 	SourceID *string              `json:"source_id,omitempty"`

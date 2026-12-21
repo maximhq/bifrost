@@ -2362,10 +2362,7 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 		return fn
 	}
 	rk := h.redactedKeysResolver
-	var cs configstore.ConfigStore
-	if h.config != nil {
-		cs = h.config.ConfigStore
-	}
+	cs := h.config.ConfigStore
 	if entityType, ok := logstore.EntityTypeOfRankingDimension(dim); ok {
 		return entityNameResolver(cs, entityType)
 	}

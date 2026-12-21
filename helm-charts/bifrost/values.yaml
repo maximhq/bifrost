@@ -1340,40 +1340,43 @@ bifrost:
       #   attachment: "entities"
       #   member_types: ["department", "team"]
       #   display_order: 3         # Omit to keep the stored position or put a new type last
-    # Organization records of every type (teams, customers, business units, custom types).
+    # Organization records, one list per entity type, keyed by the type's slug
+    # (team, customer; Enterprise also business_unit and custom types).
     # Matched by type and id, or by type and name when id is omitted.
-    entities: []
-      # - type: "customer"
-      #   id: "customer-1"
-      #   name: "Customer Name"
-      #   rate_limit_id: "rate-limit-1"
-      #   budgets:                 # One budget per reset_duration
-      #     - id: "budget-monthly"
-      #       max_limit: 500
-      #       reset_duration: "1M"
-      # - type: "team"
-      #   id: "team-1"
-      #   name: "Team Name"
-      #   source_id: "idp-group-123"  # Optional external ID, unique within the type
-      #   parents:
-      #     - type: "customer"
-      #       id: "customer-1"
-      #       primary: true
-      #   rate_limit:              # Inline rate limit, instead of rate_limit_id
-      #     id: "rl-team-1"
-      #     request_max_limit: 1000
-      #     request_reset_duration: "1h"
-      #   calendar_aligned: false  # Snap budget and rate-limit resets to calendar boundaries
-      #   disable_content_logging: true  # Omit to inherit
-      #   profile: {}
-      #   config: {}
-      #   claims: {}
-      # - type: "business_unit"    # Enterprise
-      #   id: "bu-emea"
-      #   name: "EMEA"
-      #   access_profile: "bu-profile"  # Enterprise: profile the record holds, instead of its own budgets / rate limit
-      #   # source_of_truth "split": access_profile applies when new or changed, dashboard changes kept otherwise.
-      #   # source_of_truth "config.json": enforced every startup; an entry without it has its profile removed.
+    # source_of_truth "config.json": a list that is present, even empty ([]), manages its type and
+    # deletes records it does not declare; a type with no list is left alone. "split" never deletes.
+    entities: {}
+      # customer:
+      #   - id: "customer-1"
+      #     name: "Customer Name"
+      #     rate_limit_id: "rate-limit-1"
+      #     budgets:                 # One budget per reset_duration
+      #       - id: "budget-monthly"
+      #         max_limit: 500
+      #         reset_duration: "1M"
+      # team:
+      #   - id: "team-1"
+      #     name: "Team Name"
+      #     source_id: "idp-group-123"  # Optional external ID, unique within the type
+      #     parents:
+      #       - type: "customer"
+      #         id: "customer-1"
+      #         primary: true
+      #     rate_limit:              # Inline rate limit, instead of rate_limit_id
+      #       id: "rl-team-1"
+      #       request_max_limit: 1000
+      #       request_reset_duration: "1h"
+      #     calendar_aligned: false  # Snap budget and rate-limit resets to calendar boundaries
+      #     disable_content_logging: true  # Omit to inherit
+      #     profile: {}
+      #     config: {}
+      #     claims: {}
+      # business_unit:               # Enterprise
+      #   - id: "bu-emea"
+      #     name: "EMEA"
+      #     access_profile: "bu-profile"  # Enterprise: profile the record holds, instead of its own budgets / rate limit
+      #     # source_of_truth "split": access_profile applies when new or changed, dashboard changes kept otherwise.
+      #     # source_of_truth "config.json": enforced every startup; an entry without it has its profile removed.
     roles: []
       # - name: "dataAnalyst"
       #   description: "Read-only access for data analysts"

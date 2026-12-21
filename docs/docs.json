@@ -1707,8 +1707,7 @@
                   "DELETE /api/governance/entities/{entity_type}/{entity_id}/links/{parent_type}/{parent_id}",
                   "GET /api/governance/entities/{entity_type}/{entity_id}/members",
                   "POST /api/governance/entities/{entity_type}/{entity_id}/members",
-                  "DELETE /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}",
-                  "GET /api/governance/entities/{entity_type}/{entity_id}/why/{user_id}"
+                  "DELETE /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}"
                 ]
               },
               {

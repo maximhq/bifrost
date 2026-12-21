@@ -46,7 +46,7 @@ Virtual key scope (highest priority)
     ↓
 User scope
     ↓
-Entity record scopes (team, then customer, then any other entity type)
+Entity record scopes (closest to people first: teams, then the customers above them)
     ↓
 Global scope (lowest priority, applies to every request)
 ```
@@ -56,7 +56,7 @@ A router can be scoped to a record of any entity type, not just a team or custom
 Every record a request belongs to is its own scope level, teams and customers included. A user in two teams is checked against the first team's routers, then the second team's, then the customers above them. Record levels are ordered by:
 
 1. **Type depth**: how close the type sits to people. A type people join directly (team) comes first, then the types that contain it (for example a division, then customer), outward. A type the organization does not place comes after every placed type.
-2. **Type order**: types at the same depth keep the order they first appear on the request, and team leads its depth.
+2. **Type name**: types at the same depth go in alphabetical order of their slug, so a business unit comes before a team.
 3. **Membership order**: records of one type keep the order they appear on the request. The team that owns the virtual key, or the user's first team when the key has no team, comes first, and the same holds for the customer.
 
 The first router that takes the request still wins, so when both of a user's teams have a matching router, the first team's is used.

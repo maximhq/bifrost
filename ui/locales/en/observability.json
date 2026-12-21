@@ -78,14 +78,11 @@
 			"providerUsage": "Provider Usage",
 			"modelRankings": "Model Rankings",
 			"mcpUsage": "MCP usage",
-			"teamRankings": "Team Rankings",
+			"entityTypeRankings": "{{name}} Rankings",
 			"userRankings": "User Rankings",
 			"virtualKeyRankings": "Virtual Key Rankings",
-			"customerRankings": "Customer Rankings",
-			"buRankings": "BU Rankings",
 			"projectRankings": "Project Rankings",
-			"appRankings": "App Rankings",
-			"entityRankings": "Rankings by Type"
+			"appRankings": "App Rankings"
 		},
 		"export": {
 			"export": "Export",
@@ -149,7 +146,6 @@
 			"groupByModelProvider": "Model + provider",
 			"servedBy": "Served by {{providers}}",
 			"newBadge": "new",
-			"entityType": "Entity type",
 			"requestsCount_one": "{{formattedCount}} request",
 			"requestsCount_other": "{{formattedCount}} requests"
 		},

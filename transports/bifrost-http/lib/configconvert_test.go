@@ -65,20 +65,22 @@ func TestConvertConfigRewritesTheRetiredOrganization(t *testing.T) {
 
 	assert.NotContains(t, gov, "teams")
 	assert.NotContains(t, gov, "customers")
-	records := ConfigObjects(gov["entities"])
-	require.Len(t, records, 3)
-	assert.Equal(t, map[string]any{"type": "customer", "id": "acme", "name": "Acme", "rate_limit_id": "acme-rl", "calendar_aligned": true}, records[0],
+	sections := gov["entities"].(map[string]any)
+	require.Len(t, sections, 2)
+	assert.Equal(t, []map[string]any{{"id": "acme", "name": "Acme", "rate_limit_id": "acme-rl", "calendar_aligned": true}}, ConfigObjects(sections["customer"]),
 		"a customer keeps its rate limit and calendar alignment; its budget_id and read-only counts leave the record")
-	assert.Equal(t, "team", records[1]["type"])
-	assert.Equal(t, []any{map[string]any{"type": "customer", "id": "acme", "primary": true}}, records[1]["parents"], "customer_id is the primary parent")
-	assert.Equal(t, true, records[1]["disable_content_logging"])
-	assert.Equal(t, "gold", records[1]["access_profile"])
-	budgets := ConfigObjects(records[1]["budgets"])
+	teams := ConfigObjects(sections["team"])
+	require.Len(t, teams, 2)
+	assert.NotContains(t, teams[0], "type", "the section names the type")
+	assert.Equal(t, []any{map[string]any{"type": "customer", "id": "acme", "primary": true}}, teams[0]["parents"], "customer_id is the primary parent")
+	assert.Equal(t, true, teams[0]["disable_content_logging"])
+	assert.Equal(t, "gold", teams[0]["access_profile"])
+	budgets := ConfigObjects(teams[0]["budgets"])
 	require.Len(t, budgets, 1)
 	assert.Equal(t, json.Number("12.50"), budgets[0]["max_limit"], "numbers keep their exact text")
-	assert.NotContains(t, records[1], "budget_id")
-	assert.NotContains(t, records[1], "business_unit_id")
-	assert.Equal(t, map[string]any{"type": "team", "id": "solo", "name": "Solo"}, records[2])
+	assert.NotContains(t, teams[0], "budget_id")
+	assert.NotContains(t, teams[0], "business_unit_id")
+	assert.Equal(t, map[string]any{"id": "solo", "name": "Solo"}, teams[1])
 
 	listed := map[string]map[string]any{}
 	for _, b := range ConfigObjects(gov["budgets"]) {
@@ -108,6 +110,22 @@ func TestConvertConfigRewritesTheRetiredOrganization(t *testing.T) {
 	assert.Empty(t, RetiredConfigFields(map[string]any{"governance": gov}), "the converted file uses nothing retired")
 }
 
+// TestConvertConfigKeepsAnEmptySectionEmpty checks that an empty retired list becomes an empty section
+// of its type, that a list the file never had gives no section, and that both still mean the same once
+// the converted file is read.
+func TestConvertConfigKeepsAnEmptySectionEmpty(t *testing.T) {
+	gov, notes := convertGovernance(t, `{"teams": []}`)
+	assert.Equal(t, map[string]any{"team": []any{}}, gov["entities"])
+	assert.Empty(t, notes)
+
+	converted, err := json.Marshal(map[string]any{"source_of_truth": "config.json", "governance": gov})
+	require.NoError(t, err)
+	var data ConfigData
+	require.NoError(t, json.Unmarshal(converted, &data))
+	assert.True(t, data.entitySectionPresent(schemas.EntityTypeTeam))
+	assert.False(t, data.entitySectionPresent(schemas.EntityTypeCustomer))
+}
+
 // TestRetiredConfigFieldsNameEveryRetiredField checks that the boot check names each retired section
 // and owner field a file still uses, and the converter command.
 func TestRetiredConfigFieldsNameEveryRetiredField(t *testing.T) {
@@ -127,7 +145,7 @@ func TestRetiredConfigFieldsNameEveryRetiredField(t *testing.T) {
 	assert.Contains(t, err.Error(), ConvertConfigCommand)
 
 	var current map[string]any
-	require.NoError(t, json.Unmarshal([]byte(`{"governance": {"entities": [{"type": "team", "id": "t", "name": "T"}],
+	require.NoError(t, json.Unmarshal([]byte(`{"governance": {"entities": {"team": [{"id": "t", "name": "T"}]},
 		"virtual_keys": [{"id": "k", "name": "k", "owner": {"type": "team", "id": "t"}}]}}`), &current))
 	assert.NoError(t, checkRetiredConfigFields(current, "config.json"), "a file in the current shape boots")
 }
@@ -166,10 +184,10 @@ func TestConvertConfigRunsRegisteredSectionConverters(t *testing.T) {
 	assert.Equal(t, []string{"governance.teams", "governance.units"}, RetiredConfigFields(doc), "built-in fields come first, then the registered ones")
 
 	gov, notes := convertGovernance(t, retired)
-	records := ConfigObjects(gov["entities"])
-	require.Len(t, records, 2)
-	assert.Equal(t, "team", records[0]["type"])
-	assert.Equal(t, map[string]any{"type": "unit", "id": "u1", "name": "U1"}, records[1])
+	assert.Equal(t, map[string]any{
+		"team": []any{map[string]any{"id": "t1", "name": "T1"}},
+		"unit": []any{map[string]any{"id": "u1", "name": "U1"}},
+	}, gov["entities"])
 	assert.Equal(t, "unit", ConfigObjects(gov["budgets"])[0]["owner_type"])
 	assert.Contains(t, strings.Join(notes, "\n"), "units: unit u1: dropped colour")
 }
@@ -190,7 +208,7 @@ func TestRunConvertConfigWritesTheConvertedFile(t *testing.T) {
 	require.NoError(t, RunConvertConfig(in, out, &stdout, &stderr))
 	converted, err := os.ReadFile(out)
 	require.NoError(t, err)
-	assert.Contains(t, string(converted), `"type": "team"`)
+	assert.Contains(t, string(converted), `"team": [`)
 
 	require.NoError(t, RunConvertConfig(in, in, &stdout, &stderr))
 	backup, err := os.ReadFile(in + ".bak")
@@ -244,7 +262,6 @@ func writeGovernanceConfig(t *testing.T, dir, governance string) {
 // naming the fields and the converter, before anything is written.
 func TestLoadConfigRefusesTheRetiredOrganization(t *testing.T) {
 	initTestLogger()
-	// Not createTempDir, which puts a database in the directory.
 	dir := t.TempDir()
 	writeGovernanceConfig(t, dir, retiredOrganizationJSON)
 	_, err := LoadConfig(context.Background(), dir)
@@ -307,12 +324,14 @@ func TestConvertedConfigLoadsTheSameRecords(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	current := `{
-		"entities": [
-			{"type": "customer", "id": "acme", "name": "Acme", "rate_limit_id": "acme-rl", "calendar_aligned": true},
-			{"type": "team", "id": "platform", "name": "Platform", "parents": [{"type": "customer", "id": "acme", "primary": true}],
-				"budgets": [{"id": "platform-monthly", "max_limit": 12.50, "reset_duration": "1M"}], "disable_content_logging": true, "access_profile": "gold"},
-			{"type": "team", "id": "solo", "name": "Solo"}
-		],
+		"entities": {
+			"customer": [{"id": "acme", "name": "Acme", "rate_limit_id": "acme-rl", "calendar_aligned": true}],
+			"team": [
+				{"id": "platform", "name": "Platform", "parents": [{"type": "customer", "id": "acme", "primary": true}],
+					"budgets": [{"id": "platform-monthly", "max_limit": 12.50, "reset_duration": "1M"}], "disable_content_logging": true, "access_profile": "gold"},
+				{"id": "solo", "name": "Solo"}
+			]
+		},
 		"budgets": [
 			{"id": "acme-monthly", "max_limit": 1000, "reset_duration": "1M", "owner_type": "customer", "owner_id": "acme"},
 			{"id": "platform-daily", "max_limit": 5, "reset_duration": "1d", "owner_type": "team", "owner_id": "platform"},

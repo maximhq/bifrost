@@ -1413,7 +1413,7 @@
         },
         "entity_types": {
           "type": "array",
-          "description": "Entity types: the kinds of group in the organization. Team and customer are built in (business_unit too in enterprise builds); declare a type here to create it, or to change a built-in type's name, icon, position or member types. A type that attaches to users takes people directly; one that attaches to entities contains records of its member_types. Types are created and updated from the file, never deleted by it, and a declaration that changes a stored type's attachment or drops a member type its links still use is skipped with an error.",
+          "description": "Entity types: the kinds of group in the organization. Team and customer are built in (business_unit too in enterprise builds); declare a type here to create it, or to change a built-in type's name, icon, position or member types. A type that attaches to users takes people directly; one that attaches to entities contains records of its member_types. Types are created and updated from the file. In enterprise builds, under source_of_truth config.json, a custom type missing from a present entity_types section is deleted in the background with its records; built-in types and a type another declared type still holds are kept. A declaration that changes a stored type's attachment or drops a member type its links still use is skipped with an error.",
           "items": {
             "type": "object",
             "properties": {
@@ -1459,103 +1459,109 @@
           }
         },
         "entities": {
-          "type": "array",
-          "description": "Organization records of every type: teams, customers, business units (enterprise) and custom types. Each record is matched by type and id (or by type and name when the id is omitted). Under source_of_truth \"config.json\", records of the types listed here or in entity_types that the file does not declare are deleted; records of other types are left alone.",
-          "items": {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "description": "Entity type slug, e.g. 'team', 'customer', 'business_unit' or a custom type"
-              },
-              "id": {
-                "type": "string",
-                "description": "Record ID"
-              },
-              "name": {
-                "type": "string",
-                "description": "Record name, unique within its type"
-              },
-              "source_id": {
-                "type": "string",
-                "description": "Optional external source identifier (e.g. an identity provider group ID). Unique within the type when set."
-              },
-              "parents": {
-                "type": "array",
-                "description": "Records this record sits in. The parent's type must contain this record's type. A primary parent replaces the record's primary link of that type; a primary link no entry names is removed.",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "type": {
-                      "type": "string",
-                      "description": "Parent's entity type slug"
+          "type": "object",
+          "description": "Organization records, in one section per entity type keyed by the type's slug, such as {\"team\": [...], \"customer\": [...], \"business_unit\": []}. OSS builds read the team and customer sections and skip the others with a warning; enterprise builds read every type. Each record is matched by its section's type and its id (or name when the id is omitted). Under source_of_truth \"config.json\" a section that is present, empty included, manages its type: stored records it does not declare are deleted. A type without a section is left alone. Under \"split\" records are never deleted.",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "description": "The records of one entity type. An empty list declares that the type has no records.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "Optional: the slug of the section the record is in. A record that names another type is refused at startup."
+                },
+                "id": {
+                  "type": "string",
+                  "description": "Record ID"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Record name, unique within its type"
+                },
+                "source_id": {
+                  "type": "string",
+                  "description": "Optional external source identifier (e.g. an identity provider group ID). Unique within the type when set."
+                },
+                "parents": {
+                  "type": "array",
+                  "description": "Records this record sits in. The parent's type must contain this record's type. A primary parent replaces the record's primary link of that type; a primary link no entry names is removed.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "description": "Parent's entity type slug"
+                      },
+                      "id": {
+                        "type": "string",
+                        "description": "Parent record ID"
+                      },
+                      "primary": {
+                        "type": "boolean",
+                        "description": "Marks the record's primary parent of that type",
+                        "default": false
+                      }
                     },
-                    "id": {
-                      "type": "string",
-                      "description": "Parent record ID"
-                    },
-                    "primary": {
-                      "type": "boolean",
-                      "description": "Marks the record's primary parent of that type",
-                      "default": false
-                    }
-                  },
-                  "required": [
-                    "type",
-                    "id"
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "budgets": {
+                  "type": "array",
+                  "description": "Budgets the record holds, matched to stored budgets by id. A budget has one owner: an id declared on two records stays with the first.",
+                  "items": {
+                    "$ref": "#/$defs/budget_line"
+                  }
+                },
+                "rate_limit_id": {
+                  "type": "string",
+                  "description": "ID of a rate limit declared in governance.rate_limits that the record holds"
+                },
+                "rate_limit": {
+                  "$ref": "#/$defs/rate_limit_line",
+                  "description": "Rate limit the record holds, declared inline"
+                },
+                "calendar_aligned": {
+                  "type": "boolean",
+                  "description": "Snap the record's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, quarter, year)",
+                  "default": false
+                },
+                "disable_content_logging": {
+                  "type": [
+                    "boolean",
+                    "null"
                   ],
-                  "additionalProperties": false
+                  "description": "The record's own say on content logging for requests made by or through it. Omit to inherit. Precedence, highest first: business unit, team, user, then the credential (virtual key, provider key and access profile, where any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging."
+                },
+                "profile": {
+                  "type": "object",
+                  "description": "Record profile data"
+                },
+                "config": {
+                  "type": "object",
+                  "description": "Record configuration data"
+                },
+                "claims": {
+                  "type": "object",
+                  "description": "Record claims data"
+                },
+                "access_profile": {
+                  "type": "string",
+                  "description": "Name of the access profile (defined in access_profiles) this record holds (enterprise builds). The profile governs everything under the record and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
                 }
               },
-              "budgets": {
-                "type": "array",
-                "description": "Budgets the record holds, matched to stored budgets by id. A budget has one owner: an id declared on two records stays with the first.",
-                "items": {
-                  "$ref": "#/$defs/budget_line"
-                }
-              },
-              "rate_limit_id": {
-                "type": "string",
-                "description": "ID of a rate limit declared in governance.rate_limits that the record holds"
-              },
-              "rate_limit": {
-                "$ref": "#/$defs/rate_limit_line",
-                "description": "Rate limit the record holds, declared inline"
-              },
-              "calendar_aligned": {
-                "type": "boolean",
-                "description": "Snap the record's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, quarter, year)",
-                "default": false
-              },
-              "disable_content_logging": {
-                "type": [
-                  "boolean",
-                  "null"
-                ],
-                "description": "The record's own say on content logging for requests made by or through it. Omit to inherit. Precedence, highest first: business unit, team, user, then the credential (virtual key, provider key and access profile, where any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging."
-              },
-              "profile": {
-                "type": "object",
-                "description": "Record profile data"
-              },
-              "config": {
-                "type": "object",
-                "description": "Record configuration data"
-              },
-              "claims": {
-                "type": "object",
-                "description": "Record claims data"
-              },
-              "access_profile": {
-                "type": "string",
-                "description": "Name of the access profile (defined in access_profiles) this record holds (enterprise builds). The profile governs everything under the record and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
-              }
-            },
-            "required": [
-              "type",
-              "name"
-            ],
-            "additionalProperties": false
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "roles": {

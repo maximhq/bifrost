@@ -16,16 +16,16 @@ bifrost:
         request_reset_duration: "1h"
 
     entities:
-      - type: "customer"
-        id: "customer-acme"
-        name: "Acme Corp"
-        rate_limit_id: "rl-team-default"
-      - type: "team"
-        id: "team-platform"
-        name: "Platform Team"
-        parents:
-          - type: "customer"
-            id: "customer-acme"
-            primary: true
-        rate_limit_id: "rl-team-default"
+      customer:
+        - id: "customer-acme"
+          name: "Acme Corp"
+          rate_limit_id: "rl-team-default"
+      team:
+        - id: "team-platform"
+          name: "Platform Team"
+          parents:
+            - type: "customer"
+              id: "customer-acme"
+              primary: true
+          rate_limit_id: "rl-team-default"
 

@@ -78,14 +78,11 @@
 			"providerUsage": "Proveedor Usage",
 			"modelRankings": "Modelo de Rankings",
 			"mcpUsage": "Uso del MCP",
-			"teamRankings": "Rankings de Equipo",
+			"entityTypeRankings": "Ranking: {{name}}",
 			"userRankings": "Rankings de Usuarios",
 			"virtualKeyRankings": "Rankings Virtuales de Llaves",
-			"customerRankings": "Rankings de clientes",
-			"buRankings": "Ranking de BU",
 			"projectRankings": "Rankings de proyectos",
-			"appRankings": "Ranking de apps",
-			"entityRankings": "Clasificación por tipo"
+			"appRankings": "Ranking de apps"
 		},
 		"export": {
 			"export": "Exportación",
@@ -149,7 +146,6 @@
 			"groupByModelProvider": "Modelo + proveedor",
 			"servedBy": "Servido por {{providers}}",
 			"newBadge": "nuevo",
-			"entityType": "Tipo de entidad",
 			"requestsCount_one": "{{formattedCount}} solicitud",
 			"requestsCount_other": "{{formattedCount}} solicitudes"
 		},

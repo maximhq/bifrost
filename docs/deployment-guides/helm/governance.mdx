@@ -130,7 +130,7 @@ bifrost:
 
 ## Entity Types and Records
 
-Teams, customers, business units (Enterprise) and custom types are records in `bifrost.governance.entities`, rendered into `governance.entities`. `bifrost.governance.entityTypes` (rendered into `governance.entity_types`) creates custom types or adjusts built-in ones. List names are camelCase; keys inside each item are written as in config.json. See [Entity types and records](/deployment-guides/config-json/governance#entity-types-and-records) for every field.
+Teams, customers, business units (Enterprise) and custom types are records in `bifrost.governance.entities`, a map with one list per entity type keyed by the type's slug, rendered into `governance.entities`. Under `source_of_truth: config.json` a list that is present, even an empty one, manages its type, and a type without a list is left alone. `bifrost.governance.entityTypes` (rendered into `governance.entity_types`) creates custom types or adjusts built-in ones. List names are camelCase; keys inside each item are written as in config.json. See [Entity types and records](/deployment-guides/config-json/governance#entity-types-and-records) for every field.
 
 ```yaml
 bifrost:
@@ -142,38 +142,35 @@ bifrost:
         member_types: ["team"]
 
     entities:
-      - type: "customer"
-        id: "customer-acme"
-        name: "Acme Corp"
-        rate_limit_id: "rate-limit-high"
-        budgets:
-          - id: "budget-acme"
-            max_limit: 2000
-            reset_duration: "1M"
+      customer:
+        - id: "customer-acme"
+          name: "Acme Corp"
+          rate_limit_id: "rate-limit-high"
+          budgets:
+            - id: "budget-acme"
+              max_limit: 2000
+              reset_duration: "1M"
+      department:
+        - id: "dept-research"
+          name: "Research"
+      team:
+        - id: "team-platform"
+          name: "Platform Team"
+          rate_limit_id: "rate-limit-high"
+          parents:
+            - type: "customer"
+              id: "customer-acme"
+              primary: true
 
-      - type: "department"
-        id: "dept-research"
-        name: "Research"
-
-      - type: "team"
-        id: "team-platform"
-        name: "Platform Team"
-        rate_limit_id: "rate-limit-high"
-        parents:
-          - type: "customer"
-            id: "customer-acme"
-            primary: true
-
-      - type: "team"
-        id: "team-ml"
-        name: "ML Team"
-        rate_limit_id: "rate-limit-standard"
-        parents:
-          - type: "customer"
-            id: "customer-acme"
-            primary: true
-          - type: "department"
-            id: "dept-research"
+        - id: "team-ml"
+          name: "ML Team"
+          rate_limit_id: "rate-limit-standard"
+          parents:
+            - type: "customer"
+              id: "customer-acme"
+              primary: true
+            - type: "department"
+              id: "dept-research"
 ```
 
 <Warning>

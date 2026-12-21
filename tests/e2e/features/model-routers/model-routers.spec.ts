@@ -207,8 +207,8 @@ test.describe('Routers', () => {
       },
     )
     await page.route(
-      (url) => url.pathname === '/api/governance/teams/team-support',
-      (route) => route.fulfill({ json: { team: { id: 'team-support', name: 'Help desk' } } }),
+      (url) => url.pathname === '/api/governance/entities/team/team-support',
+      (route) => route.fulfill({ json: { entity: { entity_type: 'team', id: 'team-support', name: 'Help desk' } } }),
     )
     await page.route(
       (url) => url.pathname === '/api/providers',

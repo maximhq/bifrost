@@ -1434,27 +1434,38 @@ func (gs *LocalGovernanceStore) ResolvePermits(ctx *schemas.BifrostContext) ([]s
 		return nil, "", nil, ""
 	}
 	gs.StampVirtualKeyScope(ctx, virtualKey)
-	if virtualKey.OwnerType == schemas.EntityTypeTeam {
-		gs.StampTeamContentLogging(ctx, virtualKey.OwnerID)
+	if owner, ok := VirtualKeyOwner(virtualKey); ok {
+		gs.StampEntityContentLogging(ctx, owner)
 	}
 	return []schemas.Permit{gs.permitForVirtualKey(ctx, virtualKey)}, "", nil, ""
 }
 
-// StampTeamContentLogging stamps the team's own content-logging decision for the request. The team
-// is read from the live store's team collection, so a team edit reaches requests as soon as its
-// record is refreshed. A team that inherits stamps nothing.
+// StampEntityContentLogging stamps a record's own content-logging decision for the request, in the layer
+// its type decides at. The record is read from the live store, so an edit reaches requests as soon as
+// it is refreshed. A record that inherits stamps nothing.
 //
 // Exported because a store that resolves callers other than keys (a user in several teams) stamps
-// every team it resolves the same way.
-func (gs *LocalGovernanceStore) StampTeamContentLogging(ctx *schemas.BifrostContext, teamID string) {
-	if ctx == nil || teamID == "" {
+// every record it resolves the same way.
+func (gs *LocalGovernanceStore) StampEntityContentLogging(ctx *schemas.BifrostContext, ref entitygraph.Ref) {
+	if record, ok := gs.Entity(ref); ok {
+		gs.StampContentLoggingOfType(ctx, ref.Type, record.DisableContentLogging)
+	}
+}
+
+// StampContentLoggingOfType stamps a decision held for a record of entityType. Types that hold people
+// decide at the team layer, where any "off" wins, except business units, which have a layer of their
+// own above it. Types that hold other records decide nothing, and neither does a nil decision.
+func (gs *LocalGovernanceStore) StampContentLoggingOfType(ctx *schemas.BifrostContext, entityType string, disabled *bool) {
+	if ctx == nil || disabled == nil {
 		return
 	}
-	team, ok := gs.live.Collections.Entities.Get(registry.EntityKey(schemas.EntityTypeTeam, teamID))
-	if !ok || team == nil || team.DisableContentLogging == nil {
+	layer := schemas.BifrostContextKeyTeamDisableContentLogging
+	if entityType == schemas.EntityTypeBusinessUnit {
+		layer = schemas.BifrostContextKeyBusinessUnitDisableContentLogging
+	} else if def, ok := gs.EntityGraph().Type(entityType); !ok || def.Attachment != entitygraph.AttachmentUsers {
 		return
 	}
-	schemas.StampContentLoggingDecision(ctx, schemas.BifrostContextKeyTeamDisableContentLogging, *team.DisableContentLogging)
+	schemas.StampContentLoggingDecision(ctx, layer, *disabled)
 }
 
 // PresentedVirtualKey is the virtual key the request presented, read off the identity the
@@ -1494,7 +1505,7 @@ func (gs *LocalGovernanceStore) StampVirtualKeyScope(ctx *schemas.BifrostContext
 	if ctx == nil || virtualKey == nil {
 		return
 	}
-	org := keyOrganizationOf(gs.live, virtualKey)
+	org := keyOrganizationOf(gs.live, virtualKey, scopedCustomerOf(ctx))
 	recordVirtualKeyIdentity(ctx, virtualKey, org)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, virtualKey.ID)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, virtualKey.Name)
@@ -1505,53 +1516,107 @@ func (gs *LocalGovernanceStore) StampVirtualKeyScope(ctx *schemas.BifrostContext
 	org.stamp(ctx)
 }
 
-// keyOrganization is where a key sits among the built-in types: the team that owns it and that team's
-// primary customer, or the customer that owns it. Each is nil when the key's owner is not of that
-// type or the record is not held.
+// keyOrganization is where a key sits in the organization: its owner and every record above that. team
+// and customer are the primary ones, for display: the owner, or the primary customer of an owning team.
+// The lists hold the whole chain, the owner included, and are nil when team and
+// customer already say everything.
 type keyOrganization struct {
-	team                   *registry.Entity
-	teamCustomer, customer *registry.Entity
+	team, customer          *registry.Entity
+	teams, customers, units []schemas.EntityRef
+	custom                  []schemas.EntityRef // records of any other type, nearest first
 }
 
-// keyOrganizationOf looks up the team and customer a key sits under in live, from its owner and the
-// owner's primary customer link.
-func keyOrganizationOf(live *livestore.Store, vk *registry.VirtualKey) keyOrganization {
+// keyOrganizationOf looks up where a key sits in live. A request scoped to one customer is placed under
+// that one alone among the customers above the owner.
+func keyOrganizationOf(live *livestore.Store, vk *registry.VirtualKey, scopedCustomerID string) keyOrganization {
 	var org keyOrganization
 	owner, ok := VirtualKeyOwner(vk)
 	if !ok {
 		return org
 	}
 	entities := live.Collections.Entities
+	graph := live.Views.EntityGraph()
+	above := graph.Ancestors(owner)
 	switch owner.Type {
 	case schemas.EntityTypeTeam:
 		org.team, _ = entities.Get(registry.EntityKey(owner.Type, owner.ID))
-		if org.team != nil {
-			if customer, ok := live.Views.EntityGraph().PrimaryParent(owner, schemas.EntityTypeCustomer); ok {
-				org.teamCustomer, _ = entities.Get(registry.EntityKey(customer.Type, customer.ID))
-			}
+		if customer, ok := graph.PrimaryParent(owner, schemas.EntityTypeCustomer); ok && org.team != nil {
+			org.customer, _ = entities.Get(registry.EntityKey(customer.Type, customer.ID))
 		}
 	case schemas.EntityTypeCustomer:
 		org.customer, _ = entities.Get(registry.EntityKey(owner.Type, owner.ID))
 	}
+	// The common chains, a team and its customer or either alone, need no lists.
+	if owner.Type == schemas.EntityTypeTeam || owner.Type == schemas.EntityTypeCustomer {
+		if len(above) == 0 || len(above) == 1 && org.customer != nil && above[0] == (entitygraph.Ref{Type: org.customer.Type, ID: org.customer.ID}) {
+			return org
+		}
+	}
+	add := func(ref entitygraph.Ref) {
+		if ref.Type == schemas.EntityTypeCustomer && ref != owner && scopedCustomerID != "" && ref.ID != scopedCustomerID {
+			return
+		}
+		named := schemas.EntityRef{Type: ref.Type, ID: ref.ID}
+		if record, ok := entities.Get(registry.EntityKey(ref.Type, ref.ID)); ok {
+			named.Name = record.Name
+		}
+		switch ref.Type {
+		case schemas.EntityTypeTeam:
+			org.teams = append(org.teams, named)
+		case schemas.EntityTypeCustomer:
+			org.customers = append(org.customers, named)
+		case schemas.EntityTypeBusinessUnit:
+			org.units = append(org.units, named)
+		default:
+			org.custom = append(org.custom, named)
+		}
+	}
+	add(owner)
+	for _, ref := range above {
+		add(ref)
+	}
+	byID := func(a, b schemas.EntityRef) int { return strings.Compare(a.ID, b.ID) }
+	slices.SortFunc(org.customers, byID)
+	slices.SortFunc(org.units, byID)
 	return org
 }
 
-// stamp puts the team and customer on the context keys that predate the request's identity.
+// stamp puts the team and customer on the context keys that predate the request's identity, and the
+// whole chain on the list keys. A list the context already carries is kept.
 func (org keyOrganization) stamp(ctx *schemas.BifrostContext) {
 	if org.team != nil {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, org.team.ID)
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, org.team.Name)
-		if org.teamCustomer != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, org.teamCustomer.ID)
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, org.teamCustomer.Name)
-		}
 	}
-	// A customer the key names directly wins over one reached through its team: it is the more specific
-	// statement of who pays, and it is stamped second so it overwrites.
 	if org.customer != nil {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, org.customer.ID)
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, org.customer.Name)
 	}
+	stampEntityList(ctx, schemas.BifrostContextKeyGovernanceTeamIDs, schemas.BifrostContextKeyGovernanceTeamNames, org.teams)
+	stampEntityList(ctx, schemas.BifrostContextKeyGovernanceCustomerIDs, schemas.BifrostContextKeyGovernanceCustomerNames, org.customers)
+	stampEntityList(ctx, schemas.BifrostContextKeyGovernanceBusinessUnitIDs, schemas.BifrostContextKeyGovernanceBusinessUnitNames, org.units)
+	if existing, _ := ctx.Value(schemas.BifrostContextKeyGovernanceEntities).([]schemas.EntityRef); len(existing) == 0 && len(org.custom) > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, org.custom)
+	}
+}
+
+// stampEntityList puts the ids and names of refs on a pair of list keys, unless they already hold some.
+func stampEntityList(ctx *schemas.BifrostContext, idsKey, namesKey schemas.BifrostContextKey, refs []schemas.EntityRef) {
+	if existing, _ := ctx.Value(idsKey).([]string); len(refs) == 0 || len(existing) > 0 {
+		return
+	}
+	ids, names := make([]string, len(refs)), make([]string, len(refs))
+	for i, ref := range refs {
+		ids[i], names[i] = ref.ID, ref.Name
+	}
+	ctx.SetValue(idsKey, ids)
+	ctx.SetValue(namesKey, names)
+}
+
+// scopedCustomerOf is the customer the request is scoped to, or "".
+func scopedCustomerOf(ctx *schemas.BifrostContext) string {
+	scoped, _ := ctx.Value(schemas.BifrostContextKeyGovernanceScopedCustomerID).(string)
+	return scoped
 }
 
 // stampVirtualKeyContentLogging publishes the key's own content-logging decision for the logging
@@ -1639,7 +1704,7 @@ func stampVirtualKeyDimensions(ctx *schemas.BifrostContext, metadata map[string]
 }
 
 // recordVirtualKeyIdentity completes the request's identity with what the presented key resolved to:
-// the key itself, and the team and customer it sits under, the attributed one first. What the
+// the key itself, and the teams, customers and business units it sits under. What the
 // transport settled, the credential and any user it named, is kept. A grant nothing settled an
 // identity on has nothing to complete.
 func recordVirtualKeyIdentity(ctx *schemas.BifrostContext, virtualKey *registry.VirtualKey, org keyOrganization) {
@@ -1647,17 +1712,19 @@ func recordVirtualKeyIdentity(ctx *schemas.BifrostContext, virtualKey *registry.
 	if current == nil {
 		return
 	}
-	var teams, customers []schemas.EntityRef
-	if org.team != nil {
-		teams = append(teams, schemas.EntityRef{ID: org.team.ID, Name: org.team.Name})
+	teams, customers, units := org.teams, org.customers, org.units
+	if len(teams) == 0 && org.team != nil {
+		teams = []schemas.EntityRef{{ID: org.team.ID, Name: org.team.Name}}
 	}
-	// The customer the key names directly is the one the request is attributed to, and comes first;
-	// one reached through the team is still one the request happens under.
 	if org.customer != nil {
-		customers = append(customers, schemas.EntityRef{ID: org.customer.ID, Name: org.customer.Name})
+		// The primary customer comes first.
+		primary := schemas.EntityRef{ID: org.customer.ID, Name: org.customer.Name}
+		customers = append([]schemas.EntityRef{primary}, slices.DeleteFunc(slices.Clone(customers), func(ref schemas.EntityRef) bool {
+			return ref.ID == primary.ID
+		})...)
 	}
-	if org.teamCustomer != nil && (org.customer == nil || org.customer.ID != org.teamCustomer.ID) {
-		customers = append(customers, schemas.EntityRef{ID: org.teamCustomer.ID, Name: org.teamCustomer.Name})
+	if len(units) == 0 {
+		units = current.BusinessUnits()
 	}
 	ctx.Grant().SetIdentity(grant.NewIdentity(
 		current.Credential(),
@@ -1665,7 +1732,7 @@ func recordVirtualKeyIdentity(ctx *schemas.BifrostContext, virtualKey *registry.
 		&schemas.EntityRef{ID: virtualKey.ID, Name: virtualKey.Name},
 		teams,
 		customers,
-		current.BusinessUnits(),
+		units,
 		current.Project(),
 	))
 }

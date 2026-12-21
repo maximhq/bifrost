@@ -3,12 +3,15 @@ package logstore
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // entityTestContext is a request context carrying a full entity set and a team the set repeats, so
@@ -95,25 +98,26 @@ func TestEntityIDsFilterEveryLogKind(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	both := []string{"team:t1", "region:emea"}
 	teamOnly := []string{"team:t1"}
+	teamID := "t1"
 
 	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
-		{ID: "llm-both", Timestamp: now, Provider: "openai", Model: "m", Status: "success", EntityIDsParsed: both},
-		{ID: "llm-team", Timestamp: now, Provider: "openai", Model: "m", Status: "success", EntityIDsParsed: teamOnly},
+		{ID: "llm-both", Timestamp: now, Provider: "openai", Model: "m", Status: "success", TeamID: &teamID, EntityIDsParsed: both},
+		{ID: "llm-team", Timestamp: now, Provider: "openai", Model: "m", Status: "success", TeamID: &teamID, EntityIDsParsed: teamOnly},
 		{ID: "llm-none", Timestamp: now, Provider: "openai", Model: "m", Status: "success"},
 	}))
 	require.NoError(t, store.db.Exec("UPDATE logs SET entity_ids = 'not json' WHERE id = ?", "llm-none").Error)
 	require.NoError(t, store.BatchCreateMCPToolLogsIfNotExists(ctx, []*MCPToolLog{
-		{ID: "mcp-both", Timestamp: now, ToolName: "tool", ServerLabel: "s", Status: "success", EntityIDsParsed: both},
-		{ID: "mcp-team", Timestamp: now, ToolName: "tool", ServerLabel: "s", Status: "success", EntityIDsParsed: teamOnly},
+		{ID: "mcp-both", Timestamp: now, ToolName: "tool", ServerLabel: "s", Status: "success", TeamID: &teamID, EntityIDsParsed: both},
+		{ID: "mcp-team", Timestamp: now, ToolName: "tool", ServerLabel: "s", Status: "success", TeamID: &teamID, EntityIDsParsed: teamOnly},
 	}))
 	_, err := store.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{
-		{ID: "agent-both", RequestID: "r1", Timestamp: now, RecordKind: "request", Operation: "send", Status: "success", AgentName: "a", EntityIDsParsed: both},
-		{ID: "agent-team", RequestID: "r2", Timestamp: now, RecordKind: "request", Operation: "send", Status: "success", AgentName: "a", EntityIDsParsed: teamOnly},
+		{ID: "agent-both", RequestID: "r1", Timestamp: now, RecordKind: "request", Operation: "send", Status: "success", AgentName: "a", TeamID: &teamID, EntityIDsParsed: both},
+		{ID: "agent-team", RequestID: "r2", Timestamp: now, RecordKind: "request", Operation: "send", Status: "success", AgentName: "a", TeamID: &teamID, EntityIDsParsed: teamOnly},
 	})
 	require.NoError(t, err)
 	_, err = store.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{
-		{ID: "relay-both", RequestID: "r1", Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess, EntityIDsParsed: both},
-		{ID: "relay-team", RequestID: "r2", Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess, EntityIDsParsed: teamOnly},
+		{ID: "relay-both", RequestID: "r1", Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess, TeamID: &teamID, EntityIDsParsed: both},
+		{ID: "relay-team", RequestID: "r2", Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess, TeamID: &teamID, EntityIDsParsed: teamOnly},
 	})
 	require.NoError(t, err)
 
@@ -207,13 +211,36 @@ func TestEntityUsageGroupsAnyEntityType(t *testing.T) {
 // TestEntityIDsFilterSQLDialects pins the Postgres and ClickHouse predicates, which the SQLite
 // tests above do not execute.
 func TestEntityIDsFilterSQLDialects(t *testing.T) {
-	sql, args := entityIDsFilterSQL("postgres", []string{"team:t1", "region:emea"})
+	sql, args := entityIDsFilterSQL("postgres", []string{"squad:s1", "region:emea"})
 	assert.Equal(t, "(entity_ids IS NOT NULL AND entity_ids IS JSON ARRAY AND entity_ids::jsonb @> ?::jsonb)", sql)
-	assert.Equal(t, []interface{}{`["team:t1","region:emea"]`}, args)
+	assert.Equal(t, []interface{}{`["squad:s1","region:emea"]`}, args)
 
-	sql, args = entityIDsFilterSQL("clickhouse", []string{"team:t1", "region:emea"})
+	sql, args = entityIDsFilterSQL("clickhouse", []string{"squad:s1", "region:emea"})
 	assert.Equal(t, "hasAll(JSONExtract(ifNull(entity_ids, ''), 'Array(String)'), [?,?])", sql)
-	assert.Equal(t, []interface{}{"team:t1", "region:emea"}, args)
+	assert.Equal(t, []interface{}{"squad:s1", "region:emea"}, args)
+
+	// A type with columns of its own is matched on them, on every dialect, beside the entity_ids test.
+	for _, dialect := range []string{"postgres", "clickhouse", "sqlite"} {
+		teamSQL, teamArgs := dimensionMembershipFilterSQL(dialect, "team_id", "team_ids", []string{"t1"})
+		sql, args = entityIDsFilterSQL(dialect, []string{"team:t1"})
+		assert.Equal(t, teamSQL, sql, dialect)
+		assert.Equal(t, teamArgs, args, dialect)
+		assert.NotContains(t, sql, "entity_ids", dialect)
+
+		regionSQL, regionArgs := entityIDsFilterSQL(dialect, []string{"region:emea"})
+		sql, args = entityIDsFilterSQL(dialect, []string{"team:t1", "region:emea"})
+		assert.Equal(t, "("+teamSQL+" AND "+regionSQL+")", sql, dialect)
+		assert.Equal(t, append(append([]interface{}{}, teamArgs...), regionArgs...), args, dialect)
+
+		for _, table := range []string{"logs", "mcp_tool_logs"} {
+			from, err := entityFanoutFrom(dialect, table, "customer")
+			require.NoError(t, err)
+			assert.Contains(t, from, "customer_ids", dialect)
+			assert.NotContains(t, from, "entity_ids", dialect)
+			assert.Contains(t, from, "FROM "+table, dialect)
+			assert.True(t, strings.HasSuffix(from, ") AS "+table), "%s: %s", dialect, from)
+		}
+	}
 
 	from, err := entityFanoutFrom("postgres", "logs", "region")
 	require.NoError(t, err)
@@ -255,10 +282,10 @@ func TestEntityIDsPostgres(t *testing.T) {
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	cost := 0.25
+	cost, teamID := 0.25, "t1"
 	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
-		{ID: "pg-both", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, EntityIDsParsed: []string{"team:t1", "region:emea"}},
-		{ID: "pg-team", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, EntityIDsParsed: []string{"team:t1"}},
+		{ID: "pg-both", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TeamID: &teamID, EntityIDsParsed: []string{"team:t1", "region:emea"}},
+		{ID: "pg-team", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TeamID: &teamID},
 	}))
 	result, err := store.SearchLogs(ctx, SearchFilters{EntityIDs: []string{"team:t1", "region:emea"}}, PaginationOptions{Limit: 10})
 	require.NoError(t, err)
@@ -270,4 +297,89 @@ func TestEntityIDsPostgres(t *testing.T) {
 	require.Len(t, usage, 1)
 	assert.Equal(t, "emea", usage[0].ID)
 	assert.InDelta(t, 0.25, usage[0].TotalCost, 1e-9)
+
+	usage, err = store.GetEntityUsage(ctx, SearchFilters{StartTime: &start, EndTime: &end}, "team", []string{"t1"}, true)
+	require.NoError(t, err)
+	require.Len(t, usage, 1)
+	assert.EqualValues(t, 2, usage[0].TotalRequests, "a row written without entity_ids counts through its team column")
+
+	scoped := WithRawLogReads(queryscope.WithQueryScope(ctx, func(db *gorm.DB) *gorm.DB {
+		sql, args := EntityIDsAnyFilterSQL(db, []string{"region:emea", "region:apac"})
+		return db.Where(sql, args...)
+	}))
+	result, err = store.SearchLogs(scoped, SearchFilters{}, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"pg-both"}, ids(result.Logs, func(l Log) string { return l.ID }))
+}
+
+// TestBuiltinEntityReadsUseTheirColumns finds and ranks rows that carry only a team column, the way
+// rows written before entity_ids existed do, whichever of the entity filter, usage or tool counts
+// asks.
+func TestBuiltinEntityReadsUseTheirColumns(t *testing.T) {
+	ctx := context.Background()
+	store := newTestSQLiteStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	cost, t1, t2 := 0.5, "t1", "t2"
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
+		{ID: "a", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 10, TeamID: &t1},
+		{ID: "b", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 5, TeamID: &t1, EntityIDsParsed: []string{"team:t1", "region:emea"}},
+		{ID: "c", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 1, TeamID: &t2},
+		{ID: "d", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", Cost: &cost, TotalTokens: 1},
+	}))
+	require.NoError(t, store.BatchCreateMCPToolLogsIfNotExists(ctx, []*MCPToolLog{
+		{ID: "m1", Timestamp: now, ToolName: "search", ServerLabel: "s", Status: "success", TeamID: &t1},
+	}))
+	start, end := now.Add(-time.Hour), now.Add(time.Hour)
+	filters := SearchFilters{StartTime: &start, EndTime: &end}
+
+	byTeam := filters
+	byTeam.EntityIDs = []string{"team:t1"}
+	found, err := store.SearchLogs(ctx, byTeam, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"a", "b"}, ids(found.Logs, func(l Log) string { return l.ID }))
+
+	usage, err := store.GetEntityUsage(ctx, filters, "team", nil, false)
+	require.NoError(t, err)
+	requests := map[string]int64{}
+	for _, row := range usage {
+		requests[row.ID] = row.TotalRequests
+	}
+	assert.Equal(t, map[string]int64{"t1": 2, "t2": 1}, requests)
+
+	rankings, err := store.GetDimensionRankings(ctx, filters, EntityRankingDimension("team"))
+	require.NoError(t, err)
+	require.NotEmpty(t, rankings.Rankings)
+	assert.Equal(t, "t1", rankings.Rankings[0].ID)
+	assert.EqualValues(t, 2, rankings.Rankings[0].TotalRequests)
+
+	tools, err := store.GetMCPToolCountsByEntity(ctx, MCPToolLogSearchFilters{StartTime: &start, EndTime: &end}, "team", nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"t1": 1}, tools)
+}
+
+// TestEntityIDsAnyFilterSQL pins the row test a scope over whole sets of records uses: any one of the
+// records is enough, and no records match no row.
+func TestEntityIDsAnyFilterSQL(t *testing.T) {
+	ctx := context.Background()
+	store := newTestSQLiteStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
+		{ID: "a", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", EntityIDsParsed: []string{"region:emea"}},
+		{ID: "b", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", EntityIDsParsed: []string{"region:apac", "squad:s1"}},
+		{ID: "c", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", EntityIDsParsed: []string{"region:latam"}},
+		{ID: "d", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success"},
+	}))
+	for _, tc := range []struct{ keys, want []string }{
+		{[]string{"region:emea", "squad:s1"}, []string{"a", "b"}},
+		{[]string{"region:e"}, []string{}},
+		{nil, []string{}},
+	} {
+		scoped := queryscope.WithQueryScope(ctx, func(db *gorm.DB) *gorm.DB {
+			sql, args := EntityIDsAnyFilterSQL(db, tc.keys)
+			return db.Where(sql, args...)
+		})
+		found, err := store.SearchLogs(scoped, SearchFilters{}, PaginationOptions{Limit: 10})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, tc.want, ids(found.Logs, func(l Log) string { return l.ID }), "%v", tc.keys)
+	}
 }

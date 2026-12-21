@@ -3050,12 +3050,17 @@ Call this template at the beginning of deployment/stateful templates
 
 {{/* Validate governance entities */}}
 {{- if .Values.bifrost.governance.entities }}
-{{- range $idx, $entity := .Values.bifrost.governance.entities }}
-{{- if not $entity.type }}
-{{- fail (printf "ERROR: bifrost.governance.entities[%d].type is required." $idx) }}
+{{- if not (kindIs "map" .Values.bifrost.governance.entities) }}
+{{- fail "ERROR: bifrost.governance.entities must be a map with one list per entity type, such as team: [...] and customer: [...]" }}
+{{- end }}
+{{- range $type, $records := .Values.bifrost.governance.entities }}
+{{- range $idx, $entity := $records }}
+{{- if and $entity.type (ne $entity.type $type) }}
+{{- fail (printf "ERROR: bifrost.governance.entities.%s[%d] names type '%s': a record belongs in the section of its type." $type $idx $entity.type) }}
 {{- end }}
 {{- if not $entity.name }}
-{{- fail (printf "ERROR: bifrost.governance.entities[%d].name is required for %s record '%s'." $idx $entity.type (default "" $entity.id)) }}
+{{- fail (printf "ERROR: bifrost.governance.entities.%s[%d].name is required for record '%s'." $type $idx (default "" $entity.id)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

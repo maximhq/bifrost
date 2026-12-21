@@ -119,8 +119,9 @@ type TableEntity struct {
 
 	CalendarAligned bool `gorm:"default:false" json:"calendar_aligned"`
 	// DisableContentLogging is the record's own say on whether request and response content is
-	// persisted for its traffic: nil inherits, true forces content off, false forces it on. No gorm
-	// default, which would collapse "inherit" into "false" on insert.
+	// persisted for its traffic: nil inherits, true forces content off, false forces it on. Only records
+	// of types that hold people have one. No gorm default, which would collapse "inherit" into "false"
+	// on insert.
 	DisableContentLogging *bool `gorm:"type:boolean" json:"disable_content_logging,omitempty"`
 
 	Profile       *string        `gorm:"type:text" json:"-"`

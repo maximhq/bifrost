@@ -63,18 +63,18 @@ bifrost:
         request_max_limit: 5000
         request_reset_duration: "1h"
     entities:
-      - type: "customer"
-        id: "customer-mcp-demo"
-        name: "MCP Demo Customer"
-        rate_limit_id: "rl-mcp-default"
-      - type: "team"
-        id: "team-mcp-demo"
-        name: "MCP Demo Team"
-        parents:
-          - type: "customer"
-            id: "customer-mcp-demo"
-            primary: true
-        rate_limit_id: "rl-mcp-default"
+      customer:
+        - id: "customer-mcp-demo"
+          name: "MCP Demo Customer"
+          rate_limit_id: "rl-mcp-default"
+      team:
+        - id: "team-mcp-demo"
+          name: "MCP Demo Team"
+          parents:
+            - type: "customer"
+              id: "customer-mcp-demo"
+              primary: true
+          rate_limit_id: "rl-mcp-default"
     virtualKeys:
       - id: "vk-mcp-demo"
         name: "MCP Demo Key"

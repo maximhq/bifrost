@@ -26,8 +26,8 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 			{"id": "rl-team", "request_max_limit": 20, "request_reset_duration": "1m", "owner_type": "team", "owner_id": "team-1"}
 		],
 		"entity_types": [{"slug": "region", "name": "Region", "attachment": "entities", "member_types": ["team"]}],
-		"entities": [{"type": "customer", "id": "customer-1", "name": "acme"}, {"type": "region", "id": "emea", "name": "EMEA"},
-			{"type": "team", "id": "team-1", "name": "platform", "parents": [{"type": "region", "id": "emea", "primary": true}]}],
+		"entities": {"customer": [{"id": "customer-1", "name": "acme"}], "region": [{"id": "emea", "name": "EMEA"}],
+			"team": [{"id": "team-1", "name": "platform", "parents": [{"type": "region", "id": "emea", "primary": true}]}]},
 		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "owner": {"type": "team", "id": "team-1"},
 			"provider_configs": [{"provider": "openai", "weight": 1, "allowed_models": ["*"]}]}],
 		"model_configs": [{"id": "mc-1", "model_name": "gpt-4o", "provider": "openai", "rate_limit_id": "rl-mc"}],
@@ -59,6 +59,7 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 // changes this table.
 func TestConfigJSONContentPerMode(t *testing.T) {
 	initTestLogger()
+	readEveryEntityType(t)
 	withStore, fileOnly := bootBothModes(t, configContentJSON)
 
 	for _, tc := range []struct {

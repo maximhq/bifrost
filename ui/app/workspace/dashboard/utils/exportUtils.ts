@@ -7,6 +7,7 @@
 
 import type { ParseKeys } from "i18next";
 import i18n from "@/lib/i18n";
+import type { EntityType } from "@/lib/types/entities";
 import type {
 	CostHistogramResponse,
 	DimensionRankingsResponse,
@@ -22,6 +23,7 @@ import type {
 	ProviderTokenHistogramResponse,
 	TokenHistogramResponse,
 } from "@/lib/types/logs";
+import { entityTestIdPrefix } from "@/lib/utils/entityRbac";
 
 type CSVData = { headers: string[]; rows: unknown[][] };
 
@@ -197,6 +199,13 @@ export function mcpTopToolsToCSV(data: MCPTopToolsResponse | null): CSVData {
 	return { headers, rows };
 }
 
+/** One entity type's rankings, named by the tab that shows them. */
+export interface EntityRankingsData {
+	tab: DashboardTab;
+	typeName: string;
+	data: DimensionRankingsResponse | null;
+}
+
 export interface DashboardData {
 	// Overview
 	histogramData: LogsHistogramResponse | null;
@@ -210,14 +219,12 @@ export interface DashboardData {
 	providerLatencyData: ProviderLatencyHistogramResponse | null;
 	// Rankings
 	rankingsData: ModelRankingsResponse | null;
-	teamRankingsData: DimensionRankingsResponse | null;
-	customerRankingsData: DimensionRankingsResponse | null;
-	buRankingsData: DimensionRankingsResponse | null;
+	/** One entry per entity type, in display order. */
+	entityRankings: EntityRankingsData[];
 	projectRankingsData: DimensionRankingsResponse | null;
 	userRankingsData: DimensionRankingsResponse | null;
 	virtualKeyRankingsData: DimensionRankingsResponse | null;
 	appRankingsData: DimensionRankingsResponse | null;
-	entityRankingsData: DimensionRankingsResponse | null;
 	// MCP
 	mcpHistogramData: MCPHistogramResponse | null;
 	mcpCostData: MCPCostHistogramResponse | null;
@@ -228,15 +235,9 @@ export type DashboardTab =
 	| "overview"
 	| "provider-usage"
 	| "rankings"
-	| "team-rankings"
-	| "customer-rankings"
-	| "bu-rankings"
-	| "project-rankings"
-	| "user-rankings"
-	| "virtual-key-rankings"
-	| "app-rankings"
-	| "entity-rankings"
-	| "mcp";
+	| "mcp"
+	// Projects, users, virtual keys, apps, and one tab per entity type.
+	| `${string}-rankings`;
 
 export type ExportTab = DashboardTab | "all";
 
@@ -250,26 +251,50 @@ const DASHBOARD_EXPORT_TAB_DEFS: { value: DashboardTab; labelKey: ParseKeys<"obs
 	{ value: "provider-usage", labelKey: "dashboard.tabs.providerUsage", sectionId: "dashboard-section-provider-usage" },
 	{ value: "rankings", labelKey: "dashboard.tabs.modelRankings", sectionId: "dashboard-section-rankings" },
 	{ value: "mcp", labelKey: "dashboard.export.mcpUsage", sectionId: "dashboard-section-mcp" },
-	{ value: "team-rankings", labelKey: "dashboard.tabs.teamRankings", sectionId: "dashboard-section-team-rankings" },
-	{ value: "customer-rankings", labelKey: "dashboard.tabs.customerRankings", sectionId: "dashboard-section-customer-rankings" },
-	{ value: "bu-rankings", labelKey: "dashboard.tabs.buRankings", sectionId: "dashboard-section-bu-rankings" },
 	{ value: "project-rankings", labelKey: "dashboard.tabs.projectRankings", sectionId: "dashboard-section-project-rankings" },
 	{ value: "user-rankings", labelKey: "dashboard.tabs.userRankings", sectionId: "dashboard-section-user-rankings" },
 	{ value: "virtual-key-rankings", labelKey: "dashboard.tabs.virtualKeyRankings", sectionId: "dashboard-section-virtual-key-rankings" },
 	{ value: "app-rankings", labelKey: "dashboard.tabs.appRankings", sectionId: "dashboard-section-app-rankings" },
-	{ value: "entity-rankings", labelKey: "dashboard.tabs.entityRankings", sectionId: "dashboard-section-entity-rankings" },
 ];
 
-export const DASHBOARD_EXPORT_TABS: { value: DashboardTab; label: string; sectionId: string }[] = DASHBOARD_EXPORT_TAB_DEFS.map((tab) => ({
-	value: tab.value,
-	get label() {
-		return i18n.t(tab.labelKey, { ns: "observability" });
-	},
-	sectionId: tab.sectionId,
-}));
+/** One dashboard tab as the export menu, the PDF headings and the PDF capture name it. */
+export interface DashboardExportTab {
+	value: DashboardTab;
+	label: string;
+	sectionId: string;
+}
 
-export const getExportTabLabel = (tab: DashboardTab): string =>
-	DASHBOARD_EXPORT_TABS.find((t) => t.value === tab)?.label ?? i18n.t("dashboard.export.currentTab", { ns: "observability" });
+const isDashboardTab = (value: string): value is DashboardTab => DASHBOARD_EXPORT_TAB_DEFS.some((tab) => tab.value === value);
+
+/** The rankings tab of an entity type. Built-in types keep the names their links always used. */
+export const entityRankingsTab = (slug: string): DashboardTab => `${entityTestIdPrefix(slug)}-rankings`;
+
+/** The rankings tab title, which carries the type's own name. */
+export const entityRankingsLabel = (type: EntityType): string =>
+	i18n.t("dashboard.tabs.entityTypeRankings", { ns: "observability", name: type.name });
+
+/** Every tab a full export covers, with one per entity type after the MCP tab. */
+export function dashboardExportTabs(entityTypes: EntityType[]): DashboardExportTab[] {
+	const fixed = DASHBOARD_EXPORT_TAB_DEFS.map(({ value, labelKey, sectionId }) => ({
+		value,
+		label: i18n.t(labelKey, { ns: "observability" }),
+		sectionId,
+	}));
+	const entityTabs = entityTypes.map((type) => ({
+		value: entityRankingsTab(type.slug),
+		label: entityRankingsLabel(type),
+		sectionId: `dashboard-section-${entityRankingsTab(type.slug)}`,
+	}));
+	const afterMcp = fixed.findIndex((tab) => tab.value === "mcp") + 1;
+	return [...fixed.slice(0, afterMcp), ...entityTabs, ...fixed.slice(afterMcp)];
+}
+
+/** The tab a link opens, or undefined when no tab has that name, such as one for a type that does not exist. */
+export function resolveDashboardTab(tab: string, entityTypes: EntityType[]): DashboardTab | undefined {
+	if (isDashboardTab(tab)) return tab;
+	const type = entityTypes.find((candidate) => entityRankingsTab(candidate.slug) === tab);
+	return type && entityRankingsTab(type.slug);
+}
 
 /** Return all CSV sections for the selected scope. Each entry becomes its own sheet / file section. */
 export function getCSVSections(data: DashboardData, tab: ExportTab): { name: string; csv: CSVData }[] {
@@ -297,17 +322,12 @@ export function getCSVSections(data: DashboardData, tab: ExportTab): { name: str
 		sections.push({ name: "model-rankings", csv: modelRankingsToCSV(data.rankingsData) });
 	}
 
-	if (tab === "all" || tab === "team-rankings") {
-		sections.push({ name: "team-rankings", csv: dimensionRankingsToCSV(data.teamRankingsData, "Team") });
+	for (const ranked of data.entityRankings) {
+		if (tab === "all" || tab === ranked.tab) {
+			sections.push({ name: ranked.tab, csv: dimensionRankingsToCSV(ranked.data, ranked.typeName) });
+		}
 	}
 
-	if (tab === "all" || tab === "customer-rankings") {
-		sections.push({ name: "customer-rankings", csv: dimensionRankingsToCSV(data.customerRankingsData, "Customer") });
-	}
-
-	if (tab === "all" || tab === "bu-rankings") {
-		sections.push({ name: "bu-rankings", csv: dimensionRankingsToCSV(data.buRankingsData, "Business Unit") });
-	}
 	if (tab === "all" || tab === "project-rankings") {
 		sections.push({ name: "project-rankings", csv: dimensionRankingsToCSV(data.projectRankingsData, "Project") });
 	}
@@ -322,10 +342,6 @@ export function getCSVSections(data: DashboardData, tab: ExportTab): { name: str
 
 	if (tab === "all" || tab === "app-rankings") {
 		sections.push({ name: "app-rankings", csv: dimensionRankingsToCSV(data.appRankingsData, "App") });
-	}
-
-	if (tab === "all" || tab === "entity-rankings") {
-		sections.push({ name: "entity-rankings", csv: dimensionRankingsToCSV(data.entityRankingsData, "Record") });
 	}
 
 	if (tab === "all" || tab === "mcp") {

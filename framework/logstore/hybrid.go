@@ -2903,6 +2903,7 @@ func clearParsedForCopy(l *Log) {
 	l.TeamIDsParsed, l.TeamNamesParsed = nil, nil
 	l.CustomerIDsParsed, l.CustomerNamesParsed = nil, nil
 	l.BusinessUnitIDsParsed, l.BusinessUnitNamesParsed = nil, nil
+	l.EntityIDsParsed = nil
 }
 
 // overlayUpdateOnCopy applies a serialized update to the row copy built for

@@ -2162,6 +2162,29 @@ func TestUpdateVirtualKey_PersistsOwnerPair(t *testing.T) {
 	assert.Nil(t, result.OwnerID, "clearing the owner must write NULL")
 }
 
+// TestUpdateVirtualKey_KeepsAUserOwnerTheUpdateDoesNotName verifies an update that names no owner leaves a
+// key with the user who owns it, and one that names a record moves the key to the record.
+func TestUpdateVirtualKey_KeepsAUserOwnerTheUpdateDoesNotName(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	vk := &tables.TableVirtualKey{ID: "vk-user-owner", Name: "User Owner", Value: *schemas.NewSecretVar("vk-user-owner-value"), IsActive: schemas.Ptr(true)}
+	vk.OwnerType, vk.OwnerID = ownerPair("user", "user-1")
+	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+
+	vk.Name, vk.OwnerType, vk.OwnerID = "Renamed", nil, nil
+	require.NoError(t, store.UpdateVirtualKey(ctx, vk))
+	result, err := store.GetVirtualKey(ctx, "vk-user-owner")
+	require.NoError(t, err)
+	assert.Equal(t, "Renamed", result.Name)
+	assert.True(t, result.OwnerIs("user", "user-1"), "the key stays the user's")
+
+	vk.OwnerType, vk.OwnerID = ownerPair("business_unit", "bu-1")
+	require.NoError(t, store.UpdateVirtualKey(ctx, vk))
+	result, err = store.GetVirtualKey(ctx, "vk-user-owner")
+	require.NoError(t, err)
+	assert.True(t, result.OwnerIs("business_unit", "bu-1"), "a named owner replaces the user")
+}
+
 // TestVirtualKeyMetadata_PersistsThroughCreateAndUpdate pins the metadata round trip: create
 // stores it, update replaces it (the update path names its columns, so a missing "metadata" would
 // silently drop the change), an empty map clears it to NULL, and invalid metadata is refused.

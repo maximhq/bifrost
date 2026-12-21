@@ -12,7 +12,7 @@ Bifrost models your organization as **records** of **entity types**. A team call
 | --- | --- | --- | --- |
 | `team` | OSS and Enterprise | People | Built in. |
 | `customer` | OSS and Enterprise | Other records (teams; in Enterprise also business units) | Built in. |
-| `business_unit` | Enterprise | People | Built in, but registered only when a deployment uses business units: existing business units or their members, business unit mapping rules, or `business_unit` records in `governance.entities` in config.json. |
+| `business_unit` | Enterprise | People | Built in, but registered only when a deployment uses business units: an upgrade that finds business units, their members or business unit mapping rules, a `business_unit` section with records in `governance.entities` in config.json, or turning them on in the Structure tab. A mapping rule for a type that is not registered is refused. |
 | Your own types | Enterprise | People or other records | For example `region`, `cost_center`, `department`. |
 
 Built-in types can be deleted like any other type. Declaring a team or customer in config.json registers its type again.
@@ -104,13 +104,12 @@ Types that hold people take members. Each membership records how it was made: `m
 | List members | `GET /api/governance/entities/{entity_type}/{entity_id}/members` |
 | Add a member | `POST /api/governance/entities/{entity_type}/{entity_id}/members` with `{"user_id": "..."}` |
 | Remove a member | `DELETE /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}` |
-| Why does a user belong here? | `GET /api/governance/entities/{entity_type}/{entity_id}/why/{user_id}` |
-| Every record a user belongs to | `GET /api/governance/users/{user_id}/entities` |
+| Every record a user belongs to, and through which records | `GET /api/governance/users/{user_id}/entities` |
 | Replace a user's manual memberships | `PUT /api/governance/users/{user_id}/entities` |
 
 For a type that holds records, the members list returns the people of the records inside it, each with the records they are reached `through`.
 
-`PUT /api/governance/users/{user_id}/entities` replaces only manual memberships, across every type. Memberships your identity provider manages are kept.
+`PUT /api/governance/users/{user_id}/entities` replaces only manual memberships, across every type. Memberships your identity provider manages are kept. Besides `Users:Update`, the caller needs `Entities:<type>:Create` for each type the request adds the user to and `Entities:<type>:Delete` for each type it removes the user from.
 
 ---
 
@@ -192,9 +191,9 @@ Records of every type travel with a request's telemetry:
 - **Traces**: LLM, MCP, agent and relay spans carry `bifrost.entity.ids` plus, per type, `entity.<type>` (record names) and `entity.<type>.id` (record ids), as aligned lists.
 - **OpenTelemetry metrics and Datadog**: one `entity.<type>` and `entity.<type>.id` attribute or tag per type the request has records of.
 - **Prometheus**: labels are fixed at startup, so only the types listed in the telemetry plugin's `entity_label_types` get an `entity_<type>` label. See [Prometheus → Entity Labels](/features/observability/prometheus#entity-labels).
-- **Rankings**: `GET /api/logs/rankings/by-dimension?dimension=entity:<type>` ranks the records of any type, and Warp's `query_usage_by` takes the same `entity:<type>` dimension.
+- **Rankings**: the dashboard has one rankings tab per entity type, named after it. `GET /api/logs/rankings/by-dimension?dimension=entity:<type>` ranks the records of any type, and Warp's `query_usage_by` takes the same `entity:<type>` dimension.
 
-In Enterprise, the **org chart** (`/api/governance/org-chart/*`) draws records and users as a tree with usage and budgets. The roots are records of types nothing holds; opening a record shows what it holds. The **Structure** tab shows the types themselves and how they connect.
+In Enterprise, the **org chart** (`/api/governance/org-chart/*`) draws records and users as a tree with usage and budgets. The roots are records of types nothing holds; opening a record shows what it holds. Records without a parent and users in no record are grouped at the top as **Unassigned**, and if you have no root records at all (only teams, for example), records without a parent appear at the top themselves. The **Structure** tab shows the types themselves and how they connect.
 
 ---
 

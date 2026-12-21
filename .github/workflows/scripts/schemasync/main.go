@@ -218,7 +218,7 @@ var inlineRecordRateLimitFields = []string{
 
 // init registers the inline budget and rate limit fields of governance.entities records.
 func init() {
-	records := "/properties/governance/properties/entities/items/properties/"
+	records := "/properties/governance/properties/entities/additionalProperties/items/properties/"
 	for _, field := range inlineRecordBudgetFields {
 		ignoreGoFields[records+"budgets/items|"+field] = "inline record budget: owned by the enclosing record, runtime fields not authored"
 	}
@@ -997,6 +997,11 @@ func (c *checker) walkField(t types.Type, schemaNode map[string]any, schemaPath,
 			itemsNode := c.resolveRef(schemaNode)
 			if _, ok := itemsNode["items"].(map[string]any); ok {
 				c.walkType(elem, schemaPath+"/items", goPath+"[]")
+			} else if section, ok := itemsNode["additionalProperties"].(map[string]any); ok {
+				// governance.entities decodes an object of lists, one per entity type, into one slice.
+				if _, ok := c.resolveRef(section)["items"].(map[string]any); ok {
+					c.walkType(elem, schemaPath+"/additionalProperties/items", goPath+"[]")
+				}
 			}
 		}
 	case *types.Array:

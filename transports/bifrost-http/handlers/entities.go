@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -94,24 +96,36 @@ type entityParent struct {
 }
 
 // withParents adds each record's parents, read with one query for the links and one per parent type
-// for the names.
+// for the names. A parent the caller cannot see is left out.
 func (h *GovernanceHandler) withParents(ctx *fasthttp.RequestCtx, records []configstoreTables.TableEntity) ([]entityResponse, error) {
-	out := make([]entityResponse, len(records))
 	if len(records) == 0 {
-		return out, nil
+		return []entityResponse{}, nil
 	}
 	ids := make([]string, len(records))
 	for i, r := range records {
 		ids[i] = r.ID
-		out[i] = entityResponse{TableEntity: r, Parents: []entityParent{}}
 	}
 	links, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: records[0].EntityType, ChildIDs: ids})
 	if err != nil {
 		return nil, err
 	}
+	return h.withLinkedParents(ctx, records, links)
+}
+
+// withLinkedParents is withParents over links already read; a link whose child is not in records is
+// skipped.
+func (h *GovernanceHandler) withLinkedParents(ctx *fasthttp.RequestCtx, records []configstoreTables.TableEntity, links []configstoreTables.TableEntityLink) ([]entityResponse, error) {
+	out := make([]entityResponse, len(records))
+	index := make(map[string]int, len(records))
+	for i, r := range records {
+		out[i] = entityResponse{TableEntity: r, Parents: []entityParent{}}
+		index[r.ID] = i
+	}
 	parentIDs := map[string][]string{}
 	for _, l := range links {
-		parentIDs[l.ParentType] = append(parentIDs[l.ParentType], l.ParentID)
+		if _, ok := index[l.ChildID]; ok {
+			parentIDs[l.ParentType] = append(parentIDs[l.ParentType], l.ParentID)
+		}
 	}
 	names := map[[2]string]string{}
 	for parentType, ids := range parentIDs {
@@ -123,16 +137,16 @@ func (h *GovernanceHandler) withParents(ctx *fasthttp.RequestCtx, records []conf
 			names[[2]string{row.EntityType, row.ID}] = row.Name
 		}
 	}
-	index := map[string]int{}
-	for i, r := range records {
-		index[r.ID] = i
-	}
 	for _, l := range links {
 		i, ok := index[l.ChildID]
 		if !ok {
 			continue
 		}
-		out[i].Parents = append(out[i].Parents, entityParent{EntityType: l.ParentType, ID: l.ParentID, Name: names[[2]string{l.ParentType, l.ParentID}], IsPrimary: l.IsPrimary})
+		name, visible := names[[2]string{l.ParentType, l.ParentID}]
+		if !visible {
+			continue
+		}
+		out[i].Parents = append(out[i].Parents, entityParent{EntityType: l.ParentType, ID: l.ParentID, Name: name, IsPrimary: l.IsPrimary})
 	}
 	return out, nil
 }
@@ -149,6 +163,10 @@ func (h *GovernanceHandler) listEntities(ctx *fasthttp.RequestCtx) {
 	}
 	limit, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("limit")))
 	offset, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("offset")))
+	if entitiesFromMemoryRequested(ctx) {
+		h.listEntitiesInMemory(ctx, t.Slug, sortBy, desc, offset, limit)
+		return
+	}
 	fetch := func(offset, limit int) ([]configstoreTables.TableEntity, int64, error) {
 		return h.configStore.GetEntities(ctx, configstore.EntitiesQueryParams{
 			EntityType: t.Slug,
@@ -191,12 +209,75 @@ func (h *GovernanceHandler) getEntity(ctx *fasthttp.RequestCtx) {
 	if !ok {
 		return
 	}
+	if entitiesFromMemoryRequested(ctx) {
+		h.getEntityInMemory(ctx, t.Slug, id)
+		return
+	}
 	record, err := h.configStore.GetEntity(ctx, t.Slug, id)
 	if err != nil {
 		sendEntityStoreError(ctx, err)
 		return
 	}
 	out, err := h.withParents(ctx, []configstoreTables.TableEntity{*record})
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
+		return
+	}
+	SendJSON(ctx, map[string]any{"entity": out[0]})
+}
+
+// entitiesFromMemoryRequested reports whether the caller asked for the records this node holds in
+// memory (from_memory=true) instead of the stored ones.
+func entitiesFromMemoryRequested(ctx *fasthttp.RequestCtx) bool {
+	return string(ctx.QueryArgs().Peek("from_memory")) == "true"
+}
+
+// listEntitiesInMemory answers a list with the records this node holds in memory, under the filters,
+// sort and page the stored list takes. Without a sort they come in ID order.
+func (h *GovernanceHandler) listEntitiesInMemory(ctx *fasthttp.RequestCtx, entityType, sortBy string, desc bool, offset, limit int) {
+	records, links, ok := h.manager.EntitiesInMemory(ctx, entityType)
+	if !ok {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Governance data is not available")
+		return
+	}
+	if search := strings.ToLower(strings.TrimSpace(string(ctx.QueryArgs().Peek("search")))); search != "" {
+		records = slices.DeleteFunc(records, func(r configstoreTables.TableEntity) bool { return !strings.Contains(strings.ToLower(r.Name), search) })
+	}
+	parentType, parentID := string(ctx.QueryArgs().Peek("parent_type")), string(ctx.QueryArgs().Peek("parent_id"))
+	if parentType != "" && parentID != "" {
+		under := map[string]bool{}
+		for _, l := range links {
+			if l.ParentType == parentType && l.ParentID == parentID {
+				under[l.ChildID] = true
+			}
+		}
+		records = slices.DeleteFunc(records, func(r configstoreTables.TableEntity) bool { return !under[r.ID] })
+	}
+	total := len(records)
+	if sortBy != "" {
+		h.sortEntities(ctx, entityType, records, sortBy, desc)
+	}
+	out, err := h.withLinkedParents(ctx, PageOf(records, offset, limit), links)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
+		return
+	}
+	SendJSON(ctx, map[string]any{"entities": out, "total_count": total, "limit": limit, "offset": offset})
+}
+
+// getEntityInMemory answers with one record as this node holds it in memory, 404 when it holds none.
+func (h *GovernanceHandler) getEntityInMemory(ctx *fasthttp.RequestCtx, entityType, id string) {
+	records, links, ok := h.manager.EntitiesInMemory(ctx, entityType)
+	if !ok {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Governance data is not available")
+		return
+	}
+	i := slices.IndexFunc(records, func(r configstoreTables.TableEntity) bool { return r.ID == id })
+	if i < 0 {
+		SendError(ctx, fasthttp.StatusNotFound, "not found")
+		return
+	}
+	out, err := h.withLinkedParents(ctx, records[i:i+1], links)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
 		return
@@ -217,8 +298,18 @@ type EntityRequest struct {
 	// ResetBudgetUsage zeroes current usage on the reconciled budgets when true.
 	ResetBudgetUsage *bool `json:"reset_budget_usage,omitempty"`
 	// DisableContentLogging is the record's own content-logging decision, tri-state on the wire:
-	// omitted leaves it, null clears it back to inheriting, true or false set it.
+	// omitted leaves it, null clears it back to inheriting, true or false set it. Only records of types
+	// that hold people can set one.
 	DisableContentLogging schemas.OptionalJSON[bool] `json:"disable_content_logging,omitempty"`
+}
+
+// checkContentLogging refuses a content-logging decision on a record of a type that holds other records:
+// no request is made by a member of one, so nothing would ever read it.
+func (req *EntityRequest) checkContentLogging(t *configstoreTables.TableEntityType) error {
+	if req.DisableContentLogging.Set && !req.DisableContentLogging.Null && t.Attachment != configstoreTables.EntityAttachmentUsers {
+		return fmt.Errorf("disable_content_logging applies only to records that hold people, and %s records hold other records", strings.ToLower(t.Name))
+	}
+	return nil
 }
 
 // applyContentLogging applies the request's tri-state content-logging decision to a record.
@@ -254,6 +345,10 @@ func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 	var req EntityRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil || req.Name == nil || strings.TrimSpace(*req.Name) == "" {
 		SendError(ctx, fasthttp.StatusBadRequest, "name is required")
+		return
+	}
+	if err := req.checkContentLogging(t); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	now := time.Now()
@@ -317,6 +412,10 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 	}
 	if req.Budgets != nil && req.Budget != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "only one of 'budget' or 'budgets' may be set")
+		return
+	}
+	if err := req.checkContentLogging(t); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	// A record governed by an access profile cannot also carry budgets and a rate limit of its own:
@@ -447,7 +546,7 @@ func (h *GovernanceHandler) applyEntityLimits(ctx *fasthttp.RequestCtx, tx *gorm
 		}
 		applyRateLimitUpdate(&rateLimit, req.RateLimit)
 		if err := validateRateLimit(&rateLimit); err != nil {
-			return err
+			return &badRequestError{err: err}
 		}
 		if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
 			return err
@@ -468,7 +567,7 @@ func (h *GovernanceHandler) applyEntityLimits(ctx *fasthttp.RequestCtx, tx *gorm
 		OwnerID:                 &ownerID,
 	}
 	if err := validateRateLimit(&rateLimit); err != nil {
-		return err
+		return &badRequestError{err: err}
 	}
 	if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
 		return err
@@ -530,6 +629,10 @@ func (h *GovernanceHandler) getEntityLinks(ctx *fasthttp.RequestCtx) {
 	if !ok {
 		return
 	}
+	if _, err := h.configStore.GetEntity(ctx, t.Slug, id); err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
 	parents, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: t.Slug, ChildID: id})
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
@@ -540,7 +643,40 @@ func (h *GovernanceHandler) getEntityLinks(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
 		return
 	}
+	// Only linked records the caller can see are listed: a link names a record it may not know of.
+	parents, err = h.visibleEntityLinks(ctx, parents, func(l configstoreTables.TableEntityLink) (string, string) { return l.ParentType, l.ParentID })
+	if err == nil {
+		children, err = h.visibleEntityLinks(ctx, children, func(l configstoreTables.TableEntityLink) (string, string) { return l.ChildType, l.ChildID })
+	}
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
+		return
+	}
 	SendJSON(ctx, map[string]any{"parents": parents, "children": children})
+}
+
+// visibleEntityLinks keeps the links whose other end, as end names it, is a record the caller's
+// scoped read returns, with one read per entity type.
+func (h *GovernanceHandler) visibleEntityLinks(ctx *fasthttp.RequestCtx, links []configstoreTables.TableEntityLink, end func(configstoreTables.TableEntityLink) (entityType, id string)) ([]configstoreTables.TableEntityLink, error) {
+	ids := map[string][]string{}
+	for _, l := range links {
+		entityType, id := end(l)
+		ids[entityType] = append(ids[entityType], id)
+	}
+	visible := map[[2]string]bool{}
+	for entityType, typeIDs := range ids {
+		rows, err := h.configStore.GetEntityNames(ctx, entityType, typeIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			visible[[2]string{entityType, row.ID}] = true
+		}
+	}
+	return slices.DeleteFunc(links, func(l configstoreTables.TableEntityLink) bool {
+		entityType, id := end(l)
+		return !visible[[2]string{entityType, id}]
+	}), nil
 }
 
 // entityLinkRequest links a record into a parent record.
@@ -611,6 +747,15 @@ func (h *GovernanceHandler) deleteEntityLink(ctx *fasthttp.RequestCtx) {
 	if !ok {
 		return
 	}
+	// Both ends are read through the caller's scope, as linking them does.
+	if _, err := h.configStore.GetEntity(ctx, t.Slug, id); err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	if _, err := h.configStore.GetEntity(ctx, parentType, parentID); err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
 	links, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: t.Slug, ChildID: id, ParentType: parentType, ParentID: parentID})
 	if err != nil {
 		logger.Error("failed to read link of %s %s: %v", t.Slug, id, err)
@@ -626,7 +771,7 @@ func (h *GovernanceHandler) deleteEntityLink(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, t.Slug+".unlinked", t.Slug, id, id, map[string]any{"parent_type": parentType, "parent_id": parentID}, nil)
-	if err := h.manager.RemoveEntityLink(ctx, strconv.FormatUint(uint64(links[0].ID), 10)); err != nil {
+	if err := h.manager.RemoveEntityLink(ctx, registry.NumericID(links[0].ID), t.Slug, id); err != nil {
 		logger.Error("unlink of %s %s saved but failed to reload: %v", t.Slug, id, err)
 		SendReloadFailure(ctx, "Link deleted")
 		return

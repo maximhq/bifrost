@@ -89,19 +89,22 @@ org-chart-children:
     description: |
       One page of the children of a node, ranked by the sort order, with usage, budget and the
       sum of the children not on the page (`rest`). Without parent_type the roots are returned:
-      records of types nothing contains. Children of a record that takes users are its users.
-      Nodes of types the caller may not view are left out.
+      records of types nothing contains. `unassigned` then counts, per type, the records no parent
+      holds, and the users in no record; list one with `parent_type=unassigned-group` and the type
+      slug (or `user`) as `parent_id`. When there are no roots at all, records without a parent are
+      returned as the roots. Children of a record that takes users are its users. Nodes the caller
+      may not view are left out of lists and counts.
     tags:
       - Governance
     parameters:
       - name: parent_type
         in: query
-        description: Entity type slug of the parent. Omit for the roots.
+        description: Entity type slug of the parent, or `unassigned-group`. Omit for the roots.
         schema:
           type: string
       - name: parent_id
         in: query
-        description: Parent record ID; required with parent_type
+        description: Parent record ID, or the kind an unassigned group lists; required with parent_type
         schema:
           type: string
       - name: search
@@ -214,7 +217,7 @@ org-chart-search:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Search the org chart
     description: |
-      Finds records and users by name or email, each with its path from the root.
+      Finds records and users by name or email, each with the records above it and the nodes to open to reach it.
     tags:
       - Governance
     parameters:

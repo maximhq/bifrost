@@ -14,9 +14,11 @@ const seg = encodeURIComponent;
 const entityUrl = (entityType: string, entityId?: string) =>
 	`/governance/entities/${seg(entityType)}${entityId !== undefined ? `/${seg(entityId)}` : ""}`;
 
-// Records feed counts on the type list, owner names on virtual keys and parent badges on other
-// records, so a write refreshes all of them.
-const RECORD_WRITE_TAGS = ["Entities", "EntityLinks", "EntityTypes", "VirtualKeys"] as const;
+// Records feed counts on the type list, owner names on virtual keys, parent badges on other records
+// and the records a user belongs to, so a write refreshes all of them.
+const RECORD_WRITE_TAGS = ["Entities", "EntityLinks", "EntityTypes", "VirtualKeys", "UserEntities"] as const;
+// A link changes which records a user reaches through others.
+const LINK_WRITE_TAGS = ["EntityLinks", "Entities", "UserEntities"] as const;
 
 // The entity API: every organization type and its records through one route family.
 export const entitiesApi = baseApi.injectEndpoints({
@@ -57,7 +59,7 @@ export const entitiesApi = baseApi.injectEndpoints({
 
 		deleteEntity: builder.mutation<{ message: string }, { entityType: string; entityId: string }>({
 			query: ({ entityType, entityId }) => ({ url: entityUrl(entityType, entityId), method: "DELETE" }),
-			invalidatesTags: [...RECORD_WRITE_TAGS],
+			invalidatesTags: [...RECORD_WRITE_TAGS, "EntityMembers"],
 		}),
 
 		getEntityLinks: builder.query<EntityLinksResponse, { entityType: string; entityId: string }>({
@@ -67,7 +69,7 @@ export const entitiesApi = baseApi.injectEndpoints({
 
 		linkEntity: builder.mutation<{ message: string }, EntityLinkRequest>({
 			query: ({ entityType, entityId, ...body }) => ({ url: `${entityUrl(entityType, entityId)}/links`, method: "PUT", body }),
-			invalidatesTags: ["EntityLinks", "Entities"],
+			invalidatesTags: [...LINK_WRITE_TAGS],
 		}),
 
 		unlinkEntity: builder.mutation<{ message: string }, { entityType: string; entityId: string; parentType: string; parentId: string }>({
@@ -75,7 +77,7 @@ export const entitiesApi = baseApi.injectEndpoints({
 				url: `${entityUrl(entityType, entityId)}/links/${seg(parentType)}/${seg(parentId)}`,
 				method: "DELETE",
 			}),
-			invalidatesTags: ["EntityLinks", "Entities"],
+			invalidatesTags: [...LINK_WRITE_TAGS],
 		}),
 	}),
 });
