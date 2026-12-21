@@ -2223,6 +2223,17 @@ bifrost:
     #       # source_name: "bifrost-audit"
     #       # source_host: ""
     #       # high_severity_only: false
+    #   - type: datadog
+    #     enabled: false
+    #     config:
+    #       site: "datadoghq.com"         # datadoghq.com, us3/us5/ap1/ap2/uk1.datadoghq.com, datadoghq.eu, ddog-gov.com, us2.ddog-gov.com
+    #       api_key: "env.DD_API_KEY"
+    #       # intake_url: ""              # full URL replacing site (proxy, PrivateLink, Observability Pipelines Worker)
+    #       # service: "bifrost"
+    #       # ddtags: "env:prod"
+    #       # hostname: ""
+    #       # allow_http: false           # required for an http:// intake_url
+    #       # high_severity_only: false
     #   - type: securitylake
     #     enabled: false
     #     config:

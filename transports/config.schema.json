@@ -15649,7 +15649,7 @@
         },
         "connectors": {
           "type": "array",
-          "description": "Audit log connectors that stream audit events to Splunk, Sumo Logic or Amazon Security Lake. Each entry is synced to the database when it changes in the file.",
+          "description": "Audit log connectors that stream audit events to Splunk, Sumo Logic, Datadog or Amazon Security Lake. Each entry is synced to the database when it changes in the file.",
           "items": {
             "type": "object",
             "properties": {
@@ -15658,6 +15658,7 @@
                 "enum": [
                   "splunk",
                   "sumologic",
+                  "datadog",
                   "securitylake"
                 ],
                 "description": "Connector destination"
@@ -15710,7 +15711,7 @@
                   },
                   "allow_http": {
                     "type": "boolean",
-                    "description": "Splunk: allow a plain http endpoint. The token and events then travel unencrypted. Default: false",
+                    "description": "Splunk and Datadog: allow a plain http endpoint. Credentials and events then travel unencrypted. Default: false",
                     "default": false
                   },
                   "indexer_ack": {
@@ -15733,6 +15734,43 @@
                   "source_host": {
                     "type": "string",
                     "description": "Sumo Logic: X-Sumo-Host header. Empty lets Sumo Logic set it."
+                  },
+                  "site": {
+                    "type": "string",
+                    "enum": [
+                      "datadoghq.com",
+                      "us3.datadoghq.com",
+                      "us5.datadoghq.com",
+                      "datadoghq.eu",
+                      "ap1.datadoghq.com",
+                      "ap2.datadoghq.com",
+                      "uk1.datadoghq.com",
+                      "ddog-gov.com",
+                      "us2.ddog-gov.com"
+                    ],
+                    "description": "Datadog: site domain that determines the Logs intake endpoint (https://http-intake.logs.<site>/api/v2/logs). Default: datadoghq.com",
+                    "default": "datadoghq.com"
+                  },
+                  "api_key": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Datadog: API key sent in the DD-API-KEY header. Supports the env. prefix and vault references."
+                  },
+                  "intake_url": {
+                    "type": "string",
+                    "description": "Datadog: optional full Logs intake URL that replaces the site URL (proxy, PrivateLink or Observability Pipelines Worker). Must be https unless allow_http is true."
+                  },
+                  "service": {
+                    "type": "string",
+                    "description": "Datadog: service field on every log entry. Default: bifrost",
+                    "default": "bifrost"
+                  },
+                  "ddtags": {
+                    "type": "string",
+                    "description": "Datadog: comma-separated key:value tags attached to every log entry."
+                  },
+                  "hostname": {
+                    "type": "string",
+                    "description": "Datadog: optional hostname attribute on every log entry."
                   },
                   "location": {
                     "type": "string",
@@ -15820,6 +15858,27 @@
                     "config": {
                       "required": [
                         "url"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "datadog"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "config": {
+                      "required": [
+                        "api_key"
                       ]
                     }
                   }
@@ -16311,7 +16370,7 @@
         },
         "connectors": {
           "type": "array",
-          "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in this file, so a change made in the dashboard is kept until the file entry itself changes. When config.json is the source of truth, the file entries always win and connectors the file does not list are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. An enabled entry that fails validation is skipped and logged; startup continues.",
+          "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, Datadog Logs, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in this file, so a change made in the dashboard is kept until the file entry itself changes. When config.json is the source of truth, the file entries always win and connectors the file does not list are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. An enabled entry that fails validation is skipped and logged; startup continues.",
           "items": {
             "$ref": "#/$defs/audit_log_connector"
           }
@@ -16335,6 +16394,7 @@
           "enum": [
             "splunk",
             "sumologic",
+            "datadog",
             "securitylake"
           ],
           "description": "Destination type."
@@ -16440,6 +16500,51 @@
             "properties": {
               "config": {
                 "$ref": "#/$defs/audit_log_connector_sumologic_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "datadog"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_datadog_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "datadog"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_datadog_delivery"
               }
             }
           }
@@ -16574,6 +16679,60 @@
       },
       "additionalProperties": false
     },
+    "audit_log_connector_datadog_config": {
+      "type": "object",
+      "description": "Datadog Logs HTTP intake settings.",
+      "properties": {
+        "site": {
+          "type": "string",
+          "enum": [
+            "datadoghq.com",
+            "us3.datadoghq.com",
+            "us5.datadoghq.com",
+            "datadoghq.eu",
+            "ap1.datadoghq.com",
+            "ap2.datadoghq.com",
+            "uk1.datadoghq.com",
+            "ddog-gov.com",
+            "us2.ddog-gov.com"
+          ],
+          "description": "Datadog: site domain that determines the Logs intake endpoint (https://http-intake.logs.<site>/api/v2/logs). Default: datadoghq.com",
+          "default": "datadoghq.com"
+        },
+        "api_key": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Datadog: API key. Sent in the DD-API-KEY header."
+        },
+        "intake_url": {
+          "type": "string",
+          "description": "Datadog: optional full Logs intake URL that replaces the site URL, for a proxy, PrivateLink or Observability Pipelines Worker. Must use https unless allow_http is true."
+        },
+        "service": {
+          "type": "string",
+          "description": "Datadog: service field on every log entry. Default: bifrost",
+          "default": "bifrost"
+        },
+        "ddtags": {
+          "type": "string",
+          "description": "Datadog: comma-separated key:value tags attached to every log entry."
+        },
+        "hostname": {
+          "type": "string",
+          "description": "Datadog: optional hostname attribute on every log entry."
+        },
+        "allow_http": {
+          "type": "boolean",
+          "description": "Datadog: allow a plain http:// intake_url. The API key and every audit event then travel unencrypted. Default: false",
+          "default": false
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
     "audit_log_connector_securitylake_config": {
       "type": "object",
       "description": "Amazon Security Lake custom source settings. Events are written as OCSF API Activity records in Parquet.",
@@ -16662,6 +16821,40 @@
         "url": {
           "$ref": "#/$defs/audit_log_connector_https_secret"
         }
+      }
+    },
+    "audit_log_connector_datadog_delivery": {
+      "description": "Rules a Datadog entry must meet when enabled.",
+      "required": [
+        "api_key"
+      ],
+      "properties": {
+        "api_key": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        "intake_url": {
+          "pattern": "^($|[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+)"
+        }
+      },
+      "if": {
+        "properties": {
+          "intake_url": {
+            "pattern": "^[Hh][Tt][Tt][Pp]://"
+          }
+        },
+        "required": [
+          "intake_url"
+        ]
+      },
+      "then": {
+        "properties": {
+          "allow_http": {
+            "const": true
+          }
+        },
+        "required": [
+          "allow_http"
+        ]
       }
     },
     "audit_log_connector_securitylake_delivery": {

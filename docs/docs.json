@@ -446,6 +446,7 @@
                   "enterprise/audit-log-connectors/overview",
                   "enterprise/audit-log-connectors/splunk",
                   "enterprise/audit-log-connectors/sumo-logic",
+                  "enterprise/audit-log-connectors/datadog",
                   "enterprise/audit-log-connectors/security-lake"
                 ]
               },
