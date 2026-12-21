@@ -198,9 +198,9 @@ Tool definitions are adapted to Cohere format with the following mappings:
 - Strict mode (`strict: true`) is silently dropped (not supported)
 
 Tool choice mapping:
-- `"none"` → `"NONE"`
-- `"auto"` or `"required"` → `"REQUIRED"` or `"AUTO"`
-- Specific tool selection → `"REQUIRED"` (Cohere uses function-level selection)
+- `"none"` or `{"type": "none"}` → `"NONE"`
+- `"required"`, a named tool, or `allowed_tools` in `required` mode → `"REQUIRED"`
+- `"auto"` → not sent, so the model decides
 
 ## Response Format
 

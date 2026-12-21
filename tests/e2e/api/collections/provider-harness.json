@@ -395005,6 +395005,126 @@
           }
         }
       ]
+    },
+    {
+      "name": "409. Cohere tool_choice auto stays unforced (cohere-tool-choice-auto)",
+      "description": "Cohere only accepts tool_choice REQUIRED or NONE, and omitting tool_choice lets the model decide. core/providers/cohere mapped an OpenAI tool_choice \"auto\" to REQUIRED on chat completions, so every request that sent tool_choice \"auto\" with tools forced Cohere to call a tool, and to the unsupported value AUTO on the Responses path. Fix: \"auto\" omits tool_choice on both converters. Each case sends a tool with tool_choice \"auto\" and pins that the request sent to Cohere carries the tool but no tool_choice. A model may still pick the tool on its own, so the answer only has to be non-empty text or a tool call.",
+      "item": [
+        {
+          "name": "cohere cohere/command-a-03-2025 /v1/chat/completions tool_choice auto does not force a tool call (cohere-tool-choice-auto)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cohere/command-a-03-2025 tool_choice auto is omitted from the Cohere request', function () {",
+                  "  var rr = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr, 'tool_choice was sent: ' + JSON.stringify(rr)).to.not.have.property('tool_choice');",
+                  "});",
+                  "pm.test('cohere/command-a-03-2025 tool_choice auto returns a text answer or a tool call', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices && j.choices.length, 'no choices: ' + pm.response.text()).to.be.above(0);",
+                  "  var choice = j.choices[0];",
+                  "  var called = (choice.message.tool_calls || []).length > 0;",
+                  "  var answered = typeof choice.message.content === 'string' && choice.message.content.length > 0;",
+                  "  pm.expect(called || answered, 'neither text nor a tool call: ' + pm.response.text()).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cohere/command-a-03-2025\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word hello. Do not call any tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"tool_choice\":\"auto\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "cohere cohere/command-a-03-2025 /v1/responses tool_choice auto does not force a tool call (cohere-tool-choice-auto)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cohere/command-a-03-2025 Responses tool_choice auto is omitted from the Cohere request', function () {",
+                  "  var rr = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr, 'tool_choice was sent: ' + JSON.stringify(rr)).to.not.have.property('tool_choice');",
+                  "});",
+                  "pm.test('cohere/command-a-03-2025 Responses tool_choice auto returns a text answer or a tool call', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  var called = j.output.some(function (item) { return item.type === 'function_call'; });",
+                  "  var answered = j.output.some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (c) { return c.type === 'output_text' && c.text && c.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(called || answered, 'neither text nor a tool call: ' + pm.response.text()).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cohere/command-a-03-2025\",\"max_output_tokens\":20,\"input\":\"Reply with the single word hello. Do not call any tool.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"auto\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
