@@ -395005,6 +395005,232 @@
           }
         }
       ]
+    },
+    {
+      "name": "599. Near-standard image sizes map to the nearest aspect ratio (image size aspect ratio) (#11462 / PR #11463)",
+      "description": "ConvertSizeToAspectRatioAndResolution (core/providers/utils/images.go) matched each aspect ratio with a window about 1% wide, so OpenAI's 1792x1024 (1.75) and 1024x1792 (0.571), both in Bifrost's image size enum, fell outside the 16:9 and 9:16 windows and went to Gemini, Imagen and Replicate with no aspect ratio; the provider then used its default ratio. The helper now matches within 3% (inclusive). These cases read the raw provider request (x-bf-send-back-raw-request) and pin the aspect ratio sent: generationConfig.imageConfig.aspectRatio for Gemini image models, including a size exactly 3% off 16:9, and parameters.aspectRatio for Imagen. Before the fix the field is missing; after it, it carries the nearest supported ratio. Replicate uses the same helper and is pinned by Go converter tests.",
+      "item": [
+        {
+          "name": "gemini/gemini-3.1-flash-image /v1/images/generations size 1792x1024 sends aspectRatio 16:9 - image size aspect ratio - #11462",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function rawRequest(body, text) {",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  pm.expect(raw, 'raw provider request missing: ' + text.slice(0, 500)).to.exist;",
+                  "  return typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "}",
+                  "pm.test('size 1792x1024 reaches Gemini as aspectRatio 16:9', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 500)).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data, 'missing image data: ' + text.slice(0, 500)).to.be.an('array').that.is.not.empty;",
+                  "  var imageConfig = (rawRequest(body, text).generationConfig || {}).imageConfig || {};",
+                  "  pm.expect(imageConfig.aspectRatio, 'imageConfig sent to Gemini: ' + JSON.stringify(imageConfig)).to.equal('16:9');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.1-flash-image\",\n  \"prompt\": \"A red apple on a white background\",\n  \"n\": 1,\n  \"size\": \"1792x1024\",\n  \"response_format\": \"b64_json\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-3.1-flash-image /v1/images/generations size 1024x1792 sends aspectRatio 9:16 - image size aspect ratio - #11462",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function rawRequest(body, text) {",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  pm.expect(raw, 'raw provider request missing: ' + text.slice(0, 500)).to.exist;",
+                  "  return typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "}",
+                  "pm.test('size 1024x1792 reaches Gemini as aspectRatio 9:16', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 500)).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data, 'missing image data: ' + text.slice(0, 500)).to.be.an('array').that.is.not.empty;",
+                  "  var imageConfig = (rawRequest(body, text).generationConfig || {}).imageConfig || {};",
+                  "  pm.expect(imageConfig.aspectRatio, 'imageConfig sent to Gemini: ' + JSON.stringify(imageConfig)).to.equal('9:16');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.1-flash-image\",\n  \"prompt\": \"A red apple on a white background\",\n  \"n\": 1,\n  \"size\": \"1024x1792\",\n  \"response_format\": \"b64_json\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-3.1-flash-image /v1/images/generations size 1648x900 sends aspectRatio 16:9 (exactly 3% off) - image size aspect ratio - #11462",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function rawRequest(body, text) {",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  pm.expect(raw, 'raw provider request missing: ' + text.slice(0, 500)).to.exist;",
+                  "  return typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "}",
+                  "pm.test('size 1648x900 reaches Gemini as aspectRatio 16:9', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 500)).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data, 'missing image data: ' + text.slice(0, 500)).to.be.an('array').that.is.not.empty;",
+                  "  var imageConfig = (rawRequest(body, text).generationConfig || {}).imageConfig || {};",
+                  "  pm.expect(imageConfig.aspectRatio, 'imageConfig sent to Gemini: ' + JSON.stringify(imageConfig)).to.equal('16:9');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.1-flash-image\",\n  \"prompt\": \"A red apple on a white background\",\n  \"n\": 1,\n  \"size\": \"1648x900\",\n  \"response_format\": \"b64_json\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] gemini/imagen-4.0-generate-001 /v1/images/generations size 1792x1024 sends aspectRatio 16:9 - image size aspect ratio - #11462",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function rawRequest(body, text) {",
+                  "  var raw = (body.extra_fields || {}).raw_request;",
+                  "  pm.expect(raw, 'raw provider request missing: ' + text.slice(0, 500)).to.exist;",
+                  "  return typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "}",
+                  "pm.test('size 1792x1024 reaches Imagen as aspectRatio 16:9', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 500)).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data, 'missing image data: ' + text.slice(0, 500)).to.be.an('array').that.is.not.empty;",
+                  "  var parameters = rawRequest(body, text).parameters || {};",
+                  "  pm.expect(parameters.aspectRatio, 'parameters sent to Imagen: ' + JSON.stringify(parameters)).to.equal('16:9');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/imagen-4.0-generate-001\",\n  \"prompt\": \"A red apple on a white background\",\n  \"n\": 1,\n  \"size\": \"1792x1024\",\n  \"response_format\": \"b64_json\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

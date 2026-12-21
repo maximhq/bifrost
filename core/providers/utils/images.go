@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -33,18 +34,48 @@ func ConvertSizeToAspectRatioAndResolution(size string) (aspectRatio, imageSize 
 		imageSize = "4K"
 	}
 
-	ratio := float64(width) / float64(height)
-	if ratio >= 0.99 && ratio <= 1.01 {
-		aspectRatio = "1:1"
-	} else if ratio >= 0.74 && ratio <= 0.76 {
-		aspectRatio = "3:4"
-	} else if ratio >= 1.32 && ratio <= 1.34 {
-		aspectRatio = "4:3"
-	} else if ratio >= 0.56 && ratio <= 0.57 {
-		aspectRatio = "9:16"
-	} else if ratio >= 1.77 && ratio <= 1.78 {
-		aspectRatio = "16:9"
+	// No real image is that large, and the bound keeps the integer comparison below from overflowing.
+	if width > maxAspectRatioDimension || height > maxAspectRatioDimension {
+		return "", imageSize
+	}
+
+	// Compare in integers so a size exactly at the tolerance is not lost to float rounding:
+	// |w/h ÷ num/den - 1| <= pct/100  ⇔  100*|w*den - h*num| <= pct*h*num.
+	// With both sides at most maxAspectRatioDimension and num, den at most 16, every product
+	// stays below 2^43, far inside int64.
+	w, h := int64(width), int64(height)
+	for _, supported := range sizeAspectRatios {
+		diff := w*supported.den - h*supported.num
+		if diff < 0 {
+			diff = -diff
+		}
+		if 100*diff <= aspectRatioTolerancePercent*h*supported.num {
+			aspectRatio = supported.name
+			break
+		}
 	}
 
 	return aspectRatio, imageSize
 }
+
+// sizeAspectRatios are the aspect ratios ConvertSizeToAspectRatioAndResolution can return.
+var sizeAspectRatios = []struct {
+	name     string
+	num, den int64
+}{
+	{"1:1", 1, 1},
+	{"3:4", 3, 4},
+	{"4:3", 4, 3},
+	{"9:16", 9, 16},
+	{"16:9", 16, 9},
+}
+
+// aspectRatioTolerancePercent is how far, in percent and relative to a supported ratio, a size's width/height may be
+// and still map to it. Common sizes are not exact: OpenAI's 1792x1024 is 1.75, about 1.6% off
+// 16:9. The nearest unsupported ratios (5:4, 4:5, 3:2, 2:3) are more than 6% away from any
+// supported one, so they still map to none.
+const aspectRatioTolerancePercent = 3
+
+// maxAspectRatioDimension is the largest width or height that is matched to an aspect ratio.
+// Larger sizes get no aspect ratio (they already get no image size tier).
+const maxAspectRatioDimension = math.MaxInt32
