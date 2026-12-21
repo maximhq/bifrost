@@ -21,12 +21,14 @@ import (
 // authoritative superset, so live must be unioned with the full allowed
 // datasheet set rather than only the deprecated backfill. Databricks lists only
 // the key's configured models and aliases, so the datasheet carries the rest.
+// Typesafe lists only its Jev aliases, so new versions come from the datasheet.
 var providersWithPartialListModels = map[schemas.ModelProvider]bool{
 	schemas.Perplexity: true,
 	schemas.Vertex:     true,
 	schemas.Runware:    true,
 	schemas.Databricks: true,
 	schemas.Elevenlabs: true, // Include catalog-known STT models absent from live discovery.
+	schemas.Typesafe:   true,
 }
 
 // providersWithListModelsOnly enumerates providers whose unfiltered model list
