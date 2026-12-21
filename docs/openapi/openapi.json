@@ -252,7 +252,7 @@
           {
             "name": "tags",
             "in": "query",
-            "description": "Comma-separated tags (for example tags=prod,eu); only models carrying every listed tag are returned. Pagination applies to the filtered list. Not forwarded to providers. An invalid or empty tag is rejected with a 400. When large response mode streams the provider's response through unparsed, the filter cannot be applied and the request is rejected with a 400. A single-provider listing reads at most 20 pages from the provider; a provider with more pages is rejected with a 502 rather than filtered from a partial list.",
+            "description": "Comma-separated tags (for example tags=prod,eu); only models carrying every listed tag are returned. Pagination applies to the filtered list. Not forwarded to providers. An invalid or empty tag is rejected with a 400. When large response mode streams the provider's response through unparsed, the filter cannot be applied and the request is rejected with a 400. A single-provider listing reads at most 20 pages from the provider; a provider with more pages is rejected with a 502 rather than filtered from a partial list. Without `provider`, the listing spans all providers and stops at the same cap with only a server-side warning, filtering whatever it read, so the two paths do not carry the same completeness guarantee.",
             "schema": {
               "type": "string"
             }
@@ -43654,7 +43654,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `ModelProvider:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Set model tags",
-        "description": "Replaces the tags of each listed model. The provider must be configured; any model name is accepted, including models that are not in the pricing datasheet. Every entry must carry tags; a missing or null tags field is rejected with a 400, and an empty tags list clears a model's tags. The whole batch is validated first and written in one transaction. Requires a config store.\n\nEntries are applied in request order, and the same (provider, model) pair may appear more than once: each entry replaces that model's tags, so the last entry for a pair decides its final tags (an empty list in that last entry clears them).\n",
+        "description": "Replaces the tags of each listed model. The provider must be configured; any model name is accepted, including models that are not in the pricing datasheet. Every entry must carry tags; a missing or null tags field is rejected with a 400, and an empty tags list clears a model's tags. The whole batch is validated first and written in one transaction, so a request carries at most 1000 entries (more is a 400). Requires a config store.\n\nEntries are applied in request order, and the same (provider, model) pair may appear more than once: each entry replaces that model's tags, so the last entry for a pair decides its final tags (an empty list in that last entry clears them).\n",
         "tags": [
           "Providers"
         ],

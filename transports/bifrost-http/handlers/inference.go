@@ -1209,19 +1209,24 @@ func enrichListModelsResponse(resp *schemas.BifrostListModelsResponse, catalog *
 		return
 	}
 
-	// Tags are applied even without a catalog (nil-safe), so a model never carries
-	// anything but gateway-assigned tags.
-	for i := range resp.Data {
-		catalog.ApplyModelTags(&resp.Data[i])
-	}
-
+	// Tags are gateway-owned: whatever an upstream body carried is cleared, and the overlay is only
+	// consulted when some model has tags. Each ID is parsed once, for the tag and pricing lookups.
+	applyTags := catalog.HasModelTags()
 	if catalog == nil {
+		for i := range resp.Data {
+			resp.Data[i].Tags = nil
+		}
 		return
 	}
 
 	for i := range resp.Data {
 		modelEntry := resp.Data[i]
 		provider, modelName := schemas.ParseModelString(modelEntry.ID, "")
+		if applyTags {
+			modelEntry.Tags = catalog.ModelTagsFor(provider, modelName, modelEntry.Alias)
+		} else {
+			modelEntry.Tags = nil
+		}
 		pricingEntry := catalog.GetPricingEntryForModel(modelName, provider)
 		if pricingEntry == nil && modelEntry.Alias != nil {
 			pricingEntry = catalog.GetPricingEntryForModel(*modelEntry.Alias, provider)
