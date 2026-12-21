@@ -11,6 +11,7 @@ import {
 	PERPLEXITY_DECISION_MODEL,
 	SELF_HOSTED_DECISION_MODELS,
 } from "@/lib/types/complexityRouter";
+import type { ModelResponse } from "@/lib/store/apis/providersApi";
 import type { ModelProvider } from "@/lib/types/config";
 
 // Decision-model provider detection, shared by every surface that picks a
@@ -64,43 +65,43 @@ export function decisionProviderIconKey(provider: ModelProvider): ProviderIconTy
 	return family === "laya" || family === "nimble" || family === "clef" ? family : undefined;
 }
 
-// isDecisionProvider reports a provider that answers /v1/decisions natively:
-// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Fireworks (Rune), Azure
-// (Microsoft-Decision-1), Databricks (ai_decide, System One), vLLM and SGLang (every
-// model they load), OpenAI or a custom provider built on it (their decision models,
-// such as gpt-6-luna), Gemini or a custom provider built on it (gemini-decision-1),
-// or a custom provider built on the Typesafe base (Laya, Nimble, Clef). Other
-// providers would only emulate decisions through chat, so decision-model pickers
-// never offer them.
-export function isDecisionProvider(provider: ModelProvider): boolean {
+// DecisionModelListing is the gateway's decisions model listing grouped by
+// provider: each provider's decision models, in the order the gateway lists them.
+export type DecisionModelListing = ReadonlyMap<string, readonly string[]>;
+
+// groupDecisionModels groups a decisions model listing (GET /api/models with
+// decisions=true) by provider.
+export function groupDecisionModels(models: readonly ModelResponse[] | undefined): DecisionModelListing {
+	const listing = new Map<string, string[]>();
+	for (const model of models ?? []) {
+		const names = listing.get(model.provider);
+		if (names) names.push(model.name);
+		else listing.set(model.provider, [model.name]);
+	}
+	return listing;
+}
+
+// servesDecisionsOnEveryModel reports a provider that answers decisions for
+// whatever model it is given: Typesafe and a custom provider on its base (Laya,
+// Nimble, Clef), which serve decision models only and may list none, and vLLM
+// and SGLang, which answer decisions for every model they load.
+export function servesDecisionsOnEveryModel(provider: ModelProvider): boolean {
 	return (
 		provider.name === "typesafe" ||
-		provider.name === "openrouter" ||
-		provider.name === "cloudflare" ||
-		provider.name === "perplexity" ||
-		provider.name === "ollama" ||
-		provider.name === "fireworks" ||
-		provider.name === "azure" ||
-		provider.name === "databricks" ||
 		provider.name === "vllm" ||
 		provider.name === "sgl" ||
-		isOpenAIDecisionProvider(provider) ||
-		isGeminiDecisionProvider(provider) ||
 		provider.custom_provider_config?.base_provider_type === "typesafe"
 	);
 }
 
-// isOpenAIDecisionProvider reports OpenAI or a custom provider built on it.
-// Only the models the datasheet marks as decision models are offered on it.
-export function isOpenAIDecisionProvider(provider: ModelProvider | undefined): boolean {
-	return provider?.name === "openai" || provider?.custom_provider_config?.base_provider_type === "openai";
-}
-
-// isGeminiDecisionProvider reports Gemini or a custom provider built on it.
-// Only its Gemini Decision models are offered, as the gateway serves decisions on
-// no other Gemini model.
-export function isGeminiDecisionProvider(provider: ModelProvider | undefined): boolean {
-	return provider?.name === "gemini" || provider?.custom_provider_config?.base_provider_type === "gemini";
+// isDecisionProvider reports a provider that answers /v1/decisions natively: one
+// that serves decisions on every model (servesDecisionsOnEveryModel), or one the
+// gateway lists at least one decision model for, by the same rule it applies at
+// request time (the datasheet's decision models, Gemini Decision models on Gemini
+// and Vertex, gpt-6-luna on OpenAI, and so on). Other providers would only
+// emulate decisions through chat, so decision-model pickers never offer them.
+export function isDecisionProvider(provider: ModelProvider, listing: DecisionModelListing): boolean {
+	return servesDecisionsOnEveryModel(provider) || (listing.get(provider.name)?.length ?? 0) > 0;
 }
 
 // selfHostedModelGroups is the checkpoint list offered for a self-hosted provider
@@ -114,35 +115,31 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
 // latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
 // Azure's and Databricks' decision models, OpenAI's and Gemini's decision
-// models (a custom provider built on either starts empty, as only its listing says
-// what it serves), the Clef model a custom provider's Cloudflare URL serves, or
-// the first checkpoint of the model a self-hosted provider is named after (Laya
-// starts on english). A provider whose name says nothing starts empty, since only
-// the operator knows which model it runs.
-export function defaultDecisionModel(provider: ModelProvider | undefined): string {
+// models, the Clef model a custom provider's Cloudflare URL serves, or the first
+// checkpoint of the model a self-hosted provider is named after (Laya starts on
+// english). Any other provider starts on the first decision model the gateway
+// lists for it (listed), such as Vertex's Gemini Decision model, or on none when
+// it lists none, since only the operator knows which model it runs.
+export function defaultDecisionModel(provider: ModelProvider | undefined, listed: readonly string[] = []): string {
 	if (provider?.name === "typesafe") return DEFAULT_DECISION_MODEL;
 	if (provider?.name === "openrouter") return OPENROUTER_DECISION_MODEL;
 	if (provider?.name === "cloudflare") return CLOUDFLARE_DECISION_MODEL;
 	if (provider?.name === "perplexity") return PERPLEXITY_DECISION_MODEL;
 	if (provider?.name === "fireworks") return FIREWORKS_DECISION_MODEL;
-	if (provider?.name === "ollama") return "";
-	if (provider?.name === "vllm" || provider?.name === "sgl") return "";
 	if (provider?.name === "azure") return AZURE_DECISION_MODEL;
 	if (provider?.name === "databricks") return DATABRICKS_DECISION_MODEL;
 	if (provider?.name === "openai") return OPENAI_DECISION_MODEL;
 	if (provider?.name === "gemini") return GEMINI_DECISION_MODEL;
-	if (isOpenAIDecisionProvider(provider) || isGeminiDecisionProvider(provider)) return "";
-	return clefModelFromProvider(provider) ?? namedSelfHostedGroup(provider?.name ?? "")?.models[0] ?? "";
+	if (provider?.custom_provider_config?.base_provider_type === "typesafe") {
+		return clefModelFromProvider(provider) ?? namedSelfHostedGroup(provider.name)?.models[0] ?? "";
+	}
+	return listed[0] ?? "";
 }
 
-// listsDecisionModels reports a provider whose picker uses the decisions model
-// listing: a catalog that mixes decision models with chat models lists only the
-// models the datasheet marks as decision models, and vLLM and SGLang list every
-// model they load, since the engine answers decisions for all of them. Typesafe
-// and self-hosted decision providers serve nothing else, so any model they name
-// is one.
-export function listsDecisionModels(provider: ModelProvider | undefined, providerName: string): boolean {
-	if (provider ? isOpenAIDecisionProvider(provider) : providerName === "openai") return true;
-	if (provider ? isGeminiDecisionProvider(provider) : providerName === "gemini") return true;
-	return ["openrouter", "cloudflare", "perplexity", "ollama", "fireworks", "azure", "databricks", "vllm", "sgl"].includes(providerName);
+// listsDecisionModels reports a provider whose picker uses the gateway's decisions
+// model listing, which keeps only the models that serve decisions natively: every
+// configured provider but Typesafe and a custom provider on its base, whose
+// pickers offer Jev releases and a self-hosted model's checkpoints instead.
+export function listsDecisionModels(provider: ModelProvider | undefined): boolean {
+	return provider !== undefined && provider.name !== "typesafe" && provider.custom_provider_config?.base_provider_type !== "typesafe";
 }

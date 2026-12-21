@@ -4,11 +4,11 @@ import {
 	clefModelFromProvider,
 	decisionProviderIconKey,
 	defaultDecisionModel,
+	groupDecisionModels,
 	isDecisionProvider,
-	isGeminiDecisionProvider,
-	isOpenAIDecisionProvider,
 	listsDecisionModels,
 	selfHostedModelGroups,
+	servesDecisionsOnEveryModel,
 } from "./decisionModelProviders";
 
 const CLEF_URL = "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef";
@@ -73,55 +73,56 @@ describe("decision model provider helpers", () => {
 	const clef = custom("cloudflare clev", "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef");
 	const clefFlash = custom("clef-flash", "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-flash/");
 
-	test("offers only providers that answer decisions natively", () => {
-		for (const candidate of [
-			typesafe,
-			openrouter,
-			openai,
-			gemini,
-			cloudflare,
-			perplexity,
-			ollama,
-			fireworks,
-			azure,
-			databricks,
-			vllm,
-			sgl,
-			laya,
-			clef,
-		])
-			expect(isDecisionProvider(candidate)).toBe(true);
-		expect(isDecisionProvider(provider({ name: "anthropic" } as Partial<ModelProvider>))).toBe(false);
-		expect(
-			isDecisionProvider(
-				provider({ name: "my-anthropic", custom_provider_config: { base_provider_type: "anthropic" } } as Partial<ModelProvider>),
-			),
-		).toBe(false);
+	const vertex = provider({ name: "vertex" } as Partial<ModelProvider>);
+	const anthropic = provider({ name: "anthropic" } as Partial<ModelProvider>);
+	const customOpenAI = (name: string) =>
+		provider({ name, custom_provider_config: { base_provider_type: "openai" } } as Partial<ModelProvider>);
+	const customGemini = (name: string) =>
+		provider({ name, custom_provider_config: { base_provider_type: "gemini" } } as Partial<ModelProvider>);
+	// What GET /api/models?decisions=true lists for a gateway with these providers configured.
+	const listing = groupDecisionModels([
+		{ name: "~typesafe/jev-latest", provider: "openrouter" },
+		{ name: "gpt-6-luna", provider: "openai" },
+		{ name: "gemini-decision-1", provider: "gemini" },
+		{ name: "gemini-decision-2", provider: "gemini" },
+		{ name: "gemini-decision-2", provider: "vertex" },
+		{ name: "@cf/cloudflare/clef-flash", provider: "cloudflare" },
+		{ name: "pplx-decider-latest", provider: "perplexity" },
+		{ name: "nimble", provider: "ollama" },
+		{ name: "accounts/fireworks/models/rune", provider: "fireworks" },
+		{ name: "Microsoft-Decision-1", provider: "azure" },
+		{ name: "ai_decide", provider: "databricks" },
+		{ name: "my-decider", provider: "my-openai" },
+		{ name: "gemini-decision-2", provider: "my-gemini" },
+	]);
+
+	test("groups the decisions listing by provider, in the gateway's order", () => {
+		expect(listing.get("gemini")).toEqual(["gemini-decision-1", "gemini-decision-2"]);
+		expect(listing.get("vertex")).toEqual(["gemini-decision-2"]);
+		expect(listing.get("anthropic")).toBeUndefined();
+		expect(groupDecisionModels(undefined).size).toBe(0);
 	});
 
-	test("treats a custom OpenAI-based provider like OpenAI", () => {
-		const customOpenAI = (name: string) =>
-			provider({ name, custom_provider_config: { base_provider_type: "openai" } } as Partial<ModelProvider>);
-		expect(isDecisionProvider(customOpenAI("my-openai"))).toBe(true);
-		expect(isOpenAIDecisionProvider(customOpenAI("my-openai"))).toBe(true);
-		expect(isOpenAIDecisionProvider(openai)).toBe(true);
-		expect(isOpenAIDecisionProvider(typesafe)).toBe(false);
-		// Only its listing says which decision models it serves, whatever it is named.
-		expect(defaultDecisionModel(customOpenAI("my-openai"))).toBe("");
-		expect(defaultDecisionModel(customOpenAI("laya-gateway"))).toBe("");
+	test("offers every provider the gateway lists a decision model for", () => {
+		for (const candidate of [openrouter, openai, gemini, vertex, cloudflare, perplexity, ollama, fireworks, azure, databricks])
+			expect(isDecisionProvider(candidate, listing)).toBe(true);
+		expect(isDecisionProvider(customOpenAI("my-openai"), listing)).toBe(true);
+		expect(isDecisionProvider(customGemini("my-gemini"), listing)).toBe(true);
+		// A provider the gateway lists no decision model for would only emulate decisions through chat.
+		expect(isDecisionProvider(anthropic, listing)).toBe(false);
+		expect(isDecisionProvider(customOpenAI("other-openai"), listing)).toBe(false);
+		// Any provider the listing names is offered, with no name of its own to add here.
+		expect(isDecisionProvider(anthropic, groupDecisionModels([{ name: "claude-decider", provider: "anthropic" }]))).toBe(true);
+		// Before the listing arrives only the providers serving every model are offered.
+		expect(isDecisionProvider(vertex, new Map())).toBe(false);
 	});
 
-	test("treats a custom Gemini-based provider like Gemini", () => {
-		const customGemini = (name: string) =>
-			provider({ name, custom_provider_config: { base_provider_type: "gemini" } } as Partial<ModelProvider>);
-		expect(isDecisionProvider(customGemini("my-gemini"))).toBe(true);
-		expect(isGeminiDecisionProvider(customGemini("my-gemini"))).toBe(true);
-		expect(isGeminiDecisionProvider(gemini)).toBe(true);
-		expect(isGeminiDecisionProvider(openai)).toBe(false);
-		expect(listsDecisionModels(customGemini("my-gemini"), "my-gemini")).toBe(true);
-		// Only its listing says which decision models it serves, whatever it is named.
-		expect(defaultDecisionModel(customGemini("my-gemini"))).toBe("");
-		expect(defaultDecisionModel(customGemini("laya-gateway"))).toBe("");
+	test("offers the providers that serve decisions on every model whatever they list", () => {
+		for (const candidate of [typesafe, vllm, sgl, laya, clef]) {
+			expect(servesDecisionsOnEveryModel(candidate)).toBe(true);
+			expect(isDecisionProvider(candidate, new Map())).toBe(true);
+		}
+		for (const candidate of [openai, vertex, ollama, customOpenAI("my-openai")]) expect(servesDecisionsOnEveryModel(candidate)).toBe(false);
 	});
 
 	test("reads the Clef model from the provider's Cloudflare URL", () => {
@@ -148,9 +149,10 @@ describe("decision model provider helpers", () => {
 		expect(defaultDecisionModel(fireworks)).toBe("accounts/fireworks/models/rune");
 		// Only Ollama's listing says which System One models are pulled locally.
 		expect(defaultDecisionModel(ollama)).toBe("");
+		expect(defaultDecisionModel(ollama, listing.get("ollama"))).toBe("nimble");
 		// Only a vLLM or SGLang server's listing says what it loaded.
 		expect(defaultDecisionModel(vllm)).toBe("");
-		expect(defaultDecisionModel(sgl)).toBe("");
+		expect(defaultDecisionModel(sgl, ["qwen3-8b"])).toBe("qwen3-8b");
 		// The model name a key alias maps to the user's deployment.
 		expect(defaultDecisionModel(azure)).toBe("Microsoft-Decision-1");
 		// The ai_decide AI Function; the picker also lists the System One models.
@@ -161,18 +163,23 @@ describe("decision model provider helpers", () => {
 		expect(defaultDecisionModel(custom("ollama-clef"))).toBe("clef-flash");
 	});
 
-	test("lists only decision models for providers whose catalog mixes in chat models", () => {
-		for (const candidate of [openai, gemini, openrouter, cloudflare, perplexity, ollama, fireworks, azure, databricks, vllm, sgl])
-			expect(listsDecisionModels(candidate, candidate.name)).toBe(true);
-		expect(
-			listsDecisionModels(
-				provider({ name: "my-openai", custom_provider_config: { base_provider_type: "openai" } } as Partial<ModelProvider>),
-				"my-openai",
-			),
-		).toBe(true);
-		expect(listsDecisionModels(undefined, "openai")).toBe(true);
-		expect(listsDecisionModels(undefined, "gemini")).toBe(true);
-		for (const candidate of [typesafe, laya, clef]) expect(listsDecisionModels(candidate, candidate.name)).toBe(false);
+	test("starts any other provider on the first decision model the gateway lists for it", () => {
+		expect(defaultDecisionModel(vertex, listing.get("vertex"))).toBe("gemini-decision-2");
+		expect(defaultDecisionModel(customOpenAI("my-openai"), listing.get("my-openai"))).toBe("my-decider");
+		expect(defaultDecisionModel(customGemini("my-gemini"), listing.get("my-gemini"))).toBe("gemini-decision-2");
+		// A provider's own default stands, listed first or not.
+		expect(defaultDecisionModel(gemini, ["gemini-decision-2"])).toBe("gemini-decision-1");
+		// Nothing listed, nothing to start on, whatever the provider is named.
+		expect(defaultDecisionModel(vertex)).toBe("");
+		expect(defaultDecisionModel(customOpenAI("laya-gateway"))).toBe("");
+	});
+
+	test("lists the gateway's decision models for every provider outside the Typesafe family", () => {
+		for (const candidate of [openai, gemini, vertex, openrouter, cloudflare, perplexity, ollama, fireworks, azure, databricks, vllm, sgl])
+			expect(listsDecisionModels(candidate)).toBe(true);
+		expect(listsDecisionModels(customOpenAI("my-openai"))).toBe(true);
+		expect(listsDecisionModels(customGemini("my-gemini"))).toBe(true);
+		for (const candidate of [typesafe, laya, clef, undefined]) expect(listsDecisionModels(candidate)).toBe(false);
 	});
 
 	test("starts a self-hosted provider whose name says nothing on none", () => {
