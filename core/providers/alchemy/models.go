@@ -85,28 +85,9 @@ func (provider *AlchemyProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 	if bifrostErr != nil {
 		return nil, providerUtils.SetErrorLatency(bifrostErr, latency)
 	}
-	var listed struct {
-		Data []alchemyModelLimits `json:"data"`
-	}
-	if err := sonic.Unmarshal(body, &listed); err != nil {
-		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), latency)
-	}
-	limitsByID := make(map[string]alchemyModelLimits, len(listed.Data))
-	for _, limits := range listed.Data {
-		limitsByID[strings.ToLower(limits.ID)] = limits
-	}
-
 	response := openaiResponse.ToBifrostListModelsResponse(provider.GetProviderKey(), key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
-	prefix := string(provider.GetProviderKey()) + "/"
-	for i := range response.Data {
-		// An aliased entry is named after the alias; its Alias holds the upstream model ID.
-		upstreamID := strings.TrimPrefix(response.Data[i].ID, prefix)
-		if response.Data[i].Alias != nil {
-			upstreamID = *response.Data[i].Alias
-		}
-		if limits, ok := limitsByID[strings.ToLower(upstreamID)]; ok {
-			limits.apply(&response.Data[i])
-		}
+	if err := applyListedModelLimits(body, provider.GetProviderKey(), response.Data); err != nil {
+		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), latency)
 	}
 
 	response.ExtraFields.Latency = latency.Milliseconds()
@@ -118,6 +99,33 @@ func (provider *AlchemyProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 		response.ExtraFields.RawResponse = rawResponse
 	}
 	return response, nil
+}
+
+// applyListedModelLimits copies max_context and max_output from a /v1/models body onto the
+// converted models. An aliased entry is named after the alias, and its Alias holds the
+// upstream model ID the limits are listed under.
+func applyListedModelLimits(body []byte, providerKey schemas.ModelProvider, models []schemas.Model) error {
+	var listed struct {
+		Data []alchemyModelLimits `json:"data"`
+	}
+	if err := sonic.Unmarshal(body, &listed); err != nil {
+		return err
+	}
+	limitsByID := make(map[string]alchemyModelLimits, len(listed.Data))
+	for _, limits := range listed.Data {
+		limitsByID[strings.ToLower(limits.ID)] = limits
+	}
+	prefix := string(providerKey) + "/"
+	for i := range models {
+		upstreamID := strings.TrimPrefix(models[i].ID, prefix)
+		if models[i].Alias != nil {
+			upstreamID = *models[i].Alias
+		}
+		if limits, ok := limitsByID[strings.ToLower(upstreamID)]; ok {
+			limits.apply(&models[i])
+		}
+	}
+	return nil
 }
 
 // retrieveModel reads one model from GET /v1/models/{model} and adds Alchemy's

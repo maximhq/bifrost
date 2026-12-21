@@ -219,6 +219,12 @@ func validateResponsesRequest(request *schemas.BifrostResponsesRequest) *schemas
 			if v, ok := request.Params.ExtraParams["conversation"]; ok && v != nil && v != "" {
 				return providerUtils.NewBifrostBadRequestError("alchemy /v1/responses is stateless and does not support conversation")
 			}
+			// Extra params pass through to Alchemy unchanged, so tools set there get the same check.
+			if v, ok := request.Params.ExtraParams["tools"]; ok && v != nil {
+				if bifrostErr := validateExtraParamTools(v); bifrostErr != nil {
+					return bifrostErr
+				}
+			}
 		}
 		for _, tool := range request.Params.Tools {
 			if tool.Type != schemas.ResponsesToolTypeFunction {
@@ -238,6 +244,28 @@ func validateResponsesRequest(request *schemas.BifrostResponsesRequest) *schemas
 			if tool.Type != schemas.ResponsesToolTypeFunction {
 				return providerUtils.NewBifrostBadRequestError(fmt.Sprintf("alchemy /v1/responses supports only function tools, not %q", tool.Type))
 			}
+		}
+	}
+	return nil
+}
+
+// validateExtraParamTools applies the function-tools-only rule to a tools value passed in
+// extra params, which can be any JSON-shaped Go value. A value that is not an array of
+// tool objects is rejected too, since Alchemy would refuse it anyway.
+func validateExtraParamTools(value any) *schemas.BifrostError {
+	data, err := schemas.Marshal(value)
+	var tools []struct {
+		Type string `json:"type"`
+	}
+	if err == nil {
+		err = schemas.Unmarshal(data, &tools)
+	}
+	if err != nil {
+		return providerUtils.NewBifrostBadRequestError("alchemy /v1/responses: tools in extra params must be an array of function tools")
+	}
+	for _, tool := range tools {
+		if tool.Type != string(schemas.ResponsesToolTypeFunction) {
+			return providerUtils.NewBifrostBadRequestError(fmt.Sprintf("alchemy /v1/responses supports only function tools, not %q", tool.Type))
 		}
 	}
 	return nil

@@ -540,10 +540,14 @@ func TestAlchemyResponsesStatelessAndValidations(t *testing.T) {
 			t.Fatalf("expected responses output, got %+v", resp)
 		}
 
+		// Function tools passed in extra params pass validation and reach Alchemy.
 		streamReq := &schemas.BifrostResponsesRequest{
 			Provider: schemas.Alchemy,
 			Model:    "zai-org/GLM-5.3",
 			Input:    []schemas.ResponsesMessage{llmtests.CreateBasicResponsesMessage("hi")},
+			Params: &schemas.ResponsesParameters{ExtraParams: map[string]any{
+				"tools": []any{map[string]any{"type": "function", "name": "get_time", "parameters": map[string]any{"type": "object"}}},
+			}},
 		}
 		stream, sErr := provider.ResponsesStream(testContext(t), passThroughPostHook, nil, testKey(), streamReq)
 		if sErr != nil {
@@ -567,6 +571,9 @@ func TestAlchemyResponsesStatelessAndValidations(t *testing.T) {
 			if !exists || storeVal != false {
 				t.Errorf("req[%d] store = %v (exists=%v), want false", i, storeVal, exists)
 			}
+		}
+		if tools, ok := reqs[1].bodyJSON["tools"].([]any); !ok || len(tools) != 1 {
+			t.Errorf("stream request tools = %v, want the extra-params function tool", reqs[1].bodyJSON["tools"])
 		}
 	})
 
@@ -599,6 +606,28 @@ func TestAlchemyResponsesStatelessAndValidations(t *testing.T) {
 					Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
 				},
 				wantErr: "only function tools",
+			},
+			{
+				name: "hosted tool in extra params",
+				params: &schemas.ResponsesParameters{ExtraParams: map[string]any{
+					"tools": []any{
+						map[string]any{"type": "function", "name": "get_weather"},
+						map[string]any{"type": "web_search"},
+					},
+				}},
+				wantErr: "only function tools",
+			},
+			{
+				name: "typed hosted tool in extra params",
+				params: &schemas.ResponsesParameters{ExtraParams: map[string]any{
+					"tools": []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+				}},
+				wantErr: "only function tools",
+			},
+			{
+				name:    "extra params tools that are not an array",
+				params:  &schemas.ResponsesParameters{ExtraParams: map[string]any{"tools": "web_search"}},
+				wantErr: "must be an array of function tools",
 			},
 		}
 
