@@ -73,17 +73,10 @@ func (provider *AlchemyProvider) GetProviderKey() schemas.ModelProvider {
 
 // ListModels performs a list models request to Alchemy's GET /v1/models endpoint.
 func (provider *AlchemyProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return openai.HandleOpenAIListModelsRequest(
-		ctx,
-		provider.client,
-		request,
-		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/models"),
-		keys,
-		provider.networkConfig.ExtraHeaders,
-		provider.GetProviderKey(),
-		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
-		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-	)
+	if len(keys) == 0 {
+		return provider.listModelsByKey(ctx, schemas.Key{}, request)
+	}
+	return providerUtils.HandleMultipleListModelsRequests(ctx, keys, request, provider.listModelsByKey)
 }
 
 // ModelRetrieve retrieves a single model's metadata from Alchemy's GET /v1/models/{model} endpoint.
@@ -98,16 +91,7 @@ func (provider *AlchemyProvider) ModelRetrieve(ctx *schemas.BifrostContext, key 
 		return nil, idErr
 	}
 
-	return openai.HandleOpenAIModelRetrieveRequest(
-		ctx,
-		provider.client,
-		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/models/"+escapedModel),
-		key,
-		provider.networkConfig.ExtraHeaders,
-		provider.GetProviderKey(),
-		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
-		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-	)
+	return provider.retrieveModel(ctx, key, provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/models/"+escapedModel))
 }
 
 // validateTextCompletionRequest rejects prompt arrays before calling Alchemy's /v1/completions,

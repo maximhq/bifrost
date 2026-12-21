@@ -216,6 +216,72 @@ func TestAlchemyDefaultBaseURL(t *testing.T) {
 	}
 }
 
+// The limits are read from Alchemy's own model fields, so an aliased entry (named after the
+// alias) still gets them, context_window from the OpenAI shape keeps precedence, and a model
+// without the fields gets none.
+func TestAlchemyListModelsLimitsFollowAliasesAndPrecedence(t *testing.T) {
+	provider, _ := newMockAlchemy(t, map[string]http.HandlerFunc{
+		"GET /v1/models": jsonResponse(`{"object":"list","data":[` +
+			`{"id":"zai-org/GLM-5.3","object":"model","owned_by":"alchemy","max_context":262144,"max_output":32768},` +
+			`{"id":"moonshotai/Kimi-K3.1-Pro","object":"model","owned_by":"alchemy","context_window":131072,"max_context":262144,"max_output":65536},` +
+			`{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","object":"model","owned_by":"alchemy"}]}`),
+	})
+	key := testKey()
+	key.Aliases = schemas.KeyAliases{"glm": {ModelID: "zai-org/GLM-5.3"}}
+
+	resp, err := provider.ListModels(testContext(t), []schemas.Key{key}, &schemas.BifrostListModelsRequest{Provider: schemas.Alchemy})
+	if err != nil {
+		t.Fatalf("ListModels: %v", llmtests.GetErrorMessage(err))
+	}
+	byID := map[string]schemas.Model{}
+	for _, model := range resp.Data {
+		byID[model.ID] = model
+	}
+	intOf := func(p *int) any {
+		if p == nil {
+			return nil
+		}
+		return *p
+	}
+	for id, want := range map[string][2]any{
+		"alchemy/glm":                                  {262144, 32768},
+		"alchemy/moonshotai/Kimi-K3.1-Pro":             {131072, 65536},
+		"alchemy/deepseek-ai/DeepSeek-V4.1-Flash-1017": {nil, nil},
+	} {
+		model, ok := byID[id]
+		if !ok {
+			t.Errorf("%s missing from %+v", id, resp.Data)
+			continue
+		}
+		if got := intOf(model.ContextLength); got != want[0] {
+			t.Errorf("%s ContextLength = %v, want %v", id, got, want[0])
+		}
+		if got := intOf(model.MaxOutputTokens); got != want[1] {
+			t.Errorf("%s MaxOutputTokens = %v, want %v", id, got, want[1])
+		}
+	}
+}
+
+func TestAlchemyListModelsUpstreamError(t *testing.T) {
+	provider, _ := newMockAlchemy(t, map[string]http.HandlerFunc{
+		"GET /v1/models": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid api key","type":"invalid_request_error"}}`))
+		},
+	})
+	_, err := provider.ListModels(testContext(t), []schemas.Key{testKey()}, &schemas.BifrostListModelsRequest{Provider: schemas.Alchemy})
+	if err == nil {
+		t.Fatal("expected an error for a 401 from /v1/models")
+	}
+	if err.StatusCode == nil || *err.StatusCode != http.StatusUnauthorized {
+		t.Errorf("StatusCode = %v, want 401", err.StatusCode)
+	}
+	if msg := llmtests.GetErrorMessage(err); !strings.Contains(msg, "invalid api key") {
+		t.Errorf("error message = %q, want the upstream message", msg)
+	}
+}
+
 func TestAlchemyListModelsAndRetrieveWithSlash(t *testing.T) {
 	provider, captured := newMockAlchemy(t, map[string]http.HandlerFunc{
 		"GET /v1/models":                 jsonResponse(`{"object":"list","data":[{"id":"zai-org/GLM-5.3","object":"model","created":0,"owned_by":"alchemy","max_context":262144,"max_output":32768,"availability":"available"}]}`),
