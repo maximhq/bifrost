@@ -763,9 +763,14 @@ func (bc *BifrostContext) GetAccumulatedResponse() *BifrostResponse {
 // per-token pricing, context length, max input/output tokens, architecture and
 // deprecation status.
 //
-// Returns nil when the model is unknown to the catalog, and also when no
+// Returns nil when the model is unknown to the catalog (it has no pricing or
+// capability entry and no operator-assigned tags), and also when no
 // catalog is wired into this Bifrost instance (e.g. core used directly as a Go
 // SDK without the framework). Callers must nil-check.
+//
+// A model that has operator-assigned tags but no datasheet row comes back
+// non-nil with only ID and Tags set: Pricing and the limits are nil. Treat a
+// nil Pricing, not a nil result, as "not a priced model".
 //
 // The returned *Model is freshly built and owned by the caller. Mutating it
 // does not affect the catalog or any other caller.

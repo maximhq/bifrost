@@ -12,7 +12,9 @@ package schemas
 // Implemented by *modelcatalog.ModelCatalog.
 type ModelInfoProvider interface {
 	// GetModelInfo returns pricing and capability metadata for a
-	// (provider, model) pair, or nil when the catalog has no entry.
+	// (provider, model) pair, or nil when the catalog has no entry. A model
+	// with operator-assigned tags but no datasheet row comes back non-nil
+	// with only ID and Tags set (nil Pricing and limits).
 	GetModelInfo(provider ModelProvider, model string) *Model
 
 	// CalculateRequestCost returns the dollar cost of a completed response,
