@@ -65,8 +65,11 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 
 	requestTimeout := time.Second * time.Duration(config.NetworkConfig.DefaultRequestTimeoutInSeconds)
 	client := &fasthttp.Client{
-		ReadTimeout:         requestTimeout,
-		WriteTimeout:        requestTimeout,
+		ReadTimeout:  requestTimeout,
+		WriteTimeout: requestTimeout,
+		// OpenAI-compatible gateways may return large Cloudflare and routing
+		// headers. Keep enough room to parse them before the response body starts.
+		ReadBufferSize:      32 * 1024,
 		MaxConnsPerHost:     config.NetworkConfig.MaxConnsPerHost,
 		MaxIdleConnDuration: time.Second * time.Duration(config.NetworkConfig.KeepAliveTimeoutInSeconds),
 		MaxConnWaitTimeout:  requestTimeout,
