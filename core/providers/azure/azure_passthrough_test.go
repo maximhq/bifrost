@@ -195,6 +195,21 @@ func TestBuildPassthroughURL_AliasAPIVersionOverride(t *testing.T) {
 	})
 }
 
+func TestBuildPassthroughURLUsesNetworkBaseURLAsEndpointFallback(t *testing.T) {
+	provider := &AzureProvider{
+		networkConfig: schemas.NetworkConfig{BaseURL: "https://provider.openai.azure.com/"},
+	}
+
+	got, err := provider.buildPassthroughURL(nil, schemas.Key{}, "/openai/v1/responses", "")
+	if err != nil {
+		t.Fatalf("buildPassthroughURL: %v", err)
+	}
+	want := "https://provider.openai.azure.com/openai/v1/responses"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 // TestResolveAPIVersion_NoAlias verifies the helper returns the route default
 // when no resolved alias is in ctx (covers the legacy code path).
 func TestResolveAPIVersion_NoAlias(t *testing.T) {
@@ -213,6 +228,7 @@ func TestResolveAPIVersion_NoAlias(t *testing.T) {
 func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 	keyEndpoint := "https://primary.openai.azure.com"
 	aliasEndpoint := "https://anthropic-resource.openai.azure.com"
+	baseEndpoint := "https://provider.openai.azure.com"
 	key := schemas.Key{
 		AzureKeyConfig: &schemas.AzureKeyConfig{
 			Endpoint: *schemas.NewSecretVar(keyEndpoint),
@@ -220,11 +236,11 @@ func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 	}
 
 	// No alias: falls back to key-level endpoint.
-	if got := resolveAzureEndpoint(nil, key); got != keyEndpoint {
+	if got := resolveAzureEndpoint(nil, key, baseEndpoint); got != keyEndpoint {
 		t.Errorf("nil ctx: got %q, want key-level %q", got, keyEndpoint)
 	}
 	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
-	if got := resolveAzureEndpoint(ctx, key); got != keyEndpoint {
+	if got := resolveAzureEndpoint(ctx, key, baseEndpoint); got != keyEndpoint {
 		t.Errorf("empty ctx: got %q, want key-level %q", got, keyEndpoint)
 	}
 
@@ -239,7 +255,7 @@ func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 			},
 		},
 	})
-	if got := resolveAzureEndpoint(ctx, key); got != aliasEndpoint {
+	if got := resolveAzureEndpoint(ctx, key, baseEndpoint); got != aliasEndpoint {
 		t.Errorf("alias override: got %q, want %q", got, aliasEndpoint)
 	}
 
@@ -256,7 +272,7 @@ func TestResolveAzureEndpoint_AliasOverride(t *testing.T) {
 			},
 		},
 	})
-	if got := resolveAzureEndpoint(ctx2, key); got != keyEndpoint {
+	if got := resolveAzureEndpoint(ctx2, key, baseEndpoint); got != keyEndpoint {
 		t.Errorf("empty alias endpoint should fall through: got %q, want %q", got, keyEndpoint)
 	}
 }
@@ -282,6 +298,7 @@ func TestResolveAnthropicVersion_AliasOverride(t *testing.T) {
 		t.Errorf("got %q, want %q", got, override)
 	}
 }
+
 // TestPassthroughStreamUsageFollowsAPIVersion pins that Azure's streamed passthrough asks for a
 // usage frame (stream_options.include_usage) only when the api-version the request is sent with
 // accepts stream_options. Azure added stream_options in 2024-09-01-preview and 2024-10-21; older

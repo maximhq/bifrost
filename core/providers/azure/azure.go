@@ -223,7 +223,7 @@ func (provider *AzureProvider) GetProviderKey() schemas.ModelProvider {
 // listModelsByKey performs a list models request for a single key.
 // Returns the response and latency, or an error if the request fails.
 func (provider *AzureProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -342,7 +342,7 @@ func (provider *AzureProvider) ListModels(ctx *schemas.BifrostContext, keys []sc
 // It formats the request, sends it to Azure, and processes the response.
 // Returns a BifrostResponse containing the completion results or an error if the request fails.
 func (provider *AzureProvider) TextCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostTextCompletionRequest) (*schemas.BifrostTextCompletionResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -370,7 +370,7 @@ func (provider *AzureProvider) TextCompletion(ctx *schemas.BifrostContext, key s
 // It formats the request, sends it to Azure, and processes the response.
 // Returns a channel of BifrostStreamChunk objects or an error if the request fails.
 func (provider *AzureProvider) TextCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostTextCompletionRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -406,7 +406,7 @@ func (provider *AzureProvider) TextCompletionStream(ctx *schemas.BifrostContext,
 // It formats the request, sends it to Azure, and processes the response.
 // Returns a BifrostResponse containing the completion results or an error if the request fails.
 func (provider *AzureProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -465,7 +465,7 @@ func (provider *AzureProvider) ChatCompletion(ctx *schemas.BifrostContext, key s
 // Uses Azure-specific URL construction with deployments and supports both api-key and Bearer token authentication.
 // Returns a channel containing BifrostResponse objects representing the stream or an error if the request fails.
 func (provider *AzureProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -544,7 +544,7 @@ func (provider *AzureProvider) ChatCompletionStream(ctx *schemas.BifrostContext,
 // It formats the request, sends it to Azure, and processes the response.
 // Returns a BifrostResponse containing the completion results or an error if the request fails.
 func (provider *AzureProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -619,7 +619,7 @@ func (provider *AzureProvider) Responses(ctx *schemas.BifrostContext, key schema
 
 // ResponsesStream performs a streaming responses request to Azure's API.
 func (provider *AzureProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -710,7 +710,7 @@ func (provider *AzureProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 // The input can be either a single string or a slice of strings for batch embedding.
 // Returns a BifrostResponse containing the embedding(s) and any error that occurred.
 func (provider *AzureProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -740,7 +740,7 @@ func (provider *AzureProvider) Speech(ctx *schemas.BifrostContext, key schemas.K
 		return provider.speechSynthesis(ctx, key, request)
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -795,7 +795,7 @@ const azureOpenAIDecisionPath = "/openai/v1/decisions"
 // deployment name, sent as is, and a deployment that does not serve decisions is
 // rejected by Azure with its own error.
 func (provider *AzureProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -857,7 +857,7 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 		return provider.speechSynthesisStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1172,7 +1172,7 @@ func (provider *AzureProvider) Transcription(ctx *schemas.BifrostContext, key sc
 		return provider.speechTranscription(ctx, key, request)
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1271,7 +1271,7 @@ func (provider *AzureProvider) TranscriptionStream(ctx *schemas.BifrostContext, 
 func (provider *AzureProvider) ImageGeneration(ctx *schemas.BifrostContext, key schemas.Key,
 	request *schemas.BifrostImageGenerationRequest,
 ) (*schemas.BifrostImageGenerationResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1311,7 +1311,7 @@ func (provider *AzureProvider) ImageGenerationStream(
 	key schemas.Key,
 	request *schemas.BifrostImageGenerationRequest,
 ) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1346,7 +1346,7 @@ func (provider *AzureProvider) ImageGenerationStream(
 
 // ImageEdit performs an image edit request to Azure's API.
 func (provider *AzureProvider) ImageEdit(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostImageEditRequest) (*schemas.BifrostImageGenerationResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1379,7 +1379,7 @@ func (provider *AzureProvider) ImageEdit(ctx *schemas.BifrostContext, key schema
 
 // ImageEditStream performs a streaming image edit request to Azure's API.
 func (provider *AzureProvider) ImageEditStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostImageEditRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1420,7 +1420,7 @@ func (provider *AzureProvider) ImageVariation(ctx *schemas.BifrostContext, key s
 // VideoGeneration creates a video using Azure's OpenAI-compatible Sora API.
 // This delegates to the OpenAI handler with Azure-specific URL and authentication.
 func (provider *AzureProvider) VideoGeneration(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostVideoGenerationRequest) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1465,7 +1465,7 @@ func (provider *AzureProvider) VideoRetrieve(ctx *schemas.BifrostContext, key sc
 		return nil, idErr
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1504,7 +1504,7 @@ func (provider *AzureProvider) VideoDownload(ctx *schemas.BifrostContext, key sc
 		return nil, idErr
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1583,7 +1583,7 @@ func (provider *AzureProvider) VideoDelete(ctx *schemas.BifrostContext, key sche
 		return nil, idErr
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1618,7 +1618,7 @@ func (provider *AzureProvider) VideoDelete(ctx *schemas.BifrostContext, key sche
 
 // VideoList lists videos from Azure's OpenAI-compatible API.
 func (provider *AzureProvider) VideoList(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostVideoListRequest) (*schemas.BifrostVideoListResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1667,7 +1667,7 @@ func (provider *AzureProvider) UploadsFileSource() {}
 
 // FileUpload uploads a file to Azure OpenAI.
 func (provider *AzureProvider) FileUpload(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostFileUploadRequest) (*schemas.BifrostFileUploadResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1771,7 +1771,7 @@ func (provider *AzureProvider) FileList(ctx *schemas.BifrostContext, keys []sche
 		}, nil
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1884,7 +1884,7 @@ func (provider *AzureProvider) FileRetrieve(ctx *schemas.BifrostContext, keys []
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		endpoint := resolveAzureEndpoint(ctx, key)
+		endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 		if endpoint == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
@@ -1977,7 +1977,7 @@ func (provider *AzureProvider) FileDelete(ctx *schemas.BifrostContext, keys []sc
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		endpoint := resolveAzureEndpoint(ctx, key)
+		endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 		if endpoint == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
@@ -2099,7 +2099,7 @@ func (provider *AzureProvider) FileContent(ctx *schemas.BifrostContext, keys []s
 	var lastErr *schemas.BifrostError
 
 	for _, key := range keys {
-		endpoint := resolveAzureEndpoint(ctx, key)
+		endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 		if endpoint == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
@@ -2194,7 +2194,7 @@ func (provider *AzureProvider) FileContent(ctx *schemas.BifrostContext, keys []s
 // BatchCreate creates a new batch job on Azure OpenAI.
 // Azure Batch API uses the same format as OpenAI but with Azure-specific URL patterns.
 func (provider *AzureProvider) BatchCreate(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostBatchCreateRequest) (*schemas.BifrostBatchCreateResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -2332,7 +2332,7 @@ func (provider *AzureProvider) BatchList(ctx *schemas.BifrostContext, keys []sch
 		}, nil
 	}
 
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -2435,7 +2435,7 @@ func (provider *AzureProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys [
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		endpoint := resolveAzureEndpoint(ctx, key)
+		endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 		if endpoint == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
@@ -2529,7 +2529,7 @@ func (provider *AzureProvider) BatchCancel(ctx *schemas.BifrostContext, keys []s
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		endpoint := resolveAzureEndpoint(ctx, key)
+		endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 		if endpoint == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
@@ -2827,7 +2827,7 @@ func (provider *AzureProvider) CountTokens(ctx *schemas.BifrostContext, key sche
 	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
 	}
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -2864,7 +2864,7 @@ func (provider *AzureProvider) ModelRetrieve(ctx *schemas.BifrostContext, key sc
 
 // Compaction compacts a conversation context window using Azure OpenAI's /openai/v1/responses/compact endpoint.
 func (provider *AzureProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -2895,7 +2895,7 @@ func (provider *AzureProvider) Compaction(ctx *schemas.BifrostContext, key schem
 // Container endpoints are not per-deployment, so they use the openai/v1 prefix directly.
 // ctx carries the resolved alias so per-alias Endpoint overrides are honored.
 func (provider *AzureProvider) buildContainerURL(ctx *schemas.BifrostContext, key schemas.Key, path string) string {
-	endpoint := strings.TrimRight(resolveAzureEndpoint(ctx, key), "/")
+	endpoint := strings.TrimRight(resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL), "/")
 	return fmt.Sprintf("%s/openai/v1%s", endpoint, path)
 }
 
@@ -2907,7 +2907,7 @@ func (provider *AzureProvider) ContainerCreate(ctx *schemas.BifrostContext, key 
 	if request.Name == "" {
 		return nil, providerUtils.NewBifrostOperationError("invalid request: name is required", nil)
 	}
-	if resolveAzureEndpoint(ctx, key) == "" {
+	if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
 
@@ -3032,7 +3032,7 @@ func (provider *AzureProvider) ContainerRetrieve(ctx *schemas.BifrostContext, ke
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		if resolveAzureEndpoint(ctx, key) == "" {
+		if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
 		}
@@ -3142,7 +3142,7 @@ func (provider *AzureProvider) ContainerDelete(ctx *schemas.BifrostContext, keys
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		if resolveAzureEndpoint(ctx, key) == "" {
+		if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
 		}
@@ -3238,7 +3238,7 @@ func (provider *AzureProvider) ContainerFileCreate(ctx *schemas.BifrostContext, 
 	if len(request.File) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("invalid request: file is required", nil)
 	}
-	if resolveAzureEndpoint(ctx, key) == "" {
+	if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
 
@@ -3348,7 +3348,7 @@ func (provider *AzureProvider) ContainerFileList(ctx *schemas.BifrostContext, ke
 	}
 
 	fetchPage := func(key schemas.Key, nativeCursor string) (*schemas.BifrostContainerFileListResponse, *schemas.BifrostError) {
-		if resolveAzureEndpoint(ctx, key) == "" {
+		if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 			return nil, providerUtils.NewConfigurationError("endpoint not set")
 		}
 
@@ -3484,7 +3484,7 @@ func (provider *AzureProvider) ContainerFileRetrieve(ctx *schemas.BifrostContext
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		if resolveAzureEndpoint(ctx, key) == "" {
+		if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
 		}
@@ -3597,7 +3597,7 @@ func (provider *AzureProvider) ContainerFileContent(ctx *schemas.BifrostContext,
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		if resolveAzureEndpoint(ctx, key) == "" {
+		if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
 		}
@@ -3695,7 +3695,7 @@ func (provider *AzureProvider) ContainerFileDelete(ctx *schemas.BifrostContext, 
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
-		if resolveAzureEndpoint(ctx, key) == "" {
+		if resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL) == "" {
 			lastErr = providerUtils.NewConfigurationError("endpoint not set")
 			continue
 		}
@@ -4002,7 +4002,7 @@ func azureSupportsStreamOptions(apiVersion string) bool {
 // ctx carries the resolved alias used to pick a per-alias api-version override
 // when the caller did not supply one in rawQuery.
 func (provider *AzureProvider) buildPassthroughURL(ctx *schemas.BifrostContext, key schemas.Key, path, rawQuery string) (string, error) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return "", fmt.Errorf("endpoint not set")
 	}
