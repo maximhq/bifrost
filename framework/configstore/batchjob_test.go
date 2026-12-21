@@ -3,6 +3,7 @@ package configstore
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -577,6 +578,70 @@ func TestUpsertProviderJobFillsTargetOfJobCreatedWithoutModel(t *testing.T) {
 	assert.Equal(t, "fast", job.Model)
 	require.NotNil(t, job.TargetModel)
 	assert.Equal(t, target, *job.TargetModel)
+}
+
+// TestUpsertProviderJobStoresInjectionPayloadsLiterally checks that a model name and an alias
+// target reach the model and target_model columns as bound values: each payload is stored byte
+// for byte, and neither another column of the row nor another row of the table changes.
+func TestUpsertProviderJobStoresInjectionPayloadsLiterally(t *testing.T) {
+	payloads := []struct {
+		name  string
+		value string
+	}{
+		{name: "quoted tautology", value: "x' OR '1'='1"},
+		{name: "stacked drop table", value: "x'; DROP TABLE batch_jobs;--"},
+		{name: "backslash escaped quote", value: `x\' OR 1=1 --`},
+		{name: "percent wildcard", value: "%"},
+		{name: "underscore wildcard", value: "_"},
+		{name: "nul byte", value: "a\x00b"},
+		{name: "unicode quotes", value: "\u2019 OR \u20191\u2019=\u20191"},
+		{name: "long value", value: strings.Repeat("a", 255)},
+		{name: "case breakout", value: "fast') ELSE model END, provider = ('pwned"},
+	}
+	for _, payload := range payloads {
+		t.Run(payload.name, func(t *testing.T) {
+			store := setupBatchJobTestStore(t)
+			ctx := context.Background()
+			p := payload.value
+
+			neighbourID := tables.ProviderJobID(tables.ProviderJobKindBatch, "gemini", "other")
+			require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+				ID:               neighbourID,
+				Provider:         "gemini",
+				JobID:            "other",
+				Model:            "keep",
+				AccountingStatus: tables.ProviderJobAccountingStatusPending,
+			}))
+			// A row created without a model takes both its model and its target from the next write.
+			id := tables.ProviderJobID(tables.ProviderJobKindBatch, "gemini", "probe")
+			require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+				ID:               id,
+				Provider:         "gemini",
+				JobID:            "probe",
+				AccountingStatus: tables.ProviderJobAccountingStatusPending,
+			}))
+
+			require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+				ID:               id,
+				Provider:         "gemini",
+				JobID:            "probe",
+				Model:            p,
+				TargetModel:      &p,
+				AccountingStatus: tables.ProviderJobAccountingStatusPending,
+			}))
+
+			job := getBatchJob(t, store, id)
+			assert.Equal(t, p, job.Model)
+			require.NotNil(t, job.TargetModel)
+			assert.Equal(t, p, *job.TargetModel)
+			assert.Equal(t, "gemini", job.Provider)
+			assert.Equal(t, "keep", getBatchJob(t, store, neighbourID).Model)
+
+			var rows int64
+			require.NoError(t, store.DB().Model(&tables.TableProviderJob{}).Count(&rows).Error)
+			assert.Equal(t, int64(2), rows)
+		})
+	}
 }
 
 func TestUpsertProviderJobLeavesTargetOfJobCreatedWithoutAlias(t *testing.T) {
