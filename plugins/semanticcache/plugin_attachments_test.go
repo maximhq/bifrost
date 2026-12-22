@@ -127,6 +127,12 @@ func respAudioFileID(id string) schemas.ResponsesMessageContentBlock {
 	return schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, FileID: bifrost.Ptr(id)}
 }
 
+func withExecution(mode string) schemas.ResponsesMessageContentBlock {
+	block := respVideo(bifrost.Ptr("file-aaa"), nil)
+	block.Execution = bifrost.Ptr(mode)
+	return block
+}
+
 func respVideo(fileID, videoID *string) schemas.ResponsesMessageContentBlock {
 	return schemas.ResponsesMessageContentBlock{
 		Type:    schemas.ResponsesInputMessageContentBlockTypeVideoReference,
@@ -217,6 +223,7 @@ func TestAttachmentsChangeCacheKey(t *testing.T) {
 		{"responses input_audio audio_url differs", responsesBlock(respText("transcribe"), respAudioURL("data:audio/wav;base64,AAAA")), responsesBlock(respText("transcribe"), respAudioURL("data:audio/wav;base64,BBBB")), false},
 		{"responses input_audio file_id differs", responsesBlock(respText("transcribe"), respAudioFileID("file-aaa")), responsesBlock(respText("transcribe"), respAudioFileID("file-bbb")), false},
 		{"responses video file_id differs", responsesBlock(respText("watch"), respVideo(bifrost.Ptr("file-aaa"), nil)), responsesBlock(respText("watch"), respVideo(bifrost.Ptr("file-bbb"), nil)), false},
+		{"responses video execution differs", responsesBlock(respText("watch"), withExecution("server")), responsesBlock(respText("watch"), withExecution("client")), false},
 		{"responses video video_id differs", responsesBlock(respText("watch"), respVideo(nil, bifrost.Ptr("vid-aaa"))), responsesBlock(respText("watch"), respVideo(nil, bifrost.Ptr("vid-bbb"))), false},
 		{"responses two files in a different order", responsesBlock(respText("hi"), respFileData("QUFB"), respFileData("QkJC")), responsesBlock(respText("hi"), respFileData("QkJC"), respFileData("QUFB")), false},
 	}

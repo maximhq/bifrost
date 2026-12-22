@@ -738,6 +738,7 @@ func responsesMediaKeys(block schemas.ResponsesMessageContentBlock) ([]string, b
 	if isResponsesMediaType(block.Type) {
 		h.payload("file_id", deref(block.FileID))
 		h.payload("video_id", deref(block.VideoID))
+		h.qualifier("execution", deref(block.Execution))
 	}
 	if image := block.ResponsesInputMessageContentBlockImage; image != nil {
 		if url := deref(image.ImageURL); url != "" {

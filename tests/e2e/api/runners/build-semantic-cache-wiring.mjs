@@ -228,7 +228,7 @@ function textPdf(word) {
 const PDF_APPLE = textPdf("APPLE");
 const PDF_BANANA = textPdf("BANANA");
 // The same prompt with a PDF attached, on chat and on Responses.
-const withFile = (prompt, dataUrl) =>
+const withFile = (prompt, dataUrl, extra = {}) =>
   chatMessages([
     {
       role: "user",
@@ -237,8 +237,8 @@ const withFile = (prompt, dataUrl) =>
         { type: "file", file: { filename: "scw.pdf", file_data: dataUrl } },
       ],
     },
-  ]);
-const responsesFile = (prompt, dataUrl) =>
+  ], extra);
+const responsesFile = (prompt, dataUrl, extra = {}) =>
   responses([
     {
       role: "user",
@@ -247,7 +247,7 @@ const responsesFile = (prompt, dataUrl) =>
         { type: "input_file", filename: "scw.pdf", file_data: dataUrl },
       ],
     },
-  ]);
+  ], extra);
 
 const fn = (name, description, props) => ({
   type: "function",
@@ -665,6 +665,13 @@ function folderD() {
     write("D28 write with a PDF", "chat", withFile("D28: which word is printed on this page? One word.", PDF_APPLE), [H.key("d28")], { save: "d28" }),
     hit("D28 the same PDF hits", "chat", withFile("D28: which word is printed on this page? One word.", PDF_APPLE), [H.key("d28")], { same: "d28" }),
     miss("D28 another PDF with the same text misses", "chat", withFile("D28: which word is printed on this page? One word.", PDF_BANANA), [H.key("d28")], { distinct: ["d28"] }),
+    // D29: the same on streams, chat and Responses.
+    write("D29 chat stream write with a PDF", "chat", withFile("D29: which word is printed on this page? One word.", PDF_APPLE, { stream: true, max_tokens: 12 }), [H.key("d29")], { save: "d29", stream: { finalOnly: true, save: "d29" } }),
+    hit("D29 the same PDF stream replays", "chat", withFile("D29: which word is printed on this page? One word.", PDF_APPLE, { stream: true, max_tokens: 12 }), [H.key("d29")], { same: "d29", stream: { finalOnly: true, compare: "d29" } }),
+    miss("D29 the stream with another PDF misses", "chat", withFile("D29: which word is printed on this page? One word.", PDF_BANANA, { stream: true, max_tokens: 12 }), [H.key("d29")], { distinct: ["d29"], stream: { finalOnly: true } }),
+    write("D29 responses stream write with a PDF", "responses", responsesFile("D29 stream: which word is printed on this page? One word.", PDF_APPLE, { stream: true }), [H.key("d29r")], { save: "d29r", stream: { finalOnly: true, save: "d29r" } }),
+    hit("D29 the same responses PDF stream replays", "responses", responsesFile("D29 stream: which word is printed on this page? One word.", PDF_APPLE, { stream: true }), [H.key("d29r")], { same: "d29r", stream: { finalOnly: true, compare: "d29r" } }),
+    miss("D29 the responses stream with another PDF misses", "responses", responsesFile("D29 stream: which word is printed on this page? One word.", PDF_BANANA, { stream: true }), [H.key("d29r")], { distinct: ["d29r"], stream: { finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1400,6 +1407,24 @@ function folderS() {
     hit("S36 the paraphrase with the same PDF is a semantic hit", "responses", responsesFile(p3.paraphrase, PDF_APPLE), [H.key("s36")], semanticHit("s36")),
     miss("S36 the exact prompt with another PDF misses", "responses", responsesFile(p3.canonical, PDF_BANANA), [H.key("s36")], { distinct: ["s36"], ...embedded }),
     miss("S36 the paraphrase with another PDF misses", "responses", responsesFile(p3.paraphrase, PDF_BANANA), [H.key("s36")], { distinct: ["s36"], ...embedded }),
+    // S37: a PDF on a stream in semantic mode, chat and Responses. The exact repeat is a direct hit, the
+    // paraphrase with the same PDF is a semantic hit, and another PDF misses either way.
+    write("S37 chat stream write with a PDF", "chat", withFile(p4.canonical, PDF_APPLE, { stream: true, max_tokens: 12 }), [H.key("s37")], { save: "s37", ...embedded, stream: { finalOnly: true, save: "s37" } }),
+    hit("S37 the exact repeat stream is a direct hit", "chat", withFile(p4.canonical, PDF_APPLE, { stream: true, max_tokens: 12 }), [H.key("s37")], { same: "s37", stream: { finalOnly: true, compare: "s37" } }),
+    hit("S37 the paraphrase stream with the same PDF is a semantic hit", "chat", withFile(p4.paraphrase, PDF_APPLE, { stream: true, max_tokens: 12 }), [H.key("s37")], {
+      ...semanticHit("s37", { headersMatch: "stream" }),
+      stream: { finalOnly: true, compare: "s37" },
+    }),
+    miss("S37 the exact prompt stream with another PDF misses", "chat", withFile(p4.canonical, PDF_BANANA, { stream: true, max_tokens: 12 }), [H.key("s37")], { distinct: ["s37"], ...embedded, stream: { finalOnly: true } }),
+    miss("S37 the paraphrase stream with another PDF misses", "chat", withFile(p4.paraphrase, PDF_BANANA, { stream: true, max_tokens: 12 }), [H.key("s37")], { distinct: ["s37"], ...embedded, stream: { finalOnly: true } }),
+    write("S37 responses stream write with a PDF", "responses", responsesFile(p5.canonical, PDF_APPLE, { stream: true }), [H.key("s37r")], { save: "s37r", ...embedded, stream: { finalOnly: true, save: "s37r" } }),
+    hit("S37 the exact repeat responses stream is a direct hit", "responses", responsesFile(p5.canonical, PDF_APPLE, { stream: true }), [H.key("s37r")], { same: "s37r", stream: { finalOnly: true, compare: "s37r" } }),
+    hit("S37 the paraphrase responses stream with the same PDF is a semantic hit", "responses", responsesFile(p5.paraphrase, PDF_APPLE, { stream: true }), [H.key("s37r")], {
+      ...semanticHit("s37r", { headersMatch: "stream" }),
+      stream: { finalOnly: true, compare: "s37r" },
+    }),
+    miss("S37 the exact prompt responses stream with another PDF misses", "responses", responsesFile(p5.canonical, PDF_BANANA, { stream: true }), [H.key("s37r")], { distinct: ["s37r"], ...embedded, stream: { finalOnly: true } }),
+    miss("S37 the paraphrase responses stream with another PDF misses", "responses", responsesFile(p5.paraphrase, PDF_BANANA, { stream: true }), [H.key("s37r")], { distinct: ["s37r"], ...embedded, stream: { finalOnly: true } }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
