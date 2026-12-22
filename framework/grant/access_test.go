@@ -216,11 +216,11 @@ func TestAccess_BlacklistWins(t *testing.T) {
 func TestAccess_AllowAllProviders(t *testing.T) {
 	// Lists openai with a blacklist and a key restriction; allows every other provider by the flag.
 	base := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, false,
-		[]schemas.ProviderPermit{
+		WithProviderPermits([]schemas.ProviderPermit{
 			{Provider: "openai", AllowedModels: []string{"*"}, BlacklistedModels: []string{"gpt-4o"}, KeyIDs: []string{"key-a"}},
 			// Restrictive, non-wildcard allowlist: allow-all must not open models it omits.
 			{Provider: "anthropic", AllowedModels: []string{"claude-3-5-sonnet"}},
-		}, nil, WithAllowAllProviders(true))
+		}), WithAllowAllProviders(true))
 	access := NewAccess(held(base), "", nil, "", nil)
 
 	// A provider with no permit is allowed for any model, with no key restriction.
@@ -262,7 +262,7 @@ func TestAccess_AllowsEveryModel(t *testing.T) {
 		ProviderPermits: []schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{"*"}, BlacklistedModels: []string{"gpt-4o"}}},
 	})
 	allowAll := NewPermit(PermitVirtualKey, "vk4", "Allow All", true, false,
-		[]schemas.ProviderPermit{{Provider: "anthropic", AllowedModels: []string{"claude-sonnet-4"}}}, nil, WithAllowAllProviders(true))
+		WithProviderPermits([]schemas.ProviderPermit{{Provider: "anthropic", AllowedModels: []string{"claude-sonnet-4"}}}), WithAllowAllProviders(true))
 
 	assert.True(t, NewAccess(held(wildcard), "", nil, "", nil).AllowsEveryModel("openai"))
 	assert.False(t, NewAccess(held(wildcard), "", nil, "", nil).AllowsEveryModel("anthropic"), "an unlisted provider is not granted at all")
@@ -640,6 +640,112 @@ func TestAccess_KeysForReturnsACopy(t *testing.T) {
 
 	fresh, _ := access.KeysForModel("openai", "gpt-4o")
 	assert.Equal(t, []string{"key-own"}, fresh, "a consumer must not be able to edit the permit")
+}
+
+// wideGrant is the grant of a holder of many providers, models and MCP tools. Every call builds it
+// anew, so two calls are equal and share nothing.
+func wideGrant() (providers []schemas.ProviderPermit, mcp []schemas.MCPPermit, relays []schemas.RelayPermit) {
+	for i := range 20 {
+		models := make(schemas.WhiteList, 50)
+		for j := range models {
+			models[j] = fmt.Sprintf("model-%d", j)
+		}
+		providers = append(providers, schemas.ProviderPermit{
+			Provider:          fmt.Sprintf("provider-%d", i),
+			AllowedModels:     models,
+			BlacklistedModels: schemas.BlackList{"blocked-model"},
+			KeyIDs:            schemas.WhiteList{fmt.Sprintf("key-%d-a", i), fmt.Sprintf("key-%d-b", i)},
+			Weight:            ptr(float64(i + 1)),
+		})
+		tools := make(schemas.WhiteList, 20)
+		for j := range tools {
+			tools[j] = fmt.Sprintf("tool_%d", j)
+		}
+		mcp = append(mcp, schemas.MCPPermit{Client: fmt.Sprintf("client%d-id", i), ClientName: fmt.Sprintf("client%d", i), Tools: tools})
+		relays = append(relays, schemas.RelayPermit{Relay: fmt.Sprintf("relay-%d", i), Routes: schemas.WhiteList{"route-a", "route-b"}})
+	}
+	return providers, mcp, relays
+}
+
+// A verdict reads the grant where it is: however much a permit holds, asking whether it allows
+// something copies none of it.
+func TestAccess_VerdictsCopyNothing(t *testing.T) {
+	providers, mcp, relays := wideGrant()
+	permit := func(permitType PermitType) *Permit {
+		return NewPermit(permitType, "p1", "Wide", true, false, WithProviderPermits(providers), WithMCPPermits(mcp),
+			WithRelayPermits(relays), WithAgentPermits([]string{"alpha", "beta"}))
+	}
+	for _, tc := range []struct {
+		name   string
+		access *Access
+	}{
+		{"one permit", NewAccess(held(permit(PermitVirtualKey)), "", nil, "", nil)},
+		{"two permits and a scoping one", NewAccess(held(permit(PermitAccessProfile), permit(PermitTeamAccessProfile)), Union, permit(PermitProject), Intersect, nil)},
+	} {
+		for _, question := range []struct {
+			name string
+			ask  func(a *Access) bool
+		}{
+			{"IsProviderAllowed", func(a *Access) bool { return a.IsProviderAllowed("provider-19") }},
+			{"IsModelAllowed", func(a *Access) bool { return a.IsModelAllowed("provider-19", "model-49") }},
+			{"IsMCPToolAllowed", func(a *Access) bool { return a.IsMCPToolAllowed("client19-tool_19") }},
+			{"IsAgentAllowed", func(a *Access) bool { return a.IsAgentAllowed("beta") }},
+			{"IsRelayAllowed", func(a *Access) bool { return a.IsRelayAllowed("relay-19", "route-b") }},
+			{"RestrictsKeys", func(a *Access) bool { return a.RestrictsKeys("provider-19") }},
+		} {
+			t.Run(tc.name+"/"+question.name, func(t *testing.T) {
+				require.True(t, question.ask(tc.access))
+				assert.Zero(t, testing.AllocsPerRun(100, func() { question.ask(tc.access) }))
+			})
+		}
+	}
+}
+
+// Every request on a grant reads the same lists, so no question may change them: not a verdict, not
+// a list of answers, and not a refusal's account of who refused.
+func TestAccess_QuestionsLeaveTheGrantUnchanged(t *testing.T) {
+	providers, mcp, relays := wideGrant()
+	agents := []string{"alpha", "beta"}
+	permit := func(permitType PermitType, level int) *Permit {
+		return NewPermit(permitType, "p1", "Wide", true, false, WithProviderPermits(providers), WithMCPPermits(mcp),
+			WithRelayPermits(relays), WithAgentPermits(agents), WithLevel(level))
+	}
+	byKeys := func(_, model string, allowed, _ []string) bool { return schemas.WhiteList(allowed).IsAllowed(model) }
+	aliases := func(_, model string, _ []string, visit func(string)) { visit(model) }
+
+	for _, levelMode := range []CompositionMode{Union, Intersect} {
+		for _, mode := range []CompositionMode{Union, Intersect} {
+			access := NewAccess(held(permit(PermitVirtualKey, 0), permit(PermitTeamAccessProfile, 1)), levelMode, permit(PermitProject, 0), mode, nil).
+				WithKeyScopedMatcher(byKeys).WithAliasTargets(aliases)
+			for _, model := range []string{"model-25", "blocked-model", "unknown", ""} {
+				access.IsProviderAllowed("provider-3")
+				access.IsModelAllowed("provider-3", model)
+				access.PermitsForModel("provider-3", model)
+				access.KeysForModel("provider-3", model)
+				access.ProvidersForModel(model)
+				access.GrantedProvidersForModel(model)
+				access.DeniedPermitsForModel("provider-3", model)
+			}
+			access.AllowsEveryModel("provider-3")
+			access.RestrictsKeys("provider-3")
+			for _, tool := range []string{"client3-tool_3", "client3-*", "client3-missing"} {
+				access.IsMCPToolAllowed(tool)
+				access.NarrowMCPToolIncludeList([]string{tool})
+				access.DeniedPermitsForMCPTool(tool)
+			}
+			access.MCPToolIncludeList()
+			access.IsAgentAllowed("alpha")
+			access.DeniedPermitsForAgent("gamma")
+			access.IsRelayAllowed("relay-3", "route-b")
+			access.DeniedPermitsForRelay("relay-3", "route-c")
+		}
+	}
+
+	wantProviders, wantMCP, wantRelays := wideGrant()
+	assert.Equal(t, wantProviders, providers)
+	assert.Equal(t, wantMCP, mcp)
+	assert.Equal(t, wantRelays, relays)
+	assert.Equal(t, []string{"alpha", "beta"}, agents)
 }
 
 // A candidate's keys are a copy for the same reason, on both paths that would otherwise hand out
@@ -1753,10 +1859,10 @@ func assertPermitsAre(t *testing.T, got []schemas.Permit, want ...schemas.Permit
 }
 
 func TestIsRelayAllowed(t *testing.T) {
-	named := NewPermit(PermitVirtualKey, "vk-1", "named", true, false, nil, nil, WithRelayPermits(allRoutes("tavily")))
+	named := NewPermit(PermitVirtualKey, "vk-1", "named", true, false, WithRelayPermits(allRoutes("tavily")))
 	// Relays have no allow-all on any holder, as agents have none: a wide permit names every relay.
-	all := NewPermit(PermitAccessProfile, "ap-2", "all", true, false, nil, nil, WithRelayPermits(allRoutes("tavily", "textract")))
-	none := NewPermit(PermitVirtualKey, "vk-3", "none", true, false, nil, nil)
+	all := NewPermit(PermitAccessProfile, "ap-2", "all", true, false, WithRelayPermits(allRoutes("tavily", "textract")))
+	none := NewPermit(PermitVirtualKey, "vk-3", "none", true, false)
 
 	access := NewAccess(held(named), "", nil, "", nil)
 	if !access.IsRelayAllowed("tavily", "") || access.IsRelayAllowed("textract", "") {
@@ -1843,7 +1949,7 @@ func TestAccess_AliasTargetHeldToBlacklist(t *testing.T) {
 // reports every key.
 func TestAccess_KeyScopedMatcherAndAliasTargetsSeeThePermitsKeys(t *testing.T) {
 	keyed := func(pps ...schemas.ProviderPermit) *Permit {
-		return NewPermit(PermitVirtualKey, "vk1", "VK", true, false, pps, nil)
+		return NewPermit(PermitVirtualKey, "vk1", "VK", true, false, WithProviderPermits(pps))
 	}
 	var seen [][]string
 	matcher := func(_, model string, allowed, keyIDs []string) bool {
@@ -1928,8 +2034,8 @@ func TestAccess_KeyScopedMatcherAndAliasTargetsSeeThePermitsKeys(t *testing.T) {
 
 func TestAccess_RestrictsKeys(t *testing.T) {
 	all := permitWithModels(PermitVirtualKey, "vk1", "VK", "bedrock", "*")
-	some := NewPermit(PermitVirtualKey, "vk2", "VK2", true, false, []schemas.ProviderPermit{{Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{"k1"}}}, nil)
-	none := NewPermit(PermitVirtualKey, "vk3", "VK3", true, false, []schemas.ProviderPermit{{Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{}}}, nil)
+	some := NewPermit(PermitVirtualKey, "vk2", "VK2", true, false, WithProviderPermits([]schemas.ProviderPermit{{Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{"k1"}}}))
+	none := NewPermit(PermitVirtualKey, "vk3", "VK3", true, false, WithProviderPermits([]schemas.ProviderPermit{{Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{}}}))
 	var nilAccess *Access
 	assert.False(t, nilAccess.RestrictsKeys("bedrock"))
 	assert.False(t, NewAccess(held(all), "", nil, "", nil).RestrictsKeys("bedrock"))
@@ -2134,7 +2240,7 @@ func TestAccessLevels_ProvidersAndBlacklists(t *testing.T) {
 	})
 
 	t.Run("a level that allows all providers caps nothing", func(t *testing.T) {
-		team := atLevel(NewPermit(PermitTeamAccessProfile, "t1", "Team", true, false, nil, nil, WithAllowAllProviders(true)), 1)
+		team := atLevel(NewPermit(PermitTeamAccessProfile, "t1", "Team", true, false, WithAllowAllProviders(true)), 1)
 		access := NewAccess(held(caller, team), Intersect, nil, "", nil)
 		assert.True(t, access.IsModelAllowed("openai", "gpt-4o"))
 		assert.ElementsMatch(t, []string{"openai", "anthropic"}, access.GrantedProvidersForModel(""))
@@ -2156,7 +2262,7 @@ func TestAccessLevels_KeysAreNarrowed(t *testing.T) {
 			{Provider: "anthropic", AllowedModels: []string{"*"}, KeyIDs: []string{"key-team"}},
 		},
 	}), 1)
-	customer := atLevel(NewPermit(PermitCustomerAccessProfile, "c1", "Customer", true, false, nil, nil, WithAllowAllProviders(true)), 2)
+	customer := atLevel(NewPermit(PermitCustomerAccessProfile, "c1", "Customer", true, false, WithAllowAllProviders(true)), 2)
 
 	access := NewAccess(held(caller, team, customer), Intersect, nil, "", nil)
 
@@ -2258,9 +2364,9 @@ func TestAccessLevels_MCPTools(t *testing.T) {
 
 // Relays are capped; agents are decided by the granting level alone.
 func TestAccessLevels_AgentsAndRelays(t *testing.T) {
-	caller := NewPermit(PermitAccessProfile, "ap1", "Member", true, false, nil, nil,
+	caller := NewPermit(PermitAccessProfile, "ap1", "Member", true, false,
 		WithAgentPermits([]string{"agent-a", "agent-b"}), WithRelayPermits(allRoutes("relay-a", "relay-b")))
-	team := atLevel(NewPermit(PermitTeamAccessProfile, "t1", "Team", true, false, nil, nil,
+	team := atLevel(NewPermit(PermitTeamAccessProfile, "t1", "Team", true, false,
 		WithAgentPermits([]string{"agent-a"}), WithRelayPermits(allRoutes("relay-b"))), 1)
 
 	access := NewAccess(held(caller, team), Intersect, nil, "", nil)
@@ -2337,8 +2443,8 @@ func (m matrixPermit) build(kind PermitType, level int, id string) *Permit {
 		model, agent, relay, tool = "gpt-4o", "agent-a", "relay-a", "read_file"
 	}
 	return NewPermit(kind, id, id, true, false,
-		[]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{model}, KeyIDs: m.keys}},
-		[]schemas.MCPPermit{{Client: "github-id", ClientName: "github", Tools: []string{tool}}},
+		WithProviderPermits([]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{model}, KeyIDs: m.keys}}),
+		WithMCPPermits([]schemas.MCPPermit{{Client: "github-id", ClientName: "github", Tools: []string{tool}}}),
 		WithAgentPermits([]string{agent}), WithRelayPermits(allRoutes(relay)), WithLevel(level))
 }
 
@@ -2659,12 +2765,12 @@ func TestAccess_UnionCandidateHeldToBaseBlacklistOfAliasTarget(t *testing.T) {
 			visit("claude-opus-4-6")
 		}
 	}
-	base := NewPermit(PermitVirtualKey, "vk1", "VK", true, false, []schemas.ProviderPermit{{
+	base := NewPermit(PermitVirtualKey, "vk1", "VK", true, false, WithProviderPermits([]schemas.ProviderPermit{{
 		Provider: "bedrock", AllowedModels: []string{"regex:^claude-.*"}, BlacklistedModels: []string{"claude-opus-4-6"}, KeyIDs: []string{"base-key"},
-	}}, nil)
-	scoping := NewPermit("other", "o1", "Other", true, false, []schemas.ProviderPermit{{
+	}}))
+	scoping := NewPermit("other", "o1", "Other", true, false, WithProviderPermits([]schemas.ProviderPermit{{
 		Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{"scope-key"},
-	}}, nil)
+	}}))
 	access := NewAccess(held(base), "", scoping, Union, allowAll).WithAliasTargets(bestToOpus)
 	for _, model := range []string{"best-model", "claude-opus-4-6"} {
 		assert.True(t, access.IsModelAllowed("bedrock", model), model)
@@ -2731,8 +2837,8 @@ func allRoutes(names ...string) []schemas.RelayPermit {
 func TestIsRelayAllowedPerRoute(t *testing.T) {
 	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	held := func(p schemas.Permit) []schemas.Permit { return []schemas.Permit{p} }
-	every := NewPermit(PermitVirtualKey, "vk-1", "every", true, false, nil, nil, WithRelayPermits(allRoutes("tavily")))
-	some := NewPermit(PermitVirtualKey, "vk-2", "some", true, false, nil, nil,
+	every := NewPermit(PermitVirtualKey, "vk-1", "every", true, false, WithRelayPermits(allRoutes("tavily")))
+	some := NewPermit(PermitVirtualKey, "vk-2", "some", true, false,
 		WithRelayPermits([]schemas.RelayPermit{{Relay: "tavily", Routes: schemas.WhiteList{search}}, {Relay: "tavily", Routes: schemas.WhiteList{"*"}}}))
 
 	everyAccess := NewAccess(held(every), "", nil, "", nil)
@@ -2755,7 +2861,7 @@ func TestIsRelayAllowedPerRoute(t *testing.T) {
 // few relays with route lists.
 func BenchmarkAccessIsRelayAllowed(b *testing.B) {
 	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
-	permit := NewPermit(PermitVirtualKey, "vk-1", "vk", true, false, nil, nil, WithRelayPermits([]schemas.RelayPermit{
+	permit := NewPermit(PermitVirtualKey, "vk-1", "vk", true, false, WithRelayPermits([]schemas.RelayPermit{
 		{Relay: "exa", Routes: schemas.WhiteList{"*"}},
 		{Relay: "firecrawl", Routes: schemas.WhiteList{search, extract}},
 		{Relay: "tavily", Routes: schemas.WhiteList{search, extract}},
@@ -2768,4 +2874,43 @@ func BenchmarkAccessIsRelayAllowed(b *testing.B) {
 	for b.Loop() {
 		access.IsRelayAllowed("tavily", extract)
 	}
+}
+
+// BenchmarkAccess_WideGrant is what one request on a wide grant pays to be decided: building the
+// permit and access, then placing a bare model, settling its keys and funding, and checking every
+// MCP tool the grant holds.
+func BenchmarkAccess_WideGrant(b *testing.B) {
+	providers, mcp, relays := wideGrant()
+	resolve := func() *Access {
+		return NewAccess([]schemas.Permit{NewPermit(PermitVirtualKey, "vk1", "Wide", true, false,
+			WithProviderPermits(providers), WithMCPPermits(mcp), WithRelayPermits(relays))}, "", nil, "", nil)
+	}
+	b.Run("model", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			access := resolve()
+			access.GrantedProvidersForModel("model-25")
+			for _, candidate := range access.ProvidersForModel("model-25") {
+				access.PermitsForModel(candidate.Provider, "model-25")
+			}
+			access.KeysForModel("provider-10", "model-25")
+		}
+	})
+	b.Run("tools", func(b *testing.B) {
+		tools := make([]string, 0, 400)
+		for _, mp := range mcp {
+			for _, tool := range mp.Tools {
+				tools = append(tools, mp.ClientName+"-"+tool)
+			}
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			access := resolve()
+			for _, tool := range tools {
+				if !access.IsMCPToolAllowed(tool) {
+					b.Fatal(tool)
+				}
+			}
+		}
+	})
 }
