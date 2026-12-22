@@ -351,7 +351,7 @@ func (s *Service) costFuncFor(config *schemas.WarpConfig) CostFunc {
 		// costProviderFor, not config.Provider: a provider-qualified model routes
 		// by its own prefix, and pricing must follow routing or the turn is
 		// priced off the wrong rate card.
-		return s.catalog.CalculateCostForUsage(usage, costProviderFor(config), catalogModel(config.Model), schemas.ResponsesStreamRequest, nil)
+		return s.catalog.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: costProviderFor(config), Model: catalogModel(config.Model)}, schemas.ResponsesStreamRequest, nil)
 	}
 }
 

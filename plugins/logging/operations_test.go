@@ -1463,7 +1463,7 @@ func TestApplyErrorBillingFromBilledUsage_RecordsInferenceGeo(t *testing.T) {
 	billed := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, InferenceGeo: new(schemas.InferenceGeoUS)}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
 		t.Fatalf("expected inference_geo us on the log entry, got %v", entry.InferenceGeo)
@@ -1493,7 +1493,7 @@ func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t 
 	billed := entry.TokenUsageParsed
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.Cost == nil {
 		t.Fatal("expected cost to be computed even though token usage was already parsed")
@@ -1551,7 +1551,7 @@ func TestApplyErrorBillingFromBilledUsage_PricesEstimatedUsage(t *testing.T) {
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	// gpt-4o testdata rates: input 2.5e-6/token, output 1e-5/token.
 	wantIn, wantOut := float64(promptTokens)*2.5e-6, float64(completionTokens)*1e-5
@@ -1634,13 +1634,45 @@ func TestApplyErrorBillingFromBilledUsage_FillsTokensAndCostWhenUnparsed(t *test
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.TokenUsageParsed == nil || entry.TotalTokens != promptTokens+completionTokens {
 		t.Fatalf("expected tokens backfilled, got %+v", entry.TokenUsageParsed)
 	}
 	if entry.Cost == nil {
 		t.Fatal("expected cost computed on the unparsed path")
+	}
+}
+
+func TestApplyErrorBillingFromBilledUsage_ResolvesAliasViaRoutingInfo(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const promptTokens, completionTokens = 100, 50
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o-unpriced-deploy"}
+	billed := &schemas.BifrostLLMUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
+	}
+	routingInfo := schemas.RoutingInfo{
+		Provider:         schemas.OpenAI,
+		Model:            "gpt-4o",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-4o-unpriced-deploy"},
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, routingInfo)
+
+	if entry.Cost == nil {
+		t.Fatal("expected cost computed via RoutingInfo alias fallback")
+	}
+	want := float64(promptTokens)*2.5e-6 + float64(completionTokens)*1e-5
+	if diff := *entry.Cost - want; diff < -1e-9 || diff > 1e-9 {
+		t.Fatalf("cost %v does not match datasheet-computed %v", *entry.Cost, want)
 	}
 }
 
