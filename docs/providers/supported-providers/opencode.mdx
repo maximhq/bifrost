@@ -1,31 +1,34 @@
 ---
 title: "OpenCode"
-description: "OpenCode Zen and Go API gateway providers — OpenAI-compatible format, multi-model access, pay-as-you-go (Zen) and subscription (Go) gateways"
+description: "OpenCode Console and Go API gateway providers — OpenAI Chat Completions, Responses, Anthropic Messages, and Embeddings endpoints with multi-model access, pay-as-you-go (Console) and subscription (Go) gateways"
 icon: "code"
 ---
 
 ## Overview
 
-OpenCode provides two AI gateway providers — **OpenCode Zen** (pay-as-you-go) and **OpenCode Go** (subscription-based). Both expose an OpenAI-compatible API that proxies to a curated set of models from multiple underlying providers (OpenAI, Anthropic, Google, DeepSeek, xAI, Kimi, Qwen, MiniMax, GLM, and more). 
+OpenCode provides two AI gateway providers — **OpenCode Console** (pay-as-you-go, provider key `opencode-zen`) and **OpenCode Go** (subscription-based, provider key `opencode-go`). Both expose OpenAI-compatible and Anthropic Messages APIs from the canonical OpenCode inference endpoints and proxy to a curated set of models from multiple underlying providers (OpenAI, Anthropic, Google, DeepSeek, xAI, Kimi, Qwen, MiniMax, GLM, and more).
+
+OpenCode Zen is the legacy name for the Console pay-as-you-go gateway; the provider key remains `opencode-zen`.
 
 Bifrost implements both providers through a shared codebase, differing only in default base URL and provider key.
 
 Key features:
-- **Full OpenAI compatibility** — Standard Chat Completions `/v1/chat/completions` format
+- **Native protocol endpoints** — Chat Completions `/openai/v1/chat/completions`, Responses `/openai/v1/responses`, Anthropic Messages `/anthropic/v1/messages`, and Embeddings `/openai/v1/embeddings`
 - **Multi-model access** — GPT, Claude, Gemini, DeepSeek, Grok, Kimi, Qwen, and more through a single API key
 - **Curated quality** — Models are tested and verified by the OpenCode team for coding agent performance
-- **Two gateways** — Zen (pay-as-you-go with per-token billing) and Go (subscription-based)
-- **Streaming support** — Server-Sent Events with delta-based updates
+- **Two gateways** — Console (pay-as-you-go with per-token billing) and Go (subscription-based)
+- **Streaming support** — Server-Sent Events with delta-based updates for Chat Completions, Responses, and Anthropic Messages
 - **Reasoning** — Chat models return `reasoning` content and `reasoning_tokens` in usage
 
 ### Supported Operations
 
 | Operation | Non-Streaming | Streaming | Endpoint |
 |-----------|---------------|-----------|----------|
-| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
-| Responses API | ✅ | ✅ | `/v1/chat/completions` (converted) |
+| Chat Completions | ✅ | ✅ | `/openai/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/openai/v1/responses` |
+| Anthropic Messages | ✅ | ✅ | `/anthropic/v1/messages` |
+| Embeddings | ✅ | - | `/openai/v1/embeddings` |
 | List Models | ✅ | - | `/v1/models` |
-| Embeddings | ❌ | ❌ | - |
 | Image Generation | ❌ | ❌ | - |
 | Speech (TTS) | ❌ | ❌ | - |
 | Transcriptions (STT) | ❌ | ❌ | - |
@@ -33,27 +36,29 @@ Key features:
 | Batch | ❌ | ❌ | - |
 
 <Note>
-**Unsupported Operations** (❌): Embeddings, Image Generation, Speech, Transcriptions, Files, and Batch are not supported by the OpenCode API. These return `UnsupportedOperationError`.
+**Unsupported Operations** (❌): Image Generation, Speech, Transcriptions, Files, Batch, and the other unimplemented provider operations return `UnsupportedOperationError`.
 </Note>
 
 ## Setup & Configuration
 
 ### Choosing a Gateway
 
-| | OpenCode Zen | OpenCode Go |
+| | OpenCode Console | OpenCode Go |
 |---|---|---|
 | **Billing** | Pay-as-you-go (per token) | Subscription-based |
-| **Base URL** | `https://opencode.ai/zen` | `https://opencode.ai/zen/go` |
+| **Base URL** | `https://opencode.ai/inference` | `https://opencode.ai/inference/go` |
 | **Provider key** | `opencode-zen` | `opencode-go` |
-| **API key** | From [opencode.ai/auth](https://opencode.ai/auth) | From OpenCode Go subscription |
-| **Models** | Full catalog (~50 models) | Curated subset |
+| **API key** | From [opencode.ai/console](https://opencode.ai/console) | From [opencode.ai/console](https://opencode.ai/console) (Go subscription workspace) |
+| **Models** | Full catalog | Curated subset |
+
+Create a personal or service account API key in the [OpenCode Console](https://opencode.ai/console): open **Account** from the account menu, choose **Personal API keys**, and click **Add API key**. Keys look like `oc_sk_...` and are shown only once. Both gateways authenticate with `Authorization: Bearer <token>`. Free-tier chat models are only available from within OpenCode; other clients receive HTTP `403`, so use paid models or a Go subscription.
 
 Configure either provider (or both) in Bifrost:
 
 <Tabs>
 <Tab title="Web UI">
 
-1. Navigate to **Models** > **Model Providers**. Look for **OpenCode Zen** or **OpenCode Go** under **Configured Providers**. If missing, click **Add New Provider** and select the desired provider.
+1. Navigate to **Models** > **Model Providers**. Look for **OpenCode Zen** (Console) or **OpenCode Go** under **Configured Providers**. If missing, click **Add New Provider** and select the desired provider.
 2. Click **Add Key** or edit an existing key.
 3. Set a name for your key.
 4. Paste your OpenCode API key directly or use an environment variable (for example, `env.OPENCODE_API_KEY`).
@@ -80,7 +85,7 @@ Configure either provider (or both) in Bifrost:
 }
 ```
 
-The default Base URL is `https://opencode.ai/zen`. Override via `network_config.base_url` if needed.
+The default Base URL is `https://opencode.ai/inference`. Override via `network_config.base_url` if needed. Setting the base URL to `https://opencode.ai/zen` uses the legacy `/v1/...` path layout.
 
 </Tab>
 <Tab title="config.json (Go)">
@@ -102,7 +107,7 @@ The default Base URL is `https://opencode.ai/zen`. Override via `network_config.
 }
 ```
 
-The default Base URL is `https://opencode.ai/zen/go`. Override via `network_config.base_url` if needed.
+The default Base URL is `https://opencode.ai/inference/go`. Override via `network_config.base_url` if needed. Setting the base URL to `https://opencode.ai/zen/go` uses the legacy `/v1/...` path layout.
 
 </Tab>
 <Tab title="Go SDK">
@@ -137,7 +142,7 @@ case schemas.OpencodeGo:
 
 # 1. Chat Completions
 
-OpenCode Zen and Go use standard OpenAI Chat Completions format. For full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+OpenCode Console and Go use standard OpenAI Chat Completions format at `/openai/v1/chat/completions`. For full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
 
 ## Request Parameters
 
@@ -235,28 +240,51 @@ Bifrost's custom error converter parses this format transparently. Error types i
 
 # 2. Responses API
 
-The Responses API is converted internally to Chat Completions:
+Both gateways serve the Responses API natively at `/openai/v1/responses`. Requests and responses use the standard OpenAI Responses format, and both non-streaming and streaming (`stream: true`) requests are supported.
 
-```go
-// Responses request → Chat request conversion
-request.ToChatRequest() → ChatCompletion → ToBifrostResponsesResponse()
+```json
+{
+  "model": "gpt-5.5",
+  "input": "Hello"
+}
 ```
-
-Same parameter mapping and message conversion as Chat Completions.
 
 ---
 
-# 3. List Models
+# 3. Anthropic Messages
+
+OpenCode Console and Go serve the Anthropic Messages API natively at `/anthropic/v1/messages`, with non-streaming and streaming support. Requests sent to Bifrost's Anthropic-compatible `/anthropic/v1/messages` endpoint are forwarded to the upstream Messages endpoint using the `anthropic-version: 2023-06-01` header and the configured API key.
+
+Claude and Qwen models use the Messages API natively; other text models are also accepted and translated by the OpenCode gateway. `max_tokens` is required by the Anthropic Messages format. For parameter reference and behavior, see [Anthropic](/providers/supported-providers/anthropic).
+
+---
+
+# 4. Embeddings
+
+OpenCode Console and Go expose OpenAI-compatible embeddings at `/openai/v1/embeddings`.
+
+```json
+{
+  "model": "text-embedding-3-small",
+  "input": "Hello world"
+}
+```
+
+Use any embedding model listed by the gateway's `/v1/models` endpoint.
+
+---
+
+# 5. List Models
 
 OpenCode's model listing endpoint returns the available models for your gateway tier. Model IDs are prefixed with the provider key in Bifrost (e.g., `opencode-go/deepseek-v4-flash`).
 
-**Zen** typically exposes 50+ models across all supported providers. **Go** exposes a curated subset focused on coding agent performance. Available models are discovered automatically at startup via the `/v1/models` endpoint.
+**Console** typically exposes the full catalog across all supported providers. **Go** exposes a curated subset focused on coding agent performance. Available models are discovered automatically at startup via the `/v1/models` endpoint.
 
 ---
 
 ## Pricing
 
-OpenCode Zen pricing is publicly available at [opencode.ai/docs/zen](https://opencode.ai/docs/zen). OpenCode Go pricing is subscription-based. Bifrost does not yet include OpenCode entries in the central [pricing datasheet](https://getbifrost.ai/datasheet).
+OpenCode Console pricing is publicly available at [opencode.ai/docs/console](https://opencode.ai/docs/console/). OpenCode Go pricing is subscription-based. Bifrost does not yet include OpenCode entries in the central [pricing datasheet](https://getbifrost.ai/datasheet).
 
 ### Pricing Overrides
 
@@ -302,13 +330,12 @@ For context window sizes and model capability metadata, point `pricing_url` and 
 
 | Feature | Reason |
 |---------|--------|
-| Embedding | Not offered by OpenCode API |
-| Image Generation | Not offered by OpenCode API |
-| Speech/TTS | Not offered by OpenCode API |
-| Transcription/STT | Not offered by OpenCode API |
-| Batch Operations | Not offered by OpenCode API |
-| File Management | Not offered by OpenCode API |
-| WebSocket Responses | Not offered by OpenCode API |
+| Image Generation | Not supported by this Bifrost provider |
+| Speech/TTS | Not supported by this Bifrost provider |
+| Transcription/STT | Not supported by this Bifrost provider |
+| Batch Operations | Not supported by this Bifrost provider |
+| File Management | Not supported by this Bifrost provider |
+| WebSocket Responses | Not supported by this Bifrost provider |
 
 ---
 
@@ -326,10 +353,14 @@ For context window sizes and model capability metadata, point `pricing_url` and 
 **Impact**: No user impact — error messages are correctly extracted and presented.
 </Accordion>
 
-<Accordion title="Go Models Are a Subset of Zen">
+<Accordion title="Go Models Are a Subset of Console">
 **Severity**: Low
-**Behavior**: OpenCode Go exposes fewer models than Zen. Attempting to use a Zen-only model on Go (e.g., `big-pickle`) returns a model-not-found error.
-**Resolution**: Check [opencode.ai/docs/zen](https://opencode.ai/docs/zen) for the current Go model list, or query `/v1/models` on your Go endpoint.
+**Behavior**: OpenCode Go exposes fewer models than OpenCode Console. Attempting to use a Console-only model on Go (e.g., `big-pickle`) returns a model-not-found error.
+**Resolution**: Check [opencode.ai/docs/console/go](https://opencode.ai/docs/console/go/) for the current Go model list, or query `/v1/models` on your Go endpoint.
+</Accordion>
+
+<Accordion title="Legacy Zen Base URLs">
+**Behavior**: The default base URLs are `https://opencode.ai/inference` (Console) and `https://opencode.ai/inference/go` (Go). Setting `network_config.base_url` to `https://opencode.ai/zen` or `https://opencode.ai/zen/go` keeps the legacy `/v1/...` path layout, including `/v1/messages` for Anthropic Messages.
 </Accordion>
 
 <Accordion title="Cache Behavior Varies by Underlying Model">

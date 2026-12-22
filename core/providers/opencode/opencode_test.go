@@ -33,8 +33,11 @@ func TestOpencodeProviderConstructors(t *testing.T) {
 		if provider.GetProviderKey() != schemas.OpencodeZen {
 			t.Errorf("expected provider key %s, got %s", schemas.OpencodeZen, provider.GetProviderKey())
 		}
-		if provider.networkConfig.BaseURL != "https://opencode.ai/zen" {
-			t.Errorf("expected base URL https://opencode.ai/zen, got %s", provider.networkConfig.BaseURL)
+		if provider.networkConfig.BaseURL != "https://opencode.ai/inference" {
+			t.Errorf("expected base URL https://opencode.ai/inference, got %s", provider.networkConfig.BaseURL)
+		}
+		if provider.paths != defaultOpencodePaths {
+			t.Errorf("expected canonical path layout, got %+v", provider.paths)
 		}
 	})
 
@@ -48,8 +51,75 @@ func TestOpencodeProviderConstructors(t *testing.T) {
 		if provider.GetProviderKey() != schemas.OpencodeGo {
 			t.Errorf("expected provider key %s, got %s", schemas.OpencodeGo, provider.GetProviderKey())
 		}
-		if provider.networkConfig.BaseURL != "https://opencode.ai/zen/go" {
-			t.Errorf("expected base URL https://opencode.ai/zen/go, got %s", provider.networkConfig.BaseURL)
+		if provider.networkConfig.BaseURL != "https://opencode.ai/inference/go" {
+			t.Errorf("expected base URL https://opencode.ai/inference/go, got %s", provider.networkConfig.BaseURL)
+		}
+		if provider.paths != defaultOpencodePaths {
+			t.Errorf("expected canonical path layout, got %+v", provider.paths)
+		}
+	})
+
+	t.Run("custom base URL override is preserved with canonical paths", func(t *testing.T) {
+		config := &schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{BaseURL: "https://gateway.example.com/custom/"},
+		}
+		config.CheckAndSetDefaults()
+		provider, err := NewOpencodeZenProvider(config, nil)
+		if err != nil {
+			t.Fatalf("NewOpencodeZenProvider failed: %v", err)
+		}
+		if provider.networkConfig.BaseURL != "https://gateway.example.com/custom" {
+			t.Errorf("expected trimmed custom base URL, got %s", provider.networkConfig.BaseURL)
+		}
+		if provider.paths != defaultOpencodePaths {
+			t.Errorf("expected canonical path layout for custom base URL, got %+v", provider.paths)
+		}
+	})
+}
+
+func TestOpencodeLegacyPathLayout(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		baseURL  string
+		wantPath opencodePaths
+	}{
+		{name: "legacy zen base URL", baseURL: "https://opencode.ai/zen", wantPath: legacyOpencodePaths},
+		{name: "legacy zen base URL with trailing slash", baseURL: "https://opencode.ai/zen/", wantPath: legacyOpencodePaths},
+		{name: "legacy go base URL", baseURL: "https://opencode.ai/zen/go", wantPath: legacyOpencodePaths},
+		{name: "canonical zen base URL", baseURL: "https://opencode.ai/inference", wantPath: defaultOpencodePaths},
+		{name: "canonical go base URL", baseURL: "https://opencode.ai/inference/go", wantPath: defaultOpencodePaths},
+		{name: "custom base URL", baseURL: "https://gateway.example.com/custom", wantPath: defaultOpencodePaths},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveOpencodePaths(tc.baseURL); got != tc.wantPath {
+				t.Errorf("resolveOpencodePaths(%q) = %+v, want %+v", tc.baseURL, got, tc.wantPath)
+			}
+		})
+	}
+
+	t.Run("legacy messages auth uses x-api-key", func(t *testing.T) {
+		provider := &opencodeProvider{paths: legacyOpencodePaths}
+		key := schemas.Key{Value: *schemas.NewSecretVar("opencode-test-key")}
+		headers := provider.anthropicHeaders(newTestOpencodeCtx(t, nil), key)
+		if headers["x-api-key"] != "opencode-test-key" {
+			t.Errorf("x-api-key = %q, want legacy key header", headers["x-api-key"])
+		}
+		if headers["anthropic-version"] != "2023-06-01" {
+			t.Errorf("anthropic-version = %q, want 2023-06-01", headers["anthropic-version"])
+		}
+	})
+
+	t.Run("canonical messages auth uses bearer only", func(t *testing.T) {
+		provider := &opencodeProvider{paths: defaultOpencodePaths}
+		key := schemas.Key{Value: *schemas.NewSecretVar("opencode-test-key")}
+		headers := provider.anthropicHeaders(newTestOpencodeCtx(t, nil), key)
+		if headers["Authorization"] != "Bearer opencode-test-key" {
+			t.Errorf("Authorization = %q, want bearer key header", headers["Authorization"])
+		}
+		if _, hasLegacyKey := headers["x-api-key"]; hasLegacyKey {
+			t.Error("canonical Messages request unexpectedly carried x-api-key")
 		}
 	})
 }
@@ -80,10 +150,6 @@ func TestOpencodeUnsupportedOperations(t *testing.T) {
 		}},
 		{name: "TextCompletionStream", requestType: schemas.TextCompletionStreamRequest, invoke: func(p *opencodeProvider) *schemas.BifrostError {
 			_, err := p.TextCompletionStream(nil, nil, nil, schemas.Key{}, nil)
-			return err
-		}},
-		{name: "Embedding", requestType: schemas.EmbeddingRequest, invoke: func(p *opencodeProvider) *schemas.BifrostError {
-			_, err := p.Embedding(nil, schemas.Key{}, nil)
 			return err
 		}},
 		{name: "Rerank", requestType: schemas.RerankRequest, invoke: func(p *opencodeProvider) *schemas.BifrostError {
@@ -299,33 +365,15 @@ func TestOpencodeUnsupportedOperations(t *testing.T) {
 	}
 }
 
-// TestOpencodeResponsesRouting verifies the Responses routing split between the
-// two gateways: Go forwards Responses calls to its native /v1/responses endpoint,
-// while Zen falls back to /v1/chat/completions because its upstream does not
-// implement the Responses API (see https://github.com/maximhq/bifrost/issues/6778).
+// TestOpencodeResponsesRouting verifies that OpenAI Responses requests on both
+// gateways use the canonical native /openai/v1/responses endpoint for
+// non-streaming and streaming calls.
 func TestOpencodeResponsesRouting(t *testing.T) {
 	const (
 		model     = "opencode-test-model"
 		apiKey    = "opencode-test-key"
 		inputText = "exercise responses routing"
 	)
-
-	// chatResponse is the OpenAI chat-completions payload served to Zen. Its id
-	// flows through ToBifrostResponsesResponse, so the provider surfaces it as the
-	// Responses response id.
-	chatResponse := `{"id":"chatcmpl-regular","object":"chat.completion","model":"opencode-test-model",` +
-		`"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`
-
-	// chatStream emits a minimal SSE stream: a role-bearing delta triggers the
-	// created/in_progress lifecycle, then a content delta and a terminal chunk.
-	chatStream := "" +
-		`data: {"id":"chatcmpl-stream","object":"chat.completion.chunk","model":"opencode-test-model",` +
-		`"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}` + "\n\n" +
-		`data: {"id":"chatcmpl-stream","object":"chat.completion.chunk","model":"opencode-test-model",` +
-		`"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}` + "\n\n" +
-		`data: {"id":"chatcmpl-stream","object":"chat.completion.chunk","model":"opencode-test-model",` +
-		`"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
-		"data: [DONE]\n\n"
 
 	responsesResponse := `{"id":"resp_regular","object":"response","model":"opencode-test-model","output":[]}`
 	responsesStream := `data: {"type":"response.completed","sequence_number":1,"response":{"id":"resp_stream","object":"response","model":"opencode-test-model","output":[]}}` + "\n\n"
@@ -343,11 +391,7 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			zen := tc.providerKey == schemas.OpencodeZen
-			expectedPath := "/v1/chat/completions"
-			if !zen {
-				expectedPath = "/v1/responses"
-			}
+			const expectedPath = "/openai/v1/responses"
 
 			type capturedRequest struct {
 				method        string
@@ -366,13 +410,11 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
-
 				var payload map[string]any
 				if err := json.Unmarshal(body, &payload); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
-
 				mu.Lock()
 				captures = append(captures, capturedRequest{
 					method:        r.Method,
@@ -382,22 +424,7 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 				})
 				mu.Unlock()
 
-				streaming, _ := payload["stream"].(bool)
-				if zen {
-					// Chat-completions wire format, as the fallback routes through
-					// the OpenAI chat handler.
-					w.Header().Set("Content-Type", "application/json")
-					if streaming {
-						w.Header().Set("Content-Type", "text/event-stream")
-						_, _ = fmt.Fprint(w, chatStream)
-					} else {
-						_, _ = fmt.Fprint(w, chatResponse)
-					}
-					return
-				}
-
-				// Native responses wire format.
-				if streaming {
+				if streaming, _ := payload["stream"].(bool); streaming {
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = fmt.Fprint(w, responsesStream)
 					return
@@ -431,6 +458,7 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 
 			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "openai")
 			response, bifrostErr := provider.Responses(ctx, key, newRequest())
 			if bifrostErr != nil {
 				t.Fatalf("Responses: %v", bifrostErr)
@@ -441,10 +469,8 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 
 			streamCtx, streamCancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
 			defer streamCancel()
-			postHookRunner := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, _ *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
-				return result, nil
-			}
-			stream, bifrostErr := provider.ResponsesStream(streamCtx, postHookRunner, nil, key, newRequest())
+			streamCtx.SetValue(schemas.BifrostContextKeyIntegrationType, "openai")
+			stream, bifrostErr := provider.ResponsesStream(streamCtx, passthroughPostHookRunner, nil, key, newRequest())
 			if bifrostErr != nil {
 				t.Fatalf("ResponsesStream: %v", bifrostErr)
 			}
@@ -477,16 +503,13 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 				if gotModel, _ := capture.body["model"].(string); gotModel != model {
 					t.Errorf("request model = %q, want %q", gotModel, model)
 				}
-
-				bodyField := "messages"
-				if !zen {
-					bodyField = "input"
+				input, ok := capture.body["input"].([]any)
+				if !ok || len(input) != 1 {
+					t.Errorf("request input = %#v, want one input item", capture.body["input"])
 				}
-				messages, ok := capture.body[bodyField].([]any)
-				if !ok || len(messages) != 1 {
-					t.Errorf("request %s = %#v, want one message", bodyField, capture.body[bodyField])
+				if _, hasMessages := capture.body["messages"]; hasMessages {
+					t.Errorf("request unexpectedly carried chat-completions messages: %#v", capture.body)
 				}
-
 				if streaming, _ := capture.body["stream"].(bool); streaming {
 					seenStreaming = true
 				} else {
@@ -495,6 +518,313 @@ func TestOpencodeResponsesRouting(t *testing.T) {
 			}
 			if !seenRegular || !seenStreaming {
 				t.Errorf("saw regular=%t streaming=%t requests, want both", seenRegular, seenStreaming)
+			}
+		})
+	}
+}
+
+// TestOpencodeAnthropicMessagesRouting verifies that requests arriving through
+// Bifrost's Anthropic Messages integration use the native upstream
+// /anthropic/v1/messages endpoint, including streaming, auth, session, and API
+// version headers.
+func TestOpencodeAnthropicMessagesRouting(t *testing.T) {
+	const (
+		model     = "opencode-test-model"
+		apiKey    = "opencode-test-key"
+		inputText = "exercise anthropic messages routing"
+	)
+
+	anthropicResponse := `{"id":"msg_regular","type":"message","role":"assistant","model":"opencode-test-model","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}`
+	anthropicStream := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_stream","type":"message","role":"assistant","model":"opencode-test-model","content":[],"stop_reason":null,"usage":{"input_tokens":2,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}` + "\n\n" +
+		"event: content_block_stop\n" +
+		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}` + "\n\n" +
+		"event: message_stop\n" +
+		`data: {"type":"message_stop"}` + "\n\n"
+
+	for _, tc := range []struct {
+		name        string
+		providerKey schemas.ModelProvider
+		newProvider func(*schemas.ProviderConfig) (*opencodeProvider, error)
+	}{
+		{name: "Zen", providerKey: schemas.OpencodeZen, newProvider: func(config *schemas.ProviderConfig) (*opencodeProvider, error) {
+			return NewOpencodeZenProvider(config, nil)
+		}},
+		{name: "Go", providerKey: schemas.OpencodeGo, newProvider: func(config *schemas.ProviderConfig) (*opencodeProvider, error) {
+			return NewOpencodeGoProvider(config, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const expectedPath = "/anthropic/v1/messages"
+
+			type capturedRequest struct {
+				method           string
+				path             string
+				authorization    string
+				anthropicVersion string
+				opencodeSession  string
+				body             map[string]any
+			}
+
+			var (
+				mu       sync.Mutex
+				captures []capturedRequest
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(body, &payload); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				captures = append(captures, capturedRequest{
+					method:           r.Method,
+					path:             r.URL.Path,
+					authorization:    r.Header.Get("Authorization"),
+					anthropicVersion: r.Header.Get("anthropic-version"),
+					opencodeSession:  r.Header.Get(OpencodeSessionHeader),
+					body:             payload,
+				})
+				mu.Unlock()
+
+				if streaming, _ := payload["stream"].(bool); streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, anthropicStream)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, anthropicResponse)
+			}))
+			defer server.Close()
+
+			provider, err := tc.newProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{
+					BaseURL:                        server.URL,
+					DefaultRequestTimeoutInSeconds: 10,
+				},
+			})
+			if err != nil {
+				t.Fatalf("new provider: %v", err)
+			}
+
+			newRequest := func() *schemas.BifrostResponsesRequest {
+				return &schemas.BifrostResponsesRequest{
+					Provider: tc.providerKey,
+					Model:    model,
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr(inputText)},
+					}},
+					Params: &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(16)},
+				}
+			}
+			key := schemas.Key{Value: *schemas.NewSecretVar(apiKey)}
+			newCtx := func() *schemas.BifrostContext {
+				ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+				t.Cleanup(cancel)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, string(schemas.Anthropic))
+				ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{OpencodeSessionHeader: "client-sess-abc"})
+				setOpencodeVirtualKey(ctx, "vk-1")
+				return ctx
+			}
+
+			response, bifrostErr := provider.Responses(newCtx(), key, newRequest())
+			if bifrostErr != nil {
+				t.Fatalf("Responses: %v", bifrostErr)
+			}
+			if response == nil || response.ID == nil || *response.ID != "msg_regular" {
+				t.Fatalf("Responses returned %#v, want response id msg_regular", response)
+			}
+
+			stream, bifrostErr := provider.ResponsesStream(newCtx(), passthroughPostHookRunner, nil, key, newRequest())
+			if bifrostErr != nil {
+				t.Fatalf("ResponsesStream: %v", bifrostErr)
+			}
+			streamed := false
+			for chunk := range stream {
+				if chunk != nil {
+					streamed = true
+				}
+			}
+			if !streamed {
+				t.Fatal("ResponsesStream completed without emitting a response chunk")
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(captures) != 2 {
+				t.Fatalf("upstream request count = %d, want 2", len(captures))
+			}
+			seenRegular, seenStreaming := false, false
+			for _, capture := range captures {
+				if capture.method != http.MethodPost {
+					t.Errorf("request method = %q, want %q", capture.method, http.MethodPost)
+				}
+				if capture.path != expectedPath {
+					t.Errorf("request path = %q, want %q", capture.path, expectedPath)
+				}
+				if capture.authorization != "Bearer "+apiKey {
+					t.Errorf("Authorization = %q, want %q", capture.authorization, "Bearer "+apiKey)
+				}
+				if capture.anthropicVersion != "2023-06-01" {
+					t.Errorf("anthropic-version = %q, want %q", capture.anthropicVersion, "2023-06-01")
+				}
+				if capture.opencodeSession != "vk-1:client-sess-abc" {
+					t.Errorf("x-opencode-session = %q, want %q", capture.opencodeSession, "vk-1:client-sess-abc")
+				}
+				if gotModel, _ := capture.body["model"].(string); gotModel != model {
+					t.Errorf("request model = %q, want %q", gotModel, model)
+				}
+				if gotMaxTokens, _ := capture.body["max_tokens"].(float64); gotMaxTokens != 16 {
+					t.Errorf("request max_tokens = %v, want 16", capture.body["max_tokens"])
+				}
+				messages, ok := capture.body["messages"].([]any)
+				if !ok || len(messages) != 1 {
+					t.Errorf("request messages = %#v, want one message", capture.body["messages"])
+				}
+				if streaming, _ := capture.body["stream"].(bool); streaming {
+					seenStreaming = true
+				} else {
+					seenRegular = true
+				}
+			}
+			if !seenRegular || !seenStreaming {
+				t.Errorf("saw regular=%t streaming=%t requests, want both", seenRegular, seenStreaming)
+			}
+		})
+	}
+}
+
+// TestOpencodeEmbeddingRouting verifies that embeddings on both gateways use
+// the canonical native /openai/v1/embeddings endpoint with auth and session
+// headers attached.
+func TestOpencodeEmbeddingRouting(t *testing.T) {
+	const (
+		model  = "opencode-test-model"
+		apiKey = "opencode-test-key"
+	)
+	for _, tc := range []struct {
+		name        string
+		providerKey schemas.ModelProvider
+		newProvider func(*schemas.ProviderConfig) (*opencodeProvider, error)
+	}{
+		{name: "Zen", providerKey: schemas.OpencodeZen, newProvider: func(config *schemas.ProviderConfig) (*opencodeProvider, error) {
+			return NewOpencodeZenProvider(config, nil)
+		}},
+		{name: "Go", providerKey: schemas.OpencodeGo, newProvider: func(config *schemas.ProviderConfig) (*opencodeProvider, error) {
+			return NewOpencodeGoProvider(config, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const expectedPath = "/openai/v1/embeddings"
+
+			type capturedRequest struct {
+				method          string
+				path            string
+				authorization   string
+				opencodeSession string
+				body            map[string]any
+			}
+			var (
+				mu       sync.Mutex
+				captures []capturedRequest
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(body, &payload); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				captures = append(captures, capturedRequest{
+					method:          r.Method,
+					path:            r.URL.Path,
+					authorization:   r.Header.Get("Authorization"),
+					opencodeSession: r.Header.Get(OpencodeSessionHeader),
+					body:            payload,
+				})
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, wireEmbeddingJSON)
+			}))
+			defer server.Close()
+
+			provider, err := tc.newProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{
+					BaseURL:                        server.URL,
+					DefaultRequestTimeoutInSeconds: 10,
+				},
+			})
+			if err != nil {
+				t.Fatalf("new provider: %v", err)
+			}
+
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{OpencodeSessionHeader: "client-sess-abc"})
+			setOpencodeVirtualKey(ctx, "vk-1")
+
+			key := schemas.Key{Value: *schemas.NewSecretVar(apiKey)}
+			request := &schemas.BifrostEmbeddingRequest{
+				Provider: tc.providerKey,
+				Model:    model,
+				Input: []schemas.EmbeddingInputItem{{
+					Content: schemas.EmbeddingContent{{
+						Type: schemas.EmbeddingContentPartTypeText,
+						Text: schemas.Ptr("hello"),
+					}},
+				}},
+			}
+			response, bifrostErr := provider.Embedding(ctx, key, request)
+			if bifrostErr != nil {
+				t.Fatalf("Embedding: %v", bifrostErr)
+			}
+			if response == nil || len(response.Data) != 1 {
+				t.Fatalf("Embedding returned %#v, want one embedding", response)
+			}
+			if got := len(response.Data[0].Embedding.EmbeddingArray); got != 2 {
+				t.Errorf("embedding vector length = %d, want 2", got)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(captures) != 1 {
+				t.Fatalf("upstream request count = %d, want 1", len(captures))
+			}
+			capture := captures[0]
+			if capture.method != http.MethodPost {
+				t.Errorf("request method = %q, want %q", capture.method, http.MethodPost)
+			}
+			if capture.path != expectedPath {
+				t.Errorf("request path = %q, want %q", capture.path, expectedPath)
+			}
+			if capture.authorization != "Bearer "+apiKey {
+				t.Errorf("Authorization = %q, want %q", capture.authorization, "Bearer "+apiKey)
+			}
+			if capture.opencodeSession != "vk-1:client-sess-abc" {
+				t.Errorf("x-opencode-session = %q, want %q", capture.opencodeSession, "vk-1:client-sess-abc")
+			}
+			if gotModel, _ := capture.body["model"].(string); gotModel != model {
+				t.Errorf("request model = %q, want %q", gotModel, model)
+			}
+			if _, ok := capture.body["input"]; !ok {
+				t.Errorf("request body missing input: %#v", capture.body)
 			}
 		})
 	}
@@ -518,8 +848,11 @@ type opencodeOp string
 const (
 	opChat            opencodeOp = "chat"
 	opResponses       opencodeOp = "responses"
+	opMessages        opencodeOp = "messages"
+	opEmbedding       opencodeOp = "embedding"
 	opChatStream      opencodeOp = "chat-stream"
 	opResponsesStream opencodeOp = "responses-stream"
+	opMessagesStream  opencodeOp = "messages-stream"
 	opListModels      opencodeOp = "list-models"
 )
 
@@ -530,6 +863,20 @@ var (
 		"data: " + `{"id":"chatcmpl-stream","object":"chat.completion.chunk","model":"` + wireTestModel + `","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n\n"
 	wireResponsesJSON = `{"id":"resp_regular","object":"response","model":"` + wireTestModel + `","output":[]}`
 	wireResponsesSSE  = "data: " + `{"type":"response.completed","sequence_number":1,"response":{"id":"resp_stream","object":"response","model":"` + wireTestModel + `","output":[]}}` + "\n\n"
+	wireEmbeddingJSON = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"` + wireTestModel + `","usage":{"prompt_tokens":2,"total_tokens":2}}`
+	wireAnthropicJSON = `{"id":"msg_regular","type":"message","role":"assistant","model":"` + wireTestModel + `","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}`
+	wireAnthropicSSE  = "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_stream","type":"message","role":"assistant","model":"` + wireTestModel + `","content":[],"stop_reason":null,"usage":{"input_tokens":2,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}` + "\n\n" +
+		"event: content_block_stop\n" +
+		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}` + "\n\n" +
+		"event: message_stop\n" +
+		`data: {"type":"message_stop"}` + "\n\n"
 )
 
 // wireCapture is a single request observed by the mock upstream.
@@ -625,6 +972,29 @@ func newWireResponsesRequest(providerKey schemas.ModelProvider) *schemas.Bifrost
 	}
 }
 
+// newWireMessagesRequest builds a minimal Anthropic Messages request shape for
+// the wire tests; max_tokens is required by the Anthropic Messages endpoint.
+func newWireMessagesRequest(providerKey schemas.ModelProvider) *schemas.BifrostResponsesRequest {
+	request := newWireResponsesRequest(providerKey)
+	request.Params = &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(16)}
+	return request
+}
+
+// newWireEmbeddingRequest builds a minimal user embedding request for the wire
+// tests.
+func newWireEmbeddingRequest(providerKey schemas.ModelProvider) *schemas.BifrostEmbeddingRequest {
+	return &schemas.BifrostEmbeddingRequest{
+		Provider: providerKey,
+		Model:    wireTestModel,
+		Input: []schemas.EmbeddingInputItem{{
+			Content: schemas.EmbeddingContent{{
+				Type: schemas.EmbeddingContentPartTypeText,
+				Text: schemas.Ptr("hello"),
+			}},
+		}},
+	}
+}
+
 // drainStream consumes a stream channel to completion.
 func drainStream(t *testing.T, ch chan *schemas.BifrostStreamChunk) {
 	t.Helper()
@@ -650,14 +1020,25 @@ func runOpencodeOp(t *testing.T, provider *opencodeProvider, ctx *schemas.Bifros
 		if bifrostErr != nil {
 			t.Fatalf("Responses: %v", bifrostErr)
 		}
-		// Zen serves Responses through /v1/chat/completions, so the id comes
-		// from the chat payload there.
-		wantID := "resp_regular"
-		if provider.fallbackResponsesToChat {
-			wantID = "chatcmpl-test"
+		if response == nil || response.ID == nil || *response.ID != "resp_regular" {
+			t.Fatalf("Responses returned %#v, want response id resp_regular", response)
 		}
-		if response == nil || response.ID == nil || *response.ID != wantID {
-			t.Fatalf("Responses returned %#v, want response id %s", response, wantID)
+	case opMessages:
+		ctx.SetValue(schemas.BifrostContextKeyIntegrationType, string(schemas.Anthropic))
+		response, bifrostErr := provider.Responses(ctx, key, newWireMessagesRequest(provider.providerKey))
+		if bifrostErr != nil {
+			t.Fatalf("Responses (messages): %v", bifrostErr)
+		}
+		if response == nil || response.ID == nil || *response.ID != "msg_regular" {
+			t.Fatalf("Responses (messages) returned %#v, want response id msg_regular", response)
+		}
+	case opEmbedding:
+		response, bifrostErr := provider.Embedding(ctx, key, newWireEmbeddingRequest(provider.providerKey))
+		if bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr)
+		}
+		if response == nil || len(response.Data) != 1 {
+			t.Fatalf("Embedding returned %#v, want one embedding", response)
 		}
 	case opChatStream:
 		ch, bifrostErr := provider.ChatCompletionStream(ctx, passthroughPostHookRunner, nil, key, newWireChatRequest(provider.providerKey))
@@ -669,6 +1050,13 @@ func runOpencodeOp(t *testing.T, provider *opencodeProvider, ctx *schemas.Bifros
 		ch, bifrostErr := provider.ResponsesStream(ctx, passthroughPostHookRunner, nil, key, newWireResponsesRequest(provider.providerKey))
 		if bifrostErr != nil {
 			t.Fatalf("ResponsesStream: %v", bifrostErr)
+		}
+		drainStream(t, ch)
+	case opMessagesStream:
+		ctx.SetValue(schemas.BifrostContextKeyIntegrationType, string(schemas.Anthropic))
+		ch, bifrostErr := provider.ResponsesStream(ctx, passthroughPostHookRunner, nil, key, newWireMessagesRequest(provider.providerKey))
+		if bifrostErr != nil {
+			t.Fatalf("ResponsesStream (messages): %v", bifrostErr)
 		}
 		drainStream(t, ch)
 	case opListModels:
@@ -723,7 +1111,7 @@ func newOpencodeWireProvider(t *testing.T, newProvider func(*schemas.ProviderCon
 		case r.URL.Path == "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
-		case r.URL.Path == "/v1/chat/completions":
+		case r.URL.Path == "/openai/v1/chat/completions":
 			if streaming, _ := payload["stream"].(bool); streaming {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprint(w, wireChatSSE)
@@ -731,7 +1119,7 @@ func newOpencodeWireProvider(t *testing.T, newProvider func(*schemas.ProviderCon
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, wireChatJSON)
-		case r.URL.Path == "/v1/responses":
+		case r.URL.Path == "/openai/v1/responses":
 			if streaming, _ := payload["stream"].(bool); streaming {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprint(w, wireResponsesSSE)
@@ -739,6 +1127,17 @@ func newOpencodeWireProvider(t *testing.T, newProvider func(*schemas.ProviderCon
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, wireResponsesJSON)
+		case r.URL.Path == "/anthropic/v1/messages":
+			if streaming, _ := payload["stream"].(bool); streaming {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, wireAnthropicSSE)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, wireAnthropicJSON)
+		case r.URL.Path == "/openai/v1/embeddings":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, wireEmbeddingJSON)
 		default:
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
 		}
@@ -796,7 +1195,7 @@ func TestOpencodeSessionHeaderOnWire(t *testing.T) {
 			}{
 				{
 					name: "client-sent header forwarded on every inference op",
-					ops:  []opencodeOp{opChat, opResponses, opChatStream, opResponsesStream},
+					ops:  []opencodeOp{opChat, opResponses, opMessages, opEmbedding, opChatStream, opResponsesStream, opMessagesStream},
 					setupCtx: func(t *testing.T) *schemas.BifrostContext {
 						ctx := newOpencodeWireCtx(t, map[string]string{OpencodeSessionHeader: "client-sess-abc"})
 						setOpencodeVirtualKey(ctx, "vk-1")
@@ -828,7 +1227,7 @@ func TestOpencodeSessionHeaderOnWire(t *testing.T) {
 				},
 				{
 					name: "synthesized UUID when no signal at all",
-					ops:  []opencodeOp{opChat, opResponses, opChatStream, opResponsesStream},
+					ops:  []opencodeOp{opChat, opResponses, opMessages, opEmbedding, opChatStream, opResponsesStream, opMessagesStream},
 					setupCtx: func(t *testing.T) *schemas.BifrostContext {
 						ctx := newOpencodeWireCtx(t, nil)
 						setOpencodeVirtualKey(ctx, "vk-1")
