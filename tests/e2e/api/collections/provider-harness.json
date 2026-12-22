@@ -280183,7 +280183,7 @@
     },
     {
       "name": "257. OpenAI ChatGPT Codex passthrough stream dispatch",
-      "description": "Server regression for Codex native responses routed through /chatgpt_passthrough. Requires openaiKey to contain a valid ChatGPT subscription access token, not an OpenAI API key. Input is intentionally invalid so ChatGPT rejects without generating output. Synthetic cases: original Edge logs did not retain raw request or response payloads. The two responses cases must take passthrough_stream and retain native upstream 400 errors. The model list case Codex sends with ChatGPT sign-in must reach the ChatGPT backend through unary passthrough. No case may fall back to a normal inference request or operator key. Authentication, policy, rate-limit and upstream failures must fail, not skip.",
+      "description": "Server regression for Codex native responses routed through /chatgpt_passthrough. Requires openaiKey to contain a valid ChatGPT subscription access token, not an OpenAI API key. Input is intentionally invalid so ChatGPT rejects without generating output. Synthetic cases: original Edge logs did not retain raw request or response payloads. The two responses cases must take passthrough_stream and retain native upstream 400 errors. The model list case Codex sends with ChatGPT sign-in must reach the ChatGPT backend through unary passthrough, as must the image, realtime, compaction and memory routes, whose cases send input ChatGPT rejects without generating anything. Unlisted paths and wrong methods under /chatgpt_passthrough must get the gateway's JSON 404 or 405. No case may fall back to a normal inference request or operator key. Authentication, policy, rate-limit and upstream failures must fail, not skip.",
       "item": [
         {
           "name": "257.1 OpenAI ChatGPT Codex passthrough stream omitted [EXPECT-400]",
@@ -280601,6 +280601,501 @@
                 "exec": [
                   "pm.test(\"A GET on the Codex responses route that is not a WebSocket upgrade keeps the 405\", function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(405);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.8 OpenAI ChatGPT Codex passthrough image generation without a prompt [EXPECT-400]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{chatgptAccessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"gpt-image-2\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "images",
+                "generations"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs a ChatGPT sign-in token (CHATGPT_ACCESS_TOKEN); an OpenAI API key never takes the caller-token path.",
+                  "if (!pm.variables.get('chatgptAccessToken')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Synthetic: no prompt, so ChatGPT rejects the request without generating an image.",
+                  "pm.test(\"Missing prompt is ChatGPT's native 400, not the gateway's 405\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.param, pm.response.text()).to.equal(\"prompt\");",
+                  "});",
+                  "pm.test(\"Codex image generation reaches the ChatGPT backend through unary passthrough\", function () {",
+                  "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.9 OpenAI ChatGPT Codex passthrough image edit without images [EXPECT-400]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{chatgptAccessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"gpt-image-2\", \"prompt\": \"make it blue\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "images",
+                "edits"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs a ChatGPT sign-in token (CHATGPT_ACCESS_TOKEN); an OpenAI API key never takes the caller-token path.",
+                  "if (!pm.variables.get('chatgptAccessToken')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Synthetic: no images, so ChatGPT rejects the request without generating an image.",
+                  "pm.test(\"Missing images is ChatGPT's native 400, not the gateway's 405\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.param, pm.response.text()).to.equal(\"images\");",
+                  "});",
+                  "pm.test(\"Codex image edit reaches the ChatGPT backend through unary passthrough\", function () {",
+                  "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.10 OpenAI ChatGPT Codex passthrough realtime call with an invalid offer [EXPECT-400]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{chatgptAccessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"sdp\": \"not-an-sdp-offer\", \"session\": {\"model\": \"gpt-live-1.1-codex\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/realtime/calls",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "realtime",
+                "calls"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs a ChatGPT sign-in token (CHATGPT_ACCESS_TOKEN); an OpenAI API key never takes the caller-token path.",
+                  "if (!pm.variables.get('chatgptAccessToken')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Synthetic: Codex's ChatGPT body shape with an offer that does not parse, so no voice session starts.",
+                  "pm.test(\"An invalid offer is ChatGPT's native 400, not the gateway's 405\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.code, pm.response.text()).to.equal(\"invalid_offer\");",
+                  "});",
+                  "pm.test(\"Codex realtime call reaches the ChatGPT backend through unary passthrough\", function () {",
+                  "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.11 OpenAI ChatGPT Codex passthrough realtime call with a top-level model [EXPECT-400]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-not-a-chatgpt-token"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"gpt-6.3-astra\", \"sdp\": \"v=0\", \"session\": {\"model\": \"gpt-live-1.1-codex\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/realtime/calls",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "realtime",
+                "calls"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The call runs session.model, which governance does not read; a top-level model would admit it on another name.",
+                  "pm.test(\"A realtime call that also names a top-level model is refused by the gateway\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.include(\"remove the top-level model\");",
+                  "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.not.equal(\"passthrough\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.12 OpenAI ChatGPT Codex passthrough compaction route is forwarded [EXPECT-4XX]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{chatgptAccessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"gpt-5.5\", \"input\": []}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/responses/compact",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "responses",
+                "compact"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs a ChatGPT sign-in token (CHATGPT_ACCESS_TOKEN); an OpenAI API key never takes the caller-token path.",
+                  "if (!pm.variables.get('chatgptAccessToken')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Older Codex clients call this route. ChatGPT's own answer (currently 404) is passed back unchanged; the gateway must not answer 405.",
+                  "pm.test(\"Codex compaction is not refused by the gateway\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.not.equal(405);",
+                  "});",
+                  "pm.test(\"Codex compaction reaches the ChatGPT backend through unary passthrough\", function () {",
+                  "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.13 OpenAI ChatGPT Codex passthrough memory summary route is forwarded [EXPECT-4XX]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{chatgptAccessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"gpt-5.5\", \"traces\": []}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/memories/trace_summarize",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "memories",
+                "trace_summarize"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs a ChatGPT sign-in token (CHATGPT_ACCESS_TOKEN); an OpenAI API key never takes the caller-token path.",
+                  "if (!pm.variables.get('chatgptAccessToken')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// ChatGPT's own answer (currently 404) is passed back unchanged; the gateway must not answer 405.",
+                  "pm.test(\"Codex memory summary is not refused by the gateway\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.not.equal(405);",
+                  "});",
+                  "pm.test(\"Codex memory summary reaches the ChatGPT backend through unary passthrough\", function () {",
+                  "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.14 OpenAI ChatGPT passthrough unlisted path [EXPECT-404]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-not-a-chatgpt-token"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/conversation",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "conversation"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A path outside the Codex routes is a JSON 404, not the dashboard's plain-text 405\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(404);",
+                  "  pm.expect(pm.response.headers.get(\"content-type\"), pm.response.text()).to.include(\"application/json\");",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.equal(\"no passthrough route matches the request path\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.15 OpenAI ChatGPT Codex passthrough image route with the wrong method [EXPECT-405]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-not-a-chatgpt-token"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "images",
+                "generations"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A wrong method on a Codex route is a JSON 405 naming the allowed method, not the dashboard HTML\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(405);",
+                  "  pm.expect(pm.response.headers.get(\"content-type\"), pm.response.text()).to.include(\"application/json\");",
+                  "  pm.expect(pm.response.headers.get(\"allow\"), pm.response.text()).to.equal(\"POST\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "257.16 OpenAI ChatGPT Codex passthrough responses PUT [EXPECT-405]",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-not-a-chatgpt-token"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A wrong method on the responses route names the relay's GET and the router's POST\", function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(405);",
+                  "  var allow = (pm.response.headers.get(\"allow\") || \"\").split(\",\").map(function (m) { return m.trim(); });",
+                  "  pm.expect(allow, pm.response.text()).to.include.members([\"POST\", \"GET\"]);",
                   "});"
                 ]
               }

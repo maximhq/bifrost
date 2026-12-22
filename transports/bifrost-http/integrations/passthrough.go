@@ -110,6 +110,8 @@ const (
 	chatGPTPassthroughPrefix  = "/chatgpt_passthrough"
 	chatGPTCodexModelsPath    = "/backend-api/codex/models"
 	chatGPTCodexResponsesPath = "/backend-api/codex/responses"
+	// chatGPTCodexRealtimeCallsPath creates a realtime voice call; its body names the model at session.model.
+	chatGPTCodexRealtimeCallsPath = "/backend-api/codex/realtime/calls"
 
 	// ChatGPTCodexResponsesRoute is the Codex responses route. A POST streams over HTTP; a
 	// WebSocket upgrade on the same path is served by the Codex WebSocket relay.
@@ -190,8 +192,17 @@ func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 		StripPrefix: []string{
 			chatGPTPassthroughPrefix,
 		},
-		// The GET upgrade on the responses path is registered by the Codex WebSocket relay.
 		AllowedRoutes: chatGPTCodexAllowedRoutes(),
+		// The GET upgrade on the responses path is registered by the Codex WebSocket relay.
+		ExternalRoutes: []PassthroughRoute{{Method: fasthttp.MethodGet, Path: ChatGPTCodexResponsesRoute}},
+		// A realtime call names its model at session.model, which governance does not read: a key
+		// that restricts models is refused for naming none, and one that allows every model passes.
+		// Budgets and rate limits set for the voice model itself are therefore not applied to it;
+		// key-level and wildcard limits are. A top-level model would let a restricted key be
+		// admitted on one model while chatgpt.com runs another, so it is refused.
+		NestedModelPath: func(method, path string) bool {
+			return method == fasthttp.MethodPost && path == chatGPTCodexRealtimeCallsPath
+		},
 	})
 }
 
@@ -201,7 +212,7 @@ func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 var chatGPTCodexPostRoutes = [...]string{
 	"/backend-api/codex/images/generations",
 	"/backend-api/codex/images/edits",
-	"/backend-api/codex/realtime/calls",
+	chatGPTCodexRealtimeCallsPath,
 	"/backend-api/codex/memories/trace_summarize",
 	chatGPTCodexResponsesPath + "/compact",
 }

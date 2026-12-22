@@ -55,6 +55,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -573,6 +574,16 @@ type PassthroughConfig struct {
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
 	AllowedRoutes []PassthroughRoute
+	// ExternalRoutes are method+path pairs under StripPrefix that another handler registers (a
+	// WebSocket upgrade). They are never forwarded here; they only complete the Allow header a
+	// restricted router answers a wrong method with.
+	ExternalRoutes []PassthroughRoute
+	// NestedModelPath reports requests whose body names the model where governance does not read it
+	// (a Codex realtime call names it at session.model). Such a request may not also name a model
+	// where governance does read it (a top-level "model" or a model form field): governance would
+	// admit it on that name while the upstream runs the nested one, so it is refused with a 400.
+	NestedModelPath func(method, path string) bool
+
 	StreamingPath func(method, path string) bool   // optional: decides which requests stream, replacing the generic markers
 	ModelFreePath func(method, path string) bool   // optional: requests that run no model, so model allowlists are skipped
 	PathModel     func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
@@ -3971,21 +3982,28 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 }
 
 // handleUnmatchedPassthroughRoute answers a request under a restricted passthrough prefix
-// that matches none of its AllowedRoutes. Nothing is forwarded.
+// that matches none of its AllowedRoutes. Nothing is forwarded. The path is compared as the router
+// matched it (the raw path), so a non-canonical spelling of a listed path gets the 404, not a 405
+// naming the method it was sent with. The request's own method is never advertised: it reached this
+// handler, so nothing serves it on this server.
 func (g *GenericRouter) handleUnmatchedPassthroughRoute(ctx *fasthttp.RequestCtx) {
 	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 		return err
 	}
-	path := string(ctx.Path())
+	path := string(ctx.Request.URI().PathOriginal())
+	method := string(ctx.Method())
 	var allow []string
-	for _, allowed := range g.passthroughCfg.AllowedRoutes {
-		if allowed.Path == path {
-			allow = append(allow, strings.ToUpper(allowed.Method))
+	for _, routes := range [][]PassthroughRoute{g.passthroughCfg.AllowedRoutes, g.passthroughCfg.ExternalRoutes} {
+		for _, route := range routes {
+			routeMethod := strings.ToUpper(route.Method)
+			if route.Path == path && routeMethod != method && !slices.Contains(allow, routeMethod) {
+				allow = append(allow, routeMethod)
+			}
 		}
 	}
 	if len(allow) > 0 {
 		ctx.Response.Header.Set(fasthttp.HeaderAllow, strings.Join(allow, ", "))
-		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "method "+string(ctx.Method())+" is not allowed on this passthrough route", fasthttp.StatusMethodNotAllowed))
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "method "+method+" is not allowed on this passthrough route", fasthttp.StatusMethodNotAllowed))
 		return
 	}
 	g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "no passthrough route matches the request path", fasthttp.StatusNotFound))
@@ -4039,6 +4057,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 			return
 		}
+	}
+	if bodyModel != "" && cfg.NestedModelPath != nil && cfg.NestedModelPath(string(ctx.Method()), path) {
+		err := fmt.Errorf("passthrough request body for %s names the model it runs inside the body, where it is not checked against a top-level model; remove the top-level model", path)
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+		return
 	}
 	if cfg.BodyModelKey != nil {
 		if key := cfg.BodyModelKey(string(ctx.Method()), path); key != "" {

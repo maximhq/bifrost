@@ -331,6 +331,10 @@ func TestChatGPTPassthroughRouterRegistersOnlyCodexRoutes(t *testing.T) {
 		{fasthttp.MethodDelete, "/chatgpt_passthrough/backend-api/codex/responses/resp_1", fasthttp.StatusNotFound, ""},
 		{fasthttp.MethodGet, "/chatgpt_passthrough", fasthttp.StatusNotFound, ""},
 		{fasthttp.MethodPost, "/chatgpt_passthrough/", fasthttp.StatusNotFound, ""},
+		// The router matches the raw path, so a non-canonical spelling of a listed route is unmatched: a 404,
+		// not a 405 naming the method the route does allow.
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex//responses", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/%72esponses", fasthttp.StatusNotFound, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.uri, func(t *testing.T) {
@@ -2579,6 +2583,78 @@ func TestChatGPTPassthroughStreamsWithoutBodyFlag(t *testing.T) {
 			require.Equal(t, "/backend-api/codex/responses", plugin.request.PassthroughRequest.Path)
 			require.Equal(t, body, string(plugin.request.PassthroughRequest.Body))
 			require.Equal(t, "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature", plugin.request.PassthroughRequest.SafeHeaders["authorization"])
+		})
+	}
+}
+
+// TestChatGPTPassthroughAllowHeaderNamesRelayUpgrade covers the responses path with the Codex WebSocket
+// relay registered beside the router, as the server does: a wrong method there is told about both the
+// relay's GET and the router's POST.
+func TestChatGPTPassthroughAllowHeaderNamesRelayUpgrade(t *testing.T) {
+	r := router.New()
+	r.GET(ChatGPTCodexResponsesRoute, func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusUpgradeRequired) })
+	NewChatGPTPassthroughRouter(nil, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }
+	})
+	cases := []struct {
+		method    string
+		want      int
+		wantAllow string
+	}{
+		{fasthttp.MethodPut, fasthttp.StatusMethodNotAllowed, "POST, GET"},
+		{fasthttp.MethodDelete, fasthttp.StatusMethodNotAllowed, "POST, GET"},
+		{fasthttp.MethodGet, fasthttp.StatusUpgradeRequired, ""},
+		{fasthttp.MethodPost, fasthttp.StatusNoContent, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(ChatGPTCodexResponsesRoute)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode())
+			require.Equal(t, tc.wantAllow, string(ctx.Response.Header.Peek(fasthttp.HeaderAllow)))
+		})
+	}
+}
+
+// TestChatGPTPassthroughRefusesTopLevelModelOnRealtimeCall covers a realtime call that names a model where
+// governance reads it as well as at session.model: governance would admit it on the first while chatgpt.com
+// runs the second, so it is refused before any plugin or upstream sees it. The bodies are synthetic.
+func TestChatGPTPassthroughRefusesTopLevelModelOnRealtimeCall(t *testing.T) {
+	jsonBody := `{"model":"gpt-6.3-astra","sdp":"v=0\r\n","session":{"model":"gpt-live-1.1-codex"}}`
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("model", "gpt-6.3-astra"))
+	require.NoError(t, writer.WriteField("sdp", "v=0"))
+	require.NoError(t, writer.WriteField("session", `{"model":"gpt-live-1.1-codex"}`))
+	require.NoError(t, writer.Close())
+	cases := []struct {
+		name        string
+		contentType string
+		body        []byte
+	}{
+		{"json top-level model", "application/json", []byte(jsonBody)},
+		{"multipart model field", writer.FormDataContentType(), form.Bytes()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/chatgpt_passthrough/backend-api/codex/realtime/calls")
+			ctx.Request.Header.SetContentType(tc.contentType)
+			ctx.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature")
+			ctx.Request.SetBody(tc.body)
+			r.Handler(&ctx)
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Contains(t, string(ctx.Response.Body()), "remove the top-level model")
+			require.Nil(t, plugin.request, "the request must be refused before any plugin sees it")
 		})
 	}
 }
