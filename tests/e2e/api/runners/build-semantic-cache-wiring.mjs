@@ -600,6 +600,22 @@ function folderX() {
   ];
   const speech = { model: "openai/tts-1", input: "Semantic cache wiring.", voice: "alloy" };
   const anthropicBody = { model: MODEL, max_tokens: 8, temperature: 0, messages: [{ role: "user", content: "X12: reply with one word: ready." }] };
+  const anthropicHistory = (toolUseId) => ({
+    model: MODEL,
+    max_tokens: 8,
+    temperature: 0,
+    messages: [
+      { role: "user", content: "X13: look up the status, then reply with one word." },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Looking it up." },
+          { type: "tool_use", id: toolUseId, name: "get_status", input: { service: "cache" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content: "ready" }] },
+    ],
+  });
   return folder("X: every other request type", [
     putPlugin("X baseline", DIRECT()),
     write("X1 text completion write", "text", text("X1: The capital of France is"), [H.key("x1")], { save: "x1", fields: [{ path: "choices.0.text", save: "x1text" }] }),
@@ -656,6 +672,10 @@ function folderX() {
     hit("X12 Anthropic SDK route hits", "anthropic", anthropicBody, [H.key("x12"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, same: "x12", saveReq: "x12b" }),
     logRow("X12 the write's log row is a miss", "x12a", { outcome: "miss", same: "x12" }),
     logRow("X12 the read's log row is a direct hit", "x12b", { outcome: "direct", same: "x12" }),
+    putPlugin("X13 conversation_history_threshold 4", DIRECT({ conversation_history_threshold: 4 })),
+    write("X13 Anthropic SDK route write with tool_use history", "anthropic", anthropicHistory("toolu_x13a"), [H.key("x13"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, save: "x13" }),
+    hit("X13 the same tool_use history hits", "anthropic", anthropicHistory("toolu_x13a"), [H.key("x13"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, same: "x13" }),
+    miss("X13 another tool_use id misses", "anthropic", anthropicHistory("toolu_x13b"), [H.key("x13"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, distinct: ["x13"] }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }

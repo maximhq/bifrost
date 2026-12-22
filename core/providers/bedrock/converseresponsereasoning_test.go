@@ -335,6 +335,7 @@ func TestConverseRedactedContentReplayKeepsReasoningItemID(t *testing.T) {
 			require.NotNil(t, reasoning.ResponsesReasoning.EncryptedContent)
 			require.Equal(t, tc.token, *reasoning.ResponsesReasoning.EncryptedContent, "the upstream must get back exactly the token it minted")
 			require.NotNil(t, reasoning.ID)
+			require.Equal(t, tc.keepsID, reasoning.RecoveredID)
 			if tc.keepsID {
 				require.Equal(t, upstreamID, *reasoning.ID, "the encrypted token must replay under the id the upstream bound it to")
 			} else {

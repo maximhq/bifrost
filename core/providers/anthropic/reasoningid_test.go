@@ -68,8 +68,8 @@ func TestConvertAnthropicContentBlocksGrouped_RedactedThinkingRecoversEmbeddedID
 	out := convertAnthropicContentBlocksToResponsesMessagesGrouped(blocks, &roleVal, false)
 	msg := findReasoningMessage(t, out)
 
-	if msg.ID == nil || *msg.ID != originalID {
-		t.Errorf("recovered id = %v, want %q", msg.ID, originalID)
+	if msg.ID == nil || *msg.ID != originalID || !msg.RecoveredID {
+		t.Errorf("recovered id = %v (RecoveredID %v), want %q", msg.ID, msg.RecoveredID, originalID)
 	}
 	if msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != ciphertext {
 		t.Errorf("recovered encrypted_content = %v, want %q", msg.ResponsesReasoning, ciphertext)
@@ -613,6 +613,12 @@ func TestOrderedConversionKeepsEmbeddedReasoningIDsPerRun(t *testing.T) {
 	one := reasoning[0]
 	if one.ID == nil || *one.ID != "rs_one" {
 		t.Fatalf("run one id = %v, want rs_one", one.ID)
+	}
+	// Only an id that came from the client's blocks is reported as recovered.
+	for i, want := range []bool{true, false, true} {
+		if reasoning[i].RecoveredID != want {
+			t.Errorf("reasoning item %d RecoveredID = %v, want %v", i, reasoning[i].RecoveredID, want)
+		}
 	}
 	if one.Content == nil || len(one.Content.ContentBlocks) != 1 || *one.Content.ContentBlocks[0].Signature != "sig-one" {
 		t.Fatalf("run one thinking block lost or rewritten: %+v", one.Content)

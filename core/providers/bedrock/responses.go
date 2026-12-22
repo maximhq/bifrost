@@ -5528,8 +5528,9 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 				encryptedContent = item.signatureToken
 			}
 			reasoningMessages = append(reasoningMessages, schemas.ResponsesMessage{
-				ID:   id,
-				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				ID:          id,
+				RecoveredID: item.id != nil,
+				Type:        schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
 				ResponsesReasoning: &schemas.ResponsesReasoning{
 					Summary:          []schemas.ResponsesReasoningSummary{},
 					EncryptedContent: encryptedContent,
