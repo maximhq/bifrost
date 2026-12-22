@@ -2206,6 +2206,16 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if config.ClientConfig.MCPServerMaxProtocolVersion == "" {
 			config.ClientConfig.MCPServerMaxProtocolVersion = clientConfig.MCPServerMaxProtocolVersion
 		}
+		// An omitted auth mode would drop /mcp back to headers and break OAuth clients, so it
+		// keeps the stored one unless the file owns the section.
+		if !forceClientSync {
+			if config.ClientConfig.MCPServerAuthMode == "" {
+				config.ClientConfig.MCPServerAuthMode = clientConfig.MCPServerAuthMode
+			}
+			if config.ClientConfig.OAuth2ServerConfig == nil {
+				config.ClientConfig.OAuth2ServerConfig = clientConfig.OAuth2ServerConfig
+			}
+		}
 		applyClientConfigDefaults(config.ClientConfig)
 		applyToolManagerToClientConfig(config.ClientConfig, toolManagerFromFile)
 		if err = persistReconciledClientConfig(ctx, config); err != nil {
