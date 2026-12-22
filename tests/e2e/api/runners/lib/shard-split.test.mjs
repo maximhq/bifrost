@@ -884,5 +884,46 @@ test("Alchemy rows run only in the alchemy partition and openai excludes alchemy
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-chat", "openai-chat-prompt-names-another-vendor"]);
 });
 
+// UncensoredLabs model ids carry upstream family names ("uncensoredlabs/deepseek-v4.1-flash-1214"),
+// so the deepseek partition would claim them too. Route them exclusively to uncensoredlabs.
+test("UncensoredLabs rows run only in the uncensoredlabs partition", () => {
+  const post = (name, url, model) => ({
+    name,
+    request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }) } },
+  });
+  const source = join(WORK, "source-uncensoredlabs.json");
+  writeFileSync(
+    source,
+    JSON.stringify({
+      info: { name: "providers" },
+      item: [
+        {
+          name: "600. UncensoredLabs provider (uncensoredlabs provider)",
+          item: [
+            post("uncensoredlabs-chat", "http://localhost:8080/v1/chat/completions", "uncensoredlabs/deepseek-v4.1-flash-1214"),
+            { name: "uncensoredlabs-models", request: { method: "GET", url: "http://localhost:8080/v1/models?provider=uncensoredlabs" } },
+          ],
+        },
+        {
+          name: "DeepSeek folder",
+          item: [
+            post("deepseek-chat", "http://localhost:8080/v1/chat/completions", "deepseek/deepseek-chat"),
+            {
+              name: "deepseek-prompt-names-other-provider",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/v1/chat/completions",
+                body: { mode: "raw", raw: JSON.stringify({ model: "deepseek/deepseek-chat", messages: [{ role: "user", content: "Mention uncensoredlabs" }] }) },
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(runFilter(["--provider", "deepseek"], { source }), ["deepseek-chat", "deepseek-prompt-names-other-provider"]);
+  assert.deepEqual(runFilter(["--provider", "uncensoredlabs"], { source }), ["uncensoredlabs-chat", "uncensoredlabs-models"]);
+});
+
 rmSync(WORK, { recursive: true, force: true });
 console.log(`\n${passed} passed`);

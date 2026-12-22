@@ -175,6 +175,20 @@ test("Alchemy rows stay with alchemy even when the model id names openai", () =>
   );
 });
 
+test("UncensoredLabs rows stay with uncensoredlabs even when model ids contain deepseek", () => {
+  const withUncensoredLabs = makeMatchProvider((p) => ["openai", "deepseek", "uncensoredlabs"].includes(p));
+  const folder = "600. UncensoredLabs provider (uncensoredlabs provider)";
+  const chatRow = {
+    name: "/v1/chat/completions - answer through the UncensoredLabs chat API - uncensoredlabs/deepseek-v4.1-flash-1214",
+    request: { url: { raw: "{{baseUrl}}/v1/chat/completions" } },
+  };
+  assert.strictEqual(providerOfItem(chatRow, [folder], withUncensoredLabs), "uncensoredlabs");
+  assert.strictEqual(providerOfLogLine("post http://localhost:8080/v1/chat/completions [200 ok]", folder, withUncensoredLabs), "uncensoredlabs");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - uncensoredlabs/deepseek-v4.1-flash-1214"), "uncensoredlabs");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - deepseek/deepseek-chat"), "deepseek");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - openai/gpt-4o-mini mentioning uncensoredlabs"), "openai");
+});
+
 console.log(`\n${passed} passed`);
 
 // Body prose is not identity: an OpenAI row whose prompt mentions Alchemy stays with openai,
