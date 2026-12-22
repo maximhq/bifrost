@@ -1,10 +1,12 @@
 package utils
 
 import (
+	"encoding/json/jsontext"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
@@ -533,12 +535,114 @@ func restoreCompactionCustomToolCalls(callIDs map[string]struct{}, resp *schemas
 	}
 }
 
+// customInputDecoder recognizes the single string field emitted by customToolParameters.
+// Unexpected wrappers stay on the existing whole-arguments path. Once text has
+// been sent, it cannot be retracted or safely replayed on a malformed suffix.
+type customInputDecoder struct {
+	pos     int
+	pending [12]byte // at most one escaped UTF-16 surrogate pair
+	n       int
+	stopped bool
+}
+
+const customInputPrefix = `{"input":"`
+
+func (d *customInputDecoder) push(s string) string {
+	if d.stopped || s == "" {
+		return ""
+	}
+	for d.pos < len(customInputPrefix) && len(s) > 0 {
+		switch s[0] {
+		case ' ', '\t', '\r', '\n':
+			// Whitespace is legal between tokens, never inside the field name.
+			if d.pos > 1 && d.pos < len(`{"input"`) {
+				d.stopped = true
+				return ""
+			}
+		default:
+			if s[0] != customInputPrefix[d.pos] {
+				d.stopped = true
+				return ""
+			}
+			d.pos++
+		}
+		s = s[1:]
+	}
+	if d.n != 0 {
+		s = string(d.pending[:d.n]) + s
+		d.n = 0
+	}
+
+	// Find a complete span inside the string. Only the standard library
+	// interprets escapes. Never unquote half a surrogate pair independently.
+	escaped := false
+	i := 0
+scan:
+	for i < len(s) {
+		switch c := s[i]; {
+		case c == '"' || c < ' ':
+			d.stopped = true
+			break scan
+		case c == '\\':
+			width := 2
+			if i+1 < len(s) && s[i+1] == 'u' {
+				width = 6
+				if i+3 < len(s) && (s[i+2]|0x20) == 'd' && isHighSurrogateDigit(s[i+3]) {
+					width = 12
+				}
+			}
+			if len(s)-i < width {
+				break scan
+			}
+			escaped = true
+			i += width
+		case c >= utf8.RuneSelf:
+			if !utf8.FullRuneInString(s[i:]) {
+				break scan
+			}
+			_, width := utf8.DecodeRuneInString(s[i:])
+			if width == 1 {
+				d.stopped = true
+				break scan
+			}
+			i += width
+		default:
+			i++
+		}
+	}
+	if !d.stopped {
+		d.n = copy(d.pending[:], s[i:])
+	}
+	if !escaped {
+		return s[:i]
+	}
+
+	var quoted, decoded [128]byte
+	raw := append(quoted[:0], '"')
+	raw = append(raw, s[:i]...)
+	raw = append(raw, '"')
+	out, err := jsontext.AppendUnquote(decoded[:0], raw)
+	if err != nil {
+		d.stopped = true
+		return ""
+	}
+	return string(out)
+}
+
+func isHighSurrogateDigit(c byte) bool {
+	switch c {
+	case '8', '9', 'a', 'A', 'b', 'B':
+		return true
+	}
+	return false
+}
+
 // wrapCustomToolRestorePostHookRunner restores custom tool call events on each Responses stream chunk.
 func wrapCustomToolRestorePostHookRunner(runner schemas.PostHookRunner, names map[string]struct{}) schemas.PostHookRunner {
 	if len(names) == 0 || runner == nil {
 		return runner
 	}
-	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{names: names, calls: map[string]struct{}{}})
+	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{names: names, calls: map[string]*customInputDecoder{}})
 }
 
 // WrapRetrievedCustomToolRestorePostHookRunner restores custom tool calls on a replayed stored
@@ -547,7 +651,7 @@ func WrapRetrievedCustomToolRestorePostHookRunner(runner schemas.PostHookRunner)
 	if runner == nil {
 		return runner
 	}
-	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{learn: true, calls: map[string]struct{}{}})
+	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{learn: true, calls: map[string]*customInputDecoder{}})
 }
 
 func wrapCustomToolRestorer(runner schemas.PostHookRunner, restorer *customToolStreamRestorer) schemas.PostHookRunner {
@@ -562,11 +666,11 @@ func wrapCustomToolRestorer(runner schemas.PostHookRunner, restorer *customToolS
 type customToolStreamRestorer struct {
 	mu    sync.Mutex
 	names map[string]struct{}
-	calls map[string]struct{} // restored item ids
-	learn bool                // names come from the first event carrying the response
+	calls map[string]*customInputDecoder // one decoder per restored item
+	learn bool                           // names come from the first event carrying the response
 }
 
-// restore rewrites an event in place and reports whether to send it; argument deltas are dropped.
+// restore rewrites an event in place and reports whether to send it.
 func (r *customToolStreamRestorer) restore(event *schemas.BifrostResponsesStreamResponse) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -580,14 +684,34 @@ func (r *customToolStreamRestorer) restore(event *schemas.BifrostResponsesStream
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded, schemas.ResponsesStreamResponseTypeOutputItemDone:
 		if restoreCustomToolCall(event.Item, r.names) && event.Item.ID != nil {
-			r.calls[*event.Item.ID] = struct{}{}
+			id := *event.Item.ID
+			if r.calls[id] == nil {
+				r.calls[id] = &customInputDecoder{}
+			}
+			if event.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
+				r.calls[id].stopped = true
+			}
 		}
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
-		return !r.tracked(event.ItemID)
+		if !r.tracked(event.ItemID) {
+			return true
+		}
+		if event.Delta == nil {
+			return false
+		}
+		text := r.calls[*event.ItemID].push(*event.Delta)
+		if text == "" {
+			return false
+		}
+		event.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+		if text != *event.Delta {
+			event.Delta = schemas.Ptr(text)
+		}
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone:
 		if !r.tracked(event.ItemID) {
 			return true
 		}
+		r.calls[*event.ItemID].stopped = true
 		input := ""
 		if event.Arguments != nil {
 			input = unwrapCustomToolInput(*event.Arguments)
@@ -646,8 +770,8 @@ func functionCallAsChatCustomCall(tc schemas.ChatAssistantMessageToolCall, input
 }
 
 // WrapChatCustomToolRestorePostHookRunner restores custom tool calls on each chat stream chunk.
-// A restored call's argument fragments are held back, since only the whole arguments object
-// unwraps to the input, which is sent with the chunk that carries the finish reason.
+// Stream decoded text as it arrives. Keep raw arguments only until the first
+// emission so unexpected wrappers can still use the original finish-time fallback.
 func WrapChatCustomToolRestorePostHookRunner(runner schemas.PostHookRunner, prepared *schemas.BifrostChatRequest) schemas.PostHookRunner {
 	if prepared == nil || len(prepared.CustomToolNames) == 0 || runner == nil {
 		return runner
@@ -664,8 +788,27 @@ func WrapChatCustomToolRestorePostHookRunner(runner schemas.PostHookRunner, prep
 type chatCustomToolStreamRestorer struct {
 	mu    sync.Mutex
 	names map[string]struct{}
-	calls map[chatStreamCallKey]*strings.Builder // arguments of restored calls, by choice and tool index
+	calls map[chatStreamCallKey]*chatCustomInput
 	order []chatStreamCallKey
+}
+
+type chatCustomInput struct {
+	decoder customInputDecoder
+	raw     strings.Builder
+	emitted bool
+}
+
+func (c *chatCustomInput) push(fragment string) string {
+	text := c.decoder.push(fragment)
+	if !c.emitted {
+		if text == "" {
+			c.raw.WriteString(fragment)
+		} else {
+			c.emitted = true
+			c.raw.Reset()
+		}
+	}
+	return text
 }
 
 type chatStreamCallKey struct {
@@ -721,31 +864,32 @@ func isEmptyChatChunk(chunk *schemas.BifrostChatResponse) bool {
 	return true
 }
 
-// restoreDeltas turns a rewritten call's header into a custom delta and holds back its arguments.
+// restoreDeltas turns a rewritten call's header into a custom delta and streams its input.
 func (r *chatCustomToolStreamRestorer) restoreDeltas(choice int, deltas []schemas.ChatAssistantMessageToolCall) []schemas.ChatAssistantMessageToolCall {
 	kept := make([]schemas.ChatAssistantMessageToolCall, 0, len(deltas))
 	for _, tc := range deltas {
 		key := chatStreamCallKey{choice: choice, index: tc.Index}
 		if args, tracked := r.calls[key]; tracked {
-			args.WriteString(tc.Function.Arguments)
+			if text := args.push(tc.Function.Arguments); text != "" {
+				kept = append(kept, schemas.ChatAssistantMessageToolCall{Index: tc.Index, Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: text}})
+			}
 			continue
 		}
 		if isRewrittenChatCall(tc, r.names) {
 			if r.calls == nil {
-				r.calls = make(map[chatStreamCallKey]*strings.Builder)
+				r.calls = make(map[chatStreamCallKey]*chatCustomInput)
 			}
-			args := &strings.Builder{}
-			args.WriteString(tc.Function.Arguments)
+			args := &chatCustomInput{}
 			r.calls[key] = args
 			r.order = append(r.order, key)
-			tc = functionCallAsChatCustomCall(tc, "")
+			tc = functionCallAsChatCustomCall(tc, args.push(tc.Function.Arguments))
 		}
 		kept = append(kept, tc)
 	}
 	return kept
 }
 
-// flush returns one custom input delta per restored call of the choice.
+// flush emits only calls that never streamed input.
 func (r *chatCustomToolStreamRestorer) flush(choice int) []schemas.ChatAssistantMessageToolCall {
 	var deltas []schemas.ChatAssistantMessageToolCall
 	for _, key := range r.order {
@@ -753,11 +897,14 @@ func (r *chatCustomToolStreamRestorer) flush(choice int) []schemas.ChatAssistant
 		if key.choice != choice || !ok {
 			continue
 		}
+		delete(r.calls, key)
+		if args.emitted {
+			continue
+		}
 		deltas = append(deltas, schemas.ChatAssistantMessageToolCall{
 			Index:  key.index,
-			Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: unwrapCustomToolInput(args.String())},
+			Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: unwrapCustomToolInput(args.raw.String())},
 		})
-		delete(r.calls, key)
 	}
 	return deltas
 }
