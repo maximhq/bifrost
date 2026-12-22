@@ -7,7 +7,10 @@ package agentgateway
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -34,6 +37,32 @@ func envOr(name, fallback string) string {
 //	AGENTGATEWAY_HOST        host the gateway uses to reach this process (default 127.0.0.1)
 //	AGENTGATEWAY_BIND        local bind address for fixture and callback (default 127.0.0.1)
 func TestLifecycle(t *testing.T) {
+	runLifecycle(t, "", nil)
+}
+
+// TestLifecycleKeepsRegisteredQuery runs the lifecycle against an Agent that
+// refuses any request without the query parameters of its registered card URL.
+func TestLifecycleKeepsRegisteredQuery(t *testing.T) {
+	runLifecycle(t, "?qualifier=prod%20blue&accountId=123456789012", func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			want := url.Values{"qualifier": {"prod blue"}, "accountId": {"123456789012"}}
+			if got := r.URL.Query(); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s %s query %v, want %v", r.Method, r.URL.Path, got, want)
+				http.Error(w, "missing registered query", http.StatusBadRequest)
+				return
+			}
+			if types := r.Header.Values("Content-Type"); r.Method == http.MethodPost && len(types) != 1 {
+				t.Errorf("%s %s sent Content-Type %q, want one value", r.Method, r.URL.Path, types)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+}
+
+// runLifecycle registers the fixture with cardQuery appended to its card URL and
+// runs the lifecycle, with wrap around every fixture route.
+func runLifecycle(t *testing.T, cardQuery string, wrap func(http.Handler) http.Handler) {
+	t.Helper()
 	gwURL := os.Getenv("AGENTGATEWAY_URL")
 	if gwURL == "" {
 		t.Skip("AGENTGATEWAY_URL is not set")
@@ -51,7 +80,7 @@ func TestLifecycle(t *testing.T) {
 	gw := driver.NewGateway(gwURL, token)
 	bind, host := envOr("AGENTGATEWAY_BIND", "127.0.0.1")+":0", envOr("AGENTGATEWAY_HOST", "127.0.0.1")
 
-	fx, err := fixture.Start(bind, host)
+	fx, err := fixture.Start(bind, host, wrap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +92,7 @@ func TestLifecycle(t *testing.T) {
 	t.Cleanup(func() { _ = sink.Close() })
 
 	agent := fmt.Sprintf("lifecycle-fixture-%d", time.Now().UnixNano())
-	if err := gw.RegisterAgent(ctx, agent, fx.CardURL, true); err != nil {
+	if err := gw.RegisterAgent(ctx, agent, fx.CardURL+cardQuery, true); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

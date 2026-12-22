@@ -582,7 +582,7 @@ func TestRESTTaskIDLive(t *testing.T) {
 	for _, port := range []int{8091, 8092, 8093, 8080} {
 		node := driver.NewGateway(fmt.Sprintf("http://localhost:%d", port), gw.AdminToken)
 		for iteration := 0; iteration < 3; iteration++ {
-			fx, e := fixture.Start("127.0.0.1:0", "127.0.0.1")
+			fx, e := fixture.Start("127.0.0.1:0", "127.0.0.1", nil)
 			if e != nil {
 				t.Fatal(e)
 			}
