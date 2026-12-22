@@ -265,6 +265,21 @@ func TestListAllProviderModelPages(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	assert.Len(t, resp.Data, 1, "a repeated page must not duplicate models")
 
+	// An authorization-filtered page can come back empty while the provider still has more: the
+	// walk must follow its token to the authorized model on the next page.
+	filteredFirst := map[string]*schemas.BifrostListModelsResponse{
+		"":   {Data: nil, NextPageToken: "t1"},
+		"t1": {Data: []schemas.Model{{ID: "h/last"}}},
+	}
+	emptyFirst := func(_ *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+		page := *filteredFirst[req.PageToken]
+		return &page, nil
+	}
+	resp, bifrostErr = listAllProviderModelPages(ctx, emptyFirst, &schemas.BifrostListModelsRequest{Provider: "h"})
+	require.Nil(t, bifrostErr)
+	require.Len(t, resp.Data, 1, "an empty first page with a token must not end the walk")
+	assert.Equal(t, "h/last", resp.Data[0].ID)
+
 	calls := 0
 	failing := func(_ *schemas.BifrostContext, _ *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 		calls++

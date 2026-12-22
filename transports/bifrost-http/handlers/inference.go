@@ -1084,7 +1084,10 @@ func listAllProviderModelPages(
 			all.Data = append(all.Data, page.Data...)
 			all.KeyStatuses = append(all.KeyStatuses, page.KeyStatuses...)
 		}
-		if page.NextPageToken == "" || len(page.Data) == 0 {
+		// An empty page does not end the walk: governance can strip every model from a page
+		// while the provider still has more, and the token says so. A repeated token is
+		// caught above, and the page cap bounds the rest.
+		if page.NextPageToken == "" {
 			complete = true
 			break
 		}
