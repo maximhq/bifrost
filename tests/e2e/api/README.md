@@ -177,11 +177,15 @@ AZURE_STREAM_FIXTURE_PORT=8789 node tests/e2e/api/runners/azure-stream-preamble-
 
 The explicit port keeps the fixture aligned with the Azure endpoints in the dedicated config.
 
-Start an isolated gateway on a free port with the dedicated config:
+Start an isolated gateway on port 8790 (make sure it is free) with the dedicated config:
 
 ```bash
-# Recreates go.work from scratch; custom workspace entries are not preserved.
-make setup-workspace
+# Keep an existing workspace and add the local modules; create it when absent.
+if [ -f go.work ]; then
+  go work use ./core ./transports ./framework
+else
+  make setup-workspace
+fi
 azure_fixture_dir=$(mktemp -d)
 cp tests/e2e/api/provider_config/azure-count-tokens-baseurl.config.json "$azure_fixture_dir/config.json"
 mkdir -p transports/bifrost-http/ui
