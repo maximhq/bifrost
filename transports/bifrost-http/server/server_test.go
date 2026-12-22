@@ -40,6 +40,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -3353,4 +3354,332 @@ func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
 	require.Equal(t, 5.0, updated.Budgets[0].CurrentUsage, "the reload keeps live usage in memory")
 	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
 	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
+}
+
+// catalogFeedFixture answers the model catalog's default public feeds with tiny fixtures, so a
+// test that calls lib.LoadConfig never downloads the public datasheets. Every other URL, local
+// test servers included, goes through the normal transport.
+type catalogFeedFixture struct {
+	fallback http.RoundTripper
+}
+
+// RoundTrip serves the default pricing, model parameters and MCP library feeds from fixtures and
+// hands any other request to the wrapped transport.
+func (rt catalogFeedFixture) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body string
+	switch req.URL.String() {
+	case modelcatalog.DefaultPricingURL:
+		body = `{"gpt-4o-mini":{"provider":"openai","mode":"chat","input_cost_per_token":0.00000015,"output_cost_per_token":0.0000006}}`
+	case modelcatalog.DefaultModelParametersURL:
+		body = `{"gpt-4o-mini":{"supports_reasoning":false,"supports_sampling_params":true}}`
+	case modelcatalog.DefaultMCPLibraryURL:
+		body = `{"servers":[]}`
+	default:
+		return rt.fallback.RoundTrip(req)
+	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       req,
+	}, nil
+}
+
+// TestMain installs the catalog feed fixture once, before any test or background worker starts,
+// and leaves it in place until the process exits so no surviving worker races a restore.
+func TestMain(m *testing.M) {
+	newClient := datasheet.NewHTTPClient
+	datasheet.NewHTTPClient = func(timeout time.Duration) *http.Client {
+		client := newClient(timeout)
+		client.Transport = catalogFeedFixture{fallback: client.Transport}
+		return client
+	}
+	os.Exit(m.Run())
+}
+
+// recordedUpstreamRequest is one inference request a fakeUpstream received: its path and a copy
+// of every header line, values in wire order.
+type recordedUpstreamRequest struct {
+	path   string
+	header http.Header
+}
+
+// fakeUpstream is an OpenAI-shaped provider double on localhost. It records the headers of every
+// inference request, answers list-models, and can fail the next N inference requests with a
+// retryable 500.
+type fakeUpstream struct {
+	server   *httptest.Server
+	mu       sync.Mutex
+	requests []recordedUpstreamRequest
+	failNext atomic.Int32
+}
+
+// newFakeUpstream starts a fakeUpstream and closes it when the test ends.
+func newFakeUpstream(t *testing.T) *fakeUpstream {
+	t.Helper()
+	u := &fakeUpstream{}
+	u.server = httptest.NewServer(http.HandlerFunc(u.serve))
+	t.Cleanup(u.server.Close)
+	return u
+}
+
+// serve answers list-models with one model, records every other request, fails it with a 500
+// while failNext is positive, and otherwise answers chat (unary or SSE) or Responses.
+func (u *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if strings.HasSuffix(r.URL.Path, "/models") {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-4o-mini","object":"model","created":1,"owned_by":"test"}]}`))
+		return
+	}
+	u.mu.Lock()
+	u.requests = append(u.requests, recordedUpstreamRequest{path: r.URL.Path, header: r.Header.Clone()})
+	u.mu.Unlock()
+	if u.failNext.Load() > 0 {
+		u.failNext.Add(-1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream failure","type":"server_error","code":"server_error"}}`))
+		return
+	}
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/responses"):
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	case bytes.Contains(body, []byte(`"stream":true`)):
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}
+}
+
+// take returns the inference requests recorded since the last take and forgets them.
+func (u *fakeUpstream) take() []recordedUpstreamRequest {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	got := u.requests
+	u.requests = nil
+	return got
+}
+
+// headerGatewayHarness is the HTTP gateway as a client reaches it: config.json loaded by
+// lib.LoadConfig, the provider management routes and the inference routes on one router, served
+// by fasthttp on localhost.
+type headerGatewayHarness struct {
+	baseURL string
+	client  *http.Client
+}
+
+// newHeaderGatewayHarness writes configJSON as config.json in a temp app dir, loads it the way
+// startup does, starts the core client on that config, and serves /api/providers and the
+// inference routes on a localhost listener until the test ends.
+func newHeaderGatewayHarness(t *testing.T, configJSON func(dir string) string) *headerGatewayHarness {
+	t.Helper()
+	prevLogger := logger
+	logger = noopTestLogger{}
+	handlers.SetLogger(noopTestLogger{})
+	lib.SetLogger(noopTestLogger{})
+	t.Cleanup(func() { logger = prevLogger })
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(configJSON(dir)), 0o600))
+	cfg, err := lib.LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { cfg.Close(ctx) })
+
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{
+		Account:      lib.NewBaseAccount(cfg),
+		Logger:       bifrost.NewNoOpLogger(),
+		ModelCatalog: cfg.ModelCatalog,
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	cfg.SetBifrostClient(client)
+
+	serverCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	t.Cleanup(serverCtx.Cancel)
+	s := &BifrostHTTPServer{Ctx: serverCtx, Config: cfg, Client: client}
+	r := router.New()
+	handlers.NewProviderHandler(s, cfg, client).RegisterRoutes(r)
+	handlers.NewInferenceHandler(s, client, cfg).RegisterRoutes(r)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: r.Handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return &headerGatewayHarness{baseURL: "http://" + ln.Addr().String(), client: &http.Client{Timeout: 30 * time.Second}}
+}
+
+// do sends one request through the gateway with headers added line by line in order, so a name
+// listed twice reaches the gateway as two header lines, and returns the status and body.
+func (h *headerGatewayHarness) do(t *testing.T, method, path, body string, headers [][2]string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, h.baseURL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	for _, kv := range headers {
+		req.Header.Add(kv[0], kv[1])
+	}
+	resp, err := h.client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(raw)
+}
+
+// customOpenAIProviderJSON is a config.json or API provider block for an OpenAI-compatible custom
+// provider served by baseURL, with one retry, the minimum backoff, and extraNetwork spliced into
+// network_config (for example `"forward_headers": ["x-team-id"]`).
+func customOpenAIProviderJSON(baseURL, extraNetwork string) string {
+	if extraNetwork != "" {
+		extraNetwork = ", " + extraNetwork
+	}
+	return fmt.Sprintf(`"network_config": {"base_url": %q, "allow_private_network": true, "max_retries": 1, "retry_backoff_initial": 100, "retry_backoff_max": 100%s},
+		"concurrency_and_buffer_size": {"concurrency": 10, "buffer_size": 100},
+		"custom_provider_config": {"base_provider_type": "openai"}`, baseURL, extraNetwork)
+}
+
+// headerGatewayConfigJSON builds a config.json with a SQLite config store in dir, clientExtra
+// spliced into the client block, and one custom provider per entry of providers (name to its
+// customOpenAIProviderJSON body); each provider gets a key named after it.
+func headerGatewayConfigJSON(dir, clientExtra string, providers map[string]string) string {
+	var b strings.Builder
+	first := true
+	for name, body := range providers {
+		if !first {
+			b.WriteString(",\n")
+		}
+		first = false
+		fmt.Fprintf(&b, `%q: {"keys": [{"name": "%s-key", "value": "sk-%s", "models": ["*"], "weight": 1}], %s}`, name, name, name, body)
+	}
+	if clientExtra != "" {
+		clientExtra = ", " + clientExtra
+	}
+	return fmt.Sprintf(`{
+	"$schema": "https://www.getbifrost.ai/schema",
+	"client": {"initial_pool_size": 10, "max_request_body_size_mb": 10, "allowed_origins": ["*"]%s},
+	"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
+	"providers": {%s}
+}`, clientExtra, filepath.Join(dir, "config.db"), b.String())
+}
+
+// chatBody is a /v1/chat/completions body for model, streaming when stream is true, with the
+// given fallbacks (provider/model strings).
+func chatBody(model string, stream bool, fallbacks ...string) string {
+	fb := ""
+	if len(fallbacks) > 0 {
+		quoted := make([]string, len(fallbacks))
+		for i, f := range fallbacks {
+			quoted[i] = fmt.Sprintf("%q", f)
+		}
+		fb = `, "fallbacks": [` + strings.Join(quoted, ", ") + `]`
+	}
+	return fmt.Sprintf(`{"model": %q, "messages": [{"role": "user", "content": "hi"}], "stream": %t%s}`, model, stream, fb)
+}
+
+// requireUpstreamCalls asserts the upstream received exactly n inference requests since the last
+// take and returns them.
+func requireUpstreamCalls(t *testing.T, name string, u *fakeUpstream, n int) []recordedUpstreamRequest {
+	t.Helper()
+	got := u.take()
+	require.Len(t, got, n, "upstream %s inference request count", name)
+	return got
+}
+
+// assertHeaderValues asserts every recorded request carried header name with exactly want, in
+// order; a nil want means the header is absent.
+func assertHeaderValues(t *testing.T, name string, reqs []recordedUpstreamRequest, header string, want []string) {
+	t.Helper()
+	for i, r := range reqs {
+		got := r.header.Values(header)
+		if want == nil {
+			assert.Empty(t, got, "upstream %s request %d (%s) must not carry %s", name, i, r.path, header)
+			continue
+		}
+		assert.Equal(t, want, got, "upstream %s request %d (%s) header %s", name, i, r.path, header)
+	}
+}
+
+// TestGlobalHeaderFilterForwardsToEveryProviderEndToEnd pins the global header filter through the
+// public routes: a name client.header_filter_config.allowlist matches reaches every provider with
+// all its values in order, and a name its denylist matches reaches none.
+func TestGlobalHeaderFilterForwardsToEveryProviderEndToEnd(t *testing.T) {
+	c, d := newFakeUpstream(t), newFakeUpstream(t)
+	h := newHeaderGatewayHarness(t, func(dir string) string {
+		return headerGatewayConfigJSON(dir, `"header_filter_config": {"allowlist": ["x-team-*"], "denylist": ["x-team-secret"]}`, map[string]string{
+			"glob-c": customOpenAIProviderJSON(c.server.URL, ""),
+			"glob-d": customOpenAIProviderJSON(d.server.URL, ""),
+		})
+	})
+	headers := [][2]string{{"x-team-id", "t1"}, {"x-team-id", "t2"}, {"x-team-secret", "s"}}
+	for _, p := range []struct {
+		model string
+		up    *fakeUpstream
+	}{{"glob-c/gpt-4o-mini", c}, {"glob-d/gpt-4o-mini", d}} {
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody(p.model, false), headers)
+		require.Equal(t, http.StatusOK, status, body)
+		got := requireUpstreamCalls(t, p.model, p.up, 1)
+		assertHeaderValues(t, p.model, got, "x-team-id", []string{"t1", "t2"})
+		assertHeaderValues(t, p.model, got, "x-team-secret", nil)
+	}
+}
+
+// TestExtraHeaderForwardingEndToEnd pins the per-request and static header paths through the
+// public routes, with no global filter: x-bf-eh-<name> reaches the provider as <name>, a
+// provider's static network_config.extra_headers reach it, a client header of the same name wins
+// over the static value, and the security denylist names are never forwarded through x-bf-eh-*.
+func TestExtraHeaderForwardingEndToEnd(t *testing.T) {
+	c := newFakeUpstream(t)
+	h := newHeaderGatewayHarness(t, func(dir string) string {
+		return headerGatewayConfigJSON(dir, "", map[string]string{
+			"eh-c": customOpenAIProviderJSON(c.server.URL, `"extra_headers": {"x-static": "static-value", "x-static-only": "only"}`),
+		})
+	})
+	send := func(t *testing.T, headers [][2]string) []recordedUpstreamRequest {
+		t.Helper()
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("eh-c/gpt-4o-mini", false), headers)
+		require.Equal(t, http.StatusOK, status, body)
+		return requireUpstreamCalls(t, "C", c, 1)
+	}
+
+	t.Run("x-bf-eh prefix is stripped", func(t *testing.T) {
+		got := send(t, [][2]string{{"x-bf-eh-x-custom", "v1"}, {"x-bf-eh-x-custom", "v2"}})
+		assertHeaderValues(t, "C", got, "x-custom", []string{"v1", "v2"})
+		assertHeaderValues(t, "C", got, "x-bf-eh-x-custom", nil)
+	})
+
+	t.Run("static extra headers reach the provider", func(t *testing.T) {
+		got := send(t, nil)
+		assertHeaderValues(t, "C", got, "x-static", []string{"static-value"})
+		assertHeaderValues(t, "C", got, "x-static-only", []string{"only"})
+	})
+
+	t.Run("a client header wins over the static one of the same name", func(t *testing.T) {
+		got := send(t, [][2]string{{"x-bf-eh-x-static", "client-value"}})
+		assertHeaderValues(t, "C", got, "x-static", []string{"client-value"})
+		assertHeaderValues(t, "C", got, "x-static-only", []string{"only"})
+	})
+
+	t.Run("security denylist names are never forwarded through x-bf-eh", func(t *testing.T) {
+		got := send(t, [][2]string{
+			{"x-bf-eh-cookie", "session=client"}, {"x-bf-eh-x-api-key", "client-api-key"},
+			{"x-bf-eh-proxy-authorization", "Basic client"}, {"x-bf-eh-x-goog-api-key", "g"},
+			{"x-bf-eh-xi-api-key", "e"}, {"x-bf-eh-x-bf-vk", "sk-bf-client"},
+		})
+		for _, name := range []string{"cookie", "x-api-key", "proxy-authorization", "x-goog-api-key", "xi-api-key", "x-bf-vk"} {
+			assertHeaderValues(t, "C", got, name, nil)
+		}
+		assertHeaderValues(t, "C", got, "authorization", []string{"Bearer sk-eh-c"})
+	})
 }
