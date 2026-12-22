@@ -169,6 +169,8 @@ token counts, so a direct-key request without `azure_key_config` proves the Base
 and the configured-key case proves explicit endpoint precedence (29). These cases make no live
 provider calls and are skipped unless `azureStreamPreambleFixture=1`.
 
+Run the commands below from the repository root.
+
 Start the fixture:
 
 ```bash
@@ -182,7 +184,7 @@ Start an isolated gateway on port 8790 (make sure it is free) with the dedicated
 ```bash
 azure_fixture_dir=$(mktemp -d)
 cp tests/e2e/api/provider_config/azure-count-tokens-baseurl.config.json "$azure_fixture_dir/config.json"
-# Use a temporary workspace with this checkout's modules; do not modify an existing go.work.
+# Use this checkout's core, framework and transports; plugins use published versions and any existing go.work is untouched.
 GOWORK="$azure_fixture_dir/go.work" go work init ./core ./framework ./transports
 mkdir -p transports/bifrost-http/ui
 touch transports/bifrost-http/ui/.tmp
