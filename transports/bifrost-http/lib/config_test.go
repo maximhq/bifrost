@@ -26302,6 +26302,30 @@ func TestLoadAgentsConfigInvalidDeclarationKeepsRegistration(t *testing.T) {
 	assert.Contains(t, agentNamesInStore(t, store), "keep-me", "an invalid declaration must not prune its existing registration")
 }
 
+// TestLoadAgentsConfigAWSSigV4 loads a signed agent and skips the ones that could not sign.
+func TestLoadAgentsConfigAWSSigV4(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "signed", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "us-west-2"}}},
+			{"name": "no-block", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4"}},
+			{"name": "bad-region", "agent_card_url": "https://example.com/card", "discovery_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "oregon"}}},
+			{"name": "reserved-header", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "us-west-2"}, "headers": {"Authorization": "token"}}}
+		]
+	}`)
+	loadAgentsConfig(context.Background(), config, configData)
+
+	names := agentNamesInStore(t, store)
+	require.Len(t, names, 1)
+	require.Contains(t, names, "signed")
+	registration, err := store.GetAgentRegistration(context.Background(), "signed")
+	require.NoError(t, err)
+	assert.Equal(t, "us-west-2", registration.RuntimeAuth.AWSSigV4.Region.GetValue())
+}
+
 func TestLoadAgentsConfigWithoutSection(t *testing.T) {
 	initTestLogger()
 	store := createTestSQLiteConfigStore(t, t.TempDir())

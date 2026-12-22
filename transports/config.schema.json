@@ -11071,7 +11071,8 @@
           "enum": [
             "none",
             "headers",
-            "oauth"
+            "oauth",
+            "aws_sigv4"
           ],
           "description": "Authentication type."
         },
@@ -11080,7 +11081,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Headers to attach (for type 'headers'). Values can use env. or vault. prefix."
+          "description": "Headers to attach. Required for type 'headers'; sent alongside the signature for type 'aws_sigv4', where Authorization, X-Amz-* and x-bf-* names other than x-bf-vk are refused. Values can use env. or vault. prefix."
         },
         "oauth": {
           "type": "object",
@@ -11123,6 +11124,10 @@
           },
           "additionalProperties": false
         },
+        "aws_sigv4": {
+          "$ref": "#/$defs/aws_sigv4_config",
+          "description": "AWS SigV4 signing for type 'aws_sigv4', used for every request to the agent. For agents on Amazon Bedrock AgentCore Runtime and other AWS-hosted agents that require IAM."
+        },
         "security_schemes": {
           "type": "array",
           "items": {
@@ -11155,6 +11160,31 @@
       },
       "additionalProperties": false,
       "allOf": [
+        {
+          "$comment": "aws_sigv4 requires its signing block, and the block only applies to that type.",
+          "if": {
+            "properties": {
+              "type": {
+                "const": "aws_sigv4"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "aws_sigv4"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "aws_sigv4"
+              ]
+            }
+          }
+        },
         {
           "if": {
             "properties": {
