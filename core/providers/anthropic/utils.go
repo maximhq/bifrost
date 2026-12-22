@@ -2431,6 +2431,7 @@ func isClientToolset(tool *AnthropicTool) bool {
 // Models requiring new-gen text_editor:
 //   - Opus 4.7+ (matches IsOpus47Plus)
 //   - Sonnet 5+ (matches IsSonnet5Plus)
+//   - Haiku 5+ (matches IsHaiku5Plus)
 //   - Opus 4.5 / 4.6
 //   - Sonnet 4.5 / 4.6 (sonnet-4-5 differs from ComputerUseGeneration which keeps it old-gen)
 //
@@ -2444,7 +2445,7 @@ func TextEditorGeneration(caps schemas.ModelCaps) string {
 		return ComputerUseGen20250124
 	}
 	m := strings.ToLower(caps.Model())
-	if IsOpus47Plus(m) || IsSonnet5Plus(m) || IsFableFamily(m) {
+	if IsOpus47Plus(m) || IsSonnet5Plus(m) || IsHaiku5Plus(m) || IsFableFamily(m) {
 		return ComputerUseGen20251124
 	}
 	if strings.Contains(m, "opus") {
