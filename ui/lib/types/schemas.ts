@@ -1,6 +1,7 @@
 import { validatePatternAlias } from "@/components/modelAccess/utils";
 import { KnownProvidersNames } from "@/lib/constants/logs";
-import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
+import { AWS_SIGV4_SERVICES } from "@/lib/constants/awsSigV4";
+import { MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
 import i18n from "@/lib/i18n";
 import { msg } from "@/lib/i18n/validationMessage";
 import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
@@ -2434,7 +2435,7 @@ export const mcpClientUpdateSchema = z
 		aws_sigv4: z
 			.object({
 				region: secretVarSchema.optional(),
-				service: z.enum(MCP_AWS_SIGV4_SERVICES).optional(),
+				service: z.enum(AWS_SIGV4_SERVICES).optional(),
 				role_arn: secretVarSchema.optional(),
 				external_id: secretVarSchema.optional(),
 				session_name: secretVarSchema.optional(),
