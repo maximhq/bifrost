@@ -206624,7 +206624,7 @@
       ]
     },
     {
-      "name": "196. Provider metadata and tags on the providers API (PR #7943) (provider-labels)",
+      "name": "196. Provider metadata and tags on the providers API (PR #7943) (provider-labels) [SERIAL]",
       "description": "PR #7943 adds operator-defined metadata (key/value) and tags to providers on the management API. POST /api/providers and PUT /api/providers/{provider} accept `metadata` and `tags` (tags are trimmed, de-duplicated and sorted; an invalid tag is a 400; on PUT an omitted field is left alone and null clears it), provider responses carry them, and GET /api/providers filters on `metadata_<key>=<value>` and `tags=a,b` (AND-ed; every listed tag must be present). A bare `metadata_=x` is a 400 rather than an unfiltered list. These rows create a throwaway keyless openai-based custom provider with a per-run name (no standard provider is modified), exercise create (unsorted input with a duplicate, stored trimmed, de-duplicated and sorted), both filters, the AND rule, the invalid-key and invalid-tag 400s, the 400 for 51 tags of which only 50 are distinct (the cap counts the list as sent, as config.schema.json's maxItems does) and the null clear, then delete the provider and confirm it is gone from the filtered list. Before the PR the labels are dropped on create and the filters are ignored, so the create, filter and 400 rows fail. The keyless provider has no credentials and no request reaches OpenAI; the openai keyword is only a harness filter label. Runs against the default harness profile (config store enabled, dashboard auth unconfigured: no base URL or proxy is set, so the dashboard-auth guard does not apply).",
       "item": [
         {
@@ -207021,7 +207021,7 @@
       ]
     },
     {
-      "name": "197. Model tags on the management models API (PR #7944) (model-tags-api)",
+      "name": "197. Model tags on the management models API (PR #7944) (model-tags-api) [SERIAL]",
       "description": "PR #7944 adds PUT /api/models/tags, which replaces the tags of each listed provider/model (written to config_models in one transaction; an empty list clears them), returns the tags on GET /api/models and GET /api/models/details, and filters both with tags=a,b (every listed tag must match). An invalid tag is a 400 on the write and on the filter; an unconfigured provider is a 404. These rows record openai/gpt-4o-mini's current tags from GET /api/models, tag it, check both listings with the filter and the every-tag rule, check the 400 replies (an invalid tag, and 51 tags of which only 50 are distinct: the cap counts the list as sent, as config.schema.json's maxItems does) and the 404 reply, then restore the recorded tags and confirm the filtered listing is empty. Before the PR the write route does not exist and the tags parameter is ignored, so the write, filter and 400 rows fail. Needs a config store (the default harness profile has one). No inference request is made; the listings read the gateway's model catalog.",
       "item": [
         {
@@ -207537,7 +207537,7 @@
       ]
     },
     {
-      "name": "198. Model tags filter on /v1/models (model-tags)",
+      "name": "198. Model tags filter on /v1/models (model-tags) [SERIAL]",
       "description": "PR #7945 returns operator-assigned model tags (set through PUT /api/models/tags) on GET /v1/models and filters that listing with tags=a,b (every listed tag must match). The filter runs in the gateway after the provider listing, is not forwarded upstream, and pagination is cut from the filtered list. These rows record openai/gpt-4o-mini's current tags, tag it, list with the filter (only tagged models, each carrying the tag), check the every-tag rule, then restore the recorded tags and confirm the filtered listing is empty. Before the PR /v1/models carries no tags and ignores the tags parameter, so the filter rows fail. Needs a config store (the default harness profile has one). The list calls hit the OpenAI models endpoint only; no tokens are spent.",
       "item": [
         {
