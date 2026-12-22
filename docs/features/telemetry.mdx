@@ -52,7 +52,8 @@ These metrics track requests forwarded to AI providers:
 | `bifrost_upstream_requests_total`  | Counter   | Total requests forwarded to upstream providers                    | Base Labels, custom labels                            |
 | `bifrost_success_requests_total`   | Counter   | Total successful requests to upstream providers                   | Base Labels, custom labels                            |
 | `bifrost_error_requests_total`     | Counter   | Total failed requests, by effective status and normalized reason   | Base Labels, `status_code`, `error_type`, custom labels |
-| `bifrost_upstream_latency_seconds` | Histogram | Latency of upstream provider requests                             | Base Labels, `is_success`, custom labels              |
+| `bifrost_upstream_latency_seconds` | Histogram | Time one attempt spent in outbound HTTP calls and reading the provider's stream, retries included. Excludes provider queue wait. WebSocket and realtime turns are timed from the pre-hook to the post-hook | Base Labels, `is_success`, custom labels              |
+| `bifrost_provider_queue_wait_seconds` | Histogram | Time one attempt waited for a provider worker, including a blocking enqueue on a full queue | Base Labels, custom labels |
 | `bifrost_overhead_latency_microseconds`   | Histogram | Total Bifrost overhead per request in microseconds (Bifrost's own work, excluding upstream provider time) | Base Labels, custom labels                            |
 | `bifrost_overhead_component_microseconds` | Histogram | Same overhead broken down by internal component. Opt-in via `overhead_breakdown_enabled`; populated only when tracing is active | Base Labels, `overhead_component`, custom labels      |
 | `bifrost_input_tokens_total`       | Counter   | Total input tokens sent to upstream providers                     | Base Labels, custom labels                            |
@@ -63,10 +64,10 @@ These metrics track requests forwarded to AI providers:
 | `bifrost_provider_key_up`          | Gauge     | Per-key health: `1` after a successful attempt, `0` after a failed attempt, except a failure that says nothing about the key's health (`model_access`, `model_gone`, `region_blocked`), which leaves it unchanged | `provider`, `key_id`, `key_name`                    |
 | `bifrost_key_rotation_events_total`| Counter   | Key rotations triggered by per-key failures (rate limit, rejected credential, exhausted quota, model this key cannot reach, retired model, region block), one increment per actual swap | `provider`, `requested_model`, `key_id`, `key_name`, `fail_reason` |
 | `bifrost_request_retries`          | Histogram | Number of retries used per request (observed once per request; buckets `0,1,2,3,5,10`). | Base Labels |
-| `bifrost_routing_embedding_requests_total` | Counter | Embedding calls made by semantic complexity routing | `provider`, `model`, `phase` (`request` or `warmup`) |
-| `bifrost_routing_embedding_cost_total` | Counter | Cost in USD of semantic complexity routing embeddings | `provider`, `model`, `phase` (`request` or `warmup`) |
-| `bifrost_routing_llm_requests_total` | Counter | Chat completions made by the semantic router's LLM fallback | `provider`, `model` |
-| `bifrost_routing_llm_cost_total` | Counter | Cost in USD of those LLM fallback completions | `provider`, `model` |
+| `bifrost_routing_embedding_requests_total` | Counter | Embedding calls made by [classifier routers](/features/routers#classifier-routers)' semantic classifier | `provider`, `model`, `phase` (`request` or `warmup`) |
+| `bifrost_routing_embedding_cost_total` | Counter | Cost in USD of those embeddings | `provider`, `model`, `phase` (`request` or `warmup`) |
+| `bifrost_routing_llm_requests_total` | Counter | Chat completions made by classifier routers' `llm` classifier, as the primary classifier or as the semantic classifier's fallback | `provider`, `model` |
+| `bifrost_routing_llm_cost_total` | Counter | Cost in USD of those `llm` classifier completions | `provider`, `model` |
 
 Base Labels:
 
@@ -77,10 +78,10 @@ Base Labels:
 - `app`: Calling client classified from the User-Agent (`Claude Code`, `Cursor`, `Codex CLI`, ..., `API`, or `Other`); empty when no User-Agent was sent
 - `virtual_key_id`: Virtual key ID
 - `virtual_key_name`: Virtual key name
-- `routing_engine_used`: Comma-separated routing engines used (`routing-rule`, `governance`, `loadbalancing`, `model-catalog`, `core`). `core` is emitted when the Bifrost orchestrator itself makes a routing decision — i.e. a fallback transition or a retry transition.
-- `routing_rule_id`: Routing rule ID that matched the request
-- `routing_rule_name`: Routing rule name that matched the request
-- `complexity_tier`: Complexity tier used for routing (`SIMPLE` / `MEDIUM` / `COMPLEX`); empty when no routing rule referenced `complexity_tier`
+- `routing_engine_used`: Comma-separated routing engines used (`model-router`, `governance`, `loadbalancing`, `model-catalog`, `core`). `core` is emitted when the Bifrost orchestrator itself makes a routing decision — i.e. a fallback transition or a retry transition.
+- `model_router_id`: ID of the [router](/features/routers) that took the request (empty when none did)
+- `model_router_name`: Name of the router that took the request
+- `complexity_tier`: Complexity tier used for routing (`SIMPLE` / `MEDIUM` / `COMPLEX`); empty when no [classifier router](/features/routers#classifier-routers) classified the request
 - `complexity_mechanism`: How the effective complexity tier was determined (`semantic`, `decision`, `llm`, `session`, or `skipped` when no tier was produced). The semantic similarity score is not a label because it has unbounded cardinality; it is recorded in request logs and traces. Decision-model confidence is recorded in the routing decision log
 - `selected_key_id`: ID of the key that successfully served the request (empty string `""` on final errors)
 - `selected_key_name`: Name of the key that successfully served the request (empty string `""` on final errors)

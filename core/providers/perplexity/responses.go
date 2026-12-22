@@ -21,6 +21,7 @@ func ToPerplexityResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) *
 	if bifrostReq == nil {
 		return nil
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	perplexityReq := &PerplexityChatRequest{
 		Model: bifrostReq.Model,
@@ -118,7 +119,6 @@ func ToPerplexityResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) *
 			if responseFormat, ok := schemas.SafeExtractFromMap(bifrostReq.Params.ExtraParams, "response_format"); ok {
 				perplexityReq.ResponseFormat = &responseFormat
 			}
-
 
 			// Perplexity-specific request fields
 			if numSearchResults, ok := schemas.SafeExtractIntPointer(bifrostReq.Params.ExtraParams["num_search_results"]); ok {
@@ -229,7 +229,7 @@ func ToPerplexityResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) *
 
 	// Process ResponsesInput (which contains the Responses messages)
 	if bifrostReq.Input != nil {
-		perplexityReq.Messages = schemas.ToChatMessages(bifrostReq.Input)
+		perplexityReq.Messages = schemas.ToChatMessages(bifrostReq.Input, nil)
 	}
 
 	return perplexityReq

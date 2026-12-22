@@ -1,5 +1,5 @@
 import PageTitle from "@/components/pageTitle";
-import ClientForm from "@/app/workspace/mcp-registry/views/mcpClientForm";
+import { usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
 import {
 	AlertDialog,
@@ -47,7 +47,6 @@ import {
 	ChevronLeft,
 	ChevronRight,
 	Copy,
-	Eye,
 	Info,
 	KeyRound,
 	ListRestart,
@@ -59,24 +58,32 @@ import {
 	RotateCcwKey,
 	Search,
 	Trash2,
+	UserRoundCheck,
 	X,
 } from "lucide-react";
-import { ReactNode, useEffect, useMemo, useState } from "react";
+import { lazy, ReactNode, Suspense, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { IconWrap, InfoBox } from "./authorizerUi";
-import MCPClientDetailsSheet from "./mcpClientDetailsSheet";
 import type { MCPClientAlertActionKind } from "./mcpClientDetailsSheet.utils";
-import MCPClientSheet from "./mcpClientSheet";
-import { authScopeLabel } from "./mcpClientFormFields";
-import { authTypeLabel, canReconnectMCPClient, connectionTypeLabel, exchangeVerifyCopy } from "./mcpClientsTable.utils";
+import { authScopeLabel, authTypeLabel, canReconnectMCPClient, connectionTypeLabel, exchangeVerifyCopy } from "./mcpClientsTable.utils";
 import { StateBadge } from "./mcpConnectionFailure";
-import { MCPHeadersAuthorizer } from "./mcpHeadersAuthorizer";
 import { MCPServersEmptyState } from "./mcpServersEmptyState";
 import { MCPUsageGuideSheet } from "./mcpUsageGuide";
-import { OAuth2Authorizer } from "./oauth2Authorizer";
 import { useActionParam } from "@/hooks/useActionParam";
 import { getLocale } from "@/lib/i18n";
 import { withBasePath } from "@/lib/utils/basePath";
+
+const loadClientForm = () => import("@/app/workspace/mcp-registry/views/mcpClientForm");
+const loadMCPClientDetailsSheet = () => import("./mcpClientDetailsSheet");
+const loadMCPClientSheet = () => import("./mcpClientSheet");
+const loadMCPHeadersAuthorizer = () => import("./mcpHeadersAuthorizer");
+const loadOAuth2Authorizer = () => import("./oauth2Authorizer");
+
+const ClientForm = lazy(loadClientForm);
+const MCPClientDetailsSheet = lazy(loadMCPClientDetailsSheet);
+const MCPClientSheet = lazy(loadMCPClientSheet);
+const MCPHeadersAuthorizer = lazy(() => loadMCPHeadersAuthorizer().then((mod) => ({ default: mod.MCPHeadersAuthorizer })));
+const OAuth2Authorizer = lazy(() => loadOAuth2Authorizer().then((mod) => ({ default: mod.OAuth2Authorizer })));
 
 function MCPClientActionsMenu({
 	client,
@@ -89,7 +96,6 @@ function MCPClientActionsMenu({
 	isVerifyingExchange,
 	canReconnect,
 	triggerTestId,
-	onView,
 	onEdit,
 	onReconnect,
 	onRefreshTools,
@@ -110,7 +116,6 @@ function MCPClientActionsMenu({
 	isVerifyingExchange: boolean;
 	canReconnect: boolean;
 	triggerTestId?: string;
-	onView?: (client: MCPClient) => void; // Omitted on the server's view sheet itself
 	onEdit?: (client: MCPClient) => void; // Omitted on the server's view sheet, which has no Edit entry
 	onReconnect: (client: MCPClient) => void;
 	onRefreshTools: (client: MCPClient) => void;
@@ -150,31 +155,19 @@ function MCPClientActionsMenu({
 			<DropdownMenuContent
 				align="end"
 				onCloseAutoFocus={(e) => {
-					// View details and Edit open a Sheet; letting the dropdown restore focus to its
+					// Edit opens a Sheet; letting the dropdown restore focus to its
 					// trigger fights the Sheet's autofocus and leaves focus outside
 					// the dialog — which breaks ESC-to-close. Hand focus off to the
 					// Sheet by skipping the dropdown's auto-restore.
 					e.preventDefault();
 				}}
 			>
-				{onView && (
-					<DropdownMenuItem
-						className="cursor-pointer"
-						data-testid={`mcp-client-view-${client.config.client_id}-menu-item`}
-						onSelect={(e) => {
-							e.preventDefault();
-							onView(client);
-							setIsOpen(false);
-						}}
-					>
-						<Eye className="h-4 w-4" />
-						{t("registry.actions.viewDetails")}
-					</DropdownMenuItem>
-				)}
 				{hasUpdateAccess && onEdit && (
 					<DropdownMenuItem
 						className="cursor-pointer"
 						data-testid={`mcp-client-edit-${client.config.client_id}-menu-item`}
+						onMouseEnter={() => void loadMCPClientSheet()}
+						onFocus={() => void loadMCPClientSheet()}
 						onSelect={(e) => {
 							e.preventDefault();
 							onEdit(client);
@@ -190,6 +183,14 @@ function MCPClientActionsMenu({
 						className="cursor-pointer"
 						disabled={isAuthorizing}
 						data-testid={`mcp-client-authorize-${client.config.client_id}-menu-item`}
+						onMouseEnter={() => {
+							if (client.config.auth_type === "per_user_headers") void loadMCPHeadersAuthorizer();
+							else if (client.config.auth_type !== "token_exchange") void loadOAuth2Authorizer();
+						}}
+						onFocus={() => {
+							if (client.config.auth_type === "per_user_headers") void loadMCPHeadersAuthorizer();
+							else if (client.config.auth_type !== "token_exchange") void loadOAuth2Authorizer();
+						}}
 						onSelect={(e) => {
 							e.preventDefault();
 							onAuthorize(client);
@@ -242,6 +243,8 @@ function MCPClientActionsMenu({
 							className="cursor-pointer"
 							disabled={isReauthorizing}
 							data-testid={`mcp-client-reauthorize-${client.config.client_id}-menu-item`}
+							onMouseEnter={() => void loadOAuth2Authorizer()}
+							onFocus={() => void loadOAuth2Authorizer()}
 							onSelect={(e) => {
 								e.preventDefault();
 								onReauthorize(client);
@@ -262,6 +265,8 @@ function MCPClientActionsMenu({
 							className="cursor-pointer"
 							disabled={isReauthorizing}
 							data-testid={`mcp-client-reregister-${client.config.client_id}-menu-item`}
+							onMouseEnter={() => void loadOAuth2Authorizer()}
+							onFocus={() => void loadOAuth2Authorizer()}
 							onSelect={(e) => {
 								e.preventDefault();
 								onReregister(client);
@@ -283,6 +288,8 @@ function MCPClientActionsMenu({
 						<DropdownMenuItem
 							className="cursor-pointer"
 							data-testid={`mcp-client-refresh-headers-${client.config.client_id}-menu-item`}
+							onMouseEnter={() => void loadMCPHeadersAuthorizer()}
+							onFocus={() => void loadMCPHeadersAuthorizer()}
 							onSelect={(e) => {
 								e.preventDefault();
 								onRefreshHeaders(client);
@@ -394,12 +401,16 @@ export default function MCPClientsTable({
 	limit,
 	onOffsetChange,
 }: MCPClientsTableProps) {
+	usePrefetchWhenIdle(loadClientForm, loadMCPClientDetailsSheet, loadMCPClientSheet, loadMCPHeadersAuthorizer, loadOAuth2Authorizer);
 	const { t } = useTranslation("mcp");
 	const { t: tCommon } = useTranslation("common");
 	const [formOpen, setFormOpen] = useState(false);
 	const hasCreateMCPClientAccess = useRbac(RbacResource.MCPGateway, RbacOperation.Create);
 	const hasUpdateMCPClientAccess = useRbac(RbacResource.MCPGateway, RbacOperation.Update);
 	const hasDeleteMCPClientAccess = useRbac(RbacResource.MCPGateway, RbacOperation.Delete);
+	// Every item in a row's actions menu needs one of these, so without either
+	// the menu would open empty: the column is left out instead.
+	const hasRowActions = hasUpdateMCPClientAccess || hasDeleteMCPClientAccess;
 	// Externally reachable base URL, so the endpoint cell copies the full URL callers use.
 	const { data: coreConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const baseUrl = getExternalBaseUrl(coreConfig?.client_config);
@@ -433,6 +444,8 @@ export default function MCPClientsTable({
 	const [bootstrapAuthorize, setBootstrapAuthorize] = useState<{
 		authorizeUrl: string;
 		oauthConfigId: string;
+		flowId?: string;
+		expiresAt?: string;
 		mcpClientId: string;
 		isPerUserOauth: boolean;
 		perUserDiscovery: boolean;
@@ -540,6 +553,10 @@ export default function MCPClientsTable({
 				setBootstrapAuthorize({
 					authorizeUrl: response.authorize_url,
 					oauthConfigId: response.oauth_config_id,
+					// A client verifying on the registration it already has (per-caller
+					// discovery turned off) signs in through a flow: its config already
+					// reads "authorized", so the dialog has to poll the flow instead.
+					...(response.flow_id ? { flowId: response.flow_id, expiresAt: response.expires_at } : {}),
 					mcpClientId: client.config.client_id,
 					isPerUserOauth,
 					perUserDiscovery: perUserDiscoveryOn(client.config),
@@ -744,10 +761,7 @@ export default function MCPClientsTable({
 		reauthorizingClients.includes(clientId) ||
 		verifyingExchangeClients.includes(clientId);
 
-	const renderActionsMenu = (
-		client: MCPClient,
-		options: { onView?: (client: MCPClient) => void; onEdit?: (client: MCPClient) => void; triggerTestId?: string },
-	) => (
+	const renderActionsMenu = (client: MCPClient, options: { onEdit?: (client: MCPClient) => void; triggerTestId?: string }) => (
 		<MCPClientActionsMenu
 			client={client}
 			hasUpdateAccess={hasUpdateMCPClientAccess}
@@ -759,7 +773,6 @@ export default function MCPClientsTable({
 			isVerifyingExchange={verifyingExchangeClients.includes(client.config.client_id)}
 			canReconnect={canReconnectMCPClient(client.config)}
 			triggerTestId={options.triggerTestId}
-			onView={options.onView}
 			onEdit={options.onEdit}
 			onReconnect={(c) => void handleReconnect(c)}
 			onRefreshTools={(c) => void handleRefreshTools(c)}
@@ -785,8 +798,12 @@ export default function MCPClientsTable({
 		return (
 			<>
 				{pageTitle}
-				{formOpen && <ClientForm open={formOpen} onClose={() => setFormOpen(false)} onSaved={handleSaved} />}
-				<MCPServersEmptyState onAddClick={handleCreate} canCreate={hasCreateMCPClientAccess} />
+				{formOpen && (
+					<Suspense fallback={null}>
+						<ClientForm open={formOpen} onClose={() => setFormOpen(false)} onSaved={handleSaved} />
+					</Suspense>
+				)}
+				<MCPServersEmptyState onAddClick={handleCreate} onAddPrefetch={() => void loadClientForm()} canCreate={hasCreateMCPClientAccess} />
 			</>
 		);
 	}
@@ -794,22 +811,23 @@ export default function MCPClientsTable({
 	return (
 		<div className="flex grow flex-col overflow-auto">
 			{openSheet === "view" && viewedMCPClient && (
-				<MCPClientDetailsSheet
-					mcpClient={viewedMCPClient}
-					onClose={handleSheetClose}
-					onNavigate={handleDetailNavigate}
-					hasPrev={selectedMCPClientIndex > 0 || offset > 0}
-					hasNext={(selectedMCPClientIndex >= 0 && selectedMCPClientIndex < mcpClients.length - 1) || offset + limit < totalCount}
-					actions={
-						(hasUpdateMCPClientAccess || hasDeleteMCPClientAccess) &&
-						renderActionsMenu(viewedMCPClient, { triggerTestId: "mcpclient-view-actions-btn" })
-					}
-					onAlertAction={hasUpdateMCPClientAccess ? (kind) => handleAlertAction(viewedMCPClient, kind) : undefined}
-					alertActionBusy={isClientBusy(viewedMCPClient.config.client_id)}
-				/>
+				<Suspense fallback={null}>
+					<MCPClientDetailsSheet
+						mcpClient={viewedMCPClient}
+						onClose={handleSheetClose}
+						onNavigate={handleDetailNavigate}
+						hasPrev={selectedMCPClientIndex > 0 || offset > 0}
+						hasNext={(selectedMCPClientIndex >= 0 && selectedMCPClientIndex < mcpClients.length - 1) || offset + limit < totalCount}
+						actions={hasRowActions && renderActionsMenu(viewedMCPClient, { triggerTestId: "mcpclient-view-actions-btn" })}
+						onAlertAction={hasUpdateMCPClientAccess ? (kind) => handleAlertAction(viewedMCPClient, kind) : undefined}
+						alertActionBusy={isClientBusy(viewedMCPClient.config.client_id)}
+					/>
+				</Suspense>
 			)}
 			{openSheet === "edit" && selectedMCPClient && (
-				<MCPClientSheet mcpClient={selectedMCPClient} onClose={handleSheetClose} onSubmitSuccess={handleEditSaved} />
+				<Suspense fallback={null}>
+					<MCPClientSheet mcpClient={selectedMCPClient} onClose={handleSheetClose} onSubmitSuccess={handleEditSaved} />
+				</Suspense>
 			)}
 			<AlertDialog open={!!reregisterTarget} onOpenChange={(open) => !open && setReregisterTarget(null)}>
 				<AlertDialogContent>
@@ -820,7 +838,9 @@ export default function MCPClientsTable({
 							{reregisterTarget?.config.auth_type === "per_user_oauth" ? t("registry.reregister.perUser") : t("registry.reregister.shared")}{" "}
 							{perUserDiscoveryOn(reregisterTarget?.config)
 								? t("registry.reregister.perUserDiscovery")
-								: t("registry.reregister.otherwise")}
+								: reregisterTarget?.state === "pending_verification"
+									? null
+									: t("registry.reregister.otherwise")}
 						</AlertDialogDescription>
 					</AlertDialogHeader>
 					<AlertDialogFooter>
@@ -858,70 +878,107 @@ export default function MCPClientsTable({
 				</AlertDialogContent>
 			</AlertDialog>
 			{bootstrapAuthorize && (
-				<OAuth2Authorizer
-					open={!!bootstrapAuthorize}
-					onClose={() => setBootstrapAuthorize(null)}
-					onSuccess={async () => {
-						toast({
-							title: t("common.success"),
-							description: bootstrapAuthorize.isPerUserOauth
-								? t("registry.toast.oauthVerifiedPerUser")
-								: t("registry.toast.clientConnected"),
-						});
-						setBootstrapAuthorize(null);
-						if (refetch) {
-							await refetch();
+				<Suspense fallback={null}>
+					<OAuth2Authorizer
+						open={!!bootstrapAuthorize}
+						onClose={() => setBootstrapAuthorize(null)}
+						onSuccess={async () => {
+							toast({
+								title: t("common.success"),
+								description: bootstrapAuthorize.isPerUserOauth
+									? t("registry.toast.oauthVerifiedPerUser")
+									: t("registry.toast.clientConnected"),
+							});
+							setBootstrapAuthorize(null);
+							if (refetch) {
+								await refetch();
+							}
+						}}
+						onError={(error) => {
+							toast({ title: t("registry.toast.authorizationFailed"), description: error, variant: "destructive" });
+						}}
+						onConflict={(error) => {
+							setBootstrapAuthorize(null);
+							toast({ title: t("registry.toast.authorizationFailed"), description: error, variant: "destructive" });
+						}}
+						onRetry={
+							bootstrapAuthorize.flowId
+								? async () => {
+										// As for reauthorize: a timed-out or denied flow is dead
+										// server-side, so Retry starts a fresh one.
+										const response = await initiateVerification(bootstrapAuthorize.mcpClientId).unwrap();
+										setBootstrapAuthorize(
+											(prev) =>
+												prev && {
+													...prev,
+													authorizeUrl: response.authorize_url,
+													oauthConfigId: response.oauth_config_id,
+													flowId: response.flow_id,
+													expiresAt: response.expires_at,
+												},
+										);
+									}
+								: undefined
 						}
-					}}
-					onError={(error) => {
-						toast({ title: t("registry.toast.authorizationFailed"), description: error, variant: "destructive" });
-					}}
-					onConflict={(error) => {
-						setBootstrapAuthorize(null);
-						toast({ title: t("registry.toast.authorizationFailed"), description: error, variant: "destructive" });
-					}}
-					authorizeUrl={bootstrapAuthorize.authorizeUrl}
-					oauthConfigId={bootstrapAuthorize.oauthConfigId}
-					mcpClientId={bootstrapAuthorize.mcpClientId}
-					isPerUserOauth={bootstrapAuthorize.isPerUserOauth}
-					perUserDiscovery={bootstrapAuthorize.perUserDiscovery}
-				/>
+						onRegisterNewClient={
+							bootstrapAuthorize.flowId
+								? () => {
+										// Signing in on the client the server kept fails for good
+										// once its provider forgets that client, so a failed sign-in
+										// offers the reregister confirmation the menu would.
+										const target = mcpClients.find((c) => c.config.client_id === bootstrapAuthorize.mcpClientId);
+										setBootstrapAuthorize(null);
+										if (target) setReregisterTarget(target);
+									}
+								: undefined
+						}
+						authorizeUrl={bootstrapAuthorize.authorizeUrl}
+						oauthConfigId={bootstrapAuthorize.oauthConfigId}
+						flowId={bootstrapAuthorize.flowId}
+						expiresAt={bootstrapAuthorize.expiresAt}
+						mcpClientId={bootstrapAuthorize.mcpClientId}
+						isPerUserOauth={bootstrapAuthorize.isPerUserOauth}
+						perUserDiscovery={bootstrapAuthorize.perUserDiscovery}
+					/>
+				</Suspense>
 			)}
 			{bootstrapHeadersClient && (
-				<MCPHeadersAuthorizer
-					open={!!bootstrapHeadersClient}
-					onClose={() => setBootstrapHeadersClient(null)}
-					onSuccess={async () => {
-						toast({
-							title: t("common.success"),
-							description: t("registry.headersVerifiedDesc"),
-						});
-						setBootstrapHeadersClient(null);
-						if (refetch) {
-							await refetch();
-						}
-					}}
-					onError={() => {
-						/* error state rendered by the dialog itself */
-					}}
-					onConflict={async (error) => {
-						// 409: tools were already discovered (e.g. double submit or a
-						// concurrent verification) — the client is verified; refresh.
-						toast({ title: t("registry.toast.alreadyVerified"), description: error });
-						setBootstrapHeadersClient(null);
-						if (refetch) {
-							await refetch();
-						}
-					}}
-					perUserHeaderKeys={bootstrapHeadersClient.config.per_user_header_keys ?? []}
-					perUserDiscovery={perUserDiscoveryOn(bootstrapHeadersClient.config)}
-					submitHandler={async (values) => {
-						await verifyMCPClientHeaders({
-							id: bootstrapHeadersClient.config.client_id,
-							userHeaders: values,
-						}).unwrap();
-					}}
-				/>
+				<Suspense fallback={null}>
+					<MCPHeadersAuthorizer
+						open={!!bootstrapHeadersClient}
+						onClose={() => setBootstrapHeadersClient(null)}
+						onSuccess={async () => {
+							toast({
+								title: t("common.success"),
+								description: t("registry.headersVerifiedDesc"),
+							});
+							setBootstrapHeadersClient(null);
+							if (refetch) {
+								await refetch();
+							}
+						}}
+						onError={() => {
+							/* error state rendered by the dialog itself */
+						}}
+						onConflict={async (error) => {
+							// 409: tools were already discovered (e.g. double submit or a
+							// concurrent verification) — the client is verified; refresh.
+							toast({ title: t("registry.toast.alreadyVerified"), description: error });
+							setBootstrapHeadersClient(null);
+							if (refetch) {
+								await refetch();
+							}
+						}}
+						perUserHeaderKeys={bootstrapHeadersClient.config.per_user_header_keys ?? []}
+						perUserDiscovery={perUserDiscoveryOn(bootstrapHeadersClient.config)}
+						submitHandler={async (values) => {
+							await verifyMCPClientHeaders({
+								id: bootstrapHeadersClient.config.client_id,
+								userHeaders: values,
+							}).unwrap();
+						}}
+					/>
+				</Suspense>
 			)}
 
 			{/* Mirrors OAuth2Authorizer's confirm-step layout (icon header, muted
@@ -1115,6 +1172,8 @@ export default function MCPClientsTable({
 					</Button>
 					<Button
 						onClick={handleCreate}
+						onMouseEnter={() => void loadClientForm()}
+						onFocus={() => void loadClientForm()}
 						disabled={!hasCreateMCPClientAccess}
 						data-testid="create-mcp-client-btn"
 						aria-label={t("registry.addServer")}
@@ -1160,13 +1219,13 @@ export default function MCPClientsTable({
 									/>
 								</TableHead>
 								<TableHead className="w-[90px] font-semibold">{t("registry.columns.status")}</TableHead>
-								<TableHead className={`bg-muted sticky right-0 z-10 w-14 text-right ${PIN_SHADOW_RIGHT}`}></TableHead>
+								{hasRowActions && <TableHead className={`bg-muted sticky right-0 z-10 w-14 text-right ${PIN_SHADOW_RIGHT}`}></TableHead>}
 							</TableRow>
 						</TableHeader>
 						<TableBody>
 							{mcpClients.length === 0 ? (
 								<TableRow>
-									<TableCell colSpan={12} className="h-24 text-center">
+									<TableCell colSpan={hasRowActions ? 12 : 11} className="h-24 text-center">
 										<span className="text-muted-foreground text-sm">{t("registry.noMatch")}</span>
 									</TableCell>
 								</TableRow>
@@ -1201,13 +1260,26 @@ export default function MCPClientsTable({
 										<TableRow
 											key={c.config.client_id}
 											className="group hover:bg-muted/50 cursor-pointer transition-colors"
+											onMouseEnter={() => void loadMCPClientDetailsSheet()}
 											onClick={() => handleRowClick(c)}
 											data-testid={`mcp-client-row-${c.config.client_id}`}
 										>
 											<TableCell className="font-medium">
-												<div className="truncate" title={c.config.name}>
+												{/* The row opens the details on click; the name is the same thing as a
+												    button, so it can be reached and opened from the keyboard. */}
+												<button
+													type="button"
+													className="focus-visible:ring-ring block max-w-full cursor-pointer truncate rounded-sm text-left outline-none hover:underline focus-visible:ring-1 focus-visible:ring-offset-1"
+													title={c.config.name}
+													onFocus={() => void loadMCPClientDetailsSheet()}
+													onClick={(e) => {
+														e.stopPropagation();
+														handleRowClick(c);
+													}}
+													data-testid={`mcp-client-name-${c.config.client_id}`}
+												>
 													{c.config.name}
-												</div>
+												</button>
 											</TableCell>
 											<TableCell>
 												<ClientEndpointCell slug={c.config.endpoint_slug} baseUrl={baseUrl} />
@@ -1268,7 +1340,24 @@ export default function MCPClientsTable({
 												    caller traffic. Any state with a recorded reason (or a
 												    per-instance breakdown) gets a drill-down, see StateBadge in
 												    mcpConnectionFailure.tsx. */}
-												<StateBadge client={c} />
+												<div className="flex items-center gap-1.5">
+													<StateBadge client={c} />
+													{c.last_user_credential_in_use && (
+														<Tooltip>
+															<TooltipTrigger asChild>
+																<button
+																	type="button"
+																	className="inline-flex cursor-help"
+																	aria-label={t("registry.view.lastUserCredentialInUseMarker")}
+																	data-testid={`mcp-client-last-user-credential-in-use-${c.config.client_id}`}
+																>
+																	<UserRoundCheck className="text-muted-foreground size-3.5" />
+																</button>
+															</TooltipTrigger>
+															<TooltipContent className="max-w-xs">{t("registry.view.lastUserCredentialInUseMarker")}</TooltipContent>
+														</Tooltip>
+													)}
+												</div>
 											</TableCell>
 											<TableCell onClick={(e) => e.stopPropagation()}>
 												<Switch
@@ -1306,12 +1395,14 @@ export default function MCPClientsTable({
 													}}
 												/>
 											</TableCell>
-											<TableCell
-												className={`bg-card group-hover:bg-muted/50 sticky right-0 z-10 text-right ${PIN_SHADOW_RIGHT}`}
-												onClick={(e) => e.stopPropagation()}
-											>
-												{renderActionsMenu(c, { onView: handleRowClick, onEdit: handleEdit })}
-											</TableCell>
+											{hasRowActions && (
+												<TableCell
+													className={`bg-card group-hover:bg-muted/50 sticky right-0 z-10 text-right ${PIN_SHADOW_RIGHT}`}
+													onClick={(e) => e.stopPropagation()}
+												>
+													{renderActionsMenu(c, { onEdit: handleEdit })}
+												</TableCell>
+											)}
 										</TableRow>
 									);
 								})
@@ -1364,89 +1455,97 @@ export default function MCPClientsTable({
 				)}
 			</div>
 
-			{formOpen && <ClientForm open={formOpen} onClose={() => setFormOpen(false)} onSaved={handleSaved} />}
+			{formOpen && (
+				<Suspense fallback={null}>
+					<ClientForm open={formOpen} onClose={() => setFormOpen(false)} onSaved={handleSaved} />
+				</Suspense>
+			)}
 			{reauthorizeFlow && (
-				<OAuth2Authorizer
-					open={!!reauthorizeFlow}
-					onClose={() => setReauthorizeFlow(null)}
-					onSuccess={() => {
-						toast({
-							title: t("common.success"),
-							description: reauthorizeFlow.perUserDiscovery
-								? t("registry.toast.perUserDiscoveryReregistered")
-								: reauthorizeFlow.isPerUserOauth
-									? t("registry.toast.adminCredentialRefreshed")
-									: t("registry.toast.reauthorized"),
-						});
-						setReauthorizeFlow(null);
-						if (refetch) void refetch();
-					}}
-					onError={(error) => {
-						toast({ title: t("registry.toast.reauthorizationFailed"), description: error, variant: "destructive" });
-					}}
-					onConflict={(error) => {
-						// 409: the server refused to complete because the consent
-						// never actually finished (the flow is still pending, or no
-						// fresh credential was written). Nothing was repaired, so
-						// say so instead of claiming success.
-						toast({ title: t("registry.toast.reauthorizationDidNotComplete"), description: error, variant: "destructive" });
-						setReauthorizeFlow(null);
-						if (refetch) void refetch();
-					}}
-					onRetry={async () => {
-						// A timed-out or denied flow is dead server-side. Start a
-						// fresh one so the confirm step reopens on a live authorize
-						// URL with a new flow id and deadline.
-						const response = await reauthorizeMCPClient(reauthorizeFlow.mcpClientId).unwrap();
-						setReauthorizeFlow(
-							(prev) =>
-								prev && {
-									...prev,
-									authorizeUrl: response.authorize_url,
-									oauthConfigId: response.oauth_config_id,
-									flowId: response.flow_id,
-									expiresAt: response.expires_at,
-								},
-						);
-					}}
-					authorizeUrl={reauthorizeFlow.authorizeUrl}
-					oauthConfigId={reauthorizeFlow.oauthConfigId}
-					flowId={reauthorizeFlow.flowId}
-					expiresAt={reauthorizeFlow.expiresAt}
-					mcpClientId={reauthorizeFlow.mcpClientId}
-					isPerUserOauth={reauthorizeFlow.isPerUserOauth}
-					perUserDiscovery={reauthorizeFlow.perUserDiscovery}
-					isReauthorize
-				/>
+				<Suspense fallback={null}>
+					<OAuth2Authorizer
+						open={!!reauthorizeFlow}
+						onClose={() => setReauthorizeFlow(null)}
+						onSuccess={() => {
+							toast({
+								title: t("common.success"),
+								description: reauthorizeFlow.perUserDiscovery
+									? t("registry.toast.perUserDiscoveryReregistered")
+									: reauthorizeFlow.isPerUserOauth
+										? t("registry.toast.adminCredentialRefreshed")
+										: t("registry.toast.reauthorized"),
+							});
+							setReauthorizeFlow(null);
+							if (refetch) void refetch();
+						}}
+						onError={(error) => {
+							toast({ title: t("registry.toast.reauthorizationFailed"), description: error, variant: "destructive" });
+						}}
+						onConflict={(error) => {
+							// 409: the server refused to complete because the consent
+							// never actually finished (the flow is still pending, or no
+							// fresh credential was written). Nothing was repaired, so
+							// say so instead of claiming success.
+							toast({ title: t("registry.toast.reauthorizationDidNotComplete"), description: error, variant: "destructive" });
+							setReauthorizeFlow(null);
+							if (refetch) void refetch();
+						}}
+						onRetry={async () => {
+							// A timed-out or denied flow is dead server-side. Start a
+							// fresh one so the confirm step reopens on a live authorize
+							// URL with a new flow id and deadline.
+							const response = await reauthorizeMCPClient(reauthorizeFlow.mcpClientId).unwrap();
+							setReauthorizeFlow(
+								(prev) =>
+									prev && {
+										...prev,
+										authorizeUrl: response.authorize_url,
+										oauthConfigId: response.oauth_config_id,
+										flowId: response.flow_id,
+										expiresAt: response.expires_at,
+									},
+							);
+						}}
+						authorizeUrl={reauthorizeFlow.authorizeUrl}
+						oauthConfigId={reauthorizeFlow.oauthConfigId}
+						flowId={reauthorizeFlow.flowId}
+						expiresAt={reauthorizeFlow.expiresAt}
+						mcpClientId={reauthorizeFlow.mcpClientId}
+						isPerUserOauth={reauthorizeFlow.isPerUserOauth}
+						perUserDiscovery={reauthorizeFlow.perUserDiscovery}
+						isReauthorize
+					/>
+				</Suspense>
 			)}
 			{headersRefreshFlow && (
-				<MCPHeadersAuthorizer
-					open={!!headersRefreshFlow}
-					onClose={() => setHeadersRefreshFlow(null)}
-					onSuccess={() => {
-						toast({ title: t("common.success"), description: t("registry.toast.adminCredentialRefreshed") });
-						setHeadersRefreshFlow(null);
-						if (refetch) void refetch();
-					}}
-					onError={() => {
-						/* error state rendered by the dialog itself */
-					}}
-					onConflict={(error) => {
-						// 409: the flow's completion raced (double submit / concurrent
-						// verification) or the credential no longer needed a refresh;
-						// either way the client is fine, so treat it as success.
-						toast({ title: t("registry.toast.alreadyVerified"), description: error });
-						setHeadersRefreshFlow(null);
-						if (refetch) void refetch();
-					}}
-					perUserHeaderKeys={headersRefreshFlow.perUserHeaderKeys}
-					submitHandler={async (values) => {
-						await verifyMCPClientHeaders({
-							id: headersRefreshFlow.mcpClientId,
-							userHeaders: values,
-						}).unwrap();
-					}}
-				/>
+				<Suspense fallback={null}>
+					<MCPHeadersAuthorizer
+						open={!!headersRefreshFlow}
+						onClose={() => setHeadersRefreshFlow(null)}
+						onSuccess={() => {
+							toast({ title: t("common.success"), description: t("registry.toast.adminCredentialRefreshed") });
+							setHeadersRefreshFlow(null);
+							if (refetch) void refetch();
+						}}
+						onError={() => {
+							/* error state rendered by the dialog itself */
+						}}
+						onConflict={(error) => {
+							// 409: the flow's completion raced (double submit / concurrent
+							// verification) or the credential no longer needed a refresh;
+							// either way the client is fine, so treat it as success.
+							toast({ title: t("registry.toast.alreadyVerified"), description: error });
+							setHeadersRefreshFlow(null);
+							if (refetch) void refetch();
+						}}
+						perUserHeaderKeys={headersRefreshFlow.perUserHeaderKeys}
+						submitHandler={async (values) => {
+							await verifyMCPClientHeaders({
+								id: headersRefreshFlow.mcpClientId,
+								userHeaders: values,
+							}).unwrap();
+						}}
+					/>
+				</Suspense>
 			)}
 		</div>
 	);

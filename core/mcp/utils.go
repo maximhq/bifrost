@@ -9,10 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -20,7 +24,9 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -133,30 +139,24 @@ func (m *MCPManager) GetClientForTool(ctx context.Context, toolName string) (*sc
 	if firstHyphen <= 0 {
 		return nil, nil
 	}
-	m.mu.RLock()
-	var match *schemas.MCPClientState
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil {
-			continue
-		}
-		name := client.ExecutionConfig.Name
-		if len(name) == firstHyphen && toolName[:firstHyphen] == name {
-			match = client
-			break
-		}
-		if len(name) > firstHyphen && len(toolName) > len(name) && toolName[len(name)] == '-' && strings.HasPrefix(toolName, name) &&
-			(match == nil || len(name) > len(match.ExecutionConfig.Name)) {
-			match = client
-		}
+	// The client is the one named by the text before the first hyphen; a name that skipped
+	// validation and holds a hyphen falls back to the longest name that, followed by the
+	// separator, starts the tool name. Each is one lookup by name, not a scan of every client.
+	config := m.configByName(toolName[:firstHyphen])
+	for i := strings.LastIndexByte(toolName, '-'); config == nil && i > firstHyphen; i = strings.LastIndexByte(toolName[:i], '-') {
+		config = m.configByName(toolName[:i])
 	}
+	if config == nil {
+		return nil, nil
+	}
+	m.mu.RLock()
 	var clientCopy *schemas.MCPClientState
-	if match != nil {
-		// Return a copy to prevent TOCTOU race conditions
-		snapshot := *match
-		clientCopy = &snapshot
+	if entry, ok := m.clientMap[config.ID]; ok {
+		// A copy, to prevent TOCTOU race conditions
+		clientCopy = m.snapshot(config.ID, entry)
 	}
 	m.mu.RUnlock()
-	if clientCopy == nil {
+	if clientCopy == nil || clientCopy.ExecutionConfig == nil {
 		return nil, nil
 	}
 	// Read outside m.mu: a per-user store may read through to a database.
@@ -191,6 +191,7 @@ func (m *MCPManager) GetToolPerClient(ctx context.Context) map[string][]schemas.
 // tools when withConnect is set and its instructions when withInstructions is set.
 func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, withInstructions bool) CallerDiscovery {
 	var includeClients []string
+	appTools := listsAppTools(ctx)
 
 	// Extract client filtering from request context
 	if existingIncludeClients, ok := ctx.Value(schemas.MCPContextKeyIncludeClients).([]string); ok && existingIncludeClients != nil {
@@ -204,13 +205,20 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 	m.logger.Debug("%s GetToolPerClient: Total clients in manager: %d, Filter: %v", MCPLogPrefix, len(m.clientMap), includeClients)
 
 	// Collect and sort client names for deterministic tool ordering
+	// A client the Account no longer serves is left out. Whether each client is withheld from
+	// callers is read here too, since it depends on the entry.
 	clientNames := make([]string, 0, len(m.clientMap))
 	clientsByName := make(map[string]*schemas.MCPClientState, len(m.clientMap))
-	for _, client := range m.clientMap {
-		name := client.ExecutionConfig.Name
+	withheldByName := make(map[string]bool, len(m.clientMap))
+	for id, entry := range m.clientMap {
+		snapshot := m.snapshot(id, entry)
+		if snapshot.ExecutionConfig == nil {
+			continue
+		}
+		name := snapshot.ExecutionConfig.Name
 		clientNames = append(clientNames, name)
-		snapshot := *client
-		clientsByName[name] = &snapshot
+		clientsByName[name] = snapshot
+		withheldByName[name] = withheldFromCallers(entry.State, m.awaitingVerification(id, entry), snapshot.ExecutionConfig)
 	}
 	m.mu.RUnlock()
 	slices.Sort(clientNames)
@@ -226,7 +234,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 		m.logger.Debug("%s Evaluating client %s (ID: %s) for tools", MCPLogPrefix, clientName, clientID)
 
 		// Skip intentionally disabled clients, and per-caller clients awaiting admin verification
-		if withheldFromCallers(client.State, client.ExecutionConfig) {
+		if withheldByName[clientName] {
 			m.logger.Debug("%s Skipping MCP client %s: disabled or awaiting admin verification", MCPLogPrefix, clientName)
 			continue
 		}
@@ -253,6 +261,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 		// FILTERING HIERARCHY (restrictive, not permissive):
 		// 1. Client-level configuration (ToolsToExecute) - Global allow-list, most restrictive
 		// 2. Request context (MCPContextKeyIncludeTools) - Can only further narrow, not expand
+		// 3. MCP Apps visibility - app-only tools only for callers AppToolsAllowed admits
 		// Context filtering CANNOT override client configuration - it can only be more restrictive.
 		// The names kept are gathered first, so the tools are copied once into a
 		// slice of exactly their count instead of being grown one by one.
@@ -270,6 +279,11 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 				continue
 			}
 
+			// Third check: app-only MCP Apps tools need a caller AppToolsAllowed admits
+			if !appTools && !toolMap[toolName].MCP.ModelVisible() {
+				continue
+			}
+
 			kept = append(kept, toolName)
 		}
 		if len(kept) > 0 {
@@ -281,9 +295,15 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			m.logger.Debug("%s Added %d tools for MCP client %s", MCPLogPrefix, len(clientTools), clientName)
 
 			// A client with a visible tool is one the caller can reach, so its
-			// instructions apply. A code mode client's ride in its stub instead
-			// (see GetAggregatedServerInstructions for the scoping rule).
-			if withInstructions && !client.ExecutionConfig.IsCodeModeClient {
+			// instructions apply. A code mode client's ride in its stub instead,
+			// and it is only named (see GetAggregatedServerInstructions for the
+			// scoping rule). clientNames is sorted, so CodeModeClients is too.
+			if withInstructions && client.ExecutionConfig.CodeModeFor(ctx) {
+				// Only a client with a tool code mode can call is worth naming.
+				if modelVisibleTools(clientTools) > 0 {
+					result.CodeModeClients = append(result.CodeModeClients, clientName)
+				}
+			} else if withInstructions {
 				if instructions := discovery.GetInstructions(); instructions != "" {
 					if result.Instructions == nil {
 						result.Instructions = make([]schemas.MCPServerInstructions, 0, len(clientNames))
@@ -297,7 +317,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			}
 		}
 
-		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, m.logger) {
+		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, withheldByName[clientName], m.logger) {
 			result.ConnectTools = append(result.ConnectTools, connectTool(client.ExecutionConfig))
 		}
 	}
@@ -312,23 +332,35 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 //   - clientName: Name of the client to get
 //
 // Returns:
-//   - *schemas.MCPClientState: Client state if found, nil otherwise
+//   - *schemas.MCPClientState: Client state if found, nil otherwise. A client the Account
+//     stops serving between the lookup by name and the snapshot is not found, as in
+//     GetClientForTool, so a returned state always has its ExecutionConfig.
 func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState {
+	config := m.configByName(clientName)
+	if config == nil {
+		return nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	m.logger.Debug("%s GetClientByName: Looking for client '%s' among %d clients", MCPLogPrefix, clientName, len(m.clientMap))
-	for _, client := range m.clientMap {
-		m.logger.Debug("%s Checking client with Name: %s, ID: %s", MCPLogPrefix, client.ExecutionConfig.Name, client.ExecutionConfig.ID)
-		if client.ExecutionConfig.Name == clientName {
-			// Return a copy to prevent TOCTOU race conditions
-			// The caller receives a snapshot of the client state at this point in time
-			m.logger.Debug("%s Found client '%s' with IsCodeModeClient=%v", MCPLogPrefix, clientName, client.ExecutionConfig.IsCodeModeClient)
-			clientCopy := *client
-			return &clientCopy
-		}
+	entry, ok := m.clientMap[config.ID]
+	if !ok {
+		return nil
 	}
-	m.logger.Debug("%s Client '%s' not found", MCPLogPrefix, clientName)
-	return nil
+	// A copy, to prevent TOCTOU race conditions: the caller receives a snapshot of the client
+	// state at this point in time.
+	state := m.snapshot(config.ID, entry)
+	if state.ExecutionConfig == nil {
+		return nil
+	}
+	return state
+}
+
+// configID is config's ID, or "" for a nil config.
+func configID(config *schemas.MCPClientConfig) string {
+	if config == nil {
+		return ""
+	}
+	return config.ID
 }
 
 // GetInjectedTool resolves a provider-injected tool by client name and unprefixed tool
@@ -338,20 +370,17 @@ func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState 
 //
 // It deliberately skips tools_to_execute and the request include lists that
 // GetToolPerClient applies: the provider config is the authorization. Only a client
-// that is missing or disabled, or a tool the client does not expose, is refused.
+// that is missing or disabled, a tool the client does not expose, or an app-only tool is refused.
 func (m *MCPManager) GetInjectedTool(ctx context.Context, clientName, toolName string) (schemas.ChatTool, error) {
 	// Find the client under the lock, then read its tools outside it: a ctx-aware
 	// discovery store may read through to slower backing, which must not run under m.mu.
-	var config *schemas.MCPClientConfig
+	config := m.configByName(clientName)
 	var disabled bool
 	m.mu.RLock()
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil || client.ExecutionConfig.Name != clientName {
-			continue
-		}
-		config = client.ExecutionConfig
+	if client, ok := m.clientMap[configID(config)]; ok {
 		disabled = client.State == schemas.MCPConnectionStateDisabled
-		break
+	} else {
+		config = nil
 	}
 	m.mu.RUnlock()
 	if config == nil {
@@ -363,6 +392,9 @@ func (m *MCPManager) GetInjectedTool(ctx context.Context, clientName, toolName s
 	tool, ok := m.discoveryStore.GetDiscovery(ctx, config).GetTools()[clientName+"-"+toolName]
 	if !ok {
 		return schemas.ChatTool{}, fmt.Errorf("mcp client %q does not expose tool %q", clientName, toolName)
+	}
+	if !tool.MCP.ModelVisible() {
+		return schemas.ChatTool{}, fmt.Errorf("mcp client %q tool %q is only callable from an MCP App", clientName, toolName)
 	}
 	// A deep copy: the caller owns the returned schema, and an edit to it must never
 	// reach the stored definition every later request is built from.
@@ -391,9 +423,15 @@ func (e misconfiguredError) Unwrap() error { return e.err }
 
 // isPermanentConnectError reports connect failures that no retry can fix: a
 // misconfigured client, an upstream speaking only protocol versions this client
-// does not support, and a server certificate this client does not trust. Each
-// is matched by type, so it holds through any wrapping that keeps the chain.
+// does not support, a server certificate this client does not trust, and an
+// aws_sigv4 signer failure that repeats on every attempt (a refused origin,
+// redirect or signature, or a credential failure that is not retryable; see
+// utils.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
+// any wrapping that keeps the chain.
 func isPermanentConnectError(err error) bool {
+	if utils.IsPermanentAWSSigV4Error(err) {
+		return true
+	}
 	if _, ok := errors.AsType[misconfiguredError](err); ok {
 		return true
 	}
@@ -466,6 +504,16 @@ func isTransientError(err error) bool {
 	errStr := err.Error()
 	if errors.Is(err, ErrMCPProtocolVersionAboveMax) || isAuthRequiredError(err) || isPermanentConnectError(err) {
 		return false
+	}
+
+	// An aws_sigv4 credential failure has fixed text, so the decision the signer recorded
+	// from the SDK error it carries is final, both ways. It is checked ahead of the context
+	// rule below: a credential fetch's own deadline (the SDK's metadata client times out on
+	// its own) is retryable, while a fetch the request's context stopped (the caller's or a
+	// per-attempt one) is not, and ExecuteWithRetry also stops on the caller's context
+	// before the next attempt and during the backoff.
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 
 	// Context errors are NEVER retryable - they indicate the operation exceeded its deadline
@@ -633,6 +681,17 @@ func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A later round's failure is never retried from the first round, which the upstream
+	// already processed (see retryUnsentRound).
+	if _, later := errors.AsType[*laterRoundError](err); later {
+		return false
+	}
+	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
+	// the upstream never saw this round; the signer's typed decision says whether a
+	// later attempt can succeed (its text is fixed and names no cause).
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
+	}
 	errStr := strings.ToLower(err.Error())
 	// Auth failures, and any error that reads like one, are checked first,
 	// before the transient substring scan: error text like "401 unauthorized:
@@ -769,12 +828,558 @@ func isDeadSessionError(err error) bool {
 // error that merely mentions "multi round-trip:" is not one.
 const unfulfilledInputPrefix = "multi round-trip: fulfilling input request "
 
+// relayedClientCapabilities are the client capabilities Bifrost can pass through to a gateway caller.
+var relayedClientCapabilities = mcp.ClientCapabilities{
+	Elicitation: &mcp.ElicitationCapability{},
+	Extensions:  map[string]any{schemas.MCPAppsExtension: struct{}{}},
+}
+
+// BifrostContextKeyMCPToolListing values.
+const (
+	listModelTools   = "model"
+	listAllTools     = "all"
+	listGatewayTools = "gateway"
+)
+
+// WithModelToolsOnly hides app-only tools from listings on ctx. Code mode uses it, since a model writes its scripts.
+// A derived context, not SetValue, so the override never reaches the rest of the request.
+func WithModelToolsOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, schemas.BifrostContextKeyMCPToolListing, listModelTools)
+}
+
+// WithAllTools lists app-only tools on ctx too. Only for the gateway's sync; calls still follow AppToolsAllowed.
+func WithAllTools(ctx context.Context) context.Context {
+	return context.WithValue(ctx, schemas.BifrostContextKeyMCPToolListing, listAllTools)
+}
+
+// WithGatewayTools is WithAllTools plus every tool either /mcp or a client's /mcp/<slug> may serve, for
+// the gateway's install. Each request still sees only what CodeModeFor gives it.
+func WithGatewayTools(ctx context.Context) context.Context {
+	return context.WithValue(ctx, schemas.BifrostContextKeyMCPToolListing, listGatewayTools)
+}
+
+// codeModeListing reports whether a listing on ctx shows the client's own tools directly, and whether
+// the client needs the code-mode tools listed.
+func codeModeListing(ctx context.Context, client *schemas.MCPClientConfig) (direct, codeMode bool) {
+	if listing, _ := ctx.Value(schemas.BifrostContextKeyMCPToolListing).(string); listing == listGatewayTools {
+		return client.ServesOwnToolsGlobalOrSlug(), client.UsesCodeModeGlobalOrSlug()
+	}
+	codeMode = client.CodeModeFor(ctx)
+	return !codeMode, codeMode
+}
+
+// AppToolsAllowed reports whether the request may see and call app-only tools: a /mcp/<slug> request for
+// one MCP client, from a caller that declared MCP Apps. ctx must carry the caller's capabilities.
+func AppToolsAllowed(ctx context.Context) bool {
+	if listing, _ := ctx.Value(schemas.BifrostContextKeyMCPToolListing).(string); listing == listModelTools {
+		return false
+	}
+	if gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool); !gateway {
+		return false
+	}
+	if client, _ := ctx.Value(schemas.BifrostContextKeyMCPGatewayClient).(string); client == "" {
+		return false
+	}
+	return CallerDeclaresApps(ctx)
+}
+
+// InputRequiredForLog returns, for the MCP log, what a relayed input_required result asked the caller;
+// ok is false for any other message.
+func InputRequiredForLog(message *schemas.ChatMessage) (asked any, ok bool) {
+	if message == nil || message.ChatToolMessage == nil {
+		return nil, false
+	}
+	result := message.ChatToolMessage.MCPResult(message.Content)
+	if result == nil || !result.NeedsInput() {
+		return nil, false
+	}
+	if len(result.InputRequests) == 0 {
+		return nil, true // a retry-later round asks nothing
+	}
+	return map[string]any{"input_requests": result.InputRequests}, true
+}
+
+// InputResumptionForLog returns the answers a gateway caller's retry carried.
+func InputResumptionForLog(ctx context.Context) any {
+	resume, _ := ctx.Value(schemas.BifrostContextKeyMCPInputResumption).(*mcp.MultiRoundTripParams)
+	if resume == nil || len(resume.InputResponses) == 0 {
+		return nil
+	}
+	return resume.InputResponses
+}
+
+// roundTripStatePrefix marks a requestState Bifrost wrapped: "bfrt1.<round-trip id>.<upstream's state>".
+const roundTripStatePrefix = "bfrt1."
+
+const roundTripIDLen = 16
+
+// RoundTripID is the id every round of one gateway tool call shares in the MCP logs: a short hash of the
+// first round's request id.
+func RoundTripID(requestID string) string {
+	sum := sha256.Sum256([]byte(requestID))
+	return hex.EncodeToString(sum[:roundTripIDLen/2])
+}
+
+// CallRoundTripID is the round-trip id of the gateway tool call on ctx: the one its retry carried, else
+// one derived from this request.
+func CallRoundTripID(ctx context.Context) string {
+	if carried, _ := ctx.Value(schemas.BifrostContextKeyMCPRoundTripID).(string); carried != "" {
+		return carried
+	}
+	requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	return RoundTripID(requestID)
+}
+
+// WrapRoundTripState is the requestState Bifrost hands its caller: the upstream's state behind the call's
+// round-trip id, so the retry names the call it continues.
+func WrapRoundTripState(id, state string) string {
+	return roundTripStatePrefix + id + "." + state
+}
+
+// UnwrapRoundTripState splits a caller's requestState into the round-trip id and the upstream's state. A
+// state Bifrost did not wrap comes back unchanged, with no id.
+func UnwrapRoundTripState(state string) (id, upstream string) {
+	rest, ok := strings.CutPrefix(state, roundTripStatePrefix)
+	if !ok || len(rest) <= roundTripIDLen || rest[roundTripIDLen] != '.' {
+		return "", state
+	}
+	for _, c := range rest[:roundTripIDLen] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", state
+		}
+	}
+	return rest[:roundTripIDLen], rest[roundTripIDLen+1:]
+}
+
+// CallerDeclaresApps reports whether ctx carries a gateway caller's capabilities that declare MCP Apps,
+// on any gateway endpoint.
+func CallerDeclaresApps(ctx context.Context) bool {
+	caller, _ := ctx.Value(schemas.BifrostContextKeyMCPCallerCapabilities).(*mcp.ClientCapabilities)
+	if caller == nil {
+		return false
+	}
+	_, ok := caller.Extensions[schemas.MCPAppsExtension]
+	return ok
+}
+
+// listsAppTools reports whether a tool listing on ctx includes app-only tools.
+func listsAppTools(ctx context.Context) bool {
+	if listing, _ := ctx.Value(schemas.BifrostContextKeyMCPToolListing).(string); listing == listAllTools || listing == listGatewayTools {
+		return true
+	}
+	return AppToolsAllowed(ctx)
+}
+
+// GatewayAggregate reports whether ctx is a gateway request that may reach several MCP clients
+// (/mcp or a Virtual MCP), where ui:// resources are namespaced by client.
+func GatewayAggregate(ctx context.Context) bool {
+	gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool)
+	client, _ := ctx.Value(schemas.BifrostContextKeyMCPGatewayClient).(string)
+	return gateway && client == ""
+}
+
+// GatewayUIResourceURI is uri as aggregate gateway requests see it: ui://<client>/<rest>, the client
+// name path-escaped since names may contain "/", "?" or "#".
+func GatewayUIResourceURI(clientName, uri string) string {
+	rest, ok := strings.CutPrefix(uri, "ui://")
+	if !ok {
+		return uri
+	}
+	return "ui://" + url.PathEscape(clientName) + "/" + rest
+}
+
+// ToolClientName is the MCP client a prefixed tool name belongs to (client names have no hyphens),
+// or "" for an unprefixed name such as a code-mode tool.
+func ToolClientName(toolName string) string {
+	clientName, _, found := strings.Cut(toolName, "-")
+	if !found {
+		return ""
+	}
+	return clientName
+}
+
+// upstreamUIResourceURI undoes GatewayUIResourceURI for clientName's resources.
+func upstreamUIResourceURI(clientName, uri string) (string, bool) {
+	rest, ok := strings.CutPrefix(uri, "ui://"+url.PathEscape(clientName)+"/")
+	if !ok {
+		return uri, false
+	}
+	return "ui://" + rest, true
+}
+
+// readRelayedCapabilities are what resource and prompt reads pass through: MCP Apps, so an upstream
+// serves its ui:// resources to an apps caller.
+var readRelayedCapabilities = mcp.ClientCapabilities{Extensions: map[string]any{schemas.MCPAppsExtension: struct{}{}}}
+
+// bifrostClientCapabilities is declared at connect time so upstreams list their MCP Apps tools.
+var bifrostClientCapabilities = mcp.ClientCapabilities{
+	Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{"mimeTypes": []string{schemas.MCPAppsMimeType}}},
+}
+
+// clientCredentialsCapabilities is bifrostClientCapabilities plus the OAuth Client
+// Credentials extension, for clients that authenticate with it.
+var clientCredentialsCapabilities = withExtension(bifrostClientCapabilities, schemas.MCPOAuthClientCredentialsExtension)
+
+// withExtension returns a copy of base that also declares the extension name, with no settings.
+func withExtension(base mcp.ClientCapabilities, name string) mcp.ClientCapabilities {
+	base.Extensions = maps.Clone(base.Extensions)
+	if base.Extensions == nil {
+		base.Extensions = map[string]any{}
+	}
+	base.Extensions[name] = struct{}{}
+	return base
+}
+
+// clientCapabilitiesFor returns the capabilities Bifrost declares when connecting with config.
+func clientCapabilitiesFor(config *schemas.MCPClientConfig) mcp.ClientCapabilities {
+	if config != nil && config.AuthType == schemas.MCPAuthTypeClientCredentials {
+		return clientCredentialsCapabilities
+	}
+	return bifrostClientCapabilities
+}
+
+// manualInputRoundTrips leaves an upstream's input_required to CallUpstreamTool instead of mcp-go's loop.
+var manualInputRoundTrips = client.WithManualInputRoundTrips()
+
+// maxRetryLaterRounds bounds how often Bifrost itself retries an upstream that answers "retry later"
+// (input_required with no input requests), as mcp-go's own round-trip loop does.
+const maxRetryLaterRounds = 3
+
+// upstreamContext sets what a 2026-07-28 request declares: the capabilities in relayed that the gateway
+// caller declared, otherwise none. Legacy connections declared theirs at initialize.
+func upstreamContext(ctx context.Context, conn *client.Client, relayed mcp.ClientCapabilities) (_ context.Context, answerable mcp.ClientCapabilities, hasCaller bool) {
+	caller, _ := ctx.Value(schemas.BifrostContextKeyMCPCallerCapabilities).(*mcp.ClientCapabilities)
+	hasCaller = caller != nil
+	if hasCaller {
+		answerable = relayableCapabilities(*caller, relayed)
+	}
+	if version := conn.ProtocolVersion(); version != "" && !mcp.IsModernProtocol(version) {
+		return ctx, answerable, hasCaller
+	}
+	return client.WithRequestClientCapabilities(ctx, answerable), answerable, hasCaller
+}
+
+// clearParamHeaders removes any stale Mcp-Param-* headers from req.Header and
+// restores Request.Method to MethodToolsCall when it was cleared for a prior
+// modern-protocol attempt (so a legacy retry sends a clean tools/call request).
+func clearParamHeaders(req *mcp.CallToolRequest) {
+	if req.Request.Method == "" {
+		req.Request.Method = string(mcp.MethodToolsCall)
+	}
+	if len(req.Header) == 0 {
+		return
+	}
+	for name := range req.Header {
+		if strings.HasPrefix(strings.ToLower(name), "mcp-param-") {
+			delete(req.Header, name)
+		}
+	}
+}
+
+const (
+	maxSafeParamHeaderInt = 1<<53 - 1
+	minSafeParamHeaderInt = -(1<<53 - 1)
+)
+
+// ApplyParamHeaders attaches SEP-2243 Mcp-Param-* headers derived from tool's
+// validated x-mcp-header input schema bindings when conn speaks a modern protocol
+// revision (2026-07-28+). mcp-go's Client only mirrors those headers when the
+// same Client instance ran tools/list; per-call ephemeral connections, reconnects,
+// and discovery-cached tools skip tools/list on the executing Client.
+//
+// Request.Method is cleared when outbound headers are attached because mcp-go's
+// outboundHeader drops Request.Header whenever Request.Method is non-empty
+// (callToolOnce passes MethodToolsCall directly).
+func ApplyParamHeaders(conn *client.Client, req *mcp.CallToolRequest, tool *schemas.ChatTool) {
+	if conn == nil || req == nil || tool == nil {
+		return
+	}
+	// Check protocol version before any schema inspection so legacy connections
+	// pay only the cheap version check and header cleanup.
+	if !mcp.IsModernProtocol(conn.ProtocolVersion()) {
+		clearParamHeaders(req)
+		return
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if tool.MCP != nil && tool.MCP.HasParamHeaders != nil {
+		if !*tool.MCP.HasParamHeaders {
+			clearParamHeaders(req)
+			return
+		}
+		bindings = tool.MCP.ParamHeaderBindings
+		if len(bindings) == 0 {
+			bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+		}
+	} else {
+		// Legacy persisted record where HasParamHeaders has not yet been backfilled.
+		bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+	}
+	if len(bindings) == 0 {
+		clearParamHeaders(req)
+		return
+	}
+	argsMap, ok := paramHeaderArgumentsMap(req.Params.Arguments)
+	if !ok {
+		clearParamHeaders(req)
+		return
+	}
+	clearParamHeaders(req)
+	attached := 0
+	for _, binding := range bindings {
+		rawVal, found := lookupParamHeaderValue(argsMap, binding.Path)
+		if !found || rawVal == nil {
+			continue
+		}
+		prim := normalizeParamHeaderPrimitive(rawVal)
+		if prim == nil {
+			continue
+		}
+		encoded, ok := mcp.EncodeHeaderValue(prim)
+		if !ok {
+			continue
+		}
+		if req.Header == nil {
+			req.Header = make(http.Header, len(bindings))
+		}
+		req.Header.Set(binding.HeaderName(), encoded)
+		attached++
+	}
+	if attached > 0 {
+		req.Request.Method = ""
+	}
+}
+
+func paramHeaderArgumentsMap(args any) (map[string]any, bool) {
+	if args == nil {
+		return nil, false
+	}
+	if m, ok := args.(map[string]any); ok {
+		return m, true
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, false
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func lookupParamHeaderValue(args map[string]any, path []string) (any, bool) {
+	if len(path) == 0 || len(args) == 0 {
+		return nil, false
+	}
+	cur := any(args)
+	for _, key := range path {
+		m, ok := cur.(map[string]any)
+		if !ok || m == nil {
+			return nil, false
+		}
+		cur, ok = m[key]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func normalizeParamHeaderPrimitive(value any) any {
+	switch v := value.(type) {
+	case string, bool, int64, int:
+		return v
+	case int32:
+		return int64(v)
+	case uint:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case uint64:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+			return nil
+		}
+		if v < minSafeParamHeaderInt || v > maxSafeParamHeaderInt {
+			return nil
+		}
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= minSafeParamHeaderInt && n <= maxSafeParamHeaderInt {
+			return n
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+// CallUpstreamTool sends call on conn. With relay, a gateway caller gets an upstream's input_required
+// result back unchanged when it can answer every request in it, or when the upstream only asks it to
+// retry later, and its retry's answers and requestState are sent upstream. Anyone else gets an
+// *UnservableInputError once Bifrost has retried a "retry later" answer itself. Exported for code
+// mode's nested tool calls, which cannot pass a request back mid-script.
+func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, relay bool) (*mcp.CallToolResult, error) {
+	var relayed mcp.ClientCapabilities
+	if relay {
+		relayed = relayedClientCapabilities
+		var stopProgress func()
+		call, stopProgress = withProgressToken(ctx, call)
+		defer stopProgress()
+	}
+	ctx, answerable, hasCaller := upstreamContext(ctx, conn, relayed)
+	relay = relay && hasCaller
+	if relay {
+		if resume, _ := ctx.Value(schemas.BifrostContextKeyMCPInputResumption).(*mcp.MultiRoundTripParams); resume != nil {
+			call.Params.MultiRoundTripParams = *resume
+		}
+	}
+	for round := 1; ; round++ {
+		result, err := CallToolWithin(ctx, conn, call)
+		if err != nil && round > 1 {
+			result, err = retryUnsentRound(ctx, conn, call, err)
+		}
+		if err != nil || !result.NeedsInput() {
+			return result, err
+		}
+		if relay && canAnswer(answerable, result.InputRequests) {
+			return result, nil
+		}
+		if len(result.InputRequests) > 0 || round >= maxRetryLaterRounds {
+			return nil, &UnservableInputError{Requests: result.InputRequests}
+		}
+		call.Params.InputResponses = nil
+		call.Params.RequestState = result.RequestState
+	}
+}
+
+// retryUnsentRound handles a failed round after the first. When its aws_sigv4 credential
+// fetch failed (before anything was sent) and a later attempt can succeed, the same round,
+// RequestState included, is sent again, up to ToolCallRetryConfig's retries and backoff. A
+// credential failure that remains is returned as a laterRoundError, so the tool-call retry
+// never starts the call over from its first round, which the upstream already processed.
+// Any other error is returned as it is. It runs only on a failed round.
+func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, err error) (*mcp.CallToolResult, error) {
+	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && utils.IsRetryableAWSSigV4CredentialError(err); attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, &laterRoundError{err: err}
+		case <-time.After(ToolCallRetryConfig.InitialBackoff):
+		}
+		var result *mcp.CallToolResult
+		if result, err = CallToolWithin(ctx, conn, call); err == nil {
+			return result, nil
+		}
+	}
+	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential {
+		return nil, &laterRoundError{err: err}
+	}
+	return nil, err
+}
+
+// laterRoundError marks a credential failure of a tool call's later round: the upstream
+// processed an earlier round, so the call is not retried from the start.
+type laterRoundError struct{ err error }
+
+// Error returns the wrapped error's text.
+func (e *laterRoundError) Error() string { return e.err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *laterRoundError) Unwrap() error { return e.err }
+
+// canAnswer reports whether a caller declaring answerable can answer every request. An empty set asks
+// only for a retry, which any caller can do.
+func canAnswer(answerable mcp.ClientCapabilities, requests mcp.InputRequests) bool {
+	for _, request := range requests {
+		switch request.Method {
+		case mcp.MethodElicitationCreate:
+			if !canElicit(answerable.Elicitation, request.Elicitation) {
+				return false
+			}
+		case mcp.MethodSamplingCreateMessage:
+			if answerable.Sampling == nil {
+				return false
+			}
+		case mcp.MethodListRoots:
+			if answerable.Roots == nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// canElicit reports whether a caller declaring capability can answer an elicitation in params' mode.
+// An empty capability declares form mode only.
+func canElicit(capability *mcp.ElicitationCapability, params *mcp.ElicitationParams) bool {
+	if capability == nil {
+		return false
+	}
+	if params != nil && params.Mode == mcp.ElicitationModeURL {
+		return capability.URL != nil
+	}
+	return capability.Form != nil || capability.URL == nil
+}
+
+// UnservableInputError is an upstream's input_required that Bifrost could not pass to its caller. No
+// requests means the upstream kept asking for a retry.
+type UnservableInputError struct {
+	Requests   mcp.InputRequests
+	ServerName string // when set, Error explains the requests in full
+}
+
+func (e *UnservableInputError) Error() string {
+	if e.ServerName != "" {
+		return describeInputRequests(e.Requests, e.ServerName)
+	}
+	if len(e.Requests) == 0 {
+		return "upstream kept asking to retry without completing the call"
+	}
+	return "upstream needs input the caller cannot provide"
+}
+
+// relayableCapabilities keeps the parts of caller that relayed also has, using the caller's values.
+// Experimental and task capabilities are never relayed.
+func relayableCapabilities(caller, relayed mcp.ClientCapabilities) mcp.ClientCapabilities {
+	var out mcp.ClientCapabilities
+	if relayed.Elicitation != nil {
+		out.Elicitation = caller.Elicitation
+	}
+	if relayed.Sampling != nil {
+		out.Sampling = caller.Sampling
+	}
+	if relayed.Roots != nil {
+		out.Roots = caller.Roots
+	}
+	for name, value := range caller.Extensions {
+		if _, ok := relayed.Extensions[name]; !ok {
+			continue
+		}
+		if out.Extensions == nil {
+			out.Extensions = make(map[string]any, len(relayed.Extensions))
+		}
+		out.Extensions[name] = value
+	}
+	return out
+}
+
 // unservableInputKinds maps mcp-go's wording for an input request it had no handler for (Bifrost
 // registers none, so declares no capability) to what the upstream was asking for.
-var unservableInputKinds = []struct{ marker, what string }{
-	{"no elicitation handler configured", "input from the user (elicitation)"},
-	{"no sampling handler configured", "an LLM completion (sampling)"},
-	{"no roots handler configured", "the client's filesystem roots (roots)"},
+var unservableInputKinds = []struct {
+	marker string
+	method mcp.MCPMethod
+	what   string
+}{
+	{"no elicitation handler configured", mcp.MethodElicitationCreate, "input from the user (elicitation)"},
+	{"no sampling handler configured", mcp.MethodSamplingCreateMessage, "an LLM completion (sampling)"},
+	{"no roots handler configured", mcp.MethodListRoots, "the client's filesystem roots (roots)"},
 }
 
 // DescribeUnservableInput explains a tool call that failed because the upstream needed something
@@ -784,7 +1389,10 @@ var unservableInputKinds = []struct{ marker, what string }{
 func DescribeUnservableInput(err error, serverName string) (string, bool) {
 	var urlNeeded mcp.URLElicitationRequiredError
 	var capability mcp.MissingRequiredClientCapabilityError
+	var unservable *UnservableInputError
 	switch {
+	case errors.As(err, &unservable):
+		return describeInputRequests(unservable.Requests, serverName), true
 	case errors.As(err, &urlNeeded):
 		steps := make([]string, 0, len(urlNeeded.Elicitations))
 		for _, e := range urlNeeded.Elicitations {
@@ -806,6 +1414,29 @@ func DescribeUnservableInput(err error, serverName string) (string, bool) {
 		}
 	}
 	return fmt.Sprintf("MCP server %q asked for input Bifrost cannot provide", serverName), true
+}
+
+// describeInputRequests explains an input_required result Bifrost could not pass on, in the words
+// DescribeUnservableInput uses for the same requests reported as errors.
+func describeInputRequests(requests mcp.InputRequests, serverName string) string {
+	if len(requests) == 0 {
+		return fmt.Sprintf("MCP server %q kept asking Bifrost to retry the call without completing it", serverName)
+	}
+	var steps []string
+	for _, id := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[id]
+		if request.Method == mcp.MethodElicitationCreate && request.Elicitation != nil && request.Elicitation.Mode == "url" {
+			steps = append(steps, strings.TrimSpace(request.Elicitation.Message+" "+request.Elicitation.URL))
+			continue
+		}
+		for _, kind := range unservableInputKinds {
+			if kind.method == request.Method {
+				return fmt.Sprintf("MCP server %q asked for %s, which Bifrost cannot provide", serverName, kind.what)
+			}
+		}
+		return fmt.Sprintf("MCP server %q asked for input Bifrost cannot provide", serverName)
+	}
+	return fmt.Sprintf("MCP server %q needs a step completed in the browser before this tool can run: %s", serverName, strings.Join(steps, "; "))
 }
 
 // hasProtocolSession reports whether conn speaks a revision with protocol-level sessions, which
@@ -1111,7 +1742,7 @@ func shouldSkipToolForConfig(toolName string, config *schemas.MCPClientConfig) b
 		// Strip client prefix from tool name before checking
 		// Tool names in config are stored without prefix (e.g., "add")
 		// but tool names in ToolMap are stored with prefix (e.g., "calculator/add")
-		unprefixedToolName := stripClientPrefix(toolName, config.Name)
+		unprefixedToolName := StripClientPrefix(toolName, config.Name)
 
 		// Check if specific tool is in the allowed list
 		return !config.ToolsToExecute.Contains(unprefixedToolName) // Tool not in allowed list
@@ -1143,7 +1774,7 @@ func CanAutoExecuteTool(toolName string, config *schemas.MCPClientConfig) bool {
 		// Strip client prefix from tool name before checking
 		// Tool names in config are stored without prefix (e.g., "add")
 		// but tool names in ToolMap are stored with prefix (e.g., "calculator/add")
-		unprefixedToolName := stripClientPrefix(toolName, config.Name)
+		unprefixedToolName := StripClientPrefix(toolName, config.Name)
 
 		// Check if specific tool is in the auto-execute list
 		return config.ToolsToAutoExecute.Contains(unprefixedToolName)
@@ -1207,6 +1838,8 @@ func shouldSkipToolForRequest(ctx context.Context, clientName, toolName string) 
 
 // convertMCPToolToBifrostSchema converts an MCP tool definition to Bifrost format.
 func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) schemas.ChatTool {
+	foldLegacyDefinitions(&mcpTool.InputSchema)
+
 	var properties *schemas.OrderedMap
 	if len(mcpTool.InputSchema.Properties) > 0 {
 		// Fix array schemas on the source map before copying to OrderedMap
@@ -1224,8 +1857,8 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		properties = schemas.NewOrderedMap()
 	}
 
-	// Preserve JSON Schema definitions ($defs). The MCP SDK already folds legacy
-	// "definitions" into Defs on unmarshal, so we only need to handle Defs here.
+	// Preserve JSON Schema definitions ($defs). foldLegacyDefinitions has moved a
+	// legacy "definitions" into Defs, so we only need to handle Defs here.
 	// Without this, any $ref pointing at #/$defs/... rides along inside Properties
 	// while the definitions it targets are dropped, leaving a dangling $ref that
 	// providers reject (e.g. Vertex Gemini returns INVALID_ARGUMENT).
@@ -1260,16 +1893,24 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		}
 	}
 
+	var description *string
+	if mcpTool.Description != "" {
+		description = schemas.Ptr(mcpTool.Description)
+	}
+
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,
 		Function: &schemas.ChatToolFunction{
 			Name:        mcpTool.Name,
-			Description: schemas.Ptr(mcpTool.Description),
+			Description: description,
 			Parameters: &schemas.ToolFunctionParameters{
 				Type:       mcpTool.InputSchema.Type,
 				Properties: properties,
 				Required:   mcpTool.InputSchema.Required,
 				Defs:       defs,
+				OneOf:      rootComposition(mcpTool.InputSchema, "oneOf", logger),
+				AnyOf:      rootComposition(mcpTool.InputSchema, "anyOf", logger),
+				AllOf:      rootComposition(mcpTool.InputSchema, "allOf", logger),
 			},
 		},
 		Annotations: annotations,
@@ -1277,8 +1918,127 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 	}
 }
 
-// toolMetadata is the title, icons and output schema mcpTool declares, or nil when it declares none.
+// foldLegacyDefinitions moves a draft-07 "definitions" that mcp-go left in AdditionalFields into
+// Defs and points its local refs at #/$defs. A schema that already has $defs is left as it is.
+func foldLegacyDefinitions(schema *mcp.ToolInputSchema) {
+	if schema.Defs != nil {
+		return
+	}
+	definitions, ok := schema.AdditionalFields["definitions"].(map[string]any)
+	if !ok {
+		return
+	}
+	schema.Defs = definitions
+	delete(schema.AdditionalFields, "definitions")
+	for _, definition := range schema.Defs {
+		rewriteLegacyDefinitionRefs(definition, false)
+	}
+	for _, property := range schema.Properties {
+		rewriteLegacyDefinitionRefs(property, false)
+	}
+	rewriteLegacyDefinitionRefs(schema.AdditionalProperties, false)
+	rewriteLegacyDefinitionRefs(schema.AdditionalFields, true)
+}
+
+// rewriteLegacyDefinitionRefs rewrites the local "#/definitions/..." $refs of the schema at node to
+// "#/$defs/...". It follows schema keywords only, so a $ref inside enum, const, default or examples
+// stays as data, and it stops at a nested schema whose $id gives it definitions of its own.
+func rewriteLegacyDefinitionRefs(node any, isRoot bool) {
+	const legacyPrefix = "#/definitions/"
+	schema, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	// Draft-07 ignores the siblings of $ref, $id among them, so the ref is rewritten first.
+	if ref, ok := schema["$ref"].(string); ok && strings.HasPrefix(ref, legacyPrefix) {
+		schema["$ref"] = "#/$defs/" + ref[len(legacyPrefix):]
+	}
+	if id, ok := schema["$id"].(string); ok && !isRoot && id != "" && !strings.HasPrefix(id, "#") {
+		return
+	}
+	for keyword, value := range schema {
+		switch keyword {
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies":
+			if children, ok := value.(map[string]any); ok {
+				for _, child := range children {
+					rewriteLegacyDefinitionRefs(child, false)
+				}
+			}
+		case "additionalProperties", "additionalItems", "contains", "propertyNames", "not", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema":
+			rewriteLegacyDefinitionRefs(value, false)
+		case "items", "allOf", "anyOf", "oneOf", "prefixItems":
+			if children, ok := value.([]any); ok {
+				for _, child := range children {
+					rewriteLegacyDefinitionRefs(child, false)
+				}
+			} else if keyword == "items" {
+				rewriteLegacyDefinitionRefs(value, false)
+			}
+		}
+	}
+}
+
+// rootComposition returns the root-level oneOf, anyOf or allOf of an MCP input schema, which mcp-go
+// keeps in AdditionalFields. A tagged union declares its arguments this way, so dropping it would
+// leave the tool with no parameters. Boolean members become their object forms (true as {}, false
+// as {"not": {}}), since the branches are objects; a value that is not a list of schemas is skipped.
+func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.Logger) []schemas.OrderedMap {
+	value, ok := schema.AdditionalFields[keyword]
+	if !ok {
+		return nil
+	}
+	items, ok := value.([]any)
+	if !ok {
+		logger.Debug("%s Ignoring root %s that is not an array", MCPLogPrefix, keyword)
+		return nil
+	}
+	branches := make([]schemas.OrderedMap, 0, len(items))
+	for _, item := range items {
+		var branch map[string]any
+		switch member := item.(type) {
+		case bool:
+			branch = map[string]any{}
+			if !member {
+				branch["not"] = map[string]any{}
+			}
+		case map[string]any:
+			branch = member
+			fixBranchArraySchemas(branch, logger)
+		default:
+			logger.Debug("%s Ignoring root %s with a member that is not a schema", MCPLogPrefix, keyword)
+			return nil
+		}
+		// Keys sorted for the same reason as properties: a stable tool JSON and tools hash.
+		branches = append(branches, *schemas.OrderedMapFromMap(branch))
+	}
+	return branches
+}
+
+// fixBranchArraySchemas repairs array schemas in a composition branch's properties and in the
+// branches of its own oneOf, anyOf and allOf, which the flattener can merge into the root.
+func fixBranchArraySchemas(branch map[string]any, logger schemas.Logger) {
+	if properties, ok := branch["properties"].(map[string]any); ok {
+		FixArraySchemas(properties, logger)
+	}
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		members, _ := branch[keyword].([]any)
+		for _, member := range members {
+			if nested, ok := member.(map[string]any); ok {
+				fixBranchArraySchemas(nested, logger)
+			}
+		}
+	}
+}
+
+// toolMetadata returns the title, icons, output schema and validated parameter-header bindings
+// mcpTool declares. It always records HasParamHeaders (false included) so modern tool calls
+// avoid re-walking unannotated schemas at runtime.
 func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
+	if mcpTool == nil {
+		return nil
+	}
+	bindings := schemas.ExtractMCPParamHeaderBindings(mcpTool)
+	hasParamHeaders := len(bindings) > 0
 	outputSchema := mcpTool.RawOutputSchema
 	if outputSchema == nil && declaresOutputSchema(mcpTool.OutputSchema) {
 		outputSchema, _ = json.Marshal(mcpTool.OutputSchema)
@@ -1287,10 +2047,40 @@ func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
 			outputSchema, _ = sjson.DeleteBytes(outputSchema, "type")
 		}
 	}
-	if mcpTool.Title == "" && len(mcpTool.Icons) == 0 && outputSchema == nil {
-		return nil
+	var meta json.RawMessage
+	if mcpTool.Meta != nil && (mcpTool.Meta.ProgressToken != nil || len(mcpTool.Meta.AdditionalFields) > 0) {
+		meta, _ = json.Marshal(mcpTool.Meta)
 	}
-	return &schemas.MCPToolMetadata{Title: mcpTool.Title, Icons: mcpTool.Icons, OutputSchema: outputSchema}
+	metadata := &schemas.MCPToolMetadata{
+		Title:               mcpTool.Title,
+		Icons:               mcpTool.Icons,
+		OutputSchema:        outputSchema,
+		Meta:                meta,
+		HasParamHeaders:     schemas.Ptr(hasParamHeaders),
+		ParamHeaderBindings: bindings,
+	}
+	if meta != nil {
+		metadata.UIResourceURI, metadata.Visibility = appsUIMeta(meta)
+	}
+	return metadata
+}
+
+// appsUIMeta reads ui.resourceUri (or the deprecated "ui/resourceUri") and ui.visibility from a tool's _meta.
+func appsUIMeta(meta json.RawMessage) (resourceURI string, visibility []string) {
+	ui := gjson.GetBytes(meta, "ui")
+	resourceURI = ui.Get("resourceUri").String()
+	if resourceURI == "" {
+		resourceURI = gjson.GetBytes(meta, "ui/resourceUri").String()
+	}
+	if !strings.HasPrefix(resourceURI, "ui://") {
+		resourceURI = ""
+	}
+	for _, v := range ui.Get("visibility").Array() {
+		if v.Type == gjson.String {
+			visibility = append(visibility, v.String())
+		}
+	}
+	return resourceURI, visibility
 }
 
 // declaresOutputSchema reports whether any part of the output schema is set; type is optional.
@@ -1333,8 +2123,25 @@ func ValidatePerUserDiscovery(config *schemas.MCPClientConfig) error {
 	return nil
 }
 
-// validateMCPClientConfig validates an MCP client configuration.
-func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
+// ValidateLastUserCredential reports whether config may have last_user_credential
+// enabled: only per_user_oauth keeps an admin discovery credential a caller's sign-in can stand in for.
+func ValidateLastUserCredential(config *schemas.MCPClientConfig) error {
+	if config == nil || config.LastUserCredential != schemas.MCPLastUserCredentialEnabled {
+		return nil
+	}
+	if config.AuthType != schemas.MCPAuthTypePerUserOauth {
+		return fmt.Errorf("last_user_credential can only be enabled for the per_user_oauth auth type, not '%s', in client '%s'", config.AuthType, config.Name)
+	}
+	return nil
+}
+
+// ValidateClientConfig is the one check every MCP client record passes: a write runs it on the
+// record it is about to store, and the manager runs it again on the record the Account serves
+// before it connects or edits the client (AddClient, UpdateClient), so a record it refuses never
+// reaches the runtime and a held client keeps running as it was. It requires an ID, a valid name and
+// a known connection type with what that type connects to, and checks the TLS settings and what each
+// auth type needs. It reads config and changes nothing.
+func ValidateClientConfig(config *schemas.MCPClientConfig) error {
 	if strings.TrimSpace(config.ID) == "" {
 		return fmt.Errorf("id is required for MCP client config")
 	}
@@ -1387,8 +2194,34 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 			return fmt.Errorf("oauth_config_id must not be set for per_user_headers auth type in client '%s'", config.Name)
 		}
 	}
+	if err := config.ServerTypeOnSlug.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
+	if err := config.LastUserCredential.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
 	if err := ValidatePerUserDiscovery(config); err != nil {
 		return err
+	}
+	if err := ValidateLastUserCredential(config); err != nil {
+		return err
+	}
+	if config.AuthType == schemas.MCPAuthTypeClientCredentials {
+		// The token goes on an HTTP request, which a STDIO subprocess never receives.
+		if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+			return fmt.Errorf("client_credentials auth type is not supported for STDIO connection type in client '%s' (use http or sse)", config.Name)
+		}
+		if err := config.ClientCredentials.Validate(); err != nil {
+			return fmt.Errorf("%w in client '%s'", err, config.Name)
+		}
+		if config.OauthConfigID != nil && *config.OauthConfigID != "" {
+			return fmt.Errorf("oauth_config_id must not be set for client_credentials auth type in client '%s'", config.Name)
+		}
+	}
+	if config.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		if err := validateAWSSigV4ClientConfig(config); err != nil {
+			return err
+		}
 	}
 	if config.AuthType == schemas.MCPAuthTypeTokenExchange {
 		if config.TokenExchange == nil || strings.TrimSpace(config.TokenExchange.Audience) == "" {
@@ -1403,6 +2236,26 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 		if err := config.TokenExchange.ValidateProfile(); err != nil {
 			return fmt.Errorf("%w in client '%s'", err, config.Name)
 		}
+	}
+	return nil
+}
+
+// validateAWSSigV4ClientConfig checks an aws_sigv4 client: an HTTP-reachable server,
+// a valid aws_sigv4 block, and no configured or forwardable header the signer owns.
+func validateAWSSigV4ClientConfig(config *schemas.MCPClientConfig) error {
+	switch config.ConnectionType {
+	case schemas.MCPConnectionTypeHTTP, schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeOpenAPI:
+	default:
+		return fmt.Errorf("aws_sigv4 auth type needs connection_type http, sse or openapi in client '%s'", config.Name)
+	}
+	if err := config.AWSSigV4.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
+	if config.OauthConfigID != nil && *config.OauthConfigID != "" {
+		return fmt.Errorf("oauth_config_id must not be set for aws_sigv4 auth type in client '%s'", config.Name)
+	}
+	if err := schemas.CheckAWSSigV4Headers(config.Headers, config.AllowedExtraHeaders); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
 	}
 	return nil
 }
@@ -1433,9 +2286,9 @@ func validateOpenAPIClientConfig(config *schemas.MCPClientConfig) error {
 		return fmt.Errorf("openapi_config.max_response_bytes must not be negative in client '%s'", config.Name)
 	}
 	switch config.AuthType {
-	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders:
+	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeAWSSigV4:
 	default:
-		return fmt.Errorf("auth_type %q is not supported for openapi connection type in client '%s' (use none, headers or per_user_headers)", config.AuthType, config.Name)
+		return fmt.Errorf("auth_type %q is not supported for openapi connection type in client '%s' (use none, headers, per_user_headers or aws_sigv4)", config.AuthType, config.Name)
 	}
 	return nil
 }
@@ -1470,8 +2323,12 @@ func parseToolName(toolName string) string {
 	if toolName == "" {
 		return ""
 	}
+	if isParsedToolName(toolName) {
+		return toolName
+	}
 
 	var result strings.Builder
+	result.Grow(len(toolName))
 	runes := []rune(toolName)
 
 	// Process first character - must be letter, underscore, or dollar sign
@@ -1515,6 +2372,21 @@ func parseToolName(toolName string) string {
 	}
 
 	return parsed
+}
+
+// isParsedToolName reports whether parseToolName returns name unchanged: a
+// lowercase ASCII identifier that does not end in '_'. Most tool names are, so
+// they are normalized without allocating.
+func isParsedToolName(name string) bool {
+	if name[len(name)-1] == '_' || (name[0] >= '0' && name[0] <= '9') {
+		return false
+	}
+	for i := range len(name) {
+		if c := name[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '$' {
+			return false
+		}
+	}
+	return true
 }
 
 // validateNormalizedToolName validates a normalized tool name to prevent path traversal.
@@ -1649,7 +2521,7 @@ func hasToolCallsForResponsesResponse(response *schemas.BifrostResponsesResponse
 	return false
 }
 
-// stripClientPrefix removes the client name prefix from a tool name.
+// StripClientPrefix removes the client name prefix from a tool name.
 // Tool names are stored with format "{clientName}-{toolName}", but when calling
 // the MCP server, we need the original tool name without the prefix.
 //
@@ -1659,13 +2531,117 @@ func hasToolCallsForResponsesResponse(response *schemas.BifrostResponsesResponse
 //
 // Returns:
 //   - string: Sanitized tool name without prefix (e.g., "add")
-func stripClientPrefix(prefixedToolName, clientName string) string {
+func StripClientPrefix(prefixedToolName, clientName string) string {
 	prefix := clientName + "-"
 	if strings.HasPrefix(prefixedToolName, prefix) {
 		return strings.TrimPrefix(prefixedToolName, prefix)
 	}
 	// If prefix doesn't match, return as-is (shouldn't happen, but be safe)
 	return prefixedToolName
+}
+
+// CodeModeCallableNames maps each raw tool name of one server to the exact
+// identifier code mode calls it by, which is also its file name and its def
+// name. Raw names such as get-user and get_user normalize to one canonical
+// name. A tool whose raw name is that canonical name keeps it, and otherwise
+// the first in raw-name order does. The others get the canonical name with the
+// smallest suffix _2, _3, ... that is no tool's canonical name and not yet
+// given out, so every callable name names exactly one tool, whatever order the
+// tools are listed in.
+func CodeModeCallableNames(clientName string, rawNames []string) map[string]string {
+	names, _, _ := codeModeCallableNames(clientName, rawNames)
+	return names
+}
+
+// CodeModeToolNames returns the callable names of one server's tools (see
+// CodeModeCallableNames) and the bindings executeToolCode makes on it: every
+// identifier it binds, mapped to the raw name of the tool it calls. Those are
+// each tool's callable name, then each raw name that is itself a valid
+// identifier, then the compatibility alias of a raw name (the raw name with
+// '-' as '_', case kept), each only when no earlier step took it. The same
+// order resolves a name in getToolDocs and readToolFile, so a name documents
+// the tool it calls. Raw-name order picks between tools sharing an alias.
+// Both come from one pass over the tools, so a caller that needs both
+// computes them once.
+func CodeModeToolNames(clientName string, rawNames []string) (names, bindings map[string]string) {
+	names, bindings, sorted := codeModeCallableNames(clientName, rawNames)
+	for _, raw := range sorted {
+		if exact := StripClientPrefix(raw, clientName); isCodeModeIdentifier(exact) {
+			if _, bound := bindings[exact]; !bound {
+				bindings[exact] = raw
+			}
+		}
+	}
+	for _, raw := range sorted {
+		alias := strings.ReplaceAll(StripClientPrefix(raw, clientName), "-", "_")
+		if _, bound := bindings[alias]; !bound && isCodeModeIdentifier(alias) {
+			bindings[alias] = raw
+		}
+	}
+	return names, bindings
+}
+
+// codeModeCallableNames computes CodeModeCallableNames. claimed maps each
+// callable name back to its raw name, and sorted holds the distinct raw names
+// in order.
+func codeModeCallableNames(clientName string, rawNames []string) (names, claimed map[string]string, sorted []string) {
+	sorted = slices.Clone(rawNames)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	canonical := make([]string, len(sorted))
+	names = make(map[string]string, len(sorted))
+	claimed = make(map[string]string, len(sorted))
+	for i, raw := range sorted {
+		exact := StripClientPrefix(raw, clientName)
+		canonical[i] = parseToolName(exact)
+		if _, held := claimed[exact]; !held && exact == canonical[i] {
+			names[raw] = exact
+			claimed[exact] = raw
+		}
+	}
+	var taken map[string]bool // every canonical name, built on the first collision
+	// next holds, per canonical name, the suffix to try first. Names are only ever claimed, never
+	// released, so a suffix found unavailable stays unavailable and the search resumes there: the
+	// smallest free suffix is still chosen, and k tools sharing a name cost O(k), not O(k^2).
+	var next map[string]int
+	for i, raw := range sorted {
+		if _, done := names[raw]; done {
+			continue
+		}
+		name := canonical[i]
+		if _, held := claimed[name]; held {
+			if taken == nil {
+				taken = make(map[string]bool, len(canonical))
+				for _, c := range canonical {
+					taken[c] = true
+				}
+				next = make(map[string]int)
+			}
+			n := max(next[name], 2)
+			for {
+				candidate := canonical[i] + "_" + strconv.Itoa(n)
+				n++
+				if _, held := claimed[candidate]; !held && !taken[candidate] {
+					name = candidate
+					break
+				}
+			}
+			next[canonical[i]] = n
+		}
+		names[raw] = name
+		claimed[name] = raw
+	}
+	return names, claimed, sorted
+}
+
+// isCodeModeIdentifier reports whether name can be used directly in code mode scripts.
+func isCodeModeIdentifier(name string) bool {
+	for i, r := range name {
+		if !unicode.IsLetter(r) && r != '_' && r != '$' && (i == 0 || !unicode.IsDigit(r)) {
+			return false
+		}
+	}
+	return name != ""
 }
 
 // FixArraySchemas recursively fixes array schemas by ensuring they have an 'items' field.

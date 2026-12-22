@@ -45,8 +45,9 @@ const (
 	// aiGatewayBasePath is the OpenAI-compatible base path for Unity AI Gateway model APIs.
 	aiGatewayBasePath = "/ai-gateway/mlflow/v1"
 
-	// oauthTokenPath and oauthScope are fixed per workspace; DatabricksKeyConfig.OAuthConfig
-	// folds them into the common OAuth key config the shared token cache mints from.
+	// oauthTokenPath is fixed per workspace and oauthScope is the default when a key names no
+	// scopes; DatabricksKeyConfig.OAuthConfig folds them into the common OAuth key config the
+	// shared token cache mints from.
 	oauthTokenPath = schemas.DatabricksOAuthTokenPath
 	oauthScope     = schemas.DatabricksOAuthScope
 
@@ -74,10 +75,11 @@ type DatabricksProvider struct {
 	// change (proxy, TLS) rebuilds it cold rather than reusing tokens minted under the old one.
 	tokens *tokencache.Cache[string]
 
-	// responsesUnsupported records "<workspace host>|<model>" pairs whose Model Serving
-	// endpoint has declined the native Responses API, so those requests go straight to
-	// chat-completion emulation. See inference.go.
-	responsesUnsupported sync.Map
+	// The *Unsupported maps record the resources (routeCacheKey: host|surface|wire model) that
+	// declined a native route, so their requests go straight to chat completions.
+	responsesUnsupported sync.Map // declined the native Responses API; see inference.go
+	messagesUnsupported  sync.Map // declined the Anthropic Messages API; see messages.go
+	geminiUnsupported    sync.Map // declined the Gemini API; see generatecontent.go
 }
 
 // NewDatabricksProvider creates a new Databricks provider instance.

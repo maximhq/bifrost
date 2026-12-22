@@ -29,9 +29,10 @@ import {
 import { DottedSeparator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useSheetNavigation } from "@/hooks/useSheetNavigation";
 import { logAppDisplayName, mapAppToClientApp, mapUserAgentToApp, type Status } from "@/lib/constants/logs";
-import { useGetRelayLogQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
+import { useGetRelayLogQuery, useGetRelayLogsQuery } from "@/lib/store";
 import type { RelayLog } from "@/lib/types/relays";
 import { cn } from "@/lib/utils";
 import { downloadAsJson } from "@/lib/utils/browser-download";
@@ -40,10 +41,19 @@ import type { TFunction } from "i18next";
 import { Link } from "@tanstack/react-router";
 import { addMilliseconds, format, isValid } from "date-fns";
 import { AlertCircle, ChevronDown, Download, Loader2, MoreVertical, Trash2, Waypoints, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getLocale } from "@/lib/i18n";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
+import {
+	RELAY_JOB_OUTCOME_CLASS,
+	relayJobOutcome,
+	relayJobReason,
+	relayJobSettledAt,
+	relayJobStatusLabel,
+	relayJobUntracked,
+} from "../relayJob";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface RelayLogDetailSheetProps {
 	log: RelayLog | null;
@@ -90,15 +100,74 @@ function AttributionLink({ label, id, name, filterKey }: { label: string; id?: s
 								"block max-w-full min-w-0 cursor-pointer truncate text-sm font-normal text-blue-600 underline-offset-2 hover:underline dark:text-blue-400",
 								!name && "font-mono",
 							)}
-							data-testid={`relay-log-${filterKey}-link`}
+							data-testid={`relay-log-${filterKey.replaceAll("_", "-")}-link`}
 						>
 							{name || id}
 						</Link>
 					</TooltipTrigger>
-					<TooltipContent sideOffset={6}>{name ? id : t("mcpLogs.detail.filterBy", { label: label.toLowerCase() })}</TooltipContent>
+					<TooltipContent sideOffset={6}>{name ? id : t("relayLogs.detail.filterByValue")}</TooltipContent>
 				</Tooltip>
 			}
 		/>
+	);
+}
+
+type RelayLogCorrelationKey = "session_id" | "job_id" | "parent_request_id" | "agent_correlation_id";
+
+/** A correlation id row that lists the calls sharing it, as the LLM sheet's session and parent rows do. */
+function CorrelationLink({
+	label,
+	id,
+	filterKey,
+	suffix,
+}: {
+	label: string;
+	id?: string;
+	filterKey: RelayLogCorrelationKey;
+	/** Shown after the link, outside it (a job's status). */
+	suffix?: string;
+}) {
+	const { t } = useTranslation("observability");
+	if (!id) return null;
+	return (
+		<LogEntryDetailsView
+			className="w-full"
+			label={label}
+			value={
+				<div className="flex max-w-full min-w-0 items-center gap-1.5">
+					<Tooltip>
+						<TooltipTrigger asChild>
+							<Link
+								to="/workspace/relay-logs"
+								search={(prev) => ({ ...prev, offset: 0, selected_log: "", [filterKey]: id })}
+								className="block max-w-full min-w-0 cursor-pointer truncate font-mono text-sm font-normal text-blue-600 underline-offset-2 hover:underline dark:text-blue-400"
+								data-testid={`relay-log-${filterKey.replaceAll("_", "-")}-link`}
+							>
+								{id}
+							</Link>
+						</TooltipTrigger>
+						<TooltipContent sideOffset={6} className="max-w-md break-all">
+							{t("relayLogs.detail.filterByValue")}
+						</TooltipContent>
+					</Tooltip>
+					{suffix && <span className="text-muted-foreground shrink-0 text-sm">({suffix})</span>}
+				</div>
+			}
+		/>
+	);
+}
+
+/** Opens another Relay Logs row in this sheet, by its row id. */
+function LogLink({ id, testId, children }: { id: string; testId?: string; children?: React.ReactNode }) {
+	return (
+		<Link
+			to="/workspace/relay-logs"
+			search={(prev) => ({ ...prev, selected_log: id })}
+			className="font-mono text-xs text-blue-600 hover:underline dark:text-blue-400"
+			data-testid={testId}
+		>
+			{children ?? id}
+		</Link>
 	);
 }
 
@@ -131,36 +200,73 @@ export function RelayLogDetailSheet({
 	// currentData, not data: data keeps the previous log while the next one loads, and Delete and
 	// Export must never act on it.
 	const id = logId ?? log?.id ?? "";
-	const { currentData: fetched, isFetching, isError } = useGetRelayLogQuery(id, { skip: !open || !id });
+	// A row still processing (a call that outlived the plugin's sweep) or a failed read is re-read
+	// every 2s while the sheet is open, as the LLM log sheet does, so it flips in place.
+	const [pollingInterval, setPollingInterval] = useState(0);
+	const {
+		currentData: fetched,
+		isFetching,
+		isError,
+	} = useGetRelayLogQuery(id, { skip: !open || !id, ...pollWhileVisible(pollingInterval) });
 	const display = fetched ?? (log?.id === id ? log : null);
+	const shouldPoll = open && (isError || fetched?.status === "processing");
+	useEffect(() => {
+		setPollingInterval(shouldPoll ? 2000 : 0);
+	}, [shouldPoll]);
 	const [moreDetailsOpen, setMoreDetailsOpen] = useState(false);
 	const { prev: prevKeys, next: nextKeys } = useSheetNavigation({ enabled: open, hasPrev, hasNext, onNavigate: (d) => onNavigate?.(d) });
 
 	const start = display ? new Date(display.timestamp) : null;
 	const hasStart = start !== null && isValid(start);
 	const hasLatency = display?.latency != null && !isNaN(display.latency);
-	const end = hasStart && hasLatency ? addMilliseconds(start, display.latency as number) : null;
+	// A job row's time is its start call's; it ended when it was settled.
+	const settledAt = display ? relayJobSettledAt(display) : null;
+	const end = settledAt ?? (hasStart && hasLatency ? addMilliseconds(start, display.latency as number) : null);
 	const errorMessage = display?.error_details?.error?.message;
 	const errorRaw = display?.error_details?.error?.error;
-	const showError = !!display && (display.status === "error" || !!errorMessage);
+	const jobOutcome = display?.kind === "job" ? relayJobOutcome(display) : undefined;
+	// An unpriced job is a settlement without a price, not a failed call: it gets its own notice.
+	const showError = !!display && jobOutcome !== "unpriced" && (display.status === "error" || !!errorMessage);
+	// A start call shows what became of its job: the settlement row, once the job has one.
+	const startedJobId = open && display?.kind === "call" ? display.job_id : undefined;
+	// Checked again every few seconds until the job has its row, so a job that settles while the sheet
+	// is open shows it; a failed lookup is shown as such, not as "not settled".
+	const [settlementPoll, setSettlementPoll] = useState(5000);
+	const {
+		currentData: settlementPage,
+		isError: settlementFailed,
+		refetch: refetchSettlement,
+	} = useGetRelayLogsQuery(
+		// Job ids come from the upstream, so other relays and reused ids share them: only this relay's
+		// rows are read, and the one linked to this start call is the settlement.
+		{
+			filters: { job_id: startedJobId, kinds: ["job"], relay_names: display?.relay_name ? [display.relay_name] : undefined },
+			pagination: { limit: 20, offset: 0, sort_by: "timestamp", order: "desc" },
+		},
+		{
+			skip: !startedJobId,
+			...pollWhileVisible(settlementPoll),
+			refetchOnMountOrArgChange: true,
+		},
+	);
+	// A retried start records no job row of its own, so a job with a single row is that job's
+	// settlement too; with several (a reused id) only the row linked to this call is.
+	const jobRows = settlementPage?.logs ?? [];
+	const ownSettlement = startedJobId ? jobRows.find((row) => row.parent_log_id === display?.id) : undefined;
+	const settlement = ownSettlement ?? (startedJobId && jobRows.length === 1 ? jobRows[0] : undefined);
+	useEffect(() => {
+		// Polls until this call's own settlement appears; older generations of a reused id do not stop it.
+		setSettlementPoll(ownSettlement ? 0 : 5000);
+	}, [ownSettlement]);
 	// The row stores the redacted query on the path; split it back out as the LLM sheet shows Path and Query.
 	const queryIndex = display?.path.indexOf("?") ?? -1;
 	const pathOnly = display ? (queryIndex >= 0 ? display.path.slice(0, queryIndex) : display.path) : "";
 	const queryOnly = display && queryIndex >= 0 ? display.path.slice(queryIndex + 1) : "";
 	const queryParams = useMemo(() => [...new URLSearchParams(queryOnly).entries()], [queryOnly]);
-	const requestLine = display ? (display.kind === "job" ? t("relayLogs.detail.jobLine", { id: display.job_id ?? "—" }) : `${display.method} ${pathOnly}`) : "";
+	const requestLine = display ? (display.kind === "job" ? (display.job_id ?? "—") : `${display.method} ${pathOnly}`) : "";
 
 	// Client app, mapped the same way the LLM sheet maps it: the backend-detected app first, then the User-Agent.
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery(undefined, { skip: !open });
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons({ skip: !open });
 	const detectedApp = display?.app ? mapAppToClientApp(display.app) : display?.user_agent ? mapUserAgentToApp(display.user_agent) : null;
 	const detectedAppIcon = display?.app && detectedApp ? customAppIcons[display.app] || detectedApp.icon : detectedApp?.icon;
 	const detectedAppLabel = detectedApp ? logAppDisplayName(detectedApp, display?.user_agent) : "";
@@ -168,19 +274,20 @@ export function RelayLogDetailSheet({
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
 			<SheetContent
+				resizeKey="relay-log-details"
 				className="border-secondary flex w-full flex-col gap-2 overflow-x-hidden border p-0 sm:max-w-[60%] 2xl:max-w-[40%]"
 				data-testid="relay-log-details"
 			>
 				{!display ? (
 					<div className="flex h-full flex-col items-center justify-center gap-3 px-8 text-center" data-testid="relay-log-details-empty">
-						<SheetTitle className="sr-only">{isFetching ? t("relayLogs.detail.loadingDetails") : t("relayLogs.detail.notFound")}</SheetTitle>
+						<SheetTitle className="sr-only">
+							{isFetching ? t("relayLogs.detail.loadingDetails") : t("relayLogs.detail.notFound")}
+						</SheetTitle>
 						{isFetching ? (
 							<Loader2 className="text-muted-foreground h-6 w-6 animate-spin" />
 						) : (
 							<>
-								<p className="text-muted-foreground text-sm">
-									{isError ? t("relayLogs.detail.loadFailed") : t("relayLogs.detail.gone")}
-								</p>
+								<p className="text-muted-foreground text-sm">{isError ? t("relayLogs.detail.loadFailed") : t("relayLogs.detail.gone")}</p>
 								<Button variant="outline" size="sm" type="button" onClick={() => onOpenChange(false)} data-testid="relay-log-close-button">
 									{t("labels.close")}
 								</Button>
@@ -206,7 +313,13 @@ export function RelayLogDetailSheet({
 								<AlertDialog>
 									<DropdownMenu>
 										<DropdownMenuTrigger asChild>
-											<Button variant="ghost" className="size-7" type="button" aria-label={t("logs.logActions")} data-testid="relay-log-actions">
+											<Button
+												variant="ghost"
+												className="size-7"
+												type="button"
+												aria-label={t("logs.logActions")}
+												data-testid="relay-log-actions"
+											>
 												<MoreVertical className="h-3 w-3" />
 											</Button>
 										</DropdownMenuTrigger>
@@ -234,9 +347,7 @@ export function RelayLogDetailSheet({
 									<AlertDialogContent>
 										<AlertDialogHeader>
 											<AlertDialogTitle>{t("mcpLogs.deleteConfirmTitle")}</AlertDialogTitle>
-											<AlertDialogDescription>
-												{t("mcpLogs.deleteConfirmDesc")}
-											</AlertDialogDescription>
+											<AlertDialogDescription>{t("mcpLogs.deleteConfirmDesc")}</AlertDialogDescription>
 										</AlertDialogHeader>
 										<AlertDialogFooter>
 											<AlertDialogCancel data-testid="relay-log-delete-cancel">{t("labels.cancel")}</AlertDialogCancel>
@@ -286,6 +397,15 @@ export function RelayLogDetailSheet({
 												</Badge>
 											)}
 											<StatusPill status={display.status as Status} />
+											{jobOutcome && (
+												<Badge
+													variant="outline"
+													className={cn("rounded-sm px-2 py-0.5 font-medium", RELAY_JOB_OUTCOME_CLASS[jobOutcome])}
+													data-testid="relay-log-job-outcome"
+												>
+													{t(`relayLogs.jobOutcome.${jobOutcome}`)}
+												</Badge>
+											)}
 											{!display.billable && (
 												<Badge variant="outline" className="bg-card text-muted-foreground rounded-sm px-2 py-0.5 font-normal">
 													{t("relayLogs.fields.notBillable")}
@@ -298,9 +418,16 @@ export function RelayLogDetailSheet({
 											testId="relay-log-copy-route-button"
 											className="mt-3"
 										/>
-										<HeroIdRow label={t("mcpLogs.detail.request")} value={display.request_id} testId="relay-log-copy-request-id-button" className="mt-1" />
+										<HeroIdRow
+											label={t("mcpLogs.detail.request")}
+											value={display.request_id}
+											testId="relay-log-copy-request-id-button"
+											className="mt-1"
+										/>
 										{display.route_path && <HeroIdRow label={t("relayLogs.detail.matched")} value={display.route_path} className="mt-1" />}
-										{display.virtual_key_name && <HeroIdRow label={t("relayLogs.fields.virtualKey")} value={display.virtual_key_name} className="mt-1" />}
+										{display.virtual_key_name && (
+											<HeroIdRow label={t("relayLogs.fields.virtualKey")} value={display.virtual_key_name} className="mt-1" />
+										)}
 									</div>
 									<div className="flex shrink-0 items-center gap-1.5 rounded-sm border bg-white px-2 py-1 font-mono text-[12px] font-medium dark:bg-zinc-900">
 										<Waypoints className="text-muted-foreground h-3.5 w-3.5" />
@@ -347,17 +474,29 @@ export function RelayLogDetailSheet({
 												: display.cost_per_request != null
 													? t("relayLogs.detail.perCall", { cost: formatCostPrecise(display.cost_per_request) })
 													: display.cost == null
-														? t("relayLogs.detail.notCharged")
+														? jobOutcome === "unpriced"
+															? t("relayLogs.detail.costUnpriced")
+															: t("relayLogs.detail.notCharged")
 														: ""
 										}
 										hasRightBorder
 									/>
-									<HeroStat
-										label={t("relayLogs.detail.bytesOut")}
-										mono
-										value={formatCompactNumber(display.bytes_out)}
-										sub={display.bytes_out.toLocaleString(getLocale())}
-									/>
+									{display.kind === "job" ? (
+										// A job row sends no bytes; the job's own status takes the slot.
+										<HeroStat
+											label={t("relayLogs.detail.jobStatusStat")}
+											mono
+											value={relayJobStatusLabel(display.job_status) || "—"}
+											sub={jobOutcome ? t(`relayLogs.jobOutcome.${jobOutcome}`) : ""}
+										/>
+									) : (
+										<HeroStat
+											label={t("relayLogs.detail.bytesOut")}
+											mono
+											value={formatCompactNumber(display.bytes_out)}
+											sub={display.bytes_out.toLocaleString(getLocale())}
+										/>
+									)}
 								</div>
 							</div>
 
@@ -393,19 +532,27 @@ export function RelayLogDetailSheet({
 												className="w-full"
 												label={t("labels.latency")}
 												tooltip={t("relayLogs.detail.latencyTooltip")}
-												value={hasLatency ? `${(display.latency as number).toFixed(2)}ms` : t("mcpLogs.notRecorded")}
+												value={hasLatency ? `${(display.latency as number).toFixed(2)}ms` : t("labels.nA")}
 											/>
 											<LogEntryDetailsView
 												className="w-full"
 												label={t("logs.detail.upstreamLatency")}
 												tooltip={t("relayLogs.detail.upstreamLatencyTooltip")}
-												value={display.upstream_latency != null ? `${display.upstream_latency.toFixed(2)}ms` : t("labels.nA")}
+												value={
+													display.upstream_latency == null || isNaN(display.upstream_latency)
+														? t("labels.nA")
+														: `${display.upstream_latency.toFixed(2)}ms`
+												}
 											/>
 											<LogEntryDetailsView
 												className="w-full"
 												label={t("logs.detail.bifrostOverhead")}
 												tooltip={t("relayLogs.detail.overheadTooltip")}
-												value={display.overhead_latency != null ? `${display.overhead_latency.toFixed(2)}ms` : t("labels.nA")}
+												value={
+													display.overhead_latency == null || isNaN(display.overhead_latency)
+														? t("labels.nA")
+														: `${display.overhead_latency.toFixed(2)}ms`
+												}
 											/>
 										</div>
 										{display.overhead_breakdown && display.overhead_breakdown.length > 0 ? (
@@ -416,23 +563,50 @@ export function RelayLogDetailSheet({
 									<div className="space-y-4" data-testid="relay-log-cost">
 										<BlockHeader title={t("labels.cost")} />
 										<div className="grid w-full grid-cols-1 gap-4 md:grid-cols-3">
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.charged")} value={usd(display.cost) ?? t("relayLogs.detail.chargedNone")} />
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.feePerCall")} value={usd(display.cost_per_request)} />
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.pricePerUnit")} value={usd(display.cost_per_unit)} />
+											<LogEntryDetailsView
+												className="w-full"
+												label={t("relayLogs.detail.charged")}
+												value={usd(display.cost) ?? t("relayLogs.detail.chargedNone")}
+											/>
+											<LogEntryDetailsView
+												className="w-full"
+												label={t("relayLogs.detail.feePerCall")}
+												value={usd(display.cost_per_request)}
+											/>
+											<LogEntryDetailsView
+												className="w-full"
+												label={t("relayLogs.detail.pricePerUnit")}
+												value={usd(display.cost_per_unit)}
+											/>
 											{display.units !== undefined && (
-												<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.unitsReadLabel")} value={String(display.units)} />
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("relayLogs.detail.unitsReadLabel")}
+													value={String(display.units)}
+												/>
 											)}
 											{display.billed_units !== undefined && (
-												<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.unitsBilled")} value={String(display.billed_units)} />
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("relayLogs.detail.unitsBilled")}
+													value={String(display.billed_units)}
+												/>
 											)}
 											{display.extracted_cost !== undefined && (
-												<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.reportedCost")} value={usd(display.extracted_cost)} />
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("relayLogs.detail.reportedCost")}
+													value={usd(display.extracted_cost)}
+												/>
 											)}
 											{!!display.total_tokens && (
 												<LogEntryDetailsView
 													className="w-full"
 													label={t("relayLogs.detail.tokensNotPriced")}
-													value={t("relayLogs.detail.tokensNotPricedValue", { input: display.input_tokens ?? 0, output: display.output_tokens ?? 0 })}
+													value={t("relayLogs.detail.tokensNotPricedValue", {
+														input: display.input_tokens ?? 0,
+														output: display.output_tokens ?? 0,
+													})}
 												/>
 											)}
 										</div>
@@ -465,21 +639,143 @@ export function RelayLogDetailSheet({
 													}
 												/>
 											)}
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.method")} value={display.method || "—"} />
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.path")} value={pathOnly || "—"} />
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.detail.matchedRoute")} value={display.route_path || t("agentGateway.sheet.none")} />
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.billable")} value={display.billable ? t("relayLogs.fields.yes") : t("relayLogs.fields.no")} />
-											<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.streamed")} value={display.streamed ? t("relayLogs.fields.yes") : t("relayLogs.fields.no")} />
-											{display.model && <LogEntryDetailsView className="w-full" label={t("labels.model")} value={display.model} />}
-											{display.job_id && (
-												<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.job")} value={`${display.job_id} (${display.job_status ?? "-"})`} />
+											{display.client_ip && (
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("labels.clientIp")}
+													valueTooltip={display.client_ip}
+													value={
+														<span className="font-mono" data-testid="relaylogdetails-client-ip">
+															{display.client_ip}
+														</span>
+													}
+												/>
 											)}
+											{display.kind !== "job" && (
+												<>
+													<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.method")} value={display.method || "—"} />
+													<LogEntryDetailsView className="w-full" label={t("relayLogs.fields.path")} value={pathOnly || "—"} />
+												</>
+											)}
+											<LogEntryDetailsView
+												className="w-full"
+												label={t("relayLogs.detail.matchedRoute")}
+												value={display.route_path || t("agentGateway.sheet.none")}
+											/>
+											<LogEntryDetailsView
+												className="w-full"
+												label={t("relayLogs.fields.billable")}
+												value={display.billable ? t("relayLogs.fields.yes") : t("relayLogs.fields.no")}
+											/>
+											{display.kind !== "job" && (
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("relayLogs.fields.streamed")}
+													value={display.streamed ? t("relayLogs.fields.yes") : t("relayLogs.fields.no")}
+												/>
+											)}
+											{display.model && <LogEntryDetailsView className="w-full" label={t("labels.model")} value={display.model} />}
+											<CorrelationLink
+												label={t("relayLogs.fields.job")}
+												id={display.job_id}
+												filterKey="job_id"
+												suffix={display.kind === "job" && display.job_id ? relayJobStatusLabel(display.job_status) || "-" : undefined}
+											/>
+											{relayJobUntracked(display) != null && (
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("relayLogs.detail.jobUntracked")}
+													testId="relay-log-job-untracked"
+													value={relayJobUntracked(display) || "—"}
+												/>
+											)}
+											{startedJobId && (
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("relayLogs.detail.jobSettlement")}
+													value={
+														settlement ? (
+															<LogLink id={settlement.id} testId="relay-log-job-settlement-link">
+																{[
+																	t(`relayLogs.jobOutcome.${relayJobOutcome(settlement)}`),
+																	settlement.cost != null ? formatCostPrecise(settlement.cost) : "",
+																]
+																	.filter(Boolean)
+																	.join(" · ")}
+															</LogLink>
+														) : settlementFailed ? (
+															<span className="flex items-center gap-2">
+																{t("relayLogs.detail.jobSettlementFailed")}
+																<Button
+																	variant="link"
+																	size="sm"
+																	className="h-auto p-0"
+																	onClick={() => refetchSettlement()}
+																	data-testid="relay-log-job-settlement-retry"
+																>
+																	{t("retry", { ns: "common" })}
+																</Button>
+															</span>
+														) : settlementPage ? (
+															t("relayLogs.detail.jobNotSettled")
+														) : (
+															t("loading", { ns: "common" })
+														)
+													}
+												/>
+											)}
+											<CorrelationLink label={t("filters.sessionID")} id={display.session_id} filterKey="session_id" />
+											<CorrelationLink
+												label={t("logs.detail.parentRequestID")}
+												id={display.parent_request_id}
+												filterKey="parent_request_id"
+											/>
+											<CorrelationLink
+												label={t("filters.agentCorrelationID")}
+												id={display.agent_correlation_id}
+												filterKey="agent_correlation_id"
+											/>
 											{display.parent_log_id && (
 												<LogEntryDetailsView
 													className="w-full"
 													label={t("relayLogs.detail.parentLog")}
-													value={<code className="font-mono text-xs">{display.parent_log_id}</code>}
+													value={<LogLink id={display.parent_log_id} testId="relay-log-parent-link" />}
 												/>
+											)}
+											{display.kind === "job" && display.job_debug && (
+												<>
+													{display.job_debug.last_status && (
+														<LogEntryDetailsView
+															className="w-full"
+															label={t("relayLogs.detail.jobLastStatus")}
+															testId="relay-log-job-last-status"
+															value={display.job_debug.last_status}
+														/>
+													)}
+													{display.job_debug.last_http_status ? (
+														<LogEntryDetailsView
+															className="w-full"
+															label={t("relayLogs.detail.jobLastHttpStatus")}
+															value={display.job_debug.last_http_status}
+														/>
+													) : null}
+													<LogEntryDetailsView
+														className="w-full"
+														label={t("relayLogs.detail.jobSettledAt")}
+														testId="relay-log-job-settled-at"
+														value={format(new Date(display.job_debug.settled_at), "yyyy-MM-dd hh:mm:ss aa", {
+															locale: dateFnsLocale(getLocale()),
+														})}
+													/>
+													{display.job_debug.settled_by_request_id && (
+														<LogEntryDetailsView
+															className="w-full"
+															label={t("relayLogs.detail.jobSettledBy")}
+															value={<LogLink id={display.job_debug.settled_by_request_id} testId="relay-log-settled-by-link" />}
+															valueTooltip={display.job_debug.settled_by_request_id}
+														/>
+													)}
+												</>
 											)}
 											{display.virtual_key_id && (
 												<LogEntryDetailsView
@@ -498,15 +794,33 @@ export function RelayLogDetailSheet({
 												/>
 											)}
 											<AttributionLink label={t("labels.user")} id={display.user_id} name={display.user_name} filterKey="user_ids" />
+											{display.user_email && (
+												<LogEntryDetailsView
+													className="w-full"
+													label={t("labels.userEmail")}
+													valueTooltip={display.user_email}
+													value={<span data-testid="relaylogdetails-user-email">{display.user_email}</span>}
+												/>
+											)}
 											<AttributionLink label={t("labels.team")} id={display.team_id} name={display.team_name} filterKey="team_ids" />
-											<AttributionLink label={t("labels.customer")} id={display.customer_id} name={display.customer_name} filterKey="customer_ids" />
+											<AttributionLink
+												label={t("labels.customer")}
+												id={display.customer_id}
+												name={display.customer_name}
+												filterKey="customer_ids"
+											/>
 											<AttributionLink
 												label={t("relayLogs.fields.businessUnit")}
 												id={display.business_unit_id}
 												name={display.business_unit_name}
 												filterKey="business_unit_ids"
 											/>
-											<AttributionLink label={t("labels.project")} id={display.project_id} name={display.project_name} filterKey="project_ids" />
+											<AttributionLink
+												label={t("labels.project")}
+												id={display.project_id}
+												name={display.project_name}
+												filterKey="project_ids"
+											/>
 										</div>
 									</div>
 									{queryParams.length > 0 && (
@@ -551,6 +865,27 @@ export function RelayLogDetailSheet({
 								</div>
 							</details>
 
+							{jobOutcome === "unpriced" && (
+								<div
+									className="rounded-sm border border-amber-200 bg-amber-50/70 p-5 dark:border-amber-900 dark:bg-amber-950/30"
+									data-testid="relay-log-job-unpriced"
+								>
+									<div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
+										<AlertCircle className="h-4 w-4 shrink-0" />
+										<span className="text-[12.5px] font-semibold">{t("relayLogs.detail.unpricedTitle")}</span>
+									</div>
+									<p className="mt-2 text-[13px] leading-relaxed text-amber-800 dark:text-amber-300">
+										{t("relayLogs.detail.unpricedBody")}
+									</p>
+									<p className="mt-2 text-[13px] leading-relaxed font-medium break-words text-amber-900 dark:text-amber-200">
+										{relayJobReason(display)}
+									</p>
+									{errorMessage && errorMessage !== relayJobReason(display) ? (
+										<p className="mt-1 font-mono text-[12px] break-words text-amber-900/80 dark:text-amber-200/80">{errorMessage}</p>
+									) : null}
+								</div>
+							)}
+
 							{showError && (
 								<div
 									className="rounded-sm border border-red-200 bg-red-50/70 p-5 dark:border-red-900 dark:bg-red-950/30"
@@ -591,7 +926,11 @@ export function RelayLogDetailSheet({
 										<PassthroughBodyBox title={t("logs.detail.requestBody")} body={display.request_body} testId="relay-log-request-body" />
 									)}
 									{display.response_body && display.status !== "processing" && (
-										<PassthroughBodyBox title={t("logs.detail.responseBody")} body={display.response_body} testId="relay-log-response-body" />
+										<PassthroughBodyBox
+											title={display.is_large_payload_response ? t("relayLogs.detail.responseBodyPreview") : t("logs.detail.responseBody")}
+											body={display.response_body}
+											testId="relay-log-response-body"
+										/>
 									)}
 								</>
 							)}

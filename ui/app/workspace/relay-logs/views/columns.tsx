@@ -7,6 +7,17 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { Status, StatusBarColors, Statuses } from "@/lib/constants/logs";
 import type { RelayLog } from "@/lib/types/relays";
+import {
+	RELAY_JOB_OUTCOME_BAR,
+	relayJobOutcome,
+	relayJobReason,
+	relayJobSettledAt,
+	relayJobStatusLabel,
+	relayJobUntracked,
+} from "../relayJob";
+import { getLocale } from "@/lib/i18n";
+import { dateFnsLocale } from "@/lib/i18n/dateLocale";
+import { format } from "date-fns";
 import { formatCompactNumber } from "@/lib/utils/numbers";
 import i18n from "@/lib/i18n";
 import type { TFunction } from "i18next";
@@ -16,9 +27,9 @@ import { ArrowUpDown, MoreHorizontal, Trash2 } from "lucide-react";
 const statusOf = (status: string): Status => (Statuses.includes(status as Status) ? (status as Status) : "processing");
 
 type ObservabilityT = TFunction<"observability">;
-	
-	/** Column menu labels, resolved through the caller's `t` so they follow the active locale. */
-	export const getRelayColumnLabels = (t: ObservabilityT): Record<string, string> => ({
+
+/** Column menu labels, resolved through the caller's `t` so they follow the active locale. */
+export const getRelayColumnLabels = (t: ObservabilityT): Record<string, string> => ({
 	timestamp: t("labels.time"),
 	relay_name: t("relayLogs.fields.relay"),
 	method: t("relayLogs.fields.method"),
@@ -35,10 +46,11 @@ type ObservabilityT = TFunction<"observability">;
 	customer: t("labels.customer"),
 	business_unit: t("labels.businessUnit"),
 	project: t("labels.project"),
-	});
-	
-	/** Resolved once at import time with the active locale; prefer getRelayColumnLabels(t) inside a component. */
-	export const RELAY_COLUMN_LABELS: Record<string, string> = getRelayColumnLabels(i18n.getFixedT(null, "observability"));
+	session: t("labels.session"),
+});
+
+/** Resolved once at import time with the active locale; prefer getRelayColumnLabels(t) inside a component. */
+export const RELAY_COLUMN_LABELS: Record<string, string> = getRelayColumnLabels(i18n.getFixedT(null, "observability"));
 
 // Same sort header as the LLM table's Time / Latency / Cost columns.
 const sortableHeader =
@@ -59,6 +71,7 @@ export const createRelayColumns = (
 	hasDeleteAccess: boolean,
 	customAppIcons: Record<string, string> = {},
 	t: ObservabilityT = i18n.getFixedT(null, "observability"),
+	onFilterBySessionId?: (sessionId: string) => void,
 ): ColumnDef<RelayLog>[] => [
 	{
 		accessorKey: "status",
@@ -66,7 +79,15 @@ export const createRelayColumns = (
 		size: 8,
 		maxSize: 8,
 		cell: ({ row }) => (
-			<div title={row.original.status} className={`h-full min-h-[24px] w-1 rounded-sm ${StatusBarColors[statusOf(row.original.status)]}`} />
+			<div
+				title={row.original.kind === "job" ? t(`relayLogs.jobOutcome.${relayJobOutcome(row.original)}`) : row.original.status}
+				className={`h-full min-h-[24px] w-1 rounded-sm ${
+					// A job row is always written as success; its colour is how the job ended.
+					row.original.kind === "job"
+						? RELAY_JOB_OUTCOME_BAR[relayJobOutcome(row.original)]
+						: StatusBarColors[statusOf(row.original.status)]
+				}`}
+			/>
 		),
 	},
 	{
@@ -111,18 +132,37 @@ export const createRelayColumns = (
 			// would just restate the primary line above it; show it only when it's new information
 			// (a glob, or no match at all).
 			const routeLabel = !log.route_path
-					? t("relayLogs.columns.noRoute")
-					: log.route_path !== pathOnly
-						? t("relayLogs.columns.route", { route: log.route_path })
-						: null;
+				? t("relayLogs.columns.noRoute")
+				: log.route_path !== pathOnly
+					? t("relayLogs.columns.route", { route: log.route_path })
+					: null;
 			// "Streamed" is not repeated here as plain text: it's already a colored badge on the
 			// detail sheet, the same way LLM's streaming variants get a distinct badge color/label
 			// rather than a text suffix, so a bare "streamed" string in this muted line read as out
 			// of place next to that pattern.
-			const secondary =
-				log.kind === "job"
-					? t("relayLogs.columns.settled", { status: log.job_status ?? "-" })
-					: [routeLabel, log.billable ? "" : t("relayLogs.columns.notBillable")].filter(Boolean).join(" · ");
+			const outcome = log.kind === "job" ? relayJobOutcome(log) : undefined;
+			const settledAt = relayJobSettledAt(log);
+			const jobLine =
+				outcome === "unpriced"
+					? t("relayLogs.columns.jobUnpriced", { reason: relayJobReason(log) })
+					: outcome === "failed"
+						? t("relayLogs.columns.jobFailed", { status: relayJobStatusLabel(log.job_status) || "-" })
+						: t("relayLogs.columns.settled", { status: relayJobStatusLabel(log.job_status) || "-" });
+			// A job row is listed at its start; the line says when it actually ended.
+			const secondary = outcome
+				? [jobLine, settledAt ? format(settledAt, "MMM d, HH:mm:ss", { locale: dateFnsLocale(getLocale()) }) : ""]
+						.filter(Boolean)
+						.join(" · ")
+				: [
+						// First, so a long route label never truncates it away.
+						relayJobUntracked(log) != null ? t("relayLogs.columns.jobUntracked") : "",
+						routeLabel,
+						log.billable ? "" : t("relayLogs.columns.notBillable"),
+						// A start call names the job it started, so the settlement can be found from it.
+						log.job_id ? t("relayLogs.columns.startsJob", { id: log.job_id }) : "",
+					]
+						.filter(Boolean)
+						.join(" · ");
 			return (
 				<div className="flex min-w-0 flex-col leading-tight">
 					<TruncatedLabel truncateFrom="start" className="font-mono text-[12px]">
@@ -188,14 +228,24 @@ export const createRelayColumns = (
 		size: 170,
 		cell: ({ row }) => <AttributionCell name={row.original.virtual_key_name} id={row.original.virtual_key_id} />,
 	},
-	{ id: "team", header: t("labels.team"), size: 150, cell: ({ row }) => <AttributionCell name={row.original.team_name} id={row.original.team_id} /> },
+	{
+		id: "team",
+		header: t("labels.team"),
+		size: 150,
+		cell: ({ row }) => <AttributionCell name={row.original.team_name} id={row.original.team_id} />,
+	},
 	{
 		id: "customer",
 		header: t("labels.customer"),
 		size: 150,
 		cell: ({ row }) => <AttributionCell name={row.original.customer_name} id={row.original.customer_id} />,
 	},
-	{ id: "user", header: t("labels.user"), size: 150, cell: ({ row }) => <AttributionCell name={row.original.user_name} id={row.original.user_id} /> },
+	{
+		id: "user",
+		header: t("labels.user"),
+		size: 150,
+		cell: ({ row }) => <AttributionCell name={row.original.user_name} id={row.original.user_id} />,
+	},
 	{
 		id: "business_unit",
 		header: t("labels.businessUnit"),
@@ -208,6 +258,30 @@ export const createRelayColumns = (
 		size: 150,
 		cell: ({ row }) => <AttributionCell name={row.original.project_name} id={row.original.project_id} />,
 	},
+	{
+		id: "session",
+		accessorKey: "session_id",
+		header: t("labels.session"),
+		size: 170,
+		cell: ({ row }) => {
+			const sessionId = row.original.session_id;
+			if (!sessionId) return null;
+			if (!onFilterBySessionId) return <TruncatedLabel className="font-mono text-xs">{sessionId}</TruncatedLabel>;
+			return (
+				<button
+					type="button"
+					data-testid="relay-log-session-filter-btn"
+					className="hover:text-foreground cursor-pointer text-left"
+					onClick={(event) => {
+						event.stopPropagation();
+						onFilterBySessionId(sessionId);
+					}}
+				>
+					<TruncatedLabel className="font-mono text-xs">{sessionId}</TruncatedLabel>
+				</button>
+			);
+		},
+	},
 	...(hasDeleteAccess
 		? [
 				{
@@ -218,7 +292,13 @@ export const createRelayColumns = (
 						<div className="flex justify-center">
 							<DropdownMenu>
 								<DropdownMenuTrigger asChild onClick={(event) => event.stopPropagation()}>
-									<Button variant="ghost" size="icon" data-testid="relay-log-actions-btn" aria-label={t("logs.logActions")} className="h-7 w-7">
+									<Button
+										variant="ghost"
+										size="icon"
+										data-testid="relay-log-actions-btn"
+										aria-label={t("logs.logActions")}
+										className="h-7 w-7"
+									>
 										<MoreHorizontal className="h-4 w-4" />
 									</Button>
 								</DropdownMenuTrigger>

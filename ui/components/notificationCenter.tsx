@@ -1,4 +1,5 @@
 import {
+	activeNotificationTab,
 	countActiveSidekiqJobs,
 	countFreshUnreadRSSItems,
 	countUnreadRSSItems,
@@ -13,30 +14,29 @@ import {
 	sidekiqPollInterval,
 	visibleRSSItems,
 	visibleSidekiqJobs,
+	type NotificationTab,
 } from "@/components/notificationCenter.utils";
 import RSSFeedIcon from "@/components/rssFeedIcon";
-import RSSSourcesSheet from "@/components/rssSourcesSheet";
 import SidekiqJobsSection from "@/components/sidekiqJobsSection";
+import { useIdleReady } from "@/hooks/useIdleReady";
 import { countAttentionNotices, useLiveNotices, type LiveNotice } from "@/lib/registries/liveNotices";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { getErrorMessage } from "@/lib/store/apis/baseApi";
+import { useGetNotificationsQuery } from "@/lib/store/apis/notificationsApi";
+import { useGetRSSItemsQuery } from "@/lib/store/apis/rssFeedsApi";
+import { useCancelSidekiqJobMutation, useGetSidekiqJobsQuery } from "@/lib/store/apis/sidekiqApi";
+import { useAppDispatch, useAppSelector } from "@/lib/store/hooks";
 import {
 	clearAllNotifications,
-	getErrorMessage,
 	markAllNotificationsRead,
 	markNotificationRead,
 	removeNotification,
 	selectNotificationPreferences,
 	selectUnreadNotificationsCount,
 	selectVisibleNotifications,
-	useAppDispatch,
-	useAppSelector,
-	useCancelSidekiqJobMutation,
-	useGetNotificationsQuery,
-	useGetRSSItemsQuery,
-	useGetSidekiqJobsQuery,
-} from "@/lib/store";
+} from "@/lib/store/slices/appSlice";
 import type { NotificationSeverity } from "@/lib/types/notifications";
 import type { RSSFeedError, RSSItem } from "@/lib/types/rssFeeds";
 import { cn } from "@/lib/utils";
@@ -59,11 +59,15 @@ import {
 	TriangleAlert,
 	X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { LazyMount, OptionalChunk } from "@/components/ui/lazyMount";
+import { lazy, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 // Side-effect import: registers downstream live-notice sources (enterprise
 // cluster health). A no-op in OSS builds.
 import "@enterprise/lib/registrations/liveNotices";
+import { pollWhileVisible } from "@/lib/store/polling";
+
+const RSSSourcesSheet = lazy(() => import("@/components/rssSourcesSheet"));
 
 const severityStyles: Record<NotificationSeverity, string> = {
 	info: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
@@ -79,13 +83,30 @@ const severityIcons = {
 	error: CircleAlert,
 };
 
+/**
+ * Loads the RSS sources sheet on first open and keeps it mounted afterwards, so a delete still in
+ * flight keeps its pending state (and its disabled button) when the sheet is closed and reopened.
+ * If its code fails to load, the sheet stays hidden and the page stays up.
+ */
+export function RSSSourcesSheetHost({ open, onClose }: { open: boolean; onClose: () => void }) {
+	return (
+		<LazyMount open={open}>
+			<OptionalChunk>
+				<RSSSourcesSheet open={open} onClose={onClose} />
+			</OptionalChunk>
+		</LazyMount>
+	);
+}
+
 export default function NotificationCenter() {
 	const { t, i18n } = useTranslation("governance");
 	const { t: tCommon } = useTranslation("common");
 	const dispatch = useAppDispatch();
 	const navigate = useNavigate();
 	const [open, setOpen] = useState(false);
-	const [tab, setTab] = useState<"notifications" | "jobs" | "news">("notifications");
+	const idleReady = useIdleReady();
+	const shouldFetchSecondary = idleReady || open;
+	const [tab, setTab] = useState<NotificationTab>("notifications");
 	const [sourcesOpen, setSourcesOpen] = useState(false);
 	const notifications = useAppSelector(selectVisibleNotifications);
 	const unreadCount = useAppSelector(selectUnreadNotificationsCount);
@@ -98,8 +119,8 @@ export default function NotificationCenter() {
 	// Without BackgroundJobs:View the poll is skipped outright instead of drawing a 403 every interval.
 	const hasBackgroundJobsAccess = useRbac(RbacResource.BackgroundJobs, RbacOperation.View);
 	const { data: jobsData, error: jobsError } = useGetSidekiqJobsQuery(undefined, {
-		pollingInterval: pollMs,
-		skip: !hasBackgroundJobsAccess,
+		...pollWhileVisible(pollMs),
+		skip: !hasBackgroundJobsAccess || !shouldFetchSecondary,
 	});
 	const [cancelJob, { originalArgs: cancellingId, isLoading: isCancelling }] = useCancelSidekiqJobMutation();
 	// A 403/503 means this caller never gets jobs; drop the section rather than show an error.
@@ -122,7 +143,7 @@ export default function NotificationCenter() {
 		isLoading: isNewsLoading,
 		isError: isNewsError,
 		refetch: refetchNews,
-	} = useGetRSSItemsQuery({ limit: 50 }, { pollingInterval: RSS_POLL_MS });
+	} = useGetRSSItemsQuery({ limit: 50 }, { ...pollWhileVisible(RSS_POLL_MS), skip: !shouldFetchSecondary });
 	// enabled: false is the gateway-wide news switch being off: no tab for anyone,
 	// but admins keep a way back to the sources sheet to turn it on again.
 	const newsSwitchedOff = newsData?.enabled === false;
@@ -136,8 +157,7 @@ export default function NotificationCenter() {
 	const liveAttention = countAttentionNotices(liveNotices);
 	const badgeCount = unreadCount + activeJobCount + liveAttention + freshNewsUnreadCount;
 	const showTabs = jobsAvailable || newsAvailable;
-	// News switched off while its tab was open: fall back rather than show an empty panel.
-	const activeTab = tab === "news" && !newsAvailable ? "notifications" : tab;
+	const activeTab = activeNotificationTab({ tab, jobsAvailable, newsAvailable });
 	const openSources = () => {
 		// The sheet is a modal outside the popover; close the tray so focus moves cleanly.
 		setOpen(false);
@@ -357,7 +377,8 @@ export default function NotificationCenter() {
 									<div className="divide-y">
 										{notifications.map((notification) => {
 											const Icon = severityIcons[notification.severity];
-											const isRead = readIds.includes(notification.id);
+											const isResolved = Boolean(notification.resolved_at);
+											const isRead = isResolved || readIds.includes(notification.id);
 											return (
 												// Open and dismiss are sibling native buttons, never nested. A
 												// <button> may not contain interactive content, and role="button"
@@ -382,14 +403,22 @@ export default function NotificationCenter() {
 														<span
 															className={cn(
 																"mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full",
-																severityStyles[notification.severity],
+																isResolved ? "bg-muted text-muted-foreground" : severityStyles[notification.severity],
 															)}
 														>
 															<Icon className="size-3.5" />
 														</span>
 														<span className="min-w-0 flex-1 pr-5">
 															<span className="flex items-start gap-2">
-																<span className={cn("min-w-0 flex-1 text-sm", !isRead && "font-semibold")}>{notification.title}</span>
+																<span
+																	className={cn(
+																		"min-w-0 flex-1 text-sm",
+																		!isRead && "font-semibold",
+																		isResolved && "text-muted-foreground",
+																	)}
+																>
+																	{notification.title}
+																</span>
 																{!isRead && (
 																	<span
 																		className="bg-primary mt-1.5 size-1.5 shrink-0 rounded-full"
@@ -400,14 +429,25 @@ export default function NotificationCenter() {
 															<span className="text-muted-foreground mt-0.5 line-clamp-3 block text-xs leading-relaxed">
 																{notification.message}
 															</span>
-															<span className="text-muted-foreground mt-1.5 flex items-center gap-2 text-[11px]">
-																<span>
+															<span className="text-muted-foreground mt-1.5 flex items-center gap-1.5 text-[11px]">
+																{isResolved && notification.resolution && (
+																	<span
+																		className="text-foreground/70 min-w-0 truncate"
+																		data-testid={`notification-resolution-${notification.id}`}
+																	>
+																		{notification.resolution}
+																	</span>
+																)}
+																{isResolved && notification.resolution && <span aria-hidden="true">·</span>}
+																<span className="shrink-0 whitespace-nowrap">
 																	{formatDistanceToNow(new Date(notification.created_at), {
 																		addSuffix: true,
 																		locale: dateFnsLocale(i18n.language),
 																	})}
 																</span>
-																{notification.action_label && <span className="text-primary font-medium">{notification.action_label}</span>}
+																{!isResolved && notification.action_label && (
+																	<span className="text-primary font-medium">{notification.action_label}</span>
+																)}
 															</span>
 														</span>
 													</button>
@@ -443,7 +483,7 @@ export default function NotificationCenter() {
 					</Tabs>
 				</PopoverContent>
 			</Popover>
-			<RSSSourcesSheet open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
+			<RSSSourcesSheetHost open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
 		</>
 	);
 }

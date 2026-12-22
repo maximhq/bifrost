@@ -230,7 +230,8 @@ The `path` label contains the matched route template (e.g. `/genai/v1beta/models
 | Metric | Type | Description |
 |--------|------|-------------|
 | `bifrost_upstream_requests_total` | Counter | Total requests to LLM providers |
-| `bifrost_upstream_latency_seconds` | Histogram | Provider request latency |
+| `bifrost_upstream_latency_seconds` | Histogram | Time one attempt spent in outbound HTTP calls and reading the provider's stream, retries included. Excludes provider queue wait. WebSocket and realtime turns are timed from the pre-hook to the post-hook |
+| `bifrost_provider_queue_wait_seconds` | Histogram | Time one attempt waited for a provider worker, including a blocking enqueue on a full queue |
 | `bifrost_overhead_latency_microseconds` | Histogram | Total Bifrost overhead per request in microseconds (Bifrost's own work, excluding upstream provider time) |
 | `bifrost_overhead_component_microseconds` | Histogram | That same overhead broken down by internal component via the `overhead_component` label. Opt-in, and populated only when tracing is active — see [Overhead Breakdown](#overhead-breakdown) |
 | `bifrost_success_requests_total` | Counter | Successful provider requests |
@@ -245,10 +246,10 @@ The `path` label contains the matched route template (e.g. `/genai/v1beta/models
 | `bifrost_provider_key_up` | Gauge | Per-key health. `1` after a successful attempt, `0` after a failed attempt, except a failure that says nothing about the key's health (`model_access`, `model_gone`, `region_blocked`), which leaves it unchanged. Labels: `provider`, `key_id`, `key_name`. |
 | `bifrost_key_rotation_events_total` | Counter | Key rotations triggered by per-key failures (rate limit, rejected credential, exhausted quota, model this key cannot reach, retired model, region block), see below <sup>v1.5.0-prerelease4+</sup> |
 | `bifrost_request_retries` | Histogram | Number of retries used per request (observed once per request; buckets `0,1,2,3,5,10`). |
-| `bifrost_routing_embedding_requests_total` | Counter | Embedding calls made by semantic complexity routing. Labels: `provider`, `model` (the embedding provider/model, not the request's), `phase` (`request` classification vs `warmup` exemplar embedding). |
-| `bifrost_routing_embedding_cost_total` | Counter | Cost in USD of semantic routing embeddings (same labels as above). Recorded regardless of whether embedding usage counts toward budgets. |
-| `bifrost_routing_llm_requests_total` | Counter | Chat completions made by the semantic router's LLM fallback. Labels: `provider`, `model`. |
-| `bifrost_routing_llm_cost_total` | Counter | Cost in USD of those LLM fallback completions (same labels as above). Recorded regardless of whether usage counts toward budgets. |
+| `bifrost_routing_embedding_requests_total` | Counter | Embedding calls made by [classifier routers](/features/routers#classifier-routers)' semantic classifier. Labels: `provider`, `model` (the embedding provider/model, not the request's), `phase` (`request` classification vs `warmup` exemplar embedding). |
+| `bifrost_routing_embedding_cost_total` | Counter | Cost in USD of those embeddings (same labels as above). Recorded regardless of whether embedding usage counts toward budgets. |
+| `bifrost_routing_llm_requests_total` | Counter | Chat completions made by classifier routers' `llm` classifier, as the primary classifier or as the semantic classifier's fallback. Labels: `provider`, `model`. |
+| `bifrost_routing_llm_cost_total` | Counter | Cost in USD of those `llm` classifier completions (same labels as above). Recorded regardless of whether usage counts toward budgets. |
 
 ### Error Types
 
@@ -284,7 +285,7 @@ The set is closed, so this list is exhaustive. **Declared** values are stated by
 | `caller_cancelled` | The caller hung up before the response completed | Declared or Inferred (status 499) |
 | `policy_model_blocked` | The grant does not permit this model on this provider | Declared |
 | `policy_provider_blocked` | The grant does not permit this provider | Declared |
-| `policy_access_denied` | The credential did not resolve, or the grant refuses the caller | Declared |
+| `policy_access_denied` | No credential was presented where one is required, the credential did not resolve, or the grant refuses the caller | Declared |
 | `policy_budget_exceeded` | A configured budget is spent | Declared |
 | `policy_rate_limited` | A configured governance limit refused the request | Declared |
 | `policy_tool_blocked` | The grant does not permit this MCP tool | Declared |
@@ -396,9 +397,9 @@ Most request-level Bifrost LLM metrics include these labels (the `bifrost_key_ro
 - `method` - Request type (chat, completion, embedding, etc.)
 - `app` - Calling client classified from the User-Agent (`Claude Code`, `Cursor`, `Codex CLI`, `Cline`, `Windsurf`, ..., `API`, or `Other`); empty when no User-Agent was sent
 - `virtual_key_id` / `virtual_key_name` - Virtual key identifiers
-- `routing_engine_used` - Comma-separated list of routing engines that contributed to the decision (e.g. `governance`, `routing-rule`, `loadbalancing`, `model-catalog`, `core`). `core` is emitted when the Bifrost orchestrator itself makes a routing decision — fallback transitions or retry transitions.
-- `routing_rule_id` / `routing_rule_name` - Routing rule that matched the request
-- `complexity_tier` - Complexity tier used for routing (`SIMPLE` / `MEDIUM` / `COMPLEX`); empty when no routing rule referenced `complexity_tier`
+- `routing_engine_used` - Comma-separated list of routing engines that contributed to the decision (e.g. `governance`, `model-router`, `loadbalancing`, `model-catalog`, `core`). `core` is emitted when the Bifrost orchestrator itself makes a routing decision — fallback transitions or retry transitions.
+- `model_router_id` / `model_router_name` - [Router](/features/routers) that took the request (empty when none did)
+- `complexity_tier` - Complexity tier used for routing (`SIMPLE` / `MEDIUM` / `COMPLEX`); empty when no [classifier router](/features/routers#classifier-routers) classified the request
 - `complexity_mechanism` - How the effective complexity tier was determined (`semantic`, `decision`, `llm`, `session`, or `skipped` when no tier was produced). Semantic similarity is not a label because it has unbounded cardinality; it remains available in request logs and trace attributes. Decision-model confidence is recorded in the routing decision log
 - `selected_key_id` / `selected_key_name` - API key that successfully served the request (`""` when all attempts failed)
 - `fallback_index` - Fallback position

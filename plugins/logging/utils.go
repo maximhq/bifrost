@@ -91,8 +91,8 @@ type LogManager interface {
 	// GetAvailableVirtualKeys returns all unique virtual key ID-Name pairs from logs
 	GetAvailableVirtualKeys(ctx context.Context, limit int, query string) ([]KeyPair, error)
 
-	// GetAvailableRoutingRules returns all unique routing rule ID-Name pairs from logs
-	GetAvailableRoutingRules(ctx context.Context, limit int, query string) ([]KeyPair, error)
+	// GetAvailableModelRouters returns all unique model router ID-Name pairs from logs
+	GetAvailableModelRouters(ctx context.Context, limit int, query string) ([]KeyPair, error)
 
 	// GetAvailableRoutingEngines returns all unique routing engine types from logs
 	GetAvailableRoutingEngines(ctx context.Context, limit int, query string) ([]string, error)
@@ -178,8 +178,26 @@ type LogManager interface {
 	// GetAvailableMCPVirtualKeys returns all unique virtual key ID-Name pairs from MCP tool logs
 	GetAvailableMCPVirtualKeys(ctx context.Context, limit int, query string) ([]KeyPair, error)
 
+	// GetAvailableMCPUsers returns the users ID-Name pairs from MCP tool logs
+	GetAvailableMCPUsers(ctx context.Context, limit int, query string) ([]KeyPair, error)
+
+	// GetAvailableMCPTeams returns the teams ID-Name pairs from MCP tool logs
+	GetAvailableMCPTeams(ctx context.Context, limit int, query string) ([]KeyPair, error)
+
+	// GetAvailableMCPCustomers returns the customers ID-Name pairs from MCP tool logs
+	GetAvailableMCPCustomers(ctx context.Context, limit int, query string) ([]KeyPair, error)
+
+	// GetAvailableMCPBusinessUnits returns the business units ID-Name pairs from MCP tool logs
+	GetAvailableMCPBusinessUnits(ctx context.Context, limit int, query string) ([]KeyPair, error)
+
+	// GetAvailableMCPProjects returns the projects ID-Name pairs from MCP tool logs
+	GetAvailableMCPProjects(ctx context.Context, limit int, query string) ([]KeyPair, error)
+
 	// GetMCPHistogram returns time-bucketed MCP tool call volume
 	GetMCPHistogram(ctx context.Context, filters logstore.MCPToolLogSearchFilters, bucketSizeSeconds int64) (*logstore.MCPHistogramResult, error)
+
+	// GetMCPLatencyHistogram returns time-bucketed latency percentiles of finished MCP tool calls
+	GetMCPLatencyHistogram(ctx context.Context, filters logstore.MCPToolLogSearchFilters, bucketSizeSeconds int64) (*logstore.LatencyHistogramResult, error)
 
 	// GetMCPCostHistogram returns time-bucketed MCP cost data
 	GetMCPCostHistogram(ctx context.Context, filters logstore.MCPToolLogSearchFilters, bucketSizeSeconds int64) (*logstore.MCPCostHistogramResult, error)
@@ -357,8 +375,9 @@ func (p *PluginLogManager) GetAvailableVirtualKeys(ctx context.Context, limit in
 	return p.plugin.GetAvailableVirtualKeys(ctx, limit, query)
 }
 
-func (p *PluginLogManager) GetAvailableRoutingRules(ctx context.Context, limit int, query string) ([]KeyPair, error) {
-	return p.plugin.GetAvailableRoutingRules(ctx, limit, query)
+// GetAvailableModelRouters returns all unique model router ID-Name pairs from logs.
+func (p *PluginLogManager) GetAvailableModelRouters(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	return p.plugin.GetAvailableModelRouters(ctx, limit, query)
 }
 
 func (p *PluginLogManager) GetAvailableRoutingEngines(ctx context.Context, limit int, query string) ([]string, error) {
@@ -555,12 +574,55 @@ func (p *PluginLogManager) GetAvailableMCPVirtualKeys(ctx context.Context, limit
 	return p.plugin.GetAvailableMCPVirtualKeys(ctx, limit, query)
 }
 
+func (p *PluginLogManager) GetAvailableMCPUsers(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	if p == nil || p.plugin == nil {
+		return []KeyPair{}, nil
+	}
+	return p.plugin.GetAvailableMCPUsers(ctx, limit, query)
+}
+
+func (p *PluginLogManager) GetAvailableMCPTeams(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	if p == nil || p.plugin == nil {
+		return []KeyPair{}, nil
+	}
+	return p.plugin.GetAvailableMCPTeams(ctx, limit, query)
+}
+
+func (p *PluginLogManager) GetAvailableMCPCustomers(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	if p == nil || p.plugin == nil {
+		return []KeyPair{}, nil
+	}
+	return p.plugin.GetAvailableMCPCustomers(ctx, limit, query)
+}
+
+func (p *PluginLogManager) GetAvailableMCPBusinessUnits(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	if p == nil || p.plugin == nil {
+		return []KeyPair{}, nil
+	}
+	return p.plugin.GetAvailableMCPBusinessUnits(ctx, limit, query)
+}
+
+func (p *PluginLogManager) GetAvailableMCPProjects(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	if p == nil || p.plugin == nil {
+		return []KeyPair{}, nil
+	}
+	return p.plugin.GetAvailableMCPProjects(ctx, limit, query)
+}
+
 // GetMCPHistogram returns time-bucketed MCP tool call volume
 func (p *PluginLogManager) GetMCPHistogram(ctx context.Context, filters logstore.MCPToolLogSearchFilters, bucketSizeSeconds int64) (*logstore.MCPHistogramResult, error) {
 	if p.plugin == nil || p.plugin.store == nil {
 		return &logstore.MCPHistogramResult{}, nil
 	}
 	return p.plugin.store.GetMCPHistogram(ctx, filters, bucketSizeSeconds)
+}
+
+// GetMCPLatencyHistogram returns time-bucketed latency percentiles of finished MCP tool calls
+func (p *PluginLogManager) GetMCPLatencyHistogram(ctx context.Context, filters logstore.MCPToolLogSearchFilters, bucketSizeSeconds int64) (*logstore.LatencyHistogramResult, error) {
+	if p.plugin == nil || p.plugin.store == nil {
+		return &logstore.LatencyHistogramResult{}, nil
+	}
+	return p.plugin.store.GetMCPLatencyHistogram(ctx, filters, bucketSizeSeconds)
 }
 
 // GetMCPCostHistogram returns time-bucketed MCP cost data
@@ -689,7 +751,7 @@ func (p *LoggerPlugin) extractInputHistory(request *schemas.BifrostRequest) ([]s
 		return extractRealtimeInputHistory(request.ResponsesRequest.Input), []schemas.ResponsesMessage{}
 	}
 	if request.ResponsesRequest != nil && len(request.ResponsesRequest.Input) > 0 {
-		return []schemas.ChatMessage{}, request.ResponsesRequest.Input
+		return []schemas.ChatMessage{}, responsesInputWithoutVideoReadMedia(request.ResponsesRequest.Input)
 	}
 	if request.TextCompletionRequest != nil {
 		if request.TextCompletionRequest.Input == nil {
@@ -729,10 +791,10 @@ func (p *LoggerPlugin) extractInputHistory(request *schemas.BifrostRequest) ([]s
 		}, []schemas.ResponsesMessage{}
 	}
 	if request.CountTokensRequest != nil && len(request.CountTokensRequest.Input) > 0 {
-		return []schemas.ChatMessage{}, request.CountTokensRequest.Input
+		return []schemas.ChatMessage{}, responsesInputWithoutVideoReadMedia(request.CountTokensRequest.Input)
 	}
 	if request.CompactionRequest != nil && len(request.CompactionRequest.Input) > 0 {
-		return []schemas.ChatMessage{}, request.CompactionRequest.Input
+		return []schemas.ChatMessage{}, responsesInputWithoutVideoReadMedia(request.CompactionRequest.Input)
 	}
 	return []schemas.ChatMessage{}, []schemas.ResponsesMessage{}
 }
@@ -827,6 +889,8 @@ func decisionInputLog(input schemas.DecisionInput) []schemas.ChatMessage {
 					Type:           schemas.ChatContentBlockTypeImage,
 					ImageURLStruct: &schemas.ChatInputImage{URL: *part.ImageURL, Detail: part.Detail},
 				})
+			case part.Type == schemas.DecisionInputPartTypeFile:
+				blocks = append(blocks, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeFile, File: decisionFileLog(part)})
 			default:
 				blocks = append(blocks, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("[" + part.Type + "]")})
 			}
@@ -837,6 +901,18 @@ func decisionInputLog(input schemas.DecisionInput) []schemas.ChatMessage {
 		})
 	}
 	return messages
+}
+
+// decisionFileLog logs an input_file part as a chat request's file is logged:
+// its bytes as base64 file data (a multipart part's bytes too, by its part name),
+// or its URL, with its media type, so the log view shows audio, video, and PDFs
+// the way it shows files sent to any other provider.
+func decisionFileLog(part schemas.DecisionInputPart) *schemas.ChatInputFile {
+	file := &schemas.ChatInputFile{FileURL: part.URL, Filename: part.Name, FileType: part.MimeType}
+	if part.Data.File != nil {
+		file.FileData = schemas.Ptr(base64.StdEncoding.EncodeToString(part.Data.File))
+	}
+	return file
 }
 
 // decisionToolItemLog logs a tool call as the assistant's message and a tool
@@ -1034,6 +1110,7 @@ func convertToProcessedStreamResponse(result *schemas.StreamAccumulatorResult, r
 		PassthroughOutput:     result.PassthroughOutput,
 		FinishReason:          result.FinishReason,
 		RawResponse:           result.RawResponse,
+		RawResponseFormat:     result.RawResponseFormat,
 	}
 
 	// Handle tool calls if present
@@ -1047,6 +1124,7 @@ func convertToProcessedStreamResponse(result *schemas.StreamAccumulatorResult, r
 		Provider:       result.Provider,
 		RequestedModel: result.RequestedModel,
 		ResolvedModel:  result.ResolvedModel,
+		RoutingInfo:    schemas.RoutingInfo{ProcessingRegion: result.ProcessingRegion},
 		Data:           data,
 	}
 
@@ -1177,4 +1255,42 @@ func stringSlicePtr(values []string) *string {
 		return nil
 	}
 	return &out
+}
+
+// responsesInputWithoutVideoReadMedia returns input with the sampled frames and audio of every
+// client-run video_read_call_output replaced by size placeholders (see
+// ResponsesMessage.WithoutVideoReadMedia): one call can return hundreds of frames, and the log
+// row keeps the timestamps and call ids, not the pixels. Input without such an item is returned
+// as is, without copying.
+func responsesInputWithoutVideoReadMedia(input []schemas.ResponsesMessage) []schemas.ResponsesMessage {
+	var out []schemas.ResponsesMessage
+	for i := range input {
+		stripped, changed := input[i].WithoutVideoReadMedia()
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = make([]schemas.ResponsesMessage, len(input))
+			copy(out, input)
+		}
+		out[i] = stripped
+	}
+	if out == nil {
+		return input
+	}
+	return out
+}
+
+// Only the transport can mark a disconnect. A logging header or a virtual
+// key with the same metadata name must not produce a badge.
+func mergeClientDisconnectMetadata(metadata map[string]any, ctx *schemas.BifrostContext) map[string]any {
+	if !bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyClientDisconnected) {
+		delete(metadata, "client_disconnected")
+		return metadata
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	metadata["client_disconnected"] = true
+	return metadata
 }

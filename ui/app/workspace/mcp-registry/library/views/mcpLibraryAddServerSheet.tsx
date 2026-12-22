@@ -15,14 +15,8 @@ import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import {
-	authKindOf,
-	authScopeOf,
-	type MCPAuthKind,
-	type MCPAuthScope,
-	SectionHeader,
-	StdioRuntimeNotice,
-} from "../../views/mcpClientFormFields";
+import { authKindHasScope, authKindOf, type MCPAuthKind, SectionHeader, StdioRuntimeNotice } from "../../views/mcpClientFormFields";
+import { authScopeOf, type MCPAuthScope } from "../../views/mcpClientsTable.utils";
 
 interface MCPLibraryAddServerFormData {
 	name: string;
@@ -104,7 +98,7 @@ export function MCPLibraryAddServerSheet({ open, onClose }: MCPLibraryAddServerS
 	const needsHeaderKeys = authKind === "headers";
 
 	const applyAuthKind = (kind: MCPAuthKind) => {
-		if (kind === "none" || kind === "token_exchange") {
+		if (kind === "none" || kind === "token_exchange" || kind === "client_credentials" || kind === "aws_sigv4") {
 			setValue("auth_type", kind);
 			return;
 		}
@@ -162,7 +156,7 @@ export function MCPLibraryAddServerSheet({ open, onClose }: MCPLibraryAddServerS
 
 	return (
 		<Sheet open={open} onOpenChange={(sheetOpen) => !sheetOpen && onClose()}>
-			<SheetContent className="flex w-full flex-col gap-4 overflow-x-hidden p-0 pt-4">
+			<SheetContent resizeKey="mcp-library-add-server" className="flex w-full flex-col gap-4 overflow-x-hidden p-0 pt-4">
 				<SheetHeader className="flex flex-col items-start px-0 py-4" headerClassName="mb-0 sticky px-4 md:px-8 -top-4 bg-card z-10">
 					<SheetTitle>{t("library.add.title")}</SheetTitle>
 					<SheetDescription>{t("library.add.description")}</SheetDescription>
@@ -346,6 +340,8 @@ export function MCPLibraryAddServerSheet({ open, onClose }: MCPLibraryAddServerS
 														<SelectItem value="none">{t("registry.filter.none")}</SelectItem>
 														<SelectItem value="headers">{t("registry.filter.headers")}</SelectItem>
 														<SelectItem value="oauth">{t("registry.form.oauth20")}</SelectItem>
+														<SelectItem value="client_credentials">{t("registry.clientCredentials.authType")}</SelectItem>
+														<SelectItem value="aws_sigv4">{t("registry.awsSigV4.authType")}</SelectItem>
 														{IS_ENTERPRISE && idpConfigured && (
 															<SelectItem value="token_exchange">{t("registry.form.tokenExchangeObo")}</SelectItem>
 														)}
@@ -353,7 +349,7 @@ export function MCPLibraryAddServerSheet({ open, onClose }: MCPLibraryAddServerS
 												</Select>
 											</FormItem>
 
-											{authKind !== "none" && authKind !== "token_exchange" && (
+											{authKindHasScope(authKind) && (
 												<FormItem className="w-full">
 													<FormLabel>{t("registry.columns.authScope")}</FormLabel>
 													<Select value={authScope} onValueChange={(value: MCPAuthScope) => applyAuthScope(value)}>

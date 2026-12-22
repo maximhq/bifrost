@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
-import type { MCPClient, MCPClientConfig } from "@/lib/types/mcp";
+import type { MCPClient, MCPClientConfig, MCPLastUserCredentialInUse } from "@/lib/types/mcp";
 import type { MCPSessionRow } from "@/lib/types/mcpSessions";
 import {
 	accessExplanation,
@@ -47,7 +47,13 @@ const client = (overrides: Partial<MCPClient> = {}, configOverrides: Partial<MCP
 	...overrides,
 });
 
-const globals = { toolSyncIntervalMinutes: 10, maxProtocolVersion: "auto", toolExecutionTimeoutSeconds: 30, maxInstructionsLength: 4096 };
+const globals = {
+	toolSyncIntervalMinutes: 10,
+	maxProtocolVersion: "auto",
+	toolExecutionTimeoutSeconds: 180,
+	maxInstructionsLength: 4096,
+	lastUserCredential: false,
+};
 
 // grantLabels words a build's grants the way a registering build would, in English.
 const grantLabels = {
@@ -84,6 +90,7 @@ describe("mcpGlobalSettings", () => {
 				mcp_max_protocol_version: "",
 				mcp_tool_execution_timeout: 45,
 				mcp_max_instructions_per_client: 0,
+				mcp_last_user_credential: false,
 			}),
 		).toEqual({ ...globals, toolExecutionTimeoutSeconds: 45 });
 		expect(
@@ -92,12 +99,14 @@ describe("mcpGlobalSettings", () => {
 				mcp_max_protocol_version: "2025-06-18",
 				mcp_tool_execution_timeout: 30,
 				mcp_max_instructions_per_client: 2048,
+				mcp_last_user_credential: true,
 			}),
 		).toEqual({
 			toolSyncIntervalMinutes: 5,
 			maxProtocolVersion: "2025-06-18",
 			toolExecutionTimeoutSeconds: 30,
 			maxInstructionsLength: 2048,
+			lastUserCredential: true,
 		});
 	});
 });
@@ -106,6 +115,7 @@ describe("settingsRows", () => {
 	it("shows the global value an unset override falls back to", () => {
 		const rows = settingsRows(config(), globals);
 		expect(keysOf(rows)).toEqual([
+			"description",
 			"ping",
 			"session_stickiness",
 			"tool_sync_interval",
@@ -113,11 +123,12 @@ describe("settingsRows", () => {
 			"tool_execution_timeout",
 			"max_instructions_length",
 		]);
+		expect(row(rows, "description")).toMatchObject({ value: "Not set" });
 		expect(row(rows, "ping")).toMatchObject({ value: "On" });
 		expect(row(rows, "session_stickiness")).toMatchObject({ value: "Off" });
 		expect(row(rows, "tool_sync_interval")).toMatchObject({ value: "10 min", note: "global default" });
 		expect(row(rows, "max_protocol_version")).toMatchObject({ value: "Auto (latest)", note: "global default" });
-		expect(row(rows, "tool_execution_timeout")).toMatchObject({ value: "30 s", note: "global default" });
+		expect(row(rows, "tool_execution_timeout")).toMatchObject({ value: "180 s", note: "global default" });
 		expect(row(rows, "max_instructions_length")).toMatchObject({ value: "4,096 bytes", note: "global default" });
 	});
 
@@ -130,9 +141,11 @@ describe("settingsRows", () => {
 				max_protocol_version: "2025-06-18",
 				tool_execution_timeout: "1m30s",
 				max_instructions_length: 2048,
+				description: "Dashboards and alerts",
 			}),
 			globals,
 		);
+		expect(row(rows, "description")).toEqual({ key: "description", label: "Description", value: "Dashboards and alerts" });
 		expect(row(rows, "ping")).toMatchObject({ value: "Off" });
 		expect(row(rows, "session_stickiness")).toMatchObject({ value: "On" });
 		expect(row(rows, "tool_sync_interval")).toEqual({ key: "tool_sync_interval", label: "Tool sync interval", value: "5 min" });
@@ -161,6 +174,87 @@ describe("settingsRows", () => {
 		expect(row(off, "per_user_discovery")).toMatchObject({ value: "Off", hint: "Every caller sees what the admin credential discovers." });
 		expect(row(off, "tool_sync_interval")).toMatchObject({ value: "10 min", note: "global default" });
 	});
+
+	it("lists the last signed-in user's credential setting only where it applies", () => {
+		const on = settingsRows(config({ auth_type: "per_user_oauth", last_user_credential: "enabled" }), globals);
+		expect(row(on, "last_user_credential")).toEqual({
+			key: "last_user_credential",
+			label: "Use last signed-in user's credential",
+			value: "On",
+		});
+		expect(keysOf(settingsRows(config({ auth_type: "oauth", last_user_credential: "enabled" }), globals))).not.toContain(
+			"last_user_credential",
+		);
+		expect(keysOf(settingsRows(config({ auth_type: "headers" }), globals))).not.toContain("last_user_credential");
+		expect(
+			keysOf(settingsRows(config({ auth_type: "per_user_oauth", per_user_discovery: true, last_user_credential: "enabled" }), globals)),
+		).not.toContain("last_user_credential");
+	});
+
+	it("shows the effective last signed-in user's credential value, marking an inherited one", () => {
+		const globalOn = { ...globals, lastUserCredential: true };
+		const value = (lastUserCredential: MCPClientConfig["last_user_credential"], g = globals) =>
+			row(settingsRows(config({ auth_type: "per_user_oauth", last_user_credential: lastUserCredential }), g), "last_user_credential");
+		// Inherit, stored or missing, follows the global setting.
+		expect(value("inherit")).toMatchObject({ value: "Off", note: "global default" });
+		expect(value(undefined)).toMatchObject({ value: "Off", note: "global default" });
+		expect(value("inherit", globalOn)).toMatchObject({ value: "On", note: "global default" });
+		expect(value(undefined, globalOn)).toMatchObject({ value: "On", note: "global default" });
+		// An explicit value overrides the global one, with no note.
+		expect(value("disabled", globalOn)).toEqual({
+			key: "last_user_credential",
+			label: "Use last signed-in user's credential",
+			value: "Off",
+		});
+		expect(value("enabled")).not.toHaveProperty("note");
+		expect(value("enabled")).toMatchObject({ value: "On" });
+	});
+
+	it("says whose sign-in is refreshing the tool list while one stands in", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+		try {
+			const perUser = config({ auth_type: "per_user_oauth", last_user_credential: "enabled" });
+			const inUse = (overrides: Partial<MCPLastUserCredentialInUse>): MCPLastUserCredentialInUse => ({
+				auth_mode: "user",
+				used_at: "2026-01-01T11:55:00Z",
+				...overrides,
+			});
+			expect(keysOf(settingsRows(perUser, globals))).not.toContain("last_user_credential_in_use");
+
+			const user = settingsRows(
+				perUser,
+				globals,
+				inUse({ user_id: "u1", user: { id: "u1", name: "Ada" }, signed_in_at: "2026-01-01T09:00:00Z" }),
+			);
+			expect(row(user, "last_user_credential_in_use")).toEqual({
+				key: "last_user_credential_in_use",
+				label: "Tool list refreshed with",
+				value: "Ada's sign-in",
+				hint: "Signed in 3h ago, last used to refresh the tool list 5m ago.",
+			});
+			// It follows the setting's own row.
+			expect(keysOf(user).indexOf("last_user_credential_in_use")).toBe(keysOf(user).indexOf("last_user_credential") + 1);
+			// No resolved user falls back to the raw ID.
+			expect(row(settingsRows(perUser, globals, inUse({ user_id: "u1" })), "last_user_credential_in_use")).toMatchObject({
+				value: "u1's sign-in",
+				hint: "Last used to refresh the tool list 5m ago.",
+			});
+
+			const vk = settingsRows(perUser, globals, inUse({ auth_mode: "vk", virtual_key: { id: "vk1", name: "ci-key" } }));
+			expect(row(vk, "last_user_credential_in_use")).toMatchObject({ value: "Sign-in of virtual key ci-key" });
+
+			const session = settingsRows(perUser, globals, inUse({ auth_mode: "session" }));
+			expect(row(session, "last_user_credential_in_use")).toMatchObject({ value: "A session sign-in" });
+
+			// Not shown where the setting itself is not.
+			expect(
+				keysOf(settingsRows(config({ auth_type: "per_user_oauth", per_user_discovery: true }), globals, inUse({ user_id: "u1" }))),
+			).not.toContain("last_user_credential_in_use");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("authRows", () => {
@@ -178,20 +272,37 @@ describe("authRows", () => {
 		expect(row(rows, "headers")).toMatchObject({ chips: ["Authorization", "X-Org"] });
 		expect(JSON.stringify(rows)).not.toContain("Bearer secret");
 		expect(row(rows, "allowed_extra_headers")).toMatchObject({ value: "All" });
-		expect(row(rows, "tls_verification")).toMatchObject({ value: "On" });
-		expect(row(rows, "tls_ca")).toMatchObject({ value: "None" });
 	});
 
-	it("reads empty lists as none, and shows TLS only for http and sse", () => {
+	it("reads empty lists as none", () => {
 		const rows = authRows(config({ connection_type: "stdio", allowed_extra_headers: ["x-user-id", "x-team"] }), "Shared");
 		expect(row(rows, "auth_type")).toMatchObject({ value: "None · Shared" });
 		expect(row(rows, "headers")).toMatchObject({ value: "None" });
 		expect(row(rows, "allowed_extra_headers")).toMatchObject({ chips: ["x-user-id", "x-team"] });
-		expect(keysOf(rows)).not.toContain("tls_verification");
+	});
 
-		const tls = authRows(config({ tls_config: { insecure_skip_verify: true, ca_cert_pem: { ref: "env.CA_PEM", type: "env" } } }), "Shared");
+	// The TLS settings come last, and a plain HTTP URL involves no TLS.
+	it("ends with TLS for http and sse servers, not used for a plain HTTP URL", () => {
+		expect(row(authRows(config(), "Shared"), "tls_verification")).toMatchObject({ value: "On" });
+		expect(row(authRows(config(), "Shared"), "tls_ca")).toMatchObject({ value: "None" });
+		const tls = authRows(
+			config({ connection_type: "sse", tls_config: { insecure_skip_verify: true, ca_cert_pem: { ref: "env.CA_PEM", type: "env" } } }),
+			"Shared",
+		);
 		expect(row(tls, "tls_verification")).toMatchObject({ value: "Skipped" });
 		expect(row(tls, "tls_ca")).toMatchObject({ value: "Set" });
+
+		const plain = authRows(config({ connection_string: { value: "http://localhost:3004/mcp", type: "plain_text" } }), "Shared");
+		expect(row(plain, "tls_verification")).toMatchObject({
+			value: "Not used",
+			hint: "This server's URL uses plain HTTP, so no TLS is involved.",
+		});
+		expect(keysOf(plain)).not.toContain("tls_ca");
+		// A URL behind an env reference could be either, so it reads as configured.
+		const ref = authRows(config({ connection_string: { ref: "env.MCP_URL", type: "env" } }), "Shared");
+		expect(row(ref, "tls_verification")).toMatchObject({ value: "On" });
+		expect(keysOf(authRows(config({ connection_type: "stdio" }), "Shared"))).not.toContain("tls_verification");
+		expect(keysOf(settingsRows(config(), globals))).not.toContain("tls_verification");
 	});
 
 	it("adds the OAuth endpoints and scopes", () => {
@@ -210,6 +321,69 @@ describe("authRows", () => {
 		expect(keysOf(rows)).not.toContain("oauth_registration_url");
 		expect(row(rows, "oauth_scopes")).toMatchObject({ chips: ["read", "write"] });
 		expect(row(rows, "oauth_resource")).toMatchObject({ value: "https://mcp.example.com" });
+	});
+
+	it("summarizes client credentials without its secrets", () => {
+		const secret = authRows(
+			config({
+				auth_type: "client_credentials",
+				client_credentials: {
+					token_url: "https://as.example.com/token",
+					client_id: { value: "<redacted>" },
+					client_secret: { value: "<redacted>" },
+					auth_method: "client_secret_basic",
+					scopes: ["mcp:read"],
+					audience: "https://api.example.com",
+				},
+			}),
+			"Shared",
+		);
+		expect(row(secret, "auth_type")).toMatchObject({ value: "OAuth Client Credentials · Shared" });
+		expect(row(secret, "client_credentials_token_url")).toMatchObject({ value: "https://as.example.com/token" });
+		expect(row(secret, "client_credentials_authentication")).toMatchObject({ value: "client_secret_basic" });
+		expect(row(secret, "client_credentials_scopes")).toMatchObject({ chips: ["mcp:read"] });
+		expect(row(secret, "client_credentials_resource")).toMatchObject({ value: "The server URL" });
+		expect(row(secret, "client_credentials_audience")).toMatchObject({ value: "https://api.example.com" });
+
+		const keyed = authRows(
+			config({
+				auth_type: "client_credentials",
+				client_credentials: {
+					client_id: { value: "<redacted>" },
+					private_key: { value: "<redacted>" },
+					signing_algorithm: "ES256",
+					resource: "",
+				},
+			}),
+			"Shared",
+		);
+		expect(row(keyed, "client_credentials_token_url")).toMatchObject({ value: "Not set" });
+		expect(row(keyed, "client_credentials_authentication")).toMatchObject({ value: "Private key (private_key_jwt) · ES256" });
+		expect(row(keyed, "client_credentials_resource")).toMatchObject({ value: "Not sent" });
+		expect(row(keyed, "client_credentials_audience")).toBeUndefined();
+	});
+
+	it("summarizes AWS SigV4, naming a reference rather than its masked value", () => {
+		const own = authRows(config({ auth_type: "aws_sigv4", aws_sigv4: { region: { value: "us-gov-west-1" } } }), "Shared");
+		expect(row(own, "auth_type")).toMatchObject({ value: "AWS IAM (SigV4) · Shared" });
+		expect(row(own, "aws_sigv4_region")).toMatchObject({ value: "us-gov-west-1" });
+		expect(row(own, "aws_sigv4_service")).toMatchObject({ value: "bedrock-agentcore" });
+		expect(row(own, "aws_sigv4_role")).toMatchObject({ value: "None: Bifrost's own identity" });
+
+		const assumed = authRows(
+			config({
+				auth_type: "aws_sigv4",
+				aws_sigv4: {
+					region: { value: "us-e****t-1", ref: "env.AWS_REGION", type: "env" },
+					service: "execute-api",
+					role_arn: { value: "arn:aws:iam::123456789012:role/gateway" },
+				},
+			}),
+			"Shared",
+		);
+		expect(row(assumed, "aws_sigv4_region")).toMatchObject({ value: "env.AWS_REGION" });
+		expect(row(assumed, "aws_sigv4_service")).toMatchObject({ value: "execute-api" });
+		expect(row(assumed, "aws_sigv4_role")).toMatchObject({ value: "arn:aws:iam::123456789012:role/gateway" });
 	});
 
 	it("adds the required header names for a per-user headers server", () => {
@@ -273,6 +447,23 @@ describe("heroChips", () => {
 			{ label: "OAuth · Per-User", variant: "outline" },
 			{ label: "Per-Caller Discovery", variant: "default" },
 			{ label: "Code mode", variant: "secondary" },
+		]);
+	});
+
+	it("names a slug code mode override, and nothing for inherit", () => {
+		const base = [
+			{ label: "HTTP", variant: "outline" },
+			{ label: "Headers · Shared", variant: "outline" },
+		];
+		expect(heroChips(config({ auth_type: "headers", server_type_on_slug: "inherit" }), "Shared")).toEqual(base);
+		expect(heroChips(config({ auth_type: "headers", is_code_mode_client: true, server_type_on_slug: "disabled" }), "Shared")).toEqual([
+			...base,
+			{ label: "Code mode", variant: "secondary" },
+			{ label: "Direct tools on /mcp/github", variant: "secondary" },
+		]);
+		expect(heroChips(config({ auth_type: "headers", server_type_on_slug: "enabled" }), "Shared")).toEqual([
+			...base,
+			{ label: "Code mode on /mcp/github", variant: "secondary" },
 		]);
 	});
 });
@@ -464,6 +655,11 @@ describe("alertFor", () => {
 			title: "Reauthorization required",
 			action: { kind: "reauthorize", label: "Reauthorize" },
 		});
+		// The repair is one short line; what failed is there to open, not in the way.
+		const repair = alertFor(client({ state: "needs_reauth", last_failure: failure }, { auth_type: "per_user_oauth" }), false);
+		expect(repair?.lines).toEqual(["Bifrost's admin credential for this server needs refreshing. Callers aren't affected."]);
+		expect(repair?.detail).toBe("Credential: refresh token rejected: invalid_grant");
+		expect(repair?.timing).toMatch(/^Last failed /);
 		expect(alertFor(client({ state: "needs_reauth" }, { auth_type: "per_user_oauth" }), false)?.action).toEqual({
 			kind: "reauthorize",
 			label: "Refresh admin credential",
@@ -488,7 +684,10 @@ describe("alertFor", () => {
 			title: "Last connection check failed",
 			action: { kind: "reconnect", label: "Reconnect" },
 		});
-		expect(unstable?.lines[0]).toBe("Connecting: i/o timeout");
+		// The title says what happened; the raw error is there to open, and nothing else is added.
+		expect(unstable?.lines).toEqual([]);
+		expect(unstable?.detail).toBe("Connecting: i/o timeout");
+		expect(unstable?.timing).toMatch(/^Last failed /);
 		expect(alertFor(client({ state: "unstable" }), false)?.action).toBeUndefined();
 	});
 
@@ -516,6 +715,21 @@ describe("alertFor", () => {
 			title: "Verification required",
 			action: { kind: "authorize", label: "Authorize" },
 		});
+	});
+
+	// A per-user server is pending after per_user_discovery is turned off as
+	// well as when config.json declares it, so neither says config.json, and a
+	// per_user_headers one is not told it needs an OAuth authorization.
+	it("words a pending per-user server by how it is verified", () => {
+		const line = (authType: MCPClientConfig["auth_type"]) =>
+			alertFor(client({ state: "pending_verification" }, { auth_type: authType }), false)?.lines[0];
+		expect(line("per_user_oauth")).toBe(
+			"An admin sign-in is needed to verify this server and discover its tools. Each user still signs in individually.",
+		);
+		expect(line("per_user_headers")).toBe(
+			"Verify this server with sample header values to discover its tools. Each user still supplies their own headers.",
+		);
+		expect(line("oauth")).toBe("This client was declared in config.json and needs a one-time OAuth authorization before it can be used.");
 	});
 
 	it("says how to turn a disabled server back on, with no button", () => {

@@ -11,7 +11,6 @@ import { VirtualKeysManagementPage } from "../../features/virtual-keys/pages/vir
 import { DashboardPage } from "../../features/dashboard/pages/dashboard.page";
 import { LogsPage } from "../../features/logs/pages/logs.page";
 import { MCPLogsPage } from "../../features/mcp-logs/pages/mcp-logs.page";
-import { RoutingRulesPage } from "../../features/routing-rules/pages/routing-rules.page";
 import { MCPRegistryPage } from "../../features/mcp-registry/pages/mcp-registry.page";
 import { RelaysPage } from "../../features/relays/pages/relays.page";
 import { RelayLogsPage } from "../../features/relay-logs/pages/relay-logs.page";
@@ -21,8 +20,10 @@ import { ConfigSettingsPage } from "../../features/config/pages/config-settings.
 import { GovernancePage } from "../../features/governance/pages/governance.page";
 import { MCPAuthConfigPage } from "../../features/mcp-auth-config/pages/mcp-auth-config.page";
 import { MCPSettingsPage } from "../../features/mcp-settings/pages/mcp-settings.page";
+import { ClaudeCodeGatewayPage } from "../../features/claude-code-gateway/pages/claude-code-gateway.page";
 import { MCPToolGroupsPage } from "../../features/mcp-tool-groups/pages/mcp-tool-groups.page";
 import { ModelLimitsPage } from "../../features/model-limits/pages/model-limits.page";
+import { DatasheetPage } from "../../features/datasheet/pages/datasheet.page";
 
 /**
  * Custom test fixtures type
@@ -40,7 +41,6 @@ type BifrostFixtures = {
 	dashboardPage: DashboardPage;
 	logsPage: LogsPage;
 	mcpLogsPage: MCPLogsPage;
-	routingRulesPage: RoutingRulesPage;
 	mcpRegistryPage: MCPRegistryPage;
 	pluginsPage: PluginsPage;
 	relaysPage: RelaysPage;
@@ -49,7 +49,9 @@ type BifrostFixtures = {
 	configSettingsPage: ConfigSettingsPage;
 	governancePage: GovernancePage;
 	modelLimitsPage: ModelLimitsPage;
+	datasheetPage: DatasheetPage;
 	mcpSettingsPage: MCPSettingsPage;
+	claudeCodeGatewayPage: ClaudeCodeGatewayPage;
 	mcpToolGroupsPage: MCPToolGroupsPage;
 	mcpAuthConfigPage: MCPAuthConfigPage;
 };
@@ -199,11 +201,6 @@ export const test = base.extend<BifrostFixtures>({
 		await use(new MCPLogsPage(page));
 	},
 
-	routingRulesPage: async ({ page }, use) => {
-		await use(new RoutingRulesPage(page));
-	},
-
-
 	mcpRegistryPage: async ({ page }, use) => {
 		await use(new MCPRegistryPage(page));
 	},
@@ -236,8 +233,16 @@ export const test = base.extend<BifrostFixtures>({
 		await use(new ModelLimitsPage(page));
 	},
 
+	datasheetPage: async ({ page }, use) => {
+		await use(new DatasheetPage(page));
+	},
+
 	mcpSettingsPage: async ({ page }, use) => {
 		await use(new MCPSettingsPage(page));
+	},
+
+	claudeCodeGatewayPage: async ({ page }, use) => {
+		await use(new ClaudeCodeGatewayPage(page));
 	},
 
 	mcpToolGroupsPage: async ({ page }, use) => {

@@ -1,6 +1,6 @@
 import type { ModelProvider } from "@/lib/types/config";
 import { describe, expect, it } from "vitest";
-import { buildProviderUpdatePayload } from "./utils";
+import { buildProviderUpdatePayload, toClientDisconnectPolicy } from "./utils";
 
 const provider = {
 	name: "openai",
@@ -47,5 +47,33 @@ describe("buildProviderUpdatePayload passthrough", () => {
 		expect(JSON.parse(JSON.stringify(buildProviderUpdatePayload(bare, { prompt_cache: { auto_inject: true } })))).not.toHaveProperty(
 			"passthrough",
 		);
+	});
+});
+describe("buildProviderUpdatePayload safeguards_classifier", () => {
+	const classifier = { classifier: { provider: "openai", model: "fast" }, reviewer: { provider: "openai", model: "review" } };
+	const saved = { ...provider, safeguards_classifier: classifier };
+	it("preserves the pair when another tab saves", () => {
+		expect(buildProviderUpdatePayload(saved, {}).safeguards_classifier).toEqual(classifier);
+	});
+	it("sends the replacement pair", () => {
+		const next = { ...classifier, reviewer: { provider: "other", model: "ns/review" } };
+		expect(buildProviderUpdatePayload(saved, { safeguards_classifier: next }).safeguards_classifier).toEqual(next);
+	});
+	it("sends an explicit null when cleared", () => {
+		expect(buildProviderUpdatePayload(saved, { safeguards_classifier: null }).safeguards_classifier).toBeNull();
+	});
+});
+
+describe("on_client_disconnect", () => {
+	it("sends null when both modes cancel, so the server default applies", () => {
+		expect(toClientDisconnectPolicy("cancel", "cancel")).toBeNull();
+	});
+	it("sends both modes when either differs from cancel", () => {
+		expect(toClientDisconnectPolicy("complete_if_billed", "cancel")).toEqual({ unary: "complete_if_billed", stream: "cancel" });
+	});
+	it("keeps the saved policy when the update does not mention it, and clears it on null", () => {
+		const saved = { ...provider, on_client_disconnect: { unary: "complete" } } as ModelProvider;
+		expect(buildProviderUpdatePayload(saved, {}).on_client_disconnect).toEqual({ unary: "complete" });
+		expect(buildProviderUpdatePayload(saved, { on_client_disconnect: null }).on_client_disconnect).toBeNull();
 	});
 });

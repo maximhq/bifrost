@@ -6,6 +6,7 @@ import { AlertTriangle, CheckCircle2, ExternalLink, KeyRound, Loader2, RefreshCw
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
+import { isHttpUrl } from "@/lib/utils/httpUrl";
 import { IconWrap, InfoBox, StepDots, UiVariant } from "./authorizerUi";
 
 interface OAuth2AuthorizerProps {
@@ -48,6 +49,11 @@ interface OAuth2AuthorizerProps {
 	// fresh flow here and swaps in the new authorizeUrl / flowId / expiresAt
 	// through its own state. Without it Retry only resets local state.
 	onRetry?: () => Promise<void>;
+	// Offered on the failure step when signing in on the client's stored OAuth
+	// client may be what failed: a provider that no longer recognises it
+	// rejects every sign-in on it, which only a new registration recovers. The
+	// dialog closes and the caller takes it from there.
+	onRegisterNewClient?: () => void;
 }
 
 type Status = "confirm" | "polling" | "blocked" | "success" | "failed";
@@ -77,6 +83,7 @@ export const OAuth2Authorizer: React.FC<OAuth2AuthorizerProps> = ({
 	initialPopup,
 	isReauthorize,
 	onRetry,
+	onRegisterNewClient,
 }) => {
 	const { t } = useTranslation("mcp");
 	const { t: tc } = useTranslation("common");
@@ -208,6 +215,16 @@ export const OAuth2Authorizer: React.FC<OAuth2AuthorizerProps> = ({
 		cancelledRef.current = false;
 		if (popupRef.current && !popupRef.current.closed) popupRef.current.close();
 
+		// The authorize URL is opened in a browser window, so it has to be a web
+		// address. Anything else is a bad provider configuration, not a sign-in page.
+		if (!isHttpUrl(authorizeUrl)) {
+			if (initialPopup && !initialPopup.closed) initialPopup.close();
+			popupRef.current = null;
+			setErrorMessage(null);
+			setStatus("failed");
+			return;
+		}
+
 		const width = 600;
 		const height = 700;
 		const left = window.screen.width / 2 - width / 2;
@@ -289,6 +306,14 @@ export const OAuth2Authorizer: React.FC<OAuth2AuthorizerProps> = ({
 		isCompletingRef.current = false;
 		if (popupRef.current && !popupRef.current.closed) popupRef.current.close();
 		onClose();
+	};
+
+	const handleRegisterNewClient = () => {
+		cancelledRef.current = true;
+		stopPolling();
+		isCompletingRef.current = false;
+		if (popupRef.current && !popupRef.current.closed) popupRef.current.close();
+		onRegisterNewClient?.();
 	};
 
 	// A client with per-caller discovery has no admin credential to renew:
@@ -391,11 +416,21 @@ export const OAuth2Authorizer: React.FC<OAuth2AuthorizerProps> = ({
 								<p>{t("registry.authorizer.oauth.pollingBody")}</p>
 								<p className="text-muted-foreground/80 text-xs">{t("registry.authorizer.oauth.keepPopupOpen")}</p>
 							</InfoBox>
-							<div className="flex items-center justify-between">
+							<div className="flex items-center justify-between gap-2">
 								<StepDots active={2} total={3} />
-								<Button size="sm" variant="outline" onClick={handleCancel} data-testid="oauth-polling-cancel-btn">
-									{tc("cancel")}
-								</Button>
+								{/* A provider that no longer recognises the client rejects the sign-in on its own
+								    page and never redirects back, so the flow stays pending: the new client is
+								    offered while waiting, not only once the flow fails. */}
+								<div className="flex flex-wrap justify-end gap-2">
+									<Button size="sm" variant="outline" onClick={handleCancel} data-testid="oauth-polling-cancel-btn">
+										{tc("cancel")}
+									</Button>
+									{onRegisterNewClient && (
+										<Button size="sm" variant="outline" onClick={handleRegisterNewClient} data-testid="oauth-polling-reregister-btn">
+											{t("registry.actions.reauthorizeNewClient")}
+										</Button>
+									)}
+								</div>
 							</div>
 						</>
 					)}
@@ -434,10 +469,21 @@ export const OAuth2Authorizer: React.FC<OAuth2AuthorizerProps> = ({
 								<p className="font-medium">{t("registry.authorizer.oauth.didNotComplete")}</p>
 								<p className="text-xs opacity-80">{errorMessage ?? t("registry.authorizer.oauth.checkProvider")}</p>
 							</InfoBox>
-							<div className="flex justify-end gap-2">
+							<div className="flex flex-wrap justify-end gap-2">
 								<Button size="sm" variant="outline" onClick={handleCancel} data-testid="oauth-failed-close-btn">
 									{tc("close")}
 								</Button>
+								{onRegisterNewClient && (
+									<Button
+										size="sm"
+										variant="outline"
+										onClick={handleRegisterNewClient}
+										disabled={isRetrying}
+										data-testid="oauth-failed-reregister-btn"
+									>
+										{t("registry.actions.reauthorizeNewClient")}
+									</Button>
+								)}
 								<Button size="sm" onClick={() => void handleRetry()} disabled={isRetrying} data-testid="oauth-failed-retry-btn">
 									{isRetrying ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
 									{t("common.retry")}

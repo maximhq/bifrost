@@ -531,6 +531,9 @@ func TestGeminiBatchCreateEmbeddingsInlineRequests(t *testing.T) {
 		Requests: []schemas.BatchRequestItem{
 			{CustomID: "p0", Body: map[string]interface{}{"input": "red shoes", "dimensions": float64(768)}},
 			{CustomID: "p1", Body: map[string]interface{}{"input": []interface{}{"blue hat"}}},
+			{CustomID: "p2", Body: map[string]interface{}{"model": "gemini-embedding-2", "content": map[string]interface{}{"parts": []interface{}{map[string]interface{}{"text": "green hat"}}}}},
+			{CustomID: "p3", Body: map[string]interface{}{"model": "gemini/gemini-embedding-2", "content": map[string]interface{}{"parts": []interface{}{map[string]interface{}{"text": "yellow hat"}}}}},
+			{CustomID: "p4", Body: map[string]interface{}{"model": "models/gemini-embedding-2", "content": map[string]interface{}{"parts": []interface{}{map[string]interface{}{"text": "white hat"}}}}},
 		},
 		DisplayName: schemas.Ptr("titles"),
 	})
@@ -555,9 +558,10 @@ func TestGeminiBatchCreateEmbeddingsInlineRequests(t *testing.T) {
 	require.NoError(t, sonic.Unmarshal(*gotBody, &sent))
 	assert.Equal(t, "titles", sent.Batch.DisplayName)
 	items := sent.Batch.InputConfig.Requests.Requests
-	require.Len(t, items, 2)
-	assert.Equal(t, "models/gemini-embedding-2", items[0].Request.Model)
-	assert.Equal(t, "models/gemini-embedding-2", items[1].Request.Model)
+	require.Len(t, items, 5)
+	for _, item := range items {
+		assert.Equal(t, "models/gemini-embedding-2", item.Request.Model)
+	}
 	assert.Equal(t, "p0", items[0].Metadata.Key)
 	assert.Equal(t, "red shoes", items[0].Request.Content.Parts[0].Text)
 	require.NotNil(t, items[0].Request.OutputDimensionality)

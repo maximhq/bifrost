@@ -6,7 +6,7 @@ import i18n, { getLocale } from "@/lib/i18n";
 import { mcpMaxProtocolVersionLabel } from "@/lib/constants/mcp";
 import type { MCPClientAccessGrantLabels } from "@/lib/registries/mcpClientAccessGrants";
 import type { CoreConfig } from "@/lib/types/config";
-import type { MCPClient, MCPClientConfig, MCPClientTool } from "@/lib/types/mcp";
+import type { MCPClient, MCPClientConfig, MCPClientTool, MCPLastUserCredentialInUse } from "@/lib/types/mcp";
 import type { MCPSessionKind, MCPSessionRow, MCPSessionStatus } from "@/lib/types/mcpSessions";
 import {
 	failureStageLabel,
@@ -16,7 +16,13 @@ import {
 	stateReasonTitle,
 } from "@/lib/utils/mcpConnectionFailure";
 import { withBasePath } from "@/lib/utils/basePath";
-import { perUserDiscoveryOn, supportsPerUserDiscovery } from "@/lib/utils/mcpPerUserDiscovery";
+import {
+	lastUserCredentialOn,
+	lastUserCredentialUser,
+	perUserDiscoveryOn,
+	supportsLastUserCredential,
+	supportsPerUserDiscovery,
+} from "@/lib/utils/mcpPerUserDiscovery";
 import { authTypeLabel, connectionTypeLabel } from "./mcpClientsTable.utils";
 
 /** One label/value row of the view sheet; key is stable and names the row's test id. */
@@ -35,21 +41,27 @@ export interface MCPClientGlobalSettings {
 	maxProtocolVersion: string;
 	toolExecutionTimeoutSeconds: number;
 	maxInstructionsLength: number;
+	lastUserCredential: boolean;
 }
 
 /** mcpGlobalSettings reads the global settings from the core config, each falling back to the server's own default. */
 export function mcpGlobalSettings(
 	clientConfig?: Pick<
 		CoreConfig,
-		"mcp_tool_sync_interval" | "mcp_max_protocol_version" | "mcp_tool_execution_timeout" | "mcp_max_instructions_per_client"
+		| "mcp_tool_sync_interval"
+		| "mcp_max_protocol_version"
+		| "mcp_tool_execution_timeout"
+		| "mcp_max_instructions_per_client"
+		| "mcp_last_user_credential"
 	>,
 ): MCPClientGlobalSettings {
 	return {
 		// Zero tells the server to use its built-in interval.
 		toolSyncIntervalMinutes: clientConfig?.mcp_tool_sync_interval || 10,
 		maxProtocolVersion: clientConfig?.mcp_max_protocol_version || "auto",
-		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 30,
+		toolExecutionTimeoutSeconds: clientConfig?.mcp_tool_execution_timeout ?? 180,
 		maxInstructionsLength: clientConfig?.mcp_max_instructions_per_client || 4096,
+		lastUserCredential: clientConfig?.mcp_last_user_credential === true,
 	};
 }
 
@@ -65,11 +77,19 @@ export function stateDescription(mcpClient: MCPClient, isPerUserAuth: boolean): 
 	}
 	switch (mcpClient.state) {
 		case "pending_verification":
-			return mcpClient.config.auth_type === "token_exchange"
-				? i18n.t("registry.sheet.statePendingTokenExchange", { ns: "mcp" })
-				: mcpClient.config.auth_type === "per_user_oauth"
-					? i18n.t("registry.sheet.statePendingPerUserOauth", { ns: "mcp" })
-					: i18n.t("registry.sheet.statePendingOauth", { ns: "mcp" });
+			// Only a shared OAuth server is pending solely because config.json
+			// declared it; a per-user one is also pending after per_user_discovery
+			// is turned off, so its wording names only how it is verified.
+			switch (mcpClient.config.auth_type) {
+				case "token_exchange":
+					return i18n.t("registry.sheet.statePendingTokenExchange", { ns: "mcp" });
+				case "per_user_oauth":
+					return i18n.t("registry.sheet.statePendingPerUserOauth", { ns: "mcp" });
+				case "per_user_headers":
+					return i18n.t("registry.sheet.statePendingPerUserHeaders", { ns: "mcp" });
+				default:
+					return i18n.t("registry.sheet.statePendingOauth", { ns: "mcp" });
+			}
 		case "needs_reauth": {
 			// Each auth type names the repair action the actions menu actually
 			// offers for it, matching the credential block below.
@@ -210,7 +230,11 @@ const notSet = () => i18n.t("registry.view.notSet", { ns: "mcp" });
  * where the edit sheet shows the field for this server, and an override left
  * unset shows the global value it falls back to, marked as the global default.
  */
-export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSettings): MCPClientDetailRow[] {
+export function settingsRows(
+	config: MCPClientConfig,
+	globals: MCPClientGlobalSettings,
+	lastUserCredentialInUse?: MCPLastUserCredentialInUse,
+): MCPClientDetailRow[] {
 	const perUserDiscovery = perUserDiscoveryOn(config);
 	const withDefault = (key: string, label: string, own: string | undefined, fallback: string): MCPClientDetailRow =>
 		own ? { key, label, value: own } : { key, label, value: fallback, note: i18n.t("registry.view.globalDefault", { ns: "mcp" }) };
@@ -223,6 +247,7 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 
 	// Unset reads as on, as the edit form defaults it.
 	const rows: MCPClientDetailRow[] = [
+		{ key: "description", label: i18n.t("registry.sheet.descriptionLabel", { ns: "mcp" }), value: config.description || notSet() },
 		{ key: "ping", label: i18n.t("registry.view.pingHealthCheck", { ns: "mcp" }), value: onOff(config.is_ping_available !== false) },
 	];
 	if (config.connection_type === "http" && !PER_USER_AUTH_TYPES.has(config.auth_type ?? "")) {
@@ -241,6 +266,17 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 				? i18n.t("registry.view.perUserDiscoveryOnHint", { ns: "mcp" })
 				: i18n.t("registry.view.perUserDiscoveryOffHint", { ns: "mcp" }),
 		});
+	}
+	// Not shown with per-caller discovery on, where it has no effect.
+	if (supportsLastUserCredential(config.auth_type) && !perUserDiscovery) {
+		const inherits = (config.last_user_credential ?? "inherit") === "inherit";
+		rows.push({
+			key: "last_user_credential",
+			label: i18n.t("registry.form.lastUserCredential", { ns: "mcp" }),
+			value: onOff(lastUserCredentialOn(config, globals.lastUserCredential)),
+			...(inherits ? { note: i18n.t("registry.view.globalDefault", { ns: "mcp" }) } : {}),
+		});
+		if (lastUserCredentialInUse) rows.push(lastUserCredentialInUseRow(lastUserCredentialInUse));
 	}
 	rows.push(
 		perUserDiscovery
@@ -284,10 +320,24 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 	return rows;
 }
 
+/** lastUserCredentialInUseRow says whose sign-in is refreshing the tool list, and when they signed in. */
+function lastUserCredentialInUseRow(inUse: MCPLastUserCredentialInUse): MCPClientDetailRow {
+	const used = formatDurationSince(inUse.used_at);
+	return {
+		key: "last_user_credential_in_use",
+		label: i18n.t("registry.view.lastUserCredentialInUse", { ns: "mcp" }),
+		value: lastUserCredentialUser(inUse),
+		hint: inUse.signed_in_at
+			? i18n.t("registry.view.lastUserCredentialInUseSignedIn", { ns: "mcp", signedIn: formatDurationSince(inUse.signed_in_at), used })
+			: i18n.t("registry.view.lastUserCredentialInUseUsed", { ns: "mcp", used }),
+	};
+}
+
 /**
  * authRows are the Authentication rows of the view sheet. Header values and
  * credentials are never shown: headers by name, a CA certificate as set or
- * not, and anything the API redacts stays out entirely.
+ * not, and anything the API redacts stays out entirely. The TLS settings come
+ * last (see tlsRows).
  */
 export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClientDetailRow[] {
 	const extraHeadersLabel = i18n.t("registry.view.allowedExtraHeaders", { ns: "mcp" });
@@ -356,29 +406,89 @@ export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClient
 			});
 		}
 	}
+	if (config.auth_type === "aws_sigv4") {
+		const aws = config.aws_sigv4;
+		// A reference is shown as its name; its resolved value is masked on read.
+		const shown = (v?: { value?: string; ref?: string }) => v?.ref?.trim() || v?.value?.trim() || "";
+		rows.push(
+			{ key: "aws_sigv4_region", label: i18n.t("registry.awsSigV4.region", { ns: "mcp" }), value: shown(aws?.region) || notSet() },
+			{ key: "aws_sigv4_service", label: i18n.t("registry.awsSigV4.service", { ns: "mcp" }), value: aws?.service || "bedrock-agentcore" },
+			{
+				key: "aws_sigv4_role",
+				label: i18n.t("registry.awsSigV4.assumedRole", { ns: "mcp" }),
+				value: shown(aws?.role_arn) || i18n.t("registry.awsSigV4.noRole", { ns: "mcp" }),
+			},
+		);
+	}
+	if (config.auth_type === "client_credentials") {
+		const cc = config.client_credentials;
+		const usesKey = !!(cc?.private_key?.value || cc?.private_key?.ref);
+		rows.push(
+			{ key: "client_credentials_token_url", label: i18n.t("registry.sheet.tokenUrl", { ns: "mcp" }), value: cc?.token_url || notSet() },
+			{
+				key: "client_credentials_authentication",
+				label: i18n.t("registry.clientCredentials.authenticateWith", { ns: "mcp" }),
+				value: usesKey
+					? `${i18n.t("registry.tokenExchange.resourceAuthPrivateKey", { ns: "mcp" })} · ${cc?.signing_algorithm || "RS256"}`
+					: cc?.auth_method || i18n.t("registry.tokenExchange.authMethodAutomatic", { ns: "mcp" }),
+			},
+			listRow("client_credentials_scopes", i18n.t("sessions.scopes", { ns: "mcp" }), cc?.scopes),
+			{
+				key: "client_credentials_resource",
+				label: i18n.t("registry.form.resource", { ns: "mcp" }),
+				value:
+					cc?.resource === ""
+						? i18n.t("registry.clientCredentials.resourceOmitted", { ns: "mcp" })
+						: cc?.resource || i18n.t("registry.clientCredentials.resourceDefault", { ns: "mcp" }),
+			},
+		);
+		if (cc?.audience) {
+			rows.push({ key: "client_credentials_audience", label: i18n.t("registry.form.audience", { ns: "mcp" }), value: cc.audience });
+		}
+	}
 	if (config.connection_type === "openapi") {
 		const schemes = Object.keys(config.openapi_config?.security_credentials ?? {});
 		if (schemes.length > 0) {
 			rows.push({ key: "openapi_credentials", label: i18n.t("registry.view.apiCredentials", { ns: "mcp" }), chips: schemes });
 		}
 	}
-	if (config.connection_type === "http" || config.connection_type === "sse") {
-		const ca = config.tls_config?.ca_cert_pem;
-		rows.push(
+	rows.push(...tlsRows(config));
+	return rows;
+}
+
+/**
+ * tlsRows are an http or sse server's TLS settings, a CA certificate as set
+ * or not. A plain http:// URL involves no TLS, so it reads as not used; a URL
+ * behind an env or vault reference could be either and reads as configured.
+ */
+function tlsRows(config: MCPClientConfig): MCPClientDetailRow[] {
+	if (config.connection_type !== "http" && config.connection_type !== "sse") return [];
+	const url = config.connection_string?.type === "env" || config.connection_string?.type === "vault" ? "" : config.connection_string?.value;
+	const label = i18n.t("registry.view.tlsVerification", { ns: "mcp" });
+	if (url?.trim().toLowerCase().startsWith("http://")) {
+		return [
 			{
 				key: "tls_verification",
-				label: i18n.t("registry.view.tlsVerification", { ns: "mcp" }),
-				value: config.tls_config?.insecure_skip_verify ? i18n.t("registry.view.skipped", { ns: "mcp" }) : onOff(true),
+				label,
+				value: i18n.t("registry.view.notUsed", { ns: "mcp" }),
+				hint: i18n.t("registry.view.tlsPlainHttpHint", { ns: "mcp" }),
 			},
-			{
-				key: "tls_ca",
-				label: i18n.t("registry.view.customCaCertificate", { ns: "mcp" }),
-				value:
-					ca?.value?.trim() || ca?.ref?.trim() ? i18n.t("registry.view.set", { ns: "mcp" }) : i18n.t("registry.view.none", { ns: "mcp" }),
-			},
-		);
+		];
 	}
-	return rows;
+	const ca = config.tls_config?.ca_cert_pem;
+	return [
+		{
+			key: "tls_verification",
+			label,
+			value: config.tls_config?.insecure_skip_verify ? i18n.t("registry.view.skipped", { ns: "mcp" }) : onOff(true),
+		},
+		{
+			key: "tls_ca",
+			label: i18n.t("registry.view.customCaCertificate", { ns: "mcp" }),
+			value:
+				ca?.value?.trim() || ca?.ref?.trim() ? i18n.t("registry.view.set", { ns: "mcp" }) : i18n.t("registry.view.none", { ns: "mcp" }),
+		},
+	];
 }
 
 export type MCPClientBadgeVariant = "default" | "secondary" | "outline" | "success" | "destructive";
@@ -395,6 +505,16 @@ export function heroChips(config: MCPClientConfig, scopeLabel: string): { label:
 	];
 	if (perUserDiscoveryOn(config)) chips.push({ label: i18n.t("registry.form.perUserDiscovery", { ns: "mcp" }), variant: "default" });
 	if (config.is_code_mode_client) chips.push({ label: i18n.t("registry.view.codeMode", { ns: "mcp" }), variant: "secondary" });
+	if (config.server_type_on_slug === "enabled")
+		chips.push({
+			label: i18n.t("registry.view.serverTypeOnSlugEnabled", { ns: "mcp", slug: config.endpoint_slug ?? "" }),
+			variant: "secondary",
+		});
+	if (config.server_type_on_slug === "disabled")
+		chips.push({
+			label: i18n.t("registry.view.serverTypeOnSlugDisabled", { ns: "mcp", slug: config.endpoint_slug ?? "" }),
+			variant: "secondary",
+		});
 	return chips;
 }
 
@@ -606,6 +726,8 @@ export interface MCPClientAlert {
 	variant: "default" | "destructive" | "warning" | "info";
 	title: string;
 	lines: string[];
+	detail?: string; // The raw failure, shown on request
+	timing?: string; // When it last failed, and for how long
 	action?: { kind: MCPClientAlertActionKind; label: string };
 }
 
@@ -642,7 +764,10 @@ export function alertFor(client: MCPClient, canReconnect: boolean): MCPClientAle
 	const failure = client.last_failure;
 	const reconnect: MCPClientAlert["action"] =
 		canReconnect && !client.config.disabled ? { kind: "reconnect", label: i18n.t("registry.actions.reconnect", { ns: "mcp" }) } : undefined;
-	const failureLines = failure ? [failureLine(failure), formatFailureTiming(failure, client.state)] : [];
+	// What failed is there to open, not in the way: the title already says what is wrong.
+	const failureFields: Pick<MCPClientAlert, "detail" | "timing"> = failure
+		? { detail: failureLine(failure), timing: formatFailureTiming(failure, client.state) }
+		: {};
 	switch (client.state) {
 		case "pending_verification":
 			return {
@@ -659,15 +784,16 @@ export function alertFor(client: MCPClient, canReconnect: boolean): MCPClientAle
 					PER_USER_AUTH_TYPES.has(client.config.auth_type ?? "")
 						? i18n.t("registry.view.adminCredentialNeedsRepair", { ns: "mcp" })
 						: i18n.t("registry.view.credentialsNeedReauth", { ns: "mcp" }),
-					...failureLines,
 				],
+				...failureFields,
 				action: repairAction(client.config),
 			};
 		case "unstable":
 			return {
 				variant: "warning",
 				title: stateReasonTitle("unstable", !!client.node_states),
-				lines: [...failureLines, i18n.t("registry.view.unstableNote", { ns: "mcp" })],
+				lines: [],
+				...failureFields,
 				action: reconnect,
 			};
 		case "degraded": {
@@ -694,7 +820,7 @@ export function alertFor(client: MCPClient, canReconnect: boolean): MCPClientAle
 			};
 		}
 		case "error":
-			return { variant: "destructive", title: stateReasonTitle("error", false), lines: failureLines, action: reconnect };
+			return { variant: "destructive", title: stateReasonTitle("error", false), lines: [], ...failureFields, action: reconnect };
 		case "disabled":
 			return {
 				variant: "default",

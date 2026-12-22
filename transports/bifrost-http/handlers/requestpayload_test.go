@@ -4,19 +4,27 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -126,6 +134,22 @@ func TestResponsesRequestParamsNonNilWithoutParamFields(t *testing.T) {
 	}
 }
 
+// /v1/responses must carry prewarm and background_options as typed params: left to
+// extra params they only reach the provider behind the passthrough header.
+func TestPrepareResponsesRequestKeepsPrewarmAndBackgroundOptions(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBodyString(`{"model":"openai/gpt-6.2-sol","input":"hi","background":true,` +
+		`"background_options":{"completion_window":"2h","continuation_id":"run-1"},` +
+		`"prompt_cache_options":{"prewarm":true,"comparison_response_id":"resp_1"}}`)
+	_, coreReq, err := prepareResponsesRequest(ctx, nil)
+	require.NoError(t, err)
+	raw, err := sonic.MarshalString(coreReq.Params)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"completion_window":"2h","continuation_id":"run-1"}`, gjson.Get(raw, "background_options").Raw)
+	assert.JSONEq(t, `{"prewarm":true,"comparison_response_id":"resp_1"}`, gjson.Get(raw, "prompt_cache_options").Raw)
+	assert.NotContains(t, coreReq.Params.ExtraParams, "background_options", "typed field must not also ride in extra params")
+}
+
 func TestPrepareResponsesRequestNullClearsParameters(t *testing.T) {
 	for _, tt := range []struct {
 		field string
@@ -140,6 +164,7 @@ func TestPrepareResponsesRequestNullClearsParameters(t *testing.T) {
 		{field: "tool_choice", value: `"auto"`},
 		{field: "reasoning", value: `{"effort":"low"}`},
 		{field: "store", value: `true`},
+		{field: "access_programs", value: `{"cyber":"standard"}`},
 	} {
 		for _, key := range []string{tt.field, strings.ToUpper(tt.field)} {
 			t.Run(key, func(t *testing.T) {
@@ -806,15 +831,131 @@ func TestPrepareDecisionRequestMultipart(t *testing.T) {
 	require.NoError(t, err, "a file part takes precedence over data")
 
 	for name, ctx := range map[string]*fasthttp.RequestCtx{
-		"needs a multipart request":            jsonDecisionCtx(named),
-		"which the request does not carry":     decisionMultipart(t, named, "other", "x"),
-		"is not named by any input_image part": decisionMultipart(t, request(`{"type":"input_image","id":"r-a","data":"QUJD"}`), "photo", "x"),
-		"both name part":                       decisionMultipart(t, request(`{"type":"input_image","id":"r-a","name":"photo"},{"type":"input_image","id":"r-b","name":"photo"}`), "photo", "x"),
-		`requires a "request" part`:            decisionMultipartWithoutRequest(t),
+		"needs a multipart request":                          jsonDecisionCtx(named),
+		"which the request does not carry":                   decisionMultipart(t, named, "other", "x"),
+		"is not named by any input_image or input_file part": decisionMultipart(t, request(`{"type":"input_image","id":"r-a","data":"QUJD"}`), "photo", "x"),
+		"both name part":                                     decisionMultipart(t, request(`{"type":"input_image","id":"r-a","name":"photo"},{"type":"input_image","id":"r-b","name":"photo"}`), "photo", "x"),
+		`requires a "request" part`:                          decisionMultipartWithoutRequest(t),
 	} {
 		_, _, err := prepareDecisionRequest(ctx, nil)
 		assert.ErrorContains(t, err, name)
 	}
+}
+
+// TestPrepareDecisionRequestMultipartFile pins an input_file sent as a multipart
+// file part: it takes the raw bytes of the file part its name points at, as an
+// image sent by reference does, so a large video never travels as base64. A name
+// in a JSON request, a name with no file part, and a name next to data or a url,
+// which would send the bytes two ways, are each a 400.
+func TestPrepareDecisionRequestMultipartFile(t *testing.T) {
+	request := func(part string) string {
+		return `{"model":"gemini/gemini-decision-1","input":[{"role":"user","content":[{"type":"input_text","text":"Unboxing clip."},` + part + `]}],"questions":[{"type":"predicate","name":"q","instructions":"Is the box damaged?"}]}`
+	}
+	named := request(`{"type":"input_file","name":"clip","mime_type":"video/mp4"}`)
+
+	req, _, err := prepareDecisionRequest(decisionMultipart(t, named, "clip", "MP4-BYTES"), nil)
+	require.NoError(t, err)
+	file := req.Input.Messages[0].Content.Parts[1]
+	assert.Equal(t, "MP4-BYTES", string(file.Data.File))
+	assert.Equal(t, "video/mp4", *file.MimeType)
+	assert.NoError(t, file.ValidateFile())
+	assert.Equal(t, schemas.Gemini, req.Provider)
+
+	for name, ctx := range map[string]*fasthttp.RequestCtx{
+		"needs a multipart request":        jsonDecisionCtx(named),
+		"which the request does not carry": decisionMultipart(t, named, "other", "x"),
+		"send its bytes one way":           decisionMultipart(t, request(`{"type":"input_file","name":"clip","url":"https://example.com/a.mp4","mime_type":"video/mp4"}`), "clip", "x"),
+	} {
+		_, _, err := prepareDecisionRequest(ctx, nil)
+		assert.ErrorContains(t, err, name)
+	}
+}
+
+// TestUnifiedGeminiDecisionMedia exercises the registered route through the provider HTTP client.
+func TestUnifiedGeminiDecisionMedia(t *testing.T) {
+	captured := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1beta/decisions", r.URL.Path)
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		select {
+		case captured <- string(raw):
+		default:
+			t.Error("unexpected extra provider request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if gjson.GetBytes(raw, "input").String() == "blocked" {
+			io.WriteString(w, `{"answers":{},"prompt_feedback":{"block_reason":"safety","block_reason_message":"Input blocked."}}`)
+			return
+		}
+		io.WriteString(w, `{"answers":{"q":{"type":"noul","noul":0.9,"confidence":0.9}}}`)
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: geminiLiveAccount{baseURL: upstream.URL + "/v1beta"}, Logger: bifrost.NewNoOpLogger(),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	inference, err := NewInferenceHandler(nil, client, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}))
+	require.NoError(t, err)
+	inference.RegisterRoutes(r)
+	send := func(t *testing.T, ctx *fasthttp.RequestCtx) string {
+		t.Helper()
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.SetRequestURI("/v1/decisions")
+		r.Handler(ctx)
+		require.Len(t, captured, 1, "%s", ctx.Response.Body())
+		req := <-captured
+		assert.Equal(t, "gemini-decision-2", gjson.Get(req, "model").String())
+		return gjson.Get(req, "input").Raw
+	}
+	request := func(input string) string {
+		return `{"model":"gemini/gemini-decision-2","input":` + input + `,"questions":[{"type":"predicate","name":"q","instructions":"Is this an invoice?"}]}`
+	}
+	for _, tc := range []struct{ name, parts, want string }{
+		{"inline PDF", `{"type":"input_file","mime_type":"application/pdf","data":"JVBERg==","detail":"high","processing":{"page_options":{"start_page":2,"end_page":4,"content_layers":["page_text"]}}}`,
+			`[{"type":"document","mime_type":"application/pdf","data":"JVBERg==","resolution":"high","processing":{"type":"static","page_options":{"start_page":2,"end_page":4,"content_layers":["page_text"]}}}]`},
+		{"PDF URL", `{"type":"input_file","url":"https://example.org/invoice.pdf","mime_type":"application/pdf","processing":{"page_options":{"start_page":1}}}`,
+			`[{"type":"document","mime_type":"application/pdf","uri":"https://example.org/invoice.pdf","processing":{"type":"static","page_options":{"start_page":1}}}]`},
+		{"multipart PDF", `{"type":"input_file","name":"doc","mime_type":"application/pdf","processing":{"page_options":{"end_page":3,"content_layers":["page_image"]}}}`,
+			`[{"type":"document","mime_type":"application/pdf","data":"JVBERg==","processing":{"type":"static","page_options":{"end_page":3,"content_layers":["page_image"]}}}]`},
+		{"multipart video", `{"type":"input_file","name":"clip","mime_type":"video/mp4","video_name":"demo","processing":{"type":"static","start_offset":"1.5s","end_offset":"4s","fps":2,"content_layers":["frames"]}}`,
+			`[{"type":"video","name":"demo","mime_type":"video/mp4","data":"YWJj","processing":{"type":"static","start_offset":"1.5s","end_offset":"4s","fps":2,"content_layers":["frames"]}}]`},
+		{"L16 audio URL", `{"type":"input_file","url":"https://example.org/a.l16","mime_type":"audio/L16","channels":2,"sample_rate":16000,"processing":{"start_offset":"1s","end_offset":"2s"}}`,
+			`[{"type":"audio","uri":"https://example.org/a.l16","mime_type":"audio/L16","channels":2,"sample_rate":16000,"processing":{"type":"static","start_offset":"1s","end_offset":"2s"}}]`},
+		{"spreadsheet", `{"type":"input_file","url":"https://example.org/a.xls","mime_type":"application/vnd.ms-excel","processing":{"spreadsheet_options":{"sheet_index":1,"visible_cells":"A1:B3","content_layers":["data","formulas"]}}}`,
+			`[{"type":"document","uri":"https://example.org/a.xls","mime_type":"application/vnd.ms-excel","processing":{"type":"static","spreadsheet_options":{"sheet_index":1,"visible_cells":"A1:B3","content_layers":["data","formulas"]}}}]`},
+		{"citations", `{"type":"input_text","text":"See "},{"type":"input_text","text":"invoice","annotations":[{"type":"file_citation","file_id":"files/1","start_index":0,"end_index":7}]},{"type":"input_image","image_url":"https://example.org/asset","mime_type":"image/png","annotations":[{"type":"url_citation","url":"https://example.org"}]}`,
+			`[{"type":"text","text":"See "},{"type":"text","text":"invoice","annotations":[{"type":"file_citation","document_uri":"files/1","start_index":0,"end_index":7}]},{"type":"image","mime_type":"image/png","uri":"https://example.org/asset","annotations":[{"type":"url_citation","url":"https://example.org"}]}]`},
+		{"annotated output text", `{"type":"output_text","text":"invoice","annotations":[{"type":"url_citation","url":"https://example.org","start_index":0,"end_index":7}]}`,
+			`[{"type":"text","text":"invoice","annotations":[{"type":"url_citation","url":"https://example.org","start_index":0,"end_index":7}]}]`},
+		{"defaults", `{"type":"input_file","mime_type":"application/pdf","data":"JVBERg=="}`,
+			`[{"type":"document","mime_type":"application/pdf","data":"JVBERg=="}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := request(`[{"role":"user","content":[` + tc.parts + `]}]`)
+			ctx := jsonDecisionCtx(body)
+			ctx.Request.Header.SetContentType("application/json")
+			switch tc.name {
+			case "multipart PDF":
+				ctx = decisionMultipart(t, body, "doc", "%PDF")
+			case "multipart video":
+				ctx = decisionMultipart(t, body, "clip", "abc")
+			}
+			got := send(t, ctx)
+			require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), "%s", ctx.Response.Body())
+			assert.JSONEq(t, tc.want, got)
+			assert.Equal(t, 0.9, gjson.GetBytes(ctx.Response.Body(), "answers.0.probability").Float())
+		})
+	}
+	ctx := jsonDecisionCtx(request(`"blocked"`))
+	ctx.Request.Header.SetContentType("application/json")
+	send(t, ctx)
+	assert.Equal(t, http.StatusBadRequest, ctx.Response.StatusCode())
+	assert.Equal(t, "safety", gjson.GetBytes(ctx.Response.Body(), "error.code").String())
+	assert.Equal(t, "Input blocked.", gjson.GetBytes(ctx.Response.Body(), "error.message").String())
 }
 
 func jsonDecisionCtx(body string) *fasthttp.RequestCtx {
@@ -891,6 +1032,32 @@ func TestPrepareDecisionRequestPromptCache(t *testing.T) {
 	assert.Equal(t, &schemas.PromptCacheOptions{Mode: schemas.Ptr("explicit"), TTL: schemas.Ptr("30m")}, req.PromptCacheOptions)
 	assert.NotContains(t, req.ExtraParams, "prompt_cache_key")
 	assert.NotContains(t, req.ExtraParams, "prompt_cache_options")
+}
+
+// TestPrepareChatAndResponsesRequestPromptCacheOptions pins that /v1/chat/completions
+// and /v1/responses read prompt_cache_options only into the typed field. Left in
+// ExtraParams, passthrough re-sends it to every fallback provider, which Vertex and
+// Anthropic reject as an unknown field.
+func TestPrepareChatAndResponsesRequestPromptCacheOptions(t *testing.T) {
+	want := &schemas.PromptCacheOptions{Mode: new("implicit")}
+
+	t.Run("chat", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetBodyString(`{"model":"openai/gpt-5.6-luna","messages":[{"role":"user","content":"hi"}],"prompt_cache_options":{"mode":"implicit"}}`)
+		_, req, err := prepareChatCompletionRequest(ctx, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, req.Params.PromptCacheOptions)
+		assert.NotContains(t, req.Params.ExtraParams, "prompt_cache_options")
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetBodyString(`{"model":"openai/gpt-5.6-luna","input":"hi","prompt_cache_options":{"mode":"implicit"}}`)
+		_, req, err := prepareResponsesRequest(ctx, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, req.Params.PromptCacheOptions)
+		assert.NotContains(t, req.Params.ExtraParams, "prompt_cache_options")
+	})
 }
 
 // TestPrepareDecisionMapFormRequestNormalizes pins that a map-form body
@@ -1014,4 +1181,28 @@ func keysOf(m map[string]any) []string {
 		keys = append(keys, key)
 	}
 	return keys
+}
+
+// TestPrepareResponsesRequestTypesAccessPrograms pins OpenAI's Daybreak
+// access_programs selector as a typed Responses field. Left untyped it landed in
+// ExtraParams and only reached OpenAI under x-bf-passthrough-extra-params, so a
+// client asking for daybreak_blue (or opting down to standard) was silently
+// served the model's default program.
+func TestPrepareResponsesRequestTypesAccessPrograms(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBodyString(`{"model":"openai/gpt-6.1-terra","input":"hi","access_programs":{"cyber":"daybreak_blue"}}`)
+	_, req, err := prepareResponsesRequest(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := req.Params.ExtraParams["access_programs"]; ok {
+		t.Errorf("access_programs must be a typed field, not an extra param")
+	}
+	body, err := providerUtils.MarshalSorted(openai.ToOpenAIResponsesRequest(nil, req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"access_programs":{"cyber":"daybreak_blue"}`) {
+		t.Errorf("access_programs did not reach the OpenAI body without the passthrough header: %s", body)
+	}
 }

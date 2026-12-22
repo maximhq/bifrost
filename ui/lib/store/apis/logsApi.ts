@@ -10,6 +10,7 @@ import {
 	LogsHistogramResponse,
 	LogStats,
 	LogStatsResponse,
+	ModelGroupBy,
 	ModelHistogramResponse,
 	ModelRankingsResponse,
 	Pagination,
@@ -23,10 +24,11 @@ import {
 	ThroughputHistogramResponse,
 	TokenHistogramResponse,
 } from "@/lib/types/logs";
-import { getPeriodTimezone, withPeriodTimezone } from "@/lib/utils/timeRange";
+import { metadataFilterQueryValue, normalizeMetadataFilters } from "@/lib/utils/metadataFilters";
+import { chartTimezone } from "@/lib/utils/bucketTime";
+import { withPeriodTimezone } from "@/lib/utils/timeRange";
 import { baseApi } from "./baseApi";
 import { GetLogByIdArg, normalizeGetLogByIdArg } from "./logsApi.utils";
-import { RoutingRule } from "@/lib/types/routingRules";
 
 // Helper function to build filter params
 function buildFilterParams(filters: LogFilters): Record<string, string | number> {
@@ -59,6 +61,9 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.routing_rule_ids && filters.routing_rule_ids.length > 0) {
 		params.routing_rule_ids = filters.routing_rule_ids.join(",");
 	}
+	if (filters.model_router_ids && filters.model_router_ids.length > 0) {
+		params.model_router_ids = filters.model_router_ids.join(",");
+	}
 	if (filters.routing_engine_used && filters.routing_engine_used.length > 0) {
 		params.routing_engine_used = filters.routing_engine_used.join(",");
 	}
@@ -68,8 +73,17 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.tool_call_names && filters.tool_call_names.length > 0) {
 		params.tool_call_names = filters.tool_call_names.join(",");
 	}
-	if (filters.guardrail_outcomes && filters.guardrail_outcomes.length > 0) {
-		params.guardrail_outcomes = filters.guardrail_outcomes.join(",");
+	if (filters.guardrail_actions && filters.guardrail_actions.length > 0) {
+		params.guardrail_actions = filters.guardrail_actions.join(",");
+	}
+	if (filters.guardrail_rule_ids && filters.guardrail_rule_ids.length > 0) {
+		params.guardrail_rule_ids = filters.guardrail_rule_ids.join(",");
+	}
+	if (filters.guardrail_profile_ids && filters.guardrail_profile_ids.length > 0) {
+		params.guardrail_profile_ids = filters.guardrail_profile_ids.join(",");
+	}
+	if (filters.guardrail_phases && filters.guardrail_phases.length > 0) {
+		params.guardrail_phases = filters.guardrail_phases.join(",");
 	}
 	if (filters.complexity_tiers && filters.complexity_tiers.length > 0) {
 		params.complexity_tiers = filters.complexity_tiers.join(",");
@@ -88,12 +102,12 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	}
 	if (filters.period) {
 		params.period = filters.period;
-		const timezone = getPeriodTimezone(filters.period);
-		if (timezone) params.timezone = timezone;
 	} else {
 		if (filters.start_time) params.start_time = filters.start_time;
 		if (filters.end_time) params.end_time = filters.end_time;
 	}
+	// Calendar periods start, and histogram days split, at midnight in the zone the charts label.
+	params.timezone = filters.timezone || chartTimezone();
 	if (filters.min_latency !== undefined) params.min_latency = filters.min_latency;
 	if (filters.max_latency !== undefined) params.max_latency = filters.max_latency;
 	if (filters.min_cost !== undefined) params.min_cost = filters.min_cost;
@@ -101,6 +115,7 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.min_tokens !== undefined) params.min_tokens = filters.min_tokens;
 	if (filters.max_tokens !== undefined) params.max_tokens = filters.max_tokens;
 	if (filters.missing_cost_only) params.missing_cost_only = "true";
+	if (filters.safeguard_classifier_only) params.safeguard_classifier_only = "true";
 	if (filters.cache_hit_types && filters.cache_hit_types.length > 0) {
 		params.cache_hit_types = filters.cache_hit_types.join(",");
 	}
@@ -130,10 +145,9 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.user_agents && filters.user_agents.length > 0) {
 		params.user_agents = JSON.stringify(filters.user_agents);
 	}
-	if (filters.metadata_filters) {
-		for (const [key, value] of Object.entries(filters.metadata_filters)) {
-			params[`metadata_${key}`] = value;
-		}
+	// Normalized because links written before multiple selection hold one string per key.
+	for (const [key, values] of Object.entries(normalizeMetadataFilters(filters.metadata_filters) ?? {})) {
+		params[`metadata_${key}`] = metadataFilterQueryValue(values);
 	}
 
 	return params;
@@ -143,6 +157,10 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
  * Row-cap params shared by the ranking endpoints. `all` wins over `limit`: the
  * backend ignores a limit when all=true so exports are never truncated.
  */
+function buildModelGroupByParams(groupBy?: ModelGroupBy): Record<string, string> {
+	return groupBy === "model" ? { group_by: groupBy } : {};
+}
+
 function buildRankingLimitParams(limit?: number, all?: boolean): Record<string, string | number> {
 	if (all) return { all: "true" };
 	if (limit !== undefined) return { limit };
@@ -278,11 +296,12 @@ export const logsApi = baseApi.injectEndpoints({
 			ModelHistogramResponse,
 			{
 				filters: LogFilters;
+				groupBy?: ModelGroupBy;
 			}
 		>({
-			query: ({ filters }) => ({
+			query: ({ filters, groupBy }) => ({
 				url: "/logs/histogram/models",
-				params: buildFilterParams(filters),
+				params: { ...buildFilterParams(filters), ...buildModelGroupByParams(groupBy) },
 			}),
 			providesTags: ["Logs"],
 		}),
@@ -380,11 +399,12 @@ export const logsApi = baseApi.injectEndpoints({
 				filters: LogFilters;
 				limit?: number;
 				all?: boolean;
+				groupBy?: ModelGroupBy;
 			}
 		>({
-			query: ({ filters, limit, all }) => ({
+			query: ({ filters, limit, all, groupBy }) => ({
 				url: "/logs/rankings",
-				params: { ...buildFilterParams(filters), ...buildRankingLimitParams(limit, all) },
+				params: { ...buildFilterParams(filters), ...buildRankingLimitParams(limit, all), ...buildModelGroupByParams(groupBy) },
 			}),
 			providesTags: ["Logs"],
 		}),
@@ -421,7 +441,7 @@ export const logsApi = baseApi.injectEndpoints({
 				aliases?: string[];
 				selected_keys?: RedactedDBKey[];
 				virtual_keys?: VirtualKey[];
-				routing_rules?: RoutingRule[];
+				model_routers?: { id: string; name: string }[];
 				routing_engines?: string[];
 				stop_reasons?: string[];
 				tool_call_names?: string[];

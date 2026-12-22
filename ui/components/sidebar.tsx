@@ -16,25 +16,26 @@ import {
 	useSidebar,
 } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useIdleReady } from "@/hooks/useIdleReady";
 import { HIDDEN_UNTIL_NAV_COOKIE, REMIND_LATER_COOKIE, useOnboardingChecklist } from "@/hooks/useOnboardingChecklist";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useBranding } from "@/lib/hooks/useBranding";
-import { useGetCoreConfigQuery, useGetLatestReleaseQuery, useGetVersionQuery, useIsAuthEnabledQuery } from "@/lib/store";
+import { useGetCoreConfigQuery, useGetLatestReleaseQuery, useGetVersionQuery } from "@/lib/store/apis/configApi";
+import { useIsAuthEnabledQuery } from "@/lib/store/apis/sessionApi";
+import { withBasePath } from "@/lib/utils/basePath";
 import PoweredByBifrost from "@enterprise/components/branding/poweredByBifrost";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { ChevronRight } from "lucide-react";
 import { useTheme } from "next-themes";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCookies } from "react-cookie";
 import { Trans, useTranslation } from "react-i18next";
-import { modKeyLabel } from "./commandPalette/commandPalette.utils";
-import { useCommandPalette } from "./commandPalette/commandPaletteProvider";
-import { preserveTimeFilters } from "./navigation/navItem";
+import { hasTimeFilterSubItems, preserveTimeFilters, selectTimeFilterSearch } from "./navigation/navItem";
 import { getNavItemHref, type NavItem, useNavItems } from "./navigation/navItems";
 import { Badge } from "./ui/badge";
 import { PromoCardStack } from "./ui/promoCardStack";
-import { withBasePath } from "@/lib/utils/basePath";
+import { mergeExpandedItems } from "./ui/sidebar.utils";
 
 // Cookie name for dismissing production setup card
 const PRODUCTION_SETUP_DISMISSED_COOKIE = "bifrost_production_setup_dismissed";
@@ -50,7 +51,7 @@ const newBadgeClassName =
 
 const slug = (s: string) => s.toLowerCase().replace(/\s+/g, "-");
 
-const NavItemView = ({
+const NavItemView = memo(function NavItemView({
 	item,
 	isActive,
 	isExternal,
@@ -68,13 +69,13 @@ const NavItemView = ({
 	isExternal?: boolean;
 	isWebSocketConnected: boolean;
 	isExpanded?: boolean;
-	onToggle?: () => void;
+	onToggle?: (id: string) => void;
 	pathname: string;
 	search: string;
 	isSidebarCollapsed: boolean;
 	expandSidebar: () => void;
 	highlightedUrl?: string;
-}) => {
+}) {
 	const { t } = useTranslation("shell");
 	const [flyoutOpen, setFlyoutOpen] = useState(false);
 	const flyoutCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -118,10 +119,10 @@ const NavItemView = ({
 				expandSidebar();
 				// Small delay to allow sidebar to expand before toggling submenu
 				setTimeout(() => {
-					if (onToggle) onToggle();
+					if (onToggle) onToggle(item.id);
 				}, 100);
 			} else if (onToggle) {
-				onToggle();
+				onToggle(item.id);
 			}
 		}
 	};
@@ -360,7 +361,7 @@ const NavItemView = ({
 			)}
 		</SidebarMenuItem>
 	);
-};
+});
 
 // Helper function to compare semantic versions
 const compareVersions = (v1: string, v2: string): number => {
@@ -405,18 +406,18 @@ const compareVersions = (v1: string, v2: string): number => {
 export default function AppSidebar() {
 	const { t } = useTranslation("shell");
 	const pathname = useLocation({ select: (l) => l.pathname });
-	const search = useLocation({ select: (l) => l.searchStr ?? "" });
+	const timeFilterSearch = useLocation({ select: (l) => selectTimeFilterSearch(l.pathname, l.searchStr) });
 	const tsNavigate = useNavigate();
 	// Wrapper that accepts arbitrary string URLs (TanStack Router's `to` is
 	// strictly typed, but our sidebar items come from a runtime config).
 	const navigate = useCallback((url: string) => tsNavigate({ to: url as string }), [tsNavigate]);
 	const { state: sidebarState, isMobile, toggleSidebar } = useSidebar();
 	const [mounted, setMounted] = useState(false);
+	const idleReady = useIdleReady();
 	const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set());
 	const [searchQuery, setSearchQuery] = useState("");
 	const [focusedIndex, setFocusedIndex] = useState(-1);
 	const searchInputRef = useRef<HTMLInputElement>(null);
-	const { setOpen: setCommandPaletteOpen } = useCommandPalette();
 	const [cookies, setCookie, removeCookie] = useCookies([
 		PRODUCTION_SETUP_DISMISSED_COOKIE,
 		HIDDEN_UNTIL_NAV_COOKIE,
@@ -426,7 +427,7 @@ export default function AppSidebar() {
 	const isProductionSetupDismissed = !!cookies[PRODUCTION_SETUP_DISMISSED_COOKIE];
 	const isOnboardingCardDismissed = !!cookies[ONBOARDING_CARD_DISMISSED_COOKIE];
 	const { data: latestRelease } = useGetLatestReleaseQuery(undefined, {
-		skip: !mounted, // Only fetch after component is mounted
+		skip: IS_ENTERPRISE || !idleReady, // Defer public release check until idle (OSS only)
 	});
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	// OSS setup lock: true while dashboard auth is not configured, so management APIs
@@ -525,7 +526,7 @@ export default function AppSidebar() {
 			}
 		});
 		if (newExpandedItems.size > 0) {
-			setExpandedItems((prev) => new Set([...prev, ...newExpandedItems]));
+			setExpandedItems((prev) => mergeExpandedItems(prev, newExpandedItems));
 		}
 	}, [pathname, items]);
 
@@ -544,11 +545,7 @@ export default function AppSidebar() {
 			}
 		});
 		if (toExpand.size > 0) {
-			setExpandedItems((prev) => {
-				const hasAll = [...toExpand].every((t) => prev.has(t));
-				if (hasAll) return prev;
-				return new Set([...prev, ...toExpand]);
-			});
+			setExpandedItems((prev) => mergeExpandedItems(prev, toExpand));
 		}
 	}, [searchQuery, items]);
 
@@ -628,17 +625,17 @@ export default function AppSidebar() {
 		el?.scrollIntoView({ block: "nearest" });
 	}, [focusedIndex, navigableItems]);
 
-	const toggleItem = (title: string) => {
+	const toggleItem = useCallback((id: string) => {
 		setExpandedItems((prev) => {
 			const next = new Set(prev);
-			if (next.has(title)) {
-				next.delete(title);
+			if (next.has(id)) {
+				next.delete(id);
 			} else {
-				next.add(title);
+				next.add(id);
 			}
 			return next;
 		});
-	};
+	}, []);
 
 	const configExceptions = ["/workspace/config/logging", "/workspace/config/skills"];
 
@@ -894,20 +891,8 @@ export default function AppSidebar() {
 							setFocusedIndex(-1);
 						}}
 						onKeyDown={handleSearchKeyDown}
-						className="border-input text-foreground placeholder:text-shadow-muted-foreground focus:ring-ring h-8 w-full rounded-sm border bg-transparent pr-14 pl-8 text-sm outline-none focus:bg-transparent"
+						className="border-input text-foreground placeholder:text-shadow-muted-foreground focus:ring-ring h-8 w-full rounded-sm border bg-transparent pr-2 pl-8 text-sm outline-none focus:bg-transparent"
 					/>
-					{/* ⌘K belongs to the command palette now; the chip opens it so the shortcut stays discoverable. */}
-					<button
-						type="button"
-						data-testid="sidebar-command-palette-trigger"
-						aria-label={t("commandPalette.openHint")}
-						title={t("commandPalette.openHint")}
-						onClick={() => setCommandPaletteOpen(true)}
-						className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 flex -translate-y-1/2 cursor-pointer gap-0.5 text-[10px]"
-					>
-						<kbd className="border-border bg-muted rounded-sm px-1 font-mono shadow-sm">{modKeyLabel()}</kbd>
-						<kbd className="border-border bg-muted rounded-sm px-1 font-mono shadow-sm">K</kbd>
-					</button>
 				</div>
 			</div>
 			<SidebarContent className="overflow-hidden">
@@ -918,19 +903,20 @@ export default function AppSidebar() {
 								const isActive = isActiveRoute(item.url);
 
 								const highlightedUrl = focusedIndex >= 0 ? navigableItems[focusedIndex]?.url : undefined;
+								const itemNeedsWs = !item.subItems?.length && item.url === "/logs";
 								return (
 									<NavItemView
 										key={item.id}
 										item={item}
 										isActive={isActive}
 										isExternal={item.isExternal ?? false}
-										isWebSocketConnected={isWebSocketConnected}
+										isWebSocketConnected={itemNeedsWs ? isWebSocketConnected : false}
 										isExpanded={expandedItems.has(item.id)}
-										onToggle={() => toggleItem(item.id)}
+										onToggle={toggleItem}
 										pathname={pathname}
-										search={search}
+										search={hasTimeFilterSubItems(item) ? timeFilterSearch : ""}
 										isSidebarCollapsed={!isMobile && sidebarState === "collapsed"}
-										expandSidebar={() => toggleSidebar()}
+										expandSidebar={toggleSidebar}
 										highlightedUrl={highlightedUrl}
 									/>
 								);

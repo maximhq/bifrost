@@ -40,6 +40,12 @@ ModelProvider:
     - typesafe
     - minimax
     - byteplus
+    - machgen
+    - baseten
+    - kimchi
+    - soniox
+    - coreweave_forge
+    - alchemy
 
 Fallback:
   type: object
@@ -111,7 +117,7 @@ RoutingInfo:
       description: The primary attempt's model. Set only when a fallback ran.
     requested_provider:
       $ref: '#/ModelProvider'
-      description: Provider the caller asked for, before routing rules, load balancing or session affinity changed it. Omitted when the caller sent a bare model.
+      description: Provider the caller asked for, before model routers, load balancing or session affinity changed it. Omitted when the caller sent a bare model.
     requested_model:
       type: string
       description: Model the caller asked for, before anything changed it
@@ -207,6 +213,29 @@ BifrostErrorExtraFields:
             $ref: '#/ModelProvider'
           error:
             $ref: '#/BifrostError'
+    fallback_attempts:
+      type: array
+      description: >-
+        Set when the primary and every fallback failed and the primary's error
+        was returned: what became of each fallback, in chain order. A fallback
+        refused before reaching its provider (for example by a virtual key that
+        does not allow it) is only visible here.
+      items:
+        type: object
+        properties:
+          provider:
+            $ref: '#/ModelProvider'
+          model:
+            type: string
+          status_code:
+            type: integer
+          type:
+            type: string
+          message:
+            type: string
+          skipped:
+            type: boolean
+            description: The fallback was never attempted (no provider config, or the request type has no fallback support)
     mcp_auth_required:
       type: object
       description: Set when a per-user MCP tool needs the caller to complete an inline auth flow

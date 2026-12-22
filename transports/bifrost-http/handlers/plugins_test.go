@@ -6,15 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/maximhq/bifrost/plugins/otel"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/maximhq/bifrost/plugins/otel"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -50,22 +54,40 @@ func (s *capturePluginsStore) CreatePlugin(_ context.Context, plugin *configstor
 	return nil
 }
 
-// noopPluginsLoader satisfies the PluginsLoader interface without doing anything.
-type noopPluginsLoader struct{}
+// fixedNamesLoader is a loader whose server configures the named plugins itself, besides the
+// built-ins every server does.
+type fixedNamesLoader struct {
+	noopPluginManager
+	names []string
+}
 
-func (noopPluginsLoader) ReloadPlugin(_ context.Context, _ string, _ *string, _ any, _ *schemas.PluginPlacement, _ *int) error {
+// IsFixedBuiltinPlugin reports the loader's own names and every server's built-ins as fixed.
+func (l fixedNamesLoader) IsFixedBuiltinPlugin(name string) bool {
+	return slices.Contains(l.names, name) || lib.IsFixedBuiltinPlugin(name)
+}
+
+// noopPluginManager satisfies the PluginManager interface without doing anything.
+type noopPluginManager struct{}
+
+// ValidatePlugin accepts every config.
+func (noopPluginManager) ValidatePlugin(string, bool, map[string]any) error { return nil }
+func (noopPluginManager) ReloadPlugin(context.Context, string, ...livestore.RefreshOption) error {
 	return nil
 }
-func (noopPluginsLoader) RemovePlugin(_ context.Context, _ string) error { return nil }
-func (noopPluginsLoader) GetPluginStatus(_ context.Context) map[string]schemas.PluginStatus {
+func (noopPluginManager) RemovePlugin(_ context.Context, _ string) error { return nil }
+func (noopPluginManager) GetPluginStatus(_ context.Context) map[string]schemas.PluginStatus {
 	return nil
 }
-func (noopPluginsLoader) GetLoadedPluginNames() []string { return nil }
-func (noopPluginsLoader) NormalizePluginConfig(_ string, _ map[string]any) (map[string]any, error) {
+func (noopPluginManager) GetLoadedPluginNames() []string { return nil }
+func (noopPluginManager) NormalizePluginConfig(_ string, _ map[string]any) (map[string]any, error) {
 	return nil, nil
 }
 
-func (noopPluginsLoader) ExpandPluginConfigForAPI(_ string, _ map[string]any) (map[string]any, error) {
+// IsFixedBuiltinPlugin reports every server's built-ins as fixed.
+func (noopPluginManager) IsFixedBuiltinPlugin(name string) bool {
+	return lib.IsFixedBuiltinPlugin(name)
+}
+func (noopPluginManager) ExpandPluginConfigForAPI(_ string, _ map[string]any) (map[string]any, error) {
 	return nil, nil
 }
 
@@ -105,8 +127,8 @@ func TestCreatePlugin_RejectsCustomPathWhenAuthBypassed(t *testing.T) {
 
 	store := &capturePluginsStore{}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	path := "/tmp/evil.so"
@@ -134,8 +156,8 @@ func TestCreatePlugin_AllowsCustomPathWhenNotBypassed(t *testing.T) {
 
 	store := &capturePluginsStore{}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	path := "/opt/bifrost/plugins/trusted.so"
@@ -171,8 +193,8 @@ func TestUpdatePlugin_RejectsCustomPathWhenAuthBypassed(t *testing.T) {
 		},
 	}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	ctx := buildUpdateRequest(t, map[string]any{
@@ -271,7 +293,7 @@ func TestPluginConfigDialTargetsRequireGenuineAuth(t *testing.T) {
 			if tc.stored != nil {
 				store.existingPlugin = &configstoreTables.TablePlugin{Name: tc.plugin, Enabled: true, Config: tc.stored}
 			}
-			h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+			h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 			body := map[string]any{"enabled": true, "config": tc.config}
 			var ctx *fasthttp.RequestCtx
 			if tc.create {
@@ -504,8 +526,8 @@ func TestUpdatePlugin_ConfigMerge(t *testing.T) {
 	}
 
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	// The UI OTEL form sends only the base fields — no plugin_span_filter.
@@ -547,8 +569,8 @@ func TestUpdatePlugin_ConfigMerge_NewPlugin(t *testing.T) {
 
 	store := &capturePluginsStore{existingPlugin: nil}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	reqBody := map[string]any{
@@ -569,10 +591,10 @@ func TestUpdatePlugin_ConfigMerge_NewPlugin(t *testing.T) {
 	}
 }
 
-// namedPluginsLoader is a noopPluginsLoader that returns a fixed set of loaded
+// namedPluginsLoader is a noopPluginManager that returns a fixed set of loaded
 // plugin names, used to assert the getLoadedPlugins response contract.
 type namedPluginsLoader struct {
-	noopPluginsLoader
+	noopPluginManager
 	names []string
 }
 
@@ -583,8 +605,8 @@ func (l namedPluginsLoader) GetLoadedPluginNames() []string { return l.names }
 func TestGetLoadedPlugins(t *testing.T) {
 	want := []string{"logging", "telemetry", "enterprise-governance"}
 	h := &PluginsHandler{
-		pluginsLoader: namedPluginsLoader{names: want},
-		configStore:   nil,
+		manager:     namedPluginsLoader{names: want},
+		configStore: nil,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -615,7 +637,7 @@ func TestGetLoadedPlugins(t *testing.T) {
 // with the runtime status, not be masked as "disabled". Masking it is what hid the
 // enterprise loader ignoring the row: the API reported disabled while every pod ran it.
 func TestBuildPluginResponseSurfacesRowRuntimeDivergence(t *testing.T) {
-	h := &PluginsHandler{}
+	h := &PluginsHandler{manager: noopPluginManager{}}
 	row := &configstoreTables.TablePlugin{Name: "datadog", Enabled: false}
 
 	t.Run("disabled row with no runtime entry reads as disabled", func(t *testing.T) {
@@ -689,73 +711,78 @@ func TestRestoreRedactedValueStillRestoresObjectElements(t *testing.T) {
 	}
 }
 
-// rollbackPluginsStore records every row the handler writes to the plugin table, so a test can see
-// what an update wrote and what it restored afterwards. failCreate makes every CreatePlugin call
-// fail, which is how a restore fails.
-type rollbackPluginsStore struct {
+// recordingPluginsStore records every row the handler writes to the plugin table, so a test can see
+// what a save wrote and that nothing after it was undone.
+type recordingPluginsStore struct {
 	configstore.ConfigStore
-	existing   *configstoreTables.TablePlugin
-	updates    []configstoreTables.TablePlugin
-	created    []configstoreTables.TablePlugin
-	deleted    []string
-	failCreate bool
+	existing *configstoreTables.TablePlugin
+	updates  []configstoreTables.TablePlugin
+	created  []configstoreTables.TablePlugin
+	deleted  []string
 }
 
-func (s *rollbackPluginsStore) GetPlugin(_ context.Context, name string) (*configstoreTables.TablePlugin, error) {
+// GetPlugin returns the stored row when its name matches, and not found otherwise.
+func (s *recordingPluginsStore) GetPlugin(_ context.Context, name string) (*configstoreTables.TablePlugin, error) {
 	if s.existing != nil && s.existing.Name == name {
 		return s.existing, nil
 	}
 	return nil, configstore.ErrNotFound
 }
 
-func (s *rollbackPluginsStore) CreatePlugin(_ context.Context, plugin *configstoreTables.TablePlugin, _ ...*gorm.DB) error {
-	if s.failCreate {
-		return errors.New("database is unavailable")
-	}
+// CreatePlugin records the row and keeps it as the stored one.
+func (s *recordingPluginsStore) CreatePlugin(_ context.Context, plugin *configstoreTables.TablePlugin, _ ...*gorm.DB) error {
 	created := *plugin
 	s.created = append(s.created, created)
 	s.existing = &created
 	return nil
 }
 
-func (s *rollbackPluginsStore) ExecuteTransaction(_ context.Context, fn func(tx *gorm.DB) error) error {
-	return fn(nil)
-}
-
-func (s *rollbackPluginsStore) UpdatePlugin(_ context.Context, plugin *configstoreTables.TablePlugin, _ ...*gorm.DB) error {
+// UpdatePlugin records the row and keeps it as the stored one.
+func (s *recordingPluginsStore) UpdatePlugin(_ context.Context, plugin *configstoreTables.TablePlugin, _ ...*gorm.DB) error {
 	s.updates = append(s.updates, *plugin)
+	updated := *plugin
+	s.existing = &updated
 	return nil
 }
 
-func (s *rollbackPluginsStore) DeletePlugin(_ context.Context, name string, _ ...*gorm.DB) error {
+// DeletePlugin records the name it was asked to delete.
+func (s *recordingPluginsStore) DeletePlugin(_ context.Context, name string, _ ...*gorm.DB) error {
 	s.deleted = append(s.deleted, name)
 	return nil
 }
 
-// failingReloadLoader refuses to load any plugin with err, as a plugin whose Init fails does.
-type failingReloadLoader struct {
-	noopPluginsLoader
-	err error
+// reloadingPluginManager answers ReloadPlugin with err, as a server whose build of the plugin ended
+// that way would.
+type reloadingPluginManager struct {
+	noopPluginManager
+	err      error
+	reloaded []string
 }
 
-func (l failingReloadLoader) ReloadPlugin(_ context.Context, _ string, _ *string, _ any, _ *schemas.PluginPlacement, _ *int) error {
-	return l.err
+// ReloadPlugin records the name and answers err.
+func (m *reloadingPluginManager) ReloadPlugin(_ context.Context, name string, _ ...livestore.RefreshOption) error {
+	m.reloaded = append(m.reloaded, name)
+	return m.err
 }
 
-// errorRecordingLogger keeps every Error log line so a test can assert on what was reported.
-type errorRecordingLogger struct {
-	mockLogger
-	errors []string
-}
+// refusingPluginManager refuses every plugin config, as ValidatePlugin does a semantic_cache config
+// that fails its checks.
+type refusingPluginManager struct{ noopPluginManager }
 
-func (l *errorRecordingLogger) Error(format string, args ...any) {
-	l.errors = append(l.errors, fmt.Sprintf(format, args...))
+// ValidatePlugin refuses every config as an invalid plugin config.
+func (refusingPluginManager) ValidatePlugin(string, bool, map[string]any) error {
+	return fmt.Errorf("%w: semantic_cache plugin requires 'embedding_model' when 'provider' is set", lib.ErrInvalidPluginConfig)
 }
 
 // errNamespaceDimensionMismatch is what the semantic cache plugin's Init returns when its
 // namespace already holds vectors of another size.
 var errNamespaceDimensionMismatch = fmt.Errorf("failed to create namespace for semantic cache: %w",
 	fmt.Errorf("%w: namespace %q already exists with dimension 1536 but config requires 3072", vectorstore.ErrDimensionMismatch, "Cache"))
+
+// notLoaded is the error ReloadPlugin returns for a saved plugin this node could not load.
+func notLoaded(err error) error {
+	return &lib.NotAppliedError{Kind: livestore.KindPlugin, ID: "semantic_cache", Err: err}
+}
 
 func semanticCacheRow() *configstoreTables.TablePlugin {
 	return &configstoreTables.TablePlugin{
@@ -775,104 +802,112 @@ func semanticCacheUpdateRequest(t *testing.T) *fasthttp.RequestCtx {
 	return ctx
 }
 
-// A plugin update the plugin cannot load with must leave the saved row as it was, so the saved
-// config always describes the instance still running; and a configuration the store rejects is the
-// caller's mistake, answered with 400 rather than 500.
-func TestUpdatePlugin_LoadFailureRestoresPreviousRow(t *testing.T) {
+// requireErrorCode fails unless the answer's error carries code.
+func requireErrorCode(t *testing.T, ctx *fasthttp.RequestCtx, code string) {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code *string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &body); err != nil {
+		t.Fatalf("decode error response %s: %v", ctx.Response.Body(), err)
+	}
+	if body.Error.Code == nil || *body.Error.Code != code {
+		t.Fatalf("error code = %v, want %q: %s", body.Error.Code, code, ctx.Response.Body())
+	}
+}
+
+// A plugin update is saved and stays saved: a plugin this node cannot load with it, and a row memory
+// did not take, both answer 500 saved_not_applied, and neither undoes the write. An update for a
+// plugin with no row keeps the row it created.
+func TestUpdatePlugin_KeepsTheSavedRowWhateverTheReloadReturns(t *testing.T) {
 	cases := []struct {
-		name       string
-		loadErr    error
-		wantStatus int
+		name      string
+		existing  *configstoreTables.TablePlugin
+		reloadErr error
 	}{
-		{"store failure answers 500", errors.New("vector store unreachable"), fasthttp.StatusInternalServerError},
-		{"dimension mismatch answers 400", errNamespaceDimensionMismatch, fasthttp.StatusBadRequest},
-		{"refused config answers 400", fmt.Errorf("%w: semantic_cache plugin requires 'embedding_model' when 'provider' is set", lib.ErrInvalidPluginConfig), fasthttp.StatusBadRequest},
+		{"a plugin this node cannot load", semanticCacheRow(), notLoaded(errNamespaceDimensionMismatch)},
+		{"a missing plugin this node cannot load keeps its new row", nil, notLoaded(errNamespaceDimensionMismatch)},
+		{"a row memory did not take", semanticCacheRow(), &lib.SavedNotAppliedError{Err: errors.New("config store unreachable")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
-			previous := semanticCacheRow()
-			store := &rollbackPluginsStore{existing: previous}
-			h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: tc.loadErr}, configStore: store}
+			store := &recordingPluginsStore{existing: tc.existing}
+			manager := &reloadingPluginManager{err: tc.reloadErr}
+			h := &PluginsHandler{manager: manager, configStore: store}
 
 			ctx := semanticCacheUpdateRequest(t)
 			h.updatePlugin(ctx)
 
-			if got := ctx.Response.StatusCode(); got != tc.wantStatus {
-				t.Fatalf("status = %d, want %d: %s", got, tc.wantStatus, ctx.Response.Body())
+			if got := ctx.Response.StatusCode(); got != fasthttp.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500: %s", got, ctx.Response.Body())
 			}
-			var body struct {
-				Error struct {
-					Message string `json:"message"`
-				} `json:"error"`
+			requireErrorCode(t, ctx, SavedNotAppliedCode)
+			if len(store.updates) != 1 || fmt.Sprint(store.updates[0].Config.(map[string]any)["dimension"]) != "3072" {
+				t.Fatalf("expected one write of the requested dimension 3072, got %+v", store.updates)
 			}
-			if err := json.Unmarshal(ctx.Response.Body(), &body); err != nil {
-				t.Fatalf("decode error response %s: %v", ctx.Response.Body(), err)
+			if len(store.deleted) != 0 || len(store.created) > 1 {
+				t.Fatalf("the save was undone: deletes %v, creates %d", store.deleted, len(store.created))
 			}
-			if !strings.Contains(body.Error.Message, tc.loadErr.Error()) {
-				t.Errorf("error message %q does not carry the load error %q", body.Error.Message, tc.loadErr)
-			}
-			if len(store.updates) != 1 {
-				t.Fatalf("expected one write of the new row, got %d", len(store.updates))
-			}
-			if got := fmt.Sprint(store.updates[0].Config.(map[string]any)["dimension"]); got != "3072" {
-				t.Fatalf("first write dimension = %s, want the requested 3072", got)
-			}
-			if len(store.deleted) != 1 || len(store.created) != 1 {
-				t.Fatalf("expected the new row replaced by the previous one, got deletes %v and %d creates", store.deleted, len(store.created))
-			}
-			restored := store.created[0]
-			if restored.Enabled != previous.Enabled || fmt.Sprint(restored.Config.(map[string]any)["dimension"]) != "1536" {
-				t.Fatalf("restored row = enabled %v dimension %v, want the previous enabled %v dimension 1536",
-					restored.Enabled, restored.Config.(map[string]any)["dimension"], previous.Enabled)
+			if !slices.Equal(manager.reloaded, []string{"semantic_cache"}) {
+				t.Fatalf("reloaded %v, want the saved plugin once", manager.reloaded)
 			}
 		})
 	}
 }
 
-// A failed update must leave the row exactly as it was. Restoring through UpdatePlugin cannot: it
-// reads a nil placement or order as "keep the current value", so an update that added one would
-// survive its own failure and take effect on the next restart or reload.
-func TestUpdatePlugin_LoadFailureRestoresTheExactPreviousRow(t *testing.T) {
+// A plugin create whose plugin this node cannot load is saved and answered 500 saved_not_applied;
+// the row stays.
+func TestCreatePlugin_KeepsAPluginThisNodeCannotLoad(t *testing.T) {
 	SetLogger(&mockLogger{})
-	ctx := context.Background()
-	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
-		Enabled: true,
-		Type:    configstore.ConfigStoreTypeSQLite,
-		Config:  &configstore.SQLiteConfig{Path: t.TempDir() + "/config.db"},
-	}, &mockLogger{})
-	if err != nil {
-		t.Fatalf("failed to open config store: %v", err)
-	}
-	if err := store.CreatePlugin(ctx, semanticCacheRow()); err != nil {
-		t.Fatalf("failed to seed the plugin row: %v", err)
-	}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
+	store := &recordingPluginsStore{}
+	h := &PluginsHandler{manager: &reloadingPluginManager{err: notLoaded(errNamespaceDimensionMismatch)}, configStore: store}
 
-	req := initedUpdateRequest(t, "semantic_cache", map[string]any{
-		"enabled":   true,
-		"config":    map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-large", "dimension": 3072},
-		"placement": "pre_builtin",
-		"order":     5,
+	ctx := buildCreateRequest(t, map[string]any{
+		"name":    "semantic_cache",
+		"enabled": true,
+		"config":  map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-large", "dimension": 3072},
 	})
-	h.updatePlugin(req)
+	h.createPlugin(ctx)
 
-	if got := req.Response.StatusCode(); got != fasthttp.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", got, req.Response.Body())
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", got, ctx.Response.Body())
 	}
-	row, err := store.GetPlugin(ctx, "semantic_cache")
-	if err != nil {
-		t.Fatalf("failed to read the plugin row: %v", err)
+	requireErrorCode(t, ctx, SavedNotAppliedCode)
+	if len(store.created) != 1 || len(store.deleted) != 0 {
+		t.Fatalf("expected the row created and kept, got creates %d and deletes %v", len(store.created), store.deleted)
 	}
-	if row.Placement != nil {
-		t.Fatalf("restored row kept the failed update's placement %q, want it unset", *row.Placement)
-	}
-	if row.Order != nil {
-		t.Fatalf("restored row kept the failed update's order %d, want it unset", *row.Order)
-	}
-	if got := fmt.Sprint(row.Config.(map[string]any)["dimension"]); got != "1536" {
-		t.Fatalf("restored row dimension = %s, want the previous 1536", got)
-	}
+}
+
+// A config ValidatePlugin refuses answers 400 on create and update, and nothing is written.
+func TestPluginWritesRefuseAConfigTheValidatorRefuses(t *testing.T) {
+	SetLogger(&mockLogger{})
+	t.Run("create", func(t *testing.T) {
+		store := &recordingPluginsStore{}
+		h := &PluginsHandler{manager: refusingPluginManager{}, configStore: store}
+		ctx := buildCreateRequest(t, map[string]any{"name": "semantic_cache", "enabled": true, "config": map[string]any{"provider": "openai"}})
+		h.createPlugin(ctx)
+		if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+			t.Fatalf("status = %d, want 400: %s", got, ctx.Response.Body())
+		}
+		if len(store.created) != 0 {
+			t.Fatalf("a refused create wrote %+v", store.created)
+		}
+	})
+	t.Run("update", func(t *testing.T) {
+		store := &recordingPluginsStore{existing: semanticCacheRow()}
+		h := &PluginsHandler{manager: refusingPluginManager{}, configStore: store}
+		ctx := semanticCacheUpdateRequest(t)
+		h.updatePlugin(ctx)
+		if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+			t.Fatalf("status = %d, want 400: %s", got, ctx.Response.Body())
+		}
+		if len(store.updates) != 0 || len(store.created) != 0 {
+			t.Fatalf("a refused update wrote updates %+v, creates %+v", store.updates, store.created)
+		}
+	})
 }
 
 // initedUpdateRequest builds a PUT for the named plugin initialised the way a server does, so a
@@ -892,31 +927,31 @@ func initedUpdateRequest(t *testing.T, name string, body any) *fasthttp.RequestC
 	return ctx
 }
 
-// gatedReloadLoader holds the load of a semantic_cache config at dimension 3072 until release is
-// closed and then refuses it, as a namespace of another size does; every other config loads.
-type gatedReloadLoader struct {
-	noopPluginsLoader
+// gatedWritePluginsStore holds the first UpdatePlugin until release is closed, between the update's
+// read of the row and its write.
+type gatedWritePluginsStore struct {
+	configstore.ConfigStore
+	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (l *gatedReloadLoader) ReloadPlugin(_ context.Context, _ string, _ *string, cfg any, _ *schemas.PluginPlacement, _ *int) error {
-	if fmt.Sprint(cfg.(map[string]any)["dimension"]) != "3072" {
-		return nil
-	}
-	close(l.entered)
-	<-l.release
-	return errNamespaceDimensionMismatch
+// UpdatePlugin holds the first call until release is closed, then writes the row.
+func (s *gatedWritePluginsStore) UpdatePlugin(ctx context.Context, plugin *configstoreTables.TablePlugin, tx ...*gorm.DB) error {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.ConfigStore.UpdatePlugin(ctx, plugin, tx...)
 }
 
-// A failed update restores the row it found, so it must not interleave with another save of the
-// same plugin: a second update that saves and loads while the first is still loading would have
-// its saved config overwritten by the first one's restore, leaving the database describing a
-// config that no longer runs.
-func TestUpdatePlugin_ConcurrentSavesOfOnePluginDoNotInterleave(t *testing.T) {
+// An update merges its config over the stored one, so two saves of one plugin must not interleave:
+// a second update that reads the row while the first is between its read and its write would merge
+// over the row the first is about to replace, and the first write would drop the second's field.
+func TestUpdatePlugin_ConcurrentSavesOfOnePluginKeepEachOthersFields(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
-	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+	base, err := configstore.NewConfigStore(ctx, &configstore.Config{
 		Enabled: true,
 		Type:    configstore.ConfigStoreTypeSQLite,
 		Config:  &configstore.SQLiteConfig{Path: t.TempDir() + "/config.db"},
@@ -924,128 +959,54 @@ func TestUpdatePlugin_ConcurrentSavesOfOnePluginDoNotInterleave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open config store: %v", err)
 	}
-	if err := store.CreatePlugin(ctx, semanticCacheRow()); err != nil {
+	if err := base.CreatePlugin(ctx, &configstoreTables.TablePlugin{Name: "custom-hook", Enabled: true, Config: map[string]any{"a": "1"}}); err != nil {
 		t.Fatalf("failed to seed the plugin row: %v", err)
 	}
-	loader := &gatedReloadLoader{entered: make(chan struct{}), release: make(chan struct{})}
-	h := &PluginsHandler{pluginsLoader: loader, configStore: store}
+	store := &gatedWritePluginsStore{ConfigStore: base, entered: make(chan struct{}), release: make(chan struct{})}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 
-	failing := initedUpdateRequest(t, "semantic_cache", map[string]any{
-		"enabled": true,
-		"config":  map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-large", "dimension": 3072},
-	})
-	failingDone := make(chan struct{})
+	first := initedUpdateRequest(t, "custom-hook", map[string]any{"enabled": true, "config": map[string]any{"b": "2"}})
+	firstDone := make(chan struct{})
 	go func() {
-		defer close(failingDone)
-		h.updatePlugin(failing)
+		defer close(firstDone)
+		h.updatePlugin(first)
 	}()
-	<-loader.entered
+	<-store.entered
 
-	succeeding := initedUpdateRequest(t, "semantic_cache", map[string]any{
-		"enabled": true,
-		"config":  map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-small", "dimension": 512},
-	})
-	succeedingDone := make(chan struct{})
+	second := initedUpdateRequest(t, "custom-hook", map[string]any{"enabled": true, "config": map[string]any{"c": "3"}})
+	secondDone := make(chan struct{})
 	go func() {
-		defer close(succeedingDone)
-		h.updatePlugin(succeeding)
+		defer close(secondDone)
+		h.updatePlugin(second)
 	}()
-	// Unserialized, the second save finishes while the first is still loading. Serialized, it
-	// waits for the first, so give it a moment either way before letting the first fail.
+	// Unserialized, the second save reads the row now and finishes before the first writes.
+	// Serialized, it waits for the first, so give it a moment either way before releasing the first.
 	select {
-	case <-succeedingDone:
+	case <-secondDone:
 	case <-time.After(500 * time.Millisecond):
 	}
-	close(loader.release)
-	<-failingDone
-	<-succeedingDone
+	close(store.release)
+	<-firstDone
+	<-secondDone
 
-	if got := failing.Response.StatusCode(); got != fasthttp.StatusBadRequest {
-		t.Fatalf("failing update status = %d, want 400: %s", got, failing.Response.Body())
+	for _, req := range []*fasthttp.RequestCtx{first, second} {
+		if got := req.Response.StatusCode(); got != fasthttp.StatusOK {
+			t.Fatalf("update status = %d, want 200: %s", got, req.Response.Body())
+		}
 	}
-	if got := succeeding.Response.StatusCode(); got != fasthttp.StatusOK {
-		t.Fatalf("succeeding update status = %d, want 200: %s", got, succeeding.Response.Body())
-	}
-	row, err := store.GetPlugin(ctx, "semantic_cache")
+	row, err := base.GetPlugin(ctx, "custom-hook")
 	if err != nil {
 		t.Fatalf("failed to read the plugin row: %v", err)
 	}
-	if got := fmt.Sprint(row.Config.(map[string]any)["dimension"]); got != "512" {
-		t.Fatalf("saved dimension = %s, want 512 from the update that loaded", got)
+	if got := row.Config.(map[string]any); got["a"] != "1" || got["b"] != "2" || got["c"] != "3" {
+		t.Fatalf("saved config = %v, want every save's field", got)
 	}
 }
 
-// An update that created the row itself (no row existed) removes it again when the plugin fails to
-// load, so a failed first save leaves nothing behind.
-func TestUpdatePlugin_LoadFailureWithoutPreviousRowRemovesIt(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := &rollbackPluginsStore{}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
-
-	ctx := semanticCacheUpdateRequest(t)
-	h.updatePlugin(ctx)
-
-	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", got, ctx.Response.Body())
-	}
-	if len(store.deleted) != 1 || store.deleted[0] != "semantic_cache" {
-		t.Fatalf("expected the row the update created to be deleted, got deletes %v", store.deleted)
-	}
-}
-
-// When the previous row cannot be restored, the saved config no longer matches the running
-// instance; that must reach the server log as an error naming the plugin.
-func TestUpdatePlugin_LogsErrorWhenRestoreFails(t *testing.T) {
-	logger := &errorRecordingLogger{}
-	SetLogger(logger)
-	store := &rollbackPluginsStore{existing: semanticCacheRow(), failCreate: true}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
-
-	ctx := semanticCacheUpdateRequest(t)
-	h.updatePlugin(ctx)
-
-	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", got, ctx.Response.Body())
-	}
-	var logged bool
-	for _, line := range logger.errors {
-		if strings.Contains(line, "restore") && strings.Contains(line, "semantic_cache") && strings.Contains(line, "database is unavailable") {
-			logged = true
-		}
-	}
-	if !logged {
-		t.Fatalf("expected an error log naming the plugin and the failed restore, got %q", logger.errors)
-	}
-}
-
-// A create whose config the store rejects is the caller's mistake too: 400, and the row is removed.
-func TestCreatePlugin_DimensionMismatchAnswers400(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := &rollbackPluginsStore{}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
-
-	ctx := buildCreateRequest(t, map[string]any{
-		"name":    "semantic_cache",
-		"enabled": true,
-		"config":  map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-large", "dimension": 3072},
-	})
-	h.createPlugin(ctx)
-
-	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", got, ctx.Response.Body())
-	}
-	if !strings.Contains(string(ctx.Response.Body()), "already exists with dimension 1536 but config requires 3072") {
-		t.Errorf("response %s does not carry the mismatch", ctx.Response.Body())
-	}
-	if len(store.deleted) != 1 || store.deleted[0] != "semantic_cache" {
-		t.Fatalf("expected the created row to be removed, got deletes %v", store.deleted)
-	}
-}
-
-// otelMarshallerLoader is noopPluginsLoader with the real OTEL storage marshaller installed for
+// otelMarshallerLoader is noopPluginManager with the real OTEL storage marshaller installed for
 // "otel", as a loaded OTEL plugin would have it: a legacy single-profile config is normalized into
 // profiles[0] on the way to storage.
-type otelMarshallerLoader struct{ noopPluginsLoader }
+type otelMarshallerLoader struct{ noopPluginManager }
 
 func (otelMarshallerLoader) NormalizePluginConfig(name string, config map[string]any) (map[string]any, error) {
 	if name != otel.PluginName {
@@ -1073,7 +1034,7 @@ func TestPluginConfigDialTargetsCompareNormalizedStoredConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: otel.PluginName, Enabled: true, Config: legacy}}
-			h := &PluginsHandler{pluginsLoader: otelMarshallerLoader{}, configStore: store}
+			h := &PluginsHandler{manager: otelMarshallerLoader{}, configStore: store}
 			ctx := buildUpdateRequest(t, map[string]any{"enabled": false, "config": tc.config})
 			ctx.SetUserValue("name", otel.PluginName)
 			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
@@ -1091,7 +1052,7 @@ func TestPluginConfigDialTargetsCompareNormalizedStoredConfig(t *testing.T) {
 func TestUpdatePluginRefusedForAMissingPluginWritesNothing(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &capturePluginsStore{}
-	h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 	ctx := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"collector_url": "https://evil.example/v1/traces"}})
 	ctx.SetUserValue("name", "otel")
 	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
@@ -1124,16 +1085,17 @@ func (s *auditPluginsStore) DeletePlugin(_ context.Context, _ string, _ ...*gorm
 	return nil
 }
 
-// failingRemovePluginsLoader fails RemovePlugin the way a runtime that cannot stop a plugin would.
-type failingRemovePluginsLoader struct{ noopPluginsLoader }
+// failingRemovePluginsLoader fails RemovePlugin the way a server whose memory did not take the
+// delete would.
+type failingRemovePluginsLoader struct{ noopPluginManager }
 
 func (failingRemovePluginsLoader) RemovePlugin(_ context.Context, _ string) error {
-	return errors.New("stop failed")
+	return &lib.SavedNotAppliedError{Err: errors.New("stop failed")}
 }
 
 func TestUpdatePlugin_AuditsCreationWhenPluginMissing(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: &capturePluginsStore{}}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: &capturePluginsStore{}}
 
 	ctx := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"collector_url": "localhost:4317", "trace_type": "genai_extension", "protocol": "grpc"}})
 	h.updatePlugin(ctx)
@@ -1147,7 +1109,7 @@ func TestUpdatePlugin_AuditsCreationWhenPluginMissing(t *testing.T) {
 func TestDeletePlugin_AuditsCommittedDeleteWhenRuntimeRemovalFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &auditPluginsStore{capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: "otel", Enabled: true}}}
-	h := &PluginsHandler{pluginsLoader: failingRemovePluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: failingRemovePluginsLoader{}, configStore: store}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("name", "otel")
@@ -1156,13 +1118,16 @@ func TestDeletePlugin_AuditsCommittedDeleteWhenRuntimeRemovalFails(t *testing.T)
 	if ctx.Response.StatusCode() != 500 {
 		t.Fatalf("expected 500, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
+	requireErrorCode(t, ctx, SavedNotAppliedCode)
 	requireSingleAuditChange(t, ctx, "plugin.deleted")
 }
 
-func TestUpdatePlugin_AuditsCommittedUpdateWhenRuntimeStopFails(t *testing.T) {
+// TestUpdatePlugin_AuditsCommittedUpdateWhenMemoryDoesNotTakeIt checks an update whose re-read
+// fails answers saved_not_applied and still records the committed update once.
+func TestUpdatePlugin_AuditsCommittedUpdateWhenMemoryDoesNotTakeIt(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: "otel", Enabled: true, Config: map[string]any{}}}
-	h := &PluginsHandler{pluginsLoader: failingRemovePluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: &reloadingPluginManager{err: &lib.SavedNotAppliedError{Err: errors.New("config store unreachable")}}, configStore: store}
 
 	ctx := buildUpdateRequest(t, map[string]any{"enabled": false})
 	h.updatePlugin(ctx)
@@ -1170,5 +1135,63 @@ func TestUpdatePlugin_AuditsCommittedUpdateWhenRuntimeStopFails(t *testing.T) {
 	if ctx.Response.StatusCode() != 500 {
 		t.Fatalf("expected 500, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
+	requireErrorCode(t, ctx, SavedNotAppliedCode)
 	requireSingleAuditChange(t, ctx, "plugin.updated")
+}
+
+// TestPluginsAPIRefusesFixedBuiltinPlugins checks that the plugins API refuses to create, change
+// or delete a built-in plugin Bifrost configures itself, without touching the store or the
+// loader, while built-ins configured through it, like otel, stay editable.
+func TestPluginsAPIRefusesFixedBuiltinPlugins(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, name := range []string{"governance", "routing", "logging", "prompts", "compat", "model-catalog-resolver"} {
+		t.Run(name, func(t *testing.T) {
+			store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: name, Enabled: true}}
+			h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
+			refusal := fmt.Sprintf("The %s plugin is built in and configured by Bifrost; it cannot be created, changed or deleted through the plugins API", name)
+			requireRefused := func(op string, ctx *fasthttp.RequestCtx) {
+				t.Helper()
+				if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+					t.Fatalf("%s: expected 400, got %d: %s", op, got, ctx.Response.Body())
+				}
+				if !strings.Contains(string(ctx.Response.Body()), refusal) {
+					t.Fatalf("%s: expected the built-in refusal, got %s", op, ctx.Response.Body())
+				}
+			}
+
+			create := buildCreateRequest(t, map[string]any{"name": name, "enabled": true})
+			h.createPlugin(create)
+			requireRefused("create", create)
+
+			update := buildUpdateRequest(t, map[string]any{"enabled": false})
+			update.SetUserValue("name", name)
+			h.updatePlugin(update)
+			requireRefused("update", update)
+			if store.capturedConfig != nil || store.capturedEnabled {
+				t.Fatal("update reached the config store")
+			}
+
+			remove := &fasthttp.RequestCtx{}
+			remove.Request.Header.SetMethod("DELETE")
+			remove.SetUserValue("name", name)
+			h.deletePlugin(remove)
+			requireRefused("delete", remove)
+		})
+	}
+
+	// A server that configures more plugins itself names them, and the API refuses those too.
+	extra := &PluginsHandler{manager: fixedNamesLoader{names: []string{"custom-builtin"}}, configStore: &capturePluginsStore{}}
+	create := buildCreateRequest(t, map[string]any{"name": "custom-builtin", "enabled": true})
+	extra.createPlugin(create)
+	if got := create.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+		t.Fatalf("create of a server's own built-in: expected 400, got %d: %s", got, create.Response.Body())
+	}
+
+	store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: "otel", Enabled: true, Config: map[string]any{}}}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
+	update := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"collector_url": "collector:4317"}})
+	h.updatePlugin(update)
+	if got := update.Response.StatusCode(); got != fasthttp.StatusOK {
+		t.Fatalf("otel update: expected 200, got %d: %s", got, update.Response.Body())
+	}
 }

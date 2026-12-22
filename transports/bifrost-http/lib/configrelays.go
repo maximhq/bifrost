@@ -15,6 +15,9 @@ import (
 // configstore CRUD, so the vault callbacks and encryption hooks see every secret. The runtime manager
 // is built later from the reconciled rows.
 func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigData) {
+	if config.boot != nil {
+		config.boot.relays = configData.Relays
+	}
 	declared := make(map[string]bool)
 	counts := make(map[string]int)
 	for _, cfg := range configData.Relays {
@@ -72,12 +75,13 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 			if storedHash == fileHash && !configData.isConfigJSONSourceOfTruth() {
 				continue
 			}
-			if err := config.ConfigStore.UpdateRelay(ctx, cfg, fileHash); err != nil {
+			// A copy, since the store writes assigned route IDs back and the file's form is what is hashed.
+			if err := config.ConfigStore.UpdateRelay(ctx, cfg.Clone(), fileHash); err != nil {
 				logger.Warn("failed to update relay %q: %v", cfg.Name, err)
 			}
 			continue
 		}
-		if err := config.ConfigStore.CreateRelay(ctx, cfg, fileHash); err != nil {
+		if err := config.ConfigStore.CreateRelay(ctx, cfg.Clone(), fileHash); err != nil {
 			logger.Warn("failed to create relay %q: %v", cfg.Name, err)
 			continue
 		}

@@ -11,6 +11,7 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdownMenu";
 import { Input } from "@/components/ui/input";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { getErrorMessage } from "@/lib/store";
@@ -21,12 +22,19 @@ import { formatLogSearchInput, isLogIdSearch, type LogSearchMode, parseLogSearch
 import { getApiBaseUrl } from "@/lib/utils/port";
 import { getRangeForPeriod, TIME_PERIODS, withPeriodTimezone } from "@/lib/utils/timeRange";
 import { Calculator, ChevronDown, Download, ListTree, MoreVertical, Radio, RefreshCw, Search } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { LogsExportDialog } from "./logsExportDialog";
-import { RecalculateCostDialog, type RecalculateCostMode } from "./recalculateCostDialog";
+import type { RecalculateCostMode } from "./recalculateCostDialog";
 import { useTranslation } from "react-i18next";
+import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { cn } from "@/lib/utils";
 import i18n from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
+
+const loadLogsExportDialog = () => import("./logsExportDialog");
+const loadRecalculateCostDialog = () => import("./recalculateCostDialog");
+const LogsExportDialog = lazy(() => loadLogsExportDialog().then((mod) => ({ default: mod.LogsExportDialog })));
+const RecalculateCostDialog = lazy(() => loadRecalculateCostDialog().then((mod) => ({ default: mod.RecalculateCostDialog })));
 
 // One id for the whole recalculation lifecycle, so the start / progress / cancelling
 // / result updates all land on the same toast instead of stacking.
@@ -85,6 +93,7 @@ export function LogsHeaderView({
 	sortBy = "timestamp",
 	order = "desc",
 }: LogsHeaderViewProps) {
+	usePrefetchWhenIdle(loadLogsExportDialog, loadRecalculateCostDialog);
 	const { t } = useTranslation("observability");
 	const [recalcDialogOpen, setRecalcDialogOpen] = useState(false);
 	const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -98,7 +107,7 @@ export function LogsHeaderView({
 	const { data: recalcJobStatus, isError: recalcJobStatusError } = useGetRecalculateCostStatusQuery(
 		activeRecalcJobId ? { id: activeRecalcJobId } : undefined,
 		{
-			pollingInterval: 2000,
+			...pollWhileVisible(2000),
 			skip: !activeRecalcJobId,
 		},
 	);
@@ -111,7 +120,10 @@ export function LogsHeaderView({
 	// Which search the box runs. "auto" keeps the sniffing behaviour (a pasted UUID
 	// becomes an exact id lookup); the other two pin it, for ids that aren't
 	// UUID-shaped and for content that happens to look like one.
-	const [searchMode, setSearchMode] = useState<LogSearchMode>("auto");
+	const [pickedSearchMode, setSearchMode] = useState<LogSearchMode>("auto");
+	// Content search is refused for roles without Logs:ViewContent, so they only look up request IDs.
+	const canSearchContent = useRbac(RbacResource.Logs, RbacOperation.ViewContent);
+	const searchMode: LogSearchMode = canSearchContent ? pickedSearchMode : "request_id";
 	const searchModeRef = useRef<LogSearchMode>(searchMode);
 	useEffect(() => {
 		searchModeRef.current = searchMode;
@@ -328,13 +340,14 @@ export function LogsHeaderView({
 	return (
 		// justify-between only once the row can hold everything: while the controls
 		// wrap, spreading them pushes the last row's two icon buttons to opposite
-		// edges of the card and burns a whole row on two buttons.
+		// edges of the card and burns a whole row on two buttons. While wrapped, the
+		// text buttons and the date picker grow instead, so each row fills evenly.
 		<div className="flex grow flex-wrap items-center justify-start gap-2 @4xl/logs-header:flex-nowrap @4xl/logs-header:justify-between">
 			<Button
 				data-testid="logs-refresh-btn"
 				variant="outline"
 				size="sm"
-				className="h-7.5 disabled:opacity-100"
+				className="h-7.5 flex-1 disabled:opacity-100 @4xl/logs-header:flex-none"
 				onClick={() => {
 					fetchLogs();
 					fetchStats();
@@ -349,7 +362,7 @@ export function LogsHeaderView({
 				data-testid="logs-live-btn"
 				variant={polling ? "default" : "outline"}
 				size="sm"
-				className="h-7.5"
+				className="h-7.5 flex-1 @4xl/logs-header:flex-none"
 				onClick={() => onPollToggle(!polling)}
 			>
 				{polling ? <Radio className="h-4 w-4 animate-pulse" /> : <Radio className="h-4 w-4" />}
@@ -361,7 +374,7 @@ export function LogsHeaderView({
 						data-testid="logs-group-chains-btn"
 						variant={grouped ? "default" : "outline"}
 						size="sm"
-						className="h-7.5"
+						className="h-7.5 flex-1 @4xl/logs-header:flex-none"
 						onClick={() => onGroupedToggle(!grouped)}
 					>
 						<ListTree className="h-4 w-4" />
@@ -413,7 +426,7 @@ export function LogsHeaderView({
 						<Button
 							variant="ghost"
 							size="sm"
-							className="text-muted-foreground h-7 shrink-0 rounded-none text-xs"
+							className={cn("text-muted-foreground h-7 shrink-0 rounded-none text-xs", !canSearchContent && "hidden")}
 							title={t("logs.searchModeHint")}
 							data-testid="logs-search-mode-trigger"
 						>
@@ -438,7 +451,8 @@ export function LogsHeaderView({
 			</div>
 
 			<DateTimePickerWithRange
-				buttonClassName="w-auto"
+				className="flex-1 @4xl/logs-header:flex-none"
+				buttonClassName="w-full @4xl/logs-header:w-auto"
 				triggerTestId="filter-date-range"
 				dateTime={{ from: startTime, to: endTime }}
 				predefinedPeriod={period || undefined}
@@ -473,7 +487,13 @@ export function LogsHeaderView({
 					</Button>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent align="end" className="w-64">
-					<DropdownMenuItem className="cursor-pointer items-start" onSelect={() => setExportDialogOpen(true)} data-testid="logs-export-btn">
+					<DropdownMenuItem
+						className="cursor-pointer items-start"
+						onMouseEnter={() => void loadLogsExportDialog()}
+						onFocus={() => void loadLogsExportDialog()}
+						onSelect={() => setExportDialogOpen(true)}
+						data-testid="logs-export-btn"
+					>
 						<Download className="mt-0.5" />
 						<div className="flex flex-col">
 							<span>{t("logs.export.exportCsv")}</span>
@@ -485,6 +505,12 @@ export function LogsHeaderView({
 					<DropdownMenuItem
 						className="cursor-pointer items-start"
 						disabled={recalcCancelRequested}
+						onMouseEnter={() => {
+							if (!isRecalcRunning) void loadRecalculateCostDialog();
+						}}
+						onFocus={() => {
+							if (!isRecalcRunning) void loadRecalculateCostDialog();
+						}}
 						onSelect={() => {
 							if (isRecalcRunning) {
 								void handleCancelRecalculate();
@@ -520,24 +546,28 @@ export function LogsHeaderView({
 				onReset={onResetColumns}
 			/>
 
-			<RecalculateCostDialog
-				open={recalcDialogOpen}
-				onOpenChange={setRecalcDialogOpen}
-				filters={filters}
-				totalLogs={totalLogs}
-				onConfirm={handleRecalculateCosts}
-			/>
+			<LazyMount open={recalcDialogOpen}>
+				<RecalculateCostDialog
+					open={recalcDialogOpen}
+					onOpenChange={setRecalcDialogOpen}
+					filters={filters}
+					totalLogs={totalLogs}
+					onConfirm={handleRecalculateCosts}
+				/>
+			</LazyMount>
 
-			<LogsExportDialog
-				open={exportDialogOpen}
-				onOpenChange={setExportDialogOpen}
-				filters={filters}
-				currentPageLogs={currentPageLogs}
-				totalLogs={totalLogs}
-				sortBy={sortBy}
-				order={order}
-				grouped={grouped}
-			/>
+			<LazyMount open={exportDialogOpen}>
+				<LogsExportDialog
+					open={exportDialogOpen}
+					onOpenChange={setExportDialogOpen}
+					filters={filters}
+					currentPageLogs={currentPageLogs}
+					totalLogs={totalLogs}
+					sortBy={sortBy}
+					order={order}
+					grouped={grouped}
+				/>
+			</LazyMount>
 		</div>
 	);
 }

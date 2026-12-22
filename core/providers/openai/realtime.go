@@ -150,7 +150,7 @@ func (provider *OpenAIProvider) realtimeWebRTCUpstreamError(ctx *schemas.Bifrost
 	// the deprecated Provider in sync per its backward-compatibility contract.
 	bifrostErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 	bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
-	if !providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+	if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 		bifrostErr.ExtraFields.RawResponse = nil
 	}
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)

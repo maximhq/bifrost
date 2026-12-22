@@ -72,6 +72,73 @@ func TestTableMCPClient_OpenAPIConfigRoundTripsEncrypted(t *testing.T) {
 	assert.Equal(t, "literal-secret", basic.Password.GetValue())
 }
 
+// TestTableMCPClient_ClientCredentialsRoundTripsEncrypted: the client_credentials
+// block, which carries the secret or private key, is ciphertext at rest and
+// loads back whole.
+func TestTableMCPClient_ClientCredentialsRoundTripsEncrypted(t *testing.T) {
+	db := setupTestDB(t)
+	empty := ""
+	row := &TableMCPClient{
+		ClientID:       "cc-1",
+		Name:           "inventory",
+		ConnectionType: string(schemas.MCPConnectionTypeHTTP),
+		AuthType:       string(schemas.MCPAuthTypeClientCredentials),
+		ClientCredentials: &schemas.MCPClientCredentialsConfig{
+			TokenURL:     "https://as.example.com/token",
+			ClientID:     schemas.NewSecretVar("bifrost-client"),
+			ClientSecret: schemas.NewSecretVar("literal-client-secret"),
+			AuthMethod:   schemas.ClientSecretPost,
+			Scopes:       []string{"inventory:read"},
+			Resource:     &empty,
+		},
+	}
+	require.NoError(t, db.Create(row).Error)
+
+	raw := rawRow(t, db, "config_mcp_clients", row.ID)
+	stored, _ := raw["client_credentials_json"].(string)
+	require.NotEmpty(t, stored)
+	assert.NotContains(t, stored, "literal-client-secret", "the secret is encrypted at rest")
+	assert.NotContains(t, stored, "as.example.com", "the whole block is ciphertext")
+
+	var loaded TableMCPClient
+	require.NoError(t, db.First(&loaded, row.ID).Error)
+	require.NotNil(t, loaded.ClientCredentials)
+	assert.True(t, loaded.ClientCredentials.Equal(row.ClientCredentials), "loaded %+v", loaded.ClientCredentials)
+	require.NotNil(t, loaded.ClientCredentials.Resource)
+	assert.Equal(t, "", *loaded.ClientCredentials.Resource, "an explicitly empty resource survives the round trip")
+}
+
+// TestTableMCPClient_AWSSigV4RoundTripsEncrypted: the aws_sigv4 block is
+// ciphertext at rest and loads back whole.
+func TestTableMCPClient_AWSSigV4RoundTripsEncrypted(t *testing.T) {
+	db := setupTestDB(t)
+	row := &TableMCPClient{
+		ClientID:       "sigv4-1",
+		Name:           "web_search",
+		ConnectionType: string(schemas.MCPConnectionTypeHTTP),
+		AuthType:       string(schemas.MCPAuthTypeAWSSigV4),
+		AWSSigV4: &schemas.MCPAWSSigV4Config{
+			Region:      schemas.NewSecretVar("us-gov-west-1"),
+			Service:     "bedrock-agentcore",
+			RoleARN:     schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"),
+			ExternalID:  schemas.NewSecretVar("literal-external-id"),
+			SessionName: schemas.NewSecretVar("bifrost"),
+		},
+	}
+	require.NoError(t, db.Create(row).Error)
+
+	raw := rawRow(t, db, "config_mcp_clients", row.ID)
+	stored, _ := raw["aws_sigv4_json"].(string)
+	require.NotEmpty(t, stored)
+	assert.NotContains(t, stored, "123456789012", "the role ARN is encrypted at rest")
+	assert.NotContains(t, stored, "literal-external-id", "the whole block is ciphertext")
+
+	var loaded TableMCPClient
+	require.NoError(t, db.First(&loaded, row.ID).Error)
+	require.NotNil(t, loaded.AWSSigV4)
+	assert.True(t, loaded.AWSSigV4.Equal(row.AWSSigV4), "loaded %+v", loaded.AWSSigV4)
+}
+
 // TestTableMCPClient_NonOpenAPIClientLeavesOpenAPIColumnsEmpty confirms the two
 // new columns stay NULL/empty for every other connection type and that a row
 // without them loads with a nil OpenAPIConfig.
@@ -181,6 +248,13 @@ func TestTableMCPClient_AwaitsAdminVerification(t *testing.T) {
 		{name: "oauth with a stash", row: TableMCPClient{AuthType: "oauth", ConnectionType: "http", PendingOAuthConfig: &schemas.OAuth2Config{}}, want: true},
 		{name: "oauth with no stash, recorded pending", row: TableMCPClient{AuthType: "oauth", ConnectionType: "http", PendingVerification: true}},
 		{name: "per_user_oauth with a stash, not recorded", row: TableMCPClient{AuthType: "per_user_oauth", ConnectionType: "http", PendingOAuthConfig: &schemas.OAuth2Config{}}, want: true},
+		// Its registration is done, but it holds no admin discovery. Turning
+		// per_user_discovery off leaves that and records it; a row that only
+		// lacks the tools, as one from before the record can, reads as it
+		// always has.
+		{name: "per_user_oauth with no stash and no tools, recorded pending", row: TableMCPClient{AuthType: "per_user_oauth", ConnectionType: "http", PendingVerification: true}, want: true},
+		{name: "per_user_oauth with no stash and no tools, not recorded", row: TableMCPClient{AuthType: "per_user_oauth", ConnectionType: "http"}},
+		{name: "per_user_oauth with no stash and tools, recorded pending", row: TableMCPClient{AuthType: "per_user_oauth", ConnectionType: "http", DiscoveredTools: map[string]schemas.ChatTool{}, PendingVerification: true}},
 		{name: "per_user_headers with no tools", row: TableMCPClient{AuthType: "per_user_headers", ConnectionType: "http"}, want: true},
 		{name: "per_user_headers with tools, recorded pending", row: TableMCPClient{AuthType: "per_user_headers", ConnectionType: "http", DiscoveredTools: map[string]schemas.ChatTool{}, PendingVerification: true}},
 		{name: "per_user_headers over openapi", row: TableMCPClient{AuthType: "per_user_headers", ConnectionType: "openapi"}},

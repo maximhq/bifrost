@@ -393,22 +393,22 @@ func geminiFileResultToBatchResultItem(resultLine GeminiBatchFileResultLine, fal
 		return item, nil
 	}
 
-	var embedding GeminiEmbeddingResponse
-	if err := sonic.Unmarshal(resultLine.Response, &embedding); err == nil && len(geminiResponseEmbeddings(&embedding)) > 0 {
-		item.Response = &schemas.BatchResultResponse{
-			StatusCode: http.StatusOK,
-			Body:       geminiEmbeddingToBatchResultBody(&embedding),
-		}
-		return item, nil
+	var native struct {
+		GenerateContentResponse
+		Embeddings []GeminiEmbedding `json:"embeddings,omitempty"`
 	}
-
-	var native GenerateContentResponse
 	if err := sonic.Unmarshal(resultLine.Response, &native); err != nil {
 		return item, err
 	}
-	item.Response = &schemas.BatchResultResponse{
-		StatusCode: http.StatusOK,
-		Body:       geminiGenerateContentToBatchResultBody(&native),
+	item.Response = &schemas.BatchResultResponse{StatusCode: http.StatusOK}
+	if native.Embedding != nil || len(native.Embeddings) > 0 {
+		item.Response.Body = geminiEmbeddingToBatchResultBody(&GeminiEmbeddingResponse{
+			Embedding:     native.Embedding,
+			Embeddings:    native.Embeddings,
+			UsageMetadata: native.UsageMetadata,
+		})
+	} else {
+		item.Response.Body = geminiGenerateContentToBatchResultBody(&native.GenerateContentResponse)
 	}
 	return item, nil
 }
@@ -449,6 +449,9 @@ func geminiGenerateContentToBatchResultBody(resp *GenerateContentResponse) map[s
 		if candidate.Content != nil && len(candidate.Content.Parts) > 0 {
 			var textParts []string
 			for _, part := range candidate.Content.Parts {
+				if part == nil {
+					continue
+				}
 				if part.Text != "" {
 					textParts = append(textParts, part.Text)
 				}
@@ -694,12 +697,11 @@ func buildGeminiEmbeddingBatchBody(request *schemas.BifrostBatchCreateRequest, m
 				return nil, providerUtils.NewBifrostOperationError("failed to convert batch request to gemini embedding format", err)
 			}
 			// Every request in an embeddings batch uses the batch's model.
-			modelName := "models/" + model
-			if embedReq.Model == "" {
-				embedReq.Model = modelName
-			} else if embedReq.Model != modelName {
+			itemModel := strings.TrimPrefix(strings.TrimPrefix(embedReq.Model, "gemini/"), "models/")
+			if embedReq.Model != "" && itemModel != model {
 				return nil, providerUtils.NewBifrostBadRequestError("embedding request model does not match the batch model")
 			}
+			embedReq.Model = "models/" + model
 			items[i] = GeminiBatchEmbedRequestItem{Request: embedReq}
 			if bifrostItem.CustomID != "" {
 				items[i].Metadata = &GeminiBatchMetadata{Key: bifrostItem.CustomID}

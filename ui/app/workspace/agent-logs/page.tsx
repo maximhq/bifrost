@@ -1,4 +1,5 @@
 import FullPageLoader from "@/components/fullPageLoader";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
@@ -30,6 +31,7 @@ import { AgentLogDetailSheet } from "./views/agentLogDetailsSheet";
 import { AgentLogsDataTable } from "./views/agentLogsTable";
 import { createAgentColumns, getAgentColumnLabels } from "./views/columns";
 import { AgentEmptyState } from "./views/emptyState";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Filters carried in the URL, matching the backend's query parameter names.
 // The multi-value ones round-trip as comma-separated lists, so pre-existing
@@ -122,11 +124,13 @@ export default function AgentLogsPage() {
 	const [contextCurrentLogId, setContextCurrentLogId] = useState<string | null>(null);
 	const [isChartOpen, setIsChartOpen] = useState(true);
 
+	const [timezone] = useTimezonePreference();
 	// Convert URL state to filters for the API. When a relative period is set,
 	// the API slice computes a fresh time window on every request; for custom
 	// absolute ranges (period === "") the stored timestamps are used.
 	const filters: AgentLogFilters = useMemo(
 		() => ({
+			timezone,
 			agent_name: urlState.agent_name.length > 0 ? urlState.agent_name : undefined,
 			operation: urlState.operation.length > 0 ? urlState.operation : undefined,
 			user_id: urlState.user_id.length > 0 ? urlState.user_id : undefined,
@@ -154,6 +158,7 @@ export default function AgentLogsPage() {
 					}),
 		}),
 		[
+			timezone,
 			urlState.agent_name,
 			urlState.operation,
 			urlState.user_id,
@@ -197,8 +202,7 @@ export default function AgentLogsPage() {
 	} = useGetAgentLogsQuery(
 		{ filters, pagination, groupSessions: grouped },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -210,8 +214,7 @@ export default function AgentLogsPage() {
 		isLoading: probeIsLoading,
 		refetch: refetchProbe,
 	} = useGetAgentLogsQuery(PROBE_ARGS, {
-		pollingInterval: 30000,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(30000),
 	});
 	const hasAnyLogs = (probeData?.pagination?.total_count ?? 0) > 0;
 
@@ -222,8 +225,7 @@ export default function AgentLogsPage() {
 	} = useGetAgentLogStatsQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -234,8 +236,7 @@ export default function AgentLogsPage() {
 	} = useGetAgentHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -669,7 +670,7 @@ export default function AgentLogsPage() {
 
 					{/* Main Content */}
 					<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 overflow-hidden rounded-md border">
-						<div className="p-4 pb-0">
+						<div className="@container/agent-logs-header p-4 pb-0">
 							<AgentHeaderView
 								filters={filters}
 								onSearchChange={handleSearchChange}

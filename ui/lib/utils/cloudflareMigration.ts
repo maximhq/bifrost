@@ -130,6 +130,7 @@ const buildProviderSettings = (source: ModelProvider): ConvertProviderRequest =>
 	if (source.send_back_raw_response !== undefined) settings.send_back_raw_response = source.send_back_raw_response;
 	if (source.store_raw_request_response !== undefined) settings.store_raw_request_response = source.store_raw_request_response;
 	if (source.ignore_provider_cost !== undefined) settings.ignore_provider_cost = source.ignore_provider_cost;
+	if (source.raw_request_response_mode !== undefined) settings.raw_request_response_mode = source.raw_request_response_mode;
 	return settings;
 };
 

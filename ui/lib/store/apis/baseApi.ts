@@ -119,6 +119,24 @@ const baseQueryWithErrorHandling: typeof baseQueryWithRefresh = async (args: any
 			};
 		}
 
+		// A write that is saved but not applied yet answers 500 with SAVED_NOT_APPLIED_CODE. The
+		// mutation's tags are invalidated on a failure too, so the page refetches what is saved.
+		if (isSavedNotApplied(error)) {
+			return {
+				...result,
+				error: {
+					...error,
+					data: {
+						...error.data,
+						error: {
+							...error.data.error,
+							message: i18n.t("apiErrors.savedNotApplied"),
+						},
+					},
+				},
+			};
+		}
+
 		// Handle other errors with proper BifrostErrorResponse format
 		if (error?.data) {
 			const errorData = error.data as BifrostErrorResponse;
@@ -149,6 +167,7 @@ export const baseApi = createApi({
 	reducerPath: "api",
 	baseQuery: baseQueryWithErrorHandling,
 	tagTypes: [
+		"Datasheet",
 		"Logs",
 		"MCPLogs",
 		"Providers",
@@ -187,7 +206,6 @@ export const baseApi = createApi({
 		"Permissions",
 		"APIKeys",
 		"OAuth2Config",
-		"RoutingRules",
 		"PricingOverrides",
 		"MCPToolGroups",
 		"VirtualMCPs",
@@ -212,10 +230,13 @@ export const baseApi = createApi({
 		"MCPPerUserHeaderCredentials",
 		"MCPLibrary",
 		"FeatureFlags",
-		"ComplexityAnalyzerConfig",
+		"ModelRouterClassifier",
+		"ModelRouters",
+		"ComplexitySuggestions",
 		"Skills",
 		"OAuth2Grants",
 		"IDJAGClients",
+		"WorkloadIdentities",
 		"UserAgentMappings",
 		"Branding",
 		"Devices",
@@ -252,6 +273,13 @@ export const getErrorCode = (error: unknown): string | undefined => {
 	const data = (error as { data?: BifrostErrorResponse }).data;
 	return typeof data?.error?.code === "string" ? data.error.code : undefined;
 };
+
+// SAVED_NOT_APPLIED_CODE is the error code of a write the server saved but has not applied yet.
+export const SAVED_NOT_APPLIED_CODE = "saved_not_applied";
+
+// isSavedNotApplied reports whether an RTK Query error is a write the server saved but has not
+// applied yet, so a caller can tell it from a failed write.
+export const isSavedNotApplied = (error: unknown): boolean => getErrorCode(error) === SAVED_NOT_APPLIED_CODE;
 
 // Helper function to extract error message from RTK Query error
 export const getErrorMessage = (error: unknown): string => {

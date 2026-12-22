@@ -15,6 +15,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	core "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -102,7 +103,7 @@ func setupBifrostWithPlugins(t *testing.T, plugins []schemas.MCPPlugin) (*mcp.MC
 		Logger:     core.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 	return manager, bf
 }
 
@@ -117,7 +118,7 @@ func TestConnectHook_FiresOnAddClient(t *testing.T) {
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
 	cfg := inProcessClientConfig("connect_fires", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	pre := plugin.GetPreHookCalls()
 	post := plugin.GetPostHookCalls()
@@ -137,7 +138,7 @@ func TestConnectHook_PostHookPopulatesServerInfo(t *testing.T) {
 	plugin := NewTestConnectPlugin()
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("server_info", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("server_info", buildInProcessServer(t))))
 
 	post := plugin.GetPostHookCalls()
 	require.Len(t, post, 1)
@@ -163,6 +164,9 @@ func TestConnectHook_PostHookPopulatesServerInfo(t *testing.T) {
 	assert.Equal(t, "server_info", pre[0].ConnectRequest.ClientName)
 }
 
+// TestConnectHook_PreHookShortCircuitError_FailsAddClient checks that a connect a plugin refuses
+// fails the add, and that the client is kept unstable with no tools, for the connection checker to
+// retry once the plugin lets it through.
 func TestConnectHook_PreHookShortCircuitError_FailsAddClient(t *testing.T) {
 	t.Parallel()
 
@@ -173,7 +177,7 @@ func TestConnectHook_PreHookShortCircuitError_FailsAddClient(t *testing.T) {
 	})
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
-	err := manager.AddClient(context.Background(), inProcessClientConfig("blocked_client", buildInProcessServer(t)))
+	err := addClient(context.Background(), manager, inProcessClientConfig("blocked_client", buildInProcessServer(t)))
 	require.Error(t, err, "Plugin error short-circuit should fail AddClient")
 	assert.Contains(t, err.Error(), "blocked by governance")
 
@@ -181,11 +185,17 @@ func TestConnectHook_PreHookShortCircuitError_FailsAddClient(t *testing.T) {
 	assert.Len(t, plugin.GetPostHookCalls(), 0, "PostHook only fires on success or recovery; raw error short-circuit yields no response")
 	assert.Len(t, plugin.GetPreHookCalls(), 1, "PreHook ran once before short-circuit")
 
-	// Verify no client was registered.
-	clients := manager.GetClients()
-	for _, c := range clients {
-		assert.NotEqual(t, "blocked_client", c.Name, "no client should be registered after error short-circuit")
+	// The client is kept unstable, serving no tools.
+	var kept *schemas.MCPClientState
+	for _, c := range manager.GetClients() {
+		if c.Name == "blocked_client" {
+			kept = &c
+		}
 	}
+	require.NotNil(t, kept, "a client whose connect a plugin refused is kept for the checker to retry")
+	assert.Equal(t, schemas.MCPConnectionStateUnstable, kept.State)
+	require.NotNil(t, kept.LastFailure, "the refusal is recorded on the client")
+	assert.Empty(t, manager.GetToolPerClient(context.Background())["blocked_client"], "a refused client serves no tools")
 }
 
 func TestConnectHook_PreHookShortCircuitResponse_RegistersWithEmptyTools(t *testing.T) {
@@ -202,7 +212,7 @@ func TestConnectHook_PreHookShortCircuitResponse_RegistersWithEmptyTools(t *test
 
 	// AddClient should succeed (no wire dial happens) — documented Connect-success
 	// short-circuit gotcha: client registered as connected with no live transport.
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("synthetic_client", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("synthetic_client", buildInProcessServer(t))))
 
 	clients := manager.GetClients()
 	var found *schemas.MCPClientState
@@ -249,7 +259,7 @@ func TestConnectHook_AuthorizationHidden_HeadersAuth(t *testing.T) {
 		ToolsToExecute: []string{"*"},
 	}
 	// Short-circuit returns an error → AddClient fails. That's expected.
-	_ = manager.AddClient(context.Background(), cfg)
+	_ = addClient(context.Background(), manager, cfg)
 
 	calls := plugin.GetPreHookCalls()
 	require.NotEmpty(t, calls, "PreHook should have fired before short-circuit")
@@ -302,7 +312,7 @@ func TestListToolsHook_FiresOnAddClient(t *testing.T) {
 	plugin := NewTestListToolsPlugin()
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("list_fires", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("list_fires", buildInProcessServer(t))))
 
 	pre := plugin.GetPreHookCalls()
 	post := plugin.GetPostHookCalls()
@@ -332,7 +342,7 @@ func TestListToolsHook_PostHookFilterAppliedToClientState(t *testing.T) {
 	})
 
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("list_filter", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("list_filter", buildInProcessServer(t))))
 
 	// Verify the filtered set landed in the manager's stored ToolMap (not just the
 	// gate response). The connect path applies the gate result to clientState.ToolMap.
@@ -371,7 +381,7 @@ func TestListToolsHook_PreHookShortCircuitWithSyntheticTools(t *testing.T) {
 	plugin.SetShortCircuitResponse(synthetic)
 
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("list_synth", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("list_synth", buildInProcessServer(t))))
 
 	clients := manager.GetClients()
 	var target *schemas.MCPClientState
@@ -390,14 +400,10 @@ func TestListToolsHook_PreHookShortCircuitWithSyntheticTools(t *testing.T) {
 	assert.False(t, hasEcho, "real server tools should not appear when PreHook short-circuited")
 }
 
-// TestListToolsHook_InitialListToolsFailure_FailsConnect is the regression test for
-// issue #4314. A transport that connects+initializes but whose initial list_tools call
-// fails (here forced via a plugin error short-circuit) must NOT be registered as
-// Connected with an empty ToolMap. Previously the connect path swallowed the failure
-// and left a sticky "connected but serves zero tools" client that /api/mcp/clients
-// reported as healthy while tools/list returned nothing. The fix treats it as a
-// connection failure so the standard Disconnected + health-monitor reconnect path
-// retries a full connect+list.
+// TestListToolsHook_InitialListToolsFailure_FailsConnect checks a transport that connects and
+// initializes but whose initial list_tools call fails (here forced via a plugin error
+// short-circuit): the connect fails, and the client is kept unstable with no tools, never as a
+// healthy client serving zero tools, so the connection checker retries a full connect and list.
 func TestListToolsHook_InitialListToolsFailure_FailsConnect(t *testing.T) {
 	t.Parallel()
 
@@ -409,17 +415,19 @@ func TestListToolsHook_InitialListToolsFailure_FailsConnect(t *testing.T) {
 
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
-	err := manager.AddClient(context.Background(), inProcessClientConfig("list_err", buildInProcessServer(t)))
+	err := addClient(context.Background(), manager, inProcessClientConfig("list_err", buildInProcessServer(t)))
 	require.Error(t, err, "AddClient must fail when initial list_tools errors")
 	assert.Contains(t, err.Error(), "list_tools upstream timeout")
 
-	// AddClient cleans up the failed entry, so the client must not linger as a
-	// Connected-but-empty entry that would lie to /api/mcp/clients.
-	clientNames := make([]string, 0, len(manager.GetClients()))
+	// The client is kept for the checker to recover, unstable rather than healthy.
+	var kept *schemas.MCPClientState
 	for _, c := range manager.GetClients() {
-		clientNames = append(clientNames, c.Name)
+		if c.Name == "list_err" {
+			kept = &c
+		}
 	}
-	assert.NotContains(t, clientNames, "list_err", "failed list_tools client must be removed")
+	require.NotNil(t, kept, "a client whose first connect failed is kept for the checker to recover")
+	assert.Equal(t, schemas.MCPConnectionStateUnstable, kept.State, "a client whose list_tools failed is not reported healthy")
 
 	// tools/list (served via GetToolPerClient) must not surface this client's tools.
 	served := manager.GetToolPerClient(context.Background())
@@ -434,7 +442,7 @@ func TestListToolsHook_FiresOnConnectAndAgain(t *testing.T) {
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
 	cfg := inProcessClientConfig("list_reconnect", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 	require.Len(t, plugin.GetPreHookCalls(), 1, "first AddClient should fire list_tools once")
 
 	// Reconnect: this tears down and re-establishes the client, firing list_tools again.
@@ -453,7 +461,7 @@ func TestPingHook_FiresViaHealthMonitor(t *testing.T) {
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
 	cfg := legacyHTTPClientConfig(t, "ping_fires", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	// AddClient starts its own connection checker at 10s interval — far too slow for
 	// tests. Spin up a dedicated monitor at 10ms instead.
@@ -491,7 +499,7 @@ func TestPingHook_PreHookShortCircuitHealthy(t *testing.T) {
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 
 	cfg := legacyHTTPClientConfig(t, "ping_healthy", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	monitor := mcp.NewClientConnectionChecker(manager, cfg.ID, 10*time.Millisecond, true, core.NewDefaultLogger(schemas.LogLevelError))
 	monitor.Start()
@@ -525,7 +533,7 @@ func TestPingHook_PreHookShortCircuitError_DoesNotPanic(t *testing.T) {
 
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{plugin})
 	cfg := legacyHTTPClientConfig(t, "ping_err", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	monitor := mcp.NewClientConnectionChecker(manager, cfg.ID, 10*time.Millisecond, true, core.NewDefaultLogger(schemas.LogLevelError))
 	monitor.Start()
@@ -554,7 +562,7 @@ func TestPingHook_DoesNotFireWhenPingUnavailable(t *testing.T) {
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{pingPlugin, listPlugin})
 
 	cfg := inProcessClientConfig("ping_unavailable", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	// Reset the list-tools plugin so we ignore the AddClient-time invocation.
 	listPlugin.Reset()
@@ -585,7 +593,7 @@ func TestPingHook_DoesNotFireOnModernUpstream(t *testing.T) {
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{pingPlugin, listPlugin})
 
 	cfg := inProcessClientConfig("ping_modern", buildInProcessServer(t))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 	listPlugin.Reset()
 
 	monitor := mcp.NewClientConnectionChecker(manager, cfg.ID, 10*time.Millisecond, true, core.NewDefaultLogger(schemas.LogLevelError))
@@ -609,7 +617,7 @@ func TestMCPGate_AllRequestTypesCarryClientName(t *testing.T) {
 	logPlugin := NewTestLoggingPlugin()
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{logPlugin})
 
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("client_name_test", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("client_name_test", buildInProcessServer(t))))
 
 	// Force a list_tools via reconnect to make sure we see at least one of each kind.
 	require.NoError(t, manager.ReconnectClient("client_name_test-id"))
@@ -643,7 +651,7 @@ func TestMCPGate_NoPluginsConfigured_OpStillRuns(t *testing.T) {
 	// Even with no MCP plugins, the gate must transparently pass through.
 	manager, _ := setupBifrostWithPlugins(t, []schemas.MCPPlugin{})
 
-	require.NoError(t, manager.AddClient(context.Background(), inProcessClientConfig("no_plugins", buildInProcessServer(t))))
+	require.NoError(t, addClient(context.Background(), manager, inProcessClientConfig("no_plugins", buildInProcessServer(t))))
 
 	clients := manager.GetClients()
 	var found bool
@@ -692,7 +700,7 @@ func buildInProcessServerWithInstructions(t *testing.T, name, instructions strin
 func addInstructionsClient(t *testing.T, manager *mcp.MCPManager, clientName, instructions string) {
 	t.Helper()
 	cfg := inProcessClientConfig(clientName, buildInProcessServerWithInstructions(t, clientName+"-srv", instructions))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 }
 
 func TestConnectHook_PostHookCarriesServerInstructions(t *testing.T) {
@@ -703,7 +711,7 @@ func TestConnectHook_PostHookCarriesServerInstructions(t *testing.T) {
 
 	cfg := inProcessClientConfig("instructions_gate",
 		buildInProcessServerWithInstructions(t, "instructions-srv", "Call describe_policy first."))
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	post := plugin.GetPostHookCalls()
 	require.Len(t, post, 1)
@@ -789,7 +797,7 @@ func TestServerInstructions_PerClientCapSurvivesClientUpdate(t *testing.T) {
 	instructions := strings.Repeat("Rule: check permissions first. ", 8)
 	cfg := inProcessClientConfig("capped_client", buildInProcessServerWithInstructions(t, "capped-srv", instructions))
 	cfg.MaxInstructionsLength = 40
-	require.NoError(t, manager.AddClient(context.Background(), cfg))
+	require.NoError(t, addClient(context.Background(), manager, cfg))
 
 	require.Contains(t, manager.GetAggregatedServerInstructions(context.Background()), "[truncated:",
 		"per-client cap should apply before any update")
@@ -797,7 +805,7 @@ func TestServerInstructions_PerClientCapSurvivesClientUpdate(t *testing.T) {
 	// Mirrors the update handler, which resends the cap alongside the edit.
 	updated := *cfg
 	updated.ToolsToExecute = []string{"echo"}
-	require.NoError(t, manager.UpdateClient(cfg.ID, &updated))
+	require.NoError(t, updateClient(manager, cfg.ID, &updated))
 
 	assert.Contains(t, manager.GetAggregatedServerInstructions(context.Background()), "[truncated:",
 		"per-client cap must survive an unrelated edit")
@@ -891,7 +899,7 @@ func TestServerInstructions_DoNotDisturbToolDiscoveryOrExecution(t *testing.T) {
 	addInstructionsClient(t, manager, "talkative", "Talkative rule: echo politely.")
 
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 	ctx := createTestContext()
 
 	// The instructions are captured...

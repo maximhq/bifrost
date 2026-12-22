@@ -110,8 +110,10 @@ func recordRealtimeProviderInput(config *lib.Config, session *bfws.Session, even
 		} else if schemas.IsRealtimeUserInputEvent(event) {
 			if event.Type == schemas.RTEventConversationItemDone {
 				session.UpdateRealtimeTurnInput(input)
-			} else {
+			} else if input.Summary == realtimeMissingTranscriptText {
 				session.RecordRealtimeInput(itemID, input.Summary, raw)
+			} else {
+				session.RecordRealtimeEchoedInput(itemID, input.Summary, raw)
 			}
 		}
 		return
@@ -149,6 +151,15 @@ func applyRealtimeRawStorageContext(ctx *schemas.BifrostContext, storeRaw bool) 
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, storeRaw || sendBackRawResponse)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, storeRaw && !sendBackRawRequest)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, storeRaw && !sendBackRawResponse)
+}
+
+// applyRealtimeRawModeContext marks a session on an errors_only provider, so raw
+// payloads stay off its successful turns. Turn contexts inherit the mark.
+func applyRealtimeRawModeContext(ctx *schemas.BifrostContext, errorsOnly bool) {
+	if ctx == nil {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, errorsOnly)
 }
 
 func shouldStoreRealtimeRawPayloads(ctx *schemas.BifrostContext) bool {
@@ -342,6 +353,7 @@ func buildRealtimeTurnPostResponse(
 	contentOverride string,
 	latency int64,
 	transcriptionSession bool,
+	interimUsage *schemas.BifrostLLMUsage,
 ) *schemas.BifrostResponse {
 	output := buildRealtimeTurnOutputMessages(rtProvider, rawResponse, contentOverride)
 	resp := &schemas.BifrostResponsesResponse{
@@ -358,7 +370,13 @@ func buildRealtimeTurnPostResponse(
 	if transcriptionSession {
 		resp.ExtraFields.PricingRequestType = schemas.TranscriptionRequest
 	}
-	if usage := extractRealtimeTurnUsage(rtProvider, rawResponse); usage != nil {
+	usage := extractRealtimeTurnUsage(rtProvider, rawResponse)
+	if interimUsage != nil {
+		// The generations before the one that ended the turn are billed with it.
+		interimUsage.AddTokenCounts(usage)
+		usage = interimUsage
+	}
+	if usage != nil {
 		resp.Usage = buildRealtimeResponsesUsage(usage)
 	}
 	if strings.TrimSpace(rawRequest) != "" {
@@ -713,6 +731,7 @@ func startRealtimeTurnHooks(
 		// fallback finalization does not emit the same error a second time.
 		session.ConsumeRealtimeTurnInputs()
 		session.ConsumeRealtimeOutputText()
+		session.ConsumeRealtimeInterimUsage()
 		return bifrostErr
 	}
 
@@ -750,6 +769,7 @@ func finalizeRealtimeTurnHooks(
 
 	turnInputs := session.ConsumeRealtimeTurnInputs()
 	rawRequest := combineRealtimeInputRaw(turnInputs)
+	interimUsage := session.ConsumeRealtimeInterimUsage()
 
 	if activeHooks := session.ConsumeRealtimeTurnHooks(); activeHooks != nil {
 		defer func() {
@@ -766,6 +786,7 @@ func finalizeRealtimeTurnHooks(
 			contentOverride,
 			time.Since(activeHooks.StartedAt).Milliseconds(),
 			transcriptionSession,
+			interimUsage,
 		)
 		if surface, _ := baseCtx.Value(schemas.BifrostContextKeyRealtimePricingSurface).(schemas.PricingSurface); surface == schemas.PricingSurfaceVoiceLive {
 			applyVoiceLivePricing(postResponse, session.RealtimeVoiceType(), model)
@@ -806,6 +827,7 @@ func finalizeRealtimeTurnHooks(
 		contentOverride,
 		time.Since(startedAt).Milliseconds(),
 		transcriptionSession,
+		interimUsage,
 	)
 	if surface, _ := baseCtx.Value(schemas.BifrostContextKeyRealtimePricingSurface).(schemas.PricingSurface); surface == schemas.PricingSurfaceVoiceLive {
 		applyVoiceLivePricing(postResponse, session.RealtimeVoiceType(), model)
@@ -843,6 +865,7 @@ func finalizeRealtimeTurnHooksWithError(
 	turnInputs := session.ConsumeRealtimeTurnInputs()
 	rawRequest := combineRealtimeInputRaw(turnInputs)
 	session.ConsumeRealtimeOutputText()
+	session.ConsumeRealtimeInterimUsage()
 
 	if activeHooks := session.ConsumeRealtimeTurnHooks(); activeHooks != nil {
 		defer func() {

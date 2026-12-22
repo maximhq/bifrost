@@ -1,9 +1,13 @@
+import type { BrandingState } from "@/lib/utils/brandingCache";
 import { baseApi } from "./baseApi";
+
+export type { BrandingState };
 
 /**
  * custom branding.
  *
- * Enterprise deployments can replace the Bifrost logo and icon. Every endpoint
+ * Enterprise deployments can replace the Bifrost logo and icon, each
+ * optionally with a separate dark-theme variant. Every endpoint
  * below lives in the enterprise build — the read is public there (the login
  * screen renders before any session exists), while the writes carry auth and
  * RBAC. On OSS none of them exist: callers skip the query (see useBranding) and
@@ -12,16 +16,6 @@ import { baseApi } from "./baseApi";
  * The response carries URLs rather than base64 so the images are fetched and
  * cached by the browser as ordinary assets instead of riding along in JSON.
  */
-export interface BrandingState {
-	/** True when at least one slot is overridden. */
-	enabled: boolean;
-	has_logo: boolean;
-	has_icon: boolean;
-	/** Content-versioned; empty when the slot uses the Bifrost default. */
-	logo_url?: string;
-	icon_url?: string;
-	updated_at?: string;
-}
 
 /**
  * Upload payload, applied as a merge:
@@ -36,8 +30,12 @@ export interface BrandingState {
 export interface BrandingPayload {
 	logo?: string; // base64 image data (a full data: URI is also accepted)
 	logo_mime?: string;
+	logo_dark?: string; // logo shown when the dashboard is in dark mode
+	logo_dark_mime?: string;
 	icon?: string;
 	icon_mime?: string;
+	icon_dark?: string; // icon shown when the dashboard is in dark mode
+	icon_dark_mime?: string;
 }
 
 export const brandingApi = baseApi.injectEndpoints({

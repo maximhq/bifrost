@@ -9,16 +9,18 @@ import {
 	Building,
 	Building2,
 	ChartColumnBig,
+	ChartPie,
 	ChevronsLeftRightEllipsis,
 	CircuitBoard,
 	Construction,
 	Database,
 	DatabaseZap,
+	FileSpreadsheet,
 	Flag,
 	FolderGit,
 	Gavel,
-	GitCompareArrows,
 	Globe,
+	HeartPulse,
 	Hexagon,
 	History,
 	House,
@@ -28,10 +30,14 @@ import {
 	LayoutGrid,
 	Logs,
 	Megaphone,
+	MemoryStick,
 	Network,
 	Palette,
 	Plug,
+	PlugZap,
 	Puzzle,
+	Receipt,
+	ScanSearch,
 	ScrollText,
 	SearchCheck,
 	Server,
@@ -41,7 +47,9 @@ import {
 	Shuffle,
 	Siren,
 	SlidersHorizontal,
+	Split,
 	SquareKanban,
+	SquareTerminal,
 	Telescope,
 	ToolCase,
 	TrendingUp,
@@ -50,11 +58,11 @@ import {
 	Users,
 	Wallet,
 	WalletCards,
-	Webhook,
 	Waypoints,
+	Webhook,
 } from "lucide-react";
 
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
@@ -124,6 +132,7 @@ export function useNavItems(): NavItem[] {
 	const hasAlertingAccess = useRbac(RbacResource.Governance, RbacOperation.View);
 	const hasDashboardAccess = useRbac(RbacResource.Dashboard, RbacOperation.View);
 	const hasModelProvidersAccess = useRbac(RbacResource.ModelProvider, RbacOperation.View);
+	const hasDatasheetAccess = useRbac(RbacResource.Datasheet, RbacOperation.View);
 	const hasMCPGatewayAccess = useRbac(RbacResource.MCPGateway, RbacOperation.View);
 	const hasAgentGatewayAccess = useRbac(RbacResource.AgentGateway, RbacOperation.View);
 	const hasAgentLogsAccess = useRbac(RbacResource.AgentLogs, RbacOperation.View);
@@ -141,7 +150,7 @@ export function useNavItems(): NavItem[] {
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
-	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
+	const hasRoutersAccess = useRbac(RbacResource.Routers, RbacOperation.View);
 	const hasGuardrailsProvidersAccess = useRbac(RbacResource.GuardrailsProviders, RbacOperation.View);
 	const hasGuardrailsConfigAccess = useRbac(RbacResource.GuardrailsConfig, RbacOperation.View);
 	const hasCircuitBreakerAccess = useRbac(RbacResource.CircuitBreaker, RbacOperation.View);
@@ -160,6 +169,7 @@ export function useNavItems(): NavItem[] {
 	const hasAnyEdgeControlAccess = hasDevicesAccess || hasInventoryAccess || hasEdgeConfigAccess;
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
 	const hasProjectsAccess = useRbac(RbacResource.Projects, RbacOperation.View);
+	const hasFinOpsAccess = useRbac(RbacResource.FinOps, RbacOperation.View);
 	const hasAnyGovernanceAccess =
 		hasVirtualKeysAccess ||
 		hasTeamsAccess ||
@@ -285,18 +295,11 @@ export function useNavItems(): NavItem[] {
 						hasAccess: hasGovernanceLegacyAccess,
 					},
 					{
-						id: "models.routing-rules",
-						title: t("nav.routingRules"),
-						url: "/workspace/routing-rules",
-						icon: Network,
-						hasAccess: hasRoutingRulesAccess,
-					},
-					{
-						id: "models.complexity-router",
-						title: t("nav.complexityRouter"),
-						url: "/workspace/complexity-router",
-						icon: GitCompareArrows,
-						hasAccess: hasRoutingRulesAccess,
+						id: "models.routers",
+						title: t("nav.routers"),
+						url: "/workspace/model-routers",
+						icon: Split,
+						hasAccess: hasRoutersAccess,
 					},
 					{
 						id: "models.circuit-breaker",
@@ -312,6 +315,14 @@ export function useNavItems(): NavItem[] {
 						url: "/workspace/custom-pricing/overrides",
 						icon: SlidersHorizontal,
 						hasAccess: hasSettingsAccess,
+					},
+					{
+						id: "models.datasheet",
+						testId: "datasheet",
+						title: t("nav.datasheet"),
+						url: "/workspace/datasheet-editor",
+						icon: FileSpreadsheet,
+						hasAccess: hasDatasheetAccess,
 					},
 					{
 						id: "models.settings",
@@ -384,7 +395,6 @@ export function useNavItems(): NavItem[] {
 				icon: Bot,
 				description: t("navDesc.agents"),
 				hasAccess: hasAgentGatewayAccess,
-				new: true,
 				subItems: [
 					{
 						id: "agents.catalog",
@@ -556,6 +566,56 @@ export function useNavItems(): NavItem[] {
 					},
 				],
 			},
+			...(IS_ENTERPRISE
+				? [
+						{
+							id: "finops",
+							title: t("nav.finops"),
+							url: "/workspace/finops",
+							icon: Receipt,
+							description: t("navDesc.finops"),
+							hasAccess: hasFinOpsAccess,
+							new: true,
+							subItems: [
+								{
+									id: "finops.overview",
+									title: t("nav.finopsOverview"),
+									url: "/workspace/finops/overview",
+									icon: ChartPie,
+									hasAccess: hasFinOpsAccess,
+								},
+								{
+									id: "finops.connections",
+									title: t("nav.finopsConnections"),
+									url: "/workspace/finops/connections",
+									icon: PlugZap,
+									hasAccess: hasFinOpsAccess,
+								},
+								{
+									id: "finops.explorer",
+									title: t("nav.finopsExplorer"),
+									url: "/workspace/finops/explorer",
+									icon: ScanSearch,
+									hasAccess: hasFinOpsAccess,
+								},
+								{
+									id: "finops.forecast",
+									title: t("nav.finopsForecast"),
+									url: "/workspace/finops/forecast",
+									icon: TrendingUp,
+									hasAccess: hasFinOpsAccess,
+								},
+								{
+									id: "finops.anomalies",
+									title: t("nav.finopsAnomalies"),
+									url: "/workspace/finops/anomalies",
+									icon: Siren,
+									hasAccess: hasFinOpsAccess,
+								},
+							],
+						},
+					]
+				: []),
 			{
 				id: "guardrails",
 				title: t("nav.guardrails"),
@@ -628,11 +688,12 @@ export function useNavItems(): NavItem[] {
 			},
 			{
 				id: "cluster",
-				title: t("nav.cluster"),
+				title: t("nav.systemHealth"),
 				url: "/workspace/cluster",
 				enterpriseOnly: true,
-				icon: Network,
-				description: t("navDesc.cluster"),
+				new: true,
+				icon: HeartPulse,
+				description: t("navDesc.systemHealth"),
 				hasAccess: hasClusterConfigAccess,
 				subItems: [
 					{
@@ -649,6 +710,14 @@ export function useNavItems(): NavItem[] {
 						url: "/workspace/cluster/storage",
 						icon: Database,
 						description: t("navDesc.clusterStorage"),
+						hasAccess: hasClusterConfigAccess,
+					},
+					{
+						id: "cluster.memory",
+						title: t("nav.inMemoryData"),
+						url: "/workspace/cluster/memory",
+						icon: MemoryStick,
+						description: t("navDesc.inMemoryData"),
 						hasAccess: hasClusterConfigAccess,
 					},
 					{
@@ -777,6 +846,14 @@ export function useNavItems(): NavItem[] {
 						hasAccess: hasSettingsAccess,
 					},
 					{
+						id: "settings.gateways",
+						title: t("nav.gateways"),
+						url: "/workspace/config/gateways",
+						icon: SquareTerminal,
+						description: t("navDesc.gateways"),
+						hasAccess: hasSettingsAccess,
+					},
+					{
 						id: "settings.warp",
 						title: t("nav.warp"),
 						url: "/workspace/config/warp",
@@ -868,7 +945,7 @@ export function useNavItems(): NavItem[] {
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,
 			hasAnyGovernanceAccess,
-			hasRoutingRulesAccess,
+			hasRoutersAccess,
 			hasGuardrailsProvidersAccess,
 			hasGuardrailsConfigAccess,
 			hasCircuitBreakerAccess,
@@ -879,6 +956,7 @@ export function useNavItems(): NavItem[] {
 			hasSkillsRepositoryAccess,
 			hasAccessProfilesAccess,
 			hasProjectsAccess,
+			hasFinOpsAccess,
 			hasFeatureFlagsAccess,
 			isWarpEnabled,
 			hasWarpAccess,

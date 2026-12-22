@@ -111,6 +111,39 @@ func oauthChat(t *testing.T, provider *openai.OpenAIProvider, key schemas.Key) *
 // TestOAuthKeyConfigMintsBearer pins the custom-provider OAuth path end to end through the
 // provider: a key with no value and an oauth_key_config mints a bearer from the token
 // endpoint, sends it as Authorization, and reuses it across requests.
+// The provider reports the processing region its base URL sends requests to, so
+// pricing applies the model's regional processing uplift.
+func TestProcessingRegionFromBaseURL(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		baseURL string
+		want    schemas.ProcessingRegion
+	}{
+		{"", schemas.ProcessingRegionNone},
+		{"https://api.openai.com", schemas.ProcessingRegionNone},
+		{"https://us.api.openai.com", schemas.ProcessingRegionUS},
+		{"https://us.api.openai.com/", schemas.ProcessingRegionUS},
+		{"https://US.API.OPENAI.COM/v1", schemas.ProcessingRegionUS},
+		{"https://eu.api.openai.com", schemas.ProcessingRegionEU},
+		{"https://eu.api.openai.com:443", schemas.ProcessingRegionEU},
+		{"https://my-proxy.example.com/us.api.openai.com", schemas.ProcessingRegionNone},
+		{"https://us.api.openai.com.example.com", schemas.ProcessingRegionNone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.baseURL, func(t *testing.T) {
+			provider := openai.NewOpenAIProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: tc.baseURL},
+			}, oauthTestLogger{})
+			if got := provider.ProcessingRegion(); got != tc.want {
+				t.Fatalf("ProcessingRegion() for %q = %d, want %d", tc.baseURL, got, tc.want)
+			}
+			if got := schemas.ProviderProcessingRegion(provider); got != tc.want {
+				t.Fatalf("ProviderProcessingRegion() for %q = %d, want %d", tc.baseURL, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOAuthKeyConfigMintsBearer(t *testing.T) {
 	t.Parallel()
 	stub := newOAuthStub(t)
@@ -621,5 +654,130 @@ func TestOpenAIDisableStoreForcesStoreFalse(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestContainerFileListFindsTheContainersKey pins that a container's file listing asks each key until
+// one owns the container, keeps later pages on that key, and never continues into the next key.
+func TestContainerFileListFindsTheContainersKey(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		seen = append(seen, auth+" after="+r.URL.Query().Get("after"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if auth != "Bearer key-b" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"Container not found","type":"invalid_request_error"}}`))
+			return
+		}
+		if r.URL.Query().Get("after") == "" {
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"cfile-1","object":"container.file"}],"has_more":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"cfile-2","object":"container.file"}],"has_more":false}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider := openai.NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	keys := []schemas.Key{
+		{ID: "a", Value: *schemas.NewSecretVar("key-a")},
+		{ID: "b", Value: *schemas.NewSecretVar("key-b")},
+		{ID: "c", Value: *schemas.NewSecretVar("key-c")},
+	}
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+
+	first, err := provider.ContainerFileList(ctx, keys, &schemas.BifrostContainerFileListRequest{Provider: schemas.OpenAI, ContainerID: "cntr_1"})
+	if err != nil {
+		t.Fatalf("first page: %v", err.Error.Message)
+	}
+	if len(first.Data) != 1 || first.Data[0].ID != "cfile-1" || !first.HasMore || first.After == nil {
+		t.Fatalf("first page = %+v", first)
+	}
+
+	second, err := provider.ContainerFileList(ctx, keys, &schemas.BifrostContainerFileListRequest{Provider: schemas.OpenAI, ContainerID: "cntr_1", After: first.After})
+	if err != nil {
+		t.Fatalf("second page: %v", err.Error.Message)
+	}
+	if len(second.Data) != 1 || second.Data[0].ID != "cfile-2" || second.HasMore || second.After != nil {
+		t.Fatalf("second page = %+v", second)
+	}
+
+	want := []string{"Bearer key-a after=", "Bearer key-b after=", "Bearer key-b after=cfile-1"}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != len(want) {
+		t.Fatalf("upstream calls = %v, want %v", seen, want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("upstream calls = %v, want %v", seen, want)
+		}
+	}
+}
+
+// TestContainerFileListNotFoundOnEveryKey pins that a container no key owns comes back as the provider's 404.
+func TestContainerFileListNotFoundOnEveryKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"message":"Container not found","type":"invalid_request_error"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider := openai.NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	keys := []schemas.Key{{ID: "a", Value: *schemas.NewSecretVar("key-a")}, {ID: "b", Value: *schemas.NewSecretVar("key-b")}}
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+
+	_, err := provider.ContainerFileList(ctx, keys, &schemas.BifrostContainerFileListRequest{Provider: schemas.OpenAI, ContainerID: "cntr_missing"})
+	if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusNotFound {
+		t.Fatalf("error = %+v, want 404", err)
+	}
+}
+
+// TestSpeechStreamUnsupportedModelIsBadRequest pins that streaming speech on tts-1 / tts-1-hd
+// is rejected before reaching upstream as a caller error (400), not an internal 500.
+func TestSpeechStreamUnsupportedModelIsBadRequest(t *testing.T) {
+	for _, model := range []string{"tts-1", "tts-1-hd"} {
+		t.Run(model, func(t *testing.T) {
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			provider := openai.NewOpenAIProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+			}, oauthTestLogger{})
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			postHookRunner := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return result, err
+			}
+			stream, bErr := provider.SpeechStream(ctx, postHookRunner, nil, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostSpeechRequest{
+				Provider: schemas.OpenAI,
+				Model:    model,
+				Input:    &schemas.SpeechInput{Input: "hello"},
+				Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: schemas.Ptr("alloy")}},
+			})
+			if stream != nil || bErr == nil {
+				t.Fatalf("expected an error and no stream, got stream=%v err=%v", stream, bErr)
+			}
+			if got := bErr.EffectiveHTTPStatus(); got != http.StatusBadRequest {
+				t.Fatalf("expected HTTP status 400, got %d: %s", got, bErr)
+			}
+			if bErr.Error == nil || bErr.Error.Type == nil || *bErr.Error.Type != "invalid_request_error" {
+				t.Fatalf("expected error type invalid_request_error, got %s", bErr)
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("expected no upstream call, got %d", hits.Load())
+			}
+		})
 	}
 }

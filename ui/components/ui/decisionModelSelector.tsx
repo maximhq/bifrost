@@ -15,8 +15,8 @@ import {
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
-// The decision-model pickers. Every surface that picks a decision model (the
-// Complexity Router, Prompt Guardrails' decision judge) uses these, so what
+// The decision-model pickers. Every surface that picks a decision model (a
+// model router's classifier, Prompt Guardrails' decision judge) uses these, so what
 // counts as a decision provider and which models it offers stays one decision.
 
 interface DecisionProviderSelectorProps {
@@ -74,7 +74,7 @@ interface DecisionModelSelectorProps {
 }
 
 // DecisionModelSelector follows the provider: providers whose catalogs mix in
-// chat models (OpenAI, OpenRouter, Cloudflare, Perplexity, Ollama, Azure, Databricks)
+// chat models (OpenAI, Gemini, OpenRouter, Cloudflare, Perplexity, Ollama, Fireworks, Azure, Databricks)
 // list only the models the datasheet marks as decision models, Typesafe offers Jev
 // releases, a Cloudflare URL on a custom provider fixes its Clef model, and a
 // self-hosted provider offers the models it lists, or the known Laya, Nimble,
