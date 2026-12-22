@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -27,7 +29,10 @@ import (
 	"time"
 
 	"github.com/fasthttp/router"
+	ws "github.com/fasthttp/websocket"
 	"github.com/google/uuid"
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/network"
@@ -55,6 +60,8 @@ import (
 	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -3401,6 +3408,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// quietGatewayLoggers silences the server, handler and lib package loggers once for the gateway
+// harnesses. Sessions a test opened may still log after it ends, so the loggers are set once
+// and never swapped back, which would race with those reads.
+var quietGatewayLoggers = sync.OnceFunc(func() {
+	logger = noopTestLogger{}
+	handlers.SetLogger(noopTestLogger{})
+	lib.SetLogger(noopTestLogger{})
+})
+
 // recordedUpstreamRequest is one inference request a fakeUpstream received: its path and a copy
 // of every header line, values in wire order.
 type recordedUpstreamRequest struct {
@@ -3416,6 +3432,9 @@ type fakeUpstream struct {
 	mu       sync.Mutex
 	requests []recordedUpstreamRequest
 	failNext atomic.Int32
+	failCode atomic.Int32  // status a failed request gets; 0 means 500
+	hold     chan struct{} // when set, a stream flushes its first chunk and waits for it to close
+	held     chan struct{} // receives once each held stream has flushed its first chunk
 }
 
 // newFakeUpstream starts a fakeUpstream and closes it when the test ends.
@@ -3427,8 +3446,8 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 	return u
 }
 
-// serve answers list-models with one model, records every other request, fails it with a 500
-// while failNext is positive, and otherwise answers chat (unary or SSE) or Responses.
+// serve answers list-models with one model, records every other request, fails it with a 500 (or
+// failCode) while failNext is positive, and otherwise answers chat (unary or SSE) or Responses.
 func (u *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	if strings.HasSuffix(r.URL.Path, "/models") {
@@ -3441,24 +3460,78 @@ func (u *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	u.mu.Unlock()
 	if u.failNext.Load() > 0 {
 		u.failNext.Add(-1)
+		status := http.StatusInternalServerError
+		if code := u.failCode.Load(); code != 0 {
+			status = int(code)
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(status)
 		_, _ = w.Write([]byte(`{"error":{"message":"upstream failure","type":"server_error","code":"server_error"}}`))
 		return
 	}
 	switch {
+	case bytes.Contains(body, []byte(toolTurnMarker)) && !bytes.Contains(body, []byte(`"role":"tool"`)):
+		// The first turn of an injected-tool conversation: ask for the MCP echo tool.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"tools-echo","arguments":"{\"text\":\"hi\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
 	case strings.HasSuffix(r.URL.Path, "/responses"):
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
 	case bytes.Contains(body, []byte(`"stream":true`)):
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n"))
+		u.mu.Lock()
+		hold, held := u.hold, u.held
+		u.mu.Unlock()
+		if hold != nil {
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			held <- struct{}{}
+			<-hold
+		}
 		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
 	}
+}
+
+// toolTurnMarker in a chat request makes fakeUpstream answer the first turn with a call to the
+// MCP echo tool, so the gateway runs an injected-tool second turn.
+const toolTurnMarker = "please call the echo tool"
+
+// waitCalls waits until the upstream has recorded n inference requests since the last take,
+// failing after ten seconds, then takes them. Async jobs reach the upstream after the submit
+// response, so their calls are awaited instead of read at once.
+func (u *fakeUpstream) waitCalls(t *testing.T, name string, n int) []recordedUpstreamRequest {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		u.mu.Lock()
+		got := len(u.requests)
+		u.mu.Unlock()
+		if got >= n {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return requireUpstreamCalls(t, name, u, n)
+}
+
+// newEchoMCPServer serves one MCP tool, echo, over streamable HTTP on localhost until the test
+// ends, and returns its URL.
+func newEchoMCPServer(t *testing.T) string {
+	t.Helper()
+	s := mcpserver.NewMCPServer("echo-tools", "1.0.0", mcpserver.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echoes text."), mcpgo.WithString("text", mcpgo.Required())),
+		func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultText("echo: " + req.GetString("text", "")), nil
+		})
+	ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(s))
+	t.Cleanup(ts.Close)
+	return ts.URL + "/mcp"
 }
 
 // take returns the inference requests recorded since the last take and forgets them.
@@ -3483,11 +3556,7 @@ type headerGatewayHarness struct {
 // inference routes on a localhost listener until the test ends.
 func newHeaderGatewayHarness(t *testing.T, configJSON func(dir string) string) *headerGatewayHarness {
 	t.Helper()
-	prevLogger := logger
-	logger = noopTestLogger{}
-	handlers.SetLogger(noopTestLogger{})
-	lib.SetLogger(noopTestLogger{})
-	t.Cleanup(func() { logger = prevLogger })
+	quietGatewayLoggers()
 
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -3524,18 +3593,32 @@ func newHeaderGatewayHarness(t *testing.T, configJSON func(dir string) string) *
 // listed twice reaches the gateway as two header lines, and returns the status and body.
 func (h *headerGatewayHarness) do(t *testing.T, method, path, body string, headers [][2]string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(method, h.baseURL+path, strings.NewReader(body))
+	status, raw, err := h.tryDo(method, path, body, headers)
 	require.NoError(t, err)
+	return status, raw
+}
+
+// tryDo sends one request like do and returns any transport error instead of failing the test,
+// so a request made from a goroutine other than the test's can report it to the test goroutine.
+func (h *headerGatewayHarness) tryDo(method, path, body string, headers [][2]string) (int, string, error) {
+	req, err := http.NewRequest(method, h.baseURL+path, strings.NewReader(body))
+	if err != nil {
+		return 0, "", err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	for _, kv := range headers {
 		req.Header.Add(kv[0], kv[1])
 	}
 	resp, err := h.client.Do(req)
-	require.NoError(t, err)
+	if err != nil {
+		return 0, "", err
+	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	return resp.StatusCode, string(raw)
+	if err != nil {
+		return 0, "", err
+	}
+	return resp.StatusCode, string(raw), nil
 }
 
 // customOpenAIProviderJSON is a config.json or API provider block for an OpenAI-compatible custom
@@ -3554,6 +3637,13 @@ func customOpenAIProviderJSON(baseURL, extraNetwork string) string {
 // spliced into the client block, and one custom provider per entry of providers (name to its
 // customOpenAIProviderJSON body); each provider gets a key named after it.
 func headerGatewayConfigJSON(dir, clientExtra string, providers map[string]string) string {
+	return headerGatewayConfigJSONWith(dir, clientExtra, "", providers)
+}
+
+// headerGatewayConfigJSONWith is headerGatewayConfigJSON with topExtra spliced in as further
+// top-level config.json fields (for example a logs_store or an mcp block). A provider body that
+// starts with its own "keys" array keeps it instead of getting the generated key.
+func headerGatewayConfigJSONWith(dir, clientExtra, topExtra string, providers map[string]string) string {
 	var b strings.Builder
 	first := true
 	for name, body := range providers {
@@ -3561,17 +3651,24 @@ func headerGatewayConfigJSON(dir, clientExtra string, providers map[string]strin
 			b.WriteString(",\n")
 		}
 		first = false
+		if strings.HasPrefix(strings.TrimSpace(body), `"keys"`) {
+			fmt.Fprintf(&b, `%q: {%s}`, name, body)
+			continue
+		}
 		fmt.Fprintf(&b, `%q: {"keys": [{"name": "%s-key", "value": "sk-%s", "models": ["*"], "weight": 1}], %s}`, name, name, name, body)
 	}
 	if clientExtra != "" {
 		clientExtra = ", " + clientExtra
 	}
+	if topExtra != "" {
+		topExtra = ",\n\t" + topExtra
+	}
 	return fmt.Sprintf(`{
 	"$schema": "https://www.getbifrost.ai/schema",
 	"client": {"initial_pool_size": 10, "max_request_body_size_mb": 10, "allowed_origins": ["*"]%s},
 	"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
-	"providers": {%s}
-}`, clientExtra, filepath.Join(dir, "config.db"), b.String())
+	"providers": {%s}%s
+}`, clientExtra, filepath.Join(dir, "config.db"), b.String(), topExtra)
 }
 
 // chatBody is a /v1/chat/completions body for model, streaming when stream is true, with the
@@ -3609,6 +3706,249 @@ func assertHeaderValues(t *testing.T, name string, reqs []recordedUpstreamReques
 		}
 		assert.Equal(t, want, got, "upstream %s request %d (%s) header %s", name, i, r.path, header)
 	}
+}
+
+// providerForwardPUT is the PUT /api/providers/{name} body that rewrites a custom provider served
+// by baseURL with extraNetwork in its network_config.
+func providerForwardPUT(baseURL, extraNetwork string) string {
+	return "{" + customOpenAIProviderJSON(baseURL, extraNetwork) + "}"
+}
+
+// TestProviderForwardHeadersEndToEnd drives network_config.forward_headers through the public
+// HTTP routes against two fake upstreams. Provider fwd-a lists x-team-id; fwd-b lists nothing. A
+// client header a provider lists reaches that provider, under its own name with every value in
+// order, on every attempt that provider serves, and no other provider gets it from this feature.
+// Credential and gateway headers are never forwarded by it, whatever the list says, and the list
+// follows runtime updates.
+func TestProviderForwardHeadersEndToEnd(t *testing.T) {
+	a, b := newFakeUpstream(t), newFakeUpstream(t)
+	k, tool, raw := newFakeUpstream(t), newFakeUpstream(t), newFakeUpstream(t)
+	mcpURL := newEchoMCPServer(t)
+	h := newSessionGateway(t, func(dir string) string {
+		return headerGatewayConfigJSONWith(dir, "", fmt.Sprintf(`"logs_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
+	"mcp": {"client_configs": [{"client_id": "tools-client", "name": "tools", "connection_type": "http", "connection_string": %q,
+		"tools_to_execute": ["*"], "tools_to_auto_execute": ["*"]}]}`, filepath.Join(dir, "logs.db"), mcpURL), map[string]string{
+			"fwd-a": customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`),
+			"fwd-b": customOpenAIProviderJSON(b.server.URL, ""),
+			// Two keys on a listing provider, for key rotation.
+			"fwd-k": `"keys": [{"name": "fwd-k-one", "value": "sk-k1", "models": ["*"], "weight": 1},
+				{"name": "fwd-k-two", "value": "sk-k2", "models": ["*"], "weight": 1}], ` +
+				customOpenAIProviderJSON(k.server.URL, `"forward_headers": ["x-team-id"]`),
+			// The upstream of the injected-tool conversation.
+			"fwd-tool": customOpenAIProviderJSON(tool.server.URL, `"forward_headers": ["x-team-id"]`),
+			// The standard OpenAI provider serves /openai_passthrough; set-cookie is a name the raw
+			// passthrough excludes and the list names.
+			"openai": fmt.Sprintf(`"network_config": {"base_url": %q, "allow_private_network": true, "forward_headers": ["x-team-id", "set-cookie"]}`, raw.server.URL),
+		})
+	})
+	teamHeaders := [][2]string{{"x-team-id", "t1"}, {"x-team-id", "t2"}, {"x-unlisted", "u"}}
+	team := []string{"t1", "t2"}
+	restoreA := func(t *testing.T) {
+		status, body := h.do(t, http.MethodPut, "/api/providers/fwd-a", providerForwardPUT(a.server.URL, `"forward_headers": ["x-team-id"]`), nil)
+		require.Equal(t, http.StatusOK, status, body)
+	}
+
+	t.Run("chat unary to the listing provider and to one without a list", func(t *testing.T) {
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		status, body = h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-b/gpt-4o-mini", false), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		gotB := requireUpstreamCalls(t, "B", b, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		assertHeaderValues(t, "B", gotB, "x-team-id", nil)
+		assertHeaderValues(t, "A", gotA, "x-unlisted", nil)
+		assertHeaderValues(t, "B", gotB, "x-unlisted", nil)
+	})
+
+	t.Run("chat streaming to the listing provider", func(t *testing.T) {
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", true), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, "data:", "the stream reached the client")
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		assertHeaderValues(t, "A", gotA, "x-unlisted", nil)
+	})
+
+	t.Run("responses to the listing provider", func(t *testing.T) {
+		status, body := h.do(t, http.MethodPost, "/v1/responses", `{"model": "fwd-a/gpt-4o-mini", "input": "hi"}`, teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		require.True(t, strings.HasSuffix(gotA[0].path, "/responses"), "A served the Responses route, got %s", gotA[0].path)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		assertHeaderValues(t, "A", gotA, "x-unlisted", nil)
+	})
+
+	t.Run("fallback from the listing provider to one without a list", func(t *testing.T) {
+		a.failNext.Store(2) // the first attempt and its one retry
+		t.Cleanup(func() { a.failNext.Store(0) })
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false, "fwd-b/gpt-4o-mini"), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 2)
+		gotB := requireUpstreamCalls(t, "B", b, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		assertHeaderValues(t, "B", gotB, "x-team-id", nil)
+	})
+
+	t.Run("fallback from a provider without a list to the listing provider", func(t *testing.T) {
+		b.failNext.Store(2)
+		t.Cleanup(func() { b.failNext.Store(0) })
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-b/gpt-4o-mini", false, "fwd-a/gpt-4o-mini"), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotB := requireUpstreamCalls(t, "B", b, 2)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "B", gotB, "x-team-id", nil)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+	})
+
+	t.Run("retry on the listing provider carries the header on every attempt", func(t *testing.T) {
+		a.failNext.Store(1)
+		t.Cleanup(func() { a.failNext.Store(0) })
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 2)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+	})
+
+	t.Run("key rotation on the listing provider carries the header on every key", func(t *testing.T) {
+		// The first key the request picks is rate limited, a per-key failure, so the retry
+		// rotates to the other key: one request, two upstream calls, one on each key.
+		k.failCode.Store(http.StatusTooManyRequests)
+		k.failNext.Store(1)
+		t.Cleanup(func() { k.failNext.Store(0); k.failCode.Store(0) })
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-k/gpt-4o-mini", false), teamHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		got := requireUpstreamCalls(t, "K", k, 2)
+		assertHeaderValues(t, "K", got, "x-team-id", team)
+		assertHeaderValues(t, "K", got, "x-unlisted", nil)
+		keys := map[string]bool{}
+		for _, r := range got {
+			keys[r.header.Get("Authorization")] = true
+		}
+		assert.Equal(t, map[string]bool{"Bearer sk-k1": true, "Bearer sk-k2": true}, keys, "the rejected key and the rotated-to key each carried the forwarded header")
+	})
+
+	t.Run("an injected-tool second turn carries the header like the first", func(t *testing.T) {
+		require.Eventually(t, func() bool {
+			return len(h.server.Client.GetAvailableMCPTools(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))) > 0
+		}, 10*time.Second, 20*time.Millisecond, "the MCP echo tool is available before the request")
+		body := `{"model": "fwd-tool/gpt-4o-mini", "messages": [{"role": "user", "content": "` + toolTurnMarker + `"}]}`
+		status, resp := h.do(t, http.MethodPost, "/v1/chat/completions", body, teamHeaders)
+		require.Equal(t, http.StatusOK, status, resp)
+		got := requireUpstreamCalls(t, "tool", tool, 2)
+		require.Contains(t, got[1].header.Get("Content-Type"), "json")
+		assertHeaderValues(t, "tool", got, "x-team-id", team)
+		assertHeaderValues(t, "tool", got, "x-unlisted", nil)
+	})
+
+	t.Run("an async job selects at execution for the serving provider", func(t *testing.T) {
+		b.failNext.Store(2)
+		t.Cleanup(func() { b.failNext.Store(0) })
+		status, body := h.do(t, http.MethodPost, "/v1/async/chat/completions", chatBody("fwd-b/gpt-4o-mini", false, "fwd-a/gpt-4o-mini"), teamHeaders)
+		require.Less(t, status, 300, body)
+		gotB := b.waitCalls(t, "B", 2)
+		gotA := a.waitCalls(t, "A", 1)
+		assertHeaderValues(t, "B", gotB, "x-team-id", nil)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		assertHeaderValues(t, "A", gotA, "x-unlisted", nil)
+	})
+
+	t.Run("raw passthrough keeps its own header policy and never applies the list", func(t *testing.T) {
+		headers := append([][2]string{{"set-cookie", "sc=1"}}, teamHeaders...)
+		status, body := h.do(t, http.MethodPost, "/openai_passthrough/v1/chat/completions", `{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}`, headers)
+		require.Equal(t, http.StatusOK, status, body)
+		got := requireUpstreamCalls(t, "raw", raw, 1)
+		// The passthrough forwards a repeated header as one joined line; the list would send
+		// one line per value, and would send set-cookie, which the passthrough drops.
+		assertHeaderValues(t, "raw", got, "x-team-id", []string{"t1, t2"})
+		assertHeaderValues(t, "raw", got, "set-cookie", nil)
+		assertHeaderValues(t, "raw", got, "x-unlisted", []string{"u"})
+	})
+
+	t.Run("each provider forwards only its own list", func(t *testing.T) {
+		status, body := h.do(t, http.MethodPut, "/api/providers/fwd-b", providerForwardPUT(b.server.URL, `"forward_headers": ["x-org-*"]`), nil)
+		require.Equal(t, http.StatusOK, status, body)
+		t.Cleanup(func() {
+			status, body := h.do(t, http.MethodPut, "/api/providers/fwd-b", providerForwardPUT(b.server.URL, ""), nil)
+			require.Equal(t, http.StatusOK, status, body)
+		})
+		orgHeaders := [][2]string{{"x-org-unit", "o1"}, {"x-team-id", "t1"}}
+		status, body = h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-b/gpt-4o-mini", false), orgHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		status, body = h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), orgHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotB := requireUpstreamCalls(t, "B", b, 1)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "B", gotB, "x-org-unit", []string{"o1"})
+		assertHeaderValues(t, "B", gotB, "x-team-id", nil)
+		assertHeaderValues(t, "A", gotA, "x-org-unit", nil)
+		assertHeaderValues(t, "A", gotA, "x-team-id", []string{"t1"})
+	})
+
+	// refused asserts the credential and gateway headers the request carried never reached A:
+	// A sees only its own provider key as Authorization, and none of the others.
+	refusedHeaders := [][2]string{
+		{"x-team-id", "t1"}, {"x-team-id", "t2"},
+		{"authorization", "Bearer client-token"}, {"cookie", "session=client"},
+		{"x-bf-vk", "sk-bf-client"}, {"x-api-key", "client-api-key"}, {"proxy-authorization", "Basic client"},
+	}
+	refused := func(t *testing.T, gotA []recordedUpstreamRequest) {
+		t.Helper()
+		assertHeaderValues(t, "A", gotA, "authorization", []string{"Bearer sk-fwd-a"})
+		for _, name := range []string{"cookie", "x-bf-vk", "x-api-key", "proxy-authorization"} {
+			assertHeaderValues(t, "A", gotA, name, nil)
+		}
+	}
+
+	t.Run("credential and gateway headers are never forwarded by the list", func(t *testing.T) {
+		status, body := h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), refusedHeaders)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		refused(t, gotA)
+	})
+
+	t.Run("a wildcard matching a credential name still never forwards it", func(t *testing.T) {
+		t.Cleanup(func() { restoreA(t) })
+		status, body := h.do(t, http.MethodPut, "/api/providers/fwd-a", providerForwardPUT(a.server.URL, `"forward_headers": ["x-team-id", "auth*"]`), nil)
+		require.Equal(t, http.StatusOK, status, "a prefix that covers a credential name is a valid list: %s", body)
+		status, body = h.do(t, http.MethodGet, "/api/providers/fwd-a", "", nil)
+		require.Equal(t, http.StatusOK, status, body)
+		var stored struct {
+			NetworkConfig struct {
+				ForwardHeaders []string `json:"forward_headers"`
+			} `json:"network_config"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &stored), body)
+		require.Equal(t, []string{"x-team-id", "auth*"}, stored.NetworkConfig.ForwardHeaders, "the list reads back as saved")
+		withSibling := append(append([][2]string{}, refusedHeaders...), [2]string{"auth-team", "blue"})
+		status, body = h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), withSibling)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", team)
+		assertHeaderValues(t, "A", gotA, "auth-team", []string{"blue"})
+		refused(t, gotA)
+	})
+
+	t.Run("the list follows runtime updates", func(t *testing.T) {
+		t.Cleanup(func() { restoreA(t) })
+		status, body := h.do(t, http.MethodPut, "/api/providers/fwd-a", providerForwardPUT(a.server.URL, `"forward_headers": ["x-team-id", "x-team-extra"]`), nil)
+		require.Equal(t, http.StatusOK, status, body)
+		extra := [][2]string{{"x-team-id", "t1"}, {"x-team-extra", "e1"}}
+		status, body = h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), extra)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA := requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", []string{"t1"})
+		assertHeaderValues(t, "A", gotA, "x-team-extra", []string{"e1"})
+
+		status, body = h.do(t, http.MethodPut, "/api/providers/fwd-a", providerForwardPUT(a.server.URL, ""), nil)
+		require.Equal(t, http.StatusOK, status, body)
+		status, body = h.do(t, http.MethodPost, "/v1/chat/completions", chatBody("fwd-a/gpt-4o-mini", false), extra)
+		require.Equal(t, http.StatusOK, status, body)
+		gotA = requireUpstreamCalls(t, "A", a, 1)
+		assertHeaderValues(t, "A", gotA, "x-team-id", nil)
+		assertHeaderValues(t, "A", gotA, "x-team-extra", nil)
+	})
 }
 
 // TestGlobalHeaderFilterForwardsToEveryProviderEndToEnd pins the global header filter through the
@@ -3682,4 +4022,1050 @@ func TestExtraHeaderForwardingEndToEnd(t *testing.T) {
 		}
 		assertHeaderValues(t, "C", got, "authorization", []string{"Bearer sk-eh-c"})
 	})
+}
+
+// sessionUpstream is a provider double for realtime and setup routes. It records the headers of
+// every WebSocket handshake and every HTTP setup request it receives, keeps each upgraded socket
+// open until the peer closes it, and answers SDP, client-secret and Live setup requests with the
+// smallest body the provider parsers accept.
+type sessionUpstream struct {
+	t          *testing.T
+	server     *httptest.Server
+	mu         sync.Mutex
+	handshakes []recordedUpstreamRequest
+	setups     []recordedUpstreamRequest
+	frames     []int    // for each text frame received, the index of the handshake whose socket carried it
+	pings      chan int // receives the handshake index of each socket that gets a ping
+}
+
+// newSessionUpstream starts a sessionUpstream on localhost and closes it when the test ends.
+func newSessionUpstream(t *testing.T) *sessionUpstream {
+	t.Helper()
+	u := &sessionUpstream{t: t, pings: make(chan int, 64)}
+	upgrader := ws.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	u.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			u.mu.Lock()
+			index := len(u.handshakes)
+			u.handshakes = append(u.handshakes, recordedUpstreamRequest{path: r.URL.RequestURI(), header: r.Header.Clone()})
+			u.mu.Unlock()
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			conn.SetPingHandler(func(data string) error {
+				select {
+				case u.pings <- index:
+				default:
+				}
+				return conn.WriteControl(ws.PongMessage, []byte(data), time.Now().Add(time.Second))
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				u.mu.Lock()
+				u.frames = append(u.frames, index)
+				u.mu.Unlock()
+			}
+		}
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-realtime","object":"model","created":1,"owned_by":"test"}]}`))
+			return
+		}
+		u.mu.Lock()
+		u.setups = append(u.setups, recordedUpstreamRequest{path: r.URL.RequestURI(), header: r.Header.Clone()})
+		u.mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/v1/live/sessions"):
+			var create struct {
+				Transport struct {
+					SDP string `json:"sdp"`
+				} `json:"transport"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&create)
+			answer, _ := json.Marshal(answerSDP(u.t, create.Transport.SDP))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"session":{"id":"sess_live_1","model":"gpt-live"},"transport":{"type":"webrtc","sdp":%s}}`, answer)
+		case strings.Contains(r.URL.Path, "client_secrets"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"value":"ek_test","expires_at":4102444800,"session":{"type":"realtime","model":"gpt-realtime"}}`))
+		default:
+			offer := r.FormValue("sdp")
+			if offer == "" {
+				raw, _ := io.ReadAll(r.Body)
+				offer = string(raw)
+			}
+			w.Header().Set("Content-Type", "application/sdp")
+			w.Header().Set("Location", "/v1/realtime/calls/rtc_test")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(answerSDP(u.t, offer)))
+		}
+	}))
+	t.Cleanup(u.server.Close)
+	return u
+}
+
+// browserOffer returns a gathered SDP offer from a real WebRTC peer with one audio transceiver
+// and the oai-events data channel, the shape a browser sends to the WebRTC setup routes.
+func browserOffer(t *testing.T) string {
+	t.Helper()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	offer, err := pc.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(pc)
+	require.NoError(t, pc.SetLocalDescription(offer))
+	<-gathered
+	return pc.LocalDescription().SDP
+}
+
+// answerSDP answers offer from a real WebRTC peer, as the provider does on an SDP exchange. It
+// returns an empty string when the offer cannot be answered, so the gateway sees a bad answer.
+func answerSDP(t *testing.T, offer string) string {
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		return ""
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
+		return ""
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		return ""
+	}
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(answer); err != nil {
+		return ""
+	}
+	<-gathered
+	return pc.LocalDescription().SDP
+}
+
+// wsURL is the upstream's base URL with the ws scheme.
+func (u *sessionUpstream) wsURL() string {
+	return "ws" + strings.TrimPrefix(u.server.URL, "http")
+}
+
+// handshakeCount returns how many WebSocket handshakes the upstream has accepted so far.
+func (u *sessionUpstream) handshakeCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.handshakes)
+}
+
+// waitHandshakes waits until the upstream has accepted n handshakes, failing after five seconds,
+// and returns them.
+func (u *sessionUpstream) waitHandshakes(t *testing.T, n int) []recordedUpstreamRequest {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		u.mu.Lock()
+		if len(u.handshakes) >= n {
+			got := append([]recordedUpstreamRequest(nil), u.handshakes...)
+			u.mu.Unlock()
+			return got
+		}
+		u.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("upstream accepted %d handshakes, want %d", u.handshakeCount(), n)
+	return nil
+}
+
+// waitFrameOn waits until a client frame has arrived on the socket of handshake index, failing
+// after five seconds.
+func (u *sessionUpstream) waitFrameOn(t *testing.T, index int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		u.mu.Lock()
+		got := slices.Contains(u.frames, index)
+		u.mu.Unlock()
+		if got {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	t.Fatalf("no client frame arrived on upstream socket %d; frames arrived on %v; handshakes %d", index, u.frames, len(u.handshakes))
+}
+
+// waitPingOn waits until the socket of handshake index receives a ping, failing after five
+// seconds. A pool borrow probes an idle socket with a ping before handing it out, so this marks
+// the moment a session took the socket.
+func (u *sessionUpstream) waitPingOn(t *testing.T, index int) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case got := <-u.pings:
+			if got == index {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("no ping arrived on upstream socket %d", index)
+		}
+	}
+}
+
+// takeSetups returns the HTTP setup requests recorded since the last call and forgets them.
+func (u *sessionUpstream) takeSetups() []recordedUpstreamRequest {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	got := u.setups
+	u.setups = nil
+	return got
+}
+
+// sessionGateway is the HTTP gateway with the production inference route table
+// (RegisterInferenceRoutes: realtime, Live, speech, WebRTC, client secrets, Responses WebSocket,
+// passthrough, async) plus /api/providers, served by the production fasthttp server constructor.
+type sessionGateway struct {
+	*headerGatewayHarness
+	server *BifrostHTTPServer
+	cfg    *lib.Config
+}
+
+// newSessionGateway loads configJSON the way startup does and serves the full inference route
+// table on localhost until the test ends.
+func newSessionGateway(t *testing.T, configJSON func(dir string) string) *sessionGateway {
+	t.Helper()
+	return newSessionGatewayIn(t, t.TempDir(), configJSON)
+}
+
+// newSessionGatewayIn is newSessionGateway on the app dir dir, so a later gateway on the same dir
+// starts from the config store an earlier one wrote, as a restart does.
+func newSessionGatewayIn(t *testing.T, dir string, configJSON func(dir string) string) *sessionGateway {
+	t.Helper()
+	quietGatewayLoggers()
+
+	ctx := context.Background()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(configJSON(dir)), 0o600))
+	cfg, err := lib.LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { cfg.Close(ctx) })
+	// The MCP block and the async executor are wired the way Bootstrap does: core gets the
+	// loaded MCP config, and jobs run against the logs store (no governance store: no virtual keys).
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewNoOpLogger(), ModelCatalog: cfg.ModelCatalog, MCPConfig: cfg.MCPConfig})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	cfg.SetBifrostClient(client)
+	client.ConnectConfiguredMCPClients(ctx, nil)
+	if cfg.LogsStore != nil {
+		cfg.AsyncJobExecutor = logstore.NewAsyncJobExecutor(cfg.LogsStore, noVirtualKeys{}, nil, cfg, noopTestLogger{})
+	}
+
+	serverCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	t.Cleanup(serverCtx.Cancel)
+	s := &BifrostHTTPServer{Ctx: serverCtx, Config: cfg, Client: client, Router: router.New()}
+	require.NoError(t, s.RegisterInferenceRoutes(serverCtx))
+	handlers.NewProviderHandler(s, cfg, client).RegisterRoutes(s.Router)
+	t.Cleanup(func() {
+		if s.wsPool != nil {
+			s.wsPool.Close()
+		}
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := newFastHTTPServer(s.Router.Handler, 10, 64*1024, func(string, ...any) {})
+	go func() { _ = srv.Serve(ln) }()
+	// Closing the listener stops Serve. fasthttp's Shutdown writes the server's done channel
+	// while a handler still running on the client's behalf reads it through RequestCtx.Done,
+	// which the race detector reports; that race is inside fasthttp, not in the gateway.
+	t.Cleanup(func() { _ = ln.Close() })
+	return &sessionGateway{
+		headerGatewayHarness: &headerGatewayHarness{baseURL: "http://" + ln.Addr().String(), client: &http.Client{Timeout: 30 * time.Second}},
+		server:               s,
+		cfg:                  cfg,
+	}
+}
+
+// noVirtualKeys is a governance store with no virtual keys, for async jobs in tests that use none.
+type noVirtualKeys struct{}
+
+// GetVirtualKey reports that no virtual key exists.
+func (noVirtualKeys) GetVirtualKey(context.Context, string) (*configstoreTables.TableVirtualKey, bool) {
+	return nil, false
+}
+
+// dialWS opens a client WebSocket to the gateway at path with headers added line by line, and
+// closes it when the test ends.
+func (g *sessionGateway) dialWS(t *testing.T, path string, headers [][2]string) *ws.Conn {
+	t.Helper()
+	h := http.Header{}
+	for _, kv := range headers {
+		h.Add(kv[0], kv[1])
+	}
+	conn, resp, err := ws.DefaultDialer.Dial("ws"+strings.TrimPrefix(g.baseURL, "http")+path, h)
+	if err != nil {
+		body := ""
+		if resp != nil {
+			raw, _ := io.ReadAll(resp.Body)
+			body = fmt.Sprintf("status %d: %s", resp.StatusCode, raw)
+		}
+		t.Fatalf("dial %s: %v %s", path, err, body)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// providerKeyID returns the ID LoadConfig gave the first key of provider.
+func (g *sessionGateway) providerKeyID(t *testing.T, provider string) string {
+	t.Helper()
+	keys, err := g.cfg.GetProviderKeysRaw(schemas.ModelProvider(provider))
+	require.NoError(t, err)
+	require.NotEmpty(t, keys)
+	return keys[0].ID
+}
+
+// seedIdleSocket dials one upstream socket for key through the server's pool and returns it to
+// the pool idle, so a later session that may borrow it does.
+func (g *sessionGateway) seedIdleSocket(t *testing.T, key bfws.PoolKey) {
+	t.Helper()
+	conn, err := g.server.wsPool.Get(key, nil, nil)
+	require.NoError(t, err)
+	g.server.wsPool.Return(conn)
+}
+
+// openInferenceClient is the client config fragment that turns off inference auth, so realtime
+// routes admit a caller with no virtual key, as they do on a deployment without governance.
+const openInferenceClient = `"enforce_auth_on_inference": false`
+
+// sessionHeaders are the client headers every session test sends: the listed name twice, an
+// unlisted name, and the credentials a session must never forward.
+var sessionHeaders = [][2]string{
+	{"x-team-id", "t1"}, {"x-team-id", "t2"}, {"x-unlisted", "u"},
+	{"cookie", "session=client"}, {"x-api-key", "client-api-key"},
+}
+
+// assertSessionForwarded asserts one recorded handshake or setup request carried x-team-id with
+// exactly want (nil: absent), never the unlisted or credential headers, and kept the provider's
+// own Authorization.
+func assertSessionForwarded(t *testing.T, what string, r recordedUpstreamRequest, want []string, auth string) {
+	t.Helper()
+	assertHeaderValues(t, what, []recordedUpstreamRequest{r}, "x-team-id", want)
+	for _, name := range []string{"x-unlisted", "cookie", "x-api-key"} {
+		assertHeaderValues(t, what, []recordedUpstreamRequest{r}, name, nil)
+	}
+	if auth != "" {
+		assertHeaderValues(t, what, []recordedUpstreamRequest{r}, "authorization", []string{auth})
+	}
+}
+
+// TestRealtimeWebSocketForwardHeadersThroughTheRoute enters /v1/realtime through the production
+// route table. A provider whose list names x-team-id sends both values once on the upstream
+// handshake, never the unlisted or credential headers, keeps its own Authorization, and never
+// borrows an idle pooled socket, also when the request carries no matching header. A provider
+// without a list sends nothing extra and borrows the idle socket.
+func TestRealtimeWebSocketForwardHeadersThroughTheRoute(t *testing.T) {
+	a, b := newSessionUpstream(t), newSessionUpstream(t)
+	g := newSessionGateway(t, func(dir string) string {
+		return headerGatewayConfigJSON(dir, openInferenceClient, map[string]string{
+			"rt-a": customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`),
+			"rt-b": customOpenAIProviderJSON(b.server.URL, ""),
+		})
+	})
+	keyA := bfws.PoolKey{Provider: "rt-a", KeyID: g.providerKeyID(t, "rt-a"), Endpoint: a.wsURL() + "/v1/realtime?model=gpt-realtime"}
+	keyB := bfws.PoolKey{Provider: "rt-b", KeyID: g.providerKeyID(t, "rt-b"), Endpoint: b.wsURL() + "/v1/realtime?model=gpt-realtime"}
+
+	update := []byte(`{"type":"session.update","session":{}}`)
+
+	t.Run("listing provider forwards once and dials fresh", func(t *testing.T) {
+		g.seedIdleSocket(t, keyA)
+		a.waitHandshakes(t, 1)
+		conn := g.dialWS(t, "/v1/realtime?model=rt-a/gpt-realtime", sessionHeaders)
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, update))
+		got := a.waitHandshakes(t, 2)
+		a.waitFrameOn(t, 1)
+		assertSessionForwarded(t, "A handshake", got[1], []string{"t1", "t2"}, "Bearer sk-rt-a")
+	})
+
+	t.Run("listing provider dials fresh with no matching header", func(t *testing.T) {
+		before := a.handshakeCount()
+		conn := g.dialWS(t, "/v1/realtime?model=rt-a/gpt-realtime", [][2]string{{"x-unlisted", "u"}})
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, update))
+		got := a.waitHandshakes(t, before+1)
+		a.waitFrameOn(t, before)
+		assertSessionForwarded(t, "A handshake", got[before], nil, "Bearer sk-rt-a")
+	})
+
+	// The realtime route starts both relays as soon as it holds the upstream socket, so the
+	// upstream-to-client read can run before the client frame is forwarded. A borrowed socket
+	// fails that first read (the borrow probe leaves a sticky read timeout, a known v2.10.0 pool
+	// defect no production caller reaches), so frame delivery is not asserted here. The borrow is
+	// proved without any read after it: the probe's ping reaches the seeded socket, no second
+	// handshake is dialed, and the seeded entry left the idle pool.
+	t.Run("provider without a list forwards nothing and borrows the idle socket", func(t *testing.T) {
+		g.seedIdleSocket(t, keyB)
+		seeded := b.waitHandshakes(t, 1)
+		g.dialWS(t, "/v1/realtime?model=rt-b/gpt-realtime", sessionHeaders)
+		b.waitPingOn(t, 0)
+		require.Equal(t, 1, b.handshakeCount(), "the session borrowed the idle socket instead of dialing")
+		// The idle entry for the key is gone: the next checkout has to dial.
+		probe, err := g.server.wsPool.Get(keyB, nil, nil)
+		require.NoError(t, err)
+		g.server.wsPool.Discard(probe)
+		require.Equal(t, 2, b.handshakeCount(), "the seeded socket left the idle pool")
+		for _, name := range []string{"x-team-id", "x-unlisted", "cookie", "x-api-key"} {
+			assert.Empty(t, seeded[0].header.Values(name), "the borrowed socket's handshake carries no client header %s", name)
+		}
+	})
+}
+
+// TestLiveForwardHeadersThroughTheRoutes enters the GPT Live routes through the production route
+// table: the WebSocket primary (/v1/live/sessions), the sideband (/v1/live/sessions/{id}/attach)
+// and the WebRTC create (POST /v1/live/sessions). On a provider whose list names x-team-id each
+// upstream handshake or setup request carries both values once, never the unlisted or credential
+// headers, and keeps the provider's own Authorization; a provider without a list forwards nothing.
+func TestLiveForwardHeadersThroughTheRoutes(t *testing.T) {
+	a, b := newSessionUpstream(t), newSessionUpstream(t)
+	g := newSessionGateway(t, func(dir string) string {
+		return headerGatewayConfigJSON(dir, openInferenceClient, map[string]string{
+			"lv-a": customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`),
+			"lv-b": customOpenAIProviderJSON(b.server.URL, ""),
+		})
+	})
+	start := func(model string) []byte {
+		return []byte(fmt.Sprintf(`{"type":"session.start","session":{"model":%q}}`, model))
+	}
+	cases := []struct {
+		name     string
+		upstream *sessionUpstream
+		provider string
+		want     []string
+	}{
+		{"listing provider", a, "lv-a", []string{"t1", "t2"}},
+		{"provider without a list", b, "lv-b", nil},
+	}
+	for _, tc := range cases {
+		t.Run("primary websocket: "+tc.name, func(t *testing.T) {
+			before := tc.upstream.handshakeCount()
+			conn := g.dialWS(t, "/v1/live/sessions", sessionHeaders)
+			require.NoError(t, conn.WriteMessage(ws.TextMessage, start(tc.provider+"/gpt-live")))
+			got := tc.upstream.waitHandshakes(t, before+1)
+			assert.Equal(t, "/v1/live/sessions", got[before].path)
+			assertSessionForwarded(t, "primary handshake", got[before], tc.want, "Bearer sk-"+tc.provider)
+		})
+		t.Run("sideband websocket: "+tc.name, func(t *testing.T) {
+			before := tc.upstream.handshakeCount()
+			g.dialWS(t, "/v1/live/sessions/sess_live_1/attach?provider="+tc.provider, sessionHeaders)
+			got := tc.upstream.waitHandshakes(t, before+1)
+			assert.Equal(t, "/v1/live/sessions/sess_live_1/attach", got[before].path)
+			assertSessionForwarded(t, "sideband handshake", got[before], tc.want, "Bearer sk-"+tc.provider)
+		})
+		t.Run("webrtc create: "+tc.name, func(t *testing.T) {
+			tc.upstream.takeSetups()
+			status, body := g.do(t, http.MethodPost, "/v1/live/sessions",
+				fmt.Sprintf(`{"session":{"model":%q},"transport":{"type":"webrtc","sdp":%q}}`, tc.provider+"/gpt-live", browserOffer(t)), sessionHeaders)
+			// The setup request is what is under test; the media session after it needs ICE between
+			// three peers and may not settle in a test, so its status is only logged.
+			t.Logf("live webrtc create answered %d: %s", status, body)
+			setups := tc.upstream.takeSetups()
+			require.Len(t, setups, 1, "one setup request reaches the provider")
+			assertSessionForwarded(t, "webrtc create", setups[0], tc.want, "Bearer sk-"+tc.provider)
+		})
+	}
+}
+
+// sessionConfigJSON builds a config.json with a SQLite config store in dir, inference auth off,
+// and providers spliced in verbatim (complete "name": {...} entries, comma separated), for
+// standard providers whose keys need more than a name and a value.
+func sessionConfigJSON(dir, providers string) string {
+	return fmt.Sprintf(`{
+	"$schema": "https://www.getbifrost.ai/schema",
+	"client": {"initial_pool_size": 10, "max_request_body_size_mb": 10, "allowed_origins": ["*"], %s},
+	"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
+	"providers": {%s}
+}`, openInferenceClient, filepath.Join(dir, "config.db"), providers)
+}
+
+// sdpMultipart is a GA /v1/realtime/calls body: the browser's SDP offer and the session JSON.
+func sdpMultipart(t *testing.T, offer, session string) (string, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	require.NoError(t, w.WriteField("sdp", offer))
+	require.NoError(t, w.WriteField("session", session))
+	require.NoError(t, w.Close())
+	return buf.String(), w.FormDataContentType()
+}
+
+// TestRealtimeSetupRequestsForwardHeadersThroughTheRoutes enters the realtime setup routes through
+// the production route table: the WebRTC SDP exchange in the GA (/v1/realtime/calls) and legacy
+// (POST /v1/realtime) formats, and client secret creation for an OpenAI-compatible provider, xAI
+// and Azure. On a provider whose list names x-team-id the one setup request carries both values,
+// never the unlisted or credential headers, and keeps the provider's own credential; a provider
+// without a list forwards nothing.
+func TestRealtimeSetupRequestsForwardHeadersThroughTheRoutes(t *testing.T) {
+	a, b, x, az := newSessionUpstream(t), newSessionUpstream(t), newSessionUpstream(t), newSessionUpstream(t)
+	g := newSessionGateway(t, func(dir string) string {
+		return sessionConfigJSON(dir, fmt.Sprintf(`
+		"rs-a": {"keys": [{"name": "rs-a-key", "value": "sk-rs-a", "models": ["*"], "weight": 1}], %s},
+		"rs-b": {"keys": [{"name": "rs-b-key", "value": "sk-rs-b", "models": ["*"], "weight": 1}], %s},
+		"xai": {"keys": [{"name": "xai-key", "value": "sk-xai", "models": ["*"], "weight": 1}],
+			"network_config": {"base_url": %q, "allow_private_network": true, "forward_headers": ["x-team-id"]}},
+		"azure": {"keys": [{"name": "azure-key", "value": "sk-azure", "models": ["*"], "weight": 1,
+			"azure_key_config": {"endpoint": %q, "deployments": {"gpt-realtime": "gpt-realtime"}, "api_version": "2025-04-01-preview"}}],
+			"network_config": {"allow_private_network": true, "forward_headers": ["x-team-id"]}}`,
+			customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`),
+			customOpenAIProviderJSON(b.server.URL, ""), x.server.URL, az.server.URL))
+	})
+	session := func(model string) string {
+		return fmt.Sprintf(`{"type":"realtime","model":%q}`, model)
+	}
+	type setupCase struct {
+		name     string
+		upstream *sessionUpstream
+		send     func(t *testing.T) (int, string)
+		want     []string
+		auth     string
+		authName string
+	}
+	withType := func(contentType string) [][2]string {
+		return append([][2]string{{"Content-Type", contentType}}, sessionHeaders...)
+	}
+	rawPost := func(t *testing.T, path, body string, headers [][2]string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, g.baseURL+path, strings.NewReader(body))
+		require.NoError(t, err)
+		for _, kv := range headers {
+			req.Header.Add(kv[0], kv[1])
+		}
+		resp, err := g.client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+	callsFor := func(model string) func(t *testing.T) (int, string) {
+		return func(t *testing.T) (int, string) {
+			body, contentType := sdpMultipart(t, browserOffer(t), session(model))
+			return rawPost(t, "/v1/realtime/calls", body, withType(contentType))
+		}
+	}
+	legacyFor := func(model string) func(t *testing.T) (int, string) {
+		return func(t *testing.T) (int, string) {
+			return rawPost(t, "/v1/realtime?model="+model, browserOffer(t), withType("application/sdp"))
+		}
+	}
+	secretFor := func(model string) func(t *testing.T) (int, string) {
+		return func(t *testing.T) (int, string) {
+			return g.do(t, http.MethodPost, "/v1/realtime/client_secrets", fmt.Sprintf(`{"session":%s}`, session(model)), sessionHeaders)
+		}
+	}
+	cases := []setupCase{
+		{"sdp calls: listing provider", a, callsFor("rs-a/gpt-realtime"), []string{"t1", "t2"}, "Bearer sk-rs-a", "authorization"},
+		{"sdp calls: provider without a list", b, callsFor("rs-b/gpt-realtime"), nil, "Bearer sk-rs-b", "authorization"},
+		{"sdp legacy: listing provider", a, legacyFor("rs-a/gpt-realtime"), []string{"t1", "t2"}, "Bearer sk-rs-a", "authorization"},
+		{"sdp legacy: provider without a list", b, legacyFor("rs-b/gpt-realtime"), nil, "Bearer sk-rs-b", "authorization"},
+		{"client secret openai: listing provider", a, secretFor("rs-a/gpt-realtime"), []string{"t1", "t2"}, "Bearer sk-rs-a", "authorization"},
+		{"client secret openai: provider without a list", b, secretFor("rs-b/gpt-realtime"), nil, "Bearer sk-rs-b", "authorization"},
+		{"client secret xai: listing provider", x, secretFor("xai/grok-realtime"), []string{"t1", "t2"}, "Bearer sk-xai", "authorization"},
+		{"client secret azure: listing provider", az, secretFor("azure/gpt-realtime"), []string{"t1", "t2"}, "sk-azure", "api-key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.upstream.takeSetups()
+			status, body := tc.send(t)
+			t.Logf("answered %d: %s", status, body)
+			setups := tc.upstream.takeSetups()
+			require.Len(t, setups, 1, "one setup request reaches the provider (status %d: %s)", status, body)
+			assertSessionForwarded(t, tc.name, setups[0], tc.want, "")
+			assertHeaderValues(t, tc.name, setups, tc.authName, []string{tc.auth})
+		})
+	}
+}
+
+// customGeminiProviderJSON is a config.json provider block for a Gemini-based custom provider
+// served by baseURL, with extraNetwork spliced into network_config.
+func customGeminiProviderJSON(baseURL, extraNetwork string) string {
+	if extraNetwork != "" {
+		extraNetwork = ", " + extraNetwork
+	}
+	return fmt.Sprintf(`"network_config": {"base_url": %q, "allow_private_network": true%s},
+		"custom_provider_config": {"base_provider_type": "gemini"}`, baseURL, extraNetwork)
+}
+
+// TestGeminiLiveForwardHeadersThroughTheRoute enters the GenAI Live WebSocket route through the
+// production route table. A Gemini-based provider whose list names x-team-id sends both values once
+// on the upstream handshake, keeps its own x-goog-api-key, never sends the unlisted or credential
+// headers, and never borrows an idle pooled socket, also with no matching header. A provider
+// without a list forwards nothing and borrows the idle socket.
+func TestGeminiLiveForwardHeadersThroughTheRoute(t *testing.T) {
+	const livePath = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+	a, b := newSessionUpstream(t), newSessionUpstream(t)
+	g := newSessionGateway(t, func(dir string) string {
+		return headerGatewayConfigJSON(dir, openInferenceClient, map[string]string{
+			"gm-a": customGeminiProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`),
+			"gm-b": customGeminiProviderJSON(b.server.URL, ""),
+		})
+	})
+	setup := func(provider string) []byte {
+		return []byte(fmt.Sprintf(`{"setup":{"model":"models/%s/gemini-live"}}`, provider))
+	}
+	keyA := bfws.PoolKey{Provider: "gm-a", KeyID: g.providerKeyID(t, "gm-a"), Endpoint: a.wsURL() + livePath}
+	keyB := bfws.PoolKey{Provider: "gm-b", KeyID: g.providerKeyID(t, "gm-b"), Endpoint: b.wsURL() + livePath}
+	route := "/genai" + livePath
+
+	t.Run("listing provider forwards once and dials fresh", func(t *testing.T) {
+		g.seedIdleSocket(t, keyA)
+		a.waitHandshakes(t, 1)
+		conn := g.dialWS(t, route, sessionHeaders)
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, setup("gm-a")))
+		got := a.waitHandshakes(t, 2)
+		a.waitFrameOn(t, 1)
+		assertSessionForwarded(t, "gemini live handshake", got[1], []string{"t1", "t2"}, "")
+		assertHeaderValues(t, "gemini live handshake", got[1:2], "x-goog-api-key", []string{"sk-gm-a"})
+	})
+
+	t.Run("listing provider dials fresh with no matching header", func(t *testing.T) {
+		before := a.handshakeCount()
+		conn := g.dialWS(t, route, [][2]string{{"x-unlisted", "u"}})
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, setup("gm-a")))
+		got := a.waitHandshakes(t, before+1)
+		a.waitFrameOn(t, before)
+		assertSessionForwarded(t, "gemini live handshake", got[before], nil, "")
+	})
+
+	t.Run("provider without a list forwards nothing and borrows the idle socket", func(t *testing.T) {
+		g.seedIdleSocket(t, keyB)
+		b.waitHandshakes(t, 1)
+		conn := g.dialWS(t, route, sessionHeaders)
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, setup("gm-b")))
+		b.waitFrameOn(t, 0)
+		assert.Equal(t, 1, b.handshakeCount(), "the session borrowed the idle socket instead of dialing")
+	})
+}
+
+// TestElevenlabsSessionsForwardHeadersThroughTheRoutes enters the ElevenLabs Scribe
+// (/elevenlabs/v1/speech-to-text/realtime) and text-to-dialogue
+// (/elevenlabs/v1/text-to-dialogue/stream-input) sockets through the production route table.
+// ElevenLabs is a standard provider, so the case with a list and the case without one run on two
+// gateways. With a list the upstream handshake carries both x-team-id values once, keeps the
+// provider's xi-api-key, never sends the unlisted or credential headers, and never borrows an idle
+// pooled socket, also with no matching header. Without a list nothing extra is sent and the idle
+// socket is borrowed.
+func TestElevenlabsSessionsForwardHeadersThroughTheRoutes(t *testing.T) {
+	routes := []struct {
+		name, route, model, frame string
+	}{
+		{"scribe", "/elevenlabs/v1/speech-to-text/realtime", "scribe_v2_realtime", `{"message_type":"input_audio_chunk","audio_base_64":""}`},
+		{"dialogue", "/elevenlabs/v1/text-to-dialogue/stream-input", "eleven_v3", `{"text":" "}`},
+	}
+	gateway := func(t *testing.T, network string) (*sessionGateway, *sessionUpstream) {
+		u := newSessionUpstream(t)
+		g := newSessionGateway(t, func(dir string) string {
+			return sessionConfigJSON(dir, fmt.Sprintf(`"elevenlabs": {"keys": [{"name": "el-key", "value": "sk-el", "models": ["*"], "weight": 1}],
+				"network_config": {"base_url": %q, "allow_private_network": true%s}}`, u.server.URL, network))
+		})
+		return g, u
+	}
+	withList, listUpstream := gateway(t, `, "forward_headers": ["x-team-id"]`)
+	noList, plainUpstream := gateway(t, "")
+	for _, r := range routes {
+		path := r.route + "?model_id=" + r.model
+		endpoint := func(u *sessionUpstream) string {
+			return u.wsURL() + strings.TrimPrefix(r.route, "/elevenlabs") + "?model_id=" + r.model
+		}
+		t.Run(r.name+": listing provider forwards once and dials fresh", func(t *testing.T) {
+			before := listUpstream.handshakeCount()
+			withList.seedIdleSocket(t, bfws.PoolKey{Provider: schemas.Elevenlabs, KeyID: withList.providerKeyID(t, "elevenlabs"), Endpoint: endpoint(listUpstream)})
+			listUpstream.waitHandshakes(t, before+1)
+			conn := withList.dialWS(t, path, sessionHeaders)
+			require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(r.frame)))
+			got := listUpstream.waitHandshakes(t, before+2)
+			assertSessionForwarded(t, r.name+" handshake", got[before+1], []string{"t1", "t2"}, "")
+			assertHeaderValues(t, r.name+" handshake", got[before+1:before+2], "xi-api-key", []string{"sk-el"})
+		})
+		t.Run(r.name+": listing provider dials fresh with no matching header", func(t *testing.T) {
+			before := listUpstream.handshakeCount()
+			conn := withList.dialWS(t, path, [][2]string{{"x-unlisted", "u"}})
+			require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(r.frame)))
+			got := listUpstream.waitHandshakes(t, before+1)
+			assertSessionForwarded(t, r.name+" handshake", got[before], nil, "")
+		})
+		t.Run(r.name+": provider without a list forwards nothing and borrows the idle socket", func(t *testing.T) {
+			before := plainUpstream.handshakeCount()
+			noList.seedIdleSocket(t, bfws.PoolKey{Provider: schemas.Elevenlabs, KeyID: noList.providerKeyID(t, "elevenlabs"), Endpoint: endpoint(plainUpstream)})
+			plainUpstream.waitHandshakes(t, before+1)
+			conn := noList.dialWS(t, path, sessionHeaders)
+			require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(r.frame)))
+			plainUpstream.waitFrameOn(t, before)
+			assert.Equal(t, before+1, plainUpstream.handshakeCount(), "the session borrowed the idle socket instead of dialing")
+		})
+	}
+}
+
+// sonicUpstream is a TLS HTTP/2 Bedrock runtime double for realtime: it records the headers of
+// each bidirectional stream request, answers 200 and reads the client's event stream until it ends.
+type sonicUpstream struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	seen   []recordedUpstreamRequest
+}
+
+// newSonicUpstream starts a sonicUpstream and closes it when the test ends.
+func newSonicUpstream(t *testing.T) *sonicUpstream {
+	t.Helper()
+	u := &sonicUpstream{}
+	u.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		u.seen = append(u.seen, recordedUpstreamRequest{path: r.URL.Path, header: r.Header.Clone()})
+		u.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	u.server.EnableHTTP2 = true
+	u.server.StartTLS()
+	t.Cleanup(u.server.Close)
+	return u
+}
+
+// caPEM is the PEM encoding of the upstream's self-signed certificate, for ca_cert_pem.
+func (u *sonicUpstream) caPEM() string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: u.server.Certificate().Raw}))
+}
+
+// waitRequests waits until n stream requests have arrived, failing after five seconds.
+func (u *sonicUpstream) waitRequests(t *testing.T, n int) []recordedUpstreamRequest {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		u.mu.Lock()
+		if len(u.seen) >= n {
+			got := append([]recordedUpstreamRequest(nil), u.seen...)
+			u.mu.Unlock()
+			return got
+		}
+		u.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("bedrock upstream saw fewer than %d stream requests", n)
+	return nil
+}
+
+// TestBedrockRealtimeForwardHeadersThroughTheRoute enters /v1/realtime for a Bedrock Nova Sonic
+// model through the production route table, with the runtime endpoint pointed at a TLS HTTP/2
+// double. The provider lists x-team-id and x-amz-*. The signed stream request carries both
+// x-team-id values once and names x-team-id in SignedHeaders, so the forwarded header is signed.
+// The SigV4 inputs (x-amz-date, x-amz-security-token, x-amz-content-sha256) and the credential
+// are the gateway's own, never the values the client sent, though x-amz-* matches them.
+func TestBedrockRealtimeForwardHeadersThroughTheRoute(t *testing.T) {
+	u := newSonicUpstream(t)
+	host := strings.TrimPrefix(u.server.URL, "https://")
+	g := newSessionGateway(t, func(dir string) string {
+		ca, _ := json.Marshal(u.caPEM())
+		return sessionConfigJSON(dir, fmt.Sprintf(`"bedrock": {"keys": [{"name": "br-key", "value": "", "models": ["*"], "weight": 1,
+			"bedrock_key_config": {"access_key": "AKIDPROVIDER", "secret_key": "provider-secret", "region": "us-east-1", "endpoints": {"runtime": %q}}}],
+			"network_config": {"allow_private_network": true, "ca_cert_pem": %s, "forward_headers": ["x-team-id", "x-amz-*"]}}`, host, ca))
+	})
+	headers := append([][2]string{
+		{"x-amz-date", "19990101T000000Z"},
+		{"x-amz-security-token", "client-token"},
+		{"x-amz-content-sha256", "client-hash"},
+		{"x-amz-meta-trace", "m1"},
+	}, sessionHeaders...)
+	conn := g.dialWS(t, "/v1/realtime?model=bedrock/amazon.nova-2-sonic-v1:0", headers)
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"input_audio_buffer.append","audio":"AAAA"}`)))
+	got := u.waitRequests(t, 1)
+	r := got[0]
+	assert.Equal(t, "/model/amazon.nova-2-sonic-v1:0/invoke-with-bidirectional-stream", r.path)
+	assertSessionForwarded(t, "bedrock stream request", r, []string{"t1", "t2"}, "")
+	assertHeaderValues(t, "bedrock stream request", got[:1], "x-amz-meta-trace", []string{"m1"})
+	auth := r.header.Get("Authorization")
+	assert.True(t, strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDPROVIDER/"), "signed with the provider credential: %s", auth)
+	_, signed, _ := strings.Cut(auth, "SignedHeaders=")
+	signed, _, _ = strings.Cut(signed, ",")
+	assert.Contains(t, strings.Split(signed, ";"), "x-team-id", "the forwarded header is signed")
+	assert.NotEqual(t, "19990101T000000Z", r.header.Get("X-Amz-Date"), "x-amz-date is the signer's")
+	assert.Empty(t, r.header.Values("X-Amz-Security-Token"), "no client session token reaches the signed request")
+	assert.Equal(t, []string{"STREAMING-AWS4-HMAC-SHA256-EVENTS"}, r.header.Values("X-Amz-Content-Sha256"), "the payload hash is the signer's")
+}
+
+// TestProviderForwardHeadersAfterRestartFromStore saves a listing provider through
+// POST /api/providers on a gateway whose config.json has no providers section, stops that
+// gateway, and starts a new one on the same app dir. The provider exists only in the config
+// store, and the first request after the restart forwards the listed header. The save runs as a
+// subtest so its cleanups stop the first gateway; the restart depends on it, so it is a plain
+// step of this test, not a subtest that -run could select on its own.
+func TestProviderForwardHeadersAfterRestartFromStore(t *testing.T) {
+	a := newFakeUpstream(t)
+	dir := t.TempDir()
+	noProviders := func(dir string) string {
+		return fmt.Sprintf(`{
+	"$schema": "https://www.getbifrost.ai/schema",
+	"client": {"initial_pool_size": 10, "max_request_body_size_mb": 10, "allowed_origins": ["*"]},
+	"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}}
+}`, filepath.Join(dir, "config.db"))
+	}
+	saved := t.Run("save the provider through the API", func(t *testing.T) {
+		g := newSessionGatewayIn(t, dir, noProviders)
+		body := `{"provider": "store-a", ` + customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`) + "}"
+		status, resp := g.do(t, http.MethodPost, "/api/providers", body, nil)
+		require.Equal(t, http.StatusOK, status, resp)
+		status, resp = g.do(t, http.MethodPost, "/api/providers/store-a/keys", `{"name": "store-a-key", "value": "sk-store-a", "models": ["*"], "weight": 1}`, nil)
+		require.Less(t, status, 300, resp)
+	})
+	if !saved {
+		return
+	}
+	// The first request after the restart forwards the listed header.
+	g := newSessionGatewayIn(t, dir, noProviders)
+	status, body := g.do(t, http.MethodPost, "/v1/chat/completions", chatBody("store-a/gpt-4o-mini", false),
+		[][2]string{{"x-team-id", "t1"}, {"x-team-id", "t2"}, {"x-unlisted", "u"}})
+	require.Equal(t, http.StatusOK, status, body)
+	got := requireUpstreamCalls(t, "A", a, 1)
+	assertHeaderValues(t, "A", got, "x-team-id", []string{"t1", "t2"})
+	assertHeaderValues(t, "A", got, "x-unlisted", nil)
+}
+
+// failingReloadModels wraps the server's models manager so that ReloadProvider runs the real
+// reload (which rebuilds the capture matcher with the new provider's list) and then fails, which
+// drives the add endpoint into its rollback.
+type failingReloadModels struct {
+	*BifrostHTTPServer
+}
+
+// ReloadProvider runs the real reload, then reports a failure.
+func (f failingReloadModels) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*configstoreTables.TableProvider, error) {
+	_, _ = f.BifrostHTTPServer.ReloadProvider(ctx, provider, isNew)
+	return nil, fmt.Errorf("reload refused by the test")
+}
+
+// TestProviderForwardHeadersCaptureFollowsTheInventory pins that the capture side of
+// provider-level forwarding follows every write that changes the provider inventory, through
+// the real handlers: a provider created through the API forwards on its first request, a deleted
+// one and a failed create leave no capture behind, a global denylist edited after the list was
+// saved stops the header at capture, and removing and re-adding the last list while a stream is
+// running neither breaks the stream nor leaves the matcher stale. Each step builds on the state
+// the steps before it leave, so they run in order inside this one test rather than as subtests.
+func TestProviderForwardHeadersCaptureFollowsTheInventory(t *testing.T) {
+	a, b := newFakeUpstream(t), newFakeUpstream(t)
+	g := newSessionGateway(t, func(dir string) string {
+		return headerGatewayConfigJSON(dir, "", map[string]string{
+			"cap-b": customOpenAIProviderJSON(b.server.URL, ""),
+		})
+	})
+	team := [][2]string{{"x-team-id", "t1"}}
+	create := func(t *testing.T) {
+		t.Helper()
+		status, body := g.do(t, http.MethodPost, "/api/providers", `{"provider": "cap-a", `+customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-team-id"]`)+"}", nil)
+		require.Equal(t, http.StatusOK, status, body)
+		status, body = g.do(t, http.MethodPost, "/api/providers/cap-a/keys", `{"name": "cap-a-key", "value": "sk-cap-a", "models": ["*"], "weight": 1}`, nil)
+		require.Less(t, status, 300, body)
+	}
+	chat := func(t *testing.T, model string) {
+		t.Helper()
+		status, body := g.do(t, http.MethodPost, "/v1/chat/completions", chatBody(model, false), team)
+		require.Equal(t, http.StatusOK, status, body)
+	}
+	require.Nil(t, g.cfg.GetProviderForwardMatcher(), "no provider lists anything yet")
+
+	// Step: a provider created through the API forwards on its first request.
+	{
+		create(t)
+		require.NotNil(t, g.cfg.GetProviderForwardMatcher())
+		chat(t, "cap-a/gpt-4o-mini")
+		assertHeaderValues(t, "A", requireUpstreamCalls(t, "A", a, 1), "x-team-id", []string{"t1"})
+	}
+
+	// Step: deleting the provider leaves no capture behind.
+	{
+		status, body := g.do(t, http.MethodDelete, "/api/providers/cap-a", "", nil)
+		require.Equal(t, http.StatusOK, status, body)
+		require.Nil(t, g.cfg.GetProviderForwardMatcher(), "the only list is gone")
+		chat(t, "cap-b/gpt-4o-mini")
+		assertHeaderValues(t, "B", requireUpstreamCalls(t, "B", b, 1), "x-team-id", nil)
+	}
+
+	// Step: a failed create rolls the capture back.
+	{
+		r := router.New()
+		handlers.NewProviderHandler(failingReloadModels{g.server}, g.cfg, g.server.Client).RegisterRoutes(r)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		srv := newFastHTTPServer(r.Handler, 4, 64*1024, func(string, ...any) {})
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = ln.Close() })
+		failing := &headerGatewayHarness{baseURL: "http://" + ln.Addr().String(), client: &http.Client{Timeout: 30 * time.Second}}
+		status, body := failing.do(t, http.MethodPost, "/api/providers", `{"provider": "cap-r", `+customOpenAIProviderJSON(a.server.URL, `"forward_headers": ["x-rolled-back"]`)+"}", nil)
+		require.GreaterOrEqual(t, status, 400, body)
+		require.Nil(t, g.cfg.GetProviderForwardMatcher(), "the rollback rebuilt capture without the rolled-back list")
+		_, err = g.cfg.GetProviderConfigRaw("cap-r")
+		require.Error(t, err, "the provider was rolled back")
+	}
+
+	// Step: a global denylist edited after the list was saved stops the header.
+	{
+		create(t)
+		t.Cleanup(func() {
+			require.NoError(t, g.server.ReloadHeaderFilterConfig(context.Background(), &configstoreTables.GlobalHeaderFilterConfig{}))
+		})
+		require.NoError(t, g.server.ReloadHeaderFilterConfig(context.Background(), &configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-team-id"}}))
+		chat(t, "cap-a/gpt-4o-mini")
+		assertHeaderValues(t, "A", requireUpstreamCalls(t, "A", a, 1), "x-team-id", nil)
+		require.NoError(t, g.server.ReloadHeaderFilterConfig(context.Background(), &configstoreTables.GlobalHeaderFilterConfig{}))
+		chat(t, "cap-a/gpt-4o-mini")
+		assertHeaderValues(t, "A", requireUpstreamCalls(t, "A", a, 1), "x-team-id", []string{"t1"})
+	}
+
+	// Step: the last list removed and re-added while a stream runs.
+	{
+		hold, held := make(chan struct{}), make(chan struct{}, 1)
+		a.mu.Lock()
+		a.hold, a.held = hold, held
+		a.mu.Unlock()
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				close(hold)
+			}
+		}
+		t.Cleanup(func() {
+			release()
+			a.mu.Lock()
+			a.hold, a.held = nil, nil
+			a.mu.Unlock()
+		})
+		type result struct {
+			status int
+			body   string
+			err    error
+		}
+		done := make(chan result, 1)
+		go func() {
+			// The stream runs off the test goroutine, so it reports its error instead of asserting.
+			status, body, err := g.tryDo(http.MethodPost, "/v1/chat/completions", chatBody("cap-a/gpt-4o-mini", true), team)
+			done <- result{status, body, err}
+		}()
+		select {
+		case <-held:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the stream never reached the upstream")
+		}
+		assertHeaderValues(t, "A stream", requireUpstreamCalls(t, "A", a, 1), "x-team-id", []string{"t1"})
+
+		status, body := g.do(t, http.MethodPut, "/api/providers/cap-a", providerForwardPUT(a.server.URL, ""), nil)
+		require.Equal(t, http.StatusOK, status, body)
+		require.Nil(t, g.cfg.GetProviderForwardMatcher(), "the last list is gone")
+		chat(t, "cap-a/gpt-4o-mini")
+		assertHeaderValues(t, "A after removal", requireUpstreamCalls(t, "A", a, 1), "x-team-id", nil)
+
+		status, body = g.do(t, http.MethodPut, "/api/providers/cap-a", providerForwardPUT(a.server.URL, `"forward_headers": ["x-team-id"]`), nil)
+		require.Equal(t, http.StatusOK, status, body)
+		require.NotNil(t, g.cfg.GetProviderForwardMatcher())
+		chat(t, "cap-a/gpt-4o-mini")
+		assertHeaderValues(t, "A after re-add", requireUpstreamCalls(t, "A", a, 1), "x-team-id", []string{"t1"})
+
+		release()
+		select {
+		case r := <-done:
+			require.NoError(t, r.err, "the running stream's request")
+			require.Equal(t, http.StatusOK, r.status, r.body)
+			require.Contains(t, r.body, "[DONE]", "the running stream finished")
+		case <-time.After(10 * time.Second):
+			t.Fatal("the running stream never finished")
+		}
+	}
+}
+
+// recordingMCPServer is newEchoMCPServer with every request's headers recorded, so a test can
+// see which client headers reached the MCP server.
+type recordingMCPServer struct {
+	url     string
+	mu      sync.Mutex
+	headers []http.Header
+}
+
+// newRecordingMCPServer starts the echo MCP server behind a header recorder until the test ends.
+func newRecordingMCPServer(t *testing.T) *recordingMCPServer {
+	t.Helper()
+	s := mcpserver.NewMCPServer("echo-tools", "1.0.0", mcpserver.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echoes text."), mcpgo.WithString("text", mcpgo.Required())),
+		func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultText("echo: " + req.GetString("text", "")), nil
+		})
+	inner := mcpserver.NewStreamableHTTPServer(s)
+	rec := &recordingMCPServer{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.mu.Lock()
+		rec.headers = append(rec.headers, r.Header.Clone())
+		rec.mu.Unlock()
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	rec.url = ts.URL + "/mcp"
+	return rec
+}
+
+// sawHeader reports whether any recorded MCP request carried name with value, and forgets the
+// recorded requests.
+func (r *recordingMCPServer) sawHeader(name, value string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	found := false
+	for _, h := range r.headers {
+		if slices.Contains(h.Values(name), value) {
+			found = true
+		}
+	}
+	r.headers = nil
+	return found
+}
+
+// TestProviderForwardHeadersKeepMCPHeaderAllowlist pins the MCP header allowlist next to
+// provider-level forwarding. A header an MCP client allows still reaches the MCP server when a
+// provider lists headers, and never reaches a provider without a list. A provider wildcard that
+// covers it does not pull it upstream; only an exact entry for that name does.
+func TestProviderForwardHeadersKeepMCPHeaderAllowlist(t *testing.T) {
+	plain, wildcard, exact := newFakeUpstream(t), newFakeUpstream(t), newFakeUpstream(t)
+	mcp := newRecordingMCPServer(t)
+	g := newSessionGateway(t, func(dir string) string {
+		return headerGatewayConfigJSONWith(dir, "", fmt.Sprintf(`"mcp": {"client_configs": [{"client_id": "tools-client", "name": "tools",
+		"connection_type": "http", "connection_string": %q, "tools_to_execute": ["*"], "tools_to_auto_execute": ["*"],
+		"allowed_extra_headers": ["x-mcp-tenant"]}]}`, mcp.url), map[string]string{
+			"mcp-plain":    customOpenAIProviderJSON(plain.server.URL, ""),
+			"mcp-wildcard": customOpenAIProviderJSON(wildcard.server.URL, `"forward_headers": ["x-mcp-*"]`),
+			"mcp-exact":    customOpenAIProviderJSON(exact.server.URL, `"forward_headers": ["x-mcp-tenant"]`),
+		})
+	})
+	require.Eventually(t, func() bool {
+		return len(g.server.Client.GetAvailableMCPTools(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))) > 0
+	}, 10*time.Second, 50*time.Millisecond)
+	headers := [][2]string{{"x-mcp-tenant", "tenant-1"}}
+	toolTurn := func(t *testing.T, model string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"model": %q, "messages": [{"role": "user", "content": %q}]}`, model, toolTurnMarker)
+		status, resp := g.do(t, http.MethodPost, "/v1/chat/completions", body, headers)
+		require.Equal(t, http.StatusOK, status, resp)
+	}
+	for _, tc := range []struct {
+		model string
+		up    *fakeUpstream
+		want  []string
+	}{
+		{"mcp-plain/gpt-4o-mini", plain, nil},
+		{"mcp-wildcard/gpt-4o-mini", wildcard, nil},
+		{"mcp-exact/gpt-4o-mini", exact, []string{"tenant-1"}},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			toolTurn(t, tc.model)
+			got := requireUpstreamCalls(t, tc.model, tc.up, 2)
+			assertHeaderValues(t, tc.model, got, "x-mcp-tenant", tc.want)
+			require.True(t, mcp.sawHeader("x-mcp-tenant", "tenant-1"), "the MCP server still receives the header its client allows")
+		})
+	}
 }

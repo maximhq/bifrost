@@ -384,22 +384,29 @@ func TestWithCompiledForwardHeaders(t *testing.T) {
 	}
 }
 
-// TestNetworkConfigForwardHeadersNotInJSONYet pins that the Go field is not part of the JSON
-// shapes, so it cannot be set through config.json or the API and legacy bytes stay unchanged.
-func TestNetworkConfigForwardHeadersNotInJSONYet(t *testing.T) {
-	out, err := json.Marshal(NetworkConfig{ForwardHeaders: []string{"x-team-id"}})
+// TestNetworkConfigForwardHeadersJSONRoundTrip pins forward_headers on both hand-written JSON
+// shapes, and that a config without it marshals without the key, so legacy bytes stay unchanged.
+func TestNetworkConfigForwardHeadersJSONRoundTrip(t *testing.T) {
+	out, err := json.Marshal(NetworkConfig{ForwardHeaders: []string{"x-team-id", "x-tenant-*"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(out), "forward_headers") {
-		t.Fatalf("marshal must not carry forward_headers: %s", out)
+	if !strings.Contains(string(out), `"forward_headers":["x-team-id","x-tenant-*"]`) {
+		t.Fatalf("marshal must carry forward_headers: %s", out)
 	}
 	var nc NetworkConfig
-	if err := json.Unmarshal([]byte(`{"forward_headers":["x-team-id"]}`), &nc); err != nil {
+	if err := json.Unmarshal(out, &nc); err != nil {
 		t.Fatal(err)
 	}
-	if nc.ForwardHeaders != nil {
-		t.Fatal("unmarshal must not read forward_headers")
+	if strings.Join(nc.ForwardHeaders, ",") != "x-team-id,x-tenant-*" {
+		t.Fatalf("round trip = %v", nc.ForwardHeaders)
+	}
+	legacy, err := json.Marshal(NetworkConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(legacy), "forward_headers") {
+		t.Fatalf("an unset list must not add the key: %s", legacy)
 	}
 }
 
