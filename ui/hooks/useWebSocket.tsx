@@ -1,7 +1,7 @@
 import { getApiBaseUrl } from "@/lib/utils/port";
 import { getWebSocketUrl } from "@/lib/utils/port";
 import { isLoggingOut } from "@/lib/utils/logoutState";
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
 	WS_CONNECTING,
 	WS_OPEN,
@@ -65,7 +65,7 @@ export function WebSocketProvider({ children, path = "/ws" }: WebSocketProviderP
 		};
 	}, []);
 
-	const send = (data: any) => {
+	const send = useCallback((data: any) => {
 		if (wsRef.current?.readyState === WS_OPEN) {
 			try {
 				wsRef.current.send(typeof data === "string" ? data : JSON.stringify(data));
@@ -73,7 +73,7 @@ export function WebSocketProvider({ children, path = "/ws" }: WebSocketProviderP
 				console.error("Error sending message:", error);
 			}
 		}
-	};
+	}, []);
 
 	useEffect(() => {
 		let mounted = true;
@@ -209,7 +209,9 @@ export function WebSocketProvider({ children, path = "/ws" }: WebSocketProviderP
 		};
 	}, [path]);
 
-	return <WebSocketContext.Provider value={{ isConnected, ws: wsRef, subscribe, send }}>{children}</WebSocketContext.Provider>;
+	const contextValue = useMemo<WebSocketContextType>(() => ({ isConnected, ws: wsRef, subscribe, send }), [isConnected, subscribe, send]);
+
+	return <WebSocketContext.Provider value={contextValue}>{children}</WebSocketContext.Provider>;
 }
 
 export function useWebSocket() {
