@@ -280895,9 +280895,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// Older Codex clients call this route. ChatGPT's own answer (currently 404) is passed back unchanged; the gateway must not answer 405.",
-                  "pm.test(\"Codex compaction is not refused by the gateway\", function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.not.equal(405);",
+                  "// Older Codex clients call this route. ChatGPT's own answer is passed back unchanged.",
+                  "pm.test(\"Codex compaction gets ChatGPT's answer for the route, not a gateway or auth failure\", function () {",
+                  "  // 404 while chatgpt.com does not serve the route; 400 for this empty input once it does.",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.be.oneOf([400, 404]);",
                   "});",
                   "pm.test(\"Codex compaction reaches the ChatGPT backend through unary passthrough\", function () {",
                   "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
@@ -280957,9 +280958,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// ChatGPT's own answer (currently 404) is passed back unchanged; the gateway must not answer 405.",
-                  "pm.test(\"Codex memory summary is not refused by the gateway\", function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.not.equal(405);",
+                  "// ChatGPT's own answer is passed back unchanged.",
+                  "pm.test(\"Codex memory summary gets ChatGPT's answer for the route, not a gateway or auth failure\", function () {",
+                  "  // 404 while chatgpt.com does not serve the route; 400 for this empty input once it does.",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.be.oneOf([400, 404]);",
                   "});",
                   "pm.test(\"Codex memory summary reaches the ChatGPT backend through unary passthrough\", function () {",
                   "  pm.expect(pm.response.headers.get(\"x-bifrost-request-type\"), pm.response.text()).to.equal(\"passthrough\");",
