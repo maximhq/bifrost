@@ -107,7 +107,7 @@ func TestRewriteResponsesCustomTools(t *testing.T) {
 		{schemas.Groq, "openai/gpt-oss-120b"},
 	} {
 		original := customToolsResponsesRequest(target.provider, target.model)
-		got := RewriteResponsesCustomTools(nil, target.provider, original)
+		got := RewriteResponsesCustomTools(nil, target.provider, original, nil)
 		require.NotSame(t, original, got, target.provider)
 
 		tool := got.Params.Tools[0]
@@ -146,12 +146,12 @@ func TestRewriteResponsesCustomTools(t *testing.T) {
 func TestRewriteResponsesCustomTools_LeavesRequestAlone(t *testing.T) {
 	stubCustomToolsDatasheet(t)
 	supported := customToolsResponsesRequest(schemas.OpenAI, "gpt-5")
-	require.Same(t, supported, RewriteResponsesCustomTools(nil, schemas.OpenAI, supported), "a true row keeps custom tools")
+	require.Same(t, supported, RewriteResponsesCustomTools(nil, schemas.OpenAI, supported, nil), "a true row keeps custom tools")
 
 	plain := &schemas.BifrostResponsesRequest{Model: "claude-sonnet-4-5", Params: &schemas.ResponsesParameters{
 		Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("search")}},
 	}}
-	require.Same(t, plain, RewriteResponsesCustomTools(nil, schemas.Anthropic, plain))
+	require.Same(t, plain, RewriteResponsesCustomTools(nil, schemas.Anthropic, plain, nil))
 }
 
 // A custom tool nested in a namespace is rewritten in a copy and keyed by its namespace.
@@ -164,7 +164,7 @@ func TestRewriteResponsesCustomTools_Namespace(t *testing.T) {
 			{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("wait"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}},
 		}},
 	}}}}
-	got := RewriteResponsesCustomTools(nil, schemas.Bedrock, original)
+	got := RewriteResponsesCustomTools(nil, schemas.Bedrock, original, nil)
 	members := got.Params.Tools[0].ResponsesToolNamespace.Tools
 	require.Equal(t, schemas.ResponsesToolTypeFunction, members[0].Type)
 	require.Equal(t, schemas.ResponsesToolTypeFunction, members[1].Type)
@@ -196,32 +196,32 @@ func TestResponsesAdditionalToolsNeedHoist(t *testing.T) {
 		}}}
 	}
 	custom := `[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]`
-	require.True(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(custom)))
-	require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(`[{"type":"function","name":"wait"}]`)))
+	require.True(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(custom), nil))
+	require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(`[{"type":"function","name":"wait"}]`), nil))
 	supported := item(custom)
 	supported.Model = "gpt-5"
-	require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, supported))
+	require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, supported, nil))
 
 	// Only a decoded tool type counts: a name, description or schema value of "custom" does not.
 	for _, tools := range []string{
 		`[{"type":"function","name":"custom","description":"\"custom\"","parameters":{"type":"object","properties":{"kind":{"enum":["custom"]}}}}]`,
 		`[{"type":"namespace","name":"custom","tools":[{"type":"function","name":"custom"}]}]`,
 	} {
-		require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(tools)), tools)
+		require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(tools), nil), tools)
 	}
 	// An escaped type value and a custom tool in a nested namespace are still found.
 	escaped := item(`[{"type":"custom","name":"exec"}]`)
-	require.True(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, escaped))
+	require.True(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, escaped, nil))
 	require.Equal(t, `[{"type":"custom","name":"exec"}]`, string(escaped.Input[0].AdditionalTools), "the raw item is left untouched")
 	nested := `[{"type":"namespace","name":"outer","tools":[{"type":"namespace","name":"inner","tools":[{"type":"custom","name":"exec"}]}]}]`
-	require.True(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(nested)))
-	require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(`not json`)))
+	require.True(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(nested), nil))
+	require.False(t, ResponsesAdditionalToolsNeedHoist(nil, schemas.OpenAI, item(`not json`), nil))
 }
 
 func TestRewriteChatCustomTools(t *testing.T) {
 	stubCustomToolsDatasheet(t)
 	original := customChatRequest(schemas.Anthropic, "claude-sonnet-4-5")
-	got := RewriteChatCustomTools(nil, schemas.Anthropic, original)
+	got := RewriteChatCustomTools(nil, schemas.Anthropic, original, nil)
 
 	tool := got.Params.Tools[0]
 	require.Equal(t, schemas.ChatToolTypeFunction, tool.Type)
@@ -244,7 +244,7 @@ func TestRewriteChatCustomTools(t *testing.T) {
 	require.Equal(t, schemas.ChatToolChoiceTypeCustom, original.Params.ToolChoice.ChatToolChoiceStruct.Type)
 
 	supported := customChatRequest(schemas.OpenAI, "gpt-5")
-	require.Same(t, supported, RewriteChatCustomTools(nil, schemas.OpenAI, supported))
+	require.Same(t, supported, RewriteChatCustomTools(nil, schemas.OpenAI, supported, nil))
 }
 
 func TestRestoreResponsesCustomToolCalls(t *testing.T) {
@@ -464,7 +464,7 @@ func TestCustomToolNamesFromTools(t *testing.T) {
 		}},
 		{Type: schemas.ResponsesToolTypeWebSearch},
 	}}}
-	rewritten := RewriteResponsesCustomTools(nil, schemas.OpenAI, req)
+	rewritten := RewriteResponsesCustomTools(nil, schemas.OpenAI, req, nil)
 	require.Equal(t, map[string]struct{}{"apply_patch": {}, "freeform": {}}, rewritten.CustomToolNames)
 	require.Equal(t, rewritten.CustomToolNames, customToolNamesFromTools(rewritten.Params.Tools))
 
@@ -517,9 +517,9 @@ func BenchmarkRewriteCustomTools_NoCustomTools(b *testing.B) {
 	}}}
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = ResponsesAdditionalToolsNeedHoist(nil, schemas.Anthropic, responses)
-		_ = RewriteResponsesCustomTools(nil, schemas.Anthropic, responses)
-		_ = RewriteChatCustomTools(nil, schemas.Anthropic, chat)
+		_ = ResponsesAdditionalToolsNeedHoist(nil, schemas.Anthropic, responses, nil)
+		_ = RewriteResponsesCustomTools(nil, schemas.Anthropic, responses, nil)
+		_ = RewriteChatCustomTools(nil, schemas.Anthropic, chat, nil)
 	}
 }
 
@@ -528,7 +528,7 @@ func BenchmarkRewriteResponsesCustomTools_Rewrite(b *testing.B) {
 	request := customToolsResponsesRequest(schemas.Anthropic, "claude-sonnet-4-5")
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = RewriteResponsesCustomTools(nil, schemas.Anthropic, request)
+		_ = RewriteResponsesCustomTools(nil, schemas.Anthropic, request, nil)
 	}
 }
 
@@ -571,7 +571,7 @@ func TestRewriteChatCustomTools_History(t *testing.T) {
 		{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{customChatToolCall("1\"2")}}},
 		{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call_1")}, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")}},
 	}
-	got := RewriteChatCustomTools(nil, schemas.Anthropic, original)
+	got := RewriteChatCustomTools(nil, schemas.Anthropic, original, nil)
 
 	require.Equal(t, map[string]struct{}{"ApplyPatch": {}}, got.CustomToolNames)
 	call := got.Input[0].ChatAssistantMessage.ToolCalls[0]
@@ -583,11 +583,11 @@ func TestRewriteChatCustomTools_History(t *testing.T) {
 	require.NotNil(t, original.Input[0].ChatAssistantMessage.ToolCalls[0].Custom, "the caller's request is not mutated")
 
 	historyOnly := &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-4-5", Input: original.Input}
-	require.Nil(t, RewriteChatCustomTools(nil, schemas.Anthropic, historyOnly).Input[0].ChatAssistantMessage.ToolCalls[0].Custom)
+	require.Nil(t, RewriteChatCustomTools(nil, schemas.Anthropic, historyOnly, nil).Input[0].ChatAssistantMessage.ToolCalls[0].Custom)
 
 	supported := customChatRequest(schemas.OpenAI, "gpt-5")
 	supported.Input = original.Input
-	require.Same(t, supported, RewriteChatCustomTools(nil, schemas.OpenAI, supported))
+	require.Same(t, supported, RewriteChatCustomTools(nil, schemas.OpenAI, supported, nil))
 }
 
 func TestRestoreChatCustomToolCalls(t *testing.T) {
@@ -726,7 +726,7 @@ func TestRewriteChatCustomTools_AllowedTools(t *testing.T) {
 			{Type: "function", Function: schemas.ChatToolChoiceFunction{Name: "get_weather"}},
 		}},
 	}}
-	got := RewriteChatCustomTools(nil, schemas.Anthropic, original)
+	got := RewriteChatCustomTools(nil, schemas.Anthropic, original, nil)
 
 	entries := got.Params.ToolChoice.ChatToolChoiceStruct.AllowedTools.Tools
 	require.Equal(t, "function", entries[0].Type)
@@ -745,7 +745,7 @@ func TestRewriteChatCustomTools_NamelessTool(t *testing.T) {
 	original := customChatRequest(schemas.Anthropic, "claude-sonnet-4-5")
 	original.Params.ToolChoice = nil
 	original.Params.Tools = append(original.Params.Tools, schemas.ChatTool{Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{}})
-	got := RewriteChatCustomTools(nil, schemas.Anthropic, original)
+	got := RewriteChatCustomTools(nil, schemas.Anthropic, original, nil)
 
 	require.Equal(t, schemas.ChatToolTypeFunction, got.Params.Tools[0].Type)
 	require.Equal(t, schemas.ChatToolTypeCustom, got.Params.Tools[1].Type, "a nameless custom tool is left for the upstream to reject")
@@ -783,7 +783,7 @@ func TestRestoreResponsesToolCalls(t *testing.T) {
 
 func TestRestoreRetrievedCustomToolCalls(t *testing.T) {
 	stubCustomToolsDatasheet(t)
-	rewritten := RewriteResponsesCustomTools(nil, schemas.XAI, customToolsResponsesRequest(schemas.XAI, "grok-4"))
+	rewritten := RewriteResponsesCustomTools(nil, schemas.XAI, customToolsResponsesRequest(schemas.XAI, "grok-4"), nil)
 	resp := &schemas.BifrostResponsesResponse{Tools: rewritten.Params.Tools, Output: []schemas.ResponsesMessage{{
 		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: rewritten.Params.Tools[0].Name, Arguments: schemas.Ptr(`{"input":"x"}`)},
@@ -877,5 +877,38 @@ func BenchmarkCustomInputDecoder(b *testing.B) {
 				_ = d.push(tc.fragment)
 			}
 		})
+	}
+}
+
+func TestTruncatedCustomToolInput(t *testing.T) {
+	for _, raw := range []string{`{"input":"ABC`, ` { "input" : "a\nb\`, `{"input":"x\uD83D\uDE`, `{"input":"`, "{\"input\":\"x\xe2\x82"} {
+		var decoder customInputDecoder
+		var deltas strings.Builder
+		for i := 0; i < len(raw); i++ {
+			deltas.WriteString(decoder.push(raw[i : i+1]))
+		}
+		item := &schemas.ResponsesMessage{Status: schemas.Ptr("completed"), ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: &raw}}
+		functionCallAsCustomCall(item)
+		require.Equal(t, "incomplete", *item.Status)
+		require.Equal(t, deltas.String(), item.ResponsesCustomToolCall.Input)
+		require.Equal(t, deltas.String(), unwrapCustomToolInput(raw))
+	}
+}
+
+func TestIncompleteCustomToolEmptyArguments(t *testing.T) {
+	for _, args := range []string{"{}", `{"input":"{}"}`} {
+		resp := &schemas.BifrostResponsesResponse{Status: schemas.Ptr("incomplete"), Output: []schemas.ResponsesMessage{{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), Status: schemas.Ptr("completed"),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: schemas.Ptr("echo"), Arguments: &args},
+		}}}
+		restoreResponsesCustomToolCalls(map[string]struct{}{"echo": {}}, resp)
+		item := resp.Output[0]
+		if args == "{}" {
+			require.Empty(t, item.ResponsesCustomToolCall.Input)
+			require.Equal(t, "incomplete", *item.Status)
+		} else {
+			require.Equal(t, "{}", item.ResponsesCustomToolCall.Input)
+			require.Equal(t, "completed", *item.Status)
+		}
 	}
 }

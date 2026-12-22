@@ -39,9 +39,11 @@ func customToolParameters(syntax, definition string) *schemas.ToolFunctionParame
 	}
 }
 
-// customToolsUnsupported reports whether the model needs custom tools sent as function tools.
-func customToolsUnsupported(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
-	return !schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, model)).SupportsCustomTools(false)
+// Check the selected endpoint only when the model supports custom tools.
+// A nil callback uses model support alone.
+func supportsNativeCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, allowsNative func() bool) bool {
+	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, model))
+	return caps.SupportsCustomTools(false) && (allowsNative == nil || allowsNative())
 }
 
 // wrapCustomToolInput encodes a custom tool input as function call arguments.
@@ -55,16 +57,27 @@ func wrapCustomToolInput(input string) string {
 
 // unwrapCustomToolInput extracts the custom tool input, returning other arguments as-is.
 func unwrapCustomToolInput(arguments string) string {
-	field := GetJSONField([]byte(arguments), customToolInputParam)
-	if !field.Exists() {
-		return arguments
+	input, _ := decodeCustomToolInput(arguments)
+	return input
+}
+
+// A token limit can cut the string before its closing quote. Reuse the delta
+// decoder on that cold path so terminal events contain the same complete runes.
+func decodeCustomToolInput(arguments string) (input string, truncated bool) {
+	if field := GetJSONField([]byte(arguments), customToolInputParam); field.Exists() {
+		return field.String(), false
 	}
-	return field.String()
+	var d customInputDecoder
+	partial := d.push(arguments)
+	if !d.stopped && d.pos == len(customInputPrefix) {
+		return partial, true
+	}
+	return arguments, false
 }
 
 // RewriteChatCustomTools returns a copy of r with custom tools and replayed custom calls as
 // functions, or r unchanged. The copy records the rewritten names for RestoreChatCustomToolCalls.
-func RewriteChatCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+func RewriteChatCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostChatRequest, allowsNative func() bool) *schemas.BifrostChatRequest {
 	if r == nil {
 		return r
 	}
@@ -73,7 +86,7 @@ func RewriteChatCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelP
 	if !hasTools && !hasCalls {
 		return r
 	}
-	if !customToolsUnsupported(ctx, provider, r.Model) {
+	if supportsNativeCustomTools(ctx, provider, r.Model, allowsNative) {
 		return r
 	}
 	cp := *r
@@ -204,19 +217,17 @@ func chatCustomAllowedToolsAsFunctions(choice *schemas.ChatToolChoice) *schemas.
 }
 
 // ResponsesAdditionalToolsNeedHoist reports whether additional_tools may hold a custom tool to rewrite.
-func ResponsesAdditionalToolsNeedHoist(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest) bool {
+func ResponsesAdditionalToolsNeedHoist(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest, allowsNative func() bool) bool {
 	if r == nil {
 		return false
 	}
-	found := false
 	for _, message := range r.Input {
 		if message.Type != nil && *message.Type == schemas.ResponsesMessageTypeAdditionalTools &&
 			rawToolsHaveCustom(gjson.ParseBytes(message.AdditionalTools)) {
-			found = true
-			break
+			return !supportsNativeCustomTools(ctx, provider, r.Model, allowsNative)
 		}
 	}
-	return found && customToolsUnsupported(ctx, provider, r.Model)
+	return false
 }
 
 // rawToolsHaveCustom reports whether a raw tools array declares a custom tool, namespace members included.
@@ -235,7 +246,7 @@ func rawToolsHaveCustom(tools gjson.Result) bool {
 }
 
 // RewriteResponsesCustomTools returns a copy of r with custom tools and calls as functions, or r unchanged.
-func RewriteResponsesCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
+func RewriteResponsesCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest, allowsNative func() bool) *schemas.BifrostResponsesRequest {
 	if r == nil {
 		return r
 	}
@@ -244,7 +255,7 @@ func RewriteResponsesCustomTools(ctx *schemas.BifrostContext, provider schemas.M
 	if !hasTools && !hasItems {
 		return r
 	}
-	if !customToolsUnsupported(ctx, provider, r.Model) {
+	if supportsNativeCustomTools(ctx, provider, r.Model, allowsNative) {
 		return r
 	}
 	cp := *r
@@ -406,7 +417,11 @@ func functionCallAsCustomCall(item *schemas.ResponsesMessage) {
 	toolMessage := *item.ResponsesToolMessage
 	input := ""
 	if toolMessage.Arguments != nil {
-		input = unwrapCustomToolInput(*toolMessage.Arguments)
+		var truncated bool
+		input, truncated = decodeCustomToolInput(*toolMessage.Arguments)
+		if truncated {
+			item.Status = schemas.Ptr(schemas.ResponsesResponseStatusIncomplete)
+		}
 	}
 	toolMessage.Arguments = nil
 	toolMessage.ResponsesCustomToolCall = &schemas.ResponsesCustomToolCall{Input: input}
@@ -440,7 +455,15 @@ func restoreResponsesCustomToolCalls(names map[string]struct{}, resp *schemas.Bi
 		return
 	}
 	for i := range resp.Output {
-		restoreCustomToolCall(&resp.Output[i], names)
+		item := &resp.Output[i]
+		// Unary Converse can discard the entire unfinished argument string.
+		// Check the wire value before restoring a legitimate literal "{}" input.
+		empty := resp.Status != nil && *resp.Status == schemas.ResponsesResponseStatusIncomplete &&
+			item.ResponsesToolMessage != nil && item.Arguments != nil && *item.Arguments == "{}"
+		if restoreCustomToolCall(item, names) && empty {
+			item.ResponsesCustomToolCall.Input = ""
+			item.Status = schemas.Ptr(schemas.ResponsesResponseStatusIncomplete)
+		}
 	}
 }
 
@@ -497,7 +520,7 @@ func RewriteCompactionCustomCalls(ctx *schemas.BifrostContext, provider schemas.
 	if r == nil || !slices.ContainsFunc(r.Input, isCustomCallItem) {
 		return r, noCompactionRestore
 	}
-	if !customToolsUnsupported(ctx, provider, r.Model) {
+	if supportsNativeCustomTools(ctx, provider, r.Model, nil) {
 		return r, noCompactionRestore
 	}
 	callIDs := make(map[string]struct{})
@@ -748,7 +771,11 @@ func RestoreChatCustomToolCalls(prepared *schemas.BifrostChatRequest, resp *sche
 		calls := choice.Message.ChatAssistantMessage.ToolCalls
 		for i := range calls {
 			if isRewrittenChatCall(calls[i], names) {
-				calls[i] = functionCallAsChatCustomCall(calls[i], unwrapCustomToolInput(calls[i].Function.Arguments))
+				args := calls[i].Function.Arguments
+				if choice.FinishReason != nil && *choice.FinishReason == "length" && args == "{}" {
+					args = ""
+				}
+				calls[i] = functionCallAsChatCustomCall(calls[i], unwrapCustomToolInput(args))
 			}
 		}
 	}

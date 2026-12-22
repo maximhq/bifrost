@@ -3942,6 +3942,87 @@ func buildBedrockServerToolChoice(params *schemas.ChatParameters, filtered []sch
 	return json.RawMessage(bytes), true
 }
 
+// Apply controls after rebuilding toolConfig from history. Keep Chat choices
+// in their original form until GPT needs the Responses wire representation.
+func applyConverseToolControls(ctx *schemas.BifrostContext, req *BedrockConverseRequest, historyOnly bool, chat *schemas.ChatParameters, responses *schemas.ResponsesParameters) {
+	var parallel *bool
+	var chatChoice *schemas.ChatToolChoice
+	var choice *schemas.ResponsesToolChoice
+	if chat != nil {
+		parallel, chatChoice = chat.ParallelToolCalls, chat.ToolChoice
+	}
+	if responses != nil {
+		parallel, choice = responses.ParallelToolCalls, responses.ToolChoice
+	}
+	serial := parallel != nil && !*parallel
+	if !serial && (req.ToolConfig == nil || (!historyOnly && choice == nil && chatChoice == nil)) {
+		return
+	}
+	switch schemas.ResolveFamily(ctx, req.ModelID) {
+	case schemas.ModelFamilyAnthropic:
+		if !serial {
+			return
+		}
+		if chatChoice != nil && ((chatChoice.ChatToolChoiceStr != nil && *chatChoice.ChatToolChoiceStr == "none") ||
+			(chatChoice.ChatToolChoiceStruct != nil && chatChoice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone)) {
+			return
+		}
+		if !responsesChoiceNone(choice) {
+			applyBedrockParallelToolUse(req)
+		}
+	case schemas.ModelFamilyOpenAI:
+		if req.ToolConfig == nil {
+			return
+		}
+		if chatChoice != nil {
+			choice = chatChoice.ToResponsesToolChoice()
+		}
+		applyGPTToolControls(ctx, req, historyOnly, choice, serial)
+	}
+}
+
+func responsesChoiceNone(choice *schemas.ResponsesToolChoice) bool {
+	return choice != nil && ((choice.ResponsesToolChoiceStr != nil && *choice.ResponsesToolChoiceStr == "none") ||
+		(choice.ResponsesToolChoiceStruct != nil && choice.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
+}
+
+// Converse requires toolConfig to replay tool results. GPT accepts the
+// Responses controls through additionalModelRequestFields, so historical
+// definitions can stay on the wire without authorizing another call.
+func applyGPTToolControls(ctx *schemas.BifrostContext, req *BedrockConverseRequest, historyOnly bool, choice *schemas.ResponsesToolChoice, serial bool) {
+	var override any
+	if historyOnly {
+		override = "none"
+	} else if choice != nil && req.ToolConfig.ToolChoice == nil {
+		c := choice.ResponsesToolChoiceStruct
+		switch {
+		case responsesChoiceNone(choice):
+			override = "none"
+		case c != nil && c.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
+			allowed := *c
+			allowed.Tools = slices.Clone(c.Tools)
+			for i, t := range allowed.Tools {
+				if t.Name != nil {
+					allowed.Tools[i].Name = schemas.Ptr(bedrockAliasToolName(ctx, *t.Name))
+				}
+			}
+			override = &allowed
+		}
+	}
+	if override == nil && !serial {
+		return
+	}
+	if req.AdditionalModelRequestFields == nil {
+		req.AdditionalModelRequestFields = schemas.NewOrderedMap()
+	}
+	if override != nil {
+		req.AdditionalModelRequestFields.Set("tool_choice", override)
+	}
+	if serial {
+		req.AdditionalModelRequestFields.Set("parallel_tool_calls", false)
+	}
+}
+
 // applyBedrockParallelToolUse carries parallel_tool_calls=false to Claude, which Converse can
 // only express as additionalModelRequestFields.tool_choice.disable_parallel_tool_use.
 func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {

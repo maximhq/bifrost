@@ -1974,3 +1974,59 @@ func TestConverseToolDescriptionNeverEmpty(t *testing.T) {
 		}
 	})
 }
+
+func TestGPTConverseToolControls(t *testing.T) {
+	for _, tc := range []struct{ name, choice string }{
+		{"none", `"none"`},
+		{"allowed", `{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"red.echo"}}]}}`},
+		{"history", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "global.openai.gpt-6.2-sol",
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Echo")}}},
+				Params: &schemas.ChatParameters{ParallelToolCalls: schemas.Ptr(false)}}
+			if tc.choice != "" {
+				req.Params.Tools = parallelChatTools("red.echo", "blue")
+				for _, tool := range req.Params.Tools {
+					tool.Function.Parameters = &schemas.ToolFunctionParameters{Type: "object"}
+				}
+				if err := json.Unmarshal([]byte(tc.choice), &req.Params.ToolChoice); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				req.Input = append(req.Input, schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+					ID: schemas.Ptr("call_1"), Type: schemas.Ptr("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("blue"), Arguments: "{}"},
+				}}}}, schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call_1")}, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("OK")}})
+			}
+			chat, err := ToBedrockChatCompletionRequest(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responses, err := ToBedrockResponsesRequest(ctx, req.ToResponsesRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for api, out := range map[string]*BedrockConverseRequest{"chat": chat, "responses": responses} {
+				if out.ToolConfig == nil || out.AdditionalModelRequestFields == nil {
+					t.Fatalf("%s: missing config", api)
+				}
+				fields, err := providerUtils.MarshalSorted(out.AdditionalModelRequestFields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if providerUtils.GetJSONField(fields, "parallel_tool_calls").Raw != "false" {
+					t.Errorf("%s: %s", api, fields)
+				}
+				choice := providerUtils.GetJSONField(fields, "tool_choice")
+				if tc.name == "allowed" {
+					if choice.Get("type").String() != "allowed_tools" || choice.Get("mode").String() != "required" || choice.Get("tools.0.name").String() != out.ToolConfig.Tools[0].ToolSpec.Name {
+						t.Errorf("%s: %s", api, fields)
+					}
+				} else if choice.String() != "none" {
+					t.Errorf("%s: %s", api, fields)
+				}
+			}
+		})
+	}
+}

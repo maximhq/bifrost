@@ -3140,18 +3140,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	}
 
 	// Ensure tool config is present when tool content exists (similar to Chat Completions)
+	hadConfig := bedrockReq.ToolConfig != nil
 	ensureResponsesToolConfigForConversation(ctx, bifrostReq, bedrockReq)
-
-	// After the history rebuild, so the flag also covers tools rebuilt from it.
-	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
-		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
-		if !none {
-			applyBedrockParallelToolUse(bedrockReq)
-		}
-	}
+	applyConverseToolControls(ctx, bedrockReq, !hadConfig, nil, bifrostReq.Params)
 
 	if !caps.SupportsConverseToolResultImages(schemas.BedrockModelSupportsToolResultImages(capModel)) {
 		hoistToolResultImages(bedrockReq)

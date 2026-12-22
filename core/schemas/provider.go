@@ -946,6 +946,12 @@ type ResponsesLifecycleProvider interface {
 	ResponsesInputItems(ctx *BifrostContext, key Key, req *BifrostResponsesInputItemsRequest) (*BifrostResponsesInputItemsResponse, *BifrostError)
 }
 
+// CustomToolProvider lets a provider veto native custom tools on the endpoint
+// selected for this attempt.
+type CustomToolProvider interface {
+	SupportsCustomTools(ctx *BifrostContext, key Key, model string, requestType RequestType) bool
+}
+
 // ResponsesNamespaceToolProvider is an optional interface for providers whose
 // support for OpenAI Responses `namespace` tools depends on how the attempt is
 // routed, not on the provider key alone. Bedrock is the case: a gpt model goes to
