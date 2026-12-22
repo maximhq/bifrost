@@ -12,6 +12,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 - Added `bifrost.plugins.otel.config.metrics_max_export_batch_size` (`metrics_max_export_batch_size`, also accepted per entry in `profiles`): the maximum number of metric data points in one OTLP export request, for backends that cap request size. Larger exports are split into several requests. `0` or unset sets no limit on the profile; a limit from the `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable still applies.
 - `bifrost.agents[].discovery_auth` and `runtime_auth` now accept `type: aws_sigv4` with an `aws_sigv4` block (`region`, `service`, `role_arn`, `external_id`, `session_name`): sign requests to agents on Amazon Bedrock AgentCore Runtime with the pod's AWS identity.
+- Added `bifrost.providers.<name>.network_config.forward_headers`, rendered into that provider's `network_config.forward_headers`: client request headers that provider forwards upstream, by exact name or a prefix ending in `*`. Credential, connection, `origin`, `a2a-notification-token`, `x-bf-*`, `x-bifrost-*` and `sec-websocket-*` names are refused, and a provider with a list gives every realtime and WebSocket session its own upstream connection.
 
 ### 2.1.54
 

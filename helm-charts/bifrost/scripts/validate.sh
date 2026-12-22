@@ -56,6 +56,21 @@ else
     exit 1
 fi
 
+# A provider's network_config.forward_headers reaches the rendered config.json, every entry in order
+print_info "Checking provider forward_headers in the rendered config..."
+FORWARD_PROVIDER='{"keys":[{"name":"validate","value":"sk-validate","weight":1,"models":["*"]}],"network_config":{"forward_headers":["x-team-id","x-tenant-*"]}}'
+if helm template test-release "$CHART_DIR" --set image.tag=validate --set-json "bifrost.providers.openai=$FORWARD_PROVIDER" \
+    | grep -qF '"network_config":{"forward_headers":["x-team-id","x-tenant-*"]}'; then
+    print_success "forward_headers rendered with both entries"
+else
+    print_error "forward_headers missing from the rendered config"
+    exit 1
+fi
+helm template test-release "$CHART_DIR" --set image.tag=validate --set-json 'bifrost.providers.openai={"keys":[{"name":"validate","value":"sk-validate","weight":1,"models":["*"]}],"network_config":{"forward_headers":["X-BF-VK"]}}' > /dev/null 2>&1 && { print_error "an x-bf-* forward_headers entry passed the chart schema"; exit 1; }
+for refused in Sec-WebSocket-Protocol Origin 'x-bifrost-*'; do
+    helm template test-release "$CHART_DIR" --set image.tag=validate --set-json "bifrost.providers.openai={\"keys\":[{\"name\":\"validate\",\"value\":\"sk-validate\",\"weight\":1,\"models\":[\"*\"]}],\"network_config\":{\"forward_headers\":[\"$refused\"]}}" > /dev/null 2>&1 && { print_error "forward_headers entry $refused passed the chart schema"; exit 1; }
+done
+
 # Template the chart with default values
 print_info "Templating chart with default values..."
 if helm template test-release "$CHART_DIR" > /dev/null; then
