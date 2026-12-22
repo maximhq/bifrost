@@ -91,6 +91,48 @@ func (c *ForwardCandidates) MarkExactOnly(name string) {
 	c.exactOnly[name] = struct{}{}
 }
 
+// IsExactOnly reports whether only an exact list entry may forward this name. Nil-safe.
+func (c *ForwardCandidates) IsExactOnly(name string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.exactOnly[name]
+	return ok
+}
+
+// Without returns the candidates minus the names in drop, or nil when none is left. When drop
+// names no candidate it returns c itself; otherwise the new set shares c's value slices, which
+// are read-only once stored. O(C) for C candidate names.
+func (c *ForwardCandidates) Without(drop map[string]struct{}) *ForwardCandidates {
+	if c == nil {
+		return nil
+	}
+	kept := 0
+	for _, name := range c.names {
+		if _, ok := drop[name]; !ok {
+			kept++
+		}
+	}
+	if kept == len(c.names) {
+		return c
+	}
+	if kept == 0 {
+		return nil
+	}
+	out := &ForwardCandidates{names: make([]string, 0, kept), values: make(map[string][]string, kept)}
+	for _, name := range c.names {
+		if _, ok := drop[name]; ok {
+			continue
+		}
+		out.names = append(out.names, name)
+		out.values[name] = c.values[name]
+		if _, exact := c.exactOnly[name]; exact {
+			out.MarkExactOnly(name)
+		}
+	}
+	return out
+}
+
 // Len returns the number of candidate names. Nil-safe.
 func (c *ForwardCandidates) Len() int {
 	if c == nil {

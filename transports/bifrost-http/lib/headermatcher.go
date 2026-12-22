@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"iter"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -89,4 +90,125 @@ func (m *HeaderMatcher) ShouldAllow(headerName string) bool {
 		return false
 	}
 	return true
+}
+
+// ProviderForwardMatcher is the capture-side union of every provider's forward_headers list. It
+// only decides which client headers are kept as candidates; the list of the provider that serves
+// a delivery decides what is forwarded, so a stale union can never forward more. Nil when no
+// provider has a list, which is the feature-off case.
+type ProviderForwardMatcher struct {
+	union *schemas.HeaderPatternMatcher
+}
+
+// NewProviderForwardMatcher compiles the union of normalized forward_headers lists. Returns nil
+// when no pattern remains.
+func NewProviderForwardMatcher(patterns []string) *ProviderForwardMatcher {
+	union := schemas.NewHeaderPatternMatcher(patterns)
+	if union == nil {
+		return nil
+	}
+	return &ProviderForwardMatcher{union: union}
+}
+
+// providerForwardMatcherFrom returns the store's capture matcher, or nil when no provider has a
+// list.
+func providerForwardMatcherFrom(store HandlerStore) *ProviderForwardMatcher {
+	return store.GetProviderForwardMatcher()
+}
+
+// forwardCapture collects provider-level forwarding candidates while a caller walks the request
+// headers once. See CaptureForwardCandidates for the rules.
+type forwardCapture struct {
+	matcher    *ProviderForwardMatcher
+	global     *HeaderMatcher
+	mcp        schemas.WhiteList
+	candidates *schemas.ForwardCandidates
+	nominated  []string
+}
+
+// newForwardCapture returns a capture for one request, or nil when m is nil (feature off).
+func newForwardCapture(m *ProviderForwardMatcher, global *HeaderMatcher, mcp schemas.WhiteList) *forwardCapture {
+	if m == nil {
+		return nil
+	}
+	return &forwardCapture{matcher: m, global: global, mcp: mcp}
+}
+
+// observe looks at one header occurrence; name must be lowercased and owned by the caller (it is
+// stored as is). A name that matches no list costs no allocation. Time O((1 + U + D) * L) for U
+// union prefixes, D global denylist prefixes and name length L, plus O(M * L) for a name a list
+// matches, which is checked against the M MCP allowlist entries. A Connection header costs
+// O(len(value)) and allocates a copy of the value plus the slice of nominated names.
+func (fc *forwardCapture) observe(name string, value []byte) {
+	if name == "connection" {
+		for token := range strings.SplitSeq(string(value), ",") {
+			if token = strings.ToLower(strings.TrimSpace(token)); token != "" {
+				fc.nominated = append(fc.nominated, token)
+			}
+		}
+		return
+	}
+	if !fc.matcher.union.Matches(name) || schemas.IsForwardRefusedHeader(name) || fc.global.MatchesDenyNil(name) {
+		return
+	}
+	mcpNamed, _ := matchMCPHeaderAllowlist(fc.mcp, name)
+	if mcpNamed && !fc.matcher.union.Names(name) {
+		return
+	}
+	if fc.candidates == nil {
+		fc.candidates = schemas.NewForwardCandidates(4)
+	}
+	fc.candidates.Add(name, string(value))
+	if mcpNamed {
+		fc.candidates.MarkExactOnly(name)
+	}
+}
+
+// finish returns the candidates, without any name the Connection header nominated, or nil. The
+// nominations are indexed once; when none names a candidate the set is returned as is, and
+// otherwise the surviving entries keep their value slices. O(N + C) for N nominations and C
+// candidate names.
+func (fc *forwardCapture) finish() *schemas.ForwardCandidates {
+	if fc == nil {
+		return nil
+	}
+	if fc.candidates == nil || len(fc.nominated) == 0 {
+		return fc.candidates
+	}
+	nominated := make(map[string]struct{}, len(fc.nominated))
+	for _, name := range fc.nominated {
+		nominated[name] = struct{}{}
+	}
+	return fc.candidates.Without(nominated)
+}
+
+// CaptureForwardCandidates returns the client headers that some provider's forward_headers list
+// may forward, or nil when there are none or m is nil. It drops names provider-level forwarding
+// refuses (schemas.IsForwardRefusedHeader), names the global denylist matches, and names the
+// request's Connection header nominates. A header an MCP client names is kept only when a list
+// names it exactly, and is marked so that only an exact entry forwards it. Used by session
+// ingresses (realtime, WebSocket); the HTTP request path captures inside its own header walk.
+//
+// Time O(H * (1 + U + D) * L) for H header occurrences, U union prefixes, D global denylist
+// prefixes and name length L, plus O(M * L) per name a list matches for the M MCP allowlist
+// entries. Every name is lowercased into a new string before matching, so each header occurrence
+// allocates once even when it matches no list.
+func CaptureForwardCandidates(m *ProviderForwardMatcher, global *HeaderMatcher, mcpAllowlist schemas.WhiteList, headers iter.Seq2[[]byte, []byte]) *schemas.ForwardCandidates {
+	fc := newForwardCapture(m, global, mcpAllowlist)
+	if fc == nil {
+		return nil
+	}
+	for key, value := range headers {
+		fc.observe(strings.ToLower(string(key)), value)
+	}
+	return fc.finish()
+}
+
+// MatchesDenyNil reports whether a lowercased name matches the global denylist; false for a nil
+// matcher.
+func (m *HeaderMatcher) MatchesDenyNil(headerName string) bool {
+	if m == nil {
+		return false
+	}
+	return m.deny.Matches(headerName)
 }

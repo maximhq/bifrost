@@ -49,6 +49,9 @@ func (m *mockHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher {
 	return m.headerMatcher
 }
 
+// GetProviderForwardMatcher returns nil: no provider has a forward_headers list.
+func (m *mockHandlerStore) GetProviderForwardMatcher() *lib.ProviderForwardMatcher { return nil }
+
 func (m *mockHandlerStore) GetStreamChunkInterceptor() lib.StreamChunkInterceptor {
 	return nil
 }

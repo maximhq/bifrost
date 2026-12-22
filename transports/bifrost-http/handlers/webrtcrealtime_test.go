@@ -132,6 +132,9 @@ type testHandlerStore struct {
 }
 
 func (s testHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher { return nil }
+
+// GetProviderForwardMatcher returns nil: no provider has a forward_headers list.
+func (s testHandlerStore) GetProviderForwardMatcher() *lib.ProviderForwardMatcher { return nil }
 func (s testHandlerStore) GetStreamChunkInterceptor() lib.StreamChunkInterceptor {
 	return nil
 }

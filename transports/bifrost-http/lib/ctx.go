@@ -478,9 +478,18 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 	}
 
+	// Provider-level header forwarding capture; nil, and skipped per header, when no provider
+	// has a forward_headers list.
+	var fwdCapture *forwardCapture
+	if store != nil {
+		fwdCapture = newForwardCapture(providerForwardMatcherFrom(store), matcher, mcpHeaderCombinedAllowlist)
+	}
 	// Then process other headers
 	ctx.Request.Header.All()(func(key, value []byte) bool {
 		keyStr := strings.ToLower(string(key))
+		if fwdCapture != nil {
+			fwdCapture.observe(keyStr, value)
+		}
 		if keyStr == "baggage" {
 			if sessionID := ParseSessionIDFromBaggage(string(value)); sessionID != "" {
 				bifrostCtx.SetValue(schemas.BifrostContextKeyParentRequestID, sessionID)
@@ -892,6 +901,12 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		return true
 	})
+
+	// Provider-level header forwarding: keep the client headers some provider's list may forward.
+	// The provider serving each delivery selects from them.
+	if candidates := fwdCapture.finish(); candidates != nil {
+		bifrostCtx.SetForwardCandidates(candidates)
+	}
 
 	// Store the collected maxim tags in the context
 	if len(maximTags) > 0 {
