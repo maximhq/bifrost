@@ -5854,3 +5854,31 @@ func assertToolUseResponse(t *testing.T, resp *schemas.BifrostResponsesResponse)
 		t.Errorf("stop_reason = %q, want %q", result.StopReason, AnthropicStopReasonToolUse)
 	}
 }
+
+// azureResponsesToolCallStreamEvents is a gpt-4o tool-call turn as streamed by
+// Azure's /openai/v1/responses route: response.completed carries the function_call
+// output and status "completed" but no stop reason.
+var azureResponsesToolCallStreamEvents = []string{
+	`{"type":"response.created","sequence_number":0,"response":{"id":"resp_az1","object":"response","created_at":1759500000,"status":"in_progress","model":"gpt-4o","output":[]}}`,
+	`{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"fc_az1","type":"function_call","status":"in_progress","arguments":"","call_id":"call_az1","name":"get_weather"}}`,
+	`{"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_az1","output_index":0,"delta":"{\"city\":"}`,
+	`{"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"fc_az1","output_index":0,"delta":"\"Paris\"}"}`,
+	`{"type":"response.function_call_arguments.done","sequence_number":4,"item_id":"fc_az1","output_index":0,"arguments":"{\"city\":\"Paris\"}"}`,
+	`{"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":{"id":"fc_az1","type":"function_call","status":"completed","arguments":"{\"city\":\"Paris\"}","call_id":"call_az1","name":"get_weather"}}`,
+	`{"type":"response.completed","sequence_number":6,"response":{"id":"resp_az1","object":"response","created_at":1759500000,"status":"completed","model":"gpt-4o","output":[{"id":"fc_az1","type":"function_call","status":"completed","arguments":"{\"city\":\"Paris\"}","call_id":"call_az1","name":"get_weather"}],"usage":{"input_tokens":60,"output_tokens":16,"total_tokens":76}}}`,
+}
+
+// azureResponsesToolCallBody is the non-streaming /openai/v1/responses body for
+// the same turn.
+const azureResponsesToolCallBody = `{"id":"resp_az1","object":"response","created_at":1759500000,"status":"completed","model":"gpt-4o","output":[{"id":"fc_az1","type":"function_call","status":"completed","arguments":"{\"city\":\"Paris\"}","call_id":"call_az1","name":"get_weather"}],"usage":{"input_tokens":60,"output_tokens":16,"total_tokens":76}}`
+
+// azureChatToolCallChunks is the same turn streamed by Azure chat completions,
+// finishing with finish_reason "tool_calls".
+var azureChatToolCallChunks = []string{
+	`{"id":"chatcmpl-az1","object":"chat.completion.chunk","created":1759500000,"model":"gpt-4o-2024-11-20","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_az1","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}`,
+	`{"id":"chatcmpl-az1","object":"chat.completion.chunk","created":1759500000,"model":"gpt-4o-2024-11-20","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":null}]}`,
+	`{"id":"chatcmpl-az1","object":"chat.completion.chunk","created":1759500000,"model":"gpt-4o-2024-11-20","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+}
+
+// azureChatToolCallBody is the non-streaming Azure chat completion for the turn.
+const azureChatToolCallBody = `{"id":"chatcmpl-az1","object":"chat.completion","created":1759500000,"model":"gpt-4o-2024-11-20","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_az1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":60,"completion_tokens":16,"total_tokens":76}}`
