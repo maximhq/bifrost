@@ -202,6 +202,53 @@ const withImage = (prompt, dataUrl) =>
     },
   ]);
 
+// Two tiny one-page PDFs that each print one word, as data URLs, so the file-attachment rows never
+// depend on a remote fetch by the provider.
+function textPdf(word) {
+  const content = `BT /F1 24 Tf 72 700 Td (${word}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  objects.forEach((object, i) => {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return "data:application/pdf;base64," + Buffer.from(pdf, "latin1").toString("base64");
+}
+const PDF_APPLE = textPdf("APPLE");
+const PDF_BANANA = textPdf("BANANA");
+// The same prompt with a PDF attached, on chat and on Responses.
+const withFile = (prompt, dataUrl) =>
+  chatMessages([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: prompt },
+        { type: "file", file: { filename: "scw.pdf", file_data: dataUrl } },
+      ],
+    },
+  ]);
+const responsesFile = (prompt, dataUrl) =>
+  responses([
+    {
+      role: "user",
+      content: [
+        { type: "input_text", text: prompt },
+        { type: "input_file", filename: "scw.pdf", file_data: dataUrl },
+      ],
+    },
+  ]);
+
 const fn = (name, description, props) => ({
   type: "function",
   function: { name, description, parameters: { type: "object", properties: props, required: Object.keys(props) } },
@@ -613,6 +660,11 @@ function folderD() {
     write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true, save: "d27s" } }),
     hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", headersMatch: "stream", stream: { done: true, finalOnly: true, compare: "d27s" } }),
     miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { done: true, finalOnly: true } }),
+    // D28: a PDF attached to the newest message is part of the cache key. Two requests with the same
+    // text and different PDFs must not share an entry.
+    write("D28 write with a PDF", "chat", withFile("D28: which word is printed on this page? One word.", PDF_APPLE), [H.key("d28")], { save: "d28" }),
+    hit("D28 the same PDF hits", "chat", withFile("D28: which word is printed on this page? One word.", PDF_APPLE), [H.key("d28")], { same: "d28" }),
+    miss("D28 another PDF with the same text misses", "chat", withFile("D28: which word is printed on this page? One word.", PDF_BANANA), [H.key("d28")], { distinct: ["d28"] }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -705,6 +757,10 @@ function folderX() {
     }),
     miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
     miss("X13 the stream with strict false misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word", false) }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
+    // X14: the same on Responses: an input_file attached to the newest message is part of the cache key.
+    write("X14 responses write with a PDF", "responses", responsesFile("X14: which word is printed on this page? One word.", PDF_APPLE), [H.key("x14")], { save: "x14" }),
+    hit("X14 the same PDF hits", "responses", responsesFile("X14: which word is printed on this page? One word.", PDF_APPLE), [H.key("x14")], { same: "x14" }),
+    miss("X14 another PDF with the same text misses", "responses", responsesFile("X14: which word is printed on this page? One word.", PDF_BANANA), [H.key("x14")], { distinct: ["x14"] }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1330,6 +1386,20 @@ function folderS() {
       ...embedded,
       stream: { done: true, finalOnly: true },
     }),
+    // S35: a PDF on the newest message in semantic mode. The exact repeat is a direct hit, the paraphrase
+    // with the same PDF is a semantic hit, and the same text or its paraphrase with another PDF misses,
+    // since the PDF is part of the exact key and the embedded text alone cannot tell two PDFs apart.
+    write("S35 write with a PDF", "chat", withFile(p2.canonical, PDF_APPLE), [H.key("s35")], { save: "s35", ...embedded }),
+    hit("S35 the exact repeat is a direct hit", "chat", withFile(p2.canonical, PDF_APPLE), [H.key("s35")], { same: "s35" }),
+    hit("S35 the paraphrase with the same PDF is a semantic hit", "chat", withFile(p2.paraphrase, PDF_APPLE), [H.key("s35")], semanticHit("s35")),
+    miss("S35 the exact prompt with another PDF misses", "chat", withFile(p2.canonical, PDF_BANANA), [H.key("s35")], { distinct: ["s35"], ...embedded }),
+    miss("S35 the paraphrase with another PDF misses", "chat", withFile(p2.paraphrase, PDF_BANANA), [H.key("s35")], { distinct: ["s35"], ...embedded }),
+    // S36: the same on Responses with an input_file.
+    write("S36 responses write with a PDF", "responses", responsesFile(p3.canonical, PDF_APPLE), [H.key("s36")], { save: "s36", ...embedded }),
+    hit("S36 the exact repeat is a direct hit", "responses", responsesFile(p3.canonical, PDF_APPLE), [H.key("s36")], { same: "s36" }),
+    hit("S36 the paraphrase with the same PDF is a semantic hit", "responses", responsesFile(p3.paraphrase, PDF_APPLE), [H.key("s36")], semanticHit("s36")),
+    miss("S36 the exact prompt with another PDF misses", "responses", responsesFile(p3.canonical, PDF_BANANA), [H.key("s36")], { distinct: ["s36"], ...embedded }),
+    miss("S36 the paraphrase with another PDF misses", "responses", responsesFile(p3.paraphrase, PDF_BANANA), [H.key("s36")], { distinct: ["s36"], ...embedded }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
