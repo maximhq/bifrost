@@ -4980,6 +4980,54 @@ const AUTH73 = folder("AUTH-73 A stand-in sign-in the MCP server rejects is foll
   restoreConfig("AUTH-73"),
 ]);
 
+// flowCreds keeps a start's state and code_challenge in <v>_st and <v>_cc ("save"), or checks them against the kept
+// ones: "same" for an attempt handed back unchanged, "rotated" for a fresh one.
+const flowCreds = (v, how) => A.custom(how === "save" ? "keep the state and code_challenge" : `state and code_challenge are ${how === "same" ? "the same as the first start's" : "new"}`, [
+  QS_FN,
+  "var q = qs(pm.response.json().authorize_url);",
+  ...(how === "save" ? [`pm.collectionVariables.set(${lit(v + "_st")}, q.state || '');`, `pm.collectionVariables.set(${lit(v + "_cc")}, q.code_challenge || '');`] : [
+    `pm.expect(q.state, 'state, body: ' + pm.response.text()).to${how === "same" ? "" : ".not"}.equal(pm.collectionVariables.get(${lit(v + "_st")}));`,
+    `pm.expect(q.code_challenge, 'code_challenge, body: ' + pm.response.text()).to${how === "same" ? "" : ".not"}.equal(pm.collectionVariables.get(${lit(v + "_cc")}));`,
+  ]),
+]);
+const flowExpiry = (v, how) => A.custom(how === "save" ? "keep expires_at" : "expires_at is unchanged", [how === "save"
+  ? `pm.collectionVariables.set(${lit(v + "_exp")}, pm.response.json().expires_at || '');`
+  : `pm.expect(pm.response.json().expires_at, 'body: ' + pm.response.text()).to.equal(pm.collectionVariables.get(${lit(v + "_exp")}));`]);
+// keptAttempt opens a flow as the caller, starts it, calls the tool again while it is pending, and checks the second
+// call names the same flow, with the same expiry, state and code_challenge, so the consent opened first still completes.
+const keptAttempt = (id, mode, v, caller, identity) => [
+  execTool(id, `${mode} mode: the first execute opens a flow`, "auth81-echo_tool", [A.status(400), authFlow("auth81", { saveAs: v, tempToken: true })], caller),
+  flowDetail(id, `${mode} mode: the flow is pending`, v, [A.status(200), A.jsonEquals("flow_mode", mode), A.jsonEquals("status", "pending"), flowExpiry(v, "save")], TT(v)),
+  flowStart(id, `${mode} mode: start the flow, as a browser on the consent page has`, v, [A.status(200), startUrl("auth81"), flowCreds(v, "save")], TT(v)),
+  execTool(id, `${mode} mode: executing again while consent is open names the same flow`, "auth81-echo_tool", [A.status(400), authFlow("auth81", { sameAs: v, tempToken: true })], caller),
+  execTool(id, `${mode} mode: and a third time`, "auth81-echo_tool", [A.status(400), authFlow("auth81", { sameAs: v, tempToken: true })], caller),
+  flowDetail(id, `${mode} mode: the flow's expiry has not moved`, v, [A.status(200), A.jsonEquals("status", "pending"), flowExpiry(v, "same")], TT(v)),
+  request(id, `${mode} mode: starting again returns the same state and code_challenge`, "GET", `${PU_FLOWS}{{${v}}}/start`, { ...TT(v), asserts: [A.status(200), startUrl("auth81"), flowCreds(v, "same")] }),
+  consentAs(id, `${mode} mode: consent as ${identity} on the URL from the first start`, v, identity),
+  followCallback(id, `${mode} mode: the callback for the first start completes the sign-in`, v, [A.status(302), locationEnds(PU_SUCCESS)]),
+  execTool(id, `${mode} mode: execute after the sign-in`, "auth81-echo_tool", [A.status(200)], caller),
+];
+const AUTH81 = folder("AUTH-81 A tool call while a per-user sign-in is at the consent page keeps that sign-in's state", `Setup: ${PU_TEXT(true)}; ${PU_SERVER_TEXT("auth81")}, verified as admin; two VKs granted every tool of auth81, and a caller sending x-bf-mcp-session-id auth81-sess1. Each caller opens a flow, starts it, and calls the tool again before consenting.`, [
+  ...puConfig("AUTH-81", true),
+  ...puConnect("AUTH-81", "auth81"),
+  puVK("AUTH-81", "first", "auth81", "auth81_vk1"),
+  puVK("AUTH-81", "second", "auth81", "auth81_vk2"),
+  ...keptAttempt("AUTH-81", "session", "auth81_sf", { session: "auth81-sess1" }, "alice"),
+  followCallback("AUTH-81", "session mode: the same callback a second time is refused", "auth81_sf", [A.status(302), A.custom("Location is not the success page", ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc, 'Location: ' + loc + ', body: ' + pm.response.text()).to.include('status=failed');`])]),
+  ...keptAttempt("AUTH-81", "vk", "auth81_vf", vkExec("auth81_vk1"), "bob"),
+  execTool("AUTH-81", "vk mode: the second VK gets a flow of its own", "auth81-echo_tool", [A.status(400), keepFlow("auth81_vf2", "auth81_vf"), authFlow("auth81", { saveAs: "auth81_vf2", tempToken: true })], vkExec("auth81_vk2")),
+  mockGet("AUTH-81", "auth81", "one call each ran as alice and bob", [identityCallsAre({ alice: 1, bob: 1 })]),
+  reauthorizeTo("AUTH-81", "admin mode: reauthorize", "auth81-u", "auth81", null, [A.status(200), flowCreds("auth81_a", "save")]),
+  reauthorizeTo("AUTH-81", "admin mode: reauthorizing again rotates the state and code_challenge", "auth81-u", "auth81", null, [A.status(200), flowCreds("auth81_a", "rotated")]),
+  consentAs("AUTH-81", "admin mode: consent as admin on the second reauthorization", "auth81", "admin"),
+  followCallback("AUTH-81", "admin mode: follow the callback", "auth81", callbackSuccess()),
+  completeOAuth("AUTH-81", "admin mode: complete the reauthorization", "auth81", [A.status(200)]),
+  deleteClient("AUTH-81", "auth81-u"),
+  vkDelete("AUTH-81", "teardown: delete the first VK", "auth81_vk1"),
+  vkDelete("AUTH-81", "teardown: delete the second VK", "auth81_vk2"),
+  restoreConfig("AUTH-81"),
+]);
+
 const AUTH62 = folder("AUTH-62 Per-call OAuth client: grant revoked, then reauthorized", `Setup: ${ALLOWLIST_TEXT}; fleet server auth62 (echo_tool, add_tool) as an OAuth protected resource with dynamic registration; an OAuth client on it, per call, connected as id1, which makes one call; then the authorization server revokes the grant, so the next refresh gets invalid_grant.`, [
   ...allowlistOn("AUTH-62"),
   ...asServer("AUTH-62", "auth62"),
@@ -14776,7 +14824,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM94]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH81]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),

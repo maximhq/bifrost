@@ -9522,10 +9522,11 @@ func (s *RDBConfigStore) CompleteOauthUserSession(ctx context.Context, sessionID
 	})
 }
 
-// GetOauthUserSessionByModeIdentityAndMCPClient returns the single flow row
-// bound to (mode, identity, mcp_client_id). This is the canonical lookup at
-// flow-init time: there's exactly one flow row per binding, and reauth always
-// updates it in place rather than inserting a new one. mode is always one of
+// GetOauthUserSessionByModeIdentityAndMCPClient returns the flow row bound to
+// (mode, identity, mcp_client_id). This is the canonical lookup at flow-init
+// time: a binding has one pending row, updated in place by reauth, and may
+// briefly have a claiming one beside it; the pending row is returned first,
+// then the latest expiry. mode is always one of
 // the per-identity modes here (including MCPAuthModeAdmin as of the MCP client
 // reauthorize endpoint: scoped by flow_mode='admin' + mcp_client_id alone,
 // no identity column).
@@ -9553,7 +9554,7 @@ func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx conte
 		return nil, fmt.Errorf("unknown auth mode: %s", mode)
 	}
 	var flow tables.TableMCPOauthFlow
-	if err := q.First(&flow).Error; err != nil {
+	if err := q.Order("CASE WHEN status = 'pending' THEN 0 ELSE 1 END, expires_at DESC").First(&flow).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -9588,6 +9589,18 @@ func (s *RDBConfigStore) RecordOAuthFlowIssuer(ctx context.Context, id, state, i
 		Updates(map[string]any{"issuer": issuer, "iss_parameter_supported": issParameterSupported})
 	if result.Error != nil {
 		return false, fmt.Errorf("failed to record the expected issuer on oauth flow %s: %w", id, result.Error)
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// RecordOAuthFlowDestination writes only a flow's origin and return URL, while the flow is still
+// pending with state, so a flow a callback has claimed meanwhile is left as it is.
+func (s *RDBConfigStore) RecordOAuthFlowDestination(ctx context.Context, id, state, origin, returnURL string) (bool, error) {
+	result := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Updates(map[string]any{"origin": origin, "return_url": returnURL})
+	if result.Error != nil {
+		return false, fmt.Errorf("failed to record the destination on oauth flow %s: %w", id, result.Error)
 	}
 	return result.RowsAffected > 0, nil
 }

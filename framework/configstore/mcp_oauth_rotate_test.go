@@ -540,6 +540,48 @@ func TestRecordOAuthFlowIssuer(t *testing.T) {
 	assert.False(t, recorded, "a completed flow is not written")
 }
 
+// RecordOAuthFlowDestination writes only the origin and return URL, and only while the flow is
+// still pending with the state the caller read: a claimed or renewed flow is left alone.
+func TestRecordOAuthFlowDestination(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
+	uid := "user-1"
+	flow := &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		FlowMode: "user", UserID: &uid, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}
+	require.NoError(t, s.CreateOauthUserSession(ctx, flow))
+
+	recorded, err := s.RecordOAuthFlowDestination(ctx, "flow-1", "state-1", tables.MCPOauthFlowOriginHome, "https://app.example.com/a")
+	require.NoError(t, err)
+	assert.True(t, recorded)
+	stored, err := s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, tables.MCPOauthFlowOriginHome, stored.Origin)
+	assert.Equal(t, "https://app.example.com/a", stored.ReturnURL)
+	assert.Equal(t, "verifier-1", stored.CodeVerifier, "nothing else is written")
+
+	recorded, err = s.RecordOAuthFlowDestination(ctx, "flow-1", "state-other", "", "https://app.example.com/b")
+	require.NoError(t, err)
+	assert.False(t, recorded, "another state is not this attempt")
+
+	// The callback claimed the row after the caller read it as pending.
+	claimed, err := s.ClaimOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	recorded, err = s.RecordOAuthFlowDestination(ctx, "flow-1", "state-1", "", "https://app.example.com/b")
+	require.NoError(t, err)
+	assert.False(t, recorded, "a claimed flow is not written")
+	stored, err = s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "claiming", stored.Status, "the claim stands")
+	assert.Equal(t, "https://app.example.com/a", stored.ReturnURL)
+	again, err := s.ClaimOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Nil(t, again, "a claimed state cannot be claimed twice")
+}
+
 // A row from before the issuer columns holds NULL, not "": both conditional writes still read it as
 // unbound, so an upgraded config binds at its next sign-in.
 func TestOAuthIssuerClaims_MatchMigratedNullIssuer(t *testing.T) {
