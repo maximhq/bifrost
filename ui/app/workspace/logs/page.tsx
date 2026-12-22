@@ -1,6 +1,4 @@
-import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
-import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
 import { LogsHeaderView } from "@/app/workspace/logs/views/logsHeaderView";
@@ -10,6 +8,7 @@ import { MetricStrip } from "@/app/workspace/logs/views/metricStrip";
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
@@ -28,18 +27,26 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
+import { readTablePageSizePreference } from "@/lib/hooks/useTablePageSizePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getLiveToggleState } from "@/lib/utils/timeRange";
 import { parseAsBoolean, parseAsFloat, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { pollWhileVisible } from "@/lib/store/polling";
+
+const loadLogDetailSheet = () => import("@/app/workspace/logs/sheets/logDetailsSheet");
+const loadSessionDetailsSheet = () => import("@/app/workspace/logs/sheets/sessionDetailsSheet");
+const LogDetailSheet = lazy(() => loadLogDetailSheet().then((mod) => ({ default: mod.LogDetailSheet })));
+const SessionDetailsSheet = lazy(() => loadSessionDetailsSheet().then((mod) => ({ default: mod.SessionDetailsSheet })));
 
 // A fallback chain is a handful of attempts, so one page covers every realistic
 // chain. Capped at the list endpoint's own maximum.
 const chainChildrenPageLimit = 1000;
 
 export default function LogsPage() {
+	usePrefetchWhenIdle(loadLogDetailSheet, loadSessionDetailsSheet);
 	const { t } = useTranslation("observability");
 	const [error, setError] = useState<string | null>(null);
 	const [showEmptyState, setShowEmptyState] = useState(false);
@@ -79,6 +86,8 @@ export default function LogsPage() {
 
 	const { search } = useLocation();
 	const hasExplicitTimeRange = (search as Record<string, unknown>)?.start_time && (search as Record<string, unknown>)?.end_time;
+
+	const initialPageSize = useMemo(() => readTablePageSizePreference("bifrost.logs.pageSize"), []);
 
 	// URL state management with nuqs - all filters and pagination in URL
 	const [urlState, setUrlState] = useQueryStates(
@@ -124,7 +133,7 @@ export default function LogsPage() {
 			max_tokens: parseAsInteger,
 			start_time: parseAsInteger.withDefault(defaultTimeRange.startTime),
 			end_time: parseAsInteger.withDefault(defaultTimeRange.endTime),
-			limit: parseAsInteger.withDefault(25), // Default fallback, actual value calculated based on table height
+			limit: parseAsInteger.withDefault(initialPageSize),
 			offset: parseAsInteger.withDefault(0),
 			sort_by: parseAsString.withDefault("timestamp"),
 			order: parseAsString.withDefault("desc"),
@@ -387,8 +396,7 @@ export default function LogsPage() {
 			groupSessions: grouped,
 		},
 		{
-			pollingInterval: showEmptyState || polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(showEmptyState || polling ? 10000 : 0),
 		},
 	);
 
@@ -403,8 +411,7 @@ export default function LogsPage() {
 			comparePrevious: true,
 		},
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -418,8 +425,7 @@ export default function LogsPage() {
 	} = useGetLogsLatencyHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -430,8 +436,7 @@ export default function LogsPage() {
 	} = useGetLogsCostHistogramQuery(
 		{ filters },
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -445,8 +450,7 @@ export default function LogsPage() {
 			filters,
 		},
 		{
-			pollingInterval: polling ? 10000 : 0,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(polling ? 10000 : 0),
 		},
 	);
 
@@ -1077,35 +1081,39 @@ export default function LogsPage() {
 					</div>
 
 					{/* Log Detail Sheet */}
-					<LogDetailSheet
-						log={selectedLog}
-						open={selectedLog !== null}
-						onOpenChange={(open) => !open && setUrlState({ selected_log: "" })}
-						handleDelete={hasDeleteAccess ? handleDelete : undefined}
-						canReveal={hasRevealAccess}
-						onNavigate={handleLogNavigate}
-						hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
-						hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
-						onFilterByParentRequestId={handleFilterByParentRequestId}
-						onFilterBySessionId={handleFilterBySessionId}
-						onOpenLog={(logId) => setUrlState({ selected_log: logId })}
-						onViewSession={(sessionId, logId) => {
-							setUrlState({ selected_log: "" }, { history: "replace" });
-							setSessionHighlightedLogId(logId);
-							setSelectedSessionId(sessionId);
-						}}
-					/>
-					<SessionDetailsSheet
-						sessionId={selectedSessionId}
-						highlightedLogId={sessionHighlightedLogId}
-						open={selectedSessionId !== null}
-						onOpenChange={handleSessionSheetOpenChange}
-						onLogClick={(log) => {
-							setSelectedSessionId(null);
-							setUrlState({ selected_log: log.id }, { history: "replace" });
-						}}
-						onFilterByParentRequestId={handleFilterByParentRequestId}
-					/>
+					<LazyMount open={selectedLog !== null || selectedLogId !== null}>
+						<LogDetailSheet
+							log={selectedLog}
+							open={selectedLog !== null}
+							onOpenChange={(open) => !open && setUrlState({ selected_log: "" })}
+							handleDelete={hasDeleteAccess ? handleDelete : undefined}
+							canReveal={hasRevealAccess}
+							onNavigate={handleLogNavigate}
+							hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
+							hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
+							onFilterByParentRequestId={handleFilterByParentRequestId}
+							onFilterBySessionId={handleFilterBySessionId}
+							onOpenLog={(logId) => setUrlState({ selected_log: logId })}
+							onViewSession={(sessionId, logId) => {
+								setUrlState({ selected_log: "" }, { history: "replace" });
+								setSessionHighlightedLogId(logId);
+								setSelectedSessionId(sessionId);
+							}}
+						/>
+					</LazyMount>
+					<LazyMount open={selectedSessionId !== null}>
+						<SessionDetailsSheet
+							sessionId={selectedSessionId}
+							highlightedLogId={sessionHighlightedLogId}
+							open={selectedSessionId !== null}
+							onOpenChange={handleSessionSheetOpenChange}
+							onLogClick={(log) => {
+								setSelectedSessionId(null);
+								setUrlState({ selected_log: log.id }, { history: "replace" });
+							}}
+							onFilterByParentRequestId={handleFilterByParentRequestId}
+						/>
+					</LazyMount>
 				</div>
 			)}
 		</div>

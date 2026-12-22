@@ -1,4 +1,4 @@
-import { i18nReady } from "@/lib/i18n";
+import { i18nReady, prefetchRemainingNamespaces } from "@/lib/i18n";
 import { boundedWait } from "@/lib/i18n/boundedWait";
 import { clearAutoReloadGuard, getSkewMode, installVersionSkewListeners, subscribeSkew } from "@/lib/utils/versionSkew";
 import { RouterProvider, createRouter, parseSearchWith, stringifySearchWith } from "@tanstack/react-router";
@@ -93,10 +93,11 @@ const rootEl = document.getElementById("root");
 if (!rootEl) throw new Error("Root element #root not found");
 
 // A stalled catalog request must not hold the app on the loading shell; English renders and the language fills in on arrival.
-void boundedWait(i18nReady, I18N_READY_TIMEOUT_MS).then(() =>
+void boundedWait(i18nReady, I18N_READY_TIMEOUT_MS).then(() => {
 	createRoot(rootEl).render(
 		<StrictMode>
 			<Root />
 		</StrictMode>,
-	),
-);
+	);
+	prefetchRemainingNamespaces();
+});

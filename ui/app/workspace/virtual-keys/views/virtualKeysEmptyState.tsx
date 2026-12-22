@@ -9,10 +9,11 @@ const VIRTUAL_KEYS_DOCS_URL = "https://docs.getbifrost.ai/features/governance/vi
 
 interface VirtualKeysEmptyStateProps {
 	onAddClick: () => void;
+	onAddPrefetch?: () => void;
 	canCreate?: boolean;
 }
 
-export function VirtualKeysEmptyState({ onAddClick, canCreate = true }: VirtualKeysEmptyStateProps) {
+export function VirtualKeysEmptyState({ onAddClick, onAddPrefetch, canCreate = true }: VirtualKeysEmptyStateProps) {
 	const { t } = useTranslation("models");
 	return (
 		<div
@@ -39,7 +40,13 @@ export function VirtualKeysEmptyState({ onAddClick, canCreate = true }: VirtualK
 						{t("virtualKeys.readMore")} <ArrowUpRight className="text-muted-foreground h-3 w-3" />
 					</Button>
 					<DisabledReason reason={actionDisabledReason(canCreate, "create", "virtual keys")}>
-						<Button onClick={onAddClick} disabled={!canCreate} data-testid="create-vk-btn">
+						<Button
+							onClick={onAddClick}
+							onMouseEnter={onAddPrefetch}
+							onFocus={onAddPrefetch}
+							disabled={!canCreate}
+							data-testid="create-vk-btn"
+						>
 							{t("virtualKeys.addVirtualKey")}
 						</Button>
 					</DisabledReason>

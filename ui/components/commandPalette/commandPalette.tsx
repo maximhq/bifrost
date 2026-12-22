@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { preserveTimeFilters } from "@/components/navigation/navItem";
 import { useNavItems } from "@/components/navigation/navItems";
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useWarp } from "@/lib/contexts/warpContext";

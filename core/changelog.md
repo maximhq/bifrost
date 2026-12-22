@@ -6,6 +6,7 @@
 - fix: vLLM - share the configured model and alias check between routing and model listing
 - [fix]: bedrock - PartiallyCompleted batch jobs report completed, unreached records count as failed [@kasyap1234](https://github.com/kasyap1234)
 - feat: CoreWeave Forge provider for chat, text completions, Responses and model listing
+- feat: Alchemy provider for chat, text completions, Responses, transcription, decisions and models
 - [fix]: preserve trailing Anthropic thinking and reasoning-only Chat turns [@Alex](https://github.com/pcbeingused33)
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets
 - fix: agent - the push relay never sends callback secrets the store suspended or that are gateway env or vault references; the delivery dead-letters at once with a reason that carries no secret. An explicit push registration whose secrets cannot be stored is refused before the upstream agent is called, as invalid params naming the encryption key
