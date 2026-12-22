@@ -255,6 +255,44 @@ export function item(id, name, req, evts) {
   return { id, name, event: evts, request: req };
 }
 
+/**
+ * The two items that turn allow_direct_keys on for a scenario: the client config is read, kept for
+ * restoreClientConfigItem to put back, and written with direct keys allowed. The server reports
+ * log_retention_days 0 when it is unset but refuses 0 on a write, so an unset value is written as
+ * 365, the log cleaner's default, which keeps the retention the gateway had, as the content-logging
+ * suite restores it. prefix namespaces the collection variables per suite.
+ */
+export function allowDirectKeysItems({ sid, prefix, nextId, readName, writeName, cleanupTarget }) {
+  return [
+    item(nextId("read-config"), readName, request("GET", url(["api", "config"]), null), events(null, [
+      `pm.test(${JSON.stringify(readName)}, function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });`,
+      `if (pm.response.code !== 200) { pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)}); return; }`,
+      "var cc = (pm.response.json() || {}).client_config || {};",
+      "if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+      `pm.collectionVariables.set('${prefix}_restore_${sid}', JSON.stringify({ client_config: cc }));`,
+      "cc.allow_direct_keys = true;",
+      `pm.collectionVariables.set('${prefix}_body_${sid}', JSON.stringify({ client_config: cc }));`,
+    ])),
+    item(nextId("allow-direct-keys"), writeName, putClientConfig(`{{${prefix}_body_${sid}}}`),
+      events(null, mutationTest(writeName, [200], cleanupTarget))),
+  ];
+}
+
+/** Teardown for allowDirectKeysItems, skipped when the scenario stopped before reading the config. */
+export function restoreClientConfigItem({ sid, prefix, id, name }) {
+  return item(id, name, putClientConfig(`{{${prefix}_restore_${sid}}}`),
+    events([`if (!pm.collectionVariables.get('${prefix}_restore_${sid}')) { pm.execution.skipRequest(); }`], [
+      // Unlike a delete, a restore that fails leaves the gateway changed, so only 200 passes.
+      `pm.test(${JSON.stringify(name)}, function () {`,
+      "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' ' + pm.response.text().slice(0, 300)).to.eql(200);",
+      "});",
+    ]));
+}
+
+function putClientConfig(raw) {
+  return { method: "PUT", header: [{ key: "Content-Type", value: "application/json" }], url: url(["api", "config"]), body: { mode: "raw", raw } };
+}
+
 // --------------------------------------------------------------------------- //
 // Assembly + output
 // --------------------------------------------------------------------------- //
