@@ -18,6 +18,7 @@ afterEach(() => {
 describe("resolveProviderIconKey", () => {
 	it("resolves a provider that has a mark of its own", () => {
 		expect(resolveProviderIconKey("openai")).toBe("openai");
+		expect(resolveProviderIconKey("uncensoredlabs")).toBe("uncensoredlabs");
 	});
 
 	it("falls back to the base provider type for a custom provider", () => {
@@ -49,6 +50,8 @@ describe("providerIconUrl", () => {
 		expect(providerIconUrl("soniox")).toBe("/images/soniox.svg");
 		expect(providerIconUrl("openai", "light")).toBe("/images/providers/openai.svg");
 		expect(providerIconUrl("openai", "dark")).toBe("/images/providers/openai-dark.svg");
+		expect(providerIconUrl("uncensoredlabs", "light")).toBe("/images/providers/uncensoredlabs.svg");
+		expect(providerIconUrl("uncensoredlabs", "dark")).toBe("/images/providers/uncensoredlabs-dark.svg");
 		expect(providerIconUrl("sarvam", "dark")).toBe("/images/providers/sarvam-dark.svg");
 	});
 
@@ -56,6 +59,7 @@ describe("providerIconUrl", () => {
 		vi.stubGlobal("window", { __BIFROST_BASE_PATH__: "/bifrost" });
 		expect(providerIconUrl("bedrock")).toBe("/bifrost/images/providers/bedrock.svg");
 		expect(providerIconUrl("anthropic", "dark")).toBe("/bifrost/images/providers/anthropic-dark.svg");
+		expect(providerIconUrl("uncensoredlabs", "dark")).toBe("/bifrost/images/providers/uncensoredlabs-dark.svg");
 		expect(providerIconUrl("soniox")).toBe("/bifrost/images/soniox.svg");
 	});
 
