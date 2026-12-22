@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -648,6 +649,80 @@ func TestUsageTotalsRulesPerTable(t *testing.T) {
 			require.Empty(t, labelled.MetadataParsed)
 			require.False(t, labelled.GovernanceSkipRequests)
 			require.False(t, labelled.GovernanceSkipTokens)
+		})
+	}
+}
+
+// TestUsageTotalsCacheHitRowsCountNoTokens checks that a row the gateway cache answered counts a request and its
+// cost but no tokens, since no provider ran, and that a row only looks like a hit when cache_debug is a JSON
+// object whose own cache_hit is true: a miss that carries the embedding call's metadata, a hit type without a
+// hit, a nested or caller-supplied cache_hit, and text the database cannot read as JSON all keep their tokens.
+func TestUsageTotalsCacheHitRowsCountNoTokens(t *testing.T) {
+	now := time.Now().UTC()
+	for name, store := range usageTestStores(t) {
+		t.Run(name, func(t *testing.T) {
+			rows := usageRows{t, store}
+			cached := func(id string, cacheDebug *schemas.BifrostCacheMetadata) {
+				t.Helper()
+				cost := 0.5
+				require.NoError(t, store.Create(context.Background(), &Log{
+					ID: id, Timestamp: now, Object: "chat.completion", Provider: "openai", Model: "m", Status: "success",
+					Cost: &cost, TotalTokens: 100, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}, CacheDebugParsed: cacheDebug,
+				}))
+			}
+			embedding := schemas.BifrostCacheMetadata{ProviderUsed: schemas.Ptr("openai"), ModelUsed: schemas.Ptr("text-embedding-3-small"), InputTokens: schemas.Ptr(42)}
+			direct, semantic, miss, typeOnly := embedding, embedding, embedding, embedding
+			direct.CacheHit, direct.HitType = true, schemas.Ptr("direct")
+			semantic.CacheHit, semantic.HitType = true, schemas.Ptr("semantic")
+			typeOnly.HitType = schemas.Ptr("direct")
+			cached("direct hit", &direct)
+			cached("semantic hit", &semantic)
+			cached("miss", &miss)
+			cached("hit type without a hit", &typeOnly)
+			cached("no cache metadata", nil)
+			rows.log("caller metadata", now, "success", 0.5, 100, map[string]any{"cache_hit": true})
+			for id, cacheDebug := range map[string]string{
+				"nested cache_hit": `{"cache_hit":false,"outer":{"cache_hit":true}}`,
+				"not an object":    `[{"cache_hit":true}]`,
+				"truncated":        `{"cache_hit":true`,
+				"string true":      `{"cache_hit":"true"}`,
+				"hit beside nul":   `{"cache_hit":true,"cache_id":"\u0000"}`,
+				"spaced hit":       `{ "cache_hit" : true }`,
+			} {
+				rows.log(id, now, "success", 0.5, 100, nil)
+				require.NoError(t, store.db.Exec("UPDATE logs SET cache_debug = ? WHERE id = ?", cacheDebug, id).Error)
+			}
+			totals := NewUsageTotals(store, usageTestCounters(now.Add(-24*time.Hour)))
+			_, err := totals.CatchUp(context.Background())
+			require.NoError(t, err)
+
+			usage, err := store.ReadUsageRowsByID(context.Background(), "logs", []string{
+				"direct hit", "semantic hit", "miss", "hit type without a hit", "no cache metadata", "caller metadata",
+				"nested cache_hit", "not an object", "truncated", "string true", "hit beside nul", "spaced hit",
+			})
+			require.NoError(t, err)
+			perRow := make(map[string][2]int64, len(usage))
+			var cost float64
+			for _, row := range usage {
+				perRow[row.ID] = [2]int64{row.Requests, row.Tokens}
+				cost += row.Cost
+			}
+			require.Equal(t, map[string][2]int64{
+				"direct hit":             {1, 0},
+				"semantic hit":           {1, 0},
+				"miss":                   {1, 100},
+				"hit type without a hit": {1, 100},
+				"no cache metadata":      {1, 100},
+				"caller metadata":        {1, 100},
+				"nested cache_hit":       {1, 100},
+				"not an object":          {1, 100},
+				"truncated":              {1, 100},
+				"string true":            {1, 100},
+				"hit beside nul":         {1, 0},
+				"spaced hit":             {1, 0},
+			}, perRow, "requests and tokens per row")
+			require.InDelta(t, 12*0.5, cost, 1e-9, "a hit keeps its cost")
+			requireTotals(t, totals, 12*0.5, 8*100, 12, "hits count requests and cost, no tokens")
 		})
 	}
 }

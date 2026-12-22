@@ -1584,6 +1584,16 @@ func (p *GovernancePlugin) Cleanup() error {
 	return cleanupErr
 }
 
+// servedFromCache reports whether the gateway cache answered the request, so no provider ran. The cache
+// replays the original response's usage so clients still see it, but those tokens were never processed,
+// and a cost has already been decided the same way (a direct hit is free, a semantic hit costs only its
+// embedding lookup). The request still counts. The usage sync reads the same fact from the log row's
+// cache_debug (framework/logstore/usagecursor.go).
+func servedFromCache(result *schemas.BifrostResponse) bool {
+	extraFields := result.GetExtraFields()
+	return extraFields != nil && extraFields.CacheDebug != nil && extraFields.CacheDebug.CacheHit
+}
+
 // readsStoredRun reports whether a request only read or cancelled a stored run that job accounting
 // settles. Every such response repeats the run's full usage; its tokens are charged once, when the
 // run settles.
@@ -1691,7 +1701,7 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 		}
 		if result != nil {
 			tokensUsed, cachedReadTokens = settledUsageTokens(result)
-			if readsStoredRun(requestType, result) {
+			if readsStoredRun(requestType, result) || servedFromCache(result) {
 				tokensUsed, cachedReadTokens = 0, 0
 			}
 		}

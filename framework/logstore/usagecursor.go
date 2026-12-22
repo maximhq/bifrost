@@ -113,6 +113,7 @@ type usageRecord struct {
 	IsRequest    int
 	SkipRequests int
 	SkipTokens   int
+	CacheHit     int
 	IncNumber    int64 // inc_number
 	EndMillis    int64 // timestamp plus latency, in unix milliseconds
 }
@@ -128,13 +129,16 @@ func (s *RDBLogStore) usageSelect(source usageSource) string {
 	if source.hasTokens {
 		tokens = "COALESCE(total_tokens, 0)"
 	}
-	skipRequests, skipTokens := "0", "0"
+	skipRequests, skipTokens, cacheHit := "0", "0", "0"
+	if source.hasTokens {
+		cacheHit = cacheHitSet(s.db.Dialector.Name())
+	}
 	if source.markers {
 		skipRequests = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipRequests)
 		skipTokens = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipTokens)
 	}
-	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
-		tokens, source.requestColumn, source.requestValue, skipRequests, skipTokens)
+	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens, %s AS cache_hit",
+		tokens, source.requestColumn, source.requestValue, skipRequests, skipTokens, cacheHit)
 }
 
 // metadataMarkerSet is the SQL that is 1 when a row's metadata has the marker key at its top level with the
@@ -151,16 +155,29 @@ func (s *RDBLogStore) usageSelect(source usageSource) string {
 // before it that is itself escaped makes the match plain text, and the replacement keeps that text valid too.
 // pg_input_is_valid still guards the parse, so text it rejects for any other reason reads as 0.
 func metadataMarkerSet(dialect, key string) string {
+	return jsonFlagSet(dialect, "metadata", key)
+}
+
+// cacheHitSet is the SQL that is 1 when a row's cache_debug is a JSON object whose own cache_hit is true,
+// which is how the semantic cache marks a request it answered, and 0 otherwise, a miss and unreadable text
+// included. It reads the column the way metadataMarkerSet reads metadata.
+func cacheHitSet(dialect string) string {
+	return jsonFlagSet(dialect, "cache_debug", "cache_hit")
+}
+
+// jsonFlagSet is the SQL that is 1 when the column holds a JSON object with the key at its top level set to
+// the JSON value true. See metadataMarkerSet for how each dialect reads it.
+func jsonFlagSet(dialect, column, key string) string {
 	switch dialect {
 	case "clickhouse":
-		return "JSONExtractBool(COALESCE(metadata, ''), '" + key + "')"
+		return "JSONExtractBool(COALESCE(" + column + ", ''), '" + key + "')"
 	case "postgres":
-		return "CASE WHEN COALESCE(metadata, '') LIKE '%\"" + key + "\"%' AND metadata IS JSON OBJECT " +
+		return "CASE WHEN COALESCE(" + column + ", '') LIKE '%\"" + key + "\"%' AND " + column + " IS JSON OBJECT " +
 			"THEN (SELECT CASE WHEN pg_input_is_valid(m, 'jsonb') THEN CASE WHEN (m::json -> '" + key + "')::text = 'true' THEN 1 ELSE 0 END ELSE 0 END " +
-			`FROM (SELECT regexp_replace(metadata, '\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\\u0020', 'g') AS m) AS jsonb_safe) ELSE 0 END`
+			"FROM (SELECT regexp_replace(" + column + `, '\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\\u0020', 'g') AS m) AS jsonb_safe) ELSE 0 END`
 	default:
-		return "CASE WHEN COALESCE(metadata, '') LIKE '%\"" + key + "\"%' AND json_valid(metadata) " +
-			"THEN CASE WHEN json_type(metadata, '$." + key + "') = 'true' THEN 1 ELSE 0 END ELSE 0 END"
+		return "CASE WHEN COALESCE(" + column + ", '') LIKE '%\"" + key + "\"%' AND json_valid(" + column + ") " +
+			"THEN CASE WHEN json_type(" + column + ", '$." + key + "') = 'true' THEN 1 ELSE 0 END ELSE 0 END"
 	}
 }
 
@@ -518,7 +535,8 @@ func (s *RDBLogStore) scanUsageRows(ctx context.Context, source usageSource, que
 //     provider still billed, and the logging plugin writes that billed cost and those tokens on the row, so
 //     every row counts, whatever its status. A request counts for success only. A row marked
 //     MetadataSkipRequests (an interaction settlement) counts no request, and a row marked MetadataSkipTokens
-//     (a read of a stored run) counts no tokens.
+//     (a read of a stored run) counts no tokens. A row the gateway cache answered (cache_debug.cache_hit)
+//     counts a request and its cost but no tokens: its usage is replayed, and no provider ran.
 //   - mcp_tool_logs: a tool call is counted and costed on success only. A failed call is charged nothing,
 //     and its row carries no cost.
 //   - relay_logs: every reply counts one request, success or not, and carries its cost. Governance records
@@ -544,7 +562,7 @@ func usageSourceRow(source usageSource, record usageRecord) UsageRow {
 		return row
 	}
 	row.Cost = record.Cost
-	if source.hasTokens && record.SkipTokens == 0 {
+	if source.hasTokens && record.SkipTokens == 0 && record.CacheHit == 0 {
 		row.Tokens = record.TotalTokens
 	}
 	if record.IsRequest == 1 && record.SkipRequests == 0 {
