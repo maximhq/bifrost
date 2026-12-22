@@ -349,6 +349,33 @@ func TestApplyServedTierToEntryRecordsResponseAndUsageSources(t *testing.T) {
 		}
 	})
 
+	t.Run("region from the attempt's routing info", func(t *testing.T) {
+		entry := &logstore.Log{}
+		applyServedTierToEntry(entry, &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{ExtraFields: schemas.BifrostResponseExtraFields{
+				RoutingInfo: schemas.RoutingInfo{ProcessingRegion: schemas.ProcessingRegionUS},
+			}},
+		}, nil)
+		if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
+			t.Fatalf("expected inference_geo us from routing info, got %v", entry.InferenceGeo)
+		}
+	})
+
+	t.Run("a region the provider reported wins over routing info", func(t *testing.T) {
+		entry := &logstore.Log{}
+		applyServedTierToEntry(entry, &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				InferenceGeo: new("global"),
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RoutingInfo: schemas.RoutingInfo{ProcessingRegion: schemas.ProcessingRegionUS},
+				},
+			},
+		}, nil)
+		if entry.InferenceGeo == nil || *entry.InferenceGeo != "global" {
+			t.Fatalf("expected the provider's inference_geo global, got %v", entry.InferenceGeo)
+		}
+	})
+
 	t.Run("a later usage-only chunk does not blank an established tier", func(t *testing.T) {
 		entry := &logstore.Log{}
 		applyServedTierToEntry(entry, &schemas.BifrostResponse{
@@ -389,6 +416,29 @@ func TestStreamingServiceTierSurvivesAccumulatorHandoff(t *testing.T) {
 	(&LoggerPlugin{}).applyStreamingOutputToEntry(entry, processed, false, false)
 	if entry.ServiceTier == nil || *entry.ServiceTier != "priority" {
 		t.Fatalf("expected service_tier priority on the log entry, got %v", entry.ServiceTier)
+	}
+}
+
+// TestStreamingInferenceGeoSurvivesAccumulatorHandoff checks the processing region
+// the stream's routing info carried reaches the log row, where repricing reads it.
+func TestStreamingInferenceGeoSurvivesAccumulatorHandoff(t *testing.T) {
+	processed := convertToProcessedStreamResponse(&schemas.StreamAccumulatorResult{
+		RequestID:        "req-stream-geo",
+		RequestedModel:   "gpt-5.4",
+		ResolvedModel:    "gpt-5.4",
+		Provider:         schemas.OpenAI,
+		Status:           "success",
+		ProcessingRegion: schemas.ProcessingRegionEU,
+		TokenUsage:       &schemas.BifrostLLMUsage{TotalTokens: 1},
+	}, schemas.ChatCompletionStreamRequest)
+	if processed == nil || processed.Data == nil {
+		t.Fatal("expected a processed stream response with data")
+	}
+
+	entry := &logstore.Log{}
+	(&LoggerPlugin{}).applyStreamingOutputToEntry(entry, processed, false, false)
+	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoEU {
+		t.Fatalf("expected inference_geo eu on the log entry, got %v", entry.InferenceGeo)
 	}
 }
 

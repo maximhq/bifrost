@@ -1242,6 +1242,7 @@ func ToCohereResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*Coh
 	if bifrostReq == nil {
 		return nil, nil
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	cohereReq := &CohereChatRequest{
 		Model: bifrostReq.Model,

@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/bytedance/sonic v1.15.3-0.20260730064818-2a36d6da63e2
 	github.com/google/uuid v1.6.0
-	github.com/maximhq/bifrost/core v1.20.0
-	github.com/maximhq/bifrost/framework v1.17.0
+	github.com/maximhq/bifrost/core v1.21.0
+	github.com/maximhq/bifrost/framework v1.18.0
 	github.com/maximhq/maxim-go v0.2.1
 )
 
@@ -176,4 +176,4 @@ require (
 	gorm.io/gorm v1.31.1 // indirect
 )
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336
