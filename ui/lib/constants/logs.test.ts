@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import { mapAppToClientApp, mapUserAgentToApp, RequestTypeColors, RequestTypeLabels, RequestTypes, RoutingEngineUsedLabels } from "./logs";
+import { isKeyRequiredByProvider, ModelPlaceholders } from "./config";
+import {
+	ChatUnsupportedProviders,
+	EmbeddingSupportedProviders,
+	getProviderLabel,
+	KnownProvidersNames,
+	mapAppToClientApp,
+	mapUserAgentToApp,
+	ProviderLabels,
+	RequestTypeColors,
+	RequestTypeLabels,
+	RequestTypes,
+	VisibleProviderNames,
+} from "./logs";
 
 describe("logs constants", () => {
 	it.each([
@@ -60,6 +73,17 @@ describe("logs constants", () => {
 
 	it("maps versioned user agents as a fallback for older rows", () => {
 		expect(mapUserAgentToApp("claude-cli/2.1.168 (external, cli)").name).toBe("Claude Code");
+	});
+
+	it("registers UncensoredLabs as a selectable chat-only provider", () => {
+		expect(KnownProvidersNames).toContain("uncensoredlabs");
+		expect(VisibleProviderNames).toContain("uncensoredlabs");
+		expect(ProviderLabels.uncensoredlabs).toBe("UncensoredLabs");
+		expect(getProviderLabel("uncensoredlabs")).toBe("UncensoredLabs");
+		expect(ModelPlaceholders.uncensoredlabs).toBeTruthy();
+		expect(isKeyRequiredByProvider.uncensoredlabs).toBe(true);
+		expect(ChatUnsupportedProviders).not.toContain("uncensoredlabs");
+		expect(EmbeddingSupportedProviders).not.toContain("uncensoredlabs");
 	});
 });
 // Edge reports stable app keys, while gateway logs may contain display names.
