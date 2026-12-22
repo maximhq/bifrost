@@ -121,7 +121,8 @@ type Store struct {
 	url                string
 	modelParametersURL string
 	syncInterval       time.Duration
-	lastSyncAttemptAt  time.Time
+	lastPricingAttempt time.Time
+	lastParamsAttempt  time.Time
 	lastSyncedAt       time.Time
 	// Whether url / modelParametersURL was saved through the API (see Config).
 	urlPublicOnly       bool
@@ -163,6 +164,10 @@ func (s *Store) UpdateSyncConfig(cfg Config) {
 	s.url = cfg.URL
 	s.modelParametersURL = cfg.ModelParametersURL
 	s.syncInterval = cfg.SyncInterval
+	// Each source must complete an attempt under the new settings before
+	// its interval can delay the next scheduled fetch.
+	s.lastPricingAttempt = time.Time{}
+	s.lastParamsAttempt = time.Time{}
 	s.urlPublicOnly = cfg.URLPublicOnly
 	s.paramsURLPublicOnly = cfg.ModelParametersURLPublicOnly
 	s.syncCfgMu.Unlock()
@@ -204,18 +209,32 @@ func (s *Store) SyncInterval() time.Duration {
 	return s.syncInterval
 }
 
-// SyncDue reports whether the automatic interval has elapsed.
+// SyncDue reports whether either feed needs an automatic refresh.
 func (s *Store) SyncDue(now time.Time) bool {
-	s.syncCfgMu.RLock()
-	defer s.syncCfgMu.RUnlock()
-	return s.syncInterval > 0 && now.Sub(s.lastSyncAttemptAt) >= s.syncInterval
+	pricing, params := s.DueFeeds(now)
+	return pricing || params
 }
 
-// MarkSyncAttempted schedules the next automatic refresh even when one feed
-// kept its existing rows. Only a full sync advances LastSyncedAt.
-func (s *Store) MarkSyncAttempted(t time.Time) {
+// DueFeeds returns the feeds eligible for the next automatic refresh.
+func (s *Store) DueFeeds(now time.Time) (pricing, params bool) {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	if s.syncInterval <= 0 {
+		return false, false
+	}
+	return now.Sub(s.lastPricingAttempt) >= s.syncInterval, now.Sub(s.lastParamsAttempt) >= s.syncInterval
+}
+
+// MarkSyncAttempted starts an interval for each feed that wrote or kept its
+// stored rows. A feed that failed before its write remains due.
+func (s *Store) MarkSyncAttempted(t time.Time, pricing, params bool) {
 	s.syncCfgMu.Lock()
-	s.lastSyncAttemptAt = t
+	if pricing {
+		s.lastPricingAttempt = t
+	}
+	if params {
+		s.lastParamsAttempt = t
+	}
 	s.syncCfgMu.Unlock()
 }
 
@@ -229,7 +248,8 @@ func (s *Store) LastSyncedAt() time.Time {
 // MarkSynced starts a new interval after a full automatic or manual sync.
 func (s *Store) MarkSynced(t time.Time) {
 	s.syncCfgMu.Lock()
-	s.lastSyncAttemptAt = t
+	s.lastPricingAttempt = t
+	s.lastParamsAttempt = t
 	s.lastSyncedAt = t
 	s.syncCfgMu.Unlock()
 }

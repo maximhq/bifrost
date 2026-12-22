@@ -682,6 +682,92 @@ func TestSyncTickPartialUpdateRespectsInterval(t *testing.T) {
 	}
 }
 
+type failingFeedStore struct {
+	configstore.ConfigStore
+	pricingAttempts atomic.Int32
+	paramsAttempts  atomic.Int32
+	failPricing     bool
+}
+
+func (s *failingFeedStore) UpsertModelPricesBatch(ctx context.Context, prices []tables.TableModelPricing, tx ...*gorm.DB) error {
+	if s.pricingAttempts.Add(1) == 1 && s.failPricing {
+		return errors.New("pricing batch write failed")
+	}
+	return s.ConfigStore.UpsertModelPricesBatch(ctx, prices, tx...)
+}
+
+func (s *failingFeedStore) UpsertModelParametersBatch(ctx context.Context, params []tables.TableModelParameters, tx ...*gorm.DB) error {
+	if s.paramsAttempts.Add(1) == 1 && !s.failPricing {
+		return errors.New("parameters batch write failed")
+	}
+	return s.ConfigStore.UpsertModelParametersBatch(ctx, params, tx...)
+}
+
+func TestSyncTickRetriesOnlyFailedFeed(t *testing.T) {
+	for _, feed := range []string{"pricing", "parameters"} {
+		for _, source := range []string{"startup", "periodic", "settings"} {
+			t.Run(source+"/"+feed, func(t *testing.T) {
+				ctx := t.Context()
+				dir := t.TempDir()
+				cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+					Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+					Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
+				}, bifrost.NewNoOpLogger())
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = cs.Close(context.Background()) })
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "pricing.json"), []byte(`{"model":{"provider":"openai","mode":"chat","input_cost_per_token":0.00001}}`), 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "params.json"), []byte(`{"model":{"max_output_tokens":16384}}`), 0o600))
+				store := &failingFeedStore{ConfigStore: cs, failPricing: feed == "pricing"}
+				if source == "startup" {
+					require.NoError(t, initDatasheetOverrideCatalog(t, cs, dir).Cleanup())
+				}
+				cfg := &Config{
+					PricingURL:             new("file://" + filepath.Join(dir, "pricing.json")),
+					ModelParametersURL:     new("file://" + filepath.Join(dir, "params.json")),
+					MCPLibrarySyncInterval: new(int64(0)),
+					PricingSyncInterval:    new(int64(0)),
+				}
+				if source == "startup" {
+					cfg.PricingSyncInterval = new(int64(86400))
+				}
+				live := livestoretest.New(t)
+				require.NoError(t, live.LoadAll(ctx, store.DB()))
+				mc, err := Init(ctx, cfg, store, live, bifrost.NewNoOpLogger())
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = mc.Cleanup() })
+				var hooks atomic.Int32
+				mc.SetAfterSyncHook(func(context.Context) { hooks.Add(1) })
+				switch source {
+				case "periodic":
+					mc.datasheet.UpdateSyncConfig(datasheet.Config{
+						URL: *cfg.PricingURL, ModelParametersURL: *cfg.ModelParametersURL, SyncInterval: 24 * time.Hour,
+					})
+					mc.syncTick(ctx)
+				case "settings":
+					mc.datasheet.MarkSynced(time.Now())
+					cfg.PricingSyncInterval = new(int64(86400))
+					require.ErrorContains(t, mc.UpdateSyncConfig(ctx, cfg), "batch write failed")
+				}
+				require.Eventually(t, func() bool { return hooks.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+				require.EqualValues(t, 1, store.pricingAttempts.Load())
+				require.EqualValues(t, 1, store.paramsAttempts.Load())
+				mc.syncTick(ctx)
+				require.EqualValues(t, 2, hooks.Load(), "the failed feed must retry on the next tick")
+				mc.syncTick(ctx)
+				require.EqualValues(t, 2, hooks.Load())
+				if store.failPricing {
+					require.EqualValues(t, 2, store.pricingAttempts.Load())
+					require.EqualValues(t, 1, store.paramsAttempts.Load())
+				} else {
+					require.EqualValues(t, 1, store.pricingAttempts.Load())
+					require.EqualValues(t, 2, store.paramsAttempts.Load())
+				}
+				require.False(t, mc.datasheet.SyncDue(time.Now().Add(5*time.Minute)))
+			})
+		}
+	}
+}
+
 func TestSyncTickOnlyNotifiesForFreshRows(t *testing.T) {
 	mc, hooks := newSyncTestCatalog(t, true)
 	// An empty parameter feed keeps the old rows without failing an automatic sync.
@@ -692,7 +778,7 @@ func TestSyncTickOnlyNotifiesForFreshRows(t *testing.T) {
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 
 	require.NoError(t, os.WriteFile(strings.TrimPrefix(mc.datasheet.URL(), "file://"), []byte("{}"), 0o600))
-	mc.datasheet.MarkSyncAttempted(time.Now().Add(-time.Hour))
+	mc.datasheet.MarkSyncAttempted(time.Now().Add(-time.Hour), true, true)
 	mc.syncTick(t.Context())
 	require.Equal(t, 1, *hooks, "neither feed provided an update")
 	require.False(t, mc.datasheet.SyncDue(time.Now()))

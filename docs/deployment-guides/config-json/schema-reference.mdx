@@ -452,6 +452,8 @@ Bifrost keeps any committed rows even if the request fails. What other nodes see
 
 Bifrost OSS keeps audit changes only in the request context. In Bifrost Enterprise with [audit logging](/enterprise/audit-logs) enabled, a successful manual sync records `pricing.synced`. If the request fails after a write, `pricing.partially_synced` uses the `pricing_updated` and `model_parameters_updated` flags to show which feeds committed rows. A request that writes no rows produces neither pricing event.
 
+With automatic sync enabled, Bifrost retries a failed batch write at the next five-minute check. A feed that succeeded, returned no usable rows or fell back to stored rows waits for its configured interval.
+
 The MCP library and provider model lists have independent intervals. See [Air-gapped deployment](/deployment-guides/how-to/airgapped) for local file sources.
 
 ### Background model discovery
