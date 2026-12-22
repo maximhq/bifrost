@@ -6,24 +6,56 @@ import { fillSelect } from "../../core/utils/test-helpers";
 
 const API = "/api/relays";
 const VK_API = "/api/governance/virtual-keys";
+// Names of the relays a test created; most are created through the page, which shows no id.
 const created: string[] = [];
 const createdVkIds: string[] = [];
 
-/** Reads a relay back from the API; secrets come back redacted. */
+/** The id of the relay with this name, from the relay list; undefined when none has it. Search matches by substring, so the name is matched exactly. */
+async function findRelayId(request: APIRequestContext, name: string): Promise<string | undefined> {
+  const res = await request.get(`${API}?search=${encodeURIComponent(name)}`);
+  expect(res.status(), await res.text()).toBe(200);
+  const relays = (await res.json()).relays as { id: string; name: string }[];
+  return relays.find((relay) => relay.name === name)?.id;
+}
+
+/** The id of the relay with this name, which the management API reads, updates and deletes it by. */
+async function relayId(request: APIRequestContext, name: string): Promise<string> {
+  const id = await findRelayId(request, name);
+  expect(id, `the relay list holds ${name}`).toBeTruthy();
+  return id as string;
+}
+
+/** Reads a relay back from the API by its id; secrets come back redacted. */
 async function getRelay(request: APIRequestContext, name: string) {
-  const res = await request.get(`${API}/${name}`);
+  const res = await request.get(`${API}/${await relayId(request, name)}`);
   expect(res.status(), await res.text()).toBe(200);
   return res.json();
+}
+
+/** Deletes what a test created, logging a failed or refused delete and carrying on with the cleanup. */
+async function cleanupDelete(request: APIRequestContext, url: string, what: string) {
+  try {
+    const res = await request.delete(url);
+    if (!res.ok() && res.status() !== 404) {
+      console.error(`cleanup: deleting ${what} answered ${res.status()}: ${await res.text()}`);
+    }
+  } catch (err) {
+    console.error(`cleanup: deleting ${what} failed:`, err);
+  }
 }
 
 test.describe("Relays", () => {
   test.afterEach(async ({ relaysPage: page, request }) => {
     await page.closeSheets().catch(() => undefined);
     for (const id of createdVkIds.splice(0)) {
-      await request.delete(`${VK_API}/${id}`).catch(() => undefined);
+      await cleanupDelete(request, `${VK_API}/${id}`, `virtual key ${id}`);
     }
     for (const name of created.splice(0)) {
-      await request.delete(`${API}/${name}`).catch(() => undefined);
+      const id = await findRelayId(request, name).catch((err) => {
+        console.error(`relay cleanup: could not look up ${name}:`, err);
+        return undefined;
+      });
+      if (id) await cleanupDelete(request, `${API}/${id}`, `relay ${name}`);
     }
   });
 
@@ -94,10 +126,11 @@ test.describe("Relays", () => {
     created.push(name);
     await page.goto();
     await page.createEndpoint(name, "https://api.example.com", "sk-e2e-secret");
+    const id = await relayId(request, name);
     await page.select(name);
     await page.deleteSelected();
     await expect(page.getToast("success")).toBeVisible();
-    const res = await request.get(`${API}/${name}`);
+    const res = await request.get(`${API}/${id}`);
     expect(res.status()).toBe(404);
   });
 
@@ -258,7 +291,7 @@ test.describe("Relays", () => {
     await page.goto();
     await page.createEndpoint(name, "https://api.example.com", "sk-e2e-secret");
     // Give the relay a fee, so a billable route shows a price while a non-billable one stays free.
-    const priced = await request.put(`${API}/${name}`, {
+    const priced = await request.put(`${API}/${await relayId(request, name)}`, {
       data: {
         name,
         base_url: "https://api.example.com",
@@ -518,7 +551,7 @@ test.describe("Relays", () => {
     });
     await page.goto();
     await page.createEndpoint(name, "https://api.example.com", "sk-e2e-secret");
-    const saved = await request.put(`${API}/${name}`, {
+    const saved = await request.put(`${API}/${await relayId(request, name)}`, {
       data: {
         name,
         base_url: "https://api.example.com",
@@ -575,7 +608,7 @@ test.describe("Relays", () => {
     created.push(name);
     await page.goto();
     await page.createEndpoint(name, "https://api.example.com", "sk-e2e-secret");
-    const saved = await request.put(`${API}/${name}`, {
+    const saved = await request.put(`${API}/${await relayId(request, name)}`, {
       data: {
         name,
         base_url: "https://api.example.com",
@@ -603,7 +636,7 @@ test.describe("Relays", () => {
     created.push(name);
     await page.goto();
     await page.createEndpoint(name, "https://api.example.com", "sk-e2e-secret");
-    const saved = await request.put(`${API}/${name}`, {
+    const saved = await request.put(`${API}/${await relayId(request, name)}`, {
       data: {
         name,
         base_url: "https://api.example.com",
@@ -899,10 +932,11 @@ test.describe("Relays", () => {
       data: { name: relayName, base_url: "https://api.example.com", auth: { type: "bearer" }, credential: { value: { value: "sk-e2e" } } },
     });
     expect(relayRes.status(), await relayRes.text()).toBe(201);
+    const grantedId = (await relayRes.json()).id as string;
 
     const vkName = `e2e-pte-vk-granted-${stamp}`;
     const vkRes = await request.post(VK_API, {
-      data: { name: vkName, is_active: true, relay_grants: [{ relay_name: relayName }] },
+      data: { name: vkName, is_active: true, relay_grants: [{ relay_id: grantedId }] },
     });
     expect(vkRes.ok(), await vkRes.text()).toBeTruthy();
     createdVkIds.push((await vkRes.json()).virtual_key.id);
@@ -932,6 +966,7 @@ test.describe("Relays", () => {
       data: { name: relayName, base_url: "https://api.example.com", auth: { type: "bearer" }, credential: { value: { value: "sk-e2e" } } },
     });
     expect(relayRes.status(), await relayRes.text()).toBe(201);
+    const pickedId = (await relayRes.json()).id as string;
 
     const vkName = `e2e-pte-vk-pick-${stamp}`;
     const vkRes = await request.post(VK_API, { data: { name: vkName, is_active: true } });
@@ -966,8 +1001,8 @@ test.describe("Relays", () => {
 
     const saved = await request.get(`${VK_API}/${vkId}`);
     expect(saved.status(), await saved.text()).toBe(200);
-    const grants = (await saved.json()).virtual_key.relay_grants as { relay_name: string }[];
-    expect(grants.map((grant) => grant.relay_name)).toEqual([relayName]);
+    const grants = (await saved.json()).virtual_key.relay_grants as { relay_id: string }[];
+    expect(grants.map((grant) => grant.relay_id)).toEqual([pickedId]);
 
     await virtualKeysPage.searchVirtualKeys(vkName);
     await expect(virtualKeysPage.getVirtualKeyRow(vkName)).toBeVisible({ timeout: 10000 });
@@ -994,20 +1029,21 @@ test.describe("Relays", () => {
       },
     });
     expect(relayRes.status(), await relayRes.text()).toBe(201);
+    const narrowedId = (await relayRes.json()).id as string;
     const routes = (await getRelay(request, relayName)).routes as { id: string; path: string }[];
     const searchId = routes.find((route) => route.path === "/search")?.id;
     expect(searchId, JSON.stringify(routes)).toBeTruthy();
 
     const vkName = `e2e-pte-vk-route-${stamp}`;
-    const vkRes = await request.post(VK_API, { data: { name: vkName, is_active: true, relay_configs: [{ relay_name: relayName, routes: ["*"] }] } });
+    const vkRes = await request.post(VK_API, { data: { name: vkName, is_active: true, relay_configs: [{ relay_id: narrowedId, routes: ["*"] }] } });
     expect(vkRes.ok(), await vkRes.text()).toBeTruthy();
     const vkId = (await vkRes.json()).virtual_key.id as string;
     createdVkIds.push(vkId);
     const savedRoutes = async () => {
       const saved = await request.get(`${VK_API}/${vkId}`);
       expect(saved.status(), await saved.text()).toBe(200);
-      const configs = (await saved.json()).virtual_key.relay_configs as { relay_name: string; routes: string[] }[];
-      return configs.find((config) => config.relay_name === relayName)?.routes;
+      const configs = (await saved.json()).virtual_key.relay_configs as { relay_id: string; routes: string[] }[];
+      return configs.find((config) => config.relay_id === narrowedId)?.routes;
     };
 
     // Picking one route while "All routes" is on replaces it.

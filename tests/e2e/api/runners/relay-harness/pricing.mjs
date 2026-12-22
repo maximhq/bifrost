@@ -1,6 +1,6 @@
 // Relay harness cases: formula pricing and the units a route measures.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint, matrix } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, matrix, mint } from "../lib/relay-harness.mjs";
 
 export const formulaCost = folder("Pricing: formula cost on the Relay Logs row",
   "cost = cost_per_request + cost_path value + billed units x cost_per_unit, billed units = max(ceil(units / units_block_size), units_minimum). Route usage fields override the relay's one by one: an empty field inherits, 0 waives. Uncounted calls (GET by default, billable: false) cost nothing.", [
@@ -853,8 +853,9 @@ export const measures = folder("Pricing: response and request measures, reported
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
+      keepRelayId("relayGapPriceId"),
       "var ignore = { name: pm.collectionVariables.get('relayGapPriceIgnore'), base_url: 'http://127.0.0.1:8783/v1/program', credential: { value: 'sk-harness-relay-ignore' }, ignore_upstream_cost: true, usage: { cost_per_request: 0.001, cost_path: 'usage.cost' }, routes: [{ method: 'POST', path: '/cost' }] };",
-      "api('POST', '/api/relays', ignore, function (err, res) { pm.test('create ignore relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); }); });",
+      "api('POST', '/api/relays', ignore, function (err, res, created) { pm.test('create ignore relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); }); if (!err && res.code === 201) { pm.collectionVariables.set('relayGapPriceIgnoreId', created.id || ''); } });",
     ],
   }),
   ...matrix("price"),
@@ -879,12 +880,12 @@ export const measures = folder("Pricing: response and request measures, reported
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped pricing relays",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapPrice}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapPriceId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
       "expectStatus(204, 'cleanup');",
-      "api('DELETE', '/api/relays/' + pm.collectionVariables.get('relayGapPriceIgnore'), undefined, function (err, res) { pm.test('cleanup ignore relay: HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
+      "api('DELETE', '/api/relays/' + pm.collectionVariables.get('relayGapPriceIgnoreId'), undefined, function (err, res) { pm.test('cleanup ignore relay: HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
     ],
   }),
 ]);

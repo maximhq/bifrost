@@ -2720,7 +2720,7 @@ func catalogForTest(t testing.TB, baseModelIndex map[string]string) *modelcatalo
 func allRoutes(names ...string) []schemas.RelayPermit {
 	out := make([]schemas.RelayPermit, len(names))
 	for i, name := range names {
-		out[i] = schemas.RelayPermit{Relay: name, Routes: schemas.WhiteList{"*"}}
+		out[i] = schemas.RelayPermit{RelayID: name, Routes: schemas.WhiteList{"*"}}
 	}
 	return out
 }
@@ -2733,7 +2733,7 @@ func TestIsRelayAllowedPerRoute(t *testing.T) {
 	held := func(p schemas.Permit) []schemas.Permit { return []schemas.Permit{p} }
 	every := NewPermit(PermitVirtualKey, "vk-1", "every", true, false, nil, nil, WithRelayPermits(allRoutes("tavily")))
 	some := NewPermit(PermitVirtualKey, "vk-2", "some", true, false, nil, nil,
-		WithRelayPermits([]schemas.RelayPermit{{Relay: "tavily", Routes: schemas.WhiteList{search}}, {Relay: "tavily", Routes: schemas.WhiteList{"*"}}}))
+		WithRelayPermits([]schemas.RelayPermit{{RelayID: "tavily", Routes: schemas.WhiteList{search}}, {RelayID: "tavily", Routes: schemas.WhiteList{"*"}}}))
 
 	everyAccess := NewAccess(held(every), "", nil, "", nil)
 	assert.True(t, everyAccess.IsRelayAllowed("tavily", search))
@@ -2756,9 +2756,9 @@ func TestIsRelayAllowedPerRoute(t *testing.T) {
 func BenchmarkAccessIsRelayAllowed(b *testing.B) {
 	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	permit := NewPermit(PermitVirtualKey, "vk-1", "vk", true, false, nil, nil, WithRelayPermits([]schemas.RelayPermit{
-		{Relay: "exa", Routes: schemas.WhiteList{"*"}},
-		{Relay: "firecrawl", Routes: schemas.WhiteList{search, extract}},
-		{Relay: "tavily", Routes: schemas.WhiteList{search, extract}},
+		{RelayID: "exa", Routes: schemas.WhiteList{"*"}},
+		{RelayID: "firecrawl", Routes: schemas.WhiteList{search, extract}},
+		{RelayID: "tavily", Routes: schemas.WhiteList{search, extract}},
 	}))
 	access := NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 	if !access.IsRelayAllowed("tavily", extract) {

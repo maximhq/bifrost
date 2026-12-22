@@ -1,5 +1,6 @@
 // Async relay selector, the single way to pick a relay (virtual key and access profile grants).
-// Search and paging are server-side, through /api/relays?search=&limit=&offset=.
+// Options carry the relay's ID as their value and its name as their label. Search and paging are
+// server-side, through /api/relays?search=&limit=&offset=.
 
 import {
 	EntitySelector,
@@ -40,7 +41,7 @@ export function RelaySelector({ limit = ENTITY_SELECTOR_PAGE_SIZE, ...props }: R
 	const entries = useMemo(
 		() =>
 			currentData?.relays?.map((relay) => ({
-				value: relay.name,
+				value: relay.id,
 				label: relay.name,
 			})),
 		[currentData],

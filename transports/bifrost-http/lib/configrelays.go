@@ -24,8 +24,8 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if cfg == nil {
 			continue
 		}
-		// Matched on the exact name: that is what the store keys on, and the name pattern rejects
-		// whitespace, so a padded declaration must not shadow or protect the real one.
+		// Matched on the exact name: config.json names a relay by its unique name, and the name
+		// pattern rejects whitespace, so a padded declaration must not shadow or protect the real one.
 		if strings.TrimSpace(cfg.Name) != "" {
 			declared[cfg.Name] = true
 			counts[cfg.Name]++
@@ -52,14 +52,14 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 		}
 		return
 	}
-	hashes, err := config.ConfigStore.GetRelayConfigHashes(ctx)
+	stored, err := config.ConfigStore.GetRelayConfigHashes(ctx)
 	if err != nil {
 		logger.Warn("failed to load relays: %v", err)
 		return
 	}
 	keep := make(map[string]bool, len(valid))
 	for _, cfg := range valid {
-		storedHash, exists := hashes[cfg.Name]
+		row, exists := stored[cfg.Name]
 		if exists {
 			keep[cfg.Name] = true
 		}
@@ -72,11 +72,14 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 			// An API edit keeps the file's hash on the row, so a matching hash does not mean the
 			// stored settings match the file. With config.json as the source of truth the file wins
 			// and every declared relay is written; in split mode the hash says the file is unchanged.
-			if storedHash == fileHash && !configData.isConfigJSONSourceOfTruth() {
+			if row.Hash == fileHash && !configData.isConfigJSONSourceOfTruth() {
 				continue
 			}
-			// A copy, since the store writes assigned route IDs back and the file's form is what is hashed.
-			if err := config.ConfigStore.UpdateRelay(ctx, cfg.Clone(), fileHash); err != nil {
+			// A copy, since the store writes assigned route IDs back and the file's form is what is
+			// hashed. config.json names the relay; the store updates it by the ID its row has.
+			update := cfg.Clone()
+			update.ID = row.ID
+			if err := config.ConfigStore.UpdateRelay(ctx, update, fileHash); err != nil {
 				logger.Warn("failed to update relay %q: %v", cfg.Name, err)
 			}
 			continue
@@ -92,11 +95,11 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 	}
 	// The prune fails safe: a stored endpoint survives when its name is declared at all, so a
 	// declaration that failed validation keeps its working row instead of deleting it.
-	for name := range hashes {
+	for name, row := range stored {
 		if keep[name] || declared[name] {
 			continue
 		}
-		if err := config.ConfigStore.DeleteRelay(ctx, name); err != nil {
+		if err := config.ConfigStore.DeleteRelay(ctx, row.ID); err != nil {
 			logger.Warn("failed to delete relay %q: %v", name, err)
 		}
 	}

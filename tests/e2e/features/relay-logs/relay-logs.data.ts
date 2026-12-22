@@ -172,7 +172,7 @@ export function createRelayLogsUntrackedJobRelayPayload(name: string, baseUrl: s
   };
 }
 
-/** A unique relay name; relays are keyed by name, so it doubles as the cleanup handle. */
+/** A unique relay name: callers reach the relay under it and its Relay Logs rows record it. */
 export function relayLogsRelayName(): string {
   return `e2e-relay-logs-${Date.now()}`;
 }
@@ -213,14 +213,14 @@ export function createRelayLogsTeamPayload(name: string) {
   };
 }
 
-/** A key granted the relay, owned by a team, with a budget the calls are charged to. */
-export function createGrantedKeyPayload(name: string, relayName: string, teamId: string) {
+/** A key granted the relay with this id, owned by a team, with a budget the calls are charged to. */
+export function createGrantedKeyPayload(name: string, relayId: string, teamId: string) {
   return {
     name,
     is_active: true,
     team_id: teamId,
     budgets: [{ max_limit: 100, reset_duration: "1M" }],
-    relay_grants: [{ relay_name: relayName }],
+    relay_grants: [{ relay_id: relayId }],
   };
 }
 
@@ -232,13 +232,13 @@ export function createUngrantedKeyPayload(name: string) {
   };
 }
 
-/** A granted key whose content logging is off, so its rows carry no bodies. */
-export function createContentHiddenKeyPayload(name: string, relayName: string) {
+/** A key granted the relay with this id whose content logging is off, so its rows carry no bodies. */
+export function createContentHiddenKeyPayload(name: string, relayId: string) {
   return {
     name,
     is_active: true,
     disable_content_logging: true,
-    relay_grants: [{ relay_name: relayName }],
+    relay_grants: [{ relay_id: relayId }],
   };
 }
 

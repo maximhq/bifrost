@@ -1,6 +1,6 @@
 // Relay harness cases: async jobs, charged once when they settle.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, mint, profileRelayId } from "../lib/relay-harness.mjs";
 
 export const textractJobs = folder("Async jobs: a Textract-shaped job is charged once when it finishes, never per status check",
   "harness-relay-jobs mirrors AWS Textract on the local fixture: POST /v1/textract with X-Amz-Target Textract.StartDocumentAnalysis charges a $0.01 fee and starts a job (job.id_path JobId); no route takes Textract.Get*: the gateway recognizes the caller's own status check from the job's poll template and relays it free. The sweeper polls GetDocumentAnalysis every 2s (it ticks every 10s) until JobStatus is terminal, then writes one job row to Relay Logs priced at DocumentMetadata.Pages x $0.05 and charges it to the start call's budgets. The fixture's Scenario field picks the outcome: ok (3 pages), failed (no charge), throttle (one 400 ThrottlingException, then 2 pages). A run-scoped key with a $10 daily budget proves the charge reaches governance. /v1/rest/jobs returns a job id that climbs out of the poll path, which must not be polled.", [
@@ -32,7 +32,7 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
       "is_active": true,
       "relay_grants": [
         {
-          "relay_name": "harness-relay-jobs"
+          "relay_id": "{{relayJobsId}}"
         }
       ],
       "budgets": [
@@ -42,6 +42,7 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
         }
       ]
     },
+    pre: profileRelayId("harness-relay-jobs", "relayJobsId"),
     test: [
       "pm.test('jobs key created: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200); });",
       "var vk = (pm.response.json() || {}).virtual_key || {};",
@@ -970,7 +971,7 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
     test: [
       "pm.test('poll credential: HTTP 400', function () { pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400); });",
       "pm.test('poll credential: the error names the header', function () { pm.expect(pm.response.text()).to.include('Authorization'); });",
-      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadCredential'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent(created), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
+      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadCredential'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent((pm.response.json() || {}).id), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
     ],
   }),
   item({
@@ -1008,7 +1009,7 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
     test: [
       "pm.test('poll without job id: HTTP 400', function () { pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400); });",
       "pm.test('poll without job id: the error names the placeholder', function () { pm.expect(pm.response.text()).to.include('{{job.id}}'); });",
-      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadNoId'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent(created), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
+      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadNoId'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent((pm.response.json() || {}).id), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
     ],
   }),
   item({
@@ -1046,7 +1047,7 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
     test: [
       "pm.test('poll query credential: HTTP 400', function () { pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400); });",
       "pm.test('poll query credential: the error names the parameter', function () { pm.expect(pm.response.text()).to.include('api_key'); });",
-      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadQuery'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent(created), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
+      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadQuery'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent((pm.response.json() || {}).id), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
     ],
   }),
   item({
@@ -1084,7 +1085,7 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
     test: [
       "pm.test('blank status: HTTP 400', function () { pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400); });",
       "pm.test('blank status: the refusal names the blank status', function () { pm.expect(pm.response.text()).to.include('must be non-empty with no surrounding spaces'); });",
-      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadStatus'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent(created), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
+      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayJobsBadStatus'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent((pm.response.json() || {}).id), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
     ],
   }),
   item({
@@ -1200,6 +1201,7 @@ export const jobEdgeCases = folder("Async jobs: untracked starts, start routes e
     ],
     test: [
       "pm.test('create: HTTP 201', function () { pm.expect(pm.response.code, 'expected 201, got: ' + pm.response.text()).to.eql(201); });",
+      keepRelayId("relayJobsEditId"),
     ],
   }),
   item({
@@ -1227,7 +1229,7 @@ export const jobEdgeCases = folder("Async jobs: untracked starts, start routes e
   item({
     name: "edited relay: the start route's header matcher and fee are edited while the job runs",
     method: "PUT",
-    url: "{{baseUrl}}/api/relays/{{relayJobsEditName}}",
+    url: "{{baseUrl}}/api/relays/{{relayJobsEditId}}",
     headers: { "Content-Type": "application/json" },
     body: {
       "name": "{{relayJobsEditName}}",
@@ -1373,7 +1375,7 @@ export const jobEdgeCases = folder("Async jobs: untracked starts, start routes e
   item({
     name: "[EXPECT-204] cleanup: delete the edited jobs relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayJobsEditName}}",
+    url: "{{baseUrl}}/api/relays/{{relayJobsEditId}}",
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('cleanup: HTTP 204', function () { pm.expect(pm.response.code, 'expected 204, got: ' + pm.response.text()).to.eql(204); });",
@@ -1437,6 +1439,7 @@ export const jobEdgeCases = folder("Async jobs: untracked starts, start routes e
     ],
     test: [
       "pm.test('create: HTTP 201', function () { pm.expect(pm.response.code, 'expected 201, got: ' + pm.response.text()).to.eql(201); });",
+      keepRelayId("relayJobsDeletedId"),
     ],
   }),
   item({
@@ -1456,7 +1459,7 @@ export const jobEdgeCases = folder("Async jobs: untracked starts, start routes e
       "pm.collectionVariables.set('relayJobDeleted', jobId);",
       "pm.collectionVariables.set('relayJobDeletedStartedAt', String(Date.now()));",
       "// Deleted at once, before the job's first poll.",
-      "pm.sendRequest({ url: BASE + '/api/relays/' + encodeURIComponent(pm.collectionVariables.get('relayJobsDeletedName')), method: 'DELETE' }, function (err, res) {",
+      "pm.sendRequest({ url: BASE + '/api/relays/' + encodeURIComponent(pm.collectionVariables.get('relayJobsDeletedId')), method: 'DELETE' }, function (err, res) {",
       "  pm.test('deleted start: the relay is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); });",
       "});",
     ],
@@ -1907,9 +1910,10 @@ export const statusChecks = folder("Async jobs: query, header, form, JSON and XM
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
+      keepRelayId("relayGapJobsId"),
       "// A second relay forcing a body field on every call, to show a JSON status check still matches.",
       "var forced = { name: pm.collectionVariables.get('relayGapJobsForced'), base_url: 'http://127.0.0.1:8783', credential: { value: 'sk-harness-relay-gap-jobs' }, body_overrides: { include_usage: true }, routes: [{\"method\":\"POST\",\"path\":\"/v1/jobs2/start\",\"headers\":{\"x-kind\":\"json\"},\"usage\":{\"cost_per_request\":0.01},\"job\":{\"id_path\":\"id\",\"poll\":{\"method\":\"POST\",\"path\":\"/v1/jobs2/check/status-j\",\"body\":\"{\\\"JobId\\\":\\\"{{job.id}}\\\"}\"},\"status_path\":\"status\",\"succeeded\":[\"done\"],\"failed\":[\"failed\"],\"interval_seconds\":2,\"timeout_seconds\":120,\"usage\":{\"units_path\":\"pages\",\"cost_per_unit\":0.05}}}, { method: 'POST', path: '/v1/jobs2/check/**', usage: { cost_per_request: 0.02 } }] };",
-      "api('POST', '/api/relays', forced, function (err, res) { pm.test('create forced jobs relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); }); });",
+      "api('POST', '/api/relays', forced, function (err, res, created) { pm.test('create forced jobs relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); }); if (!err && res.code === 201) { pm.collectionVariables.set('relayGapJobsForcedId', created.id || ''); } });",
     ],
   }),
   item({
@@ -2680,12 +2684,12 @@ export const statusChecks = folder("Async jobs: query, header, form, JSON and XM
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped jobs relays",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapJobs}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapJobsId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
       "expectStatus(204, 'cleanup');",
-      "api('DELETE', '/api/relays/' + pm.collectionVariables.get('relayGapJobsForced'), undefined, function (err, res) { pm.test('cleanup forced jobs relay: HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
+      "api('DELETE', '/api/relays/' + pm.collectionVariables.get('relayGapJobsForcedId'), undefined, function (err, res) { pm.test('cleanup forced jobs relay: HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
     ],
   }),
 ]);

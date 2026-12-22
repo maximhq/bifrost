@@ -44,9 +44,10 @@ func init() { RegisterLogNamespace(ProviderJobKindRelay, endpointJobLogNamespace
 // relayPollFallback spaces polls for a job whose snapshot cannot be read.
 const relayPollFallback = time.Minute
 
-// RelayJobPoller sends a job poll with the relay's credential. The Bifrost client satisfies it.
+// RelayJobPoller sends a job poll with the credential of the relay with this ID. The Bifrost client
+// satisfies it.
 type RelayJobPoller interface {
-	PollRelayJob(ctx *schemas.BifrostContext, relayName string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError)
+	PollRelayJob(ctx *schemas.BifrostContext, relayID string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError)
 }
 
 // RelayJobLogStore writes the settlement row and reads it back. logstore.LogStore satisfies it.
@@ -59,7 +60,7 @@ type RelayJobLogStore interface {
 // start call already counted against the request rate limits.
 type RelayUsageReport struct {
 	RequestID    string // the settlement row id; reporters must be idempotent on it
-	RelayName    string
+	RelayID      string
 	Cost         float64
 	BudgetIDs    []string
 	RateLimitIDs []string
@@ -85,9 +86,10 @@ func NewRelayJobSweeper(store SweepStore, poller RelayJobPoller, logs RelayJobLo
 // written in batches; the job is settled on the next sweep, so it is no failure to report.
 var ErrRelayStartRowPending = errors.New("its start call's log row is not written yet; it settles on the next sweep")
 
-// RelayJobRowID is the coordination row id of a relay job, and its scoped job id, for generation
-// gen of an upstream id: the first start takes generation 1, a reused id after settlement the next.
-func RelayJobRowID(relayName, routeKey, upstreamID string, gen int) (id, scoped string) {
+// RelayJobRowID is the coordination row id of a job of the relay with this ID, and its scoped job
+// id, for generation gen of an upstream id: the first start takes generation 1, a reused id after
+// settlement the next. A job is recorded under the relay's ID, so a rename leaves it its relay's.
+func RelayJobRowID(relayID, routeKey, upstreamID string, gen int) (id, scoped string) {
 	// The status check is part of the key, so two job families whose upstreams hand out the same ids
 	// (each counting 1, 2, 3) never share a row, and editing a start route keeps its running jobs.
 	prefix := routeKey
@@ -95,7 +97,7 @@ func RelayJobRowID(relayName, routeKey, upstreamID string, gen int) (id, scoped 
 		prefix += "g" + strconv.Itoa(gen)
 	}
 	scoped = schemas.RelayScopedJobID(prefix, upstreamID)
-	return cstables.ProviderJobID(cstables.ProviderJobKindRelay, relayName, scoped), scoped
+	return cstables.ProviderJobID(cstables.ProviderJobKindRelay, relayID, scoped), scoped
 }
 
 // RelayStatusCheckPayload is a caller's status check reply, for AccountRelayJob.
@@ -172,16 +174,16 @@ type pollCounter interface {
 	IncrementProviderJobPollAttempts(ctx context.Context, jobID string) error
 }
 
-// HasRelayJob reports whether a relay started a job with this upstream id, read by the status check
+// HasRelayJob reports whether the relay with this ID started a job with this upstream id, read by the status check
 // routeKey names, open or settled, for the gateway to relay only a real job's status check free: a caller
 // still reads a finished job's results with it. One primary-key read, the job's first row.
 // A store error is returned as it is, so the caller can tell its own not-found error from a failed
 // lookup.
-func HasRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) (bool, error) {
+func HasRelayJob(ctx context.Context, store JobStore, relayID, routeKey, upstreamID string) (bool, error) {
 	if store == nil {
 		return false, nil
 	}
-	id, _ := RelayJobRowID(relayName, routeKey, upstreamID, 1)
+	id, _ := RelayJobRowID(relayID, routeKey, upstreamID, 1)
 	job, err := store.GetProviderJob(ctx, id)
 	if err != nil {
 		return false, err
@@ -189,14 +191,14 @@ func HasRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstr
 	return job != nil, nil
 }
 
-// NewestRelayJob returns the newest generation recorded for an upstream id and its row, or 0 and nil
+// NewestRelayJob returns the newest generation the relay with this ID recorded for an upstream id and its row, or 0 and nil
 // when there is none. Generations are written in order and never deleted, so they run unbroken from
 // 1, and doubling then halving finds the newest in about 2*log2(n) reads, however often the id was
 // reused. Only a missing row counts as absent: any other store error is returned, since stopping
 // early would answer with an older job.
-func NewestRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) (int, *cstables.TableProviderJob, error) {
+func NewestRelayJob(ctx context.Context, store JobStore, relayID, routeKey, upstreamID string) (int, *cstables.TableProviderJob, error) {
 	read := func(gen int) (*cstables.TableProviderJob, error) {
-		id, _ := RelayJobRowID(relayName, routeKey, upstreamID, gen)
+		id, _ := RelayJobRowID(relayID, routeKey, upstreamID, gen)
 		job, err := store.GetProviderJob(ctx, id)
 		if errors.Is(err, configstore.ErrNotFound) {
 			return nil, nil
@@ -235,13 +237,13 @@ func NewestRelayJob(ctx context.Context, store JobStore, relayName, routeKey, up
 	return lo, newest, nil
 }
 
-// RelayJobStartRoute returns the ID of the route that started the newest job recorded for an
-// upstream id, "" when there is none or its row predates recording the start route.
-func RelayJobStartRoute(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) (string, error) {
+// RelayJobStartRoute returns the ID of the route that started the newest job the relay with this ID
+// recorded for an upstream id, "" when there is none or its row predates recording the start route.
+func RelayJobStartRoute(ctx context.Context, store JobStore, relayID, routeKey, upstreamID string) (string, error) {
 	if store == nil {
 		return "", nil
 	}
-	_, newest, err := NewestRelayJob(ctx, store, relayName, routeKey, upstreamID)
+	_, newest, err := NewestRelayJob(ctx, store, relayID, routeKey, upstreamID)
 	if err != nil {
 		return "", err
 	}
@@ -258,8 +260,8 @@ func RelayJobStartRoute(ctx context.Context, store JobStore, relayName, routeKey
 // openRelayJob is the open job row for an upstream id: its newest generation, when no settlement has
 // closed it yet. A start opens a new generation only after the previous one settled, so no older
 // generation can still be open.
-func openRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) *cstables.TableProviderJob {
-	_, job, err := NewestRelayJob(ctx, store, relayName, routeKey, upstreamID)
+func openRelayJob(ctx context.Context, store JobStore, relayID, routeKey, upstreamID string) *cstables.TableProviderJob {
+	_, job, err := NewestRelayJob(ctx, store, relayID, routeKey, upstreamID)
 	if err != nil || job == nil {
 		return nil
 	}
@@ -281,6 +283,7 @@ type relayVerdict struct {
 	httpStatus  int    // the final poll's HTTP status as answered, 0 when it got no answer
 	polled      bool   // a poll was sent to end the job, answered or not
 	settledBy   string // the caller's request whose status check settled the job, "" for a poll
+	relayName   string // the relay's name as the final poll found it, "" when no poll was answered
 
 	usage   *schemas.RelayUsage // the priced usage, set by Settle
 	written *logstore.RelayLog  // the settlement row, when it already exists
@@ -390,15 +393,15 @@ func (s *RelaySettler) Poll(ctx context.Context, listed *cstables.TableProviderJ
 		// The status as the upstream answered it, not the 429 a throttling 400 is read as. Every error
 		// the poll itself returns is the gateway's (no connection, a timeout, an unreadable reply), so
 		// with no reply the upstream gave no status: 0, never the gateway's own 502 or 504.
-		answered := 0
+		answered, polledName := 0, ""
 		if resp != nil {
-			answered = resp.StatusCode
+			answered, polledName = resp.StatusCode, resp.RelayName
 		}
 		// A missing relay sends nothing, so there is no check to count and no status the upstream gave.
 		if bErr.Error != nil && errors.Is(bErr.Error.Error, relay.ErrRelayNotFound) {
 			return settle(&relayVerdict{snap: snap, reason: reason, reasonErr: pollErr})
 		}
-		return settle(&relayVerdict{snap: snap, reason: reason, reasonErr: pollErr, httpStatus: answered, polled: true})
+		return settle(&relayVerdict{snap: snap, reason: reason, reasonErr: pollErr, httpStatus: answered, polled: true, relayName: polledName})
 	}
 
 	status := snap.Status(resp.Body)
@@ -409,11 +412,11 @@ func (s *RelaySettler) Poll(ctx context.Context, listed *cstables.TableProviderJ
 			return &PollResult{Job: &job, Retry: true}, nil
 		}
 		return settle(&relayVerdict{
-			snap: snap, status: status, reason: UnpriceableReasonRelayJobTimeout, httpStatus: resp.StatusCode, polled: true,
+			snap: snap, status: status, reason: UnpriceableReasonRelayJobTimeout, httpStatus: resp.StatusCode, polled: true, relayName: resp.RelayName,
 			reasonErr: fmt.Errorf("job did not finish within %ds (last status %q)", snap.Timeout(), status),
 		})
 	}
-	return settle(&relayVerdict{snap: snap, status: status, succeeded: succeeded, contentType: resp.ContentType, body: resp.Body, httpStatus: resp.StatusCode, polled: true})
+	return settle(&relayVerdict{snap: snap, status: status, succeeded: succeeded, contentType: resp.ContentType, body: resp.Body, httpStatus: resp.StatusCode, polled: true, relayName: resp.RelayName})
 }
 
 // countPoll records one sent poll. The row is raised atomically, so polls from other nodes or a
@@ -604,7 +607,7 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 		ID:                 id,
 		RequestID:          id,
 		Timestamp:          settlementTimestamp(job),
-		RelayName:          job.Provider,
+		RelayName:          e.verdict.relayName,
 		Kind:               logstore.RelayLogKindJob,
 		Status:             logstore.RelayLogStatusSuccess,
 		Billable:           true,
@@ -664,6 +667,11 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 	if entry.RoutePath == "" {
 		entry.RoutePath = job.Endpoint
 	}
+	// A job whose relay is gone gets no poll answer, and its start row can be gone too (retention, a
+	// failed write): the name the relay had when the job started still names it.
+	if entry.RelayName == "" && e.verdict.snap != nil {
+		entry.RelayName = e.verdict.snap.RelayName
+	}
 	if _, err := e.logs.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{entry}); err != nil {
 		return err
 	}
@@ -672,9 +680,13 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 }
 
 // copyStartAttribution gives a job row what its start call's row resolved at request time, as an
-// LLM job row copies its source log: the model, the route and the display names behind the ids.
+// LLM job row copies its source log: the model, the route and the display names behind the ids, the
+// relay's name included.
 func copyStartAttribution(entry, start *logstore.RelayLog) {
 	entry.Model, entry.RoutePath = start.Model, start.RoutePath
+	if start.RelayName != "" {
+		entry.RelayName = start.RelayName
+	}
 	entry.UserName, entry.UserEmail = start.UserName, start.UserEmail
 	entry.VirtualKeyName = start.VirtualKeyName
 	entry.TeamName, entry.CustomerName = start.TeamName, start.CustomerName
@@ -768,7 +780,7 @@ func (e *relayLogsRecord) Report(ctx context.Context) error {
 		return nil
 	}
 	return e.reporter.ReportRelayUsage(ctx, RelayUsageReport{
-		RequestID: row.ID, RelayName: e.job.Provider, Cost: cost,
+		RequestID: row.ID, RelayID: e.job.Provider, Cost: cost,
 		BudgetIDs: decodeIDs(e.job.BudgetIDs), RateLimitIDs: decodeIDs(e.job.RateLimitIDs),
 		VirtualKeyID: deref(e.job.VirtualKeyID), UserID: deref(e.job.UserID),
 	})

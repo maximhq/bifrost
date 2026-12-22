@@ -10,36 +10,37 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-// ErrRelayExists is returned when creating an endpoint whose name is taken.
+// ErrRelayExists is returned when creating or renaming a relay to a name another relay has.
 var ErrRelayExists = errors.New("relay already exists")
 
-// LoadRelayRoutes reads the route rows of the named relays, or of every relay when names is nil,
-// grouped by relay in stored order. A row of the config_relays table carries no routes; every read
-// of a relay sets its Routes from this before TableRelay.ToConfig.
-func LoadRelayRoutes(db *gorm.DB, names []string) (map[string][]tables.TableRelayRoute, error) {
+// LoadRelayRoutes reads the route rows of the relays with the given IDs, or of every relay when
+// relayIDs is nil, grouped by relay ID in stored order. A row of the config_relays table carries no
+// routes; every read of a relay sets its Routes from this before TableRelay.ToConfig.
+func LoadRelayRoutes(db *gorm.DB, relayIDs []string) (map[string][]tables.TableRelayRoute, error) {
 	var routes []tables.TableRelayRoute
 	query := db.Order("created_at ASC, id ASC")
-	if names != nil {
-		query = query.Where("relay_name IN ?", names)
+	if relayIDs != nil {
+		query = query.Where("relay_id IN ?", relayIDs)
 	}
 	if err := query.Find(&routes).Error; err != nil {
 		return nil, err
 	}
 	out := make(map[string][]tables.TableRelayRoute)
 	for _, route := range routes {
-		out[route.RelayName] = append(out[route.RelayName], route)
+		out[route.RelayID] = append(out[route.RelayID], route)
 	}
 	return out, nil
 }
 
-// RelayGrantTable names a table of relay grants: rows keyed by holderColumn and relay_name, with
-// a routes column holding the granted route IDs.
+// RelayGrantTable names a table of relay grants: rows keyed by holderColumn and relay_id, with a
+// routes column holding the granted route IDs.
 type RelayGrantTable struct {
 	Table        string
 	HolderColumn string
@@ -76,7 +77,7 @@ func writeRelayRoutes(tx *gorm.DB, cfg *schemas.RelayConfig, prev []tables.Table
 		createdAt[prev[i].ID] = prev[i].CreatedAt
 	}
 	schemas.MatchRelayRouteIDs(prevConfigs, cfg.Routes)
-	if err := tx.Where("relay_name = ?", cfg.Name).Delete(&tables.TableRelayRoute{}).Error; err != nil {
+	if err := tx.Where("relay_id = ?", cfg.ID).Delete(&tables.TableRelayRoute{}).Error; err != nil {
 		return err
 	}
 	kept := make([]string, len(cfg.Routes))
@@ -86,7 +87,7 @@ func writeRelayRoutes(tx *gorm.DB, cfg *schemas.RelayConfig, prev []tables.Table
 	// Only an edit that removes a route touches grants, so ordinary saves never lock grant rows.
 	if slices.ContainsFunc(prev, func(route tables.TableRelayRoute) bool { return !slices.Contains(kept, route.ID) }) {
 		for _, grants := range grantTables {
-			if _, err := PruneRelayGrantRoutes(tx, grants.Table, grants.HolderColumn, cfg.Name, kept); err != nil {
+			if _, err := PruneRelayGrantRoutes(tx, grants.Table, grants.HolderColumn, cfg.ID, kept); err != nil {
 				return fmt.Errorf("prune relay grants in %s: %w", grants.Table, err)
 			}
 		}
@@ -105,7 +106,7 @@ func writeRelayRoutes(tx *gorm.DB, cfg *schemas.RelayConfig, prev []tables.Table
 	}
 	rows := make([]tables.TableRelayRoute, len(cfg.Routes))
 	for i, route := range cfg.Routes {
-		rows[i] = tables.NewTableRelayRoute(cfg.Name, route)
+		rows[i] = tables.NewTableRelayRoute(cfg.ID, route)
 		if at, ok := createdAt[route.ID]; ok {
 			rows[i].CreatedAt = at
 		} else {
@@ -122,7 +123,7 @@ func writeRelayRoutes(tx *gorm.DB, cfg *schemas.RelayConfig, prev []tables.Table
 func (s *RDBConfigStore) ListRelays(ctx context.Context) ([]*schemas.RelayConfig, error) {
 	db := s.DB().WithContext(ctx)
 	var rows []tables.TableRelay
-	if err := db.Order("created_at ASC, name ASC").Find(&rows).Error; err != nil {
+	if err := db.Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	routes, err := LoadRelayRoutes(db, nil)
@@ -131,7 +132,7 @@ func (s *RDBConfigStore) ListRelays(ctx context.Context) ([]*schemas.RelayConfig
 	}
 	out := make([]*schemas.RelayConfig, 0, len(rows))
 	for i := range rows {
-		rows[i].Routes = routes[rows[i].Name]
+		rows[i].Routes = routes[rows[i].ID]
 		cfg, err := rows[i].ToConfig()
 		if err != nil {
 			return nil, err
@@ -141,29 +142,30 @@ func (s *RDBConfigStore) ListRelays(ctx context.Context) ([]*schemas.RelayConfig
 	return out, nil
 }
 
-// GetRelay loads one endpoint, ErrNotFound when it does not exist.
-func (s *RDBConfigStore) GetRelay(ctx context.Context, name string) (*schemas.RelayConfig, error) {
+// GetRelay loads the relay with this ID, ErrNotFound when it does not exist.
+func (s *RDBConfigStore) GetRelay(ctx context.Context, id string) (*schemas.RelayConfig, error) {
 	db := s.DB().WithContext(ctx)
 	var row tables.TableRelay
-	if err := db.First(&row, "name = ?", name).Error; err != nil {
+	if err := db.First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	routes, err := LoadRelayRoutes(db, []string{name})
+	routes, err := LoadRelayRoutes(db, []string{row.ID})
 	if err != nil {
 		return nil, err
 	}
-	row.Routes = routes[name]
+	row.Routes = routes[row.ID]
 	return row.ToConfig()
 }
 
-// CreateRelay persists a new endpoint and its routes, giving each route without an ID a new one
-// (written back into cfg). configHash is set by the config.json sync and empty for API writes. A
-// name already taken is ErrRelayExists, also when another create takes it after the check, which
-// the database's unique name refuses.
+// CreateRelay persists a new endpoint and its routes under a new ID, whatever ID cfg carries, and
+// gives each route without an ID a new one; both are written back into cfg. configHash is set by the
+// config.json sync and empty for API writes. A name already taken is ErrRelayExists, also when
+// another create takes it after the check, which the database's unique name refuses.
 func (s *RDBConfigStore) CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error {
+	cfg.ID = uuid.NewString()
 	row, err := tables.NewTableRelay(cfg)
 	if err != nil {
 		return err
@@ -187,11 +189,12 @@ func (s *RDBConfigStore) CreateRelay(ctx context.Context, cfg *schemas.RelayConf
 	})
 }
 
-// UpdateRelay replaces an endpoint's settings and routes. A route keeps its ID and created_at
-// when it is sent back with its ID or matches a stored route's method, path and headers; the
-// assigned IDs are written back into cfg. The stored config hash is written only
-// when the caller supplies one (the config.json sync); an API edit keeps the stored checkpoint so
-// split-mode reconciliation can tell the file has not changed.
+// UpdateRelay replaces the name, settings and routes of the relay cfg.ID names; ErrNotFound when no
+// relay has that ID, and ErrRelayExists when another relay has cfg's name. A route keeps its ID and
+// created_at when it is sent back with its ID or matches a stored route's method, path and headers;
+// the routes' IDs are written back into cfg. The stored config hash is written only when the caller
+// supplies one (the config.json sync); an API edit keeps the stored checkpoint so split-mode
+// reconciliation can tell the file has not changed.
 func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error {
 	row, err := tables.NewTableRelay(cfg)
 	if err != nil {
@@ -200,69 +203,88 @@ func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConf
 	row.ConfigHash = configHash
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing tables.TableRelay
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "name = ?", cfg.Name).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "id = ?", cfg.ID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNotFound
 			}
 			return err
 		}
+		if cfg.Name != existing.Name {
+			var count int64
+			if err := tx.Model(&tables.TableRelay{}).Where("name = ? AND id <> ?", cfg.Name, existing.ID).Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return fmt.Errorf("%w: %s", ErrRelayExists, cfg.Name)
+			}
+		}
 		row.CreatedAt = existing.CreatedAt
-		fields := []string{"description", "config_json", "credential_value", "aws_access_key", "aws_secret_key", "aws_session_token", "aws_region", "aws_role_arn", "aws_external_id", "aws_session_name", "has_aws_credential", "extra_headers_json", "proxy_type", "proxy_url", "proxy_username", "proxy_password", "proxy_ca_cert_pem", "encryption_status", "updated_at"}
+		fields := []string{"name", "description", "config_json", "credential_value", "aws_access_key", "aws_secret_key", "aws_session_token", "aws_region", "aws_role_arn", "aws_external_id", "aws_session_name", "has_aws_credential", "extra_headers_json", "proxy_type", "proxy_url", "proxy_username", "proxy_password", "proxy_ca_cert_pem", "encryption_status", "updated_at"}
 		if configHash != "" {
 			fields = append(fields, "config_hash")
 		}
 		if err := tx.Model(row).Select(fields).Updates(row).Error; err != nil {
+			if errors.Is(s.parseGormError(err), ErrAlreadyExists) {
+				return fmt.Errorf("%w: %s", ErrRelayExists, cfg.Name)
+			}
 			return err
 		}
-		prev, err := LoadRelayRoutes(tx, []string{cfg.Name})
+		prev, err := LoadRelayRoutes(tx, []string{existing.ID})
 		if err != nil {
 			return err
 		}
-		return writeRelayRoutes(tx, cfg, prev[cfg.Name], s.grantTables())
+		return writeRelayRoutes(tx, cfg, prev[existing.ID], s.grantTables())
 	})
 }
 
-// DeleteRelay removes an endpoint, its grants and its vault-owned secrets, ErrNotFound
-// when it does not exist.
-func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string) error {
+// DeleteRelay removes the relay with this ID, its routes, its grants and its vault-owned secrets;
+// ErrNotFound when it does not exist.
+func (s *RDBConfigStore) DeleteRelay(ctx context.Context, id string) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The relay row is locked before its children, in the same order UpdateRelay takes, so the two
 		// cannot deadlock. Loading it also lets the vault remove callback see the secrets it owns.
 		var row tables.TableRelay
-		if err := dbForUpdate(tx).First(&row, "name = ?", name).Error; err != nil {
+		if err := dbForUpdate(tx).First(&row, "id = ?", id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNotFound
 			}
 			return err
 		}
-		if err := tx.Where("relay_name = ?", name).Delete(&tables.TableVirtualKeyRelayGrant{}).Error; err != nil {
+		if err := tx.Where("relay_id = ?", row.ID).Delete(&tables.TableVirtualKeyRelayGrant{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("relay_name = ?", name).Delete(&tables.TableRelayRoute{}).Error; err != nil {
+		if err := tx.Where("relay_id = ?", row.ID).Delete(&tables.TableRelayRoute{}).Error; err != nil {
 			return err
 		}
 		return tx.Delete(&row).Error
 	})
 }
 
-// GetRelayConfigHashes returns the stored config.json hash of every endpoint by name.
-func (s *RDBConfigStore) GetRelayConfigHashes(ctx context.Context) (map[string]string, error) {
+// RelayConfigHash is a stored relay's ID and the config.json hash its row carries.
+type RelayConfigHash struct {
+	ID   string
+	Hash string
+}
+
+// GetRelayConfigHashes returns the ID and stored config.json hash of every relay by name, the way
+// config.json names relays.
+func (s *RDBConfigStore) GetRelayConfigHashes(ctx context.Context) (map[string]RelayConfigHash, error) {
 	var rows []tables.TableRelay
-	if err := s.DB().WithContext(ctx).Select("name, config_hash").Find(&rows).Error; err != nil {
+	if err := s.DB().WithContext(ctx).Select("id, name, config_hash").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(rows))
+	out := make(map[string]RelayConfigHash, len(rows))
 	for _, row := range rows {
-		out[row.Name] = row.ConfigHash
+		out[row.Name] = RelayConfigHash{ID: row.ID, Hash: row.ConfigHash}
 	}
 	return out, nil
 }
 
 // ReplaceVirtualKeyRelayGrants sets the exact list of relays a virtual key may call, each with
-// the routes it may call. It joins the caller's transaction when given one, so a virtual-key create
-// or update commits its grants atomically. Grants are checked for empty or duplicate relay names,
-// unknown relays, and route IDs that are not routes of their relay before any write; an empty list
-// clears the grants. A relay the key keeps keeps its row and only its routes change, as a key's MCP
+// the routes it may call, naming each relay by ID. It joins the caller's transaction when given
+// one, so a virtual-key create or update commits its grants atomically. Grants are checked for empty
+// or duplicate relay IDs, unknown relays, and route IDs that are not routes of their relay before
+// any write; an empty list clears the grants. A relay the key keeps keeps its row and only its routes change, as a key's MCP
 // configs are updated in place: re-inserting it would wait on a relay row that a concurrent relay
 // edit or delete has locked, while that edit or delete waits on this key's grant row.
 func (s *RDBConfigStore) ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error {
@@ -280,33 +302,33 @@ func (s *RDBConfigStore) ReplaceVirtualKeyRelayGrants(ctx context.Context, virtu
 		return err
 	}
 	sorted := slices.Clone(grants)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RelayName < sorted[j].RelayName })
-	if err := ValidateRelayGrants(txDB, tables.RelayGrantPermits(sorted)); err != nil {
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RelayID < sorted[j].RelayID })
+	if err := ValidateRelayGrants(txDB, sorted); err != nil {
 		return err
 	}
 	var held []string
-	if err := txDB.Model(&tables.TableVirtualKeyRelayGrant{}).Where("virtual_key_id = ?", virtualKeyID).Pluck("relay_name", &held).Error; err != nil {
+	if err := txDB.Model(&tables.TableVirtualKeyRelayGrant{}).Where("virtual_key_id = ?", virtualKeyID).Pluck("relay_id", &held).Error; err != nil {
 		return err
 	}
-	names := make([]string, len(sorted))
-	for i, g := range sorted {
-		names[i] = g.RelayName
+	kept := make([]string, len(sorted))
+	for i := range sorted {
+		kept[i] = sorted[i].RelayID
 	}
 	removed := txDB.Where("virtual_key_id = ?", virtualKeyID)
-	if len(names) > 0 {
-		removed = removed.Where("relay_name NOT IN ?", names)
+	if len(kept) > 0 {
+		removed = removed.Where("relay_id NOT IN ?", kept)
 	}
 	if err := removed.Delete(&tables.TableVirtualKeyRelayGrant{}).Error; err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	for _, g := range sorted {
-		if slices.Contains(held, g.RelayName) {
+		if slices.Contains(held, g.RelayID) {
 			encoded, err := sonic.MarshalString(g.Routes)
 			if err != nil {
 				return err
 			}
-			updated := txDB.Table(tables.TableVirtualKeyRelayGrant{}.TableName()).Where("virtual_key_id = ? AND relay_name = ?", virtualKeyID, g.RelayName).Update("routes", encoded)
+			updated := txDB.Table(tables.TableVirtualKeyRelayGrant{}.TableName()).Where("virtual_key_id = ? AND relay_id = ?", virtualKeyID, g.RelayID).Update("routes", encoded)
 			if updated.Error != nil {
 				return updated.Error
 			}
@@ -315,7 +337,7 @@ func (s *RDBConfigStore) ReplaceVirtualKeyRelayGrants(ctx context.Context, virtu
 				continue
 			}
 		}
-		row := tables.TableVirtualKeyRelayGrant{VirtualKeyID: virtualKeyID, RelayName: g.RelayName, Routes: slices.Clone(g.Routes), CreatedAt: now}
+		row := tables.TableVirtualKeyRelayGrant{VirtualKeyID: virtualKeyID, RelayID: g.RelayID, Routes: slices.Clone(g.Routes), CreatedAt: now}
 		if err := txDB.Create(&row).Error; err != nil {
 			return err
 		}
@@ -323,89 +345,109 @@ func (s *RDBConfigStore) ReplaceVirtualKeyRelayGrants(ctx context.Context, virtu
 	return nil
 }
 
-// ValidateRelayGrants checks a holder's relay grants against the store: every relay is named once
-// and exists, and every route ID is a route of its relay. Errors wrap ErrInvalidRelayGrant, so a
-// handler can answer 400. Any holder's grants can be checked, since they share these rules.
-func ValidateRelayGrants(db *gorm.DB, permits []schemas.RelayPermit) error {
-	names := make([]string, 0, len(permits))
-	seen := make(map[string]bool, len(permits))
-	for _, p := range permits {
-		if p.Relay == "" {
-			return fmt.Errorf("%w: relay name cannot be empty", ErrInvalidRelayGrant)
+// ValidateRelayGrants checks a holder's relay grants, which name each relay by ID, against the
+// store: every relay is named once and exists, and every route ID is a route of its relay. Errors
+// wrap ErrInvalidRelayGrant, so a handler can answer 400. Any holder's grants can be checked, since
+// they share these rules.
+func ValidateRelayGrants[G tables.RelayGrant](db *gorm.DB, grants []G) error {
+	ids := make([]string, 0, len(grants))
+	seen := make(map[string]bool, len(grants))
+	for _, g := range grants {
+		id := g.GetRelayID()
+		if id == "" {
+			return fmt.Errorf("%w: relay_id cannot be empty", ErrInvalidRelayGrant)
 		}
-		if seen[p.Relay] {
-			return fmt.Errorf("%w: duplicate relay name: %s", ErrInvalidRelayGrant, p.Relay)
+		if seen[id] {
+			return fmt.Errorf("%w: duplicate relay_id: %s", ErrInvalidRelayGrant, id)
 		}
-		seen[p.Relay] = true
-		if err := tables.ValidateRelayGrantRoutes(p.Routes); err != nil {
-			return fmt.Errorf("%w: relay %s: %w", ErrInvalidRelayGrant, p.Relay, err)
+		seen[id] = true
+		if err := tables.ValidateRelayGrantRoutes(g.GetRoutes()); err != nil {
+			return fmt.Errorf("%w: relay %s: %w", ErrInvalidRelayGrant, id, err)
 		}
-		names = append(names, p.Relay)
+		ids = append(ids, id)
 	}
-	if len(names) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
-	sort.Strings(names)
+	sort.Strings(ids)
 	// A plain read, as provider and MCP references are checked: an ID a concurrent edit removes
 	// matches nothing.
 	var found []string
-	if err := db.Model(&tables.TableRelay{}).Where("name IN ?", names).Pluck("name", &found).Error; err != nil {
+	if err := db.Model(&tables.TableRelay{}).Where("id IN ?", ids).Order("id").Pluck("id", &found).Error; err != nil {
 		return err
 	}
-	if len(found) != len(names) {
-		return fmt.Errorf("%w: relays were not found: %s", ErrInvalidRelayGrant, strings.Join(missingFrom(names, found), ", "))
+	if len(found) != len(ids) {
+		return fmt.Errorf("%w: relays were not found: %s", ErrInvalidRelayGrant, strings.Join(missingFrom(ids, found), ", "))
 	}
-	routeIDs, err := relayRouteIDs(db, names)
+	routeIDs, err := relayRouteIDs(db, ids)
 	if err != nil {
 		return err
 	}
-	for _, p := range permits {
-		if p.Routes.IsUnrestricted() {
+	for _, g := range grants {
+		if g.GetRoutes().IsUnrestricted() {
 			continue
 		}
-		for _, id := range p.Routes {
-			if !slices.Contains(routeIDs[p.Relay], id) {
-				return fmt.Errorf("%w: relay %s has no route %s", ErrInvalidRelayGrant, p.Relay, id)
+		for _, route := range g.GetRoutes() {
+			if !slices.Contains(routeIDs[g.GetRelayID()], route) {
+				return fmt.Errorf("%w: relay %s has no route %s", ErrInvalidRelayGrant, g.GetRelayID(), route)
 			}
 		}
 	}
 	return nil
 }
 
-// relayRouteIDs returns the route IDs of each named relay.
-func relayRouteIDs(db *gorm.DB, names []string) (map[string][]string, error) {
+// relayRouteIDs returns the route IDs of each relay in relayIDs, by relay ID.
+func relayRouteIDs(db *gorm.DB, relayIDs []string) (map[string][]string, error) {
 	var rows []tables.TableRelayRoute
-	if err := db.Select("relay_name, id").Where("relay_name IN ?", names).Find(&rows).Error; err != nil {
+	if err := db.Select("relay_id, id").Where("relay_id IN ?", relayIDs).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	out := make(map[string][]string, len(names))
+	out := make(map[string][]string, len(relayIDs))
 	for _, row := range rows {
-		out[row.RelayName] = append(out[row.RelayName], row.ID)
+		out[row.RelayID] = append(out[row.RelayID], row.ID)
 	}
 	return out, nil
 }
 
-// GetRelayRouteIDs returns the route IDs of each named relay, for checking grants that name routes.
-func (s *RDBConfigStore) GetRelayRouteIDs(ctx context.Context, names []string) (map[string][]string, error) {
-	if len(names) == 0 {
+// GetRelayRouteIDs returns the route IDs of each relay in relayIDs, by relay ID, for checking grants
+// that name routes.
+func (s *RDBConfigStore) GetRelayRouteIDs(ctx context.Context, relayIDs []string) (map[string][]string, error) {
+	if len(relayIDs) == 0 {
 		return map[string][]string{}, nil
 	}
-	return relayRouteIDs(s.DB().WithContext(ctx), names)
+	return relayRouteIDs(s.DB().WithContext(ctx), relayIDs)
 }
 
-// PruneRelayGrantRoutes removes routes that no longer exist from one relay's grants in a grant
-// table: table is its name and holderColumn the column naming the holder, which with relay_name
-// keys a row. A grant left naming no route is deleted, since it would grant nothing; all-routes
+// GetRelayIDsByName returns the ID of each named relay that exists, by name, for resolving the
+// relays config.json names.
+func (s *RDBConfigStore) GetRelayIDsByName(ctx context.Context, names []string) (map[string]string, error) {
+	out := make(map[string]string, len(names))
+	if len(names) == 0 {
+		return out, nil
+	}
+	var rows []tables.TableRelay
+	if err := s.DB().WithContext(ctx).Select("name, id").Where("name IN ?", names).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.Name] = row.ID
+	}
+	return out, nil
+}
+
+// PruneRelayGrantRoutes removes routes that no longer exist from the grants of the relay relayID in
+// a grant table: table is its name and holderColumn the column naming the holder, which with
+// relay_id keys a row. A grant left naming no route is deleted, since it would grant nothing; all-routes
 // grants are untouched. It runs in the relay save's transaction, so stored grants never name a
 // deleted route. It returns the holders whose grants changed.
-func PruneRelayGrantRoutes(tx *gorm.DB, table, holderColumn, relayName string, kept []string) ([]string, error) {
+func PruneRelayGrantRoutes(tx *gorm.DB, table, holderColumn, relayID string, kept []string) ([]string, error) {
 	type grantRow struct {
 		Holder string
 		Routes string
 	}
 	var rows []grantRow
 	// Locked as read, so a grant saved after this read is never overwritten from a stale copy.
-	if err := dbForUpdate(tx.Table(table)).Select(holderColumn+" AS holder, routes").Where("relay_name = ?", relayName).Scan(&rows).Error; err != nil {
+	if err := dbForUpdate(tx.Table(table)).Select(holderColumn+" AS holder, routes").Where("relay_id = ?", relayID).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	var changed []string
@@ -424,7 +466,7 @@ func PruneRelayGrantRoutes(tx *gorm.DB, table, holderColumn, relayName string, k
 			continue
 		}
 		changed = append(changed, row.Holder)
-		match := tx.Table(table).Where(holderColumn+" = ? AND relay_name = ?", row.Holder, relayName)
+		match := tx.Table(table).Where(holderColumn+" = ? AND relay_id = ?", row.Holder, relayID)
 		if len(next) == 0 {
 			if err := match.Delete(nil).Error; err != nil {
 				return nil, err

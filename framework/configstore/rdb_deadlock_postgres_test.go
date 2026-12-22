@@ -438,15 +438,17 @@ func TestPostgresRelayDeleteAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
 			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_sleep(0.1)").Error
 		}
 	}))
-	require.NoError(t, store.CreateRelay(ctx, testRelay("extra"), ""))
+	extra := testRelay("extra")
+	require.NoError(t, store.CreateRelay(ctx, extra, ""))
 
 	for i := 0; i < 10; i++ {
 		relayName := fmt.Sprintf("doomed-%02d", i)
 		vkID := fmt.Sprintf("vk-relay-deadlock-%02d", i)
-		require.NoError(t, store.CreateRelay(ctx, testRelay(relayName), ""))
+		doomed := testRelay(relayName)
+		require.NoError(t, store.CreateRelay(ctx, doomed, ""))
 		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
 			ID: vkID, Name: vkID, Value: *schemas.NewSecretVar("v-" + vkID), IsActive: schemas.Ptr(true),
-			RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayName: relayName, Routes: schemas.WhiteList{"*"}}},
+			RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayID: doomed.ID, Routes: schemas.WhiteList{"*"}}},
 		}))
 
 		errs := make(chan error, 2)
@@ -454,13 +456,13 @@ func TestPostgresRelayDeleteAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []tables.TableVirtualKeyRelayGrant{{RelayName: relayName, Routes: schemas.WhiteList{"*"}}, {RelayName: "extra", Routes: schemas.WhiteList{"*"}}})
+			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []tables.TableVirtualKeyRelayGrant{{RelayID: doomed.ID, Routes: schemas.WhiteList{"*"}}, {RelayID: extra.ID, Routes: schemas.WhiteList{"*"}}})
 		}()
 		go func() {
 			defer wg.Done()
 			// Lands while the save is between its grant delete and its inserts.
 			time.Sleep(30 * time.Millisecond)
-			errs <- store.DeleteRelay(ctx, relayName)
+			errs <- store.DeleteRelay(ctx, doomed.ID)
 		}()
 		wg.Wait()
 		close(errs)
@@ -501,7 +503,7 @@ func TestPostgresRelayRoutePruneAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
 		search, extract := cfg.Routes[0].ID, cfg.Routes[1].ID
 		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
 			ID: vkID, Name: vkID, Value: *schemas.NewSecretVar("v-" + vkID), IsActive: schemas.Ptr(true),
-			RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayName: relayName, Routes: schemas.WhiteList{search, extract}}},
+			RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayID: cfg.ID, Routes: schemas.WhiteList{search, extract}}},
 		}))
 
 		errs := make(chan error, 2)
@@ -509,13 +511,14 @@ func TestPostgresRelayRoutePruneAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []tables.TableVirtualKeyRelayGrant{{RelayName: relayName, Routes: schemas.WhiteList{"*"}}})
+			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []tables.TableVirtualKeyRelayGrant{{RelayID: cfg.ID, Routes: schemas.WhiteList{"*"}}})
 		}()
 		go func() {
 			defer wg.Done()
 			// Lands after the save wrote its routes and before it commits.
 			time.Sleep(150 * time.Millisecond)
 			edit := testRelay(relayName)
+			edit.ID = cfg.ID
 			edit.Routes = []schemas.RelayRouteConfig{{ID: search, Method: "POST", Path: "/search"}}
 			errs <- store.UpdateRelay(ctx, edit, "")
 		}()
@@ -528,7 +531,7 @@ func TestPostgresRelayRoutePruneAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
 			require.NoError(t, err, "iteration %d", i)
 		}
 		var grant tables.TableVirtualKeyRelayGrant
-		require.NoError(t, store.DB().First(&grant, "virtual_key_id = ? AND relay_name = ?", vkID, relayName).Error)
+		require.NoError(t, store.DB().First(&grant, "virtual_key_id = ? AND relay_id = ?", vkID, cfg.ID).Error)
 		require.Equal(t, schemas.WhiteList{"*"}, grant.Routes, "iteration %d: the saved routes survive the prune", i)
 	}
 }

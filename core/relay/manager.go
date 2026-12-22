@@ -28,11 +28,13 @@ type PluginPipeline interface {
 var ErrInvalidConfig = errors.New("invalid relay")
 
 // Manager holds the endpoints compiled from the relays its account serves and relays calls to
-// them. Reads take one atomic load; writes build a new map and swap it in, so a request never sees
-// a half-updated endpoint. writeMu serializes every change, each account read with the change it
-// feeds, so a rebuild never installs a relay older than one a rebuild alongside it installed.
+// them. Endpoints are keyed by relay ID and found by name for a caller's call, since the name is
+// the URL segment. Reads take one atomic load; writes build a new set and swap it in, so a request
+// never sees a half-updated endpoint. writeMu serializes every change, each account read with the
+// change it feeds, so a rebuild never installs a relay older than one a rebuild alongside it
+// installed.
 type Manager struct {
-	endpoints atomic.Pointer[map[string]*endpoint]
+	endpoints atomic.Pointer[endpointSet]
 	writeMu   sync.Mutex
 	// account serves every relay's configuration. An endpoint keeps the value it returns, never a
 	// copy, so the manager never edits it.
@@ -50,12 +52,47 @@ type Manager struct {
 	knownJob atomic.Pointer[JobLookup]
 }
 
+// endpointSet is the endpoints one swap installs: each by its relay's ID, and by its relay's name.
+type endpointSet struct {
+	byID   map[string]*endpoint
+	byName map[string]*endpoint
+}
+
+// with returns a copy of the set with e installed under its relay's ID and name, replacing the
+// endpoint that ID had, under whichever name that one had.
+func (s *endpointSet) with(e *endpoint) *endpointSet {
+	next := s.without(e.cfg.ID)
+	next.put(e)
+	return next
+}
+
+// put adds e to a set no swap has installed yet, under its relay's ID and name.
+func (s *endpointSet) put(e *endpoint) {
+	s.byID[e.cfg.ID] = e
+	s.byName[e.cfg.Name] = e
+}
+
+// without returns a copy of the set without the endpoint of the relay with this ID.
+func (s *endpointSet) without(id string) *endpointSet {
+	next := &endpointSet{byID: make(map[string]*endpoint, len(s.byID)+1), byName: make(map[string]*endpoint, len(s.byName)+1)}
+	for k, v := range s.byID {
+		if k != id {
+			next.byID[k] = v
+		}
+	}
+	for k, v := range s.byName {
+		if v.cfg.ID != id {
+			next.byName[k] = v
+		}
+	}
+	return next
+}
+
 // NewManager returns an empty manager that builds its endpoints from the relays account serves
 // (Reload, ReloadRelay). A nil account serves none, so the manager serves none.
 func NewManager(account schemas.Account, logger schemas.Logger) *Manager {
 	m := &Manager{account: account, logger: logger}
-	empty := map[string]*endpoint{}
-	m.endpoints.Store(&empty)
+	m.endpoints.Store(&endpointSet{byID: map[string]*endpoint{}, byName: map[string]*endpoint{}})
 	return m
 }
 
@@ -128,45 +165,42 @@ func (m *Manager) Validate(cfg *schemas.RelayConfig) error {
 	return err
 }
 
-// install compiles cfg and swaps its endpoint in under its name. The endpoint keeps cfg itself, so
-// cfg must not be changed afterwards. A failure wraps ErrInvalidConfig and leaves the live endpoint
-// as it was. Callers hold writeMu.
+// install compiles cfg and swaps its endpoint in under its ID and name, in place of the endpoint the
+// relay had, so a renamed relay is served under its new name only. The endpoint keeps cfg itself,
+// so cfg must not be changed afterwards. A failure wraps ErrInvalidConfig and leaves the live
+// endpoint as it was. Callers hold writeMu.
 func (m *Manager) install(cfg *schemas.RelayConfig) error {
 	e, err := m.compile(cfg)
 	if err != nil {
 		return err
 	}
-	old := *m.endpoints.Load()
-	next := make(map[string]*endpoint, len(old)+1)
-	for k, v := range old {
-		next[k] = v
-	}
-	next[cfg.Name] = e
-	m.endpoints.Store(&next)
+	m.endpoints.Store(m.endpoints.Load().with(e))
 	return nil
 }
 
-// remove swaps in the endpoints without the one named; calls already in flight finish on the old
-// instance. Callers hold writeMu.
-func (m *Manager) remove(name string) {
-	old := *m.endpoints.Load()
-	if _, ok := old[name]; !ok {
+// remove swaps in the endpoints without the relay with this ID; calls already in flight finish on
+// the old instance. Callers hold writeMu.
+func (m *Manager) remove(id string) {
+	old := m.endpoints.Load()
+	if _, ok := old.byID[id]; !ok {
 		return
 	}
-	next := make(map[string]*endpoint, len(old))
-	for k, v := range old {
-		if k != name {
-			next[k] = v
-		}
-	}
-	m.endpoints.Store(&next)
+	m.endpoints.Store(old.without(id))
 }
 
 // replace swaps the whole set for cfgs, reporting the ones that fail to compile: each keeps the
-// endpoint built before when one is live, and is left out otherwise. Callers hold writeMu.
+// endpoint built before when one is live, and is left out otherwise. A kept endpoint has the name
+// it was built with, so it is not served under that name when another relay in cfgs has it now.
+// Callers hold writeMu.
 func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
-	live := *m.endpoints.Load()
-	next := make(map[string]*endpoint, len(cfgs))
+	live := m.endpoints.Load()
+	next := &endpointSet{byID: make(map[string]*endpoint, len(cfgs)), byName: make(map[string]*endpoint, len(cfgs))}
+	owners := make(map[string]string, len(cfgs))
+	for _, cfg := range cfgs {
+		if cfg != nil {
+			owners[cfg.Name] = cfg.ID
+		}
+	}
 	var skipped []string
 	for _, cfg := range cfgs {
 		if cfg == nil {
@@ -175,14 +209,18 @@ func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 		e, err := m.compile(cfg)
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("%s: %v", cfg.Name, err))
-			if previous, ok := live[cfg.Name]; ok {
-				next[cfg.Name] = previous
+			if previous, ok := live.byID[cfg.ID]; ok {
+				if owner, named := owners[previous.cfg.Name]; named && owner != cfg.ID {
+					next.byID[cfg.ID] = previous
+				} else {
+					next.put(previous)
+				}
 			}
 			continue
 		}
-		next[cfg.Name] = e
+		next.put(e)
 	}
-	m.endpoints.Store(&next)
+	m.endpoints.Store(next)
 	if len(skipped) > 0 {
 		return fmt.Errorf("relays skipped: %s", strings.Join(skipped, "; "))
 	}
@@ -197,66 +235,66 @@ func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 func (m *Manager) Reload() error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	var names []string
+	var ids []string
 	if m.account != nil {
 		var err error
-		if names, err = m.account.GetConfiguredRelays(); err != nil {
+		if ids, err = m.account.GetConfiguredRelays(); err != nil {
 			return err
 		}
 	}
-	cfgs := make([]*schemas.RelayConfig, 0, len(names))
-	for _, name := range names {
-		if cfg := m.served(name); cfg != nil {
+	cfgs := make([]*schemas.RelayConfig, 0, len(ids))
+	for _, id := range ids {
+		if cfg := m.served(id); cfg != nil {
 			cfgs = append(cfgs, cfg)
 		}
 	}
 	return m.replace(cfgs)
 }
 
-// ReloadRelay rebuilds the endpoint of the relay named from the account, once the relay's
-// configuration there changed: the account's relay goes live, and with none the endpoint is
-// removed. A relay that does not compile wraps ErrInvalidConfig and leaves the live endpoint as it
-// was.
-func (m *Manager) ReloadRelay(name string) error {
+// ReloadRelay rebuilds the endpoint of the relay with this ID from the account, once the relay's
+// configuration there changed: the account's relay goes live under its current name, and with none
+// the endpoint is removed. A relay that does not compile wraps ErrInvalidConfig and leaves the live
+// endpoint as it was.
+func (m *Manager) ReloadRelay(id string) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	cfg := m.served(name)
+	cfg := m.served(id)
 	if cfg == nil {
-		m.remove(name)
+		m.remove(id)
 		return nil
 	}
 	return m.install(cfg)
 }
 
-// served returns the relay named as the account serves it, nil when it serves none. Callers hold
-// writeMu.
-func (m *Manager) served(name string) *schemas.RelayConfig {
+// served returns the relay with this ID as the account serves it, nil when it serves none. Callers
+// hold writeMu.
+func (m *Manager) served(id string) *schemas.RelayConfig {
 	if m.account == nil {
 		return nil
 	}
-	cfg, err := m.account.GetConfigForRelay(name)
+	cfg, err := m.account.GetConfigForRelay(id)
 	if err != nil {
 		return nil
 	}
 	return cfg
 }
 
-// Names lists the live endpoints, sorted.
+// Names lists the names of the live endpoints, sorted.
 func (m *Manager) Names() []string {
-	current := *m.endpoints.Load()
-	names := make([]string, 0, len(current))
-	for name := range current {
+	current := m.endpoints.Load()
+	names := make([]string, 0, len(current.byName))
+	for name := range current.byName {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	return names
 }
 
-// JobLookup reports whether relayName started a job, open or settled, read by the status check
-// routeKey names, with this upstream id.
+// JobLookup reports whether the relay with this ID started a job, open or settled, read by the
+// status check routeKey names, with this upstream id.
 // A lookup that could not answer (the store failed) returns its error, never a plain false, so a
 // real status check is not charged or refused over a blip.
-type JobLookup func(ctx context.Context, relayName, routeKey, jobID string) (bool, error)
+type JobLookup func(ctx context.Context, relayID, routeKey, jobID string) (bool, error)
 
 // errJobLookupFailed is a status check whose job could not be confirmed because the lookup failed.
 var errJobLookupFailed = errors.New("could not confirm the job this status check names; try again")
@@ -288,7 +326,7 @@ func (m *Manager) knownStatusCheck(ctx context.Context, e *endpoint, req *schema
 		if id != "" && c.id != id {
 			continue
 		}
-		known, lookupErr := (*lookup)(ctx, e.cfg.Name, c.match.RouteKey, c.id)
+		known, lookupErr := (*lookup)(ctx, e.cfg.ID, c.match.RouteKey, c.id)
 		if lookupErr != nil {
 			failed = true
 			continue
@@ -305,8 +343,9 @@ func (m *Manager) knownStatusCheck(ctx context.Context, e *endpoint, req *schema
 	return id, matches, key, nil
 }
 
+// get returns the live endpoint of the relay named name, nil for none.
 func (m *Manager) get(name string) *endpoint {
-	return (*m.endpoints.Load())[name]
+	return m.endpoints.Load().byName[name]
 }
 
 // Request is one caller request to /relay/{Endpoint}{Path}. Headers are lower-cased with the
@@ -410,6 +449,7 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 		}
 	}
 	req := &schemas.BifrostRelayRequest{
+		RelayID:    e.cfg.ID,
 		RelayName:  e.cfg.Name,
 		Method:     strings.ToUpper(in.Method),
 		Path:       in.Path,
@@ -662,6 +702,7 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 		return recovered(runPost(nil, bErr))
 	}
 	resp := &schemas.BifrostRelayResponse{
+		RelayID:    req.RelayID,
 		RelayName:  req.RelayName,
 		StatusCode: reply.status,
 		Headers:    reply.headers,
@@ -707,27 +748,28 @@ func recovered(resp *schemas.BifrostRelayResponse, bErr *schemas.BifrostError) (
 // ErrRelayNotFound marks a poll for a relay that is not loaded, as opposed to an upstream 404.
 var ErrRelayNotFound = errors.New("relay not found")
 
-// RelayNotFoundError is the error PollJob returns for a relay that is not loaded.
-func RelayNotFoundError(name string) *schemas.BifrostError {
-	bErr := statusError(http.StatusNotFound, fmt.Sprintf("relay %q not found", name))
+// RelayNotFoundError is the error PollJob returns for a relay that is not loaded, naming it by ID.
+func RelayNotFoundError(id string) *schemas.BifrostError {
+	bErr := statusError(http.StatusNotFound, fmt.Sprintf("relay %q not found", id))
 	bErr.Error.Error = ErrRelayNotFound
 	return bErr
 }
 
-// JobPollResponse is the upstream reply to a job poll.
+// JobPollResponse is the upstream reply to a job poll, with the name of the relay that sent it.
 type JobPollResponse struct {
+	RelayName   string
 	StatusCode  int
 	ContentType string
 	Body        []byte
 }
 
-// PollJob sends a job poll for the sweeper with the endpoint's credential. It skips the hooks and
-// the route check: the poll is the operator's own configured request, not a caller's, and is not
-// billed by itself.
-func (m *Manager) PollJob(ctx *schemas.BifrostContext, endpointName string, poll JobPollRequest) (*JobPollResponse, *schemas.BifrostError) {
-	e := m.get(endpointName)
+// PollJob sends a job poll for the sweeper to the relay with this ID, with the endpoint's
+// credential, and answers with the relay's current name. It skips the hooks and the route check: the
+// poll is the operator's own configured request, not a caller's, and is not billed by itself.
+func (m *Manager) PollJob(ctx *schemas.BifrostContext, relayID string, poll JobPollRequest) (*JobPollResponse, *schemas.BifrostError) {
+	e := m.endpoints.Load().byID[relayID]
 	if e == nil {
-		return nil, RelayNotFoundError(endpointName)
+		return nil, RelayNotFoundError(relayID)
 	}
 	headers := make(map[string]string, len(poll.Headers))
 	for k, v := range poll.Headers {
@@ -737,5 +779,5 @@ func (m *Manager) PollJob(ctx *schemas.BifrostContext, endpointName string, poll
 	if bErr != nil {
 		return nil, bErr
 	}
-	return &JobPollResponse{StatusCode: reply.status, ContentType: reply.contentType, Body: reply.body}, nil
+	return &JobPollResponse{RelayName: e.cfg.Name, StatusCode: reply.status, ContentType: reply.contentType, Body: reply.body}, nil
 }

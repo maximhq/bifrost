@@ -130,6 +130,33 @@ export function item({ name, method, url, headers, body, pre, test, helpers = fa
   return out;
 }
 
+// ---- Relay IDs ----
+
+// A well-formed relay id no relay holds: the gateway assigns random v4 UUIDs, never this one.
+export const MISSING_RELAY_ID = "00000000-0000-4000-8000-0000000004a4";
+
+// keepRelayId is the test-script line of a relay create that keeps the id its 201 answer carries in
+// the collection variable varName, so the requests after it read, update, preview and delete the
+// relay by id. Any other answer keeps nothing, so a request naming {{varName}} is skipped by its
+// chained-variable guard instead of being sent without an id.
+export const keepRelayId = (varName) => `if (pm.response.code === 201) { pm.collectionVariables.set(${sq(varName)}, (pm.response.json() || {}).id || ''); }`;
+
+// profileRelayId returns pre-request lines that look up the id of a relay the harness boots from
+// its config profile and keep it in the collection variable varName, once per run. The list's
+// search matches names and descriptions by substring, so the relay is picked by its exact name.
+export function profileRelayId(name, varName) {
+  return [
+    `// The id of ${name}, which the gateway assigned when it loaded the config profile.`,
+    `if (!pm.collectionVariables.get(${sq(varName)})) {`,
+    `  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays?search=' + encodeURIComponent(${sq(name)}), method: 'GET' }, function (err, res) {`,
+    `    var found = (!err && res.code === 200) ? ((res.json() || {}).relays || []).filter(function (r) { return r.name === ${sq(name)}; })[0] : null;`,
+    `    pm.test(${sq(`the relay list holds ${name} with its id`)}, function () { pm.expect((found || {}).id, err ? String(err) : res.code + ' ' + res.text()).to.be.a('string').and.not.empty; });`,
+    `    if (found && found.id) { pm.collectionVariables.set(${sq(varName)}, found.id); }`,
+    "  });",
+    "}",
+  ];
+}
+
 // A call through a relay; x-request-id and ?tag= carry this case's id.
 function relayCall({ name, tag, method = "POST", relay, path, query, headers = {}, body, test, pre = [], noRedirect }) {
   const q = [query, "tag={{relayReqId}}"].filter(Boolean).join("&");
@@ -245,7 +272,7 @@ function validationCase([desc, patch, want], i) {
     pre: [`pm.variables.set('relayGapInvalidName', 'harness-relay-gap-invalid-${i}-' + Date.now());`],
     body: JSON.stringify(patch(base), null, 2).replace('"__RAW__1e400"', "1e400"),
     test: [
-      "if (pm.response.code === 201) { api('DELETE', '/api/relays/' + encodeURIComponent(json().name), undefined, function (err, res) { pm.test('refused: the wrongly saved relay is deleted again', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(204); }); }); }",
+      "if (pm.response.code === 201) { api('DELETE', '/api/relays/' + encodeURIComponent(json().id), undefined, function (err, res) { pm.test('refused: the wrongly saved relay is deleted again', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(204); }); }); }",
       "expectStatus(400, 'refused');",
       `pm.test('refused: the message names the rule', function () { pm.expect(errMsg(), pm.response.text()).to.include(${lit(want)}); });`,
     ],
@@ -281,8 +308,8 @@ export const PREVIEW_CASES = [
   { name: "an SSE sample is priced from its last event that carries usage", sample: { method: "POST", path: "/sse", response_content_type: "text/event-stream", response_body: 'data: {"usage":{"credits":1}}\n\ndata: {"usage":{"credits":3}}\n\n' }, expect: "pm.test('sse: streams, 3 units, $0.025', function () { pm.expect(out.streams, dump).to.eql(true); pm.expect(out.units, dump).to.eql(3); pm.expect(near(out.cost, 0.025), dump).to.be.true; });" },
   { name: "a reply with no units still costs the fee, and a note says why the units are empty", sample: { method: "POST", path: "/search", response_body: "{}" }, expect: "pm.test('no units: $0.001 with a note', function () { pm.expect(near(out.cost, 0.001), dump).to.be.true; pm.expect(out.units, dump).to.eql(null); pm.expect(out.notes.join(' '), dump).to.include('no quantity could be read'); });" },
   { name: "an invalid config is refused with its validation error", status: 400, config: { ...PREVIEW_CFG, usage: { cost_per_unit: 1 } }, sample: { method: "POST", path: "/search" }, expect: "pm.test('invalid config: names the rule', function () { pm.expect(errMsg(), dump).to.include('units_path is required with cost_per_unit'); });" },
-  { name: "a sample with neither a config nor a saved relay's name is refused", status: 400, config: null, sample: { method: "POST", path: "/x" }, expect: "pm.test('nothing to price: the message says what is missing', function () { pm.expect(errMsg(), dump).to.include('config or the name of a saved endpoint is required'); });" },
-  { name: "a preview of a saved relay that does not exist answers not found", status: 404, body: { name: "harness-relay-gap-preview-missing", sample: { method: "POST", path: "/x" } } },
+  { name: "a sample with neither a config nor a saved relay's id is refused", status: 400, config: null, sample: { method: "POST", path: "/x" }, expect: "pm.test('nothing to price: the message says what is missing', function () { pm.expect(errMsg(), dump).to.include('config or the id of a saved relay is required'); });" },
+  { name: "a preview of a saved relay that does not exist answers not found", status: 404, body: { id: MISSING_RELAY_ID, sample: { method: "POST", path: "/x" } } },
   { name: "a non-JSON response body with no content type is refused", status: 400, sample: { method: "POST", path: "/search", response_body: "<xml/>" }, expect: "pm.test('content type: the message asks for one', function () { pm.expect(errMsg(), dump).to.include('response_content_type is required'); });" },
 ];
 
@@ -475,8 +502,11 @@ function bodyCase(r, tag) {
 
 // ---- Access: a key granted some routes of a relay reaches only those ----
 
-// harness-relay-routes pins its route IDs in config.json, so these keys can grant them by ID.
+// harness-relay-routes pins its route IDs in config.json, so these keys can grant them by ID. The
+// relay's own id is assigned when the gateway loads the profile, so the rows that read it look it
+// up by name first and keep it in ROUTE_RELAY_ID.
 const ROUTE_RELAY = "harness-relay-routes";
+const ROUTE_RELAY_ID = "relayRoutesId";
 export const ROUTE_ALLOWED_ID = "5e1a7c00-0000-4000-8000-00000000a11d";
 export const ROUTE_DENIED_ID = "5e1a7c00-0000-4000-8000-00000000de1d";
 // ROUTE_KEY names one route through relay_configs; ALL_KEY uses the deprecated relay_grants, which
@@ -494,26 +524,28 @@ export const ROUTE_GRANT_CASES = [
   {
     name: "the relay API returns each route's pinned ID",
     label: "route ids",
-    api: `/api/relays/${ROUTE_RELAY}`,
-    check: `var ids = (json().routes || []).map(function (r) { return r.id; }); pm.expect(ids, pm.response.text()).to.eql([${sq(ROUTE_ALLOWED_ID)}, ${sq(ROUTE_DENIED_ID)}]);`,
+    api: `/api/relays/{{${ROUTE_RELAY_ID}}}`,
+    check: `var ids = (json().routes || []).map(function (r) { return r.id; }); pm.expect(json().name, pm.response.text()).to.eql(${sq(ROUTE_RELAY)}); pm.expect(ids, pm.response.text()).to.eql([${sq(ROUTE_ALLOWED_ID)}, ${sq(ROUTE_DENIED_ID)}]);`,
   },
   {
     name: "the virtual key API returns the routes a grant names",
     label: "grant routes",
     api: "/api/governance/virtual-keys/vk-harness-relay-route",
-    check: `var vk = json().virtual_key || json(); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_name === ${sq(ROUTE_RELAY)}; })[0] || {}; pm.expect(g.routes, pm.response.text()).to.eql([${sq(ROUTE_ALLOWED_ID)}]); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_name; }), 'relay_grants lists only whole relays').to.not.include(${sq(ROUTE_RELAY)});`,
+    check: `var vk = json().virtual_key || json(); var rid = pm.collectionVariables.get(${sq(ROUTE_RELAY_ID)}); pm.expect(rid, ${sq(`the id of ${ROUTE_RELAY}`)}).to.be.a('string').and.not.empty; var g = (vk.relay_configs || []).filter(function (x) { return x.relay_id === rid; })[0] || {}; pm.expect(g.routes, pm.response.text()).to.eql([${sq(ROUTE_ALLOWED_ID)}]); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_id; }), 'relay_grants lists only whole relays').to.not.include(rid);`,
   },
   {
     name: "the virtual key API still lists a whole-relay grant under the deprecated relay_grants",
     label: "relay_grants view",
     api: "/api/governance/virtual-keys/vk-harness-relay-all",
-    check: `var vk = json().virtual_key || json(); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_name; }), pm.response.text()).to.include(${sq(ROUTE_RELAY)}); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_name === ${sq(ROUTE_RELAY)}; })[0] || {}; pm.expect(g.routes).to.eql(['*']);`,
+    check: `var vk = json().virtual_key || json(); var rid = pm.collectionVariables.get(${sq(ROUTE_RELAY_ID)}); pm.expect(rid, ${sq(`the id of ${ROUTE_RELAY}`)}).to.be.a('string').and.not.empty; pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_id; }), pm.response.text()).to.include(rid); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_id === rid; })[0] || {}; pm.expect(g.routes).to.eql(['*']);`,
   },
 ];
 
+// A row reading the management API looks up the id of harness-relay-routes first, which its path
+// or its check names.
 function routeGrantCase(r, tag) {
   if (r.api) {
-    return apiCall({ name: r.name, path: r.api, test: [`expectStatus(200, ${sq(r.label)});`, `pm.test(${sq(`${r.label}: ${r.name}`)}, function () { ${r.check} });`] });
+    return apiCall({ name: r.name, path: r.api, pre: profileRelayId(ROUTE_RELAY, ROUTE_RELAY_ID), test: [`expectStatus(200, ${sq(r.label)});`, `pm.test(${sq(`${r.label}: ${r.name}`)}, function () { ${r.check} });`] });
   }
   const test = r.status
     ? [`expectStatus(${r.status}, ${sq(r.label)});`, ...refusedLines(r.label, r.error)]

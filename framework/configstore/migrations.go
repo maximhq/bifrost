@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -648,6 +649,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
+	{IDs: []string{"relays_keyed_by_id"}, run: migrationRelaysKeyedByID},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1411,6 +1413,49 @@ type legacyRelayRow struct {
 	CreatedAt  time.Time
 }
 
+// legacyRelayRouteRow is a config_relay_routes row as add_relay_routes_table creates it, naming its
+// relay by name; relays_keyed_by_id moves the table onto the relay's ID.
+type legacyRelayRouteRow struct {
+	RelayName            string                     `gorm:"primaryKey;type:varchar(64);not null"`
+	ID                   string                     `gorm:"primaryKey;type:varchar(64);not null"`
+	Method               string                     `gorm:"type:varchar(16);not null"`
+	Path                 string                     `gorm:"type:text;not null"`
+	Headers              map[string]string          `gorm:"type:text;serializer:json"`
+	Enabled              *bool                      ``
+	Billable             *bool                      ``
+	Stream               *bool                      ``
+	Usage                *schemas.RelayUsageConfig  `gorm:"type:text;serializer:json"`
+	Job                  *schemas.RelayJobConfig    `gorm:"type:text;serializer:json"`
+	BodyOverrides        map[string]json.RawMessage `gorm:"type:text;serializer:json"`
+	InheritBodyOverrides *bool                      ``
+	CreatedAt            time.Time                  `gorm:"not null"`
+	UpdatedAt            time.Time                  `gorm:"not null"`
+
+	Relay *tables.TableRelay `gorm:"foreignKey:RelayName;references:Name;constraint:OnDelete:CASCADE"`
+}
+
+// TableName pins the physical table name.
+func (legacyRelayRouteRow) TableName() string { return "config_relay_routes" }
+
+// legacyRelayRoute is route of the relay relayName as add_relay_routes_table stores it.
+func legacyRelayRoute(relayName string, route schemas.RelayRouteConfig) legacyRelayRouteRow {
+	row := tables.NewTableRelayRoute("", route)
+	return legacyRelayRouteRow{
+		RelayName: relayName, ID: row.ID, Method: row.Method, Path: row.Path, Headers: row.Headers,
+		Enabled: row.Enabled, Billable: row.Billable, Stream: row.Stream, Usage: row.Usage, Job: row.Job,
+		BodyOverrides: row.BodyOverrides, InheritBodyOverrides: row.InheritBodyOverrides,
+	}
+}
+
+// config is the route config a legacy route row stores.
+func (r *legacyRelayRouteRow) config() schemas.RelayRouteConfig {
+	row := tables.TableRelayRoute{
+		ID: r.ID, Method: r.Method, Path: r.Path, Headers: r.Headers, Enabled: r.Enabled, Billable: r.Billable,
+		Stream: r.Stream, Usage: r.Usage, Job: r.Job, BodyOverrides: r.BodyOverrides, InheritBodyOverrides: r.InheritBodyOverrides,
+	}
+	return row.ToConfig()
+}
+
 // migrationAddRelayRoutesTable moves each relay's routes out of config_json into
 // config_relay_routes, one row per route with a new UUID, so grants can name a route. A route's
 // created_at is its relay's plus its array index in microseconds, which keeps the saved order that
@@ -1425,7 +1470,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if err := tx.AutoMigrate(&tables.TableRelayRoute{}); err != nil {
+			if err := tx.AutoMigrate(&legacyRelayRouteRow{}); err != nil {
 				return fmt.Errorf("create config_relay_routes: %w", err)
 			}
 			var relays []legacyRelayRow
@@ -1438,7 +1483,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 					continue
 				}
 				var count int64
-				if err := tx.Model(&tables.TableRelayRoute{}).Where("relay_name = ?", relay.Name).Count(&count).Error; err != nil {
+				if err := tx.Model(&legacyRelayRouteRow{}).Where("relay_name = ?", relay.Name).Count(&count).Error; err != nil {
 					return fmt.Errorf("count routes of relay %s: %w", relay.Name, err)
 				}
 				if count > 0 {
@@ -1451,7 +1496,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 				schemas.FillRelayRouteIDs(routes)
 				now := time.Now().UTC()
 				for i, route := range routes {
-					row := tables.NewTableRelayRoute(relay.Name, route)
+					row := legacyRelayRoute(relay.Name, route)
 					row.CreatedAt = relay.CreatedAt.UTC().Add(time.Duration(i) * time.Microsecond)
 					row.UpdatedAt = now
 					if err := tx.Omit(clause.Associations).Create(&row).Error; err != nil {
@@ -1463,7 +1508,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if !tx.Migrator().HasTable(&tables.TableRelayRoute{}) {
+			if !tx.Migrator().HasTable(&legacyRelayRouteRow{}) {
 				return nil
 			}
 			var relays []legacyRelayRow
@@ -1471,7 +1516,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 				return fmt.Errorf("read relays: %w", err)
 			}
 			for _, relay := range relays {
-				var rows []tables.TableRelayRoute
+				var rows []legacyRelayRouteRow
 				if err := tx.Where("relay_name = ?", relay.Name).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
 					return fmt.Errorf("read routes of relay %s: %w", relay.Name, err)
 				}
@@ -1480,7 +1525,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 				}
 				routes := make([]schemas.RelayRouteConfig, len(rows))
 				for i := range rows {
-					routes[i] = rows[i].ToConfig()
+					routes[i] = rows[i].config()
 					routes[i].ID = ""
 				}
 				folded, err := sjson.Set(relay.ConfigJSON, "routes", routes)
@@ -1491,7 +1536,7 @@ func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schem
 					return fmt.Errorf("rewrite relay %s: %w", relay.Name, err)
 				}
 			}
-			return tx.Migrator().DropTable(&tables.TableRelayRoute{})
+			return tx.Migrator().DropTable(&legacyRelayRouteRow{})
 		},
 	})
 }
@@ -1515,6 +1560,99 @@ func migrationAddRelayGrantRoutesColumn(ctx context.Context, db *gorm.DB, logger
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableVirtualKeyRelayGrant{}, "routes")
 		},
 	})
+}
+
+// migrationRelaysKeyedByID keys relays by ID: every relay gets a UUID, which becomes the primary key
+// of config_relays while the name stays a unique column that can change; its routes are keyed by
+// (relay_id, id), a virtual key's grants by (virtual_key_id, relay_id) without the relay's name, and
+// its relay jobs are recorded under the ID. With the ID, a rename moves nothing, and a relay created
+// again under a deleted relay's name reaches none of the old relay's grants. A route or grant naming
+// a relay that no longer exists is dropped and logged. Rebuilding config_relays drops it while its
+// routes and grants still reference it, so on SQLite the migration runs with foreign keys off.
+// Older binaries cannot read the moved tables.
+func migrationRelaysKeyedByID(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "relays_keyed_by_id"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return withoutSQLiteForeignKeys(db, func() error {
+		return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+			ID: migrationName,
+			Migrate: func(tx *gorm.DB) error {
+				tx = tx.WithContext(ctx)
+				if err := setMigrationLockTimeout(tx); err != nil {
+					return err
+				}
+				ids, err := migrator.KeyByUUID(tx, logger, &tables.TableRelay{}, "ID", "name")
+				if err != nil {
+					return fmt.Errorf("key relays by id: %w", err)
+				}
+				if _, err := migrator.RekeyByParentID(tx, logger, &tables.TableRelayRoute{}, "relay_name", "relay_id", ids); err != nil {
+					return err
+				}
+				rebuilt, err := migrator.RekeyByParentID(tx, logger, &tables.TableVirtualKeyRelayGrant{}, "relay_name", "relay_id", ids)
+				if err != nil {
+					return err
+				}
+				// The key's has-many foreign key went with the rebuilt grants table.
+				if rebuilt && !tx.Migrator().HasConstraint(&tables.TableVirtualKey{}, "RelayConfigs") {
+					if err := tx.Migrator().CreateConstraint(&tables.TableVirtualKey{}, "RelayConfigs"); err != nil {
+						return fmt.Errorf("constrain virtual key relay grants to their key: %w", err)
+					}
+				}
+				return relayJobsKeyedByID(tx, ids)
+			},
+			Rollback: func(*gorm.DB) error {
+				return fmt.Errorf("%s is non-rollbackable: older binaries name relays by name in routes, grants and relay jobs", migrationName)
+			},
+		})
+	})
+}
+
+// relayJobsKeyedByID moves every relay job recorded under its relay's name onto the relay's ID,
+// which ids gives by name: the job's provider becomes the ID and its row ID the one
+// ProviderJobID gives for it, so a status check or a settlement finds the job by the relay's ID.
+// It is one update per relay, with the row ID built in the database from the job's own ID, so the
+// work does not grow with what the migration holds in memory or with round trips per job. A job of
+// a relay that no longer exists is left as it is, and with no jobs table there is nothing to move.
+func relayJobsKeyedByID(tx *gorm.DB, ids map[string]string) error {
+	if !tx.Migrator().HasTable(&tables.TableProviderJob{}) {
+		return nil
+	}
+	for name, id := range ids {
+		if err := tx.Model(&tables.TableProviderJob{}).Where("kind = ? AND provider = ?", tables.ProviderJobKindRelay, name).UpdateColumns(map[string]any{
+			"id":       gorm.Expr("? || batch_id", tables.ProviderJobID(tables.ProviderJobKindRelay, id, "")),
+			"provider": id,
+		}).Error; err != nil {
+			return fmt.Errorf("move the jobs of relay %s onto its id: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// withoutSQLiteForeignKeys runs fn with SQLite's foreign keys off, on one pinned connection, since
+// the pragma is per connection and has no effect inside a transaction; a migration that rebuilds a
+// table other tables reference runs inside it, so the rebuild's drop deletes none of their rows.
+// On other databases it only runs fn.
+func withoutSQLiteForeignKeys(db *gorm.DB, fn func() error) (err error) {
+	if db.Dialector.Name() != "sqlite" {
+		return fn()
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return fmt.Errorf("failed to get underlying sql.DB: %w", err)
+	}
+	prevMaxOpenConns := sqlDB.Stats().MaxOpenConnections
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.SetMaxOpenConns(prevMaxOpenConns)
+	if err := db.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
+		return fmt.Errorf("failed to disable SQLite foreign keys: %w", err)
+	}
+	defer func() {
+		if onErr := db.Exec("PRAGMA foreign_keys = ON").Error; onErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to enable SQLite foreign keys again: %w", onErr))
+		}
+	}()
+	return fn()
 }
 
 // backfillAllRoutes sets every relay grant in table with no route list to every route.

@@ -1443,11 +1443,11 @@
 		"addSheet": {
 			"toastAdded": "릴레이를 추가했어요",
 			"toastFailed": "릴레이를 추가하지 못했어요",
-			"title": "릴레이 추가",
-			"nameLabel": "이름 (필수)",
-			"nameInfo": "호출자는 /relay/<name>을 사용해요. 나중에 변경할 수 없어요."
+			"title": "릴레이 추가"
 		},
 		"fields": {
+			"nameLabel": "이름 (필수)",
+			"nameInfo": "호출자는 /relay/<name>/을 사용해요. 릴레이 이름을 바꾸면 이 주소도 바뀌므로 호출자는 새 주소를 사용해야 해요.",
 			"baseUrlLabel": "기본 URL (필수)",
 			"baseUrlInfo": "모든 요청은 이 오리진과 경로 아래로 고정돼요. 호출자는 다른 호스트에 접근할 수 없어요.",
 			"method": "메서드"
@@ -1744,6 +1744,7 @@
 			"anyPathLabel": "모든 경로 릴레이",
 			"anyPathInfo": "일치하는 라우트가 없는 요청을 404로 거부하는 대신 릴레이해요. 라우트가 없는 POST는 릴레이 가격을 사용해요.",
 			"anyPathWarning": "이 릴레이의 자격 증명으로 업스트림의 모든 경로에 접근할 수 있어요. 라우트를 나열하는 것을 권장해요.",
+			"renameWarning": "저장하면 이 릴레이의 주소가 /relay/{{name}}/(으)로 바뀌어요. 호출자는 새 주소를 사용해야 하며, /relay/{{previous}}/는 더 이상 작동하지 않아요.",
 			"pricingTitle": "가격",
 			"pricingInfo": "집계되는 호출의 기본 가격이에요. 라우트에서 모든 필드를 재정의할 수 있어요. 비용은 호출자의 가상 키, 팀, 고객 예산에 청구돼요.",
 			"streamingTitle": "스트리밍",

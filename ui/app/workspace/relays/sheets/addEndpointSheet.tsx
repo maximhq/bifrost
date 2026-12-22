@@ -21,7 +21,8 @@ export function AddEndpointSheet({
 }: {
 	show: boolean;
 	onCancel: () => void;
-	onCreated: (name: string) => void;
+	/** Called with the created relay's ID. */
+	onCreated: (id: string) => void;
 }) {
 	const { t } = useTranslation("config");
 	const canCreate = useRbac(RbacResource.Relays, RbacOperation.Create);
@@ -41,7 +42,7 @@ export function AddEndpointSheet({
 		try {
 			const created = await createEndpoint(toRelayConfig(values)).unwrap();
 			toast.success(t("relays.addSheet.toastAdded"));
-			onCreated(created.name);
+			onCreated(created.id);
 			close();
 		} catch (e) {
 			toast.error(t("relays.addSheet.toastFailed"), { description: getErrorMessage(e) });
@@ -64,7 +65,7 @@ export function AddEndpointSheet({
 								name="name"
 								render={({ field }) => (
 									<FormItem>
-										<InfoLabel label={t("relays.addSheet.nameLabel")} info={t("relays.addSheet.nameInfo")} />
+										<InfoLabel label={t("relays.fields.nameLabel")} info={t("relays.fields.nameInfo")} />
 										<FormControl>
 											<Input placeholder="tavily" data-testid="relay-name" {...field} />
 										</FormControl>

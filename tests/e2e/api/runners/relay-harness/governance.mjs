@@ -1,6 +1,6 @@
 // Relay harness cases: budgets, rate limits and virtual key governance on relay calls.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, mint, profileRelayId } from "../lib/relay-harness.mjs";
 
 export const budget = folder("Budget: the key budget is charged the formula cost and enforced",
   "vk-harness-relay-budget has a $0.05 daily budget. Uncounted calls (a GET, a billable: false route, an upstream 500) leave it at 0; two /v1/search calls at $0.033 each bring it to $0.066, read back through the governance API; the third is refused with 402 budget_exceeded before reaching the upstream.", [
@@ -418,7 +418,7 @@ export const rateLimit = folder("Rate limit: one request per counted call, never
       "is_active": true,
       "relay_grants": [
         {
-          "relay_name": "harness-relay-pricing"
+          "relay_id": "{{relayPricingId}}"
         }
       ],
       "rate_limit": {
@@ -428,6 +428,7 @@ export const rateLimit = folder("Rate limit: one request per counted call, never
         "token_reset_duration": "1h"
       }
     },
+    pre: profileRelayId("harness-relay-pricing", "relayPricingId"),
     test: [
       "var BASE = pm.variables.get('baseUrl');",
       "var UPSTREAM = pm.variables.get('relayUpstreamUrl') || 'http://127.0.0.1:8783';",
@@ -734,7 +735,7 @@ export const rateLimit = folder("Rate limit: one request per counted call, never
 ]);
 
 export const governance = folder("Governance: no key, unknown, Bearer and inactive keys, grants over the API, team budgets and an unreachable upstream",
-  "A run-scoped relay ($0.02 per call) and one aimed at a closed port, a team with a $0.03 daily budget, and a key in that team granted both relays with a request limit of 5 per hour. With enforce_auth_on_inference off (the shared profile), a call with no credential is relayed unchecked; a credential that names no key is refused 401. A call that never reaches the upstream counts no request. A priced call charges the team's budget, which once spent refuses the next call 402 until it is reset. An inactive key is refused 403, a key whose grant is removed over the API is refused relay_blocked, and granting the relay again lets it through. Deleting a relay removes its grant from the key.", [
+  "A run-scoped relay ($0.02 per call) and one aimed at a closed port, a team with a $0.03 daily budget, and a key in that team granted both relays with a request limit of 5 per hour. With enforce_auth_on_inference off (the shared profile), a call with no credential is relayed unchecked; a credential that names no key is refused 401. A call that never reaches the upstream counts no request. A priced call charges the team's budget, which once spent refuses the next call 402 until it is reset. An inactive key is refused 403, a key whose grant is removed over the API is refused relay_blocked, and granting the relay again lets it through. A relay answers with an id an update keeps, and each grant on the key names its relay by that id. Deleting a relay removes its grant from the key, and a relay created again under the deleted one's name gets a new id that the key holds no grant for, so the key is refused on it.", [
   item({
     name: "[EXPECT-201] setup: create run-scoped relays, a team with a $0.03 budget and a key in it granted both relays",
     method: "POST",
@@ -766,10 +767,14 @@ export const governance = folder("Governance: no key, unknown, Bearer and inacti
     helpers: true,
     test: [
       "expectStatus(201, 'create relay');",
+      keepRelayId("relayGapGovId"),
       "var stamp = pm.collectionVariables.get('relayGapGovStamp');",
+      "var liveId = json().id;",
       "var dead = { name: pm.collectionVariables.get('relayGapGovDead'), base_url: 'http://127.0.0.1:1', credential: { value: 'sk-harness-relay-gov' }, usage: { cost_per_request: 0.02 }, routes: [{ method: 'POST', path: '/v1/echo' }] };",
-      "api('POST', '/api/relays', dead, function (err, res) {",
+      "api('POST', '/api/relays', dead, function (err, res, created) {",
       "  pm.test('create dead relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); });",
+      "  var deadId = (!err && res.code === 201) ? created.id || '' : '';",
+      "  pm.collectionVariables.set('relayGapGovDeadId', deadId);",
       "  api('POST', '/api/governance/teams', { name: 'harness-relay-gap-team-' + stamp, budgets: [{ max_limit: 0.03, reset_duration: '1d' }] }, function (err2, res2, team) {",
       "    pm.test('create team: HTTP 200', function () { pm.expect(err2 ? String(err2) : res2.code, err2 ? '' : res2.text()).to.eql(200); });",
       "    var teamId = (team.team || {}).id;",
@@ -777,7 +782,7 @@ export const governance = folder("Governance: no key, unknown, Bearer and inacti
       "    var budgets = (team.team || {}).budgets || [];",
       "    pm.test('create team: one budget with an id', function () { pm.expect(budgets.length, JSON.stringify(team)).to.eql(1); pm.expect(budgets[0].id, JSON.stringify(team)).to.be.a('string').and.not.empty; });",
       "    pm.collectionVariables.set('relayGapGovBudget', (budgets[0] || {}).id || '');",
-      "    var key = { name: 'harness-relay-gap-key-' + stamp, is_active: true, team_id: teamId, relay_grants: [{ relay_name: pm.collectionVariables.get('relayGapGov') }, { relay_name: pm.collectionVariables.get('relayGapGovDead') }], rate_limit: { request_max_limit: 5, request_reset_duration: '1h' } };",
+      "    var key = { name: 'harness-relay-gap-key-' + stamp, is_active: true, team_id: teamId, relay_grants: [{ relay_id: liveId }, { relay_id: deadId }], rate_limit: { request_max_limit: 5, request_reset_duration: '1h' } };",
       "    api('POST', '/api/governance/virtual-keys', key, function (err3, res3, body) {",
       "      pm.test('create key: HTTP 200', function () { pm.expect(err3 ? String(err3) : res3.code, err3 ? '' : res3.text()).to.eql(200); });",
       "      var vk = body.virtual_key || {};",
@@ -1032,10 +1037,10 @@ export const governance = folder("Governance: no key, unknown, Bearer and inacti
     body: {
       "relay_grants": [
         {
-          "relay_name": "{{relayGapGov}}"
+          "relay_id": "{{relayGapGovId}}"
         },
         {
-          "relay_name": "{{relayGapGovDead}}"
+          "relay_id": "{{relayGapGovDeadId}}"
         }
       ]
     },
@@ -1045,8 +1050,8 @@ export const governance = folder("Governance: no key, unknown, Bearer and inacti
       "api('GET', '/api/governance/virtual-keys/' + pm.collectionVariables.get('relayGapGovVkId'), undefined, function (err, res, body) {",
       "  pm.test('grant again: the key holds both grants', function () {",
       "    pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200);",
-      "    var grants = ((body.virtual_key || {}).relay_grants || []).map(function (g) { return g.relay_name; }).sort();",
-      "    pm.expect(grants, JSON.stringify(grants)).to.eql([pm.collectionVariables.get('relayGapGov'), pm.collectionVariables.get('relayGapGovDead')].sort());",
+      "    var grants = ((body.virtual_key || {}).relay_grants || []).map(function (g) { return g.relay_id; }).sort();",
+      "    pm.expect(grants, JSON.stringify(grants)).to.eql([pm.collectionVariables.get('relayGapGovId'), pm.collectionVariables.get('relayGapGovDeadId')].sort());",
       "  });",
       "});",
     ],
@@ -1066,24 +1071,97 @@ export const governance = folder("Governance: no key, unknown, Bearer and inacti
     ],
   }),
   item({
+    name: "a relay answers with its id, an update keeps it, and each grant on the key names its relay by that id",
+    method: "GET",
+    url: "{{baseUrl}}/api/relays/{{relayGapGovDeadId}}",
+    headers: { "Content-Type": "application/json" },
+    helpers: true,
+    test: [
+      "expectStatus(200, 'read relay');",
+      "var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;",
+      "var deadId = pm.collectionVariables.get('relayGapGovDeadId'), liveId = pm.collectionVariables.get('relayGapGovId');",
+      "pm.test('read relay: the relay answers with the UUID id its create answered with, under its name', function () { var j = json(); pm.expect(j.id, pm.response.text()).to.match(UUID); pm.expect(j.id, pm.response.text()).to.eql(deadId); pm.expect(j.name, pm.response.text()).to.eql(pm.collectionVariables.get('relayGapGovDead')); });",
+      "var update = { name: pm.collectionVariables.get('relayGapGovDead'), description: 'updated by the relays-e2e harness', base_url: 'http://127.0.0.1:1', credential: { value: 'sk-harness-relay-gov' }, usage: { cost_per_request: 0.02 }, routes: [{ method: 'POST', path: '/v1/echo' }] };",
+      "api('PUT', '/api/relays/' + encodeURIComponent(deadId), update, function (err, res, body) {",
+      "  pm.test('update relay: HTTP 200 and the same id', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); pm.expect(body.id, JSON.stringify(body)).to.eql(deadId); });",
+      "  api('GET', '/api/relays/' + encodeURIComponent(liveId), undefined, function (err2, res2, live) {",
+      "    pm.test('read the other relay: HTTP 200 and a UUID id', function () { pm.expect(err2 ? String(err2) : res2.code, err2 ? '' : res2.text()).to.eql(200); pm.expect(live.id, JSON.stringify(live)).to.match(UUID); pm.expect(live.id, JSON.stringify(live)).to.eql(liveId); });",
+      "    api('GET', '/api/governance/virtual-keys/' + pm.collectionVariables.get('relayGapGovVkId'), undefined, function (err3, res3, key) {",
+      "      pm.test('read key: each grant names its relay by id', function () {",
+      "        pm.expect(err3 ? String(err3) : res3.code, err3 ? '' : res3.text()).to.eql(200);",
+      "        var got = ((key.virtual_key || {}).relay_configs || []).map(function (g) { return g.relay_id; }).sort();",
+      "        pm.expect(got, JSON.stringify(key.virtual_key || {})).to.eql([liveId, deadId].sort());",
+      "      });",
+      "    });",
+      "  });",
+      "});",
+    ],
+  }),
+  item({
     name: "[EXPECT-204] deleting a relay removes its grant from the key",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapGovDead}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapGovDeadId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
       "expectStatus(204, 'delete relay');",
-      "api('GET', '/api/governance/virtual-keys/' + pm.collectionVariables.get('relayGapGovVkId'), undefined, function (err, res, body) { if (err || res.code !== 200) { return pm.test('delete relay: the key read answers 200', function () { pm.expect.fail(err ? String(err) : res.code + ' ' + res.text()); }); } var grants = ((body.virtual_key || {}).relay_grants || []).map(function (g) { return g.relay_name; }); pm.test('delete relay: the key keeps only the other grant', function () { pm.expect(grants, JSON.stringify(grants)).to.eql([pm.collectionVariables.get('relayGapGov')]); }); });",
+      "api('GET', '/api/governance/virtual-keys/' + pm.collectionVariables.get('relayGapGovVkId'), undefined, function (err, res, body) { if (err || res.code !== 200) { return pm.test('delete relay: the key read answers 200', function () { pm.expect.fail(err ? String(err) : res.code + ' ' + res.text()); }); } var grants = ((body.virtual_key || {}).relay_grants || []).map(function (g) { return g.relay_id; }); pm.test('delete relay: the key keeps only the other grant', function () { pm.expect(grants, JSON.stringify(grants)).to.eql([pm.collectionVariables.get('relayGapGovId')]); }); });",
+    ],
+  }),
+  item({
+    name: "[EXPECT-201] a relay created again under a deleted relay's name gets a new id",
+    method: "POST",
+    url: "{{baseUrl}}/api/relays",
+    headers: { "Content-Type": "application/json" },
+    body: {
+      "name": "{{relayGapGovDead}}",
+      "base_url": "http://127.0.0.1:8783",
+      "credential": {
+        "value": "sk-harness-relay-gov"
+      },
+      "usage": {
+        "cost_per_request": 0.02
+      },
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/v1/echo"
+        }
+      ]
+    },
+    helpers: true,
+    test: [
+      "expectStatus(201, 'create again');",
+      keepRelayId("relayGapGovAgainId"),
+      "var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;",
+      "pm.test('create again: a UUID id other than the one the deleted relay had', function () { var id = json().id; pm.expect(id, pm.response.text()).to.match(UUID); pm.expect(id, pm.response.text()).to.not.eql(pm.collectionVariables.get('relayGapGovDeadId')); });",
+    ],
+  }),
+  item({
+    name: "[EXPECT-403] the key that held the deleted relay's grant is refused on the relay created again under its name",
+    method: "POST",
+    url: "{{baseUrl}}/relay/{{relayGapGovDead}}/v1/echo?tag={{relayReqId}}",
+    headers: { "x-request-id": "{{relayReqId}}", "x-bf-vk": "{{relayGapGovVkValue}}", "Content-Type": "application/json" },
+    body: {},
+    pre: [
+      ...mint("g138"),
+    ],
+    helpers: true,
+    test: [
+      "expectStatus(403, 'created again');",
+      "pm.test('created again: refused as relay_blocked', function () { pm.expect(json().type, pm.response.text()).to.eql('relay_blocked'); });",
+      "neverRelayed('created again');",
     ],
   }),
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped governance relay, key and team",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapGov}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapGovId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
       "expectStatus(204, 'cleanup relay');",
+      "api('DELETE', '/api/relays/' + encodeURIComponent(pm.collectionVariables.get('relayGapGovAgainId')), undefined, function (err0, res0) { pm.test('cleanup relay created again: HTTP 204', function () { pm.expect(err0 ? String(err0) : res0.code).to.eql(204); }); });",
       "api('DELETE', '/api/governance/virtual-keys/' + pm.collectionVariables.get('relayGapGovVkId'), undefined, function (err, res) {",
       "  pm.test('cleanup key: HTTP 200', function () { pm.expect(err ? String(err) : res.code).to.eql(200); });",
       "  api('DELETE', '/api/governance/teams/' + pm.collectionVariables.get('relayGapGovTeam'), undefined, function (err2, res2) { pm.test('cleanup team: HTTP 200', function () { pm.expect(err2 ? String(err2) : res2.code).to.eql(200); }); });",

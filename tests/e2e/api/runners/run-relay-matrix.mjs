@@ -124,7 +124,12 @@ function expectClose(failures, label, got, want) {
 
 // --- Cleanup registry ----------------------------------------------------------------------------
 
+// created.relays holds relay ids: the management API reads, updates and deletes a relay by the id
+// its create answered with.
 const created = { relays: [], keys: [], teams: [], customers: [], providers: [] };
+// relayIDs maps the name of each relay this run created to its id, for grants and management calls;
+// callers still reach a relay under /relay/<name>.
+const relayIDs = new Map();
 
 async function cleanup() {
 	const errors = [];
@@ -135,16 +140,32 @@ async function cleanup() {
 	await mapLimit(created.keys, 8, (id) => del(`virtual key ${id}`, `/api/governance/virtual-keys/${encodeURIComponent(id)}`));
 	await mapLimit(created.teams, 8, (id) => del(`team ${id}`, `/api/governance/teams/${encodeURIComponent(id)}`));
 	await mapLimit(created.customers, 8, (id) => del(`customer ${id}`, `/api/governance/customers/${encodeURIComponent(id)}`));
-	await mapLimit(created.relays, 8, (name) => del(`relay ${name}`, `/api/relays/${encodeURIComponent(name)}`));
+	await mapLimit(created.relays, 8, (id) => del(`relay ${id}`, `/api/relays/${encodeURIComponent(id)}`));
 	await mapLimit(created.providers, 4, (name) => del(`provider ${name}`, `/api/providers/${encodeURIComponent(name)}`));
 	return errors;
 }
 
 // --- Gateway helpers -----------------------------------------------------------------------------
 
+// createRelay creates a relay and returns the id its create answered with.
 async function createRelay(cfg) {
-	await api.mustRequest("POST", "/api/relays", cfg);
-	created.relays.push(cfg.name);
+	const res = await api.mustRequest("POST", "/api/relays", cfg);
+	return keepRelay(cfg.name, res.json);
+}
+
+// keepRelay records a relay this run created for cleanup and for relayID, and returns its id.
+function keepRelay(name, relay) {
+	if (!relay?.id) throw new Error(`relay create for ${name} returned no id: ${JSON.stringify(relay)}`);
+	created.relays.push(relay.id);
+	relayIDs.set(name, relay.id);
+	return relay.id;
+}
+
+// relayID returns the id of a relay this run created under name.
+function relayID(name) {
+	const id = relayIDs.get(name);
+	if (!id) throw new Error(`no relay named ${name} was created by this run`);
+	return id;
 }
 
 function entityOf(json, key) {
@@ -572,8 +593,8 @@ async function suiteAuth(ctx) {
 		if (rowText.includes(callerSecret)) failures.push("the caller's secret is on the log row");
 		if (v.id === "query" && !String(row.path).includes("keep=1")) failures.push(`row path ${row.path} lost the ordinary query`);
 		// The management API never returns the credential.
-		const stored = await api.mustRequest("GET", `/api/relays/${encodeURIComponent(name)}`);
-		if (stored.text.includes(upstreamSecret) || stored.text.includes("relay-matrix-secret-key")) failures.push("GET /api/relays/{name} returned the credential");
+		const stored = await api.mustRequest("GET", `/api/relays/${encodeURIComponent(relayID(name))}`);
+		if (stored.text.includes(upstreamSecret) || stored.text.includes("relay-matrix-secret-key")) failures.push("GET /api/relays/{id} returned the credential");
 		record("auth", v.id, failures);
 	}
 }
@@ -589,16 +610,15 @@ async function ensureEchoPair(ctx, label = "echo") {
 	const relay = `${runTag}-${label}-relay`;
 	await addEchoProvider(api, provider, ctx.echoURL);
 	created.providers.push(provider);
-	await addEchoRelay(api, relay, ctx.echoURL);
-	created.relays.push(relay);
-	ctx.echoPairs[label] = { provider, relay, model: `${provider}/${ECHO_MODEL}` };
+	const relayId = keepRelay(relay, await addEchoRelay(api, relay, ctx.echoURL));
+	ctx.echoPairs[label] = { provider, relay, relayId, model: `${provider}/${ECHO_MODEL}` };
 	return ctx.echoPairs[label];
 }
 
 function pairKeyBody(echo, extra = {}) {
 	return {
 		provider_configs: [{ provider: echo.provider, weight: 1, allowed_models: ["*"], key_ids: ["*"] }],
-		relay_grants: [{ relay_name: echo.relay }],
+		relay_grants: [{ relay_id: echo.relayId }],
 		...extra,
 	};
 }
@@ -750,7 +770,7 @@ async function suiteGovernance(ctx) {
 	const freeID = scenario(`${runTag}gov-free`, (view, res) => sendJSON(res, view.query.fail ? 500 : 200, { ok: true }));
 	const freeRelay = `${runTag}-gov-free`;
 	await createRelay({ name: freeRelay, base_url: `${ctx.upstreamURL}/${freeID}`, auth: { type: "none" }, usage: { cost_per_request: 0.001 }, routes: [{ method: "GET", path: "/**" }, { method: "POST", path: "/**" }] });
-	const countVK = await createKey({ name: "rl-count", rate_limit: { request_max_limit: 3, request_reset_duration: "1h" }, relay_grants: [{ relay_name: failRelay }, { relay_name: freeRelay }] });
+	const countVK = await createKey({ name: "rl-count", rate_limit: { request_max_limit: 3, request_reset_duration: "1h" }, relay_grants: [{ relay_id: relayID(failRelay) }, { relay_id: relayID(freeRelay) }] });
 	const countSeq = [
 		{ what: "unreachable (not counted)", call: () => relayRequest(failRelay, "POST", "/x", { body: "{}", headers: { "x-bf-vk": countVK.value } }), want: 502 },
 		{ what: "non-billable GET (counted)", call: () => relayRequest(freeRelay, "GET", "/x", { headers: { "x-bf-vk": countVK.value } }), want: 200 },
@@ -801,7 +821,7 @@ async function jobGenerationsCase(ctx) {
 	const routeA = randomUUID();
 	const routeB = randomUUID();
 	const name = `${runTag}-jobgen`;
-	await createRelay({
+	const relayId = await createRelay({
 		name,
 		base_url: `${ctx.upstreamURL}/${id}`,
 		auth: { type: "none" },
@@ -811,8 +831,8 @@ async function jobGenerationsCase(ctx) {
 			{ id: routeB, method: "POST", path: "/start", headers: { "x-kind": "b" }, job },
 		],
 	});
-	const keyA = await createKey({ name: "jobgen-a", relay_configs: [{ relay_name: name, routes: [routeA] }] });
-	const keyB = await createKey({ name: "jobgen-b", relay_configs: [{ relay_name: name, routes: [routeB] }] });
+	const keyA = await createKey({ name: "jobgen-a", relay_configs: [{ relay_id: relayId, routes: [routeA] }] });
+	const keyB = await createKey({ name: "jobgen-b", relay_configs: [{ relay_id: relayId, routes: [routeB] }] });
 	const settled = async () => (await api.mustRequest("GET", `/api/relay-logs?kinds=job&job_id=${encodeURIComponent(jobID)}&limit=200`)).json?.logs ?? [];
 	const check = (vk, requestID) => relayRequest(name, "GET", `/check/${jobID}`, { headers: { "x-bf-vk": vk.value, "x-request-id": requestID } });
 
@@ -1012,7 +1032,7 @@ async function suiteLogsAPI(ctx) {
 	const failID = scenario(`${runTag}api-fail`, (view, res) => sendJSON(res, 500, { error: "boom" }));
 	const failRelay = `${runTag}-api-fail`;
 	await createRelay({ name: failRelay, base_url: `${ctx.upstreamURL}/${failID}`, auth: { type: "none" }, routes: [{ method: "POST", path: "/**" }] });
-	await api.mustRequest("PUT", `/api/governance/virtual-keys/${v1.id}`, { relay_grants: [{ relay_name: echo.relay }, { relay_name: failRelay }] });
+	await api.mustRequest("PUT", `/api/governance/virtual-keys/${v1.id}`, { relay_grants: [{ relay_id: echo.relayId }, { relay_id: relayID(failRelay) }] });
 
 	// Each logical call is made on both kinds of traffic: id suffix -llm / -relay.
 	const plan = [

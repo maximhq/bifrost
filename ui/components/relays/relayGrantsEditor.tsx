@@ -13,7 +13,7 @@ import { Trans, useTranslation } from "react-i18next";
 const emphasis = <span className="font-medium" />;
 
 interface RelayGrantsEditorProps {
-	/** Granted relays, each with the routes it allows: ["*"] for every route, else route IDs; none allows no route. */
+	/** Granted relays by ID, each with the routes it allows: ["*"] for every route, else route IDs; none allows no route. */
 	value: RelayGrant[];
 	onChange: (grants: RelayGrant[]) => void;
 	label?: string;
@@ -36,13 +36,13 @@ export function RelayGrantsEditor({ value, onChange, label, tooltip, testIdPrefi
 			<Trans t={t} i18nKey="relayLogs.grants.tooltip" components={{ strong: emphasis }} />
 		</p>
 	);
-	const names = value.map((g) => g.relay_name);
+	const ids = value.map((g) => g.relay_id);
 	const add = (option: { value: string }) => {
-		if (names.includes(option.value)) return;
-		onChange([...value, { relay_name: option.value, routes: ["*"] }]);
+		if (ids.includes(option.value)) return;
+		onChange([...value, { relay_id: option.value, routes: ["*"] }]);
 	};
-	const remove = (name: string) => onChange(value.filter((g) => g.relay_name !== name));
-	const setRoutes = (name: string, routes: string[]) => onChange(value.map((g) => (g.relay_name === name ? { ...g, routes } : g)));
+	const remove = (id: string) => onChange(value.filter((g) => g.relay_id !== id));
+	const setRoutes = (id: string, routes: string[]) => onChange(value.map((g) => (g.relay_id === id ? { ...g, routes } : g)));
 
 	return (
 		<div className="mt-6 space-y-2" data-testid={`${testIdPrefix}-editor`}>
@@ -60,16 +60,16 @@ export function RelayGrantsEditor({ value, onChange, label, tooltip, testIdPrefi
 				</TooltipProvider>
 			</div>
 
-			<RelaySelector mode="add" fullWidth placeholder={t("relayLogs.grants.selectRelay")} onSelect={add} excludeIds={names} />
+			<RelaySelector mode="add" fullWidth placeholder={t("relayLogs.grants.selectRelay")} onSelect={add} excludeIds={ids} />
 			{value.length > 0 && (
 				<div className="divide-y overflow-hidden rounded-md border">
 					{value.map((grant) => (
 						<RelayGrantRow
-							key={grant.relay_name}
+							key={grant.relay_id}
 							grant={grant}
 							testIdPrefix={testIdPrefix}
-							onRoutesChange={(routes) => setRoutes(grant.relay_name, routes)}
-							onRemove={() => remove(grant.relay_name)}
+							onRoutesChange={(routes) => setRoutes(grant.relay_id, routes)}
+							onRemove={() => remove(grant.relay_id)}
 						/>
 					))}
 				</div>
@@ -78,7 +78,10 @@ export function RelayGrantsEditor({ value, onChange, label, tooltip, testIdPrefi
 	);
 }
 
-/** One granted relay: its name, and a route picker fed by that relay's own routes. */
+/**
+ * One granted relay: its current name and gateway path, read with the relay by ID (the ID alone when
+ * the relay cannot be read), and a route picker fed by that relay's own routes.
+ */
 function RelayGrantRow({
 	grant,
 	testIdPrefix,
@@ -91,8 +94,8 @@ function RelayGrantRow({
 	onRemove: () => void;
 }) {
 	const { t } = useTranslation("observability");
-	const name = grant.relay_name;
-	const { data: relay } = useGetRelayQuery(name);
+	const { data: relay } = useGetRelayQuery(grant.relay_id);
+	const name = relay?.name ?? grant.relay_id;
 	const selected = grant.routes ?? [];
 	const known = new Set((relay?.routes ?? []).map((r) => r.id));
 	const options = [
@@ -108,7 +111,7 @@ function RelayGrantRow({
 		<div className="flex items-center justify-between gap-3 px-3 py-2" data-testid={`${testIdPrefix}-grant-${name}`}>
 			<div className="flex w-40 min-w-0 shrink-0 flex-col">
 				<span className="truncate text-sm font-medium">{name}</span>
-				<span className="text-muted-foreground truncate text-xs">/relay/{name}</span>
+				{relay && <span className="text-muted-foreground truncate text-xs">/relay/{relay.name}</span>}
 			</div>
 			<div className="min-w-0 flex-1" data-testid={`${testIdPrefix}-grant-${name}-routes`}>
 				<MultiSelect

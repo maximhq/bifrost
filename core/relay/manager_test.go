@@ -25,26 +25,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// upsert compiles cfg and makes it live under its name, as a reload of an account serving it does.
+// testRelayID is the ID these tests give the relay named name when its config sets none. It differs
+// from the name, so a lookup by the wrong one finds nothing.
+func testRelayID(name string) string { return "id-" + name }
+
+// withID gives cfg its test ID when it has none, and returns it.
+func withID(cfg *schemas.RelayConfig) *schemas.RelayConfig {
+	if cfg.ID == "" {
+		cfg.ID = testRelayID(cfg.Name)
+	}
+	return cfg
+}
+
+// upsert compiles cfg and makes it live under its ID and name, as a reload of an account serving it
+// does.
 func upsert(m *Manager, cfg *schemas.RelayConfig) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	return m.install(cfg)
+	return m.install(withID(cfg))
 }
 
 // replaceAll swaps the whole set for cfgs, as a reload of an account serving them does.
 func replaceAll(m *Manager, cfgs []*schemas.RelayConfig) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	for _, cfg := range cfgs {
+		withID(cfg)
+	}
 	return m.replace(cfgs)
 }
 
-// removeEndpoint takes the named endpoint out of service, as a reload of an account serving no relay
-// of that name does.
+// removeEndpoint takes the endpoint of the relay named out of service, as a reload of an account
+// serving no relay with its ID does.
 func removeEndpoint(m *Manager, name string) {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	m.remove(name)
+	m.remove(testRelayID(name))
 }
 
 func testCtx(t testing.TB) *schemas.BifrostContext {
@@ -457,7 +473,7 @@ func TestRelaySpanTimingAndClassification(t *testing.T) {
 	})
 }
 
-// relayAccount serves the relays it was last given, by name. Its other Account methods are the
+// relayAccount serves the relays it was last given, by ID. Its other Account methods are the
 // embedded nil interface's: the relay runtime never calls them.
 type relayAccount struct {
 	schemas.Account
@@ -469,26 +485,29 @@ type relayAccount struct {
 func (a *relayAccount) set(relays ...*schemas.RelayConfig) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	for _, cfg := range relays {
+		withID(cfg)
+	}
 	a.relays = relays
 }
 
-// GetConfiguredRelays returns the names of the relays the account serves.
+// GetConfiguredRelays returns the IDs of the relays the account serves.
 func (a *relayAccount) GetConfiguredRelays() ([]string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	names := make([]string, 0, len(a.relays))
+	ids := make([]string, 0, len(a.relays))
 	for _, cfg := range a.relays {
-		names = append(names, cfg.Name)
+		ids = append(ids, cfg.ID)
 	}
-	return names, nil
+	return ids, nil
 }
 
-// GetConfigForRelay returns the relay named, nil when the account serves none.
-func (a *relayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+// GetConfigForRelay returns the relay with this ID, nil when the account serves none.
+func (a *relayAccount) GetConfigForRelay(id string) (*schemas.RelayConfig, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, cfg := range a.relays {
-		if cfg.Name == name {
+		if cfg.ID == id {
 			return cfg, nil
 		}
 	}
@@ -516,17 +535,17 @@ func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
 
 	second := bearerConfig("search", "https://search-eu.example.com")
 	account.set(second, docs)
-	require.NoError(t, m.ReloadRelay("search"))
+	require.NoError(t, m.ReloadRelay(testRelayID("search")))
 	assert.Same(t, second, m.get("search").cfg, "a reload rebuilds the relay from the account's new value")
 	assert.Same(t, docs, m.get("docs").cfg, "the other relay keeps its endpoint")
 
 	bad := bearerConfig("search", "/relative")
 	account.set(bad, docs)
-	require.ErrorIs(t, m.ReloadRelay("search"), ErrInvalidConfig)
+	require.ErrorIs(t, m.ReloadRelay(testRelayID("search")), ErrInvalidConfig)
 	assert.Same(t, second, m.get("search").cfg, "a value that does not compile leaves the endpoint built before")
 
 	account.set(docs)
-	require.NoError(t, m.ReloadRelay("search"))
+	require.NoError(t, m.ReloadRelay(testRelayID("search")))
 	assert.Equal(t, []string{"docs"}, m.Names(), "a relay the account no longer serves is removed")
 
 	account.set(bad, docs)
@@ -546,6 +565,70 @@ func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
 	require.NoError(t, upsert(none, docs))
 	require.NoError(t, none.Reload())
 	assert.Empty(t, none.Names(), "a manager with no account serves none")
+}
+
+// TestARenamedRelayIsServedUnderItsNewName checks a reload of a renamed relay moves its endpoint to
+// the new name, so the old name no longer reaches it, and that a relay the account serves under the
+// old name meanwhile keeps that name whichever of the two is reloaded first.
+func TestARenamedRelayIsServedUnderItsNewName(t *testing.T) {
+	for _, renamedFirst := range []bool{true, false} {
+		account := &relayAccount{}
+		search := bearerConfig("search", "https://search.example.com")
+		account.set(search)
+		m := NewManager(account, nil)
+		require.NoError(t, m.Reload())
+
+		renamed := bearerConfig("search-v2", "https://search.example.com")
+		renamed.ID = search.ID
+		taken := bearerConfig("search", "https://other.example.com")
+		taken.ID = "id-other"
+		account.set(renamed, taken)
+		order := []string{search.ID, taken.ID}
+		if !renamedFirst {
+			order = []string{taken.ID, search.ID}
+		}
+		for _, id := range order {
+			require.NoError(t, m.ReloadRelay(id))
+		}
+		assert.Equal(t, []string{"search", "search-v2"}, m.Names())
+		assert.Same(t, renamed, m.get("search-v2").cfg, "the renamed relay is served under its new name")
+		assert.Same(t, taken, m.get("search").cfg, "the old name reaches the relay that has it now")
+
+		account.set(taken)
+		require.NoError(t, m.ReloadRelay(search.ID))
+		assert.Equal(t, []string{"search"}, m.Names(), "removing the renamed relay leaves the other one")
+		assert.Same(t, taken, m.get("search").cfg)
+	}
+}
+
+// TestARenamedRelayThatDoesNotBuildLeavesItsOldNameToTheRelayThatHasIt checks that Reload keeps
+// the endpoint built before for a renamed relay whose new value does not compile, without serving
+// it under its previous name once another relay holds that name, whichever of the two the account
+// lists first.
+func TestARenamedRelayThatDoesNotBuildLeavesItsOldNameToTheRelayThatHasIt(t *testing.T) {
+	for _, renamedFirst := range []bool{true, false} {
+		account := &relayAccount{}
+		search := bearerConfig("search", "https://search.example.com")
+		account.set(search)
+		m := NewManager(account, nil)
+		require.NoError(t, m.Reload())
+
+		broken := bearerConfig("search-v2", "/relative")
+		broken.ID = search.ID
+		taken := bearerConfig("search", "https://other.example.com")
+		taken.ID = "id-other"
+		if renamedFirst {
+			account.set(broken, taken)
+		} else {
+			account.set(taken, broken)
+		}
+		require.ErrorContains(t, m.Reload(), "search-v2", "a relay that does not compile is reported")
+		require.NotNil(t, m.get("search"))
+		assert.Same(t, taken, m.get("search").cfg, "the old name reaches the relay that has it now (renamed first: %v)", renamedFirst)
+		kept := m.endpoints.Load().byID[search.ID]
+		require.NotNil(t, kept, "the renamed relay keeps the endpoint built before")
+		assert.Same(t, search, kept.cfg)
+	}
 }
 
 // TestAnEndpointIsValidatedBeforeItGoesLive checks that an endpoint whose name, credential, signing
@@ -971,7 +1054,7 @@ func TestServeJobRouteHandsBackJob(t *testing.T) {
 
 	snap, err := ParseJobSnapshot(job.Params)
 	require.NoError(t, err)
-	poll, bErr := m.PollJob(testCtx(t), "textract", snap.PollRequest(job.ID))
+	poll, bErr := m.PollJob(testCtx(t), testRelayID("textract"), snap.PollRequest(job.ID))
 	require.Nil(t, bErr, "a poll skips the route check")
 	status := snap.Status(poll.Body)
 	done, succeeded := snap.Outcome(status)
@@ -1079,8 +1162,8 @@ func TestServeStatusCheckNeedsAStartedJob(t *testing.T) {
 	}
 	m, _ := newTestManager(t, cfg)
 	var asked []string
-	m.SetJobLookup(func(_ context.Context, relayName, routeKey, jobID string) (bool, error) {
-		asked = append(asked, relayName+"|"+jobID)
+	m.SetJobLookup(func(_ context.Context, relayID, routeKey, jobID string) (bool, error) {
+		asked = append(asked, relayID+"|"+jobID)
 		return jobID == "j-1" && routeKey != "", nil
 	})
 	get := func(path string) (*Result, *schemas.BifrostError) {
@@ -1100,7 +1183,7 @@ func TestServeStatusCheckNeedsAStartedJob(t *testing.T) {
 	_, bErr = get("/jobs/j-1/anything/deep")
 	require.NotNil(t, bErr, "a path no route allows stays refused")
 	assert.Equal(t, http.StatusNotFound, *bErr.StatusCode)
-	assert.Contains(t, asked, "jobs|j-1/anything/deep")
+	assert.Contains(t, asked, testRelayID("jobs")+"|j-1/anything/deep", "the lookup is asked under the relay's ID")
 
 	m.SetJobLookup(nil)
 	_, bErr = get("/jobs/j-1")
@@ -2342,7 +2425,7 @@ func TestJobPollHeadersWinOverTheRelaysExtraHeaders(t *testing.T) {
 	m, _ := newTestManager(t, cfg)
 	snap := &JobSnapshot{Job: schemas.RelayJobConfig{Poll: schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}",
 		Headers: map[string]string{"X-Amz-Target": "Textract.GetDocumentAnalysis", "X-Job": "{{job.id}}"}}}}
-	_, bErr := m.PollJob(testCtx(t), "textract", snap.PollRequest("B"))
+	_, bErr := m.PollJob(testCtx(t), testRelayID("textract"), snap.PollRequest("B"))
 	require.Nil(t, bErr)
 	assert.Equal(t, "Textract.GetDocumentAnalysis", got.Get("X-Amz-Target"), "the poll's operation, not the relay's")
 	assert.Equal(t, "B", got.Get("X-Job"), "the job the poll asks about, not the relay's value")
@@ -2395,7 +2478,7 @@ func TestJobPollKeepsAConfiguredMethodOverride(t *testing.T) {
 	m, _ := newTestManager(t, cfg)
 	snap := &JobSnapshot{Job: schemas.RelayJobConfig{Poll: schemas.RelayJobPoll{Method: "POST", Path: "/jobs/{{job.id}}",
 		Headers: map[string]string{"X-HTTP-Method-Override": "GET"}}}}
-	_, bErr := m.PollJob(testCtx(t), "jobs", snap.PollRequest("j-1"))
+	_, bErr := m.PollJob(testCtx(t), testRelayID("jobs"), snap.PollRequest("j-1"))
 	require.Nil(t, bErr)
 	assert.Equal(t, "POST", method)
 	assert.Equal(t, "GET", got.Get("X-HTTP-Method-Override"), "the operator's configured override reaches the upstream")
@@ -2529,8 +2612,8 @@ func TestStartRouteEditKeepsRunningJobs(t *testing.T) {
 	}
 	m, _ := newTestManager(t, cfg)
 	started := map[string]bool{}
-	m.SetJobLookup(func(_ context.Context, relayName, routeKey, jobID string) (bool, error) {
-		return started[relayName+"|"+routeKey+"|"+jobID], nil
+	m.SetJobLookup(func(_ context.Context, relayID, routeKey, jobID string) (bool, error) {
+		return started[relayID+"|"+routeKey+"|"+jobID], nil
 	})
 	start := func(path string, headers map[string]string) *schemas.RelayJobHandle {
 		t.Helper()
@@ -2547,7 +2630,7 @@ func TestStartRouteEditKeepsRunningJobs(t *testing.T) {
 		return res
 	}
 	handle := start("/start", nil)
-	started["jobs|"+handle.RouteKey+"|j-1"] = true
+	started[testRelayID("jobs")+"|"+handle.RouteKey+"|j-1"] = true
 	require.NotNil(t, check().Response.JobStatusCheck, "free before the edit")
 
 	// A new start path, a header matcher and a price: none of them is the status check.

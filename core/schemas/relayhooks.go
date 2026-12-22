@@ -2,8 +2,11 @@ package schemas
 
 // BifrostRelayRequest is the envelope for one relay call as it flows through the
 // PreRelayHook/PostRelayHook pipeline. The route has already been matched, so plugins see the
-// billing decision the relay will act on; RelayName is the resource key access is decided on.
+// billing decision the relay will act on. RelayID is the resource key access is decided on, so a
+// grant of a deleted relay never reaches one created again under its name; RelayName names the
+// relay in messages, logs and spans.
 type BifrostRelayRequest struct {
+	RelayID    string
 	RelayName  string
 	Method     string
 	Path       string            // decoded path below the endpoint, rooted ("/v1/search")
@@ -39,6 +42,7 @@ type BifrostRelayRequest struct {
 // of what was buffered as the reply was forwarded — not the whole reply the way a buffered one is.
 // Usage is nil when the call is not counted: a route that is not billable, or a non-2xx reply.
 type BifrostRelayResponse struct {
+	RelayID         string // the relay that sent the reply; its relay jobs are recorded under it
 	RelayName       string
 	StatusCode      int
 	Headers         map[string]string

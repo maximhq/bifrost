@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { routeScriptCallsThroughSetupToken } from "./setup-token.mjs";
-import { COLLECTION_TEST, FIXTURE_PORT, HELPERS, PREVIEW_CASES, RELAY_MATRIX_BLOCKS, SUFFIX, VALIDATION_RULES, buildBlock, folder, item, matrix, retargetFixture, sq } from "./relay-harness.mjs";
+import { COLLECTION_TEST, FIXTURE_PORT, HELPERS, MISSING_RELAY_ID, PREVIEW_CASES, RELAY_MATRIX_BLOCKS, SUFFIX, VALIDATION_RULES, buildBlock, folder, item, keepRelayId, matrix, profileRelayId, retargetFixture, sq } from "./relay-harness.mjs";
 
 const BUILD = new URL("../build-relay-harness.mjs", import.meta.url).pathname;
 const requests = (items, out = []) => {
@@ -196,6 +196,63 @@ test("another fixture port moves every case, and the default changes nothing", (
   const text = JSON.stringify(moved);
   assert.ok(!text.includes(`127.0.0.1:${FIXTURE_PORT}`));
   assert.equal(text.split("127.0.0.1:8799").length, JSON.stringify(built).split(`127.0.0.1:${FIXTURE_PORT}`).length);
+});
+
+// The one request that sends a relay's name where the management API takes its id, to show it finds nothing.
+const NAME_IN_PLACE_OF_ID = "[EXPECT-404] the relay's name in place of its id finds no relay" + SUFFIX;
+
+test("every management call names a relay by its id, and every grant written names it by relay_id", () => {
+  for (const req of requests(built.item)) {
+    const segment = (req.request.url.raw.match(/\/api\/relays\/([^?]+)/) || [])[1];
+    if (segment && !["usage-preview", "openapi-spec"].includes(segment) && req.name !== NAME_IN_PLACE_OF_ID) {
+      assert.ok(/^\{\{\w+Id\}\}$/.test(segment) || segment === MISSING_RELAY_ID, `${req.name}: /api/relays/${segment}`);
+    }
+    const text = [req.request.body?.raw || "", ...req.event.flatMap((e) => e.script.exec)].join("\n");
+    for (const [, target] of text.matchAll(/'\/api\/relays\/' \+ ([^,]*)/g)) assert.match(target, /Id\b|\.id\b|\bRID\b/, `${req.name}: a script call to /api/relays/ + ${target}`);
+    assert.ok(!/[{,]\s*"?relay_name"?\s*:/.test(text), `${req.name}: writes a grant by relay_name`);
+  }
+  assert.ok(requests(built.item).some((r) => r.name === NAME_IN_PLACE_OF_ID));
+});
+
+// Runs pre-request lines against a stand-in pm whose list call answers with relays, and returns
+// the URLs it was asked for and the collection variables it ends with.
+function runLookup(lines, relays, vars = {}) {
+  const urls = [];
+  const pm = {
+    variables: { get: (k) => (k === "baseUrl" ? "http://gw" : undefined) },
+    collectionVariables: { get: (k) => vars[k], set: (k, v) => (vars[k] = v) },
+    sendRequest: (req, cb) => {
+      urls.push(req.url);
+      cb(null, { code: 200, text: () => "", json: () => ({ relays }) });
+    },
+    test: (_title, fn) => fn(),
+    expect: () => ({ to: { be: { a: () => ({ and: { not: { empty: true } } }) } } }),
+  };
+  new Function("pm", lines.join("\n"))(pm);
+  return { urls, vars };
+}
+
+test("a relay of the config profile is looked up once, by its exact name among the search matches", () => {
+  const lines = profileRelayId("harness-relay-routes", "relayRoutesId");
+  const near = { name: "harness-relay-routes-copy", id: "id-copy" };
+  const exact = { name: "harness-relay-routes", id: "id-exact" };
+  const first = runLookup(lines, [near, exact]);
+  assert.deepEqual(first.urls, ["http://gw/api/relays?search=harness-relay-routes"]);
+  assert.equal(first.vars.relayRoutesId, "id-exact");
+  const again = runLookup(lines, [exact], { relayRoutesId: "id-kept" });
+  assert.deepEqual(again.urls, [], "a kept id is not looked up again");
+  assert.equal(again.vars.relayRoutesId, "id-kept");
+  assert.equal(runLookup(lines, [near]).vars.relayRoutesId, undefined, "no exact match keeps nothing");
+});
+
+test("a relay create keeps the id only its 201 answer carries", () => {
+  const run = (code, body) => {
+    const vars = {};
+    new Function("pm", keepRelayId("relayXId"))({ response: { code, json: () => body }, collectionVariables: { set: (k, v) => (vars[k] = v) } });
+    return vars;
+  };
+  assert.deepEqual(run(201, { id: "abc" }), { relayXId: "abc" });
+  assert.deepEqual(run(409, { id: "abc" }), {});
 });
 
 test("FOLDERS keeps only the named folders and refuses an unknown one", () => {

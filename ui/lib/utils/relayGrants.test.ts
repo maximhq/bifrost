@@ -18,14 +18,20 @@ describe("relayGrants", () => {
 	});
 
 	it("never widens an unset or empty selection to every route", () => {
-		expect(relayGrantsPayload([{ relay_name: "r" }])).toEqual([{ relay_name: "r", routes: [] }]);
-		expect(relayGrantsPayload([{ relay_name: "r", routes: [] }])).toEqual([{ relay_name: "r", routes: [] }]);
+		expect(relayGrantsPayload([{ relay_id: "r1" }])).toEqual([{ relay_id: "r1", routes: [] }]);
+		expect(relayGrantsPayload([{ relay_id: "r1", routes: [] }])).toEqual([{ relay_id: "r1", routes: [] }]);
 	});
 
 	it("loads a grant read back with null routes as an empty list, so the edit form can still save", () => {
-		expect(relayGrantsFormValue([{ relay_name: "search", routes: null }])).toEqual([{ relay_name: "search", routes: [] }]);
-		expect(relayGrantsFormValue([{ relay_name: "crm", routes: ["*"] }])).toEqual([{ relay_name: "crm", routes: ["*"] }]);
+		expect(relayGrantsFormValue([{ relay_id: "search-id", routes: null }])).toEqual([{ relay_id: "search-id", routes: [] }]);
+		expect(relayGrantsFormValue([{ relay_id: "crm-id", routes: ["*"] }])).toEqual([{ relay_id: "crm-id", routes: ["*"] }]);
 		expect(relayGrantsFormValue(undefined)).toEqual([]);
+	});
+
+	it("keeps only the relay ID and routes of a grant read back, so the payload names each relay by ID", () => {
+		const read = [{ virtual_key_id: "vk-1", relay_id: "crm-id", routes: ["a"], created_at: "2026-01-01T00:00:00Z" }];
+		expect(relayGrantsFormValue(read)).toEqual([{ relay_id: "crm-id", routes: ["a"] }]);
+		expect(relayGrantsPayload(relayGrantsFormValue(read))).toEqual([{ relay_id: "crm-id", routes: ["a"] }]);
 	});
 
 	it("reads only star routes as every route, and describes a route", () => {
@@ -39,9 +45,9 @@ describe("relayGrants", () => {
 		const t = ((key: string, options?: { count?: number }) =>
 			options ? `${key}:${options.count}` : key) as unknown as TFunction<"observability">;
 		const routes = [{ id: "a", method: "get", path: "/items" }];
-		expect(relayGrantRoutesLabel({ relay_name: "crm", routes: ["*"] }, undefined, t)).toBe("relayLogs.grants.allRoutes");
-		expect(relayGrantRoutesLabel({ relay_name: "crm", routes: ["a", "b"] }, routes, t)).toBe("GET /items, relayLogs.grants.deletedRoute");
-		expect(relayGrantRoutesLabel({ relay_name: "crm", routes: ["a", "b"] }, undefined, t)).toBe("relayLogs.grants.routeCount:2");
-		expect(relayGrantRoutesLabel({ relay_name: "crm", routes: [] }, routes, t)).toBe("relayLogs.grants.noRoutesSelected");
+		expect(relayGrantRoutesLabel({ routes: ["*"] }, undefined, t)).toBe("relayLogs.grants.allRoutes");
+		expect(relayGrantRoutesLabel({ routes: ["a", "b"] }, routes, t)).toBe("GET /items, relayLogs.grants.deletedRoute");
+		expect(relayGrantRoutesLabel({ routes: ["a", "b"] }, undefined, t)).toBe("relayLogs.grants.routeCount:2");
+		expect(relayGrantRoutesLabel({ routes: [] }, routes, t)).toBe("relayLogs.grants.noRoutesSelected");
 	});
 });

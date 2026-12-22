@@ -32,7 +32,7 @@ func newPluginForEndpointsWith(t testing.TB, modelConfigs []configstoreTables.Ta
 	t.Helper()
 	grants := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(endpoints))
 	for _, name := range endpoints {
-		grants = append(grants, configstoreTables.TableVirtualKeyRelayGrant{RelayName: name, Routes: schemas.WhiteList{"*"}})
+		grants = append(grants, configstoreTables.TableVirtualKeyRelayGrant{RelayID: testRelayID(name), Routes: schemas.WhiteList{"*"}})
 	}
 	return newPluginWithRelayGrants(t, modelConfigs, grants...)
 }
@@ -125,8 +125,14 @@ func BenchmarkRelayHooks(b *testing.B) {
 	p.wg.Wait()
 }
 
+// testRelayID is the ID the tests give the relay named name.
+func testRelayID(name string) string {
+	return "relay-id-" + name
+}
+
+// endpointReq is a billable call to the relay named name that no route matched.
 func endpointReq(name string) *schemas.BifrostRelayRequest {
-	return &schemas.BifrostRelayRequest{RelayName: name, Method: "POST", Path: "/search", Billable: true, RouteIndex: -1}
+	return &schemas.BifrostRelayRequest{RelayID: testRelayID(name), RelayName: name, Method: "POST", Path: "/search", Billable: true, RouteIndex: -1}
 }
 
 func TestPreRelayHookGrants(t *testing.T) {
@@ -177,13 +183,13 @@ func (s *relayJobStore) GetProviderJob(_ context.Context, id string) (*configsto
 	return nil, fmt.Errorf("relay job %s: %w", id, configstore.ErrNotFound)
 }
 
-// record stores generation 1 of a relay job, started on startRouteID ("" for a row from before
-// start routes were recorded).
-func (s *relayJobStore) record(t *testing.T, relayName, routeKey, jobID, startRouteID string) {
+// record stores generation 1 of a job of the relay with ID relayID, started on startRouteID ("" for
+// a row from before start routes were recorded).
+func (s *relayJobStore) record(t *testing.T, relayID, routeKey, jobID, startRouteID string) {
 	t.Helper()
 	params, err := json.Marshal(map[string]any{"route_id": startRouteID, "job": map[string]any{"status_path": "status", "poll": map[string]any{"method": "GET", "path": "/jobs/{{job.id}}"}}})
 	require.NoError(t, err)
-	id, _ := jobaccounting.RelayJobRowID(relayName, routeKey, jobID, 1)
+	id, _ := jobaccounting.RelayJobRowID(relayID, routeKey, jobID, 1)
 	s.rows[id] = &configstoreTables.TableProviderJob{ID: id, Params: bifrost.Ptr(string(params))}
 }
 
@@ -193,7 +199,7 @@ func (s *relayJobStore) record(t *testing.T, relayName, routeKey, jobID, startRo
 // start route.
 func TestPreRelayHookRouteGrants(t *testing.T) {
 	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
-	p, _ := newPluginWithRelayGrants(t, nil, configstoreTables.TableVirtualKeyRelayGrant{RelayName: "tavily", Routes: schemas.WhiteList{search}})
+	p, _ := newPluginWithRelayGrants(t, nil, configstoreTables.TableVirtualKeyRelayGrant{RelayID: testRelayID("tavily"), Routes: schemas.WhiteList{search}})
 	jobs := &relayJobStore{rows: map[string]*configstoreTables.TableProviderJob{}}
 	p.configStore = jobs
 	var shadow []string
@@ -207,9 +213,9 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	statusCheck := func(jobID string) *schemas.RelayStatusJob {
 		return &schemas.RelayStatusJob{JobID: jobID, Templates: []schemas.RelayStatusTemplate{{RouteKey: "poll", FallbackRouteIDs: []string{search, extract}}}}
 	}
-	jobs.record(t, "tavily", "poll", "on-search", search)
-	jobs.record(t, "tavily", "poll", "on-extract", extract)
-	jobs.record(t, "tavily", "poll", "unrecorded", "")
+	jobs.record(t, testRelayID("tavily"), "poll", "on-search", search)
+	jobs.record(t, testRelayID("tavily"), "poll", "on-extract", extract)
+	jobs.record(t, testRelayID("tavily"), "poll", "unrecorded", "")
 
 	assert.Nil(t, call(search, "/search", nil), "a granted route is allowed")
 	refused := call(extract, "/extract", nil)
@@ -305,7 +311,7 @@ func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 
 func TestReportEndpointUsageIsIdempotent(t *testing.T) {
 	p, store := newPluginForEndpoints(t, "textract")
-	report := jobaccounting.RelayUsageReport{RequestID: "settle-1", RelayName: "textract", Cost: 0.15, BudgetIDs: []string{"pte-budget"}, RateLimitIDs: []string{"pte-rl"}}
+	report := jobaccounting.RelayUsageReport{RequestID: "settle-1", RelayID: testRelayID("textract"), Cost: 0.15, BudgetIDs: []string{"pte-budget"}, RateLimitIDs: []string{"pte-rl"}}
 	require.NoError(t, p.ReportRelayUsage(context.Background(), report))
 	require.NoError(t, p.ReportRelayUsage(context.Background(), report))
 	data := store.GetGovernanceData(context.Background())

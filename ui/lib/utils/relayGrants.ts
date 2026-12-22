@@ -36,7 +36,11 @@ export function describeRelayRoute(route: RelayRouteLabel): string {
  * A grant's routes as text: "All routes", or each route's method and path. routes is the relay's
  * route list, undefined when it cannot be read; the routes are then counted, never shown as raw IDs.
  */
-export function relayGrantRoutesLabel(grant: RelayGrant, routes: RelayRouteLabel[] | undefined, t: TFunction<"observability">): string {
+export function relayGrantRoutesLabel(
+	grant: Pick<RelayGrant, "routes">,
+	routes: RelayRouteLabel[] | undefined,
+	t: TFunction<"observability">,
+): string {
 	if (isAllRoutes(grant.routes)) return t("relayLogs.grants.allRoutes");
 	const ids = grant.routes ?? [];
 	if (ids.length === 0) return t("relayLogs.grants.noRoutesSelected");
@@ -49,12 +53,15 @@ export function relayGrantRoutesLabel(grant: RelayGrant, routes: RelayRouteLabel
 		.join(", ");
 }
 
-/** Grants for a request body: each relay with its routes. An empty selection allows no route, as an empty allowed_models allows no model. */
+/** Grants for a request body: each relay by ID with its routes. An empty selection allows no route, as an empty allowed_models allows no model. */
 export function relayGrantsPayload(grants: RelayGrant[] | undefined): RelayGrant[] {
-	return (grants ?? []).map((g) => ({ relay_name: g.relay_name, routes: g.routes ?? [] }));
+	return (grants ?? []).map((g) => ({ relay_id: g.relay_id, routes: g.routes ?? [] }));
 }
 
-/** Grants as the edit form holds them. The API sends null for a grant with no routes, which the form's schema refuses. */
-export function relayGrantsFormValue(grants: { relay_name: string; routes?: string[] | null }[] | undefined): RelayGrant[] {
-	return (grants ?? []).map((g) => ({ relay_name: g.relay_name, routes: g.routes ?? [] }));
+/**
+ * Grants as the edit form holds them: the relay's ID and its routes, without the other fields a read
+ * carries. The API sends null for a grant with no routes, which the form's schema refuses.
+ */
+export function relayGrantsFormValue(grants: { relay_id: string; routes?: string[] | null }[] | undefined): RelayGrant[] {
+	return (grants ?? []).map((g) => ({ relay_id: g.relay_id, routes: g.routes ?? [] }));
 }
