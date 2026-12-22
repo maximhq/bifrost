@@ -791,6 +791,29 @@ func TestApplyRealtimeEphemeralKeyMapping_RestoresVirtualKeyAndKeyID(t *testing.
 	}
 }
 
+// A minted token sent as a direct key stays one only when a direct key minted it: a token minted on a
+// configured key runs on that key, so it must be held to what the configured keys may serve.
+func TestApplyRealtimeEphemeralKeyMapping_DirectKeyMarkerFollowsTheMint(t *testing.T) {
+	t.Parallel()
+
+	for mintedOn, wantDirect := range map[string]bool{"key_123": false, "": false, "header-provided": true} {
+		bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		key, ok := lib.DirectKeyFromHeaders(directKeyStore{}, "true", "Bearer ek_bf_token", "", "")
+		if !ok {
+			t.Fatal("the token was not read as a direct key")
+		}
+		bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
+		applyRealtimeEphemeralKeyMapping(bifrostCtx, realtimeEphemeralKeyMapping{KeyID: mintedOn, VirtualKey: "sk-bf-test"})
+		if _, direct := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct != wantDirect {
+			t.Errorf("minted on %q: direct key = %v, want %v", mintedOn, direct, wantDirect)
+		}
+	}
+}
+
+type directKeyStore struct{ lib.HandlerStore }
+
+func (directKeyStore) ShouldAllowDirectKeys() bool { return true }
+
 // malformedSimulcastOffer is a syntactically valid offer whose simulcast
 // attribute carries an empty rid segment (`send ;`). Older pion releases
 // indexed the empty segment and panicked inside SetRemoteDescription.

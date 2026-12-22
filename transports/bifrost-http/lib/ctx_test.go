@@ -869,6 +869,9 @@ func TestConvertToBifrostContext_DirectKey_BearerRealKey(t *testing.T) {
 	if key.ID != "header-provided" {
 		t.Errorf("direct key ID = %q, want %q", key.ID, "header-provided")
 	}
+	if !key.Models.IsUnrestricted() {
+		t.Errorf("direct key models = %v, want every model: a listing drops what the key does not allow", key.Models)
+	}
 }
 
 func TestConvertToBifrostContext_DirectKey_VirtualKeyNotBypassed(t *testing.T) {

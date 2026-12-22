@@ -84,7 +84,7 @@ func DirectKeyFromHeaders(store HandlerStore, directKey, authorization, xAPIKey,
 		ID:     "header-provided",
 		Name:   "header-provided",
 		Value:  schemas.SecretVar{Val: apiKey},
-		Models: []string{},
+		Models: schemas.WhiteList{"*"}, // the caller's key carries no model restriction; an empty list would list no models
 		Weight: 1.0,
 	}, true
 }
