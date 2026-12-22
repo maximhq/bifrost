@@ -31,7 +31,7 @@ async function mockAgentsAPI(page: Page, cardReady?: Promise<void>) {
 
 test.describe('Agent Gateway - AWS SigV4', () => {
   test('should sign the card fetch and requests, and keep both settings through edit and refetch', async ({ page }) => {
-    const name = 'agentcore-research'
+    const name = `agentcore-research-${Date.now()}`
     const { inspected, saved } = await mockAgentsAPI(page)
     await page.goto('/workspace/agent-gateway')
     await page.getByTestId('create-agent-btn').click()
@@ -69,8 +69,10 @@ test.describe('Agent Gateway - AWS SigV4', () => {
     await page.getByTestId(`agent-actions-${name}-btn`).click()
     await page.getByTestId(`agent-edit-${name}-menu-item`).click()
     await expect(page.getByTestId('agent-runtime-auth-aws-sigv4-fields')).toBeVisible()
+    await expect(page.getByTestId('agent-card-auth-aws-sigv4-region-input')).toHaveValue('us-east-1')
     await page.getByTestId('agent-card-fetch-button').click()
     await expect.poll(() => inspected.length).toBe(2)
+    expect(inspected[1].discovery_auth.aws_sigv4.region.value).toBe('us-east-1')
     await expect(page.getByTestId('agent-card-preview')).toBeVisible()
     await expect(page.getByTestId('agent-runtime-auth-aws-sigv4-fields')).toBeVisible()
     await page.getByTestId('agent-save-button').click()
@@ -79,6 +81,7 @@ test.describe('Agent Gateway - AWS SigV4', () => {
     expect(saved).toHaveLength(2)
     for (const agent of saved) {
       expect(agent.discovery_auth.type).toBe('aws_sigv4')
+      expect(agent.discovery_auth.aws_sigv4.region.value).toBe('us-east-1')
       expect(agent.runtime_auth.type).toBe('aws_sigv4')
       expect(agent.runtime_auth.aws_sigv4.region.value).toBe('us-east-1')
       expect(agent.runtime_auth.aws_sigv4.role_arn.ref).toBe('env.AGENTCORE_ROLE_ARN')
