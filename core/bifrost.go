@@ -9438,7 +9438,19 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 	return out
 }
 
-func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+// Resolve the wire lazily, after checking for custom tools and model support.
+func customToolEndpointCheck(ctx *schemas.BifrostContext, provider schemas.Provider, key *schemas.Key, model string, requestType schemas.RequestType) func() bool {
+	return func() bool {
+		// The Responses-to-Chat adapter carries only function tools.
+		if requestType == schemas.ResponsesRequest && ctx.Value(schemas.BifrostContextKeyChangeRequestType) == schemas.ChatCompletionRequest {
+			return false
+		}
+		capable, ok := provider.(schemas.CustomToolProvider)
+		return !ok || capable.SupportsCustomTools(ctx, *key, model, requestType)
+	}
+}
+
+func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest, requestType schemas.RequestType) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
 	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
 		// The gateway reviews this attempt instead of the provider.
 		if r.Params != nil {
@@ -9461,7 +9473,8 @@ func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.Provid
 		supported = providerUtils.ResponsesNamespaceToolsSupported(ctx, schemas.ResolveBaseProvider(ctx, provider.GetProviderKey()), r.Model)
 	}
 	var bifrostErr *schemas.BifrostError
-	if !supported || providerUtils.ResponsesAdditionalToolsNeedHoist(ctx, provider.GetProviderKey(), r) {
+	allowsNative := customToolEndpointCheck(ctx, provider, &key, r.Model, requestType)
+	if !supported || providerUtils.ResponsesAdditionalToolsNeedHoist(ctx, provider.GetProviderKey(), r, allowsNative) {
 		if r, bifrostErr = hoistResponsesAdditionalTools(r); bifrostErr != nil {
 			return nil, bifrostErr
 		}
@@ -9478,7 +9491,7 @@ func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.Provid
 		return nil, bifrostErr
 	}
 	// Before flattening, so namespace members keep the caller's namespace.
-	r = providerUtils.RewriteResponsesCustomTools(ctx, provider.GetProviderKey(), r)
+	r = providerUtils.RewriteResponsesCustomTools(ctx, provider.GetProviderKey(), r, allowsNative)
 	// When supported, namespaces pass through and the request carries no alias map.
 	if !supported {
 		if r, bifrostErr = providerUtils.FlattenResponsesNamespaceTools(ctx, r); bifrostErr != nil {
@@ -9630,8 +9643,15 @@ func applyKeyServiceTierResponses(ctx *schemas.BifrostContext, key *schemas.Key,
 }
 
 // prepareChatRequest is the Chat Completions parallel of prepareResponsesRequest.
-func prepareChatRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
-	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, providerUtils.RewriteChatCustomTools(ctx, provider, r)))
+func prepareChatRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, p schemas.Provider, key *schemas.Key, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+	if r == nil {
+		return nil
+	}
+	provider := p.GetProviderKey()
+	allowsNative := customToolEndpointCheck(ctx, p, key, r.Model, schemas.ChatCompletionRequest)
+	r = providerUtils.RewriteChatCustomTools(ctx, provider, r, allowsNative)
+	r = promptCacheChatRequest(ctx, config, provider, r)
+	return normalizeChatToolSchemas(ctx, provider, r)
 }
 
 // promptCacheChatRequest is the Chat Completions parallel of
@@ -9726,7 +9746,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
-			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
+			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest, schemas.ResponsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
 			}
@@ -9743,7 +9763,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 			return chatResponse, nil
 		}
 	}
-	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
+	preparedRequest := prepareChatRequest(ctx, config, provider, &key, chatRequest)
 	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, preparedRequest)
 	if bifrostError != nil {
 		return nil, bifrostError
@@ -9758,7 +9778,7 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 	responsesRequest = applyKeyServiceTierResponses(ctx, &key, responsesRequest)
 	// Prepared BEFORE the chat-fallback branch: ToChatRequest keeps only function
 	// tools, so a namespace that reached it unflattened would be dropped silently.
-	preparedRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
+	preparedRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest, schemas.ResponsesRequest)
 	if bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -9796,7 +9816,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
-			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
+			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest, schemas.ResponsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
 			}
@@ -9804,7 +9824,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 			return provider.ResponsesStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest), responsesRequest), postHookSpanFinalizer, key, responsesRequest)
 		}
 	}
-	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
+	preparedRequest := prepareChatRequest(ctx, config, provider, &key, chatRequest)
 	return provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
 }
 
@@ -9814,7 +9834,7 @@ func (bifrost *Bifrost) dispatchResponsesStream(ctx *schemas.BifrostContext, pro
 	responsesRequest = applyKeyServiceTierResponses(ctx, &key, responsesRequest)
 	// Prepared BEFORE the chat-fallback branch: ToChatRequest keeps only function
 	// tools, so a namespace that reached it unflattened would be dropped silently.
-	preparedRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
+	preparedRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest, schemas.ResponsesRequest)
 	if bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -9900,7 +9920,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		if changeType, ok := req.Context.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
 			chatRequest := req.BifrostRequest.TextCompletionRequest.ToBifrostChatRequest()
 			if chatRequest != nil {
-				chatRequest = prepareChatRequest(req.Context, config, provider.GetProviderKey(), chatRequest)
+				chatRequest = prepareChatRequest(req.Context, config, provider, &key, chatRequest)
 				chatCompletionResponse, bifrostError := provider.ChatCompletion(req.Context, key, chatRequest)
 				if bifrostError != nil {
 					return nil, bifrostError
@@ -9931,7 +9951,7 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.ResponsesResponse = responsesResponse
 	case schemas.CountTokensRequest:
-		countTokensRequest, bifrostError := prepareResponsesRequest(req.Context, nil, provider, key, req.BifrostRequest.CountTokensRequest)
+		countTokensRequest, bifrostError := prepareResponsesRequest(req.Context, nil, provider, key, req.BifrostRequest.CountTokensRequest, schemas.CountTokensRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
 		}
@@ -10340,7 +10360,7 @@ func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, c
 		if changeType, ok := req.Context.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
 			chatRequest := req.BifrostRequest.TextCompletionRequest.ToBifrostChatRequest()
 			if chatRequest != nil {
-				return provider.ChatCompletionStream(req.Context, wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ChatCompletionRequest), postHookSpanFinalizer, key, prepareChatRequest(req.Context, config, provider.GetProviderKey(), chatRequest))
+				return provider.ChatCompletionStream(req.Context, wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ChatCompletionRequest), postHookSpanFinalizer, key, prepareChatRequest(req.Context, config, provider, &key, chatRequest))
 			}
 		}
 		return provider.TextCompletionStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.TextCompletionRequest)

@@ -236,6 +236,26 @@ func (provider *BedrockProvider) resolveSurface(ctx *schemas.BifrostContext, key
 	return surface
 }
 
+// SupportsCustomTools mirrors dispatch. Converse requires a toolSpec even for
+// models that support freeform inputs on the OpenAI-compatible endpoints.
+// CountTokens uses Converse for OpenAI models.
+func (*BedrockProvider) SupportsCustomTools(ctx *schemas.BifrostContext, key schemas.Key, model string, requestType schemas.RequestType) bool {
+	var api schemas.BedrockAPI
+	switch requestType {
+	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
+		api = schemas.BedrockAPIChatCompletions
+	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest:
+		api = schemas.BedrockAPIResponses
+	default:
+		return false
+	}
+	surface := resolveBedrockSurface(ctx, key, model)
+	if surface.isMantle() {
+		return !schemas.IsAnthropicModelFamily(ctx, model)
+	}
+	return runtimeServesOpenAIAPI(ctx, key, surface, model, api)
+}
+
 // SupportsResponsesNamespaceTools implements schemas.ResponsesNamespaceToolProvider.
 // Only the Mantle OpenAI-compatible endpoint understands the Responses `namespace`
 // tool type. Converse does not, and neither does the native Anthropic Messages
