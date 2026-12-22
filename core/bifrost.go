@@ -6720,7 +6720,10 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	provider, model, _ = preReq.GetRequestFields()
 
 	msg := bifrost.getChannelMessage(*preReq)
-	msg.Context = ctx
+	// One delivery scope per enqueued attempt, made before the worker can see the message, so the
+	// worker's forwarded-header selection is this delivery's alone even when the caller shares
+	// ctx across concurrent requests. Returns ctx itself when no client headers were captured.
+	msg.Context = ctx.ForDelivery()
 	bifrost.endCoreSpan(preEnqueueSpan)
 
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
@@ -7115,7 +7118,10 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	provider, model, _ = preReq.GetRequestFields()
 
 	msg := bifrost.getChannelMessage(*preReq)
-	msg.Context = ctx
+	// One delivery scope per enqueued attempt, made before the worker can see the message, so the
+	// worker's forwarded-header selection is this delivery's alone even when the caller shares
+	// ctx across concurrent requests. Returns ctx itself when no client headers were captured.
+	msg.Context = ctx.ForDelivery()
 	msg.firstTokenTimeout = firstTokenTimeout
 	bifrost.endCoreSpan(preEnqueueSpan)
 
@@ -7809,29 +7815,11 @@ func executeRequestWithRetries[T any](
 		span.SetRetries(attempts)
 
 		// Surface caller-supplied extra headers (from x-bf-eh-* and direct-allowlist
-		// header forwarding) as span attributes so observability backends see the
-		// same set Bifrost forwards to the upstream provider. Credential-bearing values
-		// are redacted and the virtual key is dropped; see extraHeaderSpanAttribute.
-		exportHeaderAttributes := func(headers map[string][]string) {
-			for name, values := range headers {
-				if value, export := extraHeaderSpanAttribute(name, values); export {
-					// Write via the already-resolved span (C1), not tracer.SetAttribute,
-					// which re-resolves the span per call.
-					span.SetAttribute(schemas.AttrExtraHeaderPrefix+name, value)
-				}
-			}
-		}
-		if extraHeaders, ok := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
-			exportHeaderAttributes(extraHeaders)
-		}
-		// The Anthropic OAuth passthrough set no longer reaches ExtraHeaders (only the
-		// Anthropic provider forwards it), but the caller metadata it carries — x-app,
-		// x-claude-code-session-id, x-stainless-* — is what attribution keys on, and it was
-		// traced before the split. Merge it back in so observability is unchanged. Tracing
-		// only: this does not put those headers back on any provider request.
-		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughHeaders).(map[string][]string); ok {
-			exportHeaderAttributes(passthrough)
-		}
+		// header forwarding), provider-forwarded client headers and the Anthropic OAuth
+		// passthrough set as span attributes, so observability backends see the same set
+		// Bifrost forwards upstream. Write via the already-resolved span, not
+		// tracer.SetAttribute, which re-resolves the span per call.
+		ExportRequestHeaderSpanAttributes(ctx, span.SetAttribute)
 
 		// Make the LLM call the active span before attribute-population so that phase
 		// nests inside it rather than the preceding span (no valueCtx alloc; StartSpanID
@@ -8543,6 +8531,19 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			req.Context.SetValue(schemas.BifrostContextKeyWaitForUsage, true)
 		} else {
 			req.Context.ClearValue(schemas.BifrostContextKeyWaitForUsage)
+		}
+
+		// Provider-level header forwarding: select once per delivery from the captured client
+		// headers with this provider generation's list, on the delivery scope the caller made at
+		// enqueue, so every retry, key rotation and injected-tool turn of the delivery reads the
+		// same set, a fallback provider never inherits this one's, and a concurrent delivery on
+		// the same request context never sees it. Raw passthrough keeps its own header policy and
+		// selects nothing. With no captured headers req.Context is the request context and this
+		// returns after one field check.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			req.Context.SelectForwardedHeaders(nil)
+		} else {
+			req.Context.SelectForwardedHeaders(config.ForwardHeaderMatcher())
 		}
 
 		bifrost.endCoreSpan(workerSetupSpan)

@@ -536,6 +536,92 @@ func restoreProviderResponseHeaders(ctx *schemas.BifrostContext, headers map[str
 // outright, since even its presence says nothing useful about the request.
 const virtualKeyHeader = "x-bf-vk"
 
+// ExportRequestHeaderSpanAttributes writes one span attribute per header name the provider
+// request carries from the caller: the context extra headers, the provider-forwarded client
+// headers and the Anthropic OAuth passthrough set (tracing only; that set is never put back on a
+// request here). Names compare case-insensitively, as on the wire, so a name held by more than
+// one set is exported once, from the set that wins on the wire: passthrough over extra headers
+// over forwarded. A name one set holds under several spellings is exported once too, from the
+// spelling first in byte order, so the attribute does not depend on map order. Span export only:
+// what goes on the wire is untouched. Credential values are redacted and the virtual key is
+// dropped (see extraHeaderSpanAttribute). O(H^2) in the worst case for H names, through a direct
+// lookup before any case-folding scan; no allocation beyond the attribute keys. Core's llm.call
+// span calls it, and so does any transport that builds its own llm.call span for a request it
+// sends itself (the native Responses WebSocket turn).
+func ExportRequestHeaderSpanAttributes(ctx *schemas.BifrostContext, setAttribute func(string, any)) {
+	extraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	passthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughHeaders).(map[string][]string)
+	export := func(name string, values []string) {
+		if value, ok := extraHeaderSpanAttribute(name, values); ok {
+			setAttribute(schemas.AttrExtraHeaderPrefix+name, value)
+		}
+	}
+	if forwarded := ctx.ForwardedHeaders(); forwarded != nil {
+		for _, name := range forwarded.Names() {
+			if !headerNamedFold(extraHeaders, name) && !headerNamedFold(passthrough, name) {
+				export(name, forwarded.Values(name))
+			}
+		}
+	}
+	extraFolds, passthroughFolds := mayHoldSpellings(extraHeaders), mayHoldSpellings(passthrough)
+	for name, values := range extraHeaders {
+		if !headerNamedFold(passthrough, name) && (!extraFolds || !spellingShadowed(extraHeaders, name)) {
+			export(name, values)
+		}
+	}
+	for name, values := range passthrough {
+		if !passthroughFolds || !spellingShadowed(passthrough, name) {
+			export(name, values)
+		}
+	}
+}
+
+// mayHoldSpellings reports whether two keys of headers can fold to the same name: only when at
+// least two keys exist and one holds an uppercase or non-ASCII byte (distinct all-lowercase ASCII
+// keys never fold together). One pass over the keys; no allocation.
+func mayHoldSpellings(headers map[string][]string) bool {
+	if len(headers) < 2 {
+		return false
+	}
+	for k := range headers {
+		for i := 0; i < len(k); i++ {
+			if c := k[i]; (c >= 'A' && c <= 'Z') || c >= 0x80 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// spellingShadowed reports whether headers also holds name under another spelling that sorts
+// first in byte order, so a name held under several spellings is exported from one of them.
+// O(H) comparisons; no allocation. Called only when mayHoldSpellings is true.
+func spellingShadowed(headers map[string][]string, name string) bool {
+	for k := range headers {
+		if k < name && strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// headerNamedFold reports whether headers holds name under any letter case. A direct lookup
+// first, then O(H) EqualFold comparisons; no allocation.
+func headerNamedFold(headers map[string][]string, name string) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	if _, ok := headers[name]; ok {
+		return true
+	}
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // extraHeaderSpanAttribute returns the span-attribute value for a caller-supplied header and
 // whether it should be exported at all. The virtual key is dropped outright; other
 // credential-bearing headers keep their key (presence is useful) with the value redacted.
@@ -565,6 +651,9 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	// allocates the map, so it has to come first. The egress type assertion treats
 	// the nil it parks here as no witness at all.
 	ctx.SetValue(schemas.BifrostContextKeyAnthropicNativeRequestSurface, nil)
+	// The caller's client headers are never forwarded on its behalf: an explicit empty
+	// forward state ends the walk to the caller's candidates and selection.
+	ctx.ShadowForwardState()
 	// Key routing.
 	ctx.ClearValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
 	ctx.ClearValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID)

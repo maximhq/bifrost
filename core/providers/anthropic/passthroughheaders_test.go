@@ -238,6 +238,33 @@ func TestAddMissingBetaHeaders_StillInjectsWhenCallerSentNone(t *testing.T) {
 	}
 }
 
+// TestAddMissingBetaHeaders_IgnoresUnselectedForwardCandidate pins the auto-injection guard
+// against provider-level forwarding: a client anthropic-beta that was captured but that this
+// provider's forward_headers list does not select is neither sent nor treated as the caller's
+// version, so Bifrost's own token is still injected alone.
+func TestAddMissingBetaHeaders_IgnoresUnselectedForwardCandidate(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	candidates := schemas.NewForwardCandidates(1)
+	candidates.Add("anthropic-beta", "mcp-client-2025-04-04")
+	ctx.SetForwardCandidates(candidates)
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.Anthropic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = ctx.ForDelivery()
+	ctx.SelectForwardedHeaders(matcher)
+
+	req := &AnthropicMessageRequest{MCPServers: []AnthropicMCPServerV2{{}}}
+	if err := AddMissingBetaHeadersToContext(ctx, req, ""); err != nil {
+		t.Fatalf("AddMissingBetaHeadersToContext: %v", err)
+	}
+
+	merged := MergeBetaHeaders(ctx, nil)
+	if len(merged) != 1 || merged[0] != AnthropicMCPClientBetaHeader {
+		t.Fatalf("expected only the auto-injected %q, got %v", AnthropicMCPClientBetaHeader, merged)
+	}
+}
+
 // TestSetPassthroughHeaders_ContentTypeSurvivesEitherOrdering reproduces the two call
 // orderings that exist in this file. completeRequest sets the content type AFTER
 // SetPassthroughHeaders; both streaming handlers set it BEFORE. Rather than depend on call

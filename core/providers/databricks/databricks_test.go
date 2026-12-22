@@ -1297,7 +1297,9 @@ func TestDatabricksGeminiSingleSystemPrompt(t *testing.T) {
 
 // TestDatabricksGatewayRequestTags covers forwarding Bifrost governance labels to Databricks
 // for usage attribution. The header is opt-in, carries display names only, and must not
-// displace a header the caller supplied.
+// displace a header the caller supplied, either as an extra header or as a client header the
+// provider's forward_headers list selected. A client tag header the list does not select is
+// never sent and leaves the governance labels in place.
 func TestDatabricksGatewayRequestTags(t *testing.T) {
 	t.Parallel()
 
@@ -1305,6 +1307,8 @@ func TestDatabricksGatewayRequestTags(t *testing.T) {
 		name      string
 		forward   bool
 		preset    string
+		client    string   // client Databricks-Ai-Gateway-Request-Tags captured for forwarding
+		list      []string // the provider's forward_headers list
 		wantTags  map[string]string
 		wantEmpty bool
 	}{
@@ -1318,6 +1322,19 @@ func TestDatabricksGatewayRequestTags(t *testing.T) {
 			name:    "a caller supplied header wins",
 			forward: true,
 			preset:  `{"project":"caller"}`,
+		},
+		{
+			name:    "a forwarded client header wins",
+			forward: true,
+			client:  `{"project":"client"}`,
+			list:    []string{"databricks-ai-gateway-*"},
+		},
+		{
+			name:     "a client header the list does not select leaves the governance labels",
+			forward:  true,
+			client:   `{"project":"client"}`,
+			list:     []string{"x-team-id"},
+			wantTags: map[string]string{"virtual_key": "vk-prod", "team": "platform", "customer": "acme"},
 		},
 	}
 
@@ -1355,6 +1372,17 @@ func TestDatabricksGatewayRequestTags(t *testing.T) {
 					"Databricks-Ai-Gateway-Request-Tags": {tt.preset},
 				})
 			}
+			if tt.client != "" {
+				candidates := schemas.NewForwardCandidates(1)
+				candidates.Add("databricks-ai-gateway-request-tags", tt.client)
+				ctx.SetForwardCandidates(candidates)
+				matcher, err := schemas.NewForwardHeaderMatcher(tt.list, schemas.Databricks)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = ctx.ForDelivery()
+				ctx.SelectForwardedHeaders(matcher)
+			}
 
 			if _, bErr := provider.ChatCompletion(ctx, key, &schemas.BifrostChatRequest{
 				Provider: schemas.Databricks,
@@ -1376,6 +1404,12 @@ func TestDatabricksGatewayRequestTags(t *testing.T) {
 			if tt.preset != "" {
 				if gotTags != tt.preset {
 					t.Errorf("request tags: got %q, want the caller supplied %q", gotTags, tt.preset)
+				}
+				return
+			}
+			if tt.client != "" && tt.wantTags == nil {
+				if gotTags != tt.client {
+					t.Errorf("request tags: got %q, want the forwarded client value %q", gotTags, tt.client)
 				}
 				return
 			}
