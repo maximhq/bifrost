@@ -952,9 +952,13 @@ func (t *Tracer) GetDeferredSpanHandle(traceID string) schemas.SpanHandle {
 }
 
 // ClearDeferredSpan removes the deferred span handle for a trace ID.
-// Should be called after the deferred span has been completed.
+// Should be called after the deferred span has been completed. The stream is over by then,
+// so the chunks it accumulated are released too, unless a plugin still holds a reference.
 func (t *Tracer) ClearDeferredSpan(traceID string) {
 	t.store.ClearDeferredSpan(traceID)
+	if traceID != "" && t.accumulator != nil {
+		t.accumulator.ReleaseUnreferencedChunks(traceID)
+	}
 }
 
 // GetDeferredSpanID returns the span ID for the deferred span.

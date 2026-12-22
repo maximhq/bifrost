@@ -858,15 +858,9 @@ func (p *OtelPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifros
 	return nil
 }
 
-// PreLLMHook clears the chunks a failed attempt of the same trace left in the stream
-// accumulator: a fallback's chunk indexes start over, so its chunks would otherwise be
-// dropped as duplicates. Spans themselves arrive through Inject.
-func (p *OtelPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
-	if ctx != nil && req != nil && isTextOutputStream(req.RequestType) && p.exportsContent() {
-		if tracer, traceID, err := bifrost.GetTracerFromContext(ctx); err == nil {
-			tracer.ResetStreamAccumulator(traceID)
-		}
-	}
+// PreLLMHook is a no-op - tracing is handled via the Inject method.
+// The OTEL plugin receives completed traces from TracingMiddleware.
+func (p *OtelPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	return req, nil, nil
 }
 
@@ -886,7 +880,7 @@ func (p *OtelPlugin) exportsContent() bool {
 func isTextOutputStream(requestType schemas.RequestType) bool {
 	switch requestType {
 	case schemas.ChatCompletionStreamRequest, schemas.TextCompletionStreamRequest,
-		schemas.ResponsesStreamRequest, schemas.ResponsesRetrieveStreamRequest, schemas.WebSocketResponsesRequest:
+		schemas.ResponsesStreamRequest, schemas.ResponsesRetrieveStreamRequest:
 		return true
 	}
 	return false
@@ -894,9 +888,10 @@ func isTextOutputStream(requestType schemas.RequestType) bool {
 
 // accumulateStreamOutput feeds a stream chunk to the tracer's accumulator, which puts the
 // whole reply on the LLM span when the stream ends. The accumulator is shared and keeps
-// each chunk once, so other plugins may feed it too. It is not cleaned up here: plugins
-// whose hooks run after this one still read it, and the transport reaps it when the
-// stream ends.
+// each chunk once, so other plugins may feed it too. It is not cleaned up here, since
+// plugins whose hooks run after this one still read it: the tracer releases it once the
+// span is complete. A stream without an open LLM span, such as a cache hit, has nothing
+// to put the reply on and nothing to release it, so it is not accumulated.
 func (p *OtelPlugin) accumulateStreamOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
 	if ctx == nil || (resp == nil && bifrostErr == nil) || !p.exportsContent() {
 		return
@@ -906,7 +901,7 @@ func (p *OtelPlugin) accumulateStreamOutput(ctx *schemas.BifrostContext, resp *s
 		return
 	}
 	tracer, traceID, err := bifrost.GetTracerFromContext(ctx)
-	if err != nil {
+	if err != nil || tracer.GetDeferredSpanID(traceID) == "" {
 		return
 	}
 	isFinalChunk := bifrost.IsFinalChunk(ctx) || (resp == nil && bifrostErr != nil)

@@ -1,3 +1,4 @@
+- [fix]: release a stream's accumulated chunks when its span completes and no plugin references them [@ofeks-truss](https://github.com/ofeks-truss)
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
 - feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project

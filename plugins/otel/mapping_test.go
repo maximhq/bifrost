@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 
@@ -1038,6 +1040,78 @@ func TestStreamedOutputAfterFallback(t *testing.T) {
 	}
 }
 
+// sdkAccount serves one OpenAI key pointed at a local upstream.
+type sdkAccount struct {
+	schemas.Account
+	baseURL string
+}
+
+func (a sdkAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.OpenAI}, nil
+}
+
+func (a sdkAccount) GetKeysForProvider(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{ID: "key", Name: "key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}}, nil
+}
+
+func (a sdkAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{
+		NetworkConfig:            schemas.NetworkConfig{BaseURL: a.baseURL, AllowPrivateNetwork: true, DefaultRequestTimeoutInSeconds: 5},
+		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+	}, nil
+}
+
+// A Go SDK stream has no HTTP transport to reap its accumulator, so completing the
+// stream's span must release it.
+func TestStreamedOutputReleasedWithoutTransport(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, text := range []string{"hello ", "sdk ", "world"} {
+			fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", text)
+		}
+		fmt.Fprint(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+
+	tracer, traceID := newStreamTracer(t)
+	p := &OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: sdkAccount{baseURL: upstream.URL}, LLMPlugins: []schemas.LLMPlugin{p}, Tracer: tracer, Logger: bifrost.NewNoOpLogger(),
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI, Model: "gpt-4o",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	})
+	if bifrostErr != nil {
+		t.Fatalf("stream: %s", bifrostErr.GetErrorString())
+	}
+	for range stream {
+	}
+
+	if left := tracer.GetAccumulatedResponse(traceID); left != nil {
+		t.Errorf("the accumulator outlived its stream: %+v", left)
+	}
+	trace := tracer.EndTrace(traceID)
+	if trace == nil {
+		t.Fatal("no trace")
+	}
+	t.Cleanup(func() { tracer.ReleaseTrace(trace) })
+	for _, span := range trace.Spans {
+		if span.Kind == schemas.SpanKindLLMCall && strings.Contains(spanOutput(span), "hello sdk world") {
+			return
+		}
+	}
+	t.Error("no LLM span carries the streamed reply")
+}
+
 // accumulatingPlugin reads the shared accumulator and releases it on the final chunk,
 // as the logging plugin does.
 type accumulatingPlugin struct {
@@ -1079,9 +1153,10 @@ func TestStreamedOutputSharedWithAnotherPlugin(t *testing.T) {
 	}
 }
 
-// Nothing is accumulated for a profile that exports no content, or for a stream whose
-// span carries no output text.
+// Nothing is accumulated for a profile that exports no content, for a stream whose span
+// carries no output text, or for one answered without an LLM span (a cache hit).
 func TestStreamedOutputNotAccumulatedWhenUnused(t *testing.T) {
+	content := &otelTarget{client: stubOtelClient{}}
 	speech := &schemas.BifrostResponse{SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{Audio: []byte("audio")}}
 	speech.PopulateExtraFields(schemas.SpeechStreamRequest, schemas.OpenAI, "tts-1", "tts-1")
 	for _, tc := range []struct {
@@ -1089,13 +1164,15 @@ func TestStreamedOutputNotAccumulatedWhenUnused(t *testing.T) {
 		target      *otelTarget
 		requestType schemas.RequestType
 		chunk       *schemas.BifrostResponse
+		spanID      string
 	}{
-		{"content disabled", &otelTarget{client: stubOtelClient{}, disableContentLogging: true}, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0]},
-		{"metrics only", &otelTarget{}, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0]},
-		{"speech", &otelTarget{client: stubOtelClient{}}, schemas.SpeechStreamRequest, speech},
+		{"content disabled", &otelTarget{client: stubOtelClient{}, disableContentLogging: true}, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0], "span-1"},
+		{"metrics only", &otelTarget{}, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0], "span-1"},
+		{"speech", content, schemas.SpeechStreamRequest, speech, "span-1"},
+		{"no llm span", content, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0], ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tracer := &accumulationCountingTracer{}
+			tracer := &accumulationCountingTracer{spanID: tc.spanID}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			t.Cleanup(ctx.Cancel)
 			ctx.SetValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
@@ -1112,15 +1189,16 @@ func TestStreamedOutputNotAccumulatedWhenUnused(t *testing.T) {
 
 type accumulationCountingTracer struct {
 	schemas.NoOpTracer
-	calls int
+	spanID string
+	calls  int
 }
+
+func (c *accumulationCountingTracer) GetDeferredSpanID(string) string { return c.spanID }
 
 func (c *accumulationCountingTracer) ProcessStreamingChunk(*schemas.BifrostContext, string, bool, *schemas.BifrostResponse, *schemas.BifrostError) *schemas.StreamAccumulatorResult {
 	c.calls++
 	return nil
 }
-
-func (c *accumulationCountingTracer) ResetStreamAccumulator(string) { c.calls++ }
 
 // BenchmarkPostLLMHookStream is the plugin's cost for a 200-chunk chat stream.
 func BenchmarkPostLLMHookStream(b *testing.B) {
@@ -1145,6 +1223,8 @@ func BenchmarkPostLLMHookStream(b *testing.B) {
 			defer ctx.Cancel()
 			ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
 			ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+			_, handle := tracer.StartSpanID(ctx, "llm", schemas.SpanKindLLMCall)
+			tracer.StoreDeferredSpan(traceID, handle)
 			b.ReportAllocs()
 			for b.Loop() {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
