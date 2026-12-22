@@ -1124,6 +1124,7 @@ export const networkConfigSchema = z
 	.object({
 		base_url: z.union([z.string().url(msg("validation.validUrl")), z.string().length(0)]).optional(),
 		extra_headers: z.record(z.string(), z.string()).optional(),
+		forward_headers: z.array(z.string()).optional(),
 		default_request_timeout_in_seconds: z
 			.number()
 			.min(1, msg("validation.timeoutMustBeGreaterThan0Seconds"))
@@ -1164,6 +1165,70 @@ export const networkConfigSchema = z
 		error: () => i18n.t("validation.retryBackoffInitialMustBeRetryBackoffMax"),
 		path: ["retry_backoff_initial"],
 	});
+
+// Header names a provider forward list can never name, mirroring the gateway's refused set
+// (forwardRefusedHeaders in core/schemas/headers.go), entry for entry.
+const forwardRefusedHeaders = new Set([
+	"authorization",
+	"api-key",
+	"ocp-apim-subscription-key",
+	"x-api-key",
+	"x-goog-api-key",
+	"xi-api-key",
+	"cookie",
+	"host",
+	"content-length",
+	"content-type",
+	"content-encoding",
+	"accept-encoding",
+	"accept",
+	"expect",
+	"range",
+	"proxy-authorization",
+	"proxy-authenticate",
+	"proxy-connection",
+	"connection",
+	"keep-alive",
+	"te",
+	"trailer",
+	"transfer-encoding",
+	"upgrade",
+	"origin",
+	"a2a-notification-token",
+	"x-amz-security-token",
+]);
+// Name prefixes the gateway refuses whole, for exact names and prefix entries alike
+// (forwardRefusedPrefixes in core/schemas/headers.go).
+const forwardRefusedPrefixes = ["x-bf-", "x-bifrost-", "sec-websocket-"];
+const headerTokenPattern = /^[!#$%&'*+.^_`|~0-9a-z-]+$/; // RFC 9110 tchar, lowercased
+
+/**
+ * Splits the comma-separated forward_headers input into trimmed, non-empty names with ASCII letters
+ * lowercased. Only A-Z is folded, as the gateway folds after checking the raw bytes: toLowerCase
+ * would turn the Kelvin sign (U+212A) into "k" and let a name the gateway refuses pass the form.
+ */
+export function parseForwardHeaders(text: string | undefined): string[] {
+	return (text ?? "")
+		.split(",")
+		.map((name) => name.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase()))
+		.filter((name) => name !== "");
+}
+
+/** Returns the first forward_headers entry the gateway refuses, or undefined when all are valid. */
+export function invalidForwardHeader(names: string[]): string | undefined {
+	return names.find((pattern) => {
+		const isPrefix = pattern.endsWith("*");
+		const name = isPrefix ? pattern.slice(0, -1) : pattern;
+		// A prefix such as auth* is allowed: capture still refuses each credential name it covers.
+		return (
+			name === "" ||
+			!headerTokenPattern.test(name) ||
+			name.includes("*") ||
+			(!isPrefix && forwardRefusedHeaders.has(name)) ||
+			forwardRefusedPrefixes.some((prefix) => name.startsWith(prefix))
+		);
+	});
+}
 
 // Network form schema - more lenient for form inputs
 export const networkFormConfigSchema = z
@@ -1224,6 +1289,15 @@ export const networkFormConfigSchema = z
 			.max(3600, msg("validation.http2PingIntervalMustBeAtMost3600Seconds"))
 			.optional(),
 		allow_private_network: z.boolean().optional(),
+		forward_headers: z
+			.string()
+			.optional()
+			.superRefine((text, ctx) => {
+				const invalid = invalidForwardHeader(parseForwardHeaders(text));
+				if (invalid !== undefined) {
+					ctx.addIssue({ code: "custom", message: i18n.t("validation.forwardHeadersInvalid", { name: invalid }) });
+				}
+			}),
 	})
 	.refine((d) => d.retry_backoff_initial <= d.retry_backoff_max, {
 		error: () => i18n.t("validation.initialBackoffMustBeLessThanOrEqualToMax"),

@@ -19,8 +19,17 @@ const resetPeriodLabels: Record<string, string> = {
  * the shared singleton provider row's config, which is why those specs stay serial.
  */
 export class ProviderSettingsPage extends BasePage {
+  readonly forwardHeadersInput: Locator
+  readonly forwardHeadersError: Locator
+  readonly forwardHeadersPoolingNote: Locator
+  readonly networkTimeoutInput: Locator
+
   constructor(page: Page) {
     super(page)
+    this.forwardHeadersInput = page.getByTestId('network-config-forward-headers-input')
+    this.forwardHeadersError = page.getByTestId('network-config-forward-headers-error')
+    this.forwardHeadersPoolingNote = page.getByTestId('network-config-forward-headers-pooling-note')
+    this.networkTimeoutInput = page.getByTestId('network-config-timeout-input')
   }
 
   // ============================================
@@ -406,6 +415,35 @@ export class ProviderSettingsPage extends BasePage {
     if (await this.getPassthroughSaveBtn().isEnabled()) {
       await this.savePassthrough(provider)
     }
+  }
+
+  /**
+   * Get the forward_headers input on the Network tab
+   */
+  getForwardHeadersInput(): Locator {
+    return this.forwardHeadersInput
+  }
+
+  /**
+   * Get the inline validation message of the forward_headers input
+   */
+  getForwardHeadersError(): Locator {
+    return this.forwardHeadersError
+  }
+
+  /**
+   * Save the Network tab, assert the PUT succeeded, and return the body it sent
+   */
+  async saveNetworkConfigCapturingBody(provider: string): Promise<{ network_config?: { forward_headers?: string[]; default_request_timeout_in_seconds?: number } }> {
+    const saved = this.page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith(`/api/providers/${provider}`) && response.request().method() === 'PUT',
+    )
+    await this.getConfigSaveBtn('network').click()
+    const response = await saved
+    expect(response.status(), await response.text()).toBe(200)
+    await this.waitForSuccessToast()
+    return response.request().postDataJSON()
   }
 
   /**

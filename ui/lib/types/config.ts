@@ -508,6 +508,7 @@ export interface NetworkConfig {
 	http2_ping_interval_in_seconds?: number;
 	beta_header_overrides?: Record<string, boolean>;
 	allow_private_network?: boolean;
+	forward_headers?: string[]; // Client request headers this provider forwards upstream (exact names or prefixes ending in *)
 }
 
 // ConcurrencyAndBufferSize matching Go's schemas.ConcurrencyAndBufferSize

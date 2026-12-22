@@ -372,6 +372,7 @@
 		"removeAria": "{{label}} 제거"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "\"{{name}}\"은(는) 전달할 수 없습니다. 헤더 이름 또는 *로 끝나는 접두사를 사용하고, 자격 증명, 연결 또는 x-bf- 헤더는 사용하지 마세요.",
 		"modeIsRequired": "모드는 필수입니다",
 		"valueMustBeAPositiveWholeNumber": "양의 정수여야 합니다",
 		"mustBeAJsonObject": "JSON 객체여야 합니다",

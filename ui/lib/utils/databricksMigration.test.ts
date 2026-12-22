@@ -148,6 +148,14 @@ describe("buildDatabricksMigrationPlan", () => {
 		expect(planNeedsInput(plan)).toBe(false);
 	});
 
+	it("carries the forward header list into provider settings", () => {
+		const source = custom("my-dbx", {
+			network_config: { ...custom("x").network_config!, forward_headers: ["x-team-id", "x-tenant-*"] },
+		});
+		expect(buildDatabricksMigrationPlan(source, []).providerSettings.network_config.forward_headers).toEqual(["x-team-id", "x-tenant-*"]);
+		expect(buildDatabricksMigrationPlan(custom("x"), []).providerSettings.network_config.forward_headers).toBeUndefined();
+	});
+
 	it("strips the Authorization header and base url from provider settings", () => {
 		const source = custom("my-dbx", {
 			network_config: {

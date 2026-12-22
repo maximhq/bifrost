@@ -372,6 +372,7 @@
 		"removeAria": "移除 {{label}}"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "无法转发“{{name}}”。请使用请求头名称或以 * 结尾的前缀，且不能是凭据、连接或 x-bf- 请求头。",
 		"modeIsRequired": "模式为必填项",
 		"valueMustBeAPositiveWholeNumber": "必须是正整数",
 		"mustBeAJsonObject": "必须是 JSON 对象",

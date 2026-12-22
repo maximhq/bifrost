@@ -372,6 +372,7 @@
 		"removeAria": "Retirer {{label}}"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "« {{name}} » ne peut pas être transmis. Utilisez un nom d'en-tête ou un préfixe se terminant par *, et pas un en-tête d'identification, de connexion ou x-bf-.",
 		"modeIsRequired": "Le mode est obligatoire",
 		"valueMustBeAPositiveWholeNumber": "Doit être un nombre entier positif",
 		"mustBeAJsonObject": "Doit être un objet JSON",

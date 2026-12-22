@@ -142,6 +142,7 @@
 	},
 	"failedToLoadMoreEntities": "無法載入更多 {{entity}}",
 	"validation": {
+		"forwardHeadersInvalid": "無法轉發「{{name}}」。請使用標頭名稱或以 * 結尾的前綴，且不能是憑證、連線或 x-bf- 標頭。",
 		"modeIsRequired": "模式為必填",
 		"valueMustBeAPositiveWholeNumber": "必須是正整數",
 		"mustBeAJsonObject": "必須是 JSON 物件",

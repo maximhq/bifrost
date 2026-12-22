@@ -39,10 +39,11 @@ const ProxyConfigSchema = z
 		}
 	});
 
-const NetworkConfigSchema = z
+export const NetworkConfigSchema = z
 	.object({
 		base_url: z.string().optional(),
 		extra_headers: z.record(z.string(), z.string()).optional(),
+		forward_headers: z.array(z.string()).optional(),
 		default_request_timeout_in_seconds: z.number().min(1, msg("validation.timeoutMustBeGreaterThan0Seconds")),
 		max_retries: z.number().min(0, msg("validation.maxRetriesCannotBeNegative")),
 		retry_backoff_initial: z.number(),

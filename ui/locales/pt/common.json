@@ -372,6 +372,7 @@
 		"removeAria": "Remover {{label}}"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "\"{{name}}\" não pode ser encaminhado. Use um nome de cabeçalho ou um prefixo terminado em *, e não um cabeçalho de credenciais, de conexão ou x-bf-.",
 		"modeIsRequired": "O modo é obrigatório",
 		"valueMustBeAPositiveWholeNumber": "Deve ser um número inteiro positivo",
 		"mustBeAJsonObject": "Deve ser um objeto JSON",
