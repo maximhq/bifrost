@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import { CustomDropdown } from "./dropdown";
 import { DropdownOption } from "./types";
 import { cn } from "@/lib/utils";
-import { Icons } from "../../icons";
+import { Search } from "lucide-react";
 
 const EMPTY_SELECTED_VALUES: ReadonlyArray<DropdownOption<unknown>> = [];
 interface SearchableDropdownProps<T = {}> {
@@ -114,14 +114,7 @@ export function SearchableDropdown<T = {}>({
 		<div className={cn("flex flex-col", className)} style={style}>
 			<div className="relative mb-2">
 				<div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
-					<Icons.search
-						className="h-4 w-4 text-gray-400"
-						fill="none"
-						stroke="currentColor"
-						viewBox="0 0 24 24"
-						aria-hidden="true"
-						focusable="false"
-					/>
+					<Search className="h-4 w-4 text-gray-400" aria-hidden="true" focusable="false" />
 				</div>
 				<input
 					autoFocus

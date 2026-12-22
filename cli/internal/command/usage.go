@@ -203,6 +203,8 @@ func usagePeriodLabel(duration string) string {
 		return "Quarterly"
 	case "1Y":
 		return "Yearly"
+	case "never":
+		return "Lifetime"
 	case "":
 		return "--"
 	default:

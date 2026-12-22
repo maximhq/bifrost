@@ -1,12 +1,15 @@
 import { ENTERPRISE_NAMESPACES, enterpriseResources } from "@enterprise/lib/i18n/resources";
 import commonEn from "@/locales/en/common.json";
 import shellEn from "@/locales/en/shell.json";
-import loginEn from "@/locales/en/login.json";
-import observabilityEn from "@/locales/en/observability.json";
-import modelsEn from "@/locales/en/models.json";
-import mcpEn from "@/locales/en/mcp.json";
-import governanceEn from "@/locales/en/governance.json";
-import configEn from "@/locales/en/config.json";
+import type loginEn from "@/locales/en/login.json";
+import type observabilityEn from "@/locales/en/observability.json";
+import type modelsEn from "@/locales/en/models.json";
+import type mcpEn from "@/locales/en/mcp.json";
+import type governanceEn from "@/locales/en/governance.json";
+import type configEn from "@/locales/en/config.json";
+
+// Namespaces needed before any route renders (shell chrome, error screens, common verbs/errors).
+export const EAGER_NAMESPACES = ["common", "shell", ...ENTERPRISE_NAMESPACES] as const;
 
 export const NAMESPACES = [
 	"common",
@@ -22,27 +25,42 @@ export const NAMESPACES = [
 
 export type I18nNamespace = (typeof NAMESPACES)[number];
 
-// English ships in the main bundle: it is the fallback and the source of the typed keys.
+// Full English resource shape for TypeScript key checking without bundling every catalog up front.
+export type EnglishResources = (typeof enterpriseResources)["en"] & {
+	common: typeof commonEn;
+	shell: typeof shellEn;
+	login: typeof loginEn;
+	observability: typeof observabilityEn;
+	models: typeof modelsEn;
+	mcp: typeof mcpEn;
+	governance: typeof governanceEn;
+	config: typeof configEn;
+};
+
+// Only common and shell English catalogs ship in the entry bundle; other namespaces load on demand.
 export const resources = {
 	en: {
 		...enterpriseResources.en,
 		common: commonEn,
 		shell: shellEn,
-		login: loginEn,
-		observability: observabilityEn,
-		models: modelsEn,
-		mcp: mcpEn,
-		governance: governanceEn,
-		config: configEn,
 	},
 } as const;
 
 type Catalog = Record<string, unknown>;
 
-// Every other language is a separate chunk per namespace, fetched on first use.
-const catalogLoaders = import.meta.glob<Catalog>(["/locales/*/*.json", "@enterprise/locales/*/*.json", "!**/en/*.json"], {
-	import: "default",
-});
+// Non-eager English catalogs and every other language are separate chunks fetched on first use.
+const catalogLoaders = import.meta.glob<Catalog>(
+	[
+		"/locales/*/*.json",
+		"@enterprise/locales/*/*.json",
+		"!/locales/en/common.json",
+		"!/locales/en/shell.json",
+		"!**/enterprise/locales/en/*.json",
+	],
+	{
+		import: "default",
+	},
+);
 
 const loaderByLocale = new Map<string, () => Promise<Catalog>>();
 for (const [file, load] of Object.entries(catalogLoaders)) {
