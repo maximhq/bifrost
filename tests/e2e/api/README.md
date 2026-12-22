@@ -160,6 +160,40 @@ newman run tests/e2e/api/collections/provider-harness.json \
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Azure CountTokens keyless BaseURL fallback
+
+Folder 600 pins the Azure `CountTokens` endpoint fallback. Its isolated gateway config sets
+`network_config.base_url` for Azure to the local fixture's `/base` path while the configured key
+keeps an explicit endpoint at the fixture root. The fixture answers the two paths with different
+token counts, so a direct-key request without `azure_key_config` proves the BaseURL fallback (13)
+and the configured-key case proves explicit endpoint precedence (29). These cases make no live
+provider calls and are skipped unless `azureStreamPreambleFixture=1`.
+
+Start the fixture:
+
+```bash
+node tests/e2e/api/runners/azure-stream-preamble-fixture.mjs
+```
+
+Start an isolated gateway on a free port with the dedicated config:
+
+```bash
+azure_fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/azure-count-tokens-baseurl.config.json "$azure_fixture_dir/config.json"
+go run ./transports/bifrost-http -app-dir "$azure_fixture_dir" -host 127.0.0.1 -port 8790
+```
+
+Run the cases in a third terminal:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "600. Azure count_tokens falls back to NetworkConfig.BaseURL without a key endpoint (#11556)" \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var azureStreamPreambleFixture=1
+```
+
+Stop the fixture and isolated gateway with Ctrl+C after testing.
+
 ## Fixed-length response truncation
 
 Folder 196 pins Content-Length validation through both native and OpenAI SDK chat streaming
