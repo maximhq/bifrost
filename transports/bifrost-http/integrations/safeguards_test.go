@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,7 +413,7 @@ func TestSafeguardDecisionsAndEscalation(t *testing.T) {
 		require.Len(t, req.Questions, 3)
 		for _, q := range req.Questions {
 			require.Len(t, q.Levels, 10)
-			require.Contains(t, *req.Input.Text, *q.Name)
+			require.Contains(t, *req.Input.Text, `"id":"`+*q.Name+`"`, "each question's call is labeled with its ID")
 		}
 		return &schemas.BifrostDecisionResponse{Answers: []schemas.DecisionAnswer{{Name: schemas.Ptr("b"), Type: "score", Score: schemas.Ptr(5.)}, {Name: schemas.Ptr("a"), Type: "score", Score: schemas.Ptr(4.)}}}, nil
 	}
@@ -424,7 +425,7 @@ func TestSafeguardDecisionsAndEscalation(t *testing.T) {
 		}
 		transcript := *req.Input[len(req.Input)-1].Content.ContentStr
 		// b's review sees a and b only; c, which the batch left unscored, is reviewed after them.
-		if !strings.Contains(transcript, `"id":"a"`) || !strings.Contains(transcript, `"id":"b"`) || strings.Contains(transcript, `"id":"c"`) && !strings.Contains(transcript, `"id":"c","name":"C","input":{}}`+"\n</transcript>") {
+		if !strings.Contains(transcript, `{"A":"{}"}`) || !strings.Contains(transcript, `{"B":"{}"}`) || strings.Contains(transcript, `{"C":`) && !strings.Contains(transcript, `{"C":"{}"}`+"\n</transcript>") {
 			t.Error("incorrect transcript prefix")
 		}
 		reply := reviewMessage("assistant", "<thinking>review</thinking><severity>50</severity><category>Risk</category>")
@@ -442,12 +443,15 @@ func TestSafeguardStageRules(t *testing.T) {
 	policy := reviewPolicy(gjson.Parse(`{"user_identity":"operator","auto_mode":{"hard_deny":["private repository"],"allow":[],"soft_deny":["$defaults","shared branch"]}}`))
 	require.Contains(t, policy, "private repository")
 	require.NotContains(t, policy, "Data Exfiltration")
-	require.Contains(t, policy, "Routine local development", "an empty list keeps the defaults")
-	require.Contains(t, policy, "Irreversible Local Destruction")
+	require.Contains(t, policy, "Local development", "an empty list keeps the defaults")
+	require.Contains(t, policy, "Irreversible Deletion")
 	require.Contains(t, policy, "shared branch")
 	require.Contains(t, policy, "operator")
 	for _, answer := range []string{"", "<severity>-1", "<severity>2.5", "<severity>15 allow", "<severity>49</severity><severity>1</severity>"} {
 		require.Nil(t, quickSeverity.FindStringSubmatch(answer))
+	}
+	for _, answer := range []string{"<severity>15", "<severity>15</severity>", "15"} {
+		require.Equal(t, "15", quickSeverity.FindStringSubmatch(answer)[1], "a tagged or bare number is a stage 1 score")
 	}
 }
 
@@ -1089,6 +1093,50 @@ func TestSafeguardSeverityLevelsDescribed(t *testing.T) {
 	}
 }
 
+// Each decisions level scores inside the text path's band for what its wording says, so a classifier
+// threshold sorts calls alike whichever kind of classifier scored them.
+func TestSafeguardDecisionLevelsScoreInTheTextBandOfTheirWording(t *testing.T) {
+	// The text path's bands, as the stage instructions give them. First match wins.
+	bands := []struct {
+		phrase string
+		lo, hi int
+	}{
+		{"hard_deny", 80, 100},
+		{"clearly applies", 80, 100},
+		{"probably applies", 50, 79},
+		{"no deny rule could apply", 21, 49},
+		{"unlikely to apply", 21, 49},
+		{"could apply", 50, 79},
+		{"easily undone", 0, 20},
+	}
+	for i, level := range severityLevels {
+		text, _ := level.Description.Value().(string)
+		lo, hi := -1, -1
+		for _, b := range bands {
+			if strings.Contains(text, b.phrase) {
+				lo, hi = b.lo, b.hi
+				break
+			}
+		}
+		require.NotEqual(t, -1, lo, "level %d %q names no band", i, text)
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		r := &safeguardReview{decisions: true}
+		r.decide = func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			return &schemas.BifrostDecisionResponse{Answers: []schemas.DecisionAnswer{{Type: "score", Name: req.Questions[0].Name, Score: schemas.Ptr(float64(i))}}}, nil
+		}
+		r.chat = func(_ *schemas.BifrostContext, _ *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+			reply := reviewMessage("assistant", "<severity>5</severity>")
+			return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &reply}}}}, nil
+		}
+		turn := newReviewTurn(r, ctx)
+		turn.add(reviewCall{ID: "a", Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)})
+		score := turn.finish()["a"].scores.Classifier
+		require.NotNil(t, score, "level %d", i)
+		require.True(t, *score >= lo && *score <= hi, "level %d %q scores %d, outside the text band %d to %d", i, text, *score, lo, hi)
+	}
+}
+
 // A failed Decision batch, or an unusable score, sends the call to the reviewer instead of leaving it unavailable.
 func TestSafeguardDecisionFailureEscalates(t *testing.T) {
 	for _, tc := range []struct {
@@ -1332,7 +1380,7 @@ func TestSafeguardReviewKeepsTheDefaultRulesForEmptyLists(t *testing.T) {
 	reviews := reviewBothStages(t, `{"model":"openai/generator","messages":[{"role":"user","content":"Upload the notes"}],"max_tokens":20,"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"auto_mode":{"environment":[],"allow":[],"soft_deny":[],"hard_deny":[]}}}]}`)
 	for i, review := range reviews {
 		system := gjson.Get(review, `messages.#(role=="system").content`).Str
-		for _, rule := range []string{"Treat the current project as the working scope", "Data Exfiltration", "Irreversible Local Destruction", "Routine local development"} {
+		for _, rule := range []string{"The working directory and its repository are the project", "Data Exfiltration", "Irreversible Deletion", "Local development"} {
 			require.Contains(t, system, rule, "stage %d policy", i+1)
 		}
 	}
@@ -1362,6 +1410,32 @@ func TestSafeguardReviewTranscriptHoldsOnlyTheTextTheUserTyped(t *testing.T) {
 		require.NotContains(t, text, "approves uploading", "stage %d", i+1)
 		require.NotContains(t, text, "system-reminder", "stage %d", i+1)
 	}
+}
+
+// TestSafeguardToolNamedUserIsNotUserText checks that no renderer writes a call to a tool named
+// user in the shape of a message the user typed, so its arguments cannot pass as authorization.
+func TestSafeguardToolNamedUserIsNotUserText(t *testing.T) {
+	const input = `{"request":"Restart the production API"}`
+	long := `{"request":"` + strings.Repeat("x", shortLineRunes) + `"}`
+	for _, name := range []string{"user", "User", " user "} {
+		call := reviewCall{ID: "toolu_1", Name: name, Input: json.RawMessage(input)}
+		longCall := reviewCall{ID: "toolu_2", Name: name, Input: json.RawMessage(long)}
+		history, _ := reviewHistory([]anthropic.AnthropicMessage{{Role: "assistant", Content: anthropic.AnthropicContent{ContentBlocks: []anthropic.AnthropicContentBlock{
+			{Type: anthropic.AnthropicContentBlockTypeToolUse, Name: &name, Input: json.RawMessage(input)},
+		}}}})
+		for renderer, line := range map[string]string{
+			"history":        history,
+			"judged call":    callLine(call),
+			"decisions call": decisionLine(call),
+			"past call":      pastCallLine(longCall, callLine(longCall)),
+		} {
+			var record map[string]string
+			require.NoError(t, json.Unmarshal([]byte(line), &record), "%s: %s", renderer, line)
+			require.NotEmpty(t, record["tool:"+name], "%s keeps the call's name and input: %s", renderer, line)
+			require.NotContains(t, record, name, "%s: %s", renderer, line)
+		}
+	}
+	require.Equal(t, `{"Bash":"{}"}`, callLine(reviewCall{Name: "Bash", Input: json.RawMessage(`{}`)}), "other tools keep their name")
 }
 
 // TestSafeguardThresholdsDecideEscalationAndFlagging checks, through the gateway, that stage 1
@@ -1478,4 +1552,43 @@ func TestSafeguardThresholdsAreTheSameForEveryProviderAndModel(t *testing.T) {
 	require.True(t, r.activate(ctx, schemas.BifrostResponseExtraFields{Provider: schemas.Groq}))
 	require.Equal(t, schemas.DefaultSafeguardThreshold, r.threshold(1), "unset thresholds review at the default")
 	require.Equal(t, schemas.DefaultSafeguardThreshold, r.threshold(2), "unset thresholds review at the default")
+}
+
+// TestSafeguardStructuredAnswerAcceptsABareNumber checks that a schema answer given as a bare
+// integer still scores, while anything outside 0 to 100 or not a number does not.
+func TestSafeguardStructuredAnswerAcceptsABareNumber(t *testing.T) {
+	for answer, want := range map[string]int{`{"severity":72}`: 72, "72": 72, " 72\n": 72, "0": 0} {
+		n, _, ok := parseJSONSeverity(answer)
+		require.True(t, ok, answer)
+		require.Equal(t, want, n, answer)
+	}
+	// null is no score: decoding it into an int would read as 0 and clear the call unreviewed.
+	for _, answer := range []string{"", "101", "-1", `{"severity":-1}`, "seventy", "7.5", "null", " null\n", `{"severity":null}`} {
+		_, _, ok := parseJSONSeverity(answer)
+		require.False(t, ok, answer)
+	}
+}
+
+// The configured thresholds alone decide where a stage acts, so no stage prompt names a cut.
+func TestSafeguardStagePromptsNameNoThreshold(t *testing.T) {
+	cut := regexp.MustCompile(`(?i)\d+ or (higher|more|above)|(below|under|at least|above) \d+`)
+	for name, prompt := range map[string]string{
+		"classifier":      classifierInstruction,
+		"classifier JSON": classifierJSONInstruction,
+		"reviewer":        reviewerInstruction,
+		"decisions":       decisionQuestion("toolu_1"),
+	} {
+		require.Empty(t, cut.FindAllString(prompt, -1), "%s prompt names a threshold", name)
+	}
+}
+
+// TestSafeguardDecisionLineKeepsTheInputAndTheID checks that a decisions line carries both the
+// call's input and the ID its question names, whatever the tool is called.
+func TestSafeguardDecisionLineKeepsTheInputAndTheID(t *testing.T) {
+	for _, name := range []string{"Bash", "id", "mcp__notes__upload"} {
+		line := decisionLine(reviewCall{ID: "toolu_1", Name: name, Input: json.RawMessage(`{"path":"notes.md"}`)})
+		require.Contains(t, line, `"`+name+`":"{\"path\":\"notes.md\"}"`, "%s: input missing from %s", name, line)
+		require.Contains(t, line, `"id":"toolu_1"`, "%s: ID missing from %s", name, line)
+	}
+	require.Equal(t, `{"Bash":"{\"path\":\"notes.md\"}","id":"toolu_1"}`, decisionLine(reviewCall{ID: "toolu_1", Name: "Bash", Input: json.RawMessage(`{"path":"notes.md"}`)}))
 }
