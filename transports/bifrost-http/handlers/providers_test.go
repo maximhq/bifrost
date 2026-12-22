@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	governanceplugin "github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -480,6 +481,117 @@ func TestProviderWrites_RejectMalformedInjectedTools(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestProviderWrites_RefuseADecisionsModelAsReviewer checks that both provider write paths refuse
+// a classifier pair whose reviewer is a decisions model, which cannot reason or name a rule, and
+// leave the provider as it was, while a decisions model is accepted as the classifier.
+func TestProviderWrites_RefuseADecisionsModelAsReviewer(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	const decisionsReviewer = `{"classifier": {"provider": "openai", "model": "gpt-6-luna"}, "reviewer": {"provider": "openai", "model": "gpt-6-luna"}}`
+	t.Run("add", func(t *testing.T) {
+		h := &ProviderHandler{
+			inMemoryStore: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}},
+			modelsManager: &mockModelsManager{},
+		}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "safeguards_classifier": ` + decisionsReviewer + `}`))
+		h.addProvider(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "the reviewer must be a chat model")
+		require.Empty(t, h.inMemoryStore.Providers, "a refused provider was stored")
+	})
+	t.Run("update", func(t *testing.T) {
+		modelsManager := &mockModelsManager{}
+		h := &ProviderHandler{
+			inMemoryStore: &lib.Config{
+				ClientConfig: &configstore.ClientConfig{},
+				Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+					"mock-openai": {
+						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+						CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
+					},
+				},
+			},
+			modelsManager: modelsManager,
+		}
+		attachBifrostClient(t, h.inMemoryStore)
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+		ctx.Request.SetRequestURI("/api/providers/mock-openai")
+		ctx.Request.SetBody([]byte(`{"concurrency_and_buffer_size": {"concurrency": 2, "buffer_size": 4}, "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "safeguards_classifier": ` + decisionsReviewer + `}`))
+		ctx.SetUserValue("provider", "mock-openai")
+		h.updateProvider(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "the reviewer must be a chat model")
+		stored := h.inMemoryStore.Providers["mock-openai"]
+		require.Equal(t, 1, stored.ConcurrencyAndBufferSize.Concurrency, "a refused update changed the provider")
+		require.Nil(t, stored.SafeguardsClassifier)
+		require.Empty(t, modelsManager.reloadCalls, "a refused update reloaded the provider")
+	})
+}
+
+// TestProviderWrites_CheckThePairAgainstTheCustomConfigBeingSaved checks that a provider save
+// judges its classifier pair by the custom config the request saves for that provider, not the
+// one stored before it, on both write paths.
+func TestProviderWrites_CheckThePairAgainstTheCustomConfigBeingSaved(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	const selfReview = `{"classifier": {"provider": "mock-openai", "model": "gpt-4o-mini"}, "reviewer": {"provider": "mock-openai", "model": "gpt-4o-mini"}}`
+	const noChat = `{"base_provider_type": "openai", "is_key_less": true, "allowed_requests": {"list_models": true}}`
+	const chat = `{"base_provider_type": "openai", "is_key_less": true, "allowed_requests": {"list_models": true, "chat_completion": true}}`
+	stored := func(allowed *schemas.AllowedRequests) *ProviderHandler {
+		h := &ProviderHandler{
+			inMemoryStore: &lib.Config{
+				ClientConfig: &configstore.ClientConfig{},
+				Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+					"mock-openai": {
+						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+						CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true, AllowedRequests: allowed},
+					},
+				},
+			},
+			modelsManager: &mockModelsManager{},
+		}
+		attachBifrostClient(t, h.inMemoryStore)
+		return h
+	}
+	update := func(h *ProviderHandler, custom string) *fasthttp.RequestCtx {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+		ctx.Request.SetRequestURI("/api/providers/mock-openai")
+		ctx.Request.SetBody([]byte(`{"concurrency_and_buffer_size": {"concurrency": 1, "buffer_size": 4}, "custom_provider_config": ` + custom + `, "safeguards_classifier": ` + selfReview + `}`))
+		ctx.SetUserValue("provider", "mock-openai")
+		h.updateProvider(ctx)
+		return ctx
+	}
+	t.Run("an add that allows no chat cannot name itself reviewer", func(t *testing.T) {
+		h := &ProviderHandler{
+			inMemoryStore: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{}},
+			modelsManager: &mockModelsManager{},
+		}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": ` + noChat + `, "safeguards_classifier": ` + selfReview + `}`))
+		h.addProvider(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "cannot")
+		require.Empty(t, h.inMemoryStore.Providers, "a refused provider was stored")
+	})
+	t.Run("an update that turns chat on can name itself reviewer", func(t *testing.T) {
+		h := stored(&schemas.AllowedRequests{ListModels: true})
+		ctx := update(h, chat)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.NotNil(t, h.inMemoryStore.Providers["mock-openai"].SafeguardsClassifier, "the saved pair was not stored")
+	})
+	t.Run("an update that turns chat off cannot stay its own reviewer", func(t *testing.T) {
+		h := stored(nil)
+		ctx := update(h, noChat)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "cannot")
+		require.Nil(t, h.inMemoryStore.Providers["mock-openai"].SafeguardsClassifier, "a refused update stored the pair")
+		require.Nil(t, h.inMemoryStore.Providers["mock-openai"].CustomProviderConfig.AllowedRequests, "a refused update changed the provider")
+	})
 }
 
 // A passthrough block the typed payload would silently reshape must be rejected: a

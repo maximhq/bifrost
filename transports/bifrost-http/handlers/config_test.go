@@ -2589,6 +2589,30 @@ func TestUpdateConfig_SafeguardThresholds(t *testing.T) {
 	}
 }
 
+// TestUpdateConfig_RefusedClassifierPairAppliesNothing checks that a save refused for its
+// classifier pair changes neither the running drop_excess_requests setting nor the stored config.
+func TestUpdateConfig_RefusedClassifierPairAppliesNothing(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	recorder := &dropExcessRecorder{}
+	h := &ConfigHandler{store: cfg, configManager: recorder}
+	for name, pair := range map[string]string{
+		"a decisions model as reviewer": `{"classifier":{"provider":"openai","model":"gpt-6-luna"},"reviewer":{"provider":"openai","model":"gpt-6-luna"}}`,
+		"a pair missing its reviewer":   `{"classifier":{"provider":"openai","model":"only"}}`,
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8,"drop_excess_requests":true,"safeguards_classifier":` + pair + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, fasthttp.StatusBadRequest, req.Response.StatusCode(), "%s: %s", name, req.Response.Body())
+		require.Empty(t, recorder.applied, "%s: drop_excess_requests was applied before the pair was refused", name)
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		require.False(t, stored.DropExcessRequests, name)
+		require.Nil(t, stored.SafeguardsClassifier, name)
+	}
+}
+
 func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
@@ -2598,7 +2622,11 @@ func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 		field, want string
 		status      int
 	}{
-		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400}, {`,"safeguards_classifier":null`, "", 200},
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400},
+		// A decisions model cannot review: the reviewer reasons and names a rule, which needs a chat model.
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"gpt-6-luna"},"reviewer":{"provider":"openai","model":"gpt-6-luna"}}`, "openai/reviewer", 400},
+		// A decisions model can classify.
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"gpt-6-luna"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/gpt-6-luna", 200}, {`,"safeguards_classifier":null`, "", 200},
 	} {
 		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.field + `}}`)
 		h.updateConfig(req)

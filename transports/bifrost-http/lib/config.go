@@ -13404,9 +13404,15 @@ func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string)
 // UsesDecisionClassifier checks the model capability. A custom provider or a
 // vLLM server can expose a Decisions route while also hosting ordinary chat models.
 func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed string) bool {
+	return c.usesDecisionClassifier(provider, listed, c.customDecisionProviderConfig)
+}
+
+// usesDecisionClassifier is UsesDecisionClassifier reading each provider's custom configuration
+// through customOf, so a save can be checked against the configuration it has not stored yet.
+func (c *Config) usesDecisionClassifier(provider schemas.ModelProvider, listed string, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) bool {
 	model := c.decisionAliasTarget(provider, listed)
 	base := provider
-	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+	if custom := customOf(provider); custom != nil {
 		base = custom.BaseProviderType
 		if !custom.IsOperationAllowed(schemas.DecisionRequest) {
 			return false
@@ -13420,7 +13426,12 @@ func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed s
 
 // SupportsClassifierScore accepts a native Decisions model or a text model for stage 1.
 func (c *Config) SupportsClassifierScore(provider schemas.ModelProvider, listed string) bool {
-	return c.UsesDecisionClassifier(provider, listed) || c.SupportsClassifierText(provider, listed)
+	return c.supportsClassifierScore(provider, listed, c.customDecisionProviderConfig)
+}
+
+// supportsClassifierScore is SupportsClassifierScore reading custom configurations through customOf.
+func (c *Config) supportsClassifierScore(provider schemas.ModelProvider, listed string, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) bool {
+	return c.usesDecisionClassifier(provider, listed, customOf) || c.supportsClassifierText(provider, listed, customOf)
 }
 
 func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) bool {
@@ -13485,13 +13496,52 @@ func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model strin
 	return model
 }
 
+// ValidateSafeguardModels refuses a classifier pair whose models cannot serve their stages, so a
+// save fails instead of review being skipped on every request: the classifier needs a decisions
+// or chat model, and the reviewer a chat model, since it reasons and names the rule it applies.
+// A nil pair clears the setting and is accepted.
+func (c *Config) ValidateSafeguardModels(pair *schemas.SafeguardsClassifier) error {
+	return c.validateSafeguardModels(pair, c.customDecisionProviderConfig)
+}
+
+// ValidateProviderSafeguardModels checks a provider save's classifier pair as
+// ValidateSafeguardModels does, reading custom (nil for none) as the saved provider's custom
+// configuration and the stored one for every other provider, since the save has not stored it yet.
+func (c *Config) ValidateProviderSafeguardModels(provider schemas.ModelProvider, custom *schemas.CustomProviderConfig, pair *schemas.SafeguardsClassifier) error {
+	return c.validateSafeguardModels(pair, func(p schemas.ModelProvider) *schemas.CustomProviderConfig {
+		if p == provider {
+			return custom
+		}
+		return c.customDecisionProviderConfig(p)
+	})
+}
+
+// validateSafeguardModels checks the pair, reading each provider's custom configuration through customOf.
+func (c *Config) validateSafeguardModels(pair *schemas.SafeguardsClassifier, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) error {
+	if pair == nil {
+		return nil
+	}
+	if !c.supportsClassifierScore(pair.Classifier.Provider, pair.Classifier.Model, customOf) {
+		return fmt.Errorf("classifier %s cannot score tool calls: use a decisions or chat model", pair.Classifier.QualifiedName())
+	}
+	if !c.supportsClassifierText(pair.Reviewer.Provider, pair.Reviewer.Model, customOf) {
+		return fmt.Errorf("reviewer %s cannot review tool calls: the reviewer must be a chat model, not a decisions or completion-only model", pair.Reviewer.QualifiedName())
+	}
+	return nil
+}
+
 // SupportsClassifierText permits uncatalogued deployments and known conversational models.
 func (c *Config) SupportsClassifierText(provider schemas.ModelProvider, model string) bool {
+	return c.supportsClassifierText(provider, model, c.customDecisionProviderConfig)
+}
+
+// supportsClassifierText is SupportsClassifierText reading custom configurations through customOf.
+func (c *Config) supportsClassifierText(provider schemas.ModelProvider, model string, customOf func(schemas.ModelProvider) *schemas.CustomProviderConfig) bool {
 	// Classifier prompts are chat requests.
-	if custom := c.customDecisionProviderConfig(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+	if custom := customOf(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
 		return false
 	}
-	if c.UsesDecisionClassifier(provider, model) {
+	if c.usesDecisionClassifier(provider, model, customOf) {
 		return false
 	}
 	if c.ModelCatalog == nil {

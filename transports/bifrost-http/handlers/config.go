@@ -371,6 +371,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		if !payload.ClientConfig.SafeguardsClassifier.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		if err := h.store.ValidateSafeguardModels(payload.ClientConfig.SafeguardsClassifier); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.MCPExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_external_client_url %v", err))
 		return
@@ -997,12 +1007,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
 	if _, present := clientConfigFields["safeguards_classifier"]; present {
-		model := payload.ClientConfig.SafeguardsClassifier
-		if !model.Valid() {
-			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
-			return
-		}
-		updatedConfig.SafeguardsClassifier = model
+		updatedConfig.SafeguardsClassifier = payload.ClientConfig.SafeguardsClassifier
 	}
 	// Each threshold is copied only when sent, so an omitted one keeps its stored value and null clears it.
 	if _, present := clientConfigFields["safeguards_classifier_threshold"]; present {
