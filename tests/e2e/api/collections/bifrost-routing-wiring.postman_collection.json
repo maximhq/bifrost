@@ -30330,6 +30330,2942 @@
           }
         }
       ]
+    },
+    {
+      "name": "The OpenCode passthrough route uses the caller's own key, never a stored key",
+      "description": "Standard OpenCode Go and Zen providers each hold a stored key. Calls on /opencode_passthrough carry an invalid key marked with x-bf-direct-key: true: OpenCode's own 401 comes back and the log row names the service the path bills and no stored key, buffered and streamed, whether allow_direct_keys is off or on. A key without the marker, and a marker without a key, are refused with 401 and never sent. Costs nothing. Serial-only (global providers).",
+      "item": [
+        {
+          "id": "rt-opencode-caller-key-01-add-provider",
+          "name": "01. add provider [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "pm.test(\"01. add provider [opencode-caller-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"opencode-go\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-02-add-key",
+          "name": "02. add key kgo [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "pm.test(\"02. add key kgo [opencode-caller-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/opencode-go/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "opencode-go",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kgo-{{run_id}}\",\"name\":\"catwiring-rt-opencode-caller-key-kgo-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-03-add-provider",
+          "name": "03. add provider (zen) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "pm.test(\"03. add provider (zen) [opencode-caller-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"opencode-zen\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-04-add-key",
+          "name": "04. add key kzen (zen) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "pm.test(\"04. add key kzen (zen) [opencode-caller-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/opencode-zen/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "opencode-zen",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kzen-{{run_id}}\",\"name\":\"catwiring-rt-opencode-caller-key-kzen-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-05-read-config",
+          "name": "05. read the client config [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('config status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var cc = (pm.response.json() || {}).client_config;",
+                  "  if (!cc) { throw new Error('no client_config in ' + pm.response.text()); }",
+                  "  if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+                  "  pm.collectionVariables.set('dkrestore_opencode-caller-key', JSON.stringify({ client_config: cc }));",
+                  "  cc.allow_direct_keys = false;",
+                  "  pm.collectionVariables.set('dkbody_opencode-caller-key', JSON.stringify({ client_config: cc }));",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. read the client config [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-06-direct-keys",
+          "name": "06. disallow direct keys [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "pm.test(\"06. disallow direct keys [opencode-caller-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{dkbody_opencode-caller-key}}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-07-await-catalog",
+          "name": "07. wait for the catalog to list the provider's models [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"opencode-go\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. wait for the catalog to list the provider's models [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. wait for the catalog to list the provider's models [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=opencode-go&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "opencode-go"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-08-await-catalog",
+          "name": "08. wait for the catalog to list zen's models [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"opencode-zen\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. wait for the catalog to list zen's models [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. wait for the catalog to list zen's models [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=opencode-zen&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "opencode-zen"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-09-passthrough",
+          "name": "09. the call is sent on the caller's OpenCode key (Go buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-09-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. the call is sent on the caller's OpenCode key (Go buffered, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-10-assert-passthrough-log",
+          "name": "10. log: the Go provider, no stored key (Go buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-go\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"10. log: the Go provider, no stored key (Go buffered, direct keys off) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"10. log: the Go provider, no stored key (Go buffered, direct keys off) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-11-passthrough",
+          "name": "11. a key not marked as the caller's own is refused (Go buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-11-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. a key not marked as the caller's own is refused (Go buffered, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-12-passthrough",
+          "name": "12. a call without a key is refused and never sent on the stored key (Go buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-12-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. a call without a key is refused and never sent on the stored key (Go buffered, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-13-passthrough",
+          "name": "13. the call is sent on the caller's OpenCode key (Go streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-13-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. the call is sent on the caller's OpenCode key (Go streamed, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-14-assert-passthrough-log",
+          "name": "14. log: the Go provider, no stored key (Go streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-go\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"14. log: the Go provider, no stored key (Go streamed, direct keys off) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"14. log: the Go provider, no stored key (Go streamed, direct keys off) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-15-passthrough",
+          "name": "15. a key not marked as the caller's own is refused (Go streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-15-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"15. a key not marked as the caller's own is refused (Go streamed, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-16-passthrough",
+          "name": "16. a call without a key is refused and never sent on the stored key (Go streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-16-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"16. a call without a key is refused and never sent on the stored key (Go streamed, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-17-passthrough",
+          "name": "17. the call is sent on the caller's OpenCode key (Zen buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-17-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"17. the call is sent on the caller's OpenCode key (Zen buffered, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-18-assert-passthrough-log",
+          "name": "18. log: the Zen provider, no stored key (Zen buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-zen\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"18. log: the Zen provider, no stored key (Zen buffered, direct keys off) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"18. log: the Zen provider, no stored key (Zen buffered, direct keys off) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-19-passthrough",
+          "name": "19. a key not marked as the caller's own is refused (Zen buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-19-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"19. a key not marked as the caller's own is refused (Zen buffered, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-20-passthrough",
+          "name": "20. a call without a key is refused and never sent on the stored key (Zen buffered, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-20-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"20. a call without a key is refused and never sent on the stored key (Zen buffered, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-21-passthrough",
+          "name": "21. the call is sent on the caller's OpenCode key (Zen streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-21-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"21. the call is sent on the caller's OpenCode key (Zen streamed, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-22-assert-passthrough-log",
+          "name": "22. log: the Zen provider, no stored key (Zen streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-zen\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"22. log: the Zen provider, no stored key (Zen streamed, direct keys off) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"22. log: the Zen provider, no stored key (Zen streamed, direct keys off) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-23-passthrough",
+          "name": "23. a key not marked as the caller's own is refused (Zen streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-23-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"23. a key not marked as the caller's own is refused (Zen streamed, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-24-passthrough",
+          "name": "24. a call without a key is refused and never sent on the stored key (Zen streamed, direct keys off) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-24-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"24. a call without a key is refused and never sent on the stored key (Zen streamed, direct keys off) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-25-read-config",
+          "name": "25. read the client config [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('config status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var cc = (pm.response.json() || {}).client_config;",
+                  "  if (!cc) { throw new Error('no client_config in ' + pm.response.text()); }",
+                  "  if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+                  "  cc.allow_direct_keys = true;",
+                  "  pm.collectionVariables.set('dkbody_opencode-caller-key', JSON.stringify({ client_config: cc }));",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"25. read the client config [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-26-direct-keys",
+          "name": "26. allow direct keys [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "pm.test(\"26. allow direct keys [opencode-caller-key]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{dkbody_opencode-caller-key}}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-27-passthrough",
+          "name": "27. the call is sent on the caller's OpenCode key (Go buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-27-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"27. the call is sent on the caller's OpenCode key (Go buffered, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-28-assert-passthrough-log",
+          "name": "28. log: the Go provider, no stored key (Go buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-go\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"28. log: the Go provider, no stored key (Go buffered, direct keys on) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"28. log: the Go provider, no stored key (Go buffered, direct keys on) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-29-passthrough",
+          "name": "29. a key not marked as the caller's own is refused (Go buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-29-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"29. a key not marked as the caller's own is refused (Go buffered, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-30-passthrough",
+          "name": "30. a call without a key is refused and never sent on the stored key (Go buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-30-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"30. a call without a key is refused and never sent on the stored key (Go buffered, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-31-passthrough",
+          "name": "31. the call is sent on the caller's OpenCode key (Go streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-31-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"31. the call is sent on the caller's OpenCode key (Go streamed, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-32-assert-passthrough-log",
+          "name": "32. log: the Go provider, no stored key (Go streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-go\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"32. log: the Go provider, no stored key (Go streamed, direct keys on) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"32. log: the Go provider, no stored key (Go streamed, direct keys on) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-33-passthrough",
+          "name": "33. a key not marked as the caller's own is refused (Go streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-33-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"33. a key not marked as the caller's own is refused (Go streamed, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-34-passthrough",
+          "name": "34. a call without a key is refused and never sent on the stored key (Go streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-34-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"34. a call without a key is refused and never sent on the stored key (Go streamed, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-35-passthrough",
+          "name": "35. the call is sent on the caller's OpenCode key (Zen buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-35-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"35. the call is sent on the caller's OpenCode key (Zen buffered, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-36-assert-passthrough-log",
+          "name": "36. log: the Zen provider, no stored key (Zen buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-zen\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"36. log: the Zen provider, no stored key (Zen buffered, direct keys on) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"36. log: the Zen provider, no stored key (Zen buffered, direct keys on) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-37-passthrough",
+          "name": "37. a key not marked as the caller's own is refused (Zen buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-37-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"37. a key not marked as the caller's own is refused (Zen buffered, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-38-passthrough",
+          "name": "38. a call without a key is refused and never sent on the stored key (Zen buffered, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-38-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"38. a call without a key is refused and never sent on the stored key (Zen buffered, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-39-passthrough",
+          "name": "39. the call is sent on the caller's OpenCode key (Zen streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-39-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Invalid credential\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Invalid credential\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"39. the call is sent on the caller's OpenCode key (Zen streamed, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-40-assert-passthrough-log",
+          "name": "40. log: the Zen provider, no stored key (Zen streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"opencode-zen\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"40. log: the Zen provider, no stored key (Zen streamed, direct keys on) [opencode-caller-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"40. log: the Zen provider, no stored key (Zen streamed, direct keys on) [opencode-caller-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_opencode-caller-key}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_opencode-caller-key}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-41-passthrough",
+          "name": "41. a key not marked as the caller's own is refused (Zen streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-41-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"41. a key not marked as the caller's own is refused (Zen streamed, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-opencode-caller-key-42-passthrough",
+          "name": "42. a call without a key is refused and never sent on the stored key (Zen streamed, direct keys on) [opencode-caller-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-opencode-caller-key-42-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_opencode-caller-key', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [opencode-caller-key]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"send your own OpenCode API key with x-bf-direct-key: true\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"send your own OpenCode API key with x-bf-direct-key: true\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"42. a call without a key is refused and never sent on the stored key (Zen streamed, direct keys on) [opencode-caller-key]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-opencode-caller-key-cleanup-provider-self",
+              "name": "cleanup: delete provider [opencode-caller-key]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [opencode-caller-key]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/opencode-go",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "opencode-go"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-opencode-caller-key-cleanup-provider-zen",
+              "name": "cleanup: delete provider zen [opencode-caller-key]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider zen [opencode-caller-key]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/opencode-zen",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "opencode-zen"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-opencode-caller-key-cleanup-config",
+              "name": "cleanup: restore the client config [opencode-caller-key]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('dkrestore_opencode-caller-key')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: restore the client config [opencode-caller-key]\", function () {",
+                      "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/config",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "config"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{dkrestore_opencode-caller-key}}"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

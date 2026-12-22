@@ -71,6 +71,9 @@ const PROVIDERS = {
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
+  // OpenCode: standard-only. Used by the passthrough route, which never sends the stored key.
+  opencodeGo: { base: "opencode-go", standardOnly: true, model: "deepseek-v4.1-flash" },
+  opencodeZen: { base: "opencode-zen", standardOnly: true, model: "claude-sonnet-5" },
   // Vertex is config-heavy and standard-only (no custom_provider_config). Its key
   // carries a vertex_key_config (project/region/credentials via env.) instead of a
   // value. region "global" serves the cross-region Claude models.
@@ -904,6 +907,35 @@ const cloudCodeSteps = (allow) => {
   ];
 };
 
+// An OpenCode chat completion on Go and a message on Zen, with an invalid key marked as the caller's
+// own, each in the header its SDK sends it in.
+const OPENCODE_CALLS = [
+  { ref: "self", service: "Go", path: ["opencode_passthrough", "inference", "go", "openai", "v1", "chat", "completions"], headers: { Authorization: "Bearer sk-synthetic-invalid" }, body: { model: PROVIDERS.opencodeGo.model, messages: [{ role: "user", content: "hi" }] } },
+  { ref: "zen", service: "Zen", path: ["opencode_passthrough", "inference", "anthropic", "v1", "messages"], headers: { "x-api-key": "sk-synthetic-invalid", "anthropic-version": "2023-06-01" }, body: { model: PROVIDERS.opencodeZen.model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] } },
+];
+const OPENCODE_CALLER = { "x-bf-direct-key": "true", "x-opencode-session": "ses_synthetic" };
+
+// The OpenCode calls under one direct-key setting: each service buffered and streamed on the caller's
+// key, then refused when the key is not marked as the caller's own and when there is no key.
+const openCodeSteps = (allow) => {
+  const setting = `direct keys ${allow ? "on" : "off"}`;
+  const missing = "send your own OpenCode API key with x-bf-direct-key: true";
+  return [
+    { type: "directKeys", allow },
+    ...OPENCODE_CALLS.flatMap(({ ref, service, path, headers, body }) => [
+      ...[false, true].flatMap((stream) => {
+        const how = `${service} ${stream ? "streamed" : "buffered"}, ${setting}`;
+        return [
+          { type: "passthrough", path, headers: { ...OPENCODE_CALLER, ...headers }, body: { ...body, stream }, expectStatus: 401, expectForwarded: stream ? "passthrough_stream" : "passthrough", expectErrorSubstr: "Invalid credential", label: `the call is sent on the caller's OpenCode key (${how})` },
+          { type: "assertPassthroughLog", providerRef: ref, expectStatus: "error", waitSeconds: 2, label: `log: the ${service} provider, no stored key (${how})` },
+          { type: "passthrough", path, headers, body: { ...body, stream }, expectStatus: 401, expectErrorSubstr: missing, label: `a key not marked as the caller's own is refused (${how})` },
+          { type: "passthrough", path, headers: OPENCODE_CALLER, body: { ...body, stream }, expectStatus: 401, expectErrorSubstr: missing, label: `a call without a key is refused and never sent on the stored key (${how})` },
+        ];
+      }),
+    ]),
+  ];
+};
+
 const SCENARIOS = [
   {
     id: "vk-allows-model",
@@ -1513,6 +1545,18 @@ const SCENARIOS = [
       { type: "addProvider", providerKind: "standard", providerType: "gemini", keys: [key({ id: "kg", models: ["*"], badKey: true })] },
       ...cloudCodeSteps(false),
       ...cloudCodeSteps(true),
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "opencode-caller-key",
+    title: "The OpenCode passthrough route uses the caller's own key, never a stored key",
+    description: "Standard OpenCode Go and Zen providers each hold a stored key. Calls on /opencode_passthrough carry an invalid key marked with x-bf-direct-key: true: OpenCode's own 401 comes back and the log row names the service the path bills and no stored key, buffered and streamed, whether allow_direct_keys is off or on. A key without the marker, and a marker without a key, are refused with 401 and never sent. Costs nothing. Serial-only (global providers).",
+    steps: [
+      { type: "addProvider", providerType: "opencodeGo", keys: [key({ id: "kgo", models: ["*"], badKey: true })] },
+      { type: "addProvider", ref: "zen", providerType: "opencodeZen", keys: [key({ id: "kzen", models: ["*"], badKey: true })] },
+      ...openCodeSteps(false),
+      ...openCodeSteps(true),
       { type: "cleanup" },
     ],
   },

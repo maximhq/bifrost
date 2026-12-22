@@ -575,6 +575,12 @@ type PassthroughConfig struct {
 	// CallerTokenMissing, when set, is the 401 message for a call whose Authorization is not a sign-in
 	// token the upstream takes. Such a route never falls back to a stored key.
 	CallerTokenMissing string
+	// CallerKey marks a route whose upstream credential is the caller's own API key, taken from the
+	// header their SDK sends it in (applyPassthroughCallerKey).
+	CallerKey bool
+	// RouteAllowed, when set, answers 404 to every method and prefix-free path it refuses. It is for a
+	// route list AllowedRoutes cannot spell, such as paths that name a model.
+	RouteAllowed func(method, path string) bool
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
 	AllowedRoutes []PassthroughRoute
@@ -3959,6 +3965,37 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 	bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
 }
 
+// applyPassthroughCallerKey forwards the caller's own API key in the header they sent it in and skips key
+// selection, so no stored key replaces it. The caller has to say the key is theirs with
+// x-bf-direct-key: true, and a Bifrost virtual key is never taken for one. The server's direct-key
+// setting does not apply: it guards calls to an upstream the operator pays for, and this route has none.
+// It reports whether a key was forwarded.
+func applyPassthroughCallerKey(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, safeHeaders map[string]string) bool {
+	if string(ctx.Request.Header.Peek("x-bf-direct-key")) != "true" {
+		return false
+	}
+	// Authorization comes last: next to a key header it may hold the caller's gateway sign-in instead.
+	for _, header := range []string{"x-api-key", "x-goog-api-key", "authorization"} {
+		value := strings.TrimSpace(string(ctx.Request.Header.Peek(header)))
+		key := value
+		if header == "authorization" {
+			scheme, token, _ := strings.Cut(value, " ")
+			if !strings.EqualFold(scheme, "bearer") {
+				continue
+			}
+			key = strings.TrimSpace(token)
+		}
+		if key == "" || strings.HasPrefix(strings.ToLower(key), governance.VirtualKeyPrefix) {
+			continue
+		}
+		safeHeaders[header] = value
+		bifrostCtx.ClearValue(schemas.BifrostContextKeyDirectKey)
+		bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+		return true
+	}
+	return false
+}
+
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
 // and the caller's Authorization value separately. Headers excluded by the passthrough policy never
 // leave the gateway. Authorization is returned on its own because whether it is forwarded depends on
@@ -4015,6 +4052,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 	if err := validatePassthroughPath(path); err != nil {
 		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+		return
+	}
+
+	if cfg.RouteAllowed != nil && !cfg.RouteAllowed(string(ctx.Method()), path) {
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "no passthrough route matches the request path", fasthttp.StatusNotFound))
 		return
 	}
 
@@ -4084,8 +4126,14 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
-	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
-	if _, forwarded := safeHeaders["authorization"]; cfg.CallerTokenMissing != "" && !forwarded {
+	var forwarded bool
+	if cfg.CallerKey {
+		forwarded = applyPassthroughCallerKey(ctx, bifrostCtx, safeHeaders)
+	} else {
+		applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
+		_, forwarded = safeHeaders["authorization"]
+	}
+	if cfg.CallerTokenMissing != "" && !forwarded {
 		cancel()
 		g.sendError(ctx, bifrostCtx, passthroughErr, newBifrostErrorWithCode(nil, cfg.CallerTokenMissing, fasthttp.StatusUnauthorized))
 		return
@@ -4463,10 +4511,11 @@ func (g *GenericRouter) handlePassthroughStream(
 	// unrecognized Bedrock EventStream event-type, there is no protocol guarantee that extra
 	// bytes here are safely ignorable. So the heartbeat only runs when the resolved
 	// content-type is actually SSE.
-	endsWithResponsesFailed := passthroughEndsWithResponsesFailed(bifrostCtx, provider, req.Path, contentType)
+	wireProvider := passthroughWireProvider(provider, req.Path)
+	endsWithResponsesFailed := passthroughEndsWithResponsesFailed(bifrostCtx, wireProvider, req.Path, contentType)
 	var heartbeatDone chan struct{}
 	var heartbeatExited <-chan struct{}
-	if passthroughHeartbeatEligible(provider, contentType) {
+	if passthroughHeartbeatEligible(wireProvider, contentType) {
 		heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, cancel)
 	}
 

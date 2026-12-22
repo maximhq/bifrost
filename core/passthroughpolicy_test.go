@@ -816,6 +816,9 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 	cloudCode := func(upstream, path string) *schemas.BifrostPassthroughRequest {
 		return &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: path, UpstreamURL: upstream, SafeHeaders: map[string]string{"authorization": "Bearer ya29.synthetic"}}
 	}
+	openCode := func(path, header string) *schemas.BifrostPassthroughRequest {
+		return &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: path, UpstreamURL: schemas.OpenCodeUpstreamURL, SafeHeaders: map[string]string{header: "synthetic"}}
+	}
 	noToken := codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath)
 	delete(noToken.SafeHeaders, "authorization")
 	anthropicFiles := &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/v1/files", SafeHeaders: map[string]string{"authorization": "Bearer sk-ant-oat01-caller"}}
@@ -846,6 +849,13 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 		{"cloud code without the caller's credential", virtualKeyCaller(), schemas.Gemini, cloudCode(schemas.CloudCodeUpstreamURL, schemas.CloudCodeGeneratePath), true},
 		{"cloud code on another provider", callerCredential(), schemas.OpenAI, cloudCode(schemas.CloudCodeUpstreamURL, schemas.CloudCodeGeneratePath), true},
 		{"cloud code on a look-alike host", callerCredential(), schemas.Gemini, cloudCode(schemas.CloudCodeUpstreamURL+".evil.example", schemas.CloudCodeGeneratePath), true},
+		{"opencode go call on the caller's bearer key", callerCredential(), schemas.OpencodeGo, openCode("/inference/go/openai/v1/chat/completions", "authorization"), false},
+		{"opencode go call on the caller's x-api-key", callerCredential(), schemas.OpencodeGo, openCode("/inference/go/anthropic/v1/messages", "x-api-key"), false},
+		{"opencode zen call on the caller's x-goog-api-key", callerCredential(), schemas.OpencodeZen, openCode("/inference/google/v1beta/models/m:generateContent", "x-goog-api-key"), false},
+		{"opencode zen call on the go provider", callerCredential(), schemas.OpencodeGo, openCode("/inference/openai/v1/chat/completions", "authorization"), true},
+		{"opencode route that runs no model", callerCredential(), schemas.OpencodeGo, openCode("/zen/go/v1/models", "authorization"), true},
+		{"opencode call without the caller's credential", virtualKeyCaller(), schemas.OpencodeGo, openCode("/inference/go/openai/v1/chat/completions", "authorization"), true},
+		{"codex route with only an api key header", callerCredential(), schemas.OpenAI, &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: schemas.ChatGPTCodexResponsesPath, UpstreamURL: schemas.ChatGPTUpstreamURL, SafeHeaders: map[string]string{"x-api-key": "synthetic"}}, true},
 		// Only these surfaces are trusted: a caller's own Anthropic token gets the default.
 		{"anthropic management route on the caller's token", callerCredential(), schemas.Anthropic, anthropicFiles, true},
 	} {
@@ -1417,6 +1427,81 @@ func TestPassthroughCodexTrustIgnoresOperatorHeaders(t *testing.T) {
 			}
 			if len(got) != 1 || got[0] != tc.want {
 				t.Fatalf("upstream saw %v, want [%s]", got, tc.want)
+			}
+		})
+	}
+}
+
+// The OpenCode surface takes the caller's own OpenCode key: the call goes to opencode.ai on the path
+// the client used, with that key in the header its SDK sends and no stored key or configured header.
+func TestPassthroughOpenCodeSendsOnlyTheCallersKey(t *testing.T) {
+	rec := newPassthroughWireRecorder(t)
+	account := NewMockAccount()
+	for _, provider := range []schemas.ModelProvider{schemas.OpencodeGo, schemas.OpencodeZen} {
+		account.AddProvider(provider, 2, 16)
+		account.SetKeysForProvider(provider, []schemas.Key{scenarioKey(string(provider), 1)})
+		account.mu.Lock()
+		config := account.configs[provider]
+		config.NetworkConfig.MaxRetries = 0
+		config.NetworkConfig.InsecureSkipVerify = true
+		config.NetworkConfig.ExtraHeaders = map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("operator-key")}
+		config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(rec.proxy.URL)}
+		account.mu.Unlock()
+	}
+	client := scenarioClient(t, account, nil, nil)
+
+	for _, tc := range []struct {
+		name, path, header, value string
+		provider                  schemas.ModelProvider
+		stream, refused           bool
+	}{
+		{"go chat", "/inference/go/openai/v1/chat/completions", "Authorization", "Bearer synthetic", schemas.OpencodeGo, false, false},
+		{"go messages stream", "/inference/go/anthropic/v1/messages", "X-Api-Key", "synthetic", schemas.OpencodeGo, true, false},
+		{"zen gemini stream", "/inference/google/v1beta/models/m:streamGenerateContent", "X-Goog-Api-Key", "synthetic", schemas.OpencodeZen, true, false},
+		{"zen responses on the older path", "/zen/v1/responses", "Authorization", "Bearer public", schemas.OpencodeZen, false, false},
+		{"model list", "/zen/go/v1/models", "Authorization", "Bearer synthetic", schemas.OpencodeGo, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := virtualKeyCaller()
+			ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+			req := &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: tc.path, UpstreamURL: schemas.OpenCodeUpstreamURL, Body: []byte(`{"model":"m"}`), Model: "m",
+				SafeHeaders: map[string]string{strings.ToLower(tc.header): tc.value, "content-type": "application/json"}}
+			var bifrostErr *schemas.BifrostError
+			if tc.stream {
+				var stream chan *schemas.BifrostStreamChunk
+				if stream, bifrostErr = client.PassthroughStream(ctx, tc.provider, req); bifrostErr == nil {
+					for chunk := range stream {
+						if chunk.BifrostError != nil {
+							t.Fatalf("stream carried an error chunk: %s", chunk.BifrostError.GetErrorString())
+						}
+					}
+				}
+			} else {
+				_, bifrostErr = client.Passthrough(ctx, tc.provider, req)
+			}
+			got := rec.take()
+			if tc.refused {
+				if bifrostErr == nil || len(got) != 0 {
+					t.Fatalf("error %+v, upstream saw %v, want a refusal before anything is sent", bifrostErr, got)
+				}
+				return
+			}
+			if bifrostErr != nil {
+				t.Fatalf("passthrough failed: %s (upstream saw %v)", bifrostErr.GetErrorString(), got)
+			}
+			if want := "POST opencode.ai" + tc.path; len(got) != 1 || got[0] != want {
+				t.Fatalf("upstream saw %v, want [%s]", got, want)
+			}
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			for _, header := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key"} {
+				want := ""
+				if header == tc.header {
+					want = tc.value
+				}
+				if rec.last.Get(header) != want {
+					t.Fatalf("%s = %q, want %q", header, rec.last.Get(header), want)
+				}
 			}
 		})
 	}

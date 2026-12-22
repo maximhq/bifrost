@@ -24,6 +24,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	"github.com/maximhq/bifrost/core/providers/opencode"
 	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
@@ -303,6 +304,11 @@ func classify(in Input) (wireFormat, schemas.RequestType) {
 			return wireOpenAI, openai.ClassifyPassthroughPath(in.Method, in.Path)
 		}
 		return wireGemini, gemini.ClassifyPassthroughPath(in.Path)
+	case schemas.OpencodeGo, schemas.OpencodeZen:
+		// OpenCode serves several APIs; the path names the one a call speaks.
+		if call, ok := opencode.ParsePassthroughPath(pathWithoutQuery(in.Path)); ok && call.Provider == in.Provider {
+			return classify(Input{Provider: call.Wire, Model: in.Model, Method: in.Method, Path: in.Path})
+		}
 	case schemas.Runware:
 		return classifyRunware(in.Method, in.Path)
 	case schemas.SageMaker:

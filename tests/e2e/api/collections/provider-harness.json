@@ -395401,6 +395401,293 @@
           }
         }
       ]
+    },
+    {
+      "name": "601. OpenCode passthrough on the caller's own key (opencode passthrough)",
+      "description": "/opencode_passthrough forwards OpenCode Go and Zen model calls on the caller's own OpenCode key. An invalid key is refused by OpenCode itself, which shows the call was forwarded without a stored key and costs nothing. Needs configured opencode-go and opencode-zen providers.",
+      "item": [
+        {
+          "name": "601.1 opencode-go/deepseek-v4.1-flash chat completion forwards the caller's bearer key [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refusal of the caller key by OpenCode is returned', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "});",
+                  "pm.test('the call reached OpenCode on the caller key', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek-v4.1-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "601.2 opencode-zen/claude-sonnet-5 messages stream forwards the caller's x-api-key [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refusal of the caller key by OpenCode is returned', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "});",
+                  "pm.test('the call reached OpenCode on the caller key', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough_stream');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "x-api-key",
+                "value": "sk-synthetic-invalid"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"claude-sonnet-5\",\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/opencode_passthrough/inference/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "601.3 opencode-zen/gemini-3.7-flash generateContent forwards the caller's x-goog-api-key [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refusal of the caller key by OpenCode is returned', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "});",
+                  "pm.test('the call reached OpenCode on the caller key', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "x-goog-api-key",
+                "value": "sk-synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"hi\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/opencode_passthrough/inference/google/v1beta/models/gemini-3.7-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "google",
+                "v1beta",
+                "models",
+                "gemini-3.7-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "601.4 opencode-go/deepseek-v4.1-flash a key not marked as the caller's own is refused by Bifrost [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bifrost asks for the caller key', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "  pm.expect(pm.response.text()).to.include('x-bf-direct-key');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek-v4.1-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/opencode_passthrough/inference/go/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "inference",
+                "go",
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "601.5 opencode-go/deepseek-v4.1-flash other OpenCode paths have no route [EXPECT-4XX]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('only model calls are forwarded', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "x-opencode-session",
+                "value": "ses_synthetic"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek-v4.1-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/opencode_passthrough/zen/go/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "opencode_passthrough",
+                "zen",
+                "go",
+                "v1",
+                "models"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

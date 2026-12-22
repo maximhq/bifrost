@@ -54,6 +54,7 @@ func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStor
 		integrations.NewChatGPTPassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewCloudCodePassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewCloudCodeDailyPassthroughRouter(client, handlerStore, accessResolver, logger),
+		integrations.NewOpenCodePassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewOpenAIPassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewAnthropicPassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewAzurePassthroughRouter(client, handlerStore, accessResolver, logger),
