@@ -394811,7 +394811,7 @@
       ]
     },
     {
-      "name": "601. Custom OpenAI-based provider keeps max and minimal reasoning effort (custom-openai-effort) (#11590)",
+      "name": "601. Custom OpenAI-based provider keeps max and minimal reasoning effort (custom-openai-effort) (#11590 / PR #11593)",
       "description": "Local fixture regression like folder 154: run with providerErrorFixture=1 against the isolated gateway on provider-error-fixture.config.json. openai_effort_fixture is a custom provider with base_provider_type openai, and the fixture returns 400 when reasoning_effort (Chat Completions) or reasoning.effort (Responses, which Messages input converts to) differs from the label the model name asks for.",
       "event": [
         {
@@ -394839,7 +394839,7 @@
       ],
       "item": [
         {
-          "name": "601.1 openai_effort_fixture /v1/chat/completions keeps max",
+          "name": "601.1 openai_effort_fixture /v1/chat/completions keeps max - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/chat/completions",
@@ -394850,7 +394850,7 @@
           }
         },
         {
-          "name": "601.2 openai_effort_fixture /v1/chat/completions streaming keeps max",
+          "name": "601.2 openai_effort_fixture /v1/chat/completions streaming keeps max - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/chat/completions",
@@ -394861,7 +394861,7 @@
           }
         },
         {
-          "name": "601.3 openai_effort_fixture /openai/v1/chat/completions keeps max",
+          "name": "601.3 openai_effort_fixture /openai/v1/chat/completions keeps max - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/openai/v1/chat/completions",
@@ -394872,7 +394872,7 @@
           }
         },
         {
-          "name": "601.4 openai_effort_fixture /v1/responses keeps max",
+          "name": "601.4 openai_effort_fixture /v1/responses keeps max - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/responses",
@@ -394883,7 +394883,7 @@
           }
         },
         {
-          "name": "601.5 openai_effort_fixture /openai/v1/responses keeps max",
+          "name": "601.5 openai_effort_fixture /openai/v1/responses keeps max - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/openai/v1/responses",
@@ -394894,7 +394894,7 @@
           }
         },
         {
-          "name": "601.6 openai_effort_fixture /v1/chat/completions keeps minimal",
+          "name": "601.6 openai_effort_fixture /v1/chat/completions keeps minimal - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/chat/completions",
@@ -394905,7 +394905,7 @@
           }
         },
         {
-          "name": "601.7 openai_effort_fixture /v1/chat/completions streaming keeps minimal",
+          "name": "601.7 openai_effort_fixture /v1/chat/completions streaming keeps minimal - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/chat/completions",
@@ -394916,7 +394916,7 @@
           }
         },
         {
-          "name": "601.8 openai_effort_fixture /openai/v1/chat/completions keeps minimal",
+          "name": "601.8 openai_effort_fixture /openai/v1/chat/completions keeps minimal - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/openai/v1/chat/completions",
@@ -394927,7 +394927,7 @@
           }
         },
         {
-          "name": "601.9 openai_effort_fixture /v1/responses keeps minimal",
+          "name": "601.9 openai_effort_fixture /v1/responses keeps minimal - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/responses",
@@ -394938,7 +394938,7 @@
           }
         },
         {
-          "name": "601.10 openai_effort_fixture /openai/v1/responses keeps minimal",
+          "name": "601.10 openai_effort_fixture /openai/v1/responses keeps minimal - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/openai/v1/responses",
@@ -394949,7 +394949,7 @@
           }
         },
         {
-          "name": "601.11 openai_effort_fixture /anthropic/v1/messages keeps max",
+          "name": "601.11 openai_effort_fixture /anthropic/v1/messages keeps max - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/anthropic/v1/messages",
@@ -394960,7 +394960,7 @@
           }
         },
         {
-          "name": "601.12 openai_effort_fixture /anthropic/v1/messages keeps minimal",
+          "name": "601.12 openai_effort_fixture /anthropic/v1/messages keeps minimal - #11590",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/anthropic/v1/messages",
