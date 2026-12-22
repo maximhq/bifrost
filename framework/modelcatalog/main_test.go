@@ -818,6 +818,67 @@ func TestForceReloadPricingGateClosedSkipsHook(t *testing.T) {
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 }
 
+func TestForceReloadPricingReportsCommitsDuringParallelFetches(t *testing.T) {
+	for _, first := range []string{"/pricing", "/params"} {
+		t.Run(first[1:], func(t *testing.T) {
+			ctx := t.Context()
+			logger := bifrost.NewNoOpLogger()
+			cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+				Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+				Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+			}, logger)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cs.Close(context.Background()) })
+
+			// Neither response can finish until both downloads start. The slower
+			// response also waits for the first write to reach the caller.
+			bothStarted := make(chan struct{})
+			firstReported := make(chan struct{})
+			var requests atomic.Int32
+			var timedOut atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 2 {
+					close(bothStarted)
+				}
+				ready := bothStarted
+				if r.URL.Path != first {
+					ready = firstReported
+				}
+				select {
+				case <-ready:
+				case <-time.After(5 * time.Second):
+					timedOut.Store(true)
+				}
+				if r.URL.Path == "/pricing" {
+					_, _ = w.Write([]byte(`{"model":{"provider":"openai","mode":"chat","input_cost_per_token":0.00001}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"model":{"max_output_tokens":16384}}`))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			live := livestoretest.New(t)
+			require.NoError(t, live.LoadAll(ctx, cs.DB()))
+			mc, err := Init(ctx, &Config{
+				PricingURL: new(srv.URL + "/pricing"), ModelParametersURL: new(srv.URL + "/params"),
+				PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0)),
+			}, cs, live, logger)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = mc.Cleanup() })
+			var commits [][2]bool
+			err = mc.ForceReloadPricingWithCommit(ctx, func(pricing, params bool) {
+				commits = append(commits, [2]bool{pricing, params})
+				if len(commits) == 1 {
+					close(firstReported)
+				}
+			})
+			require.NoError(t, err)
+			require.False(t, timedOut.Load(), "the second fetch and the first commit must not wait for each other")
+			require.EqualValues(t, 2, requests.Load())
+			require.Equal(t, [][2]bool{{first == "/pricing", first == "/params"}, {true, true}}, commits)
+		})
+	}
+}
+
 func TestForceReloadPricingRejectsEmptyFeeds(t *testing.T) {
 	mc, hooks := newSyncTestCatalog(t, true)
 	for _, url := range []string{mc.datasheet.URL(), mc.datasheet.ModelParametersURL()} {

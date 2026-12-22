@@ -1483,11 +1483,27 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// pricingSyncContext protects fasthttp's user values while the request
+// goroutine records a commit and the other feed still reads the context.
+type pricingSyncContext struct {
+	context.Context
+	mu sync.RWMutex
+}
+
+func (c *pricingSyncContext) Value(key any) any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Context.Value(key)
+}
+
 // forceSyncPricing audits the feeds that committed, even when the request fails.
 func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
+	syncCtx := &pricingSyncContext{Context: ctx}
 	var audit *lib.AuditRecord
 	after := map[string]bool{"forced": true}
 	onCommit := func(pricing, params bool) {
+		syncCtx.mu.Lock()
+		defer syncCtx.mu.Unlock()
 		after["pricing_updated"] = pricing
 		after["model_parameters_updated"] = params
 		if audit == nil {
@@ -1496,7 +1512,7 @@ func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
 			audit.SetAfter(after)
 		}
 	}
-	if err := h.manager.ForceReloadPricingWithCommit(ctx, onCommit); err != nil {
+	if err := h.manager.ForceReloadPricingWithCommit(syncCtx, onCommit); err != nil {
 		if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
 			after["pricing_reload_failed"] = true
 			audit.SetAfter(after)

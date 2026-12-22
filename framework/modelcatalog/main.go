@@ -581,10 +581,7 @@ func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMo
 		}
 	}
 	if onCommit != nil {
-		// Audit state belongs to the request goroutine. Both feeds still run
-		// independently of the other feed's result.
-		syncPricing(func() { onCommit(true, false) })
-		syncParams(func() { onCommit(pricing.updated, true) })
+		syncWithCommits(syncPricing, syncParams, onCommit)
 	} else {
 		var wg sync.WaitGroup
 		if pricingDue {
@@ -623,6 +620,35 @@ func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMo
 		}
 	}
 	return err
+}
+
+// syncWithCommits keeps both downloads in flight while the caller records
+// each commit. A worker waits for its acknowledgement before reloading.
+func syncWithCommits(syncPricing, syncParams func(func()), onCommit PricingCommitFunc) {
+	commits := make(chan bool)
+	recorded := make(chan struct{})
+	done := make(chan struct{})
+	run := func(syncFeed func(func()), pricing bool) {
+		syncFeed(func() {
+			commits <- pricing
+			<-recorded
+		})
+		done <- struct{}{}
+	}
+	go run(syncPricing, true)
+	go run(syncParams, false)
+	var pricing, params bool
+	for remaining := 2; remaining > 0; {
+		select {
+		case isPricing := <-commits:
+			pricing = pricing || isPricing
+			params = params || !isPricing
+			onCommit(pricing, params)
+			recorded <- struct{}{}
+		case <-done:
+			remaining--
+		}
+	}
 }
 
 // Cleanup stops the background sync, drops the capability resolver and closes
