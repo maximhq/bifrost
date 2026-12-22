@@ -242,65 +242,6 @@ MCPSecretSet:
         not:
           required: [ref]
 
-MCPAWSSigV4Config:
-  type: object
-  required: [region]
-  properties:
-    region:
-      $ref: './common.yaml#/EnvVar'
-      description: |
-        AWS region requests are signed for, such as us-east-1 or us-gov-west-1.
-        Supports env.VAR_NAME and vault.path references. A value from a
-        reference is redacted in API responses; a literal is returned as set.
-    service:
-      type: string
-      enum: ['', bedrock-agentcore, aws-mcp, lambda, execute-api]
-      description: |
-        SigV4 signing name. Empty: bedrock-agentcore (AgentCore Gateway).
-        aws-mcp for the AWS MCP Server, lambda for Lambda function URLs,
-        execute-api for API Gateway.
-    role_arn:
-      $ref: './common.yaml#/EnvVar'
-      description: |
-        IAM role to assume before signing. Omitted: requests are signed with
-        Bifrost's own identity from the default credential chain (environment,
-        EKS Pod Identity, IRSA, instance profile). Supports env.VAR_NAME and
-        vault.path references.
-    external_id:
-      $ref: './common.yaml#/EnvVar'
-      description: |
-        External ID for the AssumeRole call, when the role's trust policy
-        requires one. Requires role_arn. Supports env.VAR_NAME and vault.path
-        references. Always masked in API responses, also when entered as a
-        literal. On update, sending the mask back keeps the stored value, also
-        when role_arn changes; send the new external ID when the new role needs
-        a different one. On create, send the value itself or a reference.
-    session_name:
-      $ref: './common.yaml#/EnvVar'
-      description: |
-        Role session name, 2 to 64 of letters, digits and +=,.@_-. Empty:
-        bifrost-session. Requires role_arn. Supports env.VAR_NAME and
-        vault.path references.
-  allOf:
-    - if:
-        anyOf:
-          - required: [external_id]
-            properties: {external_id: {$ref: '#/MCPSecretSet'}}
-          - required: [session_name]
-            properties: {session_name: {$ref: '#/MCPSecretSet'}}
-      then:
-        required: [role_arn]
-        properties:
-          role_arn: {$ref: '#/MCPSecretSet'}
-      description: external_id and session_name apply to role_arn.
-  additionalProperties: false
-  description: |
-    AWS SigV4 signing for auth_type "aws_sigv4". There are no static keys: the
-    credentials come from the environment Bifrost runs in. region, role_arn,
-    external_id and session_name accept a bare string on input and are returned
-    as `{value, ref, type}` objects in API responses. external_id is always
-    redacted; the other fields are redacted when held in a reference.
-
 MCPConnectionType:
   type: string
   enum: [http, stdio, sse, inprocess, openapi]
@@ -742,7 +683,7 @@ MCPClientCreateRequestBase:
         Required when creating a client with auth_type "client_credentials".
         Not accepted for connection_type "stdio" or "openapi".
     aws_sigv4:
-      $ref: '#/MCPAWSSigV4Config'
+      $ref: './common.yaml#/AWSSigV4Config'
       description: |
         Required when creating a client with auth_type "aws_sigv4". Not
         accepted for connection_type "stdio". `headers` and
@@ -1340,7 +1281,7 @@ MCPClientUpdateRequest:
         `partial_success`; the client retries with the new credentials, so do
         not resend them.
     aws_sigv4:
-      $ref: '#/MCPAWSSigV4Config'
+      $ref: './common.yaml#/AWSSigV4Config'
       description: |
         For `aws_sigv4` clients only. Omitted preserves the stored
         configuration; when sent, it replaces the stored block. On an enabled
@@ -1554,7 +1495,7 @@ MCPClientConfig:
         auth_method and signing_algorithm chosen on save. `client_id`,
         `client_secret` and `private_key` are redacted in this response.
     aws_sigv4:
-      $ref: '#/MCPAWSSigV4Config'
+      $ref: './common.yaml#/AWSSigV4Config'
       description: |
         For `aws_sigv4` clients only. `external_id` is always redacted in this
         response. `region`, `role_arn` and `session_name` are redacted when

@@ -11024,6 +11024,44 @@
       ],
       "additionalProperties": false
     },
+    "aws_sigv4_config": {
+      "type": "object",
+      "description": "AWS SigV4 signing settings. Bifrost signs every request with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first.",
+      "properties": {
+        "region": {
+          "type": "string",
+          "pattern": "^([a-z]{2}(-[a-z]+)+-[0-9]+|env\\..+|vault\\..+)$",
+          "description": "AWS region requests are signed for, such as us-east-1 or us-gov-west-1. Can use env. or vault. prefix."
+        },
+        "service": {
+          "type": "string",
+          "enum": ["", "bedrock-agentcore", "aws-mcp", "lambda", "execute-api"],
+          "description": "SigV4 signing name. Empty (default): bedrock-agentcore. aws-mcp for the AWS MCP Server, lambda for Lambda function URLs, execute-api for API Gateway."
+        },
+        "role_arn": {
+          "type": "string",
+          "pattern": "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[\\w+=,.@/-]+|env\\..+|vault\\..+)$",
+          "description": "IAM role to assume before signing. Omitted: sign with Bifrost's own identity. Can use env. or vault. prefix."
+        },
+        "external_id": {
+          "type": "string",
+          "description": "External ID for the AssumeRole call, when the role's trust policy requires one. Requires role_arn. Can use env. or vault. prefix."
+        },
+        "session_name": {
+          "type": "string",
+          "pattern": "^(|[\\w+=,.@-]{2,64}|env\\..+|vault\\..+)$",
+          "description": "Role session name. Empty (default): bifrost-session. Requires role_arn. Can use env. or vault. prefix."
+        }
+      },
+      "required": [
+        "region"
+      ],
+      "dependentRequired": {
+        "external_id": ["role_arn"],
+        "session_name": ["role_arn"]
+      },
+      "additionalProperties": false
+    },
     "agent_upstream_auth": {
       "type": "object",
       "description": "Authentication for upstream A2A agent requests. Secret values support env.<VAR> and vault.<key> references.",
@@ -11299,42 +11337,8 @@
           "description": "Authentication type for MCP connection"
         },
         "aws_sigv4": {
-          "type": "object",
-          "description": "AWS SigV4 signing for auth_type 'aws_sigv4': Bifrost signs every request to the MCP server (or, for connection_type 'openapi', to the upstream API) with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first. For Amazon Bedrock AgentCore Gateway and other AWS-hosted MCP servers that require IAM.",
-          "properties": {
-            "region": {
-              "type": "string",
-              "pattern": "^([a-z]{2}(-[a-z]+)+-[0-9]+|env\\..+|vault\\..+)$",
-              "description": "AWS region requests are signed for, such as us-east-1 or us-gov-west-1. Can use env. or vault. prefix."
-            },
-            "service": {
-              "type": "string",
-              "enum": ["", "bedrock-agentcore", "aws-mcp", "lambda", "execute-api"],
-              "description": "SigV4 signing name. Empty (default): bedrock-agentcore. aws-mcp for the AWS MCP Server, lambda for Lambda function URLs, execute-api for API Gateway."
-            },
-            "role_arn": {
-              "type": "string",
-              "pattern": "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[\\w+=,.@/-]+|env\\..+|vault\\..+)$",
-              "description": "IAM role to assume before signing. Omitted: sign with Bifrost's own identity. Can use env. or vault. prefix."
-            },
-            "external_id": {
-              "type": "string",
-              "description": "External ID for the AssumeRole call, when the role's trust policy requires one. Requires role_arn. Can use env. or vault. prefix."
-            },
-            "session_name": {
-              "type": "string",
-              "pattern": "^(|[\\w+=,.@-]{2,64}|env\\..+|vault\\..+)$",
-              "description": "Role session name. Empty (default): bifrost-session. Requires role_arn. Can use env. or vault. prefix."
-            }
-          },
-          "required": [
-            "region"
-          ],
-          "dependentRequired": {
-            "external_id": ["role_arn"],
-            "session_name": ["role_arn"]
-          },
-          "additionalProperties": false
+          "$ref": "#/$defs/aws_sigv4_config",
+          "description": "AWS SigV4 signing for auth_type 'aws_sigv4': Bifrost signs every request to the MCP server (or, for connection_type 'openapi', to the upstream API) with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first. For Amazon Bedrock AgentCore Gateway and other AWS-hosted MCP servers that require IAM."
         },
         "client_credentials": {
           "type": "object",
