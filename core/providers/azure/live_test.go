@@ -190,3 +190,29 @@ func TestLiveSessionContentIsUnsupported(t *testing.T) {
 		t.Fatalf("LiveSessionContent() = %+v, %+v; want unsupported_operation", content, bifrostErr)
 	}
 }
+
+// TestCreateLiveWebRTCSessionCarriesForwardedHeaders pins that the Azure Live WebRTC create
+// request carries the client header the provider's forward_headers list selected, with auth intact
+// and the unlisted header absent.
+func TestCreateLiveWebRTCSessionCarriesForwardedHeaders(t *testing.T) {
+	t.Parallel()
+	seen := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"session":{"id":"sess_123"},"transport":{"type":"webrtc","sdp":"v=0 answer"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	provider := &AzureProvider{client: &fasthttp.Client{}}
+	if _, bifrostErr := provider.CreateLiveWebRTCSession(azureForwardTestContext(t), liveTestKey(srv.URL+"/"), []byte(`{"session":{"model":"live-voice"},"transport":{"type":"webrtc","sdp":"v=0 offer"}}`)); bifrostErr != nil {
+		t.Fatalf("CreateLiveWebRTCSession() error = %v", bifrostErr.Error)
+	}
+	got := <-seen
+	if v := got.Values("X-Team-Id"); len(v) != 1 || v[0] != "client" {
+		t.Fatalf("x-team-id = %v, want the forwarded value once", v)
+	}
+	if got.Get("X-Unlisted") != "" || got.Get("api-key") != "azure-test-key" {
+		t.Fatalf("live create headers %v", got)
+	}
+}

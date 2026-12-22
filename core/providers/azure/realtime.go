@@ -171,6 +171,7 @@ func (provider *AzureProvider) ExchangeRealtimeWebRTCSDP(
 	}
 	req.SetBody(bodyBuf.Bytes())
 
+	providerUtils.SetForwardedHeaders(ctx, req)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {
@@ -278,6 +279,7 @@ func (provider *AzureProvider) CreateRealtimeClientSecret(
 	}
 	req.SetBody(normalizedBody)
 
+	providerUtils.SetForwardedHeaders(ctx, req)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -720,5 +723,52 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_ContinuesWithoutGovernan
 
 	if err := handler.evaluateMintingGovernance(bifrostCtx, schemas.OpenAI, "gpt-realtime"); err != nil {
 		t.Fatalf("unexpected governance error without plugin: %v", err)
+	}
+}
+
+// TestRealtimeClientSecretMintForwardsListedHeaders pins the mint call to the forward_headers
+// rule on the wire: the listed client header reaches the provider's client_secrets request and
+// replaces the provider's static value, an unlisted one does not, and the request context holds
+// no selection afterwards, so later work on it forwards nothing.
+func TestRealtimeClientSecretMintForwardsListedHeaders(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/realtime/client_secrets" {
+			select {
+			case seen <- r.Header.Clone():
+			default:
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"value":"ek_test","expires_at":4102444800}`))
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: upstream.URL}, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	provider := client.GetProviderByKey(schemas.OpenAI)
+	sessionProvider, ok := provider.(schemas.RealtimeSessionProvider)
+	require.True(t, ok)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	candidates := schemas.NewForwardCandidates(2)
+	candidates.Add("x-team-id", "t1")
+	candidates.Add("x-unlisted", "u")
+	ctx.SetForwardCandidates(candidates)
+
+	h := &RealtimeClientSecretsHandler{client: client}
+	_, bifrostErr := h.mintClientSecret(ctx, provider, schemas.OpenAI, sessionProvider, schemas.Key{ID: "test-key-1", Value: *schemas.NewSecretVar("sk-test")},
+		[]byte(`{"session":{"type":"realtime","model":"gpt-realtime"}}`))
+	require.Nil(t, bifrostErr)
+	require.Nil(t, ctx.ForwardedHeaders(), "the selection rides on the mint call alone, never on the request context")
+	select {
+	case got := <-seen:
+		require.Equal(t, []string{"t1"}, got.Values("X-Team-Id"), "the listed client header replaces the provider's static value")
+		require.Empty(t, got.Get("X-Unlisted"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("the mint request never reached the provider")
 	}
 }

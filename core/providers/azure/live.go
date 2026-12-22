@@ -94,6 +94,7 @@ func (provider *AzureProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostConte
 	}
 	req.SetBody(body)
 
+	providerUtils.SetForwardedHeaders(ctx, req)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {

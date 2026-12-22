@@ -5162,6 +5162,20 @@ var forwardEgressPaths = map[string]func(t *testing.T, ctx *schemas.BifrostConte
 		SetExtraHeadersHTTP(ctx, req, nil, nil)
 		return func(name string) []string { return req.Header.Values(name) }
 	},
+	// SetForwardedHeaders serves the realtime setup requests: the WebRTC SDP exchanges, Live session
+	// create and realtime client secrets.
+	"SetForwardedHeaders": func(t *testing.T, ctx *schemas.BifrostContext) func(string) []string {
+		req := fasthttp.AcquireRequest()
+		t.Cleanup(func() { fasthttp.ReleaseRequest(req) })
+		SetForwardedHeaders(ctx, req)
+		return func(name string) []string {
+			var out []string
+			for _, v := range req.Header.PeekAll(name) {
+				out = append(out, string(v))
+			}
+			return out
+		}
+	},
 }
 
 // TestEveryEgressDropsRefusedAndCredentialHeaders runs every refused and credential-bearing name
@@ -5427,4 +5441,70 @@ func TestPassthroughAndExtraHeaderSetsIgnoreUnselectedForwardCandidates(t *testi
 			t.Fatalf("streaming=%v: unexpected header on the wire:\n%s", streaming, with)
 		}
 	}
+}
+
+// TestSetForwardedHeadersOnSetupRequest pins the hand-built setup request path: the selection is
+// applied after static headers, content negotiation headers are never set from it, and a name the
+// context extra headers hold is left to them.
+func TestSetForwardedHeadersOnSetupRequest(t *testing.T) {
+	ctx := forwardedTestContext(t, map[string][]string{"x-shared": {"from-ctx"}})
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	req.Header.SetContentType("multipart/form-data; boundary=b")
+	req.Header.Set("x-static", "from-provider")
+	SetForwardedHeaders(ctx, req)
+	var teams []string
+	for _, v := range req.Header.PeekAll("x-team-id") {
+		teams = append(teams, string(v))
+	}
+	if strings.Join(teams, ",") != "t1,t2" {
+		t.Fatalf("x-team-id = %v", teams)
+	}
+	if got := req.Header.PeekAll("x-shared"); len(got) != 1 || string(got[0]) != "from-ctx" {
+		t.Fatalf("a name the context extra headers also hold carries their value, once, got %q", got)
+	}
+	if got := req.Header.PeekAll("x-static"); len(got) != 1 || string(got[0]) != "from-client" {
+		t.Fatalf("the forwarded value replaces the provider's static one, once, got %q", got)
+	}
+	if got := string(req.Header.ContentType()); got != "multipart/form-data; boundary=b" {
+		t.Fatalf("content type changed to %q", got)
+	}
+
+	// Membership decides: a name the context extra headers hold with no values suppresses the
+	// forwarded value, and the provider's static value stays.
+	suppressed := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(suppressed)
+	suppressed.Header.Set("x-static", "from-provider")
+	SetForwardedHeaders(forwardedTestContext(t, map[string][]string{"X-Static": {}}), suppressed)
+	if got := suppressed.Header.PeekAll("x-static"); len(got) != 1 || string(got[0]) != "from-provider" {
+		t.Fatalf("an empty context extra header must suppress the forwarded value, got %q", got)
+	}
+
+	plain := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(plain)
+	SetForwardedHeaders(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), plain)
+	if plain.Header.Peek("x-team-id") != nil {
+		t.Fatal("no selection: nothing applied")
+	}
+}
+
+// BenchmarkSetForwardedHeaders measures the setup request setter with no selection and with one.
+func BenchmarkSetForwardedHeaders(b *testing.B) {
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	off := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	on := forwardedTestContext(b, nil)
+	b.Run("off", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			SetForwardedHeaders(off, req)
+		}
+	})
+	b.Run("on", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			req.Header.Reset()
+			SetForwardedHeaders(on, req)
+		}
+	})
 }

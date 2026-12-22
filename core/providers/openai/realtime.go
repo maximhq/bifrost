@@ -128,6 +128,7 @@ func (provider *OpenAIProvider) exchangeWebRTCSDP(
 	}
 	req.SetBody(bodyBuf.Bytes())
 
+	providerUtils.SetForwardedHeaders(ctx, req)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {
@@ -247,6 +248,7 @@ func (provider *OpenAIProvider) CreateRealtimeClientSecret(
 	}
 	req.SetBody(normalizedBody)
 
+	providerUtils.SetForwardedHeaders(ctx, req)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {

@@ -194,7 +194,7 @@ func TestLiveSessionsBindToTheVirtualKeyThatOpenedThem(t *testing.T) {
 
 	// A WebRTC session is bound when the create response names it.
 	webrtc := open(t, "vk-a")
-	created, _, bifrostErr := createLiveWebRTCSession(webrtc, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
+	created, _, bifrostErr := createLiveWebRTCSession(nil, nil, webrtc, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
 	require.Nil(t, bifrostErr)
 	assert.Equal(t, "vk-a", store.owner(tables.ProviderObjectKindLiveSession, "openai", created.Session.ID), "the WebRTC create binds the session to the key that opened it")
 
@@ -279,7 +279,7 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	admission, bifrostErr := g.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off")
 	require.Nil(t, bifrostErr)
 	t.Cleanup(admission.cancel)
-	created, _, bifrostErr := createLiveWebRTCSession(admission, offer, "bifrost offer")
+	created, _, bifrostErr := createLiveWebRTCSession(nil, nil, admission, offer, "bifrost offer")
 	require.Nil(t, bifrostErr)
 	assert.Equal(t, "vk-a", store.owner(tables.ProviderObjectKindLiveSession, "openai", created.Session.ID), "the opener is recorded while the setting is off")
 	ctx, ok := resolve(t, g, "vk-b", created.Session.ID)
@@ -304,7 +304,7 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	admission, bifrostErr = failing.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off-failing")
 	require.Nil(t, bifrostErr)
 	t.Cleanup(admission.cancel)
-	_, _, bifrostErr = createLiveWebRTCSession(admission, offer, "bifrost offer")
+	_, _, bifrostErr = createLiveWebRTCSession(nil, nil, admission, offer, "bifrost offer")
 	require.NotNil(t, bifrostErr, "a session whose owner cannot be recorded is refused while the setting is off")
 }
 
@@ -421,7 +421,7 @@ func TestLiveSessionIsRefusedWhenItsOwnerCannotBeRecorded(t *testing.T) {
 		return admission
 	}
 
-	created, _, bifrostErr := createLiveWebRTCSession(open(t), []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
+	created, _, bifrostErr := createLiveWebRTCSession(nil, nil, open(t), []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
 	require.NotNil(t, bifrostErr, "a WebRTC session whose owner cannot be recorded is refused")
 	assert.Nil(t, created)
 	assert.Equal(t, 500, *bifrostErr.StatusCode)
@@ -464,7 +464,7 @@ func TestLiveSessionWithAVirtualKeyIsRefusedWithoutAConfigStore(t *testing.T) {
 	admission, bifrostErr = g.admit(&sessionHeaders{}, liveCallerCtx(t, ""), map[any]any{}, path, target, "bf-nostore-none")
 	require.Nil(t, bifrostErr, "a session opened with no virtual key is admitted without a config store")
 	t.Cleanup(admission.cancel)
-	created, _, bifrostErr := createLiveWebRTCSession(admission, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
+	created, _, bifrostErr := createLiveWebRTCSession(nil, nil, admission, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
 	require.Nil(t, bifrostErr, "a session opened with no virtual key still opens without a config store")
 	assert.NotNil(t, created)
 }

@@ -379,6 +379,52 @@ func TestNewRealtimeRelayContextCarriesRequestGrant(t *testing.T) {
 	}
 }
 
+// TestWebRTCExchangeForwardsOnSetupOnly pins provider forwarding on the WebRTC SDP routes: the relay
+// context carries the request's candidates (never a selection), the shared bound exchange that both
+// the GA and the legacy route use selects for the provider that performs the exchange, and the
+// relay context, from which every turn derives, holds no selection afterwards.
+func TestWebRTCExchangeForwardsOnSetupOnly(t *testing.T) {
+	requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	candidates := schemas.NewForwardCandidates(2)
+	candidates.Add("x-team-id", "client")
+	candidates.Add("x-unlisted", "u")
+	requestCtx.SetForwardCandidates(candidates)
+	relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+	defer relayCancel()
+	if relayCtx.ForwardCandidates() != candidates || relayCtx.ForwardedHeaders() != nil {
+		t.Fatal("the relay context carries the candidates and no selection")
+	}
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: "http://upstream.invalid"}, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown()
+	store := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+	}}
+	store.RebuildProviderForwardMatcher()
+	for _, route := range []string{"ga", "legacy"} {
+		var exchanged []string
+		bound := bindWebRTCExchange(client, store, client.GetProviderByKey(schemas.OpenAI), schemas.OpenAI, func(exCtx *schemas.BifrostContext, offer string) (string, *schemas.BifrostError) {
+			exchanged = exCtx.ForwardedHeaders().Names()
+			return "answer", nil
+		})
+		if answer, bifrostErr := bound(relayCtx, "offer"); bifrostErr != nil || answer != "answer" {
+			t.Fatalf("%s: %q %v", route, answer, bifrostErr)
+		}
+		if strings.Join(exchanged, ",") != "x-team-id" {
+			t.Fatalf("%s: the exchange carries the listed header only, got %v", route, exchanged)
+		}
+		if relayCtx.ForwardedHeaders() != nil {
+			t.Fatalf("%s: relay turns must not inherit the exchange's selection", route)
+		}
+	}
+}
+
 // A session on an errors_only provider must carry the mode to every turn, through the relay too,
 // so the logging plugin keeps raw payloads off successful turns.
 func TestRealtimeRawModeReachesTurnContexts(t *testing.T) {

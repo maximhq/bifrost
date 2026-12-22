@@ -351,9 +351,9 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
 	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
-	boundExchange := func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
+	boundExchange := bindWebRTCExchange(h.client, h.config, rtProvider, providerKey, func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
 		return exchangeSDP(rCtx, authKey, upstreamOffer, sessionJSON)
-	}
+	})
 
 	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
 	// The relay exchanges its SDP through rtProvider, and every turn derives from relayCtx.
@@ -754,6 +754,17 @@ func (m *realtimeWebRTCMessages) closed() {
 	m.session.ClearRealtimeTurnHooks()
 }
 
+// bindWebRTCExchange wraps a GA or legacy SDP exchange so the provider's forward_headers selection
+// rides on the exchange alone: it selects, with the matcher compiled for provider (the instance
+// that performs the exchange), on a delivery scope of the relay context, so relay turns that
+// derive from the relay context never inherit it. Setup only; O(C) for C candidates.
+func bindWebRTCExchange(client *bifrost.Bifrost, store lib.HandlerStore, provider any, providerKey schemas.ModelProvider, exchange func(*schemas.BifrostContext, string) (string, *schemas.BifrostError)) func(*schemas.BifrostContext, string) (string, *schemas.BifrostError) {
+	return func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
+		matcher, _ := sessionForwardMatcher(client, store, provider, providerKey)
+		return exchange(forwardSetupContext(rCtx, matcher), upstreamOffer)
+	}
+}
+
 // newRealtimeRelayContext snapshots session-safe setup values without retaining
 // the HTTP request's cancellation or request-only plugin metadata.
 func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.BifrostContext, context.CancelFunc) {
@@ -822,6 +833,13 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 	// carry a grant and governance would refuse each one.
 	if g := requestCtx.Grant(); g != nil {
 		relayCtx.SetGrant(g)
+	}
+
+	// Carry the request's provider-forwarding candidates, never a selection: the SDP exchange
+	// selects for its provider on a context of its own (bindWebRTCExchange), and every later
+	// egress selects for the provider it calls.
+	if candidates := requestCtx.ForwardCandidates(); candidates != nil {
+		relayCtx.SetForwardCandidates(candidates)
 	}
 
 	// Tag the relay context with transport type for downstream logging/metadata.

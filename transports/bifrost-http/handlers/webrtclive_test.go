@@ -2,13 +2,18 @@ package handlers
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,7 +82,7 @@ func TestCreateLiveWebRTCSessionSendsBifrostOffer(t *testing.T) {
 	}
 	body := []byte(`{"session":{"model":"gpt-live-1","instructions":"Be brief.","client":{"data_channel":{"allowed_client_events":["session.close"],"allowed_server_events":[{"type":"session.started"},{"type":"session.closed"},{"type":"error"}]}}},"transport":{"type":"webrtc","sdp":"browser offer"}}`)
 
-	created, filter, bifrostErr := createLiveWebRTCSession(admission, body, "bifrost offer")
+	created, filter, bifrostErr := createLiveWebRTCSession(nil, nil, admission, body, "bifrost offer")
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, filter)
 	assert.Equal(t, "live_webrtc", created.Session.ID)
@@ -199,7 +204,7 @@ func TestLiveWebRTCServerEventPermissionsRejectBeforeProviderCreate(t *testing.T
 	t.Parallel()
 	provider := &fakeLiveWebRTCProvider{}
 	admission := &liveAdmission{liveTarget: liveTarget{provider: provider}}
-	_, _, bifrostErr := createLiveWebRTCSession(admission, []byte(`{"session":{"client":{"data_channel":{"allowed_server_events":[{"type":"response.event"}]}}}}`), "offer")
+	_, _, bifrostErr := createLiveWebRTCSession(nil, nil, admission, []byte(`{"session":{"client":{"data_channel":{"allowed_server_events":[{"type":"response.event"}]}}}}`), "offer")
 	require.NotNil(t, bifrostErr)
 	assert.Equal(t, 400, *bifrostErr.StatusCode)
 	assert.Empty(t, provider.body, "invalid permissions must not create a billable upstream session")
@@ -718,7 +723,7 @@ func TestLiveWebRTCSetupFailureSettlesCreatedSession(t *testing.T) {
 				ctx:        schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
 				meter:      meter,
 			}
-			created, _, setupErr := createLiveWebRTCSession(admission, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"browser"}}`), "relay")
+			created, _, setupErr := createLiveWebRTCSession(nil, nil, admission, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"browser"}}`), "relay")
 			if tc.refuse {
 				require.Nil(t, created)
 				require.NotNil(t, setupErr)
@@ -793,4 +798,55 @@ func BenchmarkLiveWebRTCFromBrowser(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestCreateLiveWebRTCSessionForwardsOnSetupOnly pins that a Live WebRTC session's create request
+// carries the provider's forwarded client headers and that the selection never lands on the
+// session context the relay lives on: it is made on a delivery scope used for the create request alone.
+func TestCreateLiveWebRTCSessionForwardsOnSetupOnly(t *testing.T) {
+	var mu sync.Mutex
+	var seen []http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Clone())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"session":{"id":"live_webrtc"},"transport":{"type":"webrtc","sdp":"v=0 answer"}}`))
+	}))
+	defer server.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: server.URL}, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+	}}
+	config.RebuildProviderForwardMatcher()
+	provider, ok := client.GetProviderByKey(schemas.OpenAI).(schemas.LiveProvider)
+	require.True(t, ok)
+
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	sessionCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	candidates := schemas.NewForwardCandidates(1)
+	candidates.Add("x-team-id", "client")
+	sessionCtx.SetForwardCandidates(candidates)
+	admission := &liveAdmission{
+		liveTarget: liveTarget{provider: provider, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1"},
+		ctx:        sessionCtx,
+		key:        schemas.Key{ID: "test-key-1", Value: *schemas.NewSecretVar("sk-test")},
+		meter:      meter,
+	}
+	_, _, bifrostErr := createLiveWebRTCSession(client, config, admission, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"browser"}}`), "bifrost offer")
+	require.Nil(t, bifrostErr)
+	mu.Lock()
+	got := slices.Clone(seen)
+	mu.Unlock() // released before any assertion, so a failure cannot leave another reader blocked
+	require.Len(t, got, 1)
+	require.Equal(t, []string{"client"}, got[0].Values("X-Team-Id"), "the create request carries the forwarded header")
+	require.Nil(t, sessionCtx.ForwardedHeaders(), "the session context the relay lives on holds no selection after setup")
+	meter.finish(0)
 }
