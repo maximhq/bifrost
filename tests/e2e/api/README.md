@@ -172,21 +172,22 @@ provider calls and are skipped unless `azureStreamPreambleFixture=1`.
 Start the fixture:
 
 ```bash
-node tests/e2e/api/runners/azure-stream-preamble-fixture.mjs
+AZURE_STREAM_FIXTURE_PORT=8789 node tests/e2e/api/runners/azure-stream-preamble-fixture.mjs
 ```
+
+The explicit port keeps the fixture aligned with the Azure endpoints in the dedicated config.
 
 Start an isolated gateway on a free port with the dedicated config:
 
 ```bash
-{ [ -f go.work ] && grep -q './core' go.work && grep -q './transports' go.work; } || make setup-workspace
+# Recreates go.work from scratch; custom workspace entries are not preserved.
+make setup-workspace
 azure_fixture_dir=$(mktemp -d)
 cp tests/e2e/api/provider_config/azure-count-tokens-baseurl.config.json "$azure_fixture_dir/config.json"
 mkdir -p transports/bifrost-http/ui
 touch transports/bifrost-http/ui/.tmp
 go run ./transports/bifrost-http -app-dir "$azure_fixture_dir" -host 127.0.0.1 -port 8790
 ```
-
-`make setup-workspace` recreates `go.work` from scratch, so custom workspace entries are not preserved.
 
 Run the cases in a third terminal:
 
