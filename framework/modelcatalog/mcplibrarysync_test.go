@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -457,17 +458,18 @@ func TestCommunityMCPLibraryKeenableEntry(t *testing.T) {
 	t.Parallel()
 
 	catalogPath := communityMCPLibraryCatalogPath(t)
-	entries, err := fetchMCPLibrary(context.Background(), "file://"+catalogPath, false)
+	catalogURL := url.URL{Scheme: "file", Path: filepath.ToSlash(catalogPath)}
+	entries, err := fetchMCPLibrary(context.Background(), catalogURL.String(), false)
 	require.NoError(t, err)
 
-	var keenable *MCPLibraryEntry
-	for i := range entries {
-		if entries[i].Name == "Keenable" {
-			keenable = &entries[i]
-			break
+	var matches []MCPLibraryEntry
+	for _, entry := range entries {
+		if entry.Name == "Keenable" {
+			matches = append(matches, entry)
 		}
 	}
-	require.NotNil(t, keenable, "community catalog must include a Keenable entry")
+	require.Len(t, matches, 1, "community catalog must include exactly one Keenable entry")
+	keenable := matches[0]
 
 	require.Equal(t, schemas.MCPConnectionTypeHTTP, keenable.ConnectionType)
 	require.Equal(t, "https://api.keenable.ai/mcp", keenable.ConnectionURL)
