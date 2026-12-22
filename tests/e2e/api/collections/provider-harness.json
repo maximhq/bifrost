@@ -395216,6 +395216,191 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Cloud Code passthrough for Google account sign-in (cloud code passthrough)",
+      "description": "/cloudcode_passthrough and /cloudcode_daily_passthrough forward the two Cloud Code model calls on the caller's own Google token. An invalid token is refused by Google itself, which shows the call was forwarded without a stored key and costs nothing. Needs a configured gemini provider.",
+      "item": [
+        {
+          "name": "600.1 gemini/gemini-3.7-flash generateContent forwards the caller's Google token [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refusal of the caller token by Google is returned', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "});",
+                  "pm.test('the call reached Google on the caller token', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
+                  "  pm.expect(pm.response.text()).to.include('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini-3.7-flash\",\n  \"request\": {\n    \"contents\": [{\"role\": \"user\", \"parts\": [{\"text\": \"hi\"}]}]\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.2 gemini/gemini-3.7-flash streamGenerateContent on the daily host forwards the caller's Google token [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the refusal of the caller token by Google is returned', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "});",
+                  "pm.test('the call reached Google on the caller token', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough_stream');",
+                  "  pm.expect(pm.response.text()).to.include('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini-3.7-flash\",\n  \"request\": {\n    \"contents\": [{\"role\": \"user\", \"parts\": [{\"text\": \"hi\"}]}]\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/cloudcode_daily_passthrough/v1internal:streamGenerateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cloudcode_daily_passthrough",
+                "v1internal:streamGenerateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.3 gemini/gemini-3.7-flash a call without a Google token is refused by Bifrost [EXPECT-401]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('no stored key is used in place of the missing token', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(401);",
+                  "});",
+                  "pm.test('Bifrost refused it before any upstream call', function () {",
+                  "  pm.expect(pm.response.text()).to.include('Google access token');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini-3.7-flash\",\n  \"request\": {\n    \"contents\": [{\"role\": \"user\", \"parts\": [{\"text\": \"hi\"}]}]\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.4 gemini/gemini-3.7-flash other Cloud Code operations have no route [EXPECT-4XX]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('only the two model calls are forwarded', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.be.oneOf([404, 405]); // 405 when the gateway serves the dashboard",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini-3.7-flash\",\n  \"request\": {\n    \"contents\": [{\"role\": \"user\", \"parts\": [{\"text\": \"hi\"}]}]\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/cloudcode_passthrough/v1internal:loadCodeAssist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:loadCodeAssist"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

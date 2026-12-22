@@ -4440,6 +4440,16 @@ func (provider *GeminiProvider) ContainerFileDelete(_ *schemas.BifrostContext, _
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.ContainerFileDeleteRequest, provider.GetProviderKey())
 }
 
+// passthroughUpstream returns the base URL and the configured headers a passthrough call is sent
+// with. A host-backed route names its own upstream and takes the caller's credential, so the
+// provider's configured headers, which can carry an operator key, stay off that host.
+func (provider *GeminiProvider) passthroughUpstream(req *schemas.BifrostPassthroughRequest) (string, map[string]schemas.SecretVar) {
+	if req.UpstreamURL != "" {
+		return req.UpstreamURL, nil
+	}
+	return provider.networkConfig.BaseURL, provider.networkConfig.ExtraHeaders
+}
+
 func (provider *GeminiProvider) Passthrough(
 	ctx *schemas.BifrostContext,
 	key schemas.Key,
@@ -4448,7 +4458,8 @@ func (provider *GeminiProvider) Passthrough(
 	if err := providerUtils.CheckOperationAllowed(schemas.Gemini, provider.customProviderConfig, schemas.PassthroughRequest); err != nil {
 		return nil, err
 	}
-	url, err := providerUtils.BuildPassthroughURL(provider.networkConfig.BaseURL, req.Path, req.RawQuery)
+	baseURL, extraHeaders := provider.passthroughUpstream(req)
+	url, err := providerUtils.BuildPassthroughURL(baseURL, req.Path, req.RawQuery)
 	if err != nil {
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
@@ -4463,7 +4474,7 @@ func (provider *GeminiProvider) Passthrough(
 	fasthttpReq.Header.SetMethod(req.Method)
 	fasthttpReq.SetRequestURI(url)
 
-	providerUtils.SetExtraHeaders(ctx, fasthttpReq, provider.networkConfig.ExtraHeaders, nil)
+	providerUtils.SetExtraHeaders(ctx, fasthttpReq, extraHeaders, nil)
 
 	for k, v := range req.SafeHeaders {
 		fasthttpReq.Header.Set(k, v)
@@ -4535,7 +4546,8 @@ func (provider *GeminiProvider) PassthroughStream(
 		return nil, err
 	}
 
-	url, err := providerUtils.BuildPassthroughURL(provider.networkConfig.BaseURL, req.Path, req.RawQuery)
+	baseURL, extraHeaders := provider.passthroughUpstream(req)
+	url, err := providerUtils.BuildPassthroughURL(baseURL, req.Path, req.RawQuery)
 	if err != nil {
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
@@ -4552,7 +4564,7 @@ func (provider *GeminiProvider) PassthroughStream(
 	fasthttpReq.Header.SetMethod(req.Method)
 	fasthttpReq.SetRequestURI(url)
 
-	providerUtils.SetExtraHeaders(ctx, fasthttpReq, provider.networkConfig.ExtraHeaders, nil)
+	providerUtils.SetExtraHeaders(ctx, fasthttpReq, extraHeaders, nil)
 	for k, v := range req.SafeHeaders {
 		fasthttpReq.Header.Set(k, v)
 	}

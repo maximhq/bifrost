@@ -205,6 +205,18 @@ func TestExtractGeminiPassthroughUsage(t *testing.T) {
 	}
 }
 
+// TestExtractCloudCodePassthroughUsage verifies usage is read from the answer a Cloud Code envelope
+// wraps, and that the envelope is unwrapped only on Cloud Code paths.
+func TestExtractCloudCodePassthroughUsage(t *testing.T) {
+	const body = `{"response":{"candidates":[],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7}},"traceId":"t"}`
+	for _, path := range []string{"/v1internal:generateContent", "/v1internal:streamGenerateContent"} {
+		geminiMustLLM(t, gemini.ExtractGeminiPassthroughUsage(path, nil, []byte(body)), 3, 4, 7)
+	}
+	if usage := gemini.ExtractGeminiPassthroughUsage("/models/m:generateContent", nil, []byte(body)); usage != nil {
+		t.Fatalf("envelope read on the public API path: %+v", usage)
+	}
+}
+
 func TestHasGeminiPassthroughUsage(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -214,6 +226,7 @@ func TestHasGeminiPassthroughUsage(t *testing.T) {
 		{"usageMetadata", `{"usageMetadata":{"totalTokenCount":5}}`, true},
 		{"interactions top-level usage", `{"usage":{"total_tokens":5}}`, true},
 		{"interactions nested", `{"interaction":{"usage":{"total_tokens":5}}}`, true},
+		{"cloud code envelope", `{"response":{"usageMetadata":{"totalTokenCount":5}}}`, true},
 		{"content chunk (no usage)", `{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}`, false},
 	}
 	for _, tt := range tests {

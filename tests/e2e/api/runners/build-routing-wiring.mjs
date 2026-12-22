@@ -409,6 +409,9 @@ function vkWeightAssertLines(step, jsNameOf) {
 // Step expansion
 // --------------------------------------------------------------------------- //
 
+// A JSON request whose body is a collection variable holding the whole document.
+const rawRequest = (method, path, raw) => ({ method, header: [{ key: "Content-Type", value: "application/json" }], url: url(path), body: { mode: "raw", raw } });
+
 function expandScenario(sc) {
   const sid = sc.id;
   const seg = providerSeg(sid);
@@ -451,6 +454,7 @@ function expandScenario(sc) {
   let counter = 0;
   let ordinal = 0;
   let hasVk = false;
+  let changesDirectKeys = false;
   const nextId = (tag) => `rt-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
@@ -476,7 +480,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "passthrough", "keyDistribution", "providerDistribution"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -560,6 +564,64 @@ function expandScenario(sc) {
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
           events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      case "directKeys": {
+        // Sets allow_direct_keys for the steps after it. The client config is read first and kept for
+        // the generated teardown, which restores it. The server reports log_retention_days 0 when it
+        // is unset but refuses 0 on a write, so an unset value is written as 365, its default.
+        const readName = uniq("read the client config");
+        items.push(item(nextId("read-config"), readName, request("GET", url(["api", "config"]), null), events(null, singleTest(readName, [
+          "if (pm.response.code !== 200) { throw new Error('config status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          "var cc = (pm.response.json() || {}).client_config;",
+          "if (!cc) { throw new Error('no client_config in ' + pm.response.text()); }",
+          "if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+          ...(changesDirectKeys ? [] : [`pm.collectionVariables.set('dkrestore_${sid}', JSON.stringify({ client_config: cc }));`]),
+          `cc.allow_direct_keys = ${JSON.stringify(step.allow)};`,
+          `pm.collectionVariables.set('dkbody_${sid}', JSON.stringify({ client_config: cc }));`,
+        ], cleanupTarget))));
+        changesDirectKeys = true;
+        const writeName = uniq(step.allow ? "allow direct keys" : "disallow direct keys");
+        items.push(item(nextId("direct-keys"), writeName, rawRequest("PUT", ["api", "config"], `{{dkbody_${sid}}}`),
+          events(null, mutationTest(writeName, [200], cleanupTarget))));
+        break;
+      }
+      case "passthrough": {
+        // One call on a passthrough route that forwards the caller's own credential. The credential is
+        // invalid, so the call costs nothing: expectForwarded asserts the refusal came from the service
+        // itself (the response names the passthrough request type, set once a call was sent), and a call
+        // without it must be refused by Bifrost before it is sent. The request id is kept as
+        // reqid_<sid> for assertPassthroughLog.
+        const name = uniq(step.label);
+        const pre = [
+          `var rid = 'rw-${sid}-${String(ordinal).padStart(2, "0")}-' + pm.variables.get('run_id');`,
+          `pm.collectionVariables.set('reqid_${sid}', rid);`,
+          "pm.request.headers.upsert({ key: 'x-request-id', value: rid });",
+        ];
+        const lines = [
+          `if (pm.response.code !== ${step.expectStatus}) { throw new Error('expected status ${step.expectStatus} got ' + pm.response.code + ' body ' + pm.response.text()); }`,
+          "var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+          `if (sentAs !== ${JSON.stringify(step.expectForwarded || "")}) { throw new Error('x-bifrost-request-type=' + sentAs + ' expected ${step.expectForwarded || "none: the call must not be sent"}'); }`,
+          ...(step.expectErrorSubstr ? [`if (pm.response.text().indexOf(${JSON.stringify(step.expectErrorSubstr)}) < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + ${JSON.stringify(step.expectErrorSubstr)}); }`] : []),
+        ];
+        const headers = Object.entries(step.headers || {}).map(([k, value]) => ({ key: k, value }));
+        items.push(item(nextId("passthrough"), name, request("POST", url(step.path, step.query), step.body, headers),
+          events(pre, singleTest(name, lines, cleanupTarget))));
+        break;
+      }
+      case "assertPassthroughLog": {
+        // The last passthrough call's own log row: the provider it went to, and no stored key on it.
+        const name = uniq(step.label);
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+          "var row = pm.response.json() || {};",
+          `var providerName = ${jsNameOf(step.providerRef)};`,
+          "if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+          `if (row.status !== ${JSON.stringify(step.expectStatus)}) { throw new Error('log status=' + row.status); }`,
+          "if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+        ];
+        items.push(item(nextId("assert-passthrough-log"), name, request("GET", url(["api", "logs", `{{reqid_${sid}}}`]), null),
+          events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
         break;
       }
       case "storageRoute": {
@@ -790,6 +852,17 @@ function expandScenario(sc) {
       request("DELETE", url(["api", "providers", nameOf(ref)]), null),
       events(null, cleanupTest(cname))));
   }
+  if (changesDirectKeys) {
+    // Unlike a delete, a restore that fails leaves the server changed, so only 200 passes. It is
+    // skipped when the config was never read, since nothing was changed then.
+    const cname = `cleanup: restore the client config [${sid}]`;
+    cleanupItems.push(item(`rt-${sid}-cleanup-config`, cname, rawRequest("PUT", ["api", "config"], `{{dkrestore_${sid}}}`),
+      events([`if (!pm.collectionVariables.get('dkrestore_${sid}')) { pm.execution.skipRequest(); }`], [
+        `pm.test(${JSON.stringify(cname)}, function () {`,
+        "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+        "});",
+      ])));
+  }
 
   return {
     name: sc.title,
@@ -802,6 +875,34 @@ function expandScenario(sc) {
 // --------------------------------------------------------------------------- //
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
+
+// Cloud Code's request body, and the headers of a caller signed in with an invalid Google token.
+const CLOUD_CODE_BODY = { model: "gemini-3.7-flash", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } };
+const GOOGLE_CALLER = { Authorization: "Bearer ya29.synthetic-invalid" };
+
+// Google's answer to a bad Authorization token. A token sent as an API key gets a different message.
+const GOOGLE_TOKEN_REFUSED = "Request had invalid authentication credentials";
+
+// The Cloud Code calls under one direct-key setting: both routes forward the caller's token, one
+// buffered and one streamed, with and without x-bf-direct-key: true, and a call without a token is
+// refused.
+const cloudCodeSteps = (allow) => {
+  const setting = `direct keys ${allow ? "on" : "off"}`;
+  return [
+    { type: "directKeys", allow },
+    ...[false, true].flatMap((flagged) => {
+      const headers = flagged ? { ...GOOGLE_CALLER, "x-bf-direct-key": "true" } : GOOGLE_CALLER;
+      const how = flagged ? `x-bf-direct-key, ${setting}` : setting;
+      return [
+        { type: "passthrough", path: ["cloudcode_passthrough", "v1internal:generateContent"], headers, body: CLOUD_CODE_BODY, expectStatus: 401, expectForwarded: "passthrough", expectErrorSubstr: GOOGLE_TOKEN_REFUSED, label: `generateContent is sent on the caller's Google token (${how})` },
+        { type: "assertPassthroughLog", expectStatus: "error", waitSeconds: 2, label: `log: Gemini, no stored key (generateContent, ${how})` },
+        { type: "passthrough", path: ["cloudcode_daily_passthrough", "v1internal:streamGenerateContent"], query: [{ key: "alt", value: "sse" }], headers, body: CLOUD_CODE_BODY, expectStatus: 401, expectForwarded: "passthrough_stream", expectErrorSubstr: GOOGLE_TOKEN_REFUSED, label: `streamGenerateContent is sent on the caller's Google token (${how})` },
+        { type: "assertPassthroughLog", expectStatus: "error", waitSeconds: 2, label: `log: Gemini, no stored key (streamGenerateContent, ${how})` },
+      ];
+    }),
+    { type: "passthrough", path: ["cloudcode_passthrough", "v1internal:generateContent"], body: CLOUD_CODE_BODY, expectStatus: 401, expectErrorSubstr: "Google access token", label: `a call without a Google token is refused and never sent on the stored key (${setting})` },
+  ];
+};
 
 const SCENARIOS = [
   {
@@ -1401,6 +1502,17 @@ const SCENARIOS = [
       { type: "route", model: MODEL_B, expectStatus: 200, label: "initial request routes with no tier set" },
       { type: "updateKey", key: key({ id: "k1", models: ["*"], serviceTier: "auto" }), label: "update key to add service_tier=auto" },
       { type: "route", model: MODEL_B, expectStatus: 200, label: "next request routes after tier is set" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "cloudcode-caller-token",
+    title: "The Cloud Code passthrough routes use the caller's Google token, never a stored key",
+    description: "A standard Gemini provider holds a stored key. Calls on /cloudcode_passthrough and /cloudcode_daily_passthrough carry an invalid Google sign-in token: Google's own 401 comes back and the log row names no stored key, buffered and streamed, with and without x-bf-direct-key: true, whether allow_direct_keys is off or on. A call without a token is refused with 401 and never sent. Costs nothing. Serial-only (global provider).",
+    steps: [
+      { type: "addProvider", providerKind: "standard", providerType: "gemini", keys: [key({ id: "kg", models: ["*"], badKey: true })] },
+      ...cloudCodeSteps(false),
+      ...cloudCodeSteps(true),
       { type: "cleanup" },
     ],
   },
