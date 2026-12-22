@@ -858,13 +858,63 @@ func (p *OtelPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifros
 	return nil
 }
 
-// PreLLMHook is a no-op - tracing is handled via the Inject method.
-// The OTEL plugin receives completed traces from TracingMiddleware.
-func (p *OtelPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+// PreLLMHook clears the chunks a failed attempt of the same trace left in the stream
+// accumulator: a fallback's chunk indexes start over, so its chunks would otherwise be
+// dropped as duplicates. Spans themselves arrive through Inject.
+func (p *OtelPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if ctx != nil && req != nil && isTextOutputStream(req.RequestType) && p.exportsContent() {
+		if tracer, traceID, err := bifrost.GetTracerFromContext(ctx); err == nil {
+			tracer.ResetStreamAccumulator(traceID)
+		}
+	}
 	return req, nil, nil
 }
 
-// PostLLMHook records the cache-hit metric. Every other metric is derived from the
+// exportsContent reports whether any profile exports message content on its spans.
+func (p *OtelPlugin) exportsContent() bool {
+	for _, t := range p.targets {
+		if t.client != nil && !t.disableContentLogging {
+			return true
+		}
+	}
+	return false
+}
+
+// isTextOutputStream reports whether a request streams output that its span carries as
+// text. Audio and image streams are left out: accumulating them would hold their bytes
+// for a span that never shows them.
+func isTextOutputStream(requestType schemas.RequestType) bool {
+	switch requestType {
+	case schemas.ChatCompletionStreamRequest, schemas.TextCompletionStreamRequest,
+		schemas.ResponsesStreamRequest, schemas.ResponsesRetrieveStreamRequest, schemas.WebSocketResponsesRequest:
+		return true
+	}
+	return false
+}
+
+// accumulateStreamOutput feeds a stream chunk to the tracer's accumulator, which puts the
+// whole reply on the LLM span when the stream ends. The accumulator is shared and keeps
+// each chunk once, so other plugins may feed it too. It is not cleaned up here: plugins
+// whose hooks run after this one still read it, and the transport reaps it when the
+// stream ends.
+func (p *OtelPlugin) accumulateStreamOutput(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
+	if ctx == nil || (resp == nil && bifrostErr == nil) || !p.exportsContent() {
+		return
+	}
+	requestType, _, _, _ := bifrost.GetResponseFields(resp, bifrostErr)
+	if !isTextOutputStream(requestType) {
+		return
+	}
+	tracer, traceID, err := bifrost.GetTracerFromContext(ctx)
+	if err != nil {
+		return
+	}
+	isFinalChunk := bifrost.IsFinalChunk(ctx) || (resp == nil && bifrostErr != nil)
+	tracer.ProcessStreamingChunk(ctx, traceID, isFinalChunk, resp, bifrostErr)
+}
+
+// PostLLMHook accumulates streamed output for the LLM span and records the cache-hit
+// metric. Every other metric is derived from the
 // completed trace in recordMetricsFromTrace, but semantic-cache hits short-circuit the
 // request in a PreHook before any llm.call span exists, so the cache signal never reaches
 // a span. We therefore read cache metadata through the compatibility response field here, mirroring how the
@@ -873,6 +923,7 @@ func (p *OtelPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostR
 // This is the ONLY place RecordCacheHit is called — do not also emit it from
 // recordMetricsFromTrace, or cache hits will double-count.
 func (p *OtelPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.accumulateStreamOutput(ctx, resp, bifrostErr)
 	// Once per request, not per stream chunk: the final (or only) call, or any error.
 	if len(p.customLabelKeys) > 0 && ctx != nil {
 		requestType, _, _, _ := bifrost.GetResponseFields(resp, bifrostErr)
