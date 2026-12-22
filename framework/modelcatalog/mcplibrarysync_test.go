@@ -439,3 +439,38 @@ func TestCatalogCarriesURLRulesFromConfig(t *testing.T) {
 	require.False(t, mc.datasheet.URLPublicOnly())
 	require.False(t, mc.datasheet.ModelParametersURLPublicOnly())
 }
+
+// communityMCPLibraryCatalogPath returns the path to the community catalog
+// shipped in the repository. Tests run with the package directory as cwd.
+func communityMCPLibraryCatalogPath(t *testing.T) string {
+	t.Helper()
+	rel := filepath.Join("..", "..", "community", "mcp-library", "servers.json")
+	abs, err := filepath.Abs(rel)
+	require.NoError(t, err)
+	require.FileExists(t, abs, "community MCP library catalog must be present in the repo checkout")
+	return abs
+}
+
+// TestCommunityMCPLibraryKeenableEntry pins the shipped Keenable catalog row so
+// endpoint and header-auth metadata are not dropped by mistake.
+func TestCommunityMCPLibraryKeenableEntry(t *testing.T) {
+	t.Parallel()
+
+	catalogPath := communityMCPLibraryCatalogPath(t)
+	entries, err := fetchMCPLibrary(context.Background(), "file://"+catalogPath, false)
+	require.NoError(t, err)
+
+	var keenable *MCPLibraryEntry
+	for i := range entries {
+		if entries[i].Name == "Keenable" {
+			keenable = &entries[i]
+			break
+		}
+	}
+	require.NotNil(t, keenable, "community catalog must include a Keenable entry")
+
+	require.Equal(t, schemas.MCPConnectionTypeHTTP, keenable.ConnectionType)
+	require.Equal(t, "https://api.keenable.ai/mcp", keenable.ConnectionURL)
+	require.Equal(t, schemas.MCPAuthTypeHeaders, keenable.AuthType)
+	require.Equal(t, []string{"X-API-Key"}, keenable.RequiredHeaderKeys)
+}
