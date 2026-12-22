@@ -177,7 +177,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		sessionReq.Model = aliasConfig.ModelID
 	}
 
-	speech, bifrostErr := provider.OpenSpeechSession(ctx, key, &sessionReq, h.dialer(req.Provider, key))
+	speech, bifrostErr := provider.OpenSpeechSession(ctx, key, &sessionReq, h.dialer(provider, req.Provider, key))
 	if bifrostErr != nil {
 		failure = bifrostErr
 		clientConn.writeRealtimeError(failure)
@@ -246,13 +246,13 @@ func (h *WSSpeechSessionHandler) noIncrementalSpeechMessage(providerKey schemas.
 }
 
 // dialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
-func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
+func (h *WSSpeechSessionHandler) dialer(provider any, providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
 	var proxyConfig *schemas.ProxyConfig
 	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
 		proxyConfig = providerCfg.ProxyConfig
 	}
-	return func(_ *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
-		upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
+	return func(ctx *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		upstream, err := getSessionUpstream(h.pool, h.client, h.config, provider, ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, headers, proxyConfig)
 		if err != nil {
 			// Only the status reaches the client; the URL and body stay in the server log.
 			logger.Warn("speech session dial failed: %v", err)

@@ -256,7 +256,11 @@ func (h *WSLiveHandler) dial(ctx *schemas.BifrostContext, provider schemas.LiveP
 	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
 		proxyConfig = providerCfg.ProxyConfig
 	}
-	upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: wsURL}, mapToHTTPHeader(headers), proxyConfig)
+	var client *bifrost.Bifrost
+	if h.gateway != nil {
+		client = h.gateway.client
+	}
+	upstream, err := getSessionUpstream(h.pool, client, h.config, provider, ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: wsURL}, headers, proxyConfig)
 	if err != nil {
 		// Only the status reaches the client; the URL and body stay in the server log.
 		logger.Warn("live %s dial failed: %v", kind, err)

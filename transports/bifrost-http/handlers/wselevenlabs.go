@@ -281,7 +281,7 @@ func (h *WSSpeechSessionHandler) serveElevenlabsDialogue(clientConn *realtimeCli
 		writeElevenlabsDialogueError(clientConn, failure)
 		return
 	}
-	upstream, bifrostErr := h.dialer(req.Provider, key)(ctx, url, headers)
+	upstream, bifrostErr := h.dialer(dialer, req.Provider, key)(ctx, url, headers)
 	if bifrostErr != nil {
 		failure = bifrostErr
 		writeElevenlabsDialogueError(clientConn, failure)
