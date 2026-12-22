@@ -4303,6 +4303,10 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 	if providerConfig == nil {
 		return fmt.Errorf("config is nil for provider %s", providerKey)
 	}
+	providerConfig, err = compileProviderForwardHeaders(providerKey, providerConfig)
+	if err != nil {
+		return err
+	}
 	// Lock the provider while publishing the new runtime state. The slow cleanup
 	// of old workers happens after unlock so new requests can route to newPq.
 	providerMutex := bifrost.getProviderMutex(providerKey)
@@ -5261,10 +5265,29 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 	}
 }
 
+// compileProviderForwardHeaders compiles a provider config's forward_headers list once for this
+// config generation, so workers read a ready matcher. Returns the config unchanged when it has no
+// list, and an error naming the provider for an invalid one.
+func compileProviderForwardHeaders(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) (*schemas.ProviderConfig, error) {
+	baseProvider := providerKey
+	if config != nil && config.CustomProviderConfig != nil && config.CustomProviderConfig.BaseProviderType != "" {
+		baseProvider = config.CustomProviderConfig.BaseProviderType
+	}
+	compiled, err := config.WithCompiledForwardHeaders(baseProvider)
+	if err != nil {
+		return nil, fmt.Errorf("invalid config for provider %s: %w", providerKey, err)
+	}
+	return compiled, nil
+}
+
 // prepareProvider sets up a provider with its configuration, keys, and worker channels.
 // It initializes the request queue and starts worker goroutines for processing requests.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
+	config, err := compileProviderForwardHeaders(providerKey, config)
+	if err != nil {
+		return err
+	}
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
 		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),

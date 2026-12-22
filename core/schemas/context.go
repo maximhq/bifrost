@@ -108,9 +108,9 @@ var pluginLogStorePool = sync.Pool{
 type BifrostContext struct {
 	parent                context.Context
 	deadline              time.Time
-	hasDeadline           bool
 	done                  chan struct{}
 	doneOnce              sync.Once
+	hasDeadline           bool // after doneOnce: fills its 4-byte tail, keeping the struct in the 224-byte size class
 	err                   error
 	clientDisconnectProbe func() bool // HTTP transport only, guarded by errMu and released on cancellation
 	errMu                 sync.RWMutex
@@ -119,7 +119,8 @@ type BifrostContext struct {
 	trustedValues         map[any]any      // read only by a holder of the key; see SetTrustedValue
 	valuesMu              sync.RWMutex
 	blockRestrictedWrites atomic.Bool
-	grant                 atomic.Pointer[Grant] // what the request has been granted; installed by the transport, root contexts only
+	grant                 atomic.Pointer[Grant]        // what the request has been granted; installed by the transport, root contexts only
+	forward               atomic.Pointer[forwardState] // provider-level header forwarding state; see forwardheaders.go
 
 	// Plugin scoping fields
 	pluginScope   *string                        // Non-nil when this is a scoped plugin context
