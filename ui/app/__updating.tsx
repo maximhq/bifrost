@@ -1,12 +1,17 @@
-import { Button } from "@/components/ui/button";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
-import { getCachedBrandingAssets } from "@/lib/hooks/useBranding";
+import { getCachedBrandingAssets } from "@/lib/utils/brandingCache";
 import i18n from "@/lib/i18n";
 import { getEndpointUrl } from "@/lib/utils/port";
 import { consumeAutoReload, getSkewState, startVersionPoll, subscribeSkew } from "@/lib/utils/versionSkew";
 import { Loader2, RefreshCw, Sparkles, WifiOff } from "lucide-react";
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import { I18nextProvider, useTranslation } from "react-i18next";
+
+// Plain button classes matching Button size="sm" so skew fallbacks stay out of tailwind-merge/cva/radix-slot.
+const BTN_SM_BASE =
+	"inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-sm px-3 text-sm font-medium whitespace-nowrap outline-none transition-all duration-100 active:scale-[0.99] focus-visible:ring-1 focus-visible:ring-offset-1 disabled:pointer-events-none disabled:opacity-50 has-[>svg]:px-2.5 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4";
+const BTN_DEFAULT = `${BTN_SM_BASE} bg-primary text-primary-foreground hover:bg-primary/90 focus-visible:ring-primary/50`;
+const BTN_OUTLINE = `${BTN_SM_BASE} border bg-background hover:bg-accent hover:text-accent-foreground focus-visible:ring-ring/50 dark:bg-input/30 dark:border-input dark:hover:bg-input/50`;
 
 function useSkewCause() {
 	return useSyncExternalStore(subscribeSkew, getSkewState, getSkewState).cause;
@@ -37,10 +42,10 @@ function BannerShell({ title, description, testId, reloadTestId }: BannerShellPr
 					<p className="text-foreground text-sm font-medium">{title}</p>
 					<p className="text-muted-foreground truncate text-xs">{description}</p>
 				</div>
-				<Button variant="outline" size="sm" className="shrink-0" data-testid={reloadTestId} onClick={() => window.location.reload()}>
+				<button type="button" className={BTN_OUTLINE} data-testid={reloadTestId} onClick={() => window.location.reload()}>
 					<RefreshCw aria-hidden="true" />
 					<span className="hidden sm:inline">{t("updating.reload")}</span>
-				</Button>
+				</button>
 			</div>
 		</div>
 	);
@@ -180,16 +185,15 @@ function UpdatingScreenBody() {
 						</>
 					)}
 				</div>
-				<Button
-					variant={autoReloadExhausted ? "default" : "outline"}
-					size="sm"
-					className="w-full sm:w-auto"
+				<button
+					type="button"
+					className={`${autoReloadExhausted ? BTN_DEFAULT : BTN_OUTLINE} w-full sm:w-auto`}
 					data-testid="updating-reload-btn"
 					onClick={() => window.location.reload()}
 				>
 					<RefreshCw aria-hidden="true" />
 					{t("updating.reloadNow")}
-				</Button>
+				</button>
 			</div>
 		</ScreenShell>
 	);
@@ -209,10 +213,15 @@ function LoadFailedScreenBody() {
 				{t("assetLoadFailed.screenDescription")}
 			</p>
 			<div className="mt-7 flex justify-end">
-				<Button size="sm" className="w-full sm:w-auto" data-testid="load-failed-reload-btn" onClick={() => window.location.reload()}>
+				<button
+					type="button"
+					className={`${BTN_DEFAULT} w-full sm:w-auto`}
+					data-testid="load-failed-reload-btn"
+					onClick={() => window.location.reload()}
+				>
 					<RefreshCw aria-hidden="true" />
 					{t("updating.reloadNow")}
-				</Button>
+				</button>
 			</div>
 		</ScreenShell>
 	);

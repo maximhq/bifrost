@@ -483,7 +483,7 @@ speech: `upstream-transcribe-empty` returns 200 with an empty body and `upstream
 returns 200 with `"\n"`, whatever the `response_format`. Folder 341 runs on these, so swap its name
 into `--folder` above to run it. The gateway config registers a vLLM key for
 `upstream-transcribe-chunks` and `upstream-transcribe-chunks-usage`, which stream two audio chunks as
-vLLM does, each ending with `finish_reason: "stop"`; the second also sends a usage frame. Folder 599
+vLLM does, each ending with `finish_reason: "stop"`; the second also sends a usage frame. Folder 600
 runs on these.
 The same gateway config also registers an Azure key; the fixture answers model `azure-filtered` on
 `/openai/v1/chat/completions` with Azure `prompt_filter_results` and per-choice `content_filter_results`,

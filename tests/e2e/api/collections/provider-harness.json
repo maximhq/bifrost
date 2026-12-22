@@ -395007,11 +395007,222 @@
       ]
     },
     {
-      "name": "599. vLLM streamed transcription continues past the first audio chunk (vllm chunked transcription) (provider error fixture) (#11536)",
-      "description": "Local fixture regression, no live provider calls. vLLM splits audio longer than one model chunk and ends every chunk with finish_reason \"stop\". TranscriptionStream (core/providers/vllm/vllm.go) took the first stop as the end of the stream, so clients got only the first chunk and a transcript.text.done that ended there. The stream now ends on the usage frame, or on [DONE] when vLLM sends none, with one done event that carries the full text. The two chunks come from tests/e2e/api/runners/provider-error-fixture.mjs: 599.1 ends on [DONE] alone and 599.2 sends a usage frame first. Start the fixture, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, and run with providerErrorFixture=1; both cases are skipped otherwise, and both are red before the fix.",
+      "name": "599. Alchemy provider (alchemy provider)",
+      "description": "Alchemy Inference is reached at https://api.inference.alchemy.com/v1 for chat completions, stateless Responses, text completions, audio transcriptions, and System One decisions. Unsupported parameters return HTTP 400 rather than being ignored. These cases pin that a plain chat call, a chat stream, a Responses call, and a text completion call come back in OpenAI shape from the alchemy provider.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [\"alchemyKey\"];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ],
       "item": [
         {
-          "name": "599.1 vllm/upstream-transcribe-chunks /v1/audio/transcriptions stream keeps going past the first audio chunk and ends on [DONE] (vllm chunked transcription) - #11536",
+          "name": "/v1/chat/completions - answer through the Alchemy chat API - alchemy/zai-org/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by alchemy with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('alchemy');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alchemy/zai-org/GLM-5.3\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks carry answer text and end with a finish_reason - alchemy/zai-org/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream returns answer text and finishes', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var content = '', finished = false;",
+                  "  pm.response.text().split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var payload = line.slice(5).trim();",
+                  "    if (!payload || payload === '[DONE]') { return; }",
+                  "    var chunk;",
+                  "    try { chunk = JSON.parse(payload); } catch (e) { throw new Error('malformed SSE event: ' + payload.slice(0, 300)); }",
+                  "    var choice = chunk.choices && chunk.choices[0];",
+                  "    if (!choice) { return; }",
+                  "    if (choice.delta && typeof choice.delta.content === 'string') { content += choice.delta.content; }",
+                  "    if (choice.finish_reason) { finished = true; }",
+                  "  });",
+                  "  pm.expect(content.trim(), 'no delta.content in stream: ' + pm.response.text().slice(0, 800)).to.not.be.empty;",
+                  "  pm.expect(finished, 'no finish_reason in stream: ' + pm.response.text().slice(0, 800)).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alchemy/zai-org/GLM-5.3\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 512,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - native Alchemy Responses API - alchemy/zai-org/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses output carries a message from alchemy', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.output, 'output not an array').to.be.an('array');",
+                  "  var msg = j.output.filter(function (o) { return o.type === 'message'; })[0];",
+                  "  pm.expect(msg, 'no message item: ' + pm.response.text().slice(0, 500)).to.exist;",
+                  "  pm.expect(msg.content[0].text).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('alchemy');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alchemy/zai-org/GLM-5.3\",\n  \"input\": \"Name one primary color.\",\n  \"max_output_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/completions - text completion through Alchemy - alchemy/zai-org/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('text completion served by alchemy with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].text, 'empty text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('alchemy');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alchemy/zai-org/GLM-5.3\",\n  \"prompt\": \"The capital of France is\",\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "600. vLLM streamed transcription continues past the first audio chunk (vllm chunked transcription) (provider error fixture) (#11536)",
+      "description": "Local fixture regression, no live provider calls. vLLM splits audio longer than one model chunk and ends every chunk with finish_reason \"stop\". TranscriptionStream (core/providers/vllm/vllm.go) took the first stop as the end of the stream, so clients got only the first chunk and a transcript.text.done that ended there. The stream now ends on the usage frame, or on [DONE] when vLLM sends none, with one done event that carries the full text. The two chunks come from tests/e2e/api/runners/provider-error-fixture.mjs: 600.1 ends on [DONE] alone and 600.2 sends a usage frame first. Start the fixture, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, and run with providerErrorFixture=1; both cases are skipped otherwise, and both are red before the fix.",
+      "item": [
+        {
+          "name": "600.1 vllm/upstream-transcribe-chunks /v1/audio/transcriptions stream keeps going past the first audio chunk and ends on [DONE] (vllm chunked transcription) - #11536",
           "request": {
             "method": "POST",
             "header": [],
@@ -395085,7 +395296,7 @@
           ]
         },
         {
-          "name": "599.2 vllm/upstream-transcribe-chunks-usage /v1/audio/transcriptions stream keeps going past the first audio chunk and ends on a usage frame (vllm chunked transcription) - #11536",
+          "name": "600.2 vllm/upstream-transcribe-chunks-usage /v1/audio/transcriptions stream keeps going past the first audio chunk and ends on a usage frame (vllm chunked transcription) - #11536",
           "request": {
             "method": "POST",
             "header": [],
