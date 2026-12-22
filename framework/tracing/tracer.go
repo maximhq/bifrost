@@ -704,25 +704,22 @@ func (t *Tracer) PopulateLLMResponseAttributes(ctx *schemas.BifrostContext, hand
 	// response is missing the final usage chunk, so pricing it would report 0.
 	priceable := t.pricingManager != nil && t.Demand().Any
 	if priceable && err != nil && err.ExtraFields.BilledUsage != nil {
-		// Core calls BifrostError.PopulateExtraFields around RunPostLLMHooks, so
-		// Provider / RequestType / the model fields are always set here.
+		// Core calls BifrostError.PopulateRoutingInfo around RunPostLLMHooks for
+		// every provider attempt, so RoutingInfo carries Provider / Model /
+		// ResolvedKeyAlias here.
 		ef := err.ExtraFields
-		model := ef.ResolvedModelUsed
-		if model == "" {
-			model = ef.OriginalModelRequested
-		}
+		routingInfo := ef.RoutingInfo
 		cost := t.pricingManager.CalculateCostForUsage(
 			ef.BilledUsage,
-			ef.Provider,
-			model,
+			routingInfo,
 			ef.RequestType,
-			modelcatalog.PricingLookupScopesFromContext(ctx, string(ef.Provider)),
+			modelcatalog.PricingLookupScopesFromContext(ctx, string(routingInfo.Provider)),
 		)
 		// When the catalog cannot price the model, fall back to the cost the
 		// provider itself reported (deep-copied into BilledUsage by
 		// attachBilledUsageFromContext) rather than discarding it, unless the
 		// provider is configured with ignore_provider_cost.
-		if cost == 0 && ef.BilledUsage.Cost != nil && !t.pricingManager.IsProviderCostIgnored(ef.Provider) {
+		if cost == 0 && ef.BilledUsage.Cost != nil && !t.pricingManager.IsProviderCostIgnored(routingInfo.Provider) {
 			cost = ef.BilledUsage.Cost.TotalCost
 		}
 		// Guarded write: a resp == nil failure emitted no cost attribute before

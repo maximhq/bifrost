@@ -930,6 +930,35 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
+func TestPostHookWorker_ErrorPathResolvesCustomAliasViaRoutingInfo(t *testing.T) {
+	fixture := newAccountingFixture(t)
+	plugin := &GovernancePlugin{
+		ctx:          context.Background(),
+		tracker:      fixture.tracker,
+		modelCatalog: newOfflinePricingCatalog(t),
+	}
+	cancelled := &schemas.BifrostError{
+		Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: "request cancelled"},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			BilledUsage: &schemas.BifrostLLMUsage{PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160},
+		},
+	}
+	cancelled.PopulateRoutingInfo(schemas.RoutingInfo{
+		Provider:         schemas.OpenAI,
+		Model:            "my-gpt",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-4o"},
+	})
+
+	settled := settleLimits(fixture.store, "sk-bf-acct", schemas.OpenAI, "my-gpt", &UsageUpdate{})
+	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "my-gpt", schemas.ChatCompletionStreamRequest, "alias-cancel", "", true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+
+	want := float64(120)*2.5e-6 + float64(40)*1e-5
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.InDelta(c, want, fixture.cost(), 1e-12)
+		assert.Equal(c, int64(160), fixture.tokens())
+	}, time.Second, 10*time.Millisecond)
+}
+
 // TestPostHookWorkerReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
 // the run's full usage, and job accounting charges its tokens once, so a read that reports the run
 // charges none. A create, and a read of a run nothing settles, are charged as before.

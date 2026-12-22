@@ -1261,9 +1261,11 @@ func TestPopulateLLMResponseAttributes_ErrorPathHonorsIgnoreProviderCost(t *test
 			span.LLM = &schemas.LLMSpanData{RequestType: schemas.ChatCompletionRequest}
 
 			bifrostErr := &schemas.BifrostError{}
-			bifrostErr.ExtraFields.Provider = "cortecs"
-			bifrostErr.ExtraFields.OriginalModelRequested = "unpriced-model"
 			bifrostErr.ExtraFields.RequestType = schemas.ChatCompletionRequest
+			bifrostErr.PopulateRoutingInfo(schemas.RoutingInfo{
+				Provider: "cortecs",
+				Model:    "unpriced-model",
+			})
 			bifrostErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
 				PromptTokens: 100,
 				TotalTokens:  100,
@@ -1281,6 +1283,46 @@ func TestPopulateLLMResponseAttributes_ErrorPathHonorsIgnoreProviderCost(t *test
 			}
 		})
 	}
+}
+
+func TestPopulateLLMResponseAttributes_ErrorPathResolvesAliasViaRoutingInfo(t *testing.T) {
+	ds := datasheet.NewTestStore(nil)
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{
+			Model:              "gpt-6-astra-2026-09-03",
+			Provider:           string(schemas.Azure),
+			Mode:               "chat",
+			InputCostPerToken:  new(1e-5),
+			OutputCostPerToken: new(3e-5),
+		},
+	})
+	catalog := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	tracer := NewTracer(NewTraceStore(time.Hour, nil), catalog, nil)
+
+	_, ctx := newHandleTestCtx(tracer)
+	_, handle := tracer.StartSpanID(ctx, "llm", schemas.SpanKindLLMCall)
+	span := tracer.SpanFromHandle(handle)
+	require.NotNil(t, span)
+	span.LLM = &schemas.LLMSpanData{RequestType: schemas.ChatCompletionStreamRequest}
+
+	bifrostErr := &schemas.BifrostError{}
+	bifrostErr.ExtraFields.RequestType = schemas.ChatCompletionStreamRequest
+	bifrostErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
+		PromptTokens:     1000,
+		CompletionTokens: 500,
+		TotalTokens:      1500,
+	}
+	bifrostErr.PopulateRoutingInfo(schemas.RoutingInfo{
+		Provider:         schemas.Azure,
+		Model:            "gpt-6-astra-2026-09-03",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-6-astra-2026-09-03-global_standard"},
+	})
+
+	tracer.PopulateLLMResponseAttributes(schemas.NewBifrostContext(ctx, time.Now()), handle, nil, bifrostErr)
+
+	got, ok := span.GetAttribute(schemas.AttrUsageCost)
+	require.True(t, ok, "expected cost from alias fallback on cancelled request")
+	require.InDelta(t, 1000*1e-5+500*3e-5, got, 1e-12)
 }
 
 // streamProviderCostChunks feeds a two-chunk chat stream for an uncatalogued model
@@ -1691,6 +1733,7 @@ func TestPopulateLLMResponseAttributes_PricesEstimatedCancelledUsage(t *testing.
 
 	cancelled := &schemas.BifrostError{Error: &schemas.ErrorField{Type: schemas.Ptr(schemas.RequestCancelled)}}
 	cancelled.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+	cancelled.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"})
 	cancelled.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
 		PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160,
 		Estimation: &schemas.TokenUsageEstimation{Prompt: true, Completion: true, Tokenizer: "o200k_base"},

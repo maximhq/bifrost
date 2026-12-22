@@ -155,7 +155,14 @@ func (p *LoggerPlugin) liveUnitCost(ctx *schemas.BifrostContext, pending *Pendin
 		if resolvedModel == "" {
 			resolvedModel = requestedModel
 		}
-		return p.pricingManager.CalculateCostForUsage(bifrostErr.ExtraFields.BilledUsage, provider, resolvedModel, requestType, scopes)
+		routingInfo := bifrostErr.ExtraFields.RoutingInfo
+		if routingInfo.Provider == "" {
+			routingInfo.Provider = provider
+		}
+		if routingInfo.Model == "" {
+			routingInfo.Model = resolvedModel
+		}
+		return p.pricingManager.CalculateCostForUsage(bifrostErr.ExtraFields.BilledUsage, routingInfo, requestType, scopes)
 	}
 	return 0
 }

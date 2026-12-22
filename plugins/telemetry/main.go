@@ -1485,12 +1485,18 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			if result != nil {
 				cost = p.pricingManager.CalculateCost(result, pricingScopes)
 			} else if billedUsage != nil {
-				// Price the wire model like logging does; the requested one may be an alias or a fallback's primary.
-				pricingModel := resolvedModel
-				if pricingModel == "" {
-					pricingModel = originalModel
+				routingInfo := bifrostErr.ExtraFields.RoutingInfo
+				if routingInfo.Provider == "" {
+					routingInfo.Provider = provider
 				}
-				cost = p.pricingManager.CalculateCostForUsage(billedUsage, provider, pricingModel, requestType, pricingScopes)
+				if routingInfo.Model == "" {
+					pricingModel := resolvedModel
+					if pricingModel == "" {
+						pricingModel = originalModel
+					}
+					routingInfo.Model = pricingModel
+				}
+				cost = p.pricingManager.CalculateCostForUsage(billedUsage, routingInfo, requestType, pricingScopes)
 			}
 		}
 

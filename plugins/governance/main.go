@@ -2327,7 +2327,14 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			tokensUsed = billedUsage.TotalTokens
 			billedReason = "partial_usage_on_error"
 			if p.modelCatalog != nil {
-				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, provider, model, requestType, pricingScopes)
+				routingInfo := bifrostErr.ExtraFields.RoutingInfo
+				if routingInfo.Provider == "" {
+					routingInfo.Provider = provider
+				}
+				if routingInfo.Model == "" {
+					routingInfo.Model = model
+				}
+				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, routingInfo, requestType, pricingScopes)
 			}
 		}
 		if result != nil {

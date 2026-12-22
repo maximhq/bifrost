@@ -230,7 +230,7 @@ func TestCancelledStreamRecordsBilledUsage(t *testing.T) {
 	waitForCounter(t, p.registry, "bifrost_cache_write_input_tokens_total", 4)
 	waitForCounter(t, p.registry, "bifrost_cache_write_input_tokens_5m_total", 4)
 
-	wantCost := mc.CalculateCostForUsage(billed, schemas.Anthropic, "claude-test", schemas.ChatCompletionStreamRequest, nil)
+	wantCost := mc.CalculateCostForUsage(billed, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-test"}, schemas.ChatCompletionStreamRequest, nil)
 	if wantCost <= 0 {
 		t.Fatalf("CalculateCostForUsage = %v, want > 0 (pricing row not matched)", wantCost)
 	}
@@ -277,13 +277,47 @@ func TestCancelledStreamPricesResolvedModel(t *testing.T) {
 				t.Fatalf("PostLLMHook: %v", err)
 			}
 
-			wantCost := mc.CalculateCostForUsage(billed, schemas.Anthropic, "claude-test", schemas.ChatCompletionStreamRequest, nil)
+			wantCost := mc.CalculateCostForUsage(billed, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-test"}, schemas.ChatCompletionStreamRequest, nil)
 			if wantCost <= 0 {
 				t.Fatalf("CalculateCostForUsage = %v, want > 0 (pricing row not matched)", wantCost)
 			}
 			waitForCounter(t, p.registry, "bifrost_cost_total", wantCost)
 		})
 	}
+}
+
+func TestCancelledStreamPricesAliasFallbackViaRoutingInfo(t *testing.T) {
+	ds := datasheet.NewTestStore(nil)
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "gpt-6-astra-2026-09-03", Provider: string(schemas.Azure), Mode: "chat", InputCostPerToken: new(1e-5), OutputCostPerToken: new(3e-5)},
+	})
+	mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500}
+	cancelErr := &schemas.BifrostError{
+		StatusCode: new(499),
+		Error:      &schemas.ErrorField{Message: "Request cancelled: client disconnected", Type: new(schemas.RequestCancelled)},
+	}
+	cancelErr.ExtraFields.RequestType = schemas.ChatCompletionStreamRequest
+	cancelErr.ExtraFields.BilledUsage = billed
+	cancelErr.PopulateRoutingInfo(schemas.RoutingInfo{
+		Provider:         schemas.Azure,
+		Model:            "gpt-6-astra-2026-09-03",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-6-astra-2026-09-03-global_standard"},
+	})
+
+	ctx := newHookContext(schemas.ChatCompletionStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, _, err := p.PostLLMHook(ctx, nil, cancelErr); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+
+	wantCost := 1000*1e-5 + 500*3e-5
+	waitForCounter(t, p.registry, "bifrost_cost_total", wantCost)
 }
 
 // TestDroppedRequestSkipsUpstreamMetrics pins that a request dropped on a full queue counts as
