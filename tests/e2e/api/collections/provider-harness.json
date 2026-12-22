@@ -395219,7 +395219,7 @@
     },
     {
       "name": "600. vLLM max effort reaches the served checkpoint [PROVIDER:vllm] (#11532)",
-      "description": "Run with providerErrorFixture=1 and the isolated provider-error-fixture.config.json profile. The local upstream requires max in reasoning_effort on Chat Completions and reasoning.effort on Responses. It returns 400 if the gateway rewrites the label to xhigh or drops it. Messages input carries the same effort in output_config.",
+      "description": "From the repository root, run `node tests/e2e/api/runners/provider-error-fixture.mjs` and leave it running. Start an isolated gateway with `tests/e2e/api/provider_config/provider-error-fixture.config.json` as its config.json, then run this folder with `providerErrorFixture=1`. The local upstream requires max in reasoning_effort on Chat Completions and reasoning.effort on Responses. It returns 400 if the gateway rewrites the label to xhigh or drops it. Messages input carries the same effort in output_config.",
       "event": [
         {
           "listen": "prerequest",
