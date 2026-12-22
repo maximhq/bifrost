@@ -251,7 +251,7 @@ func TestMCPClientConfig_ClientCredentialsRoundTripsThroughStore(t *testing.T) {
 func TestMCPClientConfig_AWSSigV4RoundTripsThroughStore(t *testing.T) {
 	s := setupRDBTestStore(t)
 	ctx := context.Background()
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1"), RoleARN: schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"), ExternalID: schemas.NewSecretVar("ext-1"), SessionName: schemas.NewSecretVar("bifrost")}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1"), RoleARN: schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"), ExternalID: schemas.NewSecretVar("ext-1"), SessionName: schemas.NewSecretVar("bifrost")}
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID:               "sigv4-store-1",
 		Name:             "web_search",

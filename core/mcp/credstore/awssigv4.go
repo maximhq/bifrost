@@ -6,13 +6,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // awsSigV4Resolver handles MCPAuthTypeAWSSigV4. The credential is not a header: the
-// client's HTTP transport signs every request (utils.NewAWSSigV4Client), so
+// client's HTTP transport signs every request (awsauth.NewAWSSigV4Client), so
 // ConnectionHeaders is empty, like none.
 type awsSigV4Resolver struct{}
 
@@ -31,7 +30,7 @@ func (r *awsSigV4Resolver) ForceRefresh(_ *schemas.BifrostContext, config *schem
 	if config == nil || config.AWSSigV4 == nil {
 		return fmt.Errorf("aws_sigv4 is not configured")
 	}
-	awsauth.Invalidate(utils.AWSSigV4Credentials(config.AWSSigV4), strings.TrimSpace(config.AWSSigV4.Region.GetValue()))
+	awsauth.Invalidate(awsauth.AWSSigV4Credentials(config.AWSSigV4), strings.TrimSpace(config.AWSSigV4.Region.GetValue()))
 	return nil
 }
 

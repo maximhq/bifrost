@@ -117,7 +117,7 @@ func TestTableMCPClient_AWSSigV4RoundTripsEncrypted(t *testing.T) {
 		Name:           "web_search",
 		ConnectionType: string(schemas.MCPConnectionTypeHTTP),
 		AuthType:       string(schemas.MCPAuthTypeAWSSigV4),
-		AWSSigV4: &schemas.MCPAWSSigV4Config{
+		AWSSigV4: &schemas.AWSSigV4Config{
 			Region:      schemas.NewSecretVar("us-gov-west-1"),
 			Service:     "bedrock-agentcore",
 			RoleARN:     schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"),

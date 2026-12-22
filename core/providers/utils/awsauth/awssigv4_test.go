@@ -1,4 +1,4 @@
-package utils
+package awsauth
 
 import (
 	"bytes"
@@ -19,7 +19,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
-	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,7 +141,7 @@ func testRegion(name string) string {
 }
 
 func sigV4Client(region, service string) *http.Client {
-	return NewAWSSigV4Client(&http.Client{}, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region), Service: service}, true)
+	return NewAWSSigV4Client(&http.Client{}, &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region), Service: service}, true)
 }
 
 // TestAWSSigV4Client_SignsEveryRequest: the POSTs, the GET listen stream and the
@@ -201,7 +200,7 @@ func TestAWSSigV4Client_RegionFromEnv(t *testing.T) {
 	withEnvCredentials(t, "")
 	t.Setenv("SIGV4_CLIENT_REGION", "us-sigv4-env-1")
 	server, seen := sigV4Server(t, testSecretKey)
-	client := NewAWSSigV4Client(&http.Client{}, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("env.SIGV4_CLIENT_REGION")}, true)
+	client := NewAWSSigV4Client(&http.Client{}, &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("env.SIGV4_CLIENT_REGION")}, true)
 	req, err := http.NewRequest(http.MethodPost, server.URL+"/mcp", strings.NewReader(`{}`))
 	require.NoError(t, err)
 	resp, err := client.Do(req)
@@ -241,6 +240,32 @@ func TestAWSSigV4Client_ReplacesSignerHeaders(t *testing.T) {
 	assert.Equal(t, "secretsmanager.GetSecretValue", req.Header.Get("X-Amz-Target"))
 }
 
+// TestAWSSigV4Client_InternalHeaders: x-bf-* headers never reach the server unless the
+// client names them, and a named one is sent outside the signature.
+func TestAWSSigV4Client_InternalHeaders(t *testing.T) {
+	withEnvCredentials(t, "")
+	server, seen := sigV4Server(t, testSecretKey)
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(testRegion("internal"))}
+	for _, client := range []*http.Client{NewAWSSigV4Client(&http.Client{}, cfg, true), NewAWSSigV4Client(&http.Client{}, cfg, true, "x-bf-vk")} {
+		req, err := http.NewRequest(http.MethodPost, server.URL, strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Header.Set("x-bf-vk", "key")
+		req.Header.Set("x-bf-team", "team")
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+	got := seen()
+	require.Len(t, got, 2)
+	assert.Empty(t, got[0].header.Values("x-bf-vk"))
+	assert.Equal(t, []string{"key"}, got[1].header.Values("x-bf-vk"))
+	assert.NotContains(t, got[1].signedHeaders, "x-bf-vk")
+	for _, r := range got {
+		assert.Empty(t, r.header.Values("x-bf-team"))
+	}
+}
+
 // TestAWSSigV4Client_RefusesRedirects: a signature is bound to its host, so a redirect
 // is reported rather than followed.
 func TestAWSSigV4Client_RefusesRedirects(t *testing.T) {
@@ -272,7 +297,7 @@ func (c *idleCloser) CloseIdleConnections() { c.closed.Add(1) }
 // reaches the transport it wraps, so a dropped or replaced client frees its sockets.
 func TestAWSSigV4Client_ClosesIdleConnections(t *testing.T) {
 	inner := &idleCloser{RoundTripper: http.DefaultTransport}
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
 	NewAWSSigV4Client(&http.Client{Transport: inner}, cfg, true).CloseIdleConnections()
 	assert.Equal(t, int32(1), inner.closed.Load())
 }
@@ -313,7 +338,7 @@ func TestAWSSigV4Client_CredentialFailure(t *testing.T) {
 }
 
 // TestAWSSigV4Client_CachesAndInvalidates: the credentials are fetched once for many
-// requests, and again after awsauth.Invalidate (what the credential store's
+// requests, and again after Invalidate (what the credential store's
 // ForceRefresh calls when the server rejects a signature).
 func TestAWSSigV4Client_CachesAndInvalidates(t *testing.T) {
 	withEnvCredentials(t, "")
@@ -328,7 +353,7 @@ func TestAWSSigV4Client_CachesAndInvalidates(t *testing.T) {
 	t.Cleanup(container.Close)
 	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", container.URL)
 	server, seen := sigV4Server(t, testSecretKey)
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("cache"))}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(testRegion("cache"))}
 	client := NewAWSSigV4Client(&http.Client{}, cfg, true)
 
 	send := func() {
@@ -344,7 +369,7 @@ func TestAWSSigV4Client_CachesAndInvalidates(t *testing.T) {
 	}
 	assert.Equal(t, int32(1), fetches.Load())
 
-	awsauth.Invalidate(AWSSigV4Credentials(cfg), cfg.Region.GetValue())
+	Invalidate(AWSSigV4Credentials(cfg), cfg.Region.GetValue())
 	send()
 	assert.Equal(t, int32(2), fetches.Load())
 	assert.Len(t, seen(), 4)
@@ -366,7 +391,7 @@ func TestAWSSigV4Client_AssumesRole(t *testing.T) {
 	t.Setenv("AWS_ENDPOINT_URL_STS", sts.URL)
 	server, seen := sigV4Server(t, "assumed-secret")
 
-	client := NewAWSSigV4Client(&http.Client{}, &schemas.MCPAWSSigV4Config{
+	client := NewAWSSigV4Client(&http.Client{}, &schemas.AWSSigV4Config{
 		Region:      schemas.NewSecretVar(testRegion("role")),
 		RoleARN:     schemas.NewSecretVar("arn:aws:iam::123456789012:role/gateway"),
 		ExternalID:  schemas.NewSecretVar("ext-42"),
@@ -399,7 +424,7 @@ func TestAWSSigV4Client_RefusalIsATypedError(t *testing.T) {
 		http.Error(w, reason, status)
 	}))
 	t.Cleanup(server.Close)
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("refusal"))}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(testRegion("refusal"))}
 
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		req, err := http.NewRequest(http.MethodPost, server.URL+"/mcp?status="+strconv.Itoa(status), strings.NewReader(`{}`))
@@ -428,8 +453,8 @@ func TestAWSSigV4Client_RefusalIsATypedError(t *testing.T) {
 }
 
 func TestAWSSigV4Credentials(t *testing.T) {
-	assert.Equal(t, awsauth.Config{}, AWSSigV4Credentials(nil))
-	assert.Equal(t, awsauth.Config{RoleARN: "arn:aws:iam::123456789012:role/r", ExternalID: "ext", SessionName: "s"}, AWSSigV4Credentials(&schemas.MCPAWSSigV4Config{
+	assert.Equal(t, Config{}, AWSSigV4Credentials(nil))
+	assert.Equal(t, Config{RoleARN: "arn:aws:iam::123456789012:role/r", ExternalID: "ext", SessionName: "s"}, AWSSigV4Credentials(&schemas.AWSSigV4Config{
 		Region:      schemas.NewSecretVar("us-east-1"),
 		RoleARN:     schemas.NewSecretVar(" arn:aws:iam::123456789012:role/r "),
 		ExternalID:  schemas.NewSecretVar("ext"),
@@ -452,7 +477,7 @@ func (nopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // body hash, a cached credential lookup and the signature.
 func BenchmarkAWSSigV4Transport(b *testing.B) {
 	withEnvCredentials(b, "")
-	client := NewAWSSigV4Client(&http.Client{Transport: nopTransport{}}, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-sigv4-bench-1")}, true)
+	client := NewAWSSigV4Client(&http.Client{Transport: nopTransport{}}, &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-sigv4-bench-1")}, true)
 	body := []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"bifrost"}}}`)
 	b.ReportAllocs()
 	for b.Loop() {

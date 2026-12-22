@@ -2444,7 +2444,7 @@ type MCPClientUpdateRequest struct {
 	LastUserCredential     *schemas.MCPLastUserCredential      `json:"last_user_credential,omitempty"` // "inherit" clears the override
 	TokenExchange          *schemas.MCPTokenExchangeConfig     `json:"token_exchange,omitempty"`
 	ClientCredentials      *schemas.MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
-	AWSSigV4               *schemas.MCPAWSSigV4Config          `json:"aws_sigv4,omitempty"`
+	AWSSigV4               *schemas.AWSSigV4Config             `json:"aws_sigv4,omitempty"`
 	TLSConfig              *schemas.MCPTLSConfig               `json:"tls_config,omitempty"`
 	VKConfigs              *[]MCPVKConfigRequest               `json:"vk_configs,omitempty"`
 	OauthConfig            *OAuthConfigRequest                 `json:"oauth_config,omitempty"`
@@ -2560,7 +2560,7 @@ func rejectStdioMCPClientIfAuthBypassed(ctx *fasthttp.RequestCtx, connType strin
 // identity (and any role it may assume), which is no more a caller's to direct
 // than a stored secret reference. Returns true if the request was rejected (the
 // error response has already been written).
-func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, block *schemas.MCPAWSSigV4Config) bool {
+func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, block *schemas.AWSSigV4Config) bool {
 	if authType != string(schemas.MCPAuthTypeAWSSigV4) && block == nil {
 		return false
 	}
