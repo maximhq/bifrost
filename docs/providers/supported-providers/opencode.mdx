@@ -51,7 +51,7 @@ Key features:
 | **API key** | From [opencode.ai/console](https://opencode.ai/console) | From [opencode.ai/console](https://opencode.ai/console) (Go subscription workspace) |
 | **Models** | Full catalog | Curated subset |
 
-Create a personal or service account API key in the [OpenCode Console](https://opencode.ai/console): open **Account** from the account menu, choose **Personal API keys**, and click **Add API key**. Keys look like `oc_sk_...` and are shown only once. Both gateways authenticate with `Authorization: Bearer <token>`. Free-tier chat models are only available from within OpenCode; other clients receive HTTP `403`, so use paid models or a Go subscription.
+Create a personal API key in the [OpenCode Console](https://opencode.ai/console): select your workspace, open **API keys** from the account menu (or **API › API keys** in the sidebar for owners and admins), click **Create API key**, enter a name, and click **Create**. Service account keys are created under **API › Service accounts**. Keys look like `oc_sk_...` and are shown only once. Both gateways authenticate with `Authorization: Bearer <token>`. Free-tier chat models are only available from within OpenCode; other clients receive HTTP `403`, so use paid models or a Go subscription.
 
 Configure either provider (or both) in Bifrost:
 
@@ -107,7 +107,7 @@ The default Base URL is `https://opencode.ai/inference`. Override via `network_c
 }
 ```
 
-The default Base URL is `https://opencode.ai/inference/go`. Override via `network_config.base_url` if needed. Setting the base URL to `https://opencode.ai/zen/go` uses the legacy `/v1/...` path layout.
+The default Base URL is `https://opencode.ai/inference/go`. Override via `network_config.base_url` if needed. Setting the base URL to `https://opencode.ai/zen/go` uses the legacy `/v1/...` path layout for chat, Responses, and Anthropic Messages; embeddings still route to `https://opencode.ai/inference/go/openai/v1/embeddings` because the legacy Go gateway has no embeddings route.
 
 </Tab>
 <Tab title="Go SDK">
@@ -147,7 +147,7 @@ OpenCode Console and Go use standard OpenAI Chat Completions format at `/openai/
 ## Request Parameters
 
 All standard OpenAI chat completion parameters are supported, including:
-- `model` — Model ID (e.g., `deepseek-v4-flash`, `gpt-5.5`, `claude-sonnet-4-6`)
+- `model` — Model ID (e.g., `deepseek-v4.1-flash`, `gpt-5.5`, `claude-sonnet-4-6`)
 - `messages` — Standard message array with `role` and `content`
 - `max_tokens` — Maximum output tokens
 - `temperature`, `top_p`, `frequency_penalty`, `presence_penalty`
@@ -276,7 +276,7 @@ Use any embedding model listed by the gateway's `/v1/models` endpoint.
 
 # 5. List Models
 
-OpenCode's model listing endpoint returns the available models for your gateway tier. Model IDs are prefixed with the provider key in Bifrost (e.g., `opencode-go/deepseek-v4-flash`).
+OpenCode's model listing endpoint returns the available models for your gateway tier. Model IDs are prefixed with the provider key in Bifrost (e.g., `opencode-go/deepseek-v4.1-flash`). See [opencode.ai/docs/console/models](https://opencode.ai/docs/console/models/) for the model catalog and pricing.
 
 **Console** typically exposes the full catalog across all supported providers. **Go** exposes a curated subset focused on coding agent performance. Available models are discovered automatically at startup via the `/v1/models` endpoint.
 
@@ -284,7 +284,9 @@ OpenCode's model listing endpoint returns the available models for your gateway 
 
 ## Pricing
 
-OpenCode Console pricing is publicly available at [opencode.ai/docs/console](https://opencode.ai/docs/console/). OpenCode Go pricing is subscription-based. Bifrost does not yet include OpenCode entries in the central [pricing datasheet](https://getbifrost.ai/datasheet).
+OpenCode Console models and pricing are documented at [opencode.ai/docs/console/models](https://opencode.ai/docs/console/models/). OpenCode Go pricing is subscription-based. Bifrost does not yet include OpenCode entries in the central [pricing datasheet](https://getbifrost.ai/datasheet).
+
+For example, as of December 2026, the shared `deepseek-v4.1-flash` model is listed at $0.12/M input tokens, $0.48/M output tokens, and $0.0024/M cached-read tokens on Console, and at $0.15/M input tokens, $0.60/M output tokens, and $0.003/M cached-read tokens on Go (before Go's usage multipliers).
 
 ### Pricing Overrides
 
@@ -299,14 +301,14 @@ Until central datasheet entries are available, use `pricing_overrides` in your c
   },
   "pricing_overrides": [
     {
-      "id": "deepseek-v4-flash-zen",
-      "name": "DeepSeek V4 Flash on Zen",
+      "id": "deepseek-v4.1-flash-zen",
+      "name": "DeepSeek V4.1 Flash on Zen",
       "scope_kind": "provider",
       "provider_id": "opencode-zen",
       "match_type": "exact",
-      "pattern": "deepseek-v4-flash",
+      "pattern": "deepseek-v4.1-flash",
       "request_types": ["chat_completion"],
-      "pricing_patch": "{\"input_cost_per_token\":1.4e-07,\"output_cost_per_token\":2.8e-07,\"cache_read_input_token_cost\":2.8e-08}"
+      "pricing_patch": "{\"input_cost_per_token\":1.2e-07,\"output_cost_per_token\":4.8e-07,\"cache_read_input_token_cost\":2.4e-09}"
     },
     {
       "id": "gpt-5-nano-zen",
@@ -360,11 +362,11 @@ For context window sizes and model capability metadata, point `pricing_url` and 
 </Accordion>
 
 <Accordion title="Legacy Zen Base URLs">
-**Behavior**: The default base URLs are `https://opencode.ai/inference` (Console) and `https://opencode.ai/inference/go` (Go). Setting `network_config.base_url` to `https://opencode.ai/zen` or `https://opencode.ai/zen/go` keeps the legacy `/v1/...` path layout, including `/v1/messages` for Anthropic Messages.
+**Behavior**: The default base URLs are `https://opencode.ai/inference` (Console) and `https://opencode.ai/inference/go` (Go). Setting `network_config.base_url` to `https://opencode.ai/zen` or `https://opencode.ai/zen/go` keeps the legacy `/v1/...` path layout, including `/v1/messages` for Anthropic Messages. Embeddings on the legacy Go base URL are routed to `https://opencode.ai/inference/go/openai/v1/embeddings` because the legacy Go gateway returns 404 for `/v1/embeddings`.
 </Accordion>
 
 <Accordion title="Cache Behavior Varies by Underlying Model">
 **Severity**: Low
-**Behavior**: Prompt caching support depends on the underlying provider serving the model. Some models report `cached_tokens` in usage; others (e.g., DeepSeek V4 Flash on Go) may not cache at all.
+**Behavior**: Prompt caching support depends on the underlying provider serving the model. Some models report `cached_tokens` in usage; others may not report cache tokens.
 **Impact**: Cache-aware pricing only applies when cache tokens are reported. Verify model-specific cache behavior if you depend on cache cost savings.
 </Accordion>

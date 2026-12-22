@@ -17,14 +17,19 @@ import (
 )
 
 const (
+	opencodeInferenceBaseURL   = "https://opencode.ai/inference"
+	opencodeGoInferenceBaseURL = "https://opencode.ai/inference/go"
+	legacyOpencodeBaseURL      = "https://opencode.ai/zen"
+	legacyOpencodeGoBaseURL    = "https://opencode.ai/zen/go"
+
 	opencodeChatCompletionsPath   = "/openai/v1/chat/completions"
 	opencodeResponsesPath         = "/openai/v1/responses"
 	opencodeEmbeddingsPath        = "/openai/v1/embeddings"
 	opencodeAnthropicMessagesPath = "/anthropic/v1/messages"
 	opencodeModelsPath            = "/v1/models"
 
-	// Legacy Zen endpoints, still served when a caller explicitly configures one
-	// of the legacy base URLs.
+	// Legacy endpoints, preserved for legacy Zen base URLs and arbitrary custom
+	// proxy base URLs that still use the /v1/... layout.
 	legacyOpencodeChatCompletionsPath   = "/v1/chat/completions"
 	legacyOpencodeResponsesPath         = "/v1/responses"
 	legacyOpencodeEmbeddingsPath        = "/v1/embeddings"
@@ -39,6 +44,10 @@ type opencodePaths struct {
 	responses         string
 	embeddings        string
 	anthropicMessages string
+	// embeddingsBaseURL overrides networkConfig.BaseURL for embedding requests.
+	// The legacy Go gateway has no legacy embeddings route, so embeddings use
+	// the canonical Go inference base URL instead.
+	embeddingsBaseURL string
 }
 
 var defaultOpencodePaths = opencodePaths{
@@ -57,16 +66,35 @@ var legacyOpencodePaths = opencodePaths{
 	anthropicMessages: legacyOpencodeAnthropicMessagesPath,
 }
 
+// legacyGoOpencodePaths keeps the legacy /v1/... paths for the legacy Go base
+// URL, except embeddings: https://opencode.ai/zen/go/v1/embeddings returns 404,
+// so embeddings route through the canonical Go inference endpoint.
+var legacyGoOpencodePaths = opencodePaths{
+	models:            opencodeModelsPath,
+	chatCompletions:   legacyOpencodeChatCompletionsPath,
+	responses:         legacyOpencodeResponsesPath,
+	embeddings:        opencodeEmbeddingsPath,
+	anthropicMessages: legacyOpencodeAnthropicMessagesPath,
+	embeddingsBaseURL: opencodeGoInferenceBaseURL,
+}
+
 // resolveOpencodePaths selects the path layout for the configured base URL. The
-// legacy Zen base URLs keep their /v1/... paths so an explicit override to
-// https://opencode.ai/zen or https://opencode.ai/zen/go keeps working; all other
-// base URLs use the canonical Console /openai/v1, /anthropic/v1, and /v1 layout.
+// canonical OpenCode bases and custom base URLs explicitly ending in /inference
+// or /inference/go use the canonical /openai/v1, /anthropic/v1, and /v1 paths.
+// Legacy Zen URLs, the legacy Go URL, and arbitrary custom proxy URLs keep the
+// legacy /v1/... paths so existing deployments and corporate proxies continue
+// to work unchanged. Trailing slashes are ignored.
 func resolveOpencodePaths(baseURL string) opencodePaths {
-	switch strings.TrimRight(baseURL, "/") {
-	case "https://opencode.ai/zen", "https://opencode.ai/zen/go":
+	normalized := strings.TrimRight(baseURL, "/")
+	switch {
+	case normalized == legacyOpencodeGoBaseURL:
+		return legacyGoOpencodePaths
+	case normalized == legacyOpencodeBaseURL:
 		return legacyOpencodePaths
-	default:
+	case strings.HasSuffix(normalized, "/inference/go"), strings.HasSuffix(normalized, "/inference"):
 		return defaultOpencodePaths
+	default:
+		return legacyOpencodePaths
 	}
 }
 
@@ -86,13 +114,13 @@ type opencodeProvider struct {
 // NewOpencodeZenProvider creates a new Opencode Zen provider instance.
 // Zen is the pay-as-you-go gateway at https://opencode.ai/inference.
 func NewOpencodeZenProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*opencodeProvider, error) {
-	return newOpencodeProvider(config, schemas.OpencodeZen, "https://opencode.ai/inference", logger)
+	return newOpencodeProvider(config, schemas.OpencodeZen, opencodeInferenceBaseURL, logger)
 }
 
 // NewOpencodeGoProvider creates a new Opencode Go provider instance.
 // Go is the subscription-based gateway at https://opencode.ai/inference/go.
 func NewOpencodeGoProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*opencodeProvider, error) {
-	return newOpencodeProvider(config, schemas.OpencodeGo, "https://opencode.ai/inference/go", logger)
+	return newOpencodeProvider(config, schemas.OpencodeGo, opencodeGoInferenceBaseURL, logger)
 }
 
 // newOpencodeProvider initializes the shared provider infrastructure.
@@ -207,7 +235,7 @@ func isAnthropicMessagesRequest(ctx *schemas.BifrostContext) bool {
 func (p *opencodeProvider) anthropicHeaders(ctx *schemas.BifrostContext, key schemas.Key) map[string]string {
 	headers := p.inferenceAuthHeaders(ctx, key)
 	headers["anthropic-version"] = opencodeAnthropicVersion
-	if p.paths == legacyOpencodePaths {
+	if p.paths.anthropicMessages == legacyOpencodeAnthropicMessagesPath {
 		if value := key.Value.GetValue(); value != "" {
 			headers["x-api-key"] = value
 		}
@@ -384,13 +412,23 @@ func (p *opencodeProvider) ResponsesStream(ctx *schemas.BifrostContext, postHook
 	)
 }
 
+// embeddingURL resolves the embedding endpoint from the configured base URL,
+// applying the legacy Go canonical embeddings override when present.
+func (p *opencodeProvider) embeddingURL(ctx *schemas.BifrostContext) string {
+	baseURL := p.networkConfig.BaseURL
+	if p.paths.embeddingsBaseURL != "" {
+		baseURL = p.paths.embeddingsBaseURL
+	}
+	return baseURL + providerUtils.GetPathFromContext(ctx, p.paths.embeddings)
+}
+
 // Embedding performs an embedding request to the Opencode API via the native
 // OpenAI Embeddings endpoint.
 func (p *opencodeProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 	return openai.HandleOpenAIEmbeddingRequest(
 		ctx,
 		p.client,
-		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.embeddings),
+		p.embeddingURL(ctx),
 		request,
 		p.inferenceAuthHeaders(ctx, key),
 		p.networkConfig.ExtraHeaders,
