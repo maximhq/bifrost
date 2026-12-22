@@ -137,41 +137,43 @@ func (m *ChannelMessage) abandonDelivery() bool {
 type Bifrost struct {
 	ctx                        *schemas.BifrostContext
 	cancel                     context.CancelFunc
-	account                    schemas.Account                       // account interface
-	llmPlugins                 atomic.Pointer[[]schemas.LLMPlugin]   // list of llm plugins
-	mcpPlugins                 atomic.Pointer[[]schemas.MCPPlugin]   // list of mcp plugins
-	a2aPlugins                 atomic.Pointer[[]schemas.A2APlugin]   // list of a2a (agent gateway) plugins
-	relayPlugins               atomic.Pointer[[]schemas.RelayPlugin] // list of Relays plugins
-	providers                  atomic.Pointer[[]schemas.Provider]    // list of providers
-	requestQueues              sync.Map                              // provider request queues (thread-safe), stores *ProviderQueue
-	waitGroups                 sync.Map                              // wait groups for each provider (thread-safe)
-	oldWorkerCleanups          sync.WaitGroup                        // tracks async cleanup of old workers after provider updates
-	retiredWorkerWaits         sync.Map                              // provider old-worker cleanup wait groups (thread-safe), stores *sync.WaitGroup
-	providerLifecycleMu        sync.RWMutex                          // prevents provider updates from racing with shutdown cleanup waits
-	providerMutexes            sync.Map                              // mutexes for each provider to prevent concurrent updates (thread-safe)
-	channelMessagePool         sync.Pool                             // Pool for ChannelMessage objects, initial pool size is set in Init
-	responseChannelPool        sync.Pool                             // Pool for response channels, initial pool size is set in Init
-	errorChannelPool           sync.Pool                             // Pool for error channels, initial pool size is set in Init
-	responseStreamPool         sync.Pool                             // Pool for response stream channels, initial pool size is set in Init
-	pluginPipelinePool         sync.Pool                             // Pool for PluginPipeline objects
-	bifrostRequestPool         sync.Pool                             // Pool for BifrostRequest objects
-	logger                     schemas.Logger                        // logger instance, default logger is used if not provided
-	tracer                     atomic.Value                          // tracer for distributed tracing (stores schemas.Tracer, NoOpTracer if not configured)
-	modelCatalog               schemas.ModelInfoProvider             // model pricing/capability catalog exposed to plugins via ctx.GetModelInfo (nil if not configured); set once from BifrostConfig at Init
-	MCPManager                 mcp.MCPManagerInterface               // MCP integration manager (nil if MCP not configured)
-	mcpCredStore               schemas.MCPCredentialStore            // Per-call credential resolver for MCP tool execution (wraps oauth2Provider for OAuth-flavored auth types)
-	mcpInProcessServerFactory  schemas.InProcessServerFactory        // Carried from MCPConfig so a lazily created manager still synthesizes openapi servers
-	mcpSharedDiscoveryStore    schemas.MCPDiscoveryStore             // From BifrostConfig, so a lazily created manager still keeps shared discoveries there
-	mcpPerUserDiscoveryStore   schemas.MCPDiscoveryStore             // From BifrostConfig, so a lazily created manager still serves per-user discoveries
-	mcpInitOnce                sync.Once                             // Ensures MCP manager is initialized only once
-	mcpFactoryMu               sync.Mutex                            // Orders factory registration against lazy MCP manager creation
-	mcpDiscoveryChangeCallback mcpDiscoveryChangeFunc                // Installed on a lazily created or injected manager; guarded by mcpFactoryMu
-	dropExcessRequests         atomic.Bool                           // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
-	keySelector                schemas.KeySelector                   // Custom key selector function
-	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
-	kvStore                    schemas.KVStore                       // optional KV store for session stickiness (nil = disabled)
-	sessionAffinity            schemas.SessionAffinity               // decides which key a session stays on; never nil after Init
-	streamForwarderDoneHook    func()                                // optional test hook invoked after the nil-ctx stream forwarder closes wrapped
+	account                    schemas.Account                         // account interface
+	llmPlugins                 atomic.Pointer[[]schemas.LLMPlugin]     // list of llm plugins
+	mcpPlugins                 atomic.Pointer[[]schemas.MCPPlugin]     // list of mcp plugins
+	a2aPlugins                 atomic.Pointer[[]schemas.A2APlugin]     // list of a2a (agent gateway) plugins
+	relayPlugins               atomic.Pointer[[]schemas.RelayPlugin]   // list of Relays plugins
+	providers                  atomic.Pointer[[]schemas.Provider]      // list of providers
+	providerGenerations        sync.Map                                // ModelProvider -> *providerGeneration, for sessions
+	swapProviders              func(old, new *[]schemas.Provider) bool // test hook for the providers slice swap; nil uses providers.CompareAndSwap
+	requestQueues              sync.Map                                // provider request queues (thread-safe), stores *ProviderQueue
+	waitGroups                 sync.Map                                // wait groups for each provider (thread-safe)
+	oldWorkerCleanups          sync.WaitGroup                          // tracks async cleanup of old workers after provider updates
+	retiredWorkerWaits         sync.Map                                // provider old-worker cleanup wait groups (thread-safe), stores *sync.WaitGroup
+	providerLifecycleMu        sync.RWMutex                            // prevents provider updates from racing with shutdown cleanup waits
+	providerMutexes            sync.Map                                // mutexes for each provider to prevent concurrent updates (thread-safe)
+	channelMessagePool         sync.Pool                               // Pool for ChannelMessage objects, initial pool size is set in Init
+	responseChannelPool        sync.Pool                               // Pool for response channels, initial pool size is set in Init
+	errorChannelPool           sync.Pool                               // Pool for error channels, initial pool size is set in Init
+	responseStreamPool         sync.Pool                               // Pool for response stream channels, initial pool size is set in Init
+	pluginPipelinePool         sync.Pool                               // Pool for PluginPipeline objects
+	bifrostRequestPool         sync.Pool                               // Pool for BifrostRequest objects
+	logger                     schemas.Logger                          // logger instance, default logger is used if not provided
+	tracer                     atomic.Value                            // tracer for distributed tracing (stores schemas.Tracer, NoOpTracer if not configured)
+	modelCatalog               schemas.ModelInfoProvider               // model pricing/capability catalog exposed to plugins via ctx.GetModelInfo (nil if not configured); set once from BifrostConfig at Init
+	MCPManager                 mcp.MCPManagerInterface                 // MCP integration manager (nil if MCP not configured)
+	mcpCredStore               schemas.MCPCredentialStore              // Per-call credential resolver for MCP tool execution (wraps oauth2Provider for OAuth-flavored auth types)
+	mcpInProcessServerFactory  schemas.InProcessServerFactory          // Carried from MCPConfig so a lazily created manager still synthesizes openapi servers
+	mcpSharedDiscoveryStore    schemas.MCPDiscoveryStore               // From BifrostConfig, so a lazily created manager still keeps shared discoveries there
+	mcpPerUserDiscoveryStore   schemas.MCPDiscoveryStore               // From BifrostConfig, so a lazily created manager still serves per-user discoveries
+	mcpInitOnce                sync.Once                               // Ensures MCP manager is initialized only once
+	mcpFactoryMu               sync.Mutex                              // Orders factory registration against lazy MCP manager creation
+	mcpDiscoveryChangeCallback mcpDiscoveryChangeFunc                  // Installed on a lazily created or injected manager; guarded by mcpFactoryMu
+	dropExcessRequests         atomic.Bool                             // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
+	keySelector                schemas.KeySelector                     // Custom key selector function
+	keyPoolFilter              schemas.KeyPoolFilter                   // optional hook to veto keys before selection (nil = all eligible)
+	kvStore                    schemas.KVStore                         // optional KV store for session stickiness (nil = disabled)
+	sessionAffinity            schemas.SessionAffinity                 // decides which key a session stays on; never nil after Init
+	streamForwarderDoneHook    func()                                  // optional test hook invoked after the nil-ctx stream forwarder closes wrapped
 }
 
 // ProviderQueue wraps a provider's request channel with lifecycle management
@@ -4376,7 +4378,11 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 
 		newSlice = append(newSlice, provider)
 
-		if bifrost.providers.CompareAndSwap(oldPtr, &newSlice) {
+		if bifrost.compareAndSwapProviders(oldPtr, &newSlice) {
+			// Published after the swap: a give-up return above leaves the previous pair in
+			// place, and a session reading between the swap and this store gets the previous
+			// instance with its own matcher, a consistent pair from one generation.
+			bifrost.publishProviderGeneration(providerKey, provider, providerConfig)
 			if oldProviderFound {
 				bifrost.logger.Debug("successfully replaced existing provider instance for %s in providers slice", providerKey)
 			} else {
@@ -4555,6 +4561,7 @@ func (bifrost *Bifrost) removeProviderFromSlice(providerKey schemas.ModelProvide
 			}
 		}
 		if bifrost.providers.CompareAndSwap(oldPtr, &newSlice) {
+			bifrost.providerGenerations.Delete(providerKey)
 			return nil
 		}
 	}
@@ -5308,6 +5315,7 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 	waitGroupValue, _ := bifrost.waitGroups.Load(providerKey)
 	currentWaitGroup := waitGroupValue.(*sync.WaitGroup)
 
+	bifrost.publishProviderGeneration(providerKey, provider, config)
 	// Atomically append provider to the providers slice
 	for {
 		oldPtr := bifrost.providers.Load()
@@ -5318,7 +5326,7 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 		newSlice := make([]schemas.Provider, len(oldSlice)+1)
 		copy(newSlice, oldSlice)
 		newSlice[len(oldSlice)] = provider
-		if bifrost.providers.CompareAndSwap(oldPtr, &newSlice) {
+		if bifrost.compareAndSwapProviders(oldPtr, &newSlice) {
 			break
 		}
 	}
@@ -5383,6 +5391,60 @@ func (bifrost *Bifrost) getProviderQueue(providerKey schemas.ModelProvider) (*Pr
 // Returns nil if no provider with the given key exists.
 func (bifrost *Bifrost) GetProviderByKey(providerKey schemas.ModelProvider) schemas.Provider {
 	return bifrost.getProviderByKey(providerKey)
+}
+
+// providerGeneration pairs a provider instance with the forward_headers matcher compiled from the
+// config it was built with. Both come from one config generation and are replaced together.
+type providerGeneration struct {
+	provider schemas.Provider
+	matcher  *schemas.ForwardHeaderMatcher
+}
+
+// publishProviderGeneration records an instance for providerKey together with its config's
+// compiled matcher. One entry per configured provider, replaced on every update and deleted with
+// the provider. Order against the providers slice:
+//   - prepareProvider stores it before the first swap, whose loop never gives up, so a session
+//     never finds the instance in the slice without its entry (GetProviderForSession would
+//     otherwise pair it with a nil matcher).
+//   - UpdateProvider stores it after a successful swap, so a failed update never leaves an entry
+//     for an instance that is not in the slice; between the two writes a session reads the
+//     previous generation's instance and matcher, which still agree.
+//   - removeProviderFromSlice deletes it after the swap; between the two a session may read the
+//     removed instance with its own matcher, the same pair it read before the removal.
+func (bifrost *Bifrost) publishProviderGeneration(providerKey schemas.ModelProvider, provider schemas.Provider, config *schemas.ProviderConfig) {
+	bifrost.providerGenerations.Store(providerKey, &providerGeneration{provider: provider, matcher: config.ForwardHeaderMatcher()})
+}
+
+// compareAndSwapProviders swaps the providers slice, through swapProviders when a test set it.
+func (bifrost *Bifrost) compareAndSwapProviders(old, new *[]schemas.Provider) bool {
+	if bifrost.swapProviders != nil {
+		return bifrost.swapProviders(old, new)
+	}
+	return bifrost.providers.CompareAndSwap(old, new)
+}
+
+// GetProviderForSession returns the provider instance a session should use and the
+// forward_headers matcher compiled for that same instance, or a nil matcher when its config has
+// no list. Sessions (realtime, Live, WebSocket) take the endpoint, credentials, forwarded headers
+// and the pooling decision from this one pair, so a list changed between the two reads can never
+// mix generations. A sync.Map load; no lock.
+//
+// When no generation is published yet, getProviderByKey builds the provider lazily and publishes
+// one, and the generation is loaded again. Whatever that second load finds is returned as its own
+// pair (its provider and its matcher), even when a reload replaced the instance getProviderByKey
+// returned in between. Only when no generation exists at all is the provider returned with a nil
+// matcher.
+func (bifrost *Bifrost) GetProviderForSession(providerKey schemas.ModelProvider) (schemas.Provider, *schemas.ForwardHeaderMatcher) {
+	if generation, ok := bifrost.providerGenerations.Load(providerKey); ok {
+		g := generation.(*providerGeneration)
+		return g.provider, g.matcher
+	}
+	provider := bifrost.getProviderByKey(providerKey)
+	if generation, ok := bifrost.providerGenerations.Load(providerKey); ok {
+		g := generation.(*providerGeneration)
+		return g.provider, g.matcher
+	}
+	return provider, nil
 }
 
 // SelectKeyForProviderRequestType selects an API key for the given provider, request type, and model.

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,6 +71,7 @@ type wsLLMSpanCapture struct {
 	status     schemas.SpanStatus
 	statusCode any
 	errAttr    any
+	attrs      map[string]any // every attribute of the llm.call span
 }
 
 func (p *wsLLMSpanCapture) GetName() string { return "ws-llm-span-capture" }
@@ -88,6 +90,7 @@ func (p *wsLLMSpanCapture) Inject(_ context.Context, trace *schemas.Trace) error
 			p.status = span.Status
 			p.statusCode = span.Attributes[schemas.AttrHTTPResponseStatusCode]
 			p.errAttr = span.Attributes[schemas.AttrError]
+			p.attrs = maps.Clone(span.Attributes)
 		}
 	}
 	return nil
@@ -442,4 +445,82 @@ func TestWSTurnSpanResponseCarriesProcessingRegion(t *testing.T) {
 		require.NotNil(t, resp)
 		require.Equal(t, region, resp.GetExtraFields().RoutingInfo.ProcessingRegion, "region %q", region.InferenceGeo())
 	}
+}
+
+// TestNativeWSUpstreamLLMCallSpanCarriesForwardedHeaders pins that a native Responses WebSocket
+// turn records the headers it sends the provider on its llm.call span the same way core does for
+// HTTP requests: each provider-forwarded client header and each x-bf-eh-* extra header once, as
+// AttrExtraHeaderPrefix plus its name, with credential values redacted.
+func TestNativeWSUpstreamLLMCallSpanCarriesForwardedHeaders(t *testing.T) {
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+		_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","sequence_number":1,"response":{"id":"resp_test","model":"gpt-realtime","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer upstreamSrv.Close()
+	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer clientSrv.Close()
+
+	store := tracing.NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+	tracer := tracing.NewTracer(store, nil, nil)
+	defer tracer.Stop()
+	capture := &wsLLMSpanCapture{done: make(chan struct{})}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: upstreamSrv.URL}, forward: []string{"x-team-id", "x-tenant-secret"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+		Tracer:  tracer,
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	pool := bfws.NewPool(&schemas.WSPoolConfig{})
+	defer pool.Close()
+	config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id", "x-tenant-secret"}}},
+	}}
+	config.RebuildProviderForwardMatcher()
+	handlerStore := forwardWSHandlerStore{forward: config.GetProviderForwardMatcher()}
+	h := &WSResponsesHandler{client: client, config: config, handlerStore: handlerStore, pool: pool, sessions: bfws.NewSessionManager(10)}
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+	require.NoError(t, err)
+	session := bfws.NewSession(clientConn)
+	defer session.Close()
+	ctx, cancel := createBifrostContextFromHeaders(handlerStore, &sessionHeaders{headers: map[string][]string{
+		"x-team-id": {"client"}, "x-tenant-secret": {"s3cr3t-value"}, "x-bf-eh-x-trace-flag": {"on"},
+	}})
+	defer cancel()
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime", Input: []schemas.ResponsesMessage{{
+		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+	}}}
+	require.True(t, h.tryNativeWSUpstream(session, ctx, req, []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)))
+	select {
+	case <-capture.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the trace to flush")
+	}
+	require.True(t, capture.foundLLM)
+	assert.Equal(t, "client", capture.attrs[schemas.AttrExtraHeaderPrefix+"x-team-id"], "a forwarded header is on the native llm.call span")
+	assert.Equal(t, "on", capture.attrs[schemas.AttrExtraHeaderPrefix+"x-trace-flag"], "an extra header is on the native llm.call span")
+	assert.Equal(t, schemas.RedactedAttrValue, capture.attrs[schemas.AttrExtraHeaderPrefix+"x-tenant-secret"], "a credential value is redacted")
 }

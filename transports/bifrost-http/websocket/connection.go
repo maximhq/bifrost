@@ -32,6 +32,7 @@ type UpstreamConn struct {
 
 	closed     atomic.Bool
 	validating atomic.Bool // guards concurrent ValidateIdleHeartbeat calls
+	freshOnly  bool        // checked out by Pool.GetFresh: never returned to the idle pool
 }
 
 // newUpstreamConn creates a new UpstreamConn wrapping the given websocket connection.

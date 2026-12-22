@@ -391,3 +391,45 @@ func TestPoolGetFailsWithUnreachableProxy(t *testing.T) {
 	_, err := pool.Get(key, nil, proxyConfig)
 	require.Error(t, err)
 }
+
+// TestPoolGetFreshNeverBorrowsAndRestoresCapacity pins the fresh-only checkout: it dials even
+// when an idle connection is seeded, Return discards it instead of idling it, a failed dial
+// unwinds its reservation, and capacity is enforced like Get.
+func TestPoolGetFreshNeverBorrowsAndRestoresCapacity(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	pool := NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 2, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+	defer pool.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: wsURL}
+
+	seeded, err := pool.Get(key, nil, nil)
+	require.NoError(t, err)
+	pool.Return(seeded)
+
+	fresh, err := pool.GetFresh(key, nil, nil)
+	require.NoError(t, err)
+	assert.NotSame(t, seeded, fresh, "a fresh checkout must not borrow the idle connection")
+	_, err = pool.GetFresh(key, nil, nil)
+	require.Error(t, err, "capacity counts the idle and the fresh connection")
+
+	pool.Return(fresh)
+	assert.True(t, fresh.IsClosed(), "a fresh connection is closed on Return, never idled")
+	pool.mu.Lock()
+	idle, inFlight := len(pool.idle[key]), pool.inFlight
+	pool.mu.Unlock()
+	assert.Equal(t, 1, idle)
+	assert.Equal(t, 0, inFlight)
+
+	_, err = pool.GetFresh(PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: "ws://127.0.0.1:1/none"}, nil, nil)
+	require.Error(t, err)
+	pool.mu.Lock()
+	inFlight = pool.inFlight
+	pool.mu.Unlock()
+	assert.Equal(t, 0, inFlight, "a failed dial unwinds its reservation")
+
+	again, err := pool.Get(key, nil, nil)
+	require.NoError(t, err)
+	assert.Same(t, seeded, again, "without a fresh checkout the seeded idle connection is reused")
+	pool.Discard(again)
+}

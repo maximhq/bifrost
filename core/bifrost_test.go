@@ -13183,3 +13183,124 @@ func BenchmarkForwardHeadersEndToEnd(b *testing.B) {
 		})
 	}
 }
+
+// TestGetProviderForSessionPairsMatcherWithItsGeneration pins that a session reads a provider
+// instance and the forward_headers matcher compiled for that same instance: after an update the
+// new instance comes with the new list, and the pair read before the update still carries the
+// old one, so a session never dials one generation's endpoint with another's list.
+func TestGetProviderForSessionPairsMatcherWithItsGeneration(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	account.mu.Lock()
+	account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = []string{"x-gen-one"}
+	account.mu.Unlock()
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Shutdown()
+	p1, m1 := b.GetProviderForSession(schemas.OpenAI)
+	if p1 == nil || m1 == nil || p1 != b.GetProviderByKey(schemas.OpenAI) {
+		t.Fatalf("first generation: provider %v matcher %v", p1, m1)
+	}
+	account.mu.Lock()
+	account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = []string{"x-gen-two"}
+	account.mu.Unlock()
+	if err := b.UpdateProvider(schemas.OpenAI); err != nil {
+		t.Fatal(err)
+	}
+	p2, m2 := b.GetProviderForSession(schemas.OpenAI)
+	if p2 == p1 || p2 != b.GetProviderByKey(schemas.OpenAI) {
+		t.Fatal("the update must publish a new instance with its own matcher")
+	}
+	candidates := schemas.NewForwardCandidates(2)
+	candidates.Add("x-gen-one", "1")
+	candidates.Add("x-gen-two", "2")
+	if got := m2.Select(candidates).Names(); len(got) != 1 || got[0] != "x-gen-two" {
+		t.Fatalf("new generation selects %v", got)
+	}
+	if got := m1.Select(candidates).Names(); len(got) != 1 || got[0] != "x-gen-one" {
+		t.Fatalf("the pair read before the update keeps its own list, got %v", got)
+	}
+	account.mu.Lock()
+	account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = nil
+	account.mu.Unlock()
+	if err := b.UpdateProvider(schemas.OpenAI); err != nil {
+		t.Fatal(err)
+	}
+	p3, m3 := b.GetProviderForSession(schemas.OpenAI)
+	if p3 == nil || m3 != nil {
+		t.Fatalf("a cleared list must give no matcher, got %v", m3)
+	}
+
+	// An update that gives up before its instance enters the providers slice leaves the pair
+	// sessions read on the previous generation.
+	account.mu.Lock()
+	account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = []string{"x-gen-four"}
+	account.mu.Unlock()
+	b.swapProviders = func(_, _ *[]schemas.Provider) bool { return false }
+	if err := b.UpdateProvider(schemas.OpenAI); err == nil {
+		t.Fatal("an update whose swap never succeeds must fail")
+	}
+	b.swapProviders = nil
+	if p4, m4 := b.GetProviderForSession(schemas.OpenAI); p4 != p3 || m4 != nil {
+		t.Fatalf("a failed update must leave the previous pair, got provider changed %v matcher %v", p4 != p3, m4)
+	}
+	if b.GetProviderByKey(schemas.OpenAI) != p3 {
+		t.Fatal("the failed update must not publish its instance")
+	}
+
+	// A reload that lands between a session's lazy build (getProviderByKey) and its second
+	// generation load still yields one generation's own pair: the reloaded instance with its
+	// matcher, never the built instance with a nil matcher. The hook lets the build's swap through
+	// and then publishes the reloaded generation, so getProviderByKey returns the built instance
+	// while the second load finds another generation; the reload's slice swap lands after.
+	account.AddProvider(schemas.Anthropic, 1, 10)
+	account.mu.Lock()
+	account.configs[schemas.Anthropic].NetworkConfig.ForwardHeaders = []string{"x-lazy"}
+	account.mu.Unlock()
+	var built, reloadedProvider schemas.Provider
+	b.swapProviders = func(old, new *[]schemas.Provider) bool {
+		if !b.providers.CompareAndSwap(old, new) {
+			return false
+		}
+		b.swapProviders = nil
+		for _, p := range *new {
+			if p.GetProviderKey() == schemas.Anthropic {
+				built = p
+			}
+		}
+		cfg, cfgErr := account.GetConfigForProvider(schemas.Anthropic)
+		if cfgErr != nil {
+			t.Fatal(cfgErr)
+		}
+		next := *cfg
+		next.NetworkConfig.ForwardHeaders = []string{"x-reloaded"}
+		compiled, compileErr := next.WithCompiledForwardHeaders(schemas.Anthropic)
+		if compileErr != nil {
+			t.Fatal(compileErr)
+		}
+		instance, createErr := b.createBaseProvider(schemas.Anthropic, compiled)
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		reloadedProvider = instance
+		b.publishProviderGeneration(schemas.Anthropic, instance, compiled)
+		return true
+	}
+	p5, m5 := b.GetProviderForSession(schemas.Anthropic)
+	if built == nil || reloadedProvider == nil || built == reloadedProvider {
+		t.Fatal("the hook must see the built instance and publish another one")
+	}
+	if p5 != reloadedProvider || m5 == nil {
+		t.Fatalf("a reload between the lazy build and the second load must give the reloaded pair: reloaded provider %v, matcher %v", p5 == reloadedProvider, m5)
+	}
+	if got := m5.Select(func() *schemas.ForwardCandidates {
+		c := schemas.NewForwardCandidates(2)
+		c.Add("x-lazy", "1")
+		c.Add("x-reloaded", "2")
+		return c
+	}()).Names(); len(got) != 1 || got[0] != "x-reloaded" {
+		t.Fatalf("the reloaded pair selects with its own list, got %v", got)
+	}
+}
