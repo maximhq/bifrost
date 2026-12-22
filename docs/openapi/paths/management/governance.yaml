@@ -2037,13 +2037,21 @@ governance-sessions-move-virtual-key:
       "404":
         $ref: "../../openapi.yaml#/components/responses/NotFound"
       "409":
-        description: The move would leave a target budget over its limit; the body is the plan
+        description: The move would leave a target budget over its limit (the body is the plan), or another move of the same session changed its rows first (a `BifrostError` body; nothing was changed)
         content:
           application/json:
             schema:
               $ref: "../../schemas/management/governance.yaml#/MoveSessionVirtualKeyResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        description: |
+          The move failed. When `error.code` is `saved_not_applied`, the logs already moved and the
+          `virtual_key.session_moved` audit event was recorded, but the budget and rate-limit usage
+          could not be adjusted. Replaying the move returns 404, because no rows are left under the
+          source key, so it does not repair the usage. Any other 500 means nothing was moved.
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "501":
         description: The configured log store cannot move a session between virtual keys
         content:

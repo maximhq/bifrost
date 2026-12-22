@@ -395218,11 +395218,11 @@
       ]
     },
     {
-      "name": "600. Move a session to another virtual key (move-session-virtual-key)",
+      "name": "600. Move a session to another virtual key (move-session-virtual-key; runs under the openai fork)",
       "description": "PR: POST /api/governance/sessions/{session_id}/move-virtual-key moves a session's logs and spend from one virtual key to another. These cases are provider-free request validation, so they run without a paid call: a real move needs a logged request under a key. The success, dry-run and over-budget (409) paths are pinned by the Go handler and log store tests. Every response here is an error, so none reaches the collection-level success-shape check and no __skipShape entry is needed.",
       "item": [
         {
-          "name": "197.1 [EXPECT-400] a move needs both virtual key ids - move-session-virtual-key",
+          "name": "197.1 [EXPECT-400] a move needs both virtual key ids - move-session-virtual-key (openai fork)",
           "event": [
             {
               "listen": "prerequest",
@@ -395279,7 +395279,7 @@
           }
         },
         {
-          "name": "197.2 [EXPECT-400] source and target must differ - move-session-virtual-key",
+          "name": "197.2 [EXPECT-400] source and target must differ - move-session-virtual-key (openai fork)",
           "event": [
             {
               "listen": "prerequest",
@@ -395336,7 +395336,7 @@
           }
         },
         {
-          "name": "197.3 [EXPECT-404] an unknown source virtual key is reported by role - move-session-virtual-key",
+          "name": "197.3 [EXPECT-404] an unknown source virtual key is reported by role - move-session-virtual-key (openai fork)",
           "event": [
             {
               "listen": "prerequest",

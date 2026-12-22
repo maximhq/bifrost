@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -169,7 +170,7 @@ func planSessionMove(rows []logstore.SessionMoveRow, snap sessionMoveSnapshot) (
 	for _, row := range rows {
 		inWindow := func(id string) bool {
 			b := snap.budgets[id]
-			return b != nil && !row.Timestamp.Before(b.LastReset)
+			return b != nil && !row.Timestamp.Before(usageWindowStart(b.LastReset, b.UsageResetEpoch))
 		}
 		for _, id := range row.RemovedBudgetIDs {
 			if inWindow(id) {
@@ -187,10 +188,15 @@ func planSessionMove(rows []logstore.SessionMoveRow, snap sessionMoveSnapshot) (
 				return
 			}
 			d := rateLimitDeltas[id]
-			if !row.Timestamp.Before(rl.TokenLastReset) {
-				d.Tokens += sign * row.TotalTokens
+			if !row.Timestamp.Before(usageWindowStart(rl.TokenLastReset, rl.TokenUsageResetEpoch)) {
+				// A limit that leaves cached reads out was charged the net figure.
+				charged := row.TotalTokens
+				if rl.ExcludeCachedReadTokens {
+					charged = netOfCachedReads(row.TotalTokens, row.CachedReadTokens)
+				}
+				d.Tokens += sign * charged
 			}
-			if !row.Timestamp.Before(rl.RequestLastReset) {
+			if !row.Timestamp.Before(usageWindowStart(rl.RequestLastReset, rl.RequestUsageResetEpoch)) {
 				d.Requests += sign
 			}
 			rateLimitDeltas[id] = d
@@ -203,6 +209,29 @@ func planSessionMove(rows []logstore.SessionMoveRow, snap sessionMoveSnapshot) (
 		}
 	}
 	return budgetDeltas, rateLimitDeltas
+}
+
+// usageWindowStart is the earliest time whose spend a limit's counter still holds. It is the
+// limit's usage reset epoch (Unix nanoseconds), which only a reset that cleared the counter moves,
+// and not LastReset, which calendar alignment also moves forward while keeping the counter. A zero
+// epoch means unknown, and LastReset stands in for it.
+func usageWindowStart(lastReset time.Time, usageResetEpoch int64) time.Time {
+	if usageResetEpoch > 0 {
+		return time.Unix(0, usageResetEpoch)
+	}
+	return lastReset
+}
+
+// netOfCachedReads is gross less the tokens served from the prompt cache, never below zero. It
+// matches what the governance store charges a rate limit that excludes cached reads.
+func netOfCachedReads(gross, cachedReads int64) int64 {
+	if cachedReads <= 0 {
+		return gross
+	}
+	if cachedReads >= gross {
+		return 0
+	}
+	return gross - cachedReads
 }
 
 // sessionMoveLimitsFor answers the log store's per-row question: which limits leave a row served by
@@ -382,8 +411,10 @@ func (h *GovernanceHandler) moveSessionVirtualKey(ctx *fasthttp.RequestCtx) {
 		map[string]any{"session_id": sessionID, "virtual_key_id": target.ID, "virtual_key_name": target.Name, "moved_logs": moved.MovedCount, "total_cost": moved.TotalCost, "forced": req.Force})
 
 	if err := h.manager.AdjustUsageInMemory(ctx, plannedBudgets, plannedRateLimits); err != nil {
+		// The logs are already under the target key, so replaying the move finds no rows (404) and
+		// cannot repair the usage: answer it as saved but not applied, not as a failed move.
 		logger.Error("session %s moved from %s to %s but adjusting usage failed: %v", sessionID, source.ID, target.ID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Session logs were moved but budget usage could not be adjusted")
+		SendReloadFailure(ctx, "Session logs moved")
 		return
 	}
 	logger.Info("moved session %s (%d logs, $%.6f) from virtual key %s to %s", sessionID, moved.MovedCount, moved.TotalCost, source.ID, target.ID)
@@ -435,6 +466,10 @@ func (h *GovernanceHandler) overlayMoveResponse(ctx context.Context, resp *MoveS
 func (h *GovernanceHandler) sendSessionMoveError(ctx *fasthttp.RequestCtx, err error) {
 	if errors.Is(err, logstore.ErrSessionMoveUnsupported) {
 		SendError(ctx, fasthttp.StatusNotImplemented, err.Error())
+		return
+	}
+	if errors.Is(err, logstore.ErrSessionMoveConflict) {
+		SendError(ctx, fasthttp.StatusConflict, err.Error())
 		return
 	}
 	logger.Error("failed to move session between virtual keys: %v", err)

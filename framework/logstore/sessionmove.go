@@ -19,6 +19,11 @@ const sessionMoveChunkSize = 500
 // in place (ClickHouse stores a row once and replaces it by version).
 var ErrSessionMoveUnsupported = fmt.Errorf("moving a session between virtual keys is not supported by this log store")
 
+// ErrSessionMoveConflict is returned when a row the move selected no longer sits under the
+// source virtual key by the time it is written, because another move of the same session got there
+// first. The transaction is rolled back, so nothing is changed and no spend may be moved.
+var ErrSessionMoveConflict = fmt.Errorf("the session's logs were moved by another request; nothing was changed")
+
 // SessionMoveTarget is the attribution a moved log row takes on. A nil optional
 // field clears the matching column, so a target with no team leaves the row
 // with no team rather than the source key's.
@@ -70,11 +75,14 @@ type SessionMoveRequest struct {
 // held are removed and only IDs it did not hold are added, so they are exactly the limits
 // whose usage the row's cost and tokens leave or join.
 type SessionMoveRow struct {
-	Timestamp           time.Time
-	Provider            string
-	Model               string
-	Cost                float64
-	TotalTokens         int64
+	Timestamp   time.Time
+	Provider    string
+	Model       string
+	Cost        float64
+	TotalTokens int64
+	// CachedReadTokens is the part of TotalTokens the provider served from its prompt cache;
+	// a rate limit that excludes cached reads was charged TotalTokens less this.
+	CachedReadTokens    int64
 	BudgetIDs           []string
 	RateLimitIDs        []string
 	RemovedBudgetIDs    []string
@@ -102,14 +110,15 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 	}
 
 	type moveRow struct {
-		ID           string    `gorm:"column:id"`
-		Timestamp    time.Time `gorm:"column:timestamp"`
-		Provider     string    `gorm:"column:provider"`
-		Model        string    `gorm:"column:model"`
-		Cost         *float64  `gorm:"column:cost"`
-		TotalTokens  *int64    `gorm:"column:total_tokens"`
-		BudgetIDs    *string   `gorm:"column:budget_ids"`
-		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
+		ID               string    `gorm:"column:id"`
+		Timestamp        time.Time `gorm:"column:timestamp"`
+		Provider         string    `gorm:"column:provider"`
+		Model            string    `gorm:"column:model"`
+		Cost             *float64  `gorm:"column:cost"`
+		TotalTokens      *int64    `gorm:"column:total_tokens"`
+		CachedReadTokens *int64    `gorm:"column:cached_read_tokens"`
+		BudgetIDs        *string   `gorm:"column:budget_ids"`
+		RateLimitIDs     *string   `gorm:"column:rate_limit_ids"`
 	}
 	// scoped applies the caller's query scope, if any, to a statement, so the preview, the
 	// conflict check and the write all see the same rows.
@@ -123,7 +132,7 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 	selectRows := func(db *gorm.DB) error {
 		return scoped(db.Model(&Log{})).
 			Where("parent_request_id = ? AND virtual_key_id = ?", req.SessionID, req.SourceVirtualKeyID).
-			Select("id, timestamp, provider, model, cost, total_tokens, budget_ids, rate_limit_ids").
+			Select("id, timestamp, provider, model, cost, total_tokens, cached_read_tokens, budget_ids, rate_limit_ids").
 			Order("id").
 			Find(&rows).Error
 	}
@@ -168,6 +177,9 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 			if row.TotalTokens != nil {
 				out.TotalTokens = *row.TotalTokens
 			}
+			if row.CachedReadTokens != nil {
+				out.CachedReadTokens = *row.CachedReadTokens
+			}
 			result.TotalCost += out.Cost
 			result.Rows = append(result.Rows, out)
 		}
@@ -206,13 +218,39 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 				return err
 			}
 		}
+		// Every write is limited to rows still under the source key: a second move of the same
+		// session that selected the same rows waits on the first one's row locks, then matches
+		// nothing and is refused instead of rewriting rows that already moved.
+		//
+		// budget_ids and rate_limit_ids differ per row, so they are rewritten row by row, and only
+		// for rows whose list actually changes. They go first, while the rows are still inside the
+		// caller's query scope: the attribution update below can move a row out of that scope.
+		for i, row := range rows {
+			updates := map[string]any{}
+			if len(plans[i].removedBudgets) > 0 || len(plans[i].addedBudgets) > 0 {
+				updates["budget_ids"] = plans[i].budgetIDs
+			}
+			if len(plans[i].removedRateLimits) > 0 || len(plans[i].addedRateLimits) > 0 {
+				updates["rate_limit_ids"] = plans[i].rateLimitIDs
+			}
+			if len(updates) == 0 {
+				continue
+			}
+			res := scoped(tx.Model(&Log{})).Where("id = ? AND virtual_key_id = ?", row.ID, req.SourceVirtualKeyID).Updates(updates)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return ErrSessionMoveConflict
+			}
+		}
 		for start := 0; start < len(rows); start += sessionMoveChunkSize {
 			end := min(start+sessionMoveChunkSize, len(rows))
 			ids := make([]string, 0, end-start)
 			for _, row := range rows[start:end] {
 				ids = append(ids, row.ID)
 			}
-			if err := scoped(tx.Model(&Log{})).Where("id IN ?", ids).Updates(map[string]any{
+			res := scoped(tx.Model(&Log{})).Where("id IN ? AND virtual_key_id = ?", ids, req.SourceVirtualKeyID).Updates(map[string]any{
 				"virtual_key_id":     req.Target.VirtualKeyID,
 				"virtual_key_name":   req.Target.VirtualKeyName,
 				"team_id":            req.Target.TeamID,
@@ -229,25 +267,12 @@ func (s *RDBLogStore) MoveSessionVirtualKey(ctx context.Context, req SessionMove
 				"customer_names":      nil,
 				"business_unit_ids":   nil,
 				"business_unit_names": nil,
-			}).Error; err != nil {
-				return err
+			})
+			if res.Error != nil {
+				return res.Error
 			}
-		}
-		// budget_ids and rate_limit_ids differ per row, so they are rewritten row
-		// by row, and only for rows whose list actually changes.
-		for i, row := range rows {
-			updates := map[string]any{}
-			if len(plans[i].removedBudgets) > 0 || len(plans[i].addedBudgets) > 0 {
-				updates["budget_ids"] = plans[i].budgetIDs
-			}
-			if len(plans[i].removedRateLimits) > 0 || len(plans[i].addedRateLimits) > 0 {
-				updates["rate_limit_ids"] = plans[i].rateLimitIDs
-			}
-			if len(updates) == 0 {
-				continue
-			}
-			if err := scoped(tx.Model(&Log{})).Where("id = ?", row.ID).Updates(updates).Error; err != nil {
-				return err
+			if res.RowsAffected != int64(len(ids)) {
+				return ErrSessionMoveConflict
 			}
 		}
 		return nil

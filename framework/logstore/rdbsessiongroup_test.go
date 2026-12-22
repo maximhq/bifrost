@@ -532,3 +532,43 @@ func TestMoveSessionVirtualKeyHonorsQueryScope(t *testing.T) {
 	require.Equal(t, "vk-b", *m1.VirtualKeyID)
 	require.Equal(t, "vk-a", *m2.VirtualKeyID, "a row outside the scope stays on the source key")
 }
+
+// A move whose target owner is outside the caller's query scope still rewrites each row's limit lists:
+// they are written while the row is in scope, before the attribution update moves it out.
+func TestMoveSessionVirtualKeyRewritesLimitListsWhenTheMoveLeavesTheScope(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	ctx := queryscope.WithQueryScope(context.Background(), func(db *gorm.DB) *gorm.DB {
+		return db.Where("team_id = ?", "team-a")
+	})
+	res, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a",
+		Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B", TeamID: func() *string { v := "team-b"; return &v }()},
+		LimitsFor: func(provider, model string) (SessionMoveLimits, error) {
+			return SessionMoveLimits{RemoveBudgetIDs: []string{"b-vk-a", "b-team-a"}, AddBudgetIDs: []string{"b-vk-b"}}, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.MovedCount)
+	var m1 Log
+	require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+	require.Equal(t, "vk-b", *m1.VirtualKeyID)
+	require.Equal(t, "team-b", *m1.TeamID)
+	require.NotNil(t, m1.BudgetIDs)
+	require.JSONEq(t, `["b-global","b-vk-b"]`, *m1.BudgetIDs, "the stored list follows the move even though the row left the caller's scope")
+}
+
+// The cached-read tokens of each moved row are reported, so a rate limit that excludes cached reads
+// can be charged the net figure.
+func TestMoveSessionVirtualKeyReportsCachedReadTokens(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	require.NoError(t, store.db.Model(&Log{}).Where("id = ?", "m1").Update("cached_read_tokens", 60).Error)
+	res, err := store.MoveSessionVirtualKey(context.Background(), SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"}, DryRun: true,
+	})
+	require.NoError(t, err)
+	var cached int64
+	for _, row := range res.Rows {
+		cached += row.CachedReadTokens
+	}
+	require.Equal(t, int64(60), cached)
+}

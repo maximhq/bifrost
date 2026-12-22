@@ -59846,7 +59846,7 @@
             }
           },
           "409": {
-            "description": "The move would leave a target budget over its limit; the body is the plan",
+            "description": "The move would leave a target budget over its limit (the body is the plan), or another move of the same session changed its rows first (a `BifrostError` body; nothing was changed)",
             "content": {
               "application/json": {
                 "schema": {
@@ -59856,7 +59856,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "The move failed. When `error.code` is `saved_not_applied`, the logs already moved and the\n`virtual_key.session_moved` audit event was recorded, but the budget and rate-limit usage\ncould not be adjusted. Replaying the move returns 404, because no rows are left under the\nsource key, so it does not repair the usage. Any other 500 means nothing was moved.\n",
             "content": {
               "application/json": {
                 "schema": {
