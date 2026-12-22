@@ -24,7 +24,7 @@ import { AlertTriangle, ChevronDown, FileSearch, Info, Plus, RefreshCw, Trash2 }
 import type { TFunction } from "i18next";
 import { useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { AuthFields, TLSFields, authSummary, emptyAuth, emptySecret, hasTLS, normalizeAuth } from "./agentAuthFields";
+import { AuthFields, TLSFields, authSummary, emptyAuth, emptySecret, hasTLS, isAuthComplete, normalizeAuth } from "./agentAuthFields";
 import { AgentCardPreview } from "@/components/agents/agentCardPreview";
 import { AgentEndpoints } from "./agentEndpoints";
 import { withBasePath } from "@/lib/utils/basePath";
@@ -206,7 +206,11 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
 	const [inspectionError, setInspectionError] = useState<string | null>(null);
 	const [selectedRequirement, setSelectedRequirement] = useState(0);
-	const [manualMode, setManualMode] = useState(agent?.runtime_auth?.advanced ?? false);
+	const [manualMode, setManualMode] = useState(
+		// A card cannot ask for SigV4, so it is always a manual choice.
+		agent?.runtime_auth?.advanced || agent?.runtime_auth?.type === "aws_sigv4" || false,
+	);
+	const [showAuthErrors, setShowAuthErrors] = useState(false);
 	const [cardOptionsOpen, setCardOptionsOpen] = useState(
 		(agent?.discovery_auth?.type ?? "none") !== "none" || hasTLS(agent?.discovery_auth?.tls),
 	);
@@ -216,6 +220,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const [forwardAcceptedCredentialOverridesAuth, setForwardAcceptedCredentialOverridesAuth] = useState(
 		agent?.forward_accepted_credential_overrides_auth ?? false,
 	);
+	// The incoming credential would replace the signature's Authorization header.
+	const signsRequests = runtimeAuth.type === "aws_sigv4";
+	// A ref, so a card that arrives late sees the choice made while it was loading.
+	const keepSigning = useRef(false);
+	keepSigning.current = manualMode && signsRequests;
+	const useIncomingAuth = forwardAcceptedCredentialOverridesAuth && !signsRequests;
 	const [virtualKeyIds, setVirtualKeyIds] = useState(agent?.virtual_key_ids ?? []);
 	const [credentialOrigins, setCredentialOrigins] = useState(() => (agent?.credential_origins ?? []).map((value, id) => ({ id, value })));
 	let cardOrigin = "";
@@ -250,6 +260,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 
 	const applyRequirement = (result: InspectAgentCardResponse, index: number) => {
 		setSelectedRequirement(index);
+		if (keepSigning.current) return;
 		const next = authForRequirement(result, index);
 		if (!next) return;
 		setRuntimeAuth((current) => ({
@@ -274,6 +285,11 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		if (!isHttpUrl(agentCardUrl)) {
 			setAgentCardUrlError(t("agentGateway.sheet.invalidUrl"));
 			scrollTo(connectionRef);
+			return;
+		}
+		if (!isAuthComplete(cardAuth)) {
+			setShowAuthErrors(true);
+			setCardOptionsOpen(true);
 			return;
 		}
 		setInspectionError(null);
@@ -327,11 +343,18 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			}
 			return;
 		}
+		const cardAuthComplete = isAuthComplete(cardAuth);
+		if (!cardAuthComplete || !isAuthComplete(runtimeAuth)) {
+			setShowAuthErrors(true);
+			if (!cardAuthComplete) setCardOptionsOpen(true);
+			scrollTo(cardAuthComplete ? authRef : connectionRef);
+			return;
+		}
 		const payload = {
 			agent_card_url: agentCardUrl.trim(),
 			allow_by_default: allowByDefault,
 			forward_accepted_credential: forwardAcceptedCredential,
-			forward_accepted_credential_overrides_auth: forwardAcceptedCredentialOverridesAuth,
+			forward_accepted_credential_overrides_auth: useIncomingAuth,
 			discovery_auth: normalizeAuth(cardAuth),
 			runtime_auth: normalizeAuth({ ...runtimeAuth, advanced: manualMode }),
 			virtual_key_ids: virtualKeyIds,
@@ -434,6 +457,9 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 						>
 							<AuthFields
 								value={cardAuth}
+								showErrors={showAuthErrors}
+								forCardFetch
+								testIdPrefix="agent-card-auth"
 								onChange={(next) => {
 									setCardAuth(next);
 									setInspection(null);
@@ -526,6 +552,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								readOnlyAuth={!manualMode}
 								disabled={authLocked}
 								requiredHeaderKeys={manualMode ? [] : requiredHeaderKeys}
+								showErrors={showAuthErrors}
+								testIdPrefix="agent-runtime-auth"
 							/>
 						)}
 						<OptionGroup
@@ -689,14 +717,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								<>
 									<Label>{t("agentGateway.sheet.sameHeader")}</Label>
 									<Select
-										value={forwardAcceptedCredentialOverridesAuth ? "incoming" : "configured"}
+										value={useIncomingAuth ? "incoming" : "configured"}
 										onValueChange={(value) => setForwardAcceptedCredentialOverridesAuth(value === "incoming")}
 									>
-										<SelectTrigger className="w-full">
+										<SelectTrigger className="w-full" data-testid="agent-forward-credential-policy">
 											<SelectValue>
-												{forwardAcceptedCredentialOverridesAuth
-													? t("agentGateway.sheet.useIncoming")
-													: t("agentGateway.sheet.keepConfigured")}
+												{useIncomingAuth ? t("agentGateway.sheet.useIncoming") : t("agentGateway.sheet.keepConfigured")}
 											</SelectValue>
 										</SelectTrigger>
 										<SelectContent>
@@ -706,7 +732,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 													<p className="text-muted-foreground text-xs">{t("agentGateway.sheet.keepConfiguredHelp")}</p>
 												</div>
 											</SelectItem>
-											<SelectItem value="incoming" className="py-2" textValue={t("agentGateway.sheet.useIncoming")}>
+											<SelectItem
+												value="incoming"
+												disabled={signsRequests}
+												className="py-2"
+												textValue={t("agentGateway.sheet.useIncoming")}
+											>
 												<div className="space-y-1 whitespace-normal">
 													<p>{t("agentGateway.sheet.useIncoming")}</p>
 													<p className="text-muted-foreground text-xs">{t("agentGateway.sheet.useIncomingHelp")}</p>
