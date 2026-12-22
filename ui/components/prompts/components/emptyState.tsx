@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { ArrowUpRight, SquareTerminal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { usePromptContext } from "../context";
+import { prefetchPromptSheet } from "./sheets";
 
 export function EmptyState() {
 	const { t } = useTranslation("config");
@@ -19,6 +20,8 @@ export function EmptyState() {
 								variant="link"
 								className="h-auto p-0 text-sm"
 								data-testid="empty-state-create-prompt-link"
+								onMouseEnter={prefetchPromptSheet}
+								onFocus={prefetchPromptSheet}
 								onClick={() => setPromptSheet({ open: true })}
 							>
 								{t("promptRepo.createNewOne")}
@@ -62,6 +65,8 @@ export function PromptsEmptyState() {
 						<Button
 							aria-label={t("promptRepo.createFirstAria")}
 							data-testid="empty-state-create-prompt"
+							onMouseEnter={prefetchPromptSheet}
+							onFocus={prefetchPromptSheet}
 							onClick={() => setPromptSheet({ open: true })}
 						>
 							{t("promptRepo.createPrompt")}
