@@ -213,6 +213,9 @@
           "    } else if (Array.isArray(j.models)) {",
           "        shape = 'gemini-list-models';",
           "        hasContent = j.models.length >= 0;",
+          "    } else if (typeof j.name === 'string' && j.name.indexOf('models/') === 0 && Array.isArray(j.supportedGenerationMethods)) {",
+          "        shape = 'gemini-model';",
+          "        hasContent = j.name.length > 'models/'.length;",
           "    } else if (Array.isArray(j.files)) {",
           "        shape = 'gemini-list-files';",
           "        hasContent = j.files.length >= 0;",
@@ -19945,6 +19948,154 @@
                   ]
                 }
               }
+            },
+            {
+              "name": "Gemini: list models reports thinking from supports_reasoning (/genai/v1beta/models)",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "x-goog-api-key",
+                    "value": "{{genaiKey}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var models = (pm.response.json().models || []);",
+                      "pm.test('returns models', function () { pm.expect(models.length, pm.response.text()).to.be.above(0); });",
+                      "pm.test('every model carries a boolean thinking flag', function () { models.forEach(function (m) { pm.expect(m.thinking, m.name).to.be.a('boolean'); }); });",
+                      "pm.test('at least one reasoning model reports thinking=true', function () { pm.expect(models.some(function (m) { return m.thinking === true; }), JSON.stringify(models.map(function (m) { return [m.name, m.thinking]; }))).to.eql(true); });",
+                      "pm.test('embedding models report thinking=false', function () { var embeddingModels = models.filter(function (m) { return /embedding/.test(m.name); }); pm.expect(embeddingModels.length, 'expected at least one embedding model: ' + JSON.stringify(models.map(function (m) { return m.name; }))).to.be.above(0); embeddingModels.forEach(function (m) { pm.expect(m.thinking, m.name).to.eql(false); }); });",
+                      "pm.test('Gemini own thinking flag wins over the name fallback: gemini-2.5-flash-preview-tts reports thinking=false', function () { var m = models.find(function (x) { return x.name === 'models/gemini-2.5-flash-preview-tts'; }); pm.expect(m, 'models/gemini-2.5-flash-preview-tts missing from list').to.be.an('object'); pm.expect(m.thinking, JSON.stringify(m)).to.eql(false); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Gemini: model metadata reports thinking=true for a reasoning model (/genai/v1beta/models/{model})",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "x-goog-api-key",
+                    "value": "{{genaiKey}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/genai/v1beta/models/{{genaiModel}}",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "genai",
+                    "v1beta",
+                    "models",
+                    "{{genaiModel}}"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var j = pm.response.json();",
+                      "pm.test('names the requested model', function () { pm.expect(j.name, pm.response.text()).to.eql('models/' + pm.collectionVariables.get('genaiModel')); });",
+                      "pm.test('thinking is true', function () { pm.expect(j.thinking, pm.response.text()).to.eql(true); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Gemini: /v1/models reports thinking as reasoning.supported from Gemini's own flag",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/models?provider=gemini",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "models"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "gemini"
+                    }
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var data = pm.response.json().data || [];",
+                      "function find(id) { return data.find(function (m) { return m.id === id; }); }",
+                      "pm.test('gemini-2.5-pro reports reasoning.supported=true', function () { var m = find('gemini/gemini-2.5-pro'); pm.expect(m, 'gemini/gemini-2.5-pro missing').to.be.an('object'); pm.expect((m.reasoning || {}).supported, JSON.stringify(m)).to.eql(true); });",
+                      "pm.test('gemini-2.5-flash-preview-tts reports reasoning.supported=false', function () { var m = find('gemini/gemini-2.5-flash-preview-tts'); pm.expect(m, 'gemini/gemini-2.5-flash-preview-tts missing').to.be.an('object'); pm.expect((m.reasoning || {}).supported, JSON.stringify(m)).to.eql(false); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Gemini: /openai/v1/models never reports thinking (OpenAI shape)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/openai/v1/models",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "openai",
+                    "v1",
+                    "models"
+                  ]
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                      "var data = pm.response.json().data || [];",
+                      "pm.test('lists gemini models', function () { pm.expect(data.some(function (m) { return m.id === 'gemini/gemini-2.5-pro'; }), 'gemini/gemini-2.5-pro missing').to.eql(true); });",
+                      "pm.test('no entry carries thinking or reasoning', function () { var leaked = data.filter(function (m) { return Object.prototype.hasOwnProperty.call(m, 'thinking') || Object.prototype.hasOwnProperty.call(m, 'reasoning'); }).map(function (m) { return m.id; }); pm.expect(leaked, leaked.slice(0, 5).join(', ')).to.have.length(0); });"
+                    ]
+                  }
+                }
+              ]
             }
           ]
         },
@@ -395019,6 +395170,741 @@
                 "anthropic",
                 "v1",
                 "messages"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "480. Converted custom tools stream decoded input before completion (eager custom input)",
+      "description": "A converted custom call used to deliver its entire input at finish on Chat and only in done snapshots on Responses. These models receive a function with a string input. Check that the client receives incremental, unescaped custom input exactly once, including when Chat is served through Responses.",
+      "item": [
+        {
+          "name": "480.1 openai/gpt-4o-mini /v1/chat/completions stream reconstructs escaped text from early deltas (eager custom input)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "var expected = \"first line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\";",
+                  "pm.test('480.1 streams decoded echo_probe input before completion', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var early = 0, parts = [], ended = false, done = false, call = null;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var data = line.slice(5).trim();",
+                  "    if (data === '[DONE]') { done = true; return; }",
+                  "    var ev = JSON.parse(data);",
+                  "    pm.expect(!!ev.error, data.slice(0, 800)).to.equal(false);",
+                  "    var choice = (ev.choices || [])[0];",
+                  "    if (!choice) { return; }",
+                  "    if (choice.finish_reason) {",
+                  "      pm.expect(['stop', 'tool_calls']).to.include(choice.finish_reason);",
+                  "      ended = true;",
+                  "    }",
+                  "    ((choice.delta || {}).tool_calls || []).forEach(function (tc) {",
+                  "      pm.expect(!!tc.function, data).to.equal(false);",
+                  "      if (tc.type) { pm.expect(tc.type).to.equal('custom'); }",
+                  "      if (tc.custom && tc.custom.name) {",
+                  "        pm.expect(tc.custom.name).to.equal('echo_probe');",
+                  "        call = tc.index;",
+                  "      }",
+                  "      if (tc.custom && tc.custom.input) {",
+                  "        pm.expect(tc.index).to.equal(call);",
+                  "        if (!ended) { early++; }",
+                  "        parts.push(tc.custom.input);",
+                  "      }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(call, raw.slice(0, 800)).to.equal(0);",
+                  "  pm.expect(early, 'input was held until finish: ' + raw.slice(-800)).to.be.above(1);",
+                  "  pm.expect(parts.join(''), 'decoded input').to.equal(expected);",
+                  "  pm.expect(ended && done, raw.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call echo_probe once. Copy the following five lines exactly as input, including quotes and backslashes, with no trailing newline:\\nfirst line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"echo_probe\",\n        \"description\": \"Echo the supplied text verbatim.\",\n        \"format\": {\n          \"type\": \"text\"\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"custom\": {\n      \"name\": \"echo_probe\"\n    }\n  },\n  \"max_completion_tokens\": 256,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "480.2 openai/gpt-4o-mini /v1/responses stream reconstructs escaped text from early deltas (eager custom input)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "var expected = \"first line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\";",
+                  "pm.test('480.2 streams decoded echo_probe input before completion', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var parts = [], ended = false, done = false, call = null;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var data = line.slice(5).trim();",
+                  "    if (data === '[DONE]') { done = true; return; }",
+                  "    var ev = JSON.parse(data);",
+                  "    pm.expect(!!ev.error, data.slice(0, 800)).to.equal(false);",
+                  "    pm.expect(ev.type, data).to.not.include('response.function_call_arguments');",
+                  "    if (ev.type === 'response.output_item.added' && ev.item.type === 'custom_tool_call') {",
+                  "      pm.expect(ev.item.name).to.equal('echo_probe');",
+                  "      call = ev.item.id;",
+                  "    }",
+                  "    if (ev.type === 'response.custom_tool_call_input.delta' && ev.delta) {",
+                  "      pm.expect(ended || done, 'late delta: ' + data).to.equal(false);",
+                  "      pm.expect(ev.item_id).to.equal(call);",
+                  "      parts.push(ev.delta);",
+                  "    }",
+                  "    if (ev.type === 'response.custom_tool_call_input.done') {",
+                  "      pm.expect(ev.item_id).to.equal(call);",
+                  "      pm.expect(parts.length, 'only a final snapshot arrived: ' + raw.slice(-800)).to.be.above(1);",
+                  "      pm.expect(ev.input).to.equal(parts.join(''));",
+                  "      ended = true;",
+                  "    }",
+                  "    if (ev.type === 'response.completed') {",
+                  "      pm.expect(ended, 'completed before input.done').to.equal(true);",
+                  "      done = true;",
+                  "    }",
+                  "  });",
+                  "  pm.expect(call, raw.slice(0, 800)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(parts.join(''), 'decoded input').to.equal(expected);",
+                  "  pm.expect(ended && done, raw.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": \"Call echo_probe once. Copy the following five lines exactly as input, including quotes and backslashes, with no trailing newline:\\nfirst line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\",\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"echo_probe\",\n      \"description\": \"Echo the supplied text verbatim.\",\n      \"format\": {\n        \"type\": \"text\"\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"name\": \"echo_probe\"\n  },\n  \"max_output_tokens\": 256,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "480.3 anthropic/claude-haiku-4-5 /v1/chat/completions stream reconstructs escaped text from early deltas (eager custom input)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "var expected = \"first line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\";",
+                  "pm.test('480.3 streams decoded echo_probe input before completion', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var early = 0, parts = [], ended = false, done = false, call = null;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var data = line.slice(5).trim();",
+                  "    if (data === '[DONE]') { done = true; return; }",
+                  "    var ev = JSON.parse(data);",
+                  "    pm.expect(!!ev.error, data.slice(0, 800)).to.equal(false);",
+                  "    var choice = (ev.choices || [])[0];",
+                  "    if (!choice) { return; }",
+                  "    if (choice.finish_reason) {",
+                  "      pm.expect(['stop', 'tool_calls']).to.include(choice.finish_reason);",
+                  "      ended = true;",
+                  "    }",
+                  "    ((choice.delta || {}).tool_calls || []).forEach(function (tc) {",
+                  "      pm.expect(!!tc.function, data).to.equal(false);",
+                  "      if (tc.type) { pm.expect(tc.type).to.equal('custom'); }",
+                  "      if (tc.custom && tc.custom.name) {",
+                  "        pm.expect(tc.custom.name).to.equal('echo_probe');",
+                  "        call = tc.index;",
+                  "      }",
+                  "      if (tc.custom && tc.custom.input) {",
+                  "        pm.expect(tc.index).to.equal(call);",
+                  "        if (!ended) { early++; }",
+                  "        parts.push(tc.custom.input);",
+                  "      }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(call, raw.slice(0, 800)).to.equal(0);",
+                  "  pm.expect(early, 'input was held until finish: ' + raw.slice(-800)).to.be.above(1);",
+                  "  pm.expect(parts.join(''), 'decoded input').to.equal(expected);",
+                  "  pm.expect(ended && done, raw.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call echo_probe once. Copy the following five lines exactly as input, including quotes and backslashes, with no trailing newline:\\nfirst line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"echo_probe\",\n        \"description\": \"Echo the supplied text verbatim.\",\n        \"format\": {\n          \"type\": \"text\"\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"custom\": {\n      \"name\": \"echo_probe\"\n    }\n  },\n  \"max_completion_tokens\": 256,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "480.4 anthropic/claude-haiku-4-5 /v1/responses stream reconstructs escaped text from early deltas (eager custom input)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "var expected = \"first line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\";",
+                  "pm.test('480.4 streams decoded echo_probe input before completion', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var parts = [], ended = false, done = false, call = null;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var data = line.slice(5).trim();",
+                  "    if (data === '[DONE]') { done = true; return; }",
+                  "    var ev = JSON.parse(data);",
+                  "    pm.expect(!!ev.error, data.slice(0, 800)).to.equal(false);",
+                  "    pm.expect(ev.type, data).to.not.include('response.function_call_arguments');",
+                  "    if (ev.type === 'response.output_item.added' && ev.item.type === 'custom_tool_call') {",
+                  "      pm.expect(ev.item.name).to.equal('echo_probe');",
+                  "      call = ev.item.id;",
+                  "    }",
+                  "    if (ev.type === 'response.custom_tool_call_input.delta' && ev.delta) {",
+                  "      pm.expect(ended || done, 'late delta: ' + data).to.equal(false);",
+                  "      pm.expect(ev.item_id).to.equal(call);",
+                  "      parts.push(ev.delta);",
+                  "    }",
+                  "    if (ev.type === 'response.custom_tool_call_input.done') {",
+                  "      pm.expect(ev.item_id).to.equal(call);",
+                  "      pm.expect(parts.length, 'only a final snapshot arrived: ' + raw.slice(-800)).to.be.above(1);",
+                  "      pm.expect(ev.input).to.equal(parts.join(''));",
+                  "      ended = true;",
+                  "    }",
+                  "    if (ev.type === 'response.completed') {",
+                  "      pm.expect(ended, 'completed before input.done').to.equal(true);",
+                  "      done = true;",
+                  "    }",
+                  "  });",
+                  "  pm.expect(call, raw.slice(0, 800)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(parts.join(''), 'decoded input').to.equal(expected);",
+                  "  pm.expect(ended && done, raw.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"input\": \"Call echo_probe once. Copy the following five lines exactly as input, including quotes and backslashes, with no trailing newline:\\nfirst line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\",\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"echo_probe\",\n      \"description\": \"Echo the supplied text verbatim.\",\n      \"format\": {\n        \"type\": \"text\"\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"name\": \"echo_probe\"\n  },\n  \"max_output_tokens\": 256,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "480.5 azure/claude-haiku-4-5 /v1/chat/completions stream via Responses with reasoning.mode standard reconstructs escaped text from early deltas (eager custom input)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "var expected = \"first line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\";",
+                  "pm.test('480.5 streams decoded echo_probe input before completion', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var converted = false, early = 0, parts = [], ended = false, done = false, call = null;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var data = line.slice(5).trim();",
+                  "    if (data === '[DONE]') { done = true; return; }",
+                  "    var ev = JSON.parse(data);",
+                  "    pm.expect(!!ev.error, data.slice(0, 800)).to.equal(false);",
+                  "    if ((ev.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "    var choice = (ev.choices || [])[0];",
+                  "    if (!choice) { return; }",
+                  "    if (choice.finish_reason) {",
+                  "      pm.expect(['stop', 'tool_calls']).to.include(choice.finish_reason);",
+                  "      ended = true;",
+                  "    }",
+                  "    ((choice.delta || {}).tool_calls || []).forEach(function (tc) {",
+                  "      pm.expect(!!tc.function, data).to.equal(false);",
+                  "      if (tc.type) { pm.expect(tc.type).to.equal('custom'); }",
+                  "      if (tc.custom && tc.custom.name) {",
+                  "        pm.expect(tc.custom.name).to.equal('echo_probe');",
+                  "        call = tc.index;",
+                  "      }",
+                  "      if (tc.custom && tc.custom.input) {",
+                  "        pm.expect(tc.index).to.equal(call);",
+                  "        if (!ended) { early++; }",
+                  "        parts.push(tc.custom.input);",
+                  "      }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(converted, 'expected Chat via Responses').to.equal(true);",
+                  "  pm.expect(call, raw.slice(0, 800)).to.equal(0);",
+                  "  pm.expect(early, 'input was held until finish: ' + raw.slice(-800)).to.be.above(1);",
+                  "  pm.expect(parts.join(''), 'decoded input').to.equal(expected);",
+                  "  pm.expect(ended && done, raw.slice(-800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call echo_probe once. Copy the following five lines exactly as input, including quotes and backslashes, with no trailing newline:\\nfirst line\\nsecond line \\\"quoted\\\"\\nthird line C:\\\\work\\\\file.txt\\nfourth line\\nfifth line\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"echo_probe\",\n        \"description\": \"Echo the supplied text verbatim.\",\n        \"format\": {\n          \"type\": \"text\"\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"custom\": {\n      \"name\": \"echo_probe\"\n    }\n  },\n  \"max_completion_tokens\": 256,\n  \"stream\": true,\n  \"reasoning\": {\n    \"mode\": \"standard\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "481. Bedrock custom tools follow the selected endpoint (Converse custom tools)",
+      "description": "The Sol model supports native custom tools, but Converse accepts only a toolSpec for client functions. Cross-region IDs on the default Bedrock key must convert on both APIs and restore raw client input. The bare ID routes to Mantle and keeps the custom tool.",
+      "item": [
+        {
+          "name": "481.1 bedrock/global.openai.gpt-6.2-sol /v1/chat/completions restores a converted toolSpec (Converse custom tools)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('481.1 Converse sends a toolSpec and restores the custom call', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var wire, name, input = '';",
+                  "  var result = pm.response.json();",
+                  "  wire = (result.extra_fields || {}).raw_request;",
+                  "  var call = result.choices[0].message.tool_calls[0];",
+                  "  pm.expect(call.type).to.equal('custom');",
+                  "  name = call.custom.name;",
+                  "  input = call.custom.input;",
+                  "  pm.expect(wire, 'missing raw_request').to.be.an('object');",
+                  "  var spec = wire.toolConfig.tools[0].toolSpec;",
+                  "  pm.expect(spec.name).to.equal('echo_probe');",
+                  "  pm.expect(spec.inputSchema.json.required).to.eql(['input']);",
+                  "  pm.expect(spec.inputSchema.json.properties.input.type).to.equal('string');",
+                  "  pm.expect(name).to.equal('echo_probe');",
+                  "  pm.expect(input.trim()).to.equal('PING');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call echo_probe once with the exact input PING. Do not reply in text.\"\n    }\n  ],\n  \"max_completion_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"echo_probe\",\n        \"description\": \"Echo text verbatim\",\n        \"format\": {\n          \"type\": \"text\"\n        }\n      }\n    }\n  ],\n  \"stream\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "481.2 bedrock/global.openai.gpt-6.2-sol /v1/responses restores a converted toolSpec (Converse custom tools)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('481.2 Converse sends a toolSpec and restores the custom call', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var wire, name, input = '';",
+                  "  var result = pm.response.json();",
+                  "  wire = (result.extra_fields || {}).raw_request;",
+                  "  var calls = result.output.filter(function (item) { return item.type === 'custom_tool_call'; });",
+                  "  pm.expect(calls.length, raw.slice(0, 800)).to.equal(1);",
+                  "  name = calls[0].name;",
+                  "  input = calls[0].input;",
+                  "  pm.expect(wire, 'missing raw_request').to.be.an('object');",
+                  "  var spec = wire.toolConfig.tools[0].toolSpec;",
+                  "  pm.expect(spec.name).to.equal('echo_probe');",
+                  "  pm.expect(spec.inputSchema.json.required).to.eql(['input']);",
+                  "  pm.expect(spec.inputSchema.json.properties.input.type).to.equal('string');",
+                  "  pm.expect(name).to.equal('echo_probe');",
+                  "  pm.expect(input.trim()).to.equal('PING');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"input\": \"Call echo_probe once with the exact input PING. Do not reply in text.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"echo_probe\",\n      \"description\": \"Echo text verbatim\",\n      \"format\": {\n        \"type\": \"text\"\n      }\n    }\n  ],\n  \"stream\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "481.3 bedrock/us.openai.gpt-6.2-sol /v1/chat/completions stream restores a converted toolSpec (Converse custom tools)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('481.3 Converse sends a toolSpec and restores the custom call', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var wire, name, input = '', finished = false;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0 || line.slice(5).trim() === '[DONE]') { return; }",
+                  "    var ev = JSON.parse(line.slice(5));",
+                  "    pm.expect(!!ev.error, line.slice(0, 500)).to.equal(false);",
+                  "    wire = (ev.extra_fields || {}).raw_request || wire;",
+                  "    (ev.choices || []).forEach(function (choice) {",
+                  "      ((choice.delta || {}).tool_calls || []).forEach(function (tc) {",
+                  "        pm.expect(!!tc.function, line).to.equal(false);",
+                  "        name = tc.custom.name || name;",
+                  "        input += tc.custom.input || '';",
+                  "      });",
+                  "      if (choice.finish_reason) { finished = true; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(finished, raw.slice(-600)).to.equal(true);",
+                  "  pm.expect(wire, 'missing raw_request').to.be.an('object');",
+                  "  var spec = wire.toolConfig.tools[0].toolSpec;",
+                  "  pm.expect(spec.name).to.equal('echo_probe');",
+                  "  pm.expect(spec.inputSchema.json.required).to.eql(['input']);",
+                  "  pm.expect(spec.inputSchema.json.properties.input.type).to.equal('string');",
+                  "  pm.expect(name).to.equal('echo_probe');",
+                  "  pm.expect(input.trim()).to.equal('PING');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.openai.gpt-6.2-sol\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call echo_probe once with the exact input PING. Do not reply in text.\"\n    }\n  ],\n  \"max_completion_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"echo_probe\",\n        \"description\": \"Echo text verbatim\",\n        \"format\": {\n          \"type\": \"text\"\n        }\n      }\n    }\n  ],\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "481.4 bedrock/us.openai.gpt-6.2-sol /v1/responses stream restores a converted toolSpec (Converse custom tools)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('481.4 Converse sends a toolSpec and restores the custom call', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var wire, name, input = '', finished = false;",
+                  "  raw.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0 || line.slice(5).trim() === '[DONE]') { return; }",
+                  "    var ev = JSON.parse(line.slice(5));",
+                  "    pm.expect(!!ev.error, line.slice(0, 500)).to.equal(false);",
+                  "    wire = (ev.extra_fields || {}).raw_request || wire;",
+                  "    pm.expect(ev.type).to.not.include('response.function_call_arguments');",
+                  "    if (ev.type === 'response.custom_tool_call_input.delta') { input += ev.delta; }",
+                  "    if (ev.type === 'response.custom_tool_call_input.done') { pm.expect(ev.input).to.equal(input); }",
+                  "    if (ev.type === 'response.output_item.done' && ev.item.type === 'custom_tool_call') {",
+                  "      name = ev.item.name;",
+                  "      pm.expect(ev.item.input).to.equal(input);",
+                  "    }",
+                  "    if (ev.type === 'response.completed') { finished = true; }",
+                  "  });",
+                  "  pm.expect(finished, raw.slice(-600)).to.equal(true);",
+                  "  pm.expect(wire, 'missing raw_request').to.be.an('object');",
+                  "  var spec = wire.toolConfig.tools[0].toolSpec;",
+                  "  pm.expect(spec.name).to.equal('echo_probe');",
+                  "  pm.expect(spec.inputSchema.json.required).to.eql(['input']);",
+                  "  pm.expect(spec.inputSchema.json.properties.input.type).to.equal('string');",
+                  "  pm.expect(name).to.equal('echo_probe');",
+                  "  pm.expect(input.trim()).to.equal('PING');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.openai.gpt-6.2-sol\",\n  \"input\": \"Call echo_probe once with the exact input PING. Do not reply in text.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"echo_probe\",\n      \"description\": \"Echo text verbatim\",\n      \"format\": {\n        \"type\": \"text\"\n      }\n    }\n  ],\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "481.5 bedrock/openai.gpt-6.2-sol /v1/responses Mantle keeps native input (Converse custom tools)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('481.5 Mantle preserves the native tool', function () {",
+                  "  pm.expect(pm.response.code, raw.slice(0, 800)).to.equal(200);",
+                  "  var wire, name, input = '';",
+                  "  var result = pm.response.json();",
+                  "  wire = (result.extra_fields || {}).raw_request;",
+                  "  var calls = result.output.filter(function (item) { return item.type === 'custom_tool_call'; });",
+                  "  pm.expect(calls.length, raw.slice(0, 800)).to.equal(1);",
+                  "  name = calls[0].name;",
+                  "  input = calls[0].input;",
+                  "  pm.expect(wire, 'missing raw_request').to.be.an('object');",
+                  "  pm.expect(wire.tools[0].type).to.equal('custom');",
+                  "  pm.expect(wire.tools[0].name).to.equal('echo_probe');",
+                  "  pm.expect(name).to.equal('echo_probe');",
+                  "  pm.expect(input.trim()).to.equal('PING');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/openai.gpt-6.2-sol\",\n  \"input\": \"Call echo_probe once with the exact input PING. Do not reply in text.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"echo_probe\",\n      \"description\": \"Echo text verbatim\",\n      \"format\": {\n        \"type\": \"text\"\n      }\n    }\n  ],\n  \"stream\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }
