@@ -139,6 +139,7 @@ type sdkClient interface {
 type upstreamCandidate struct {
 	client    sdkClient
 	transport string
+	query     url.Values // sent on every call to this interface
 }
 
 type clientGeneration struct {
@@ -1295,6 +1296,11 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 		rightVersion := "v" + strings.TrimPrefix(string(right.ProtocolVersion), "v")
 		return semver.Compare(rightVersion, leftVersion)
 	})
+	cardURL, err := validatedHTTPURL(config.agentCardURL)
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		return nil, err
+	}
 	var candidates []upstreamCandidate
 	var candidateErrors []error
 	for _, iface := range interfaces {
@@ -1351,7 +1357,7 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 			candidateErrors = append(candidateErrors, clientErr)
 			continue
 		}
-		candidates = append(candidates, upstreamCandidate{client: client, transport: selectedTransport})
+		candidates = append(candidates, upstreamCandidate{client: client, transport: selectedTransport, query: upstreamQuery(cardURL, endpoint, iface.ProtocolBinding)})
 	}
 	if len(candidates) == 0 {
 		httpClient.CloseIdleConnections()
@@ -1367,13 +1373,45 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 	generation.networkPolicy = &policy
 	generation.closeHTTP = httpClient.CloseIdleConnections
 	transport := httpClient.Transport.(*credentialTransport)
-	cardURL, _ := validatedHTTPURL(config.agentCardURL)
 	defaultOrigin := canonicalOrigin(cardURL)
 	transport.allowedOrigin = func(target *url.URL) bool {
 		origin := canonicalOrigin(target)
 		return origin == defaultOrigin || slices.Contains(config.credentialOrigins, origin)
 	}
 	return generation, nil
+}
+
+// upstreamQuery returns the query parameters to attach to every call to endpoint.
+// An agent registered as https://host/card?qualifier=prod expects the same
+// parameters on its calls, but only on the card's own origin: another host must
+// not receive them. A value the interface sets itself wins. The SDK keeps the
+// interface's own query for JSON-RPC and drops it for HTTP+JSON, so only the
+// latter needs it attached here.
+func upstreamQuery(cardURL, endpoint *url.URL, binding a2a.TransportProtocol) url.Values {
+	if binding == a2a.TransportProtocolGRPC || (cardURL.RawQuery == "" && endpoint.RawQuery == "") {
+		return nil
+	}
+	own := endpoint.Query()
+	query := url.Values{}
+	if binding == a2a.TransportProtocolHTTPJSON {
+		maps.Copy(query, own)
+	}
+	if canonicalOrigin(cardURL) == canonicalOrigin(endpoint) {
+		for name, values := range cardURL.Query() {
+			if !own.Has(name) {
+				query[name] = values
+			}
+		}
+	}
+	return query
+}
+
+// withUpstreamQuery attaches the candidate's query parameters to an upstream call.
+func withUpstreamQuery(ctx context.Context, query url.Values) context.Context {
+	if len(query) == 0 {
+		return ctx
+	}
+	return a2aclient.AttachHTTPQueryParams(ctx, query)
 }
 
 // acquire returns a lease on a usable client generation, lazily building one on
@@ -2810,7 +2848,7 @@ func forwardUpstream[T any](
 					return zero, nil, authErr
 				}
 				callStart := time.Now()
-				value, callErr := call(upstreamCtx, lease.candidate.client)
+				value, callErr := call(withUpstreamQuery(upstreamCtx, lease.candidate.query), lease.candidate.client)
 				// Push config mutations measure their SDK calls separately because the
 				// callback also persists local state. Other calls accumulate their full
 				// upstream duration here, including each retry.
@@ -2990,7 +3028,7 @@ func forwardUpstreamStream(ctx context.Context, h *proxyRequestHandler, envelope
 			// time spent inside the loop body (yielding downstream, observing
 			// events) is Bifrost/downstream work and is excluded.
 			pullStart := time.Now()
-			for event, eventErr := range call(upstreamCtx, lease.candidate.client) {
+			for event, eventErr := range call(withUpstreamQuery(upstreamCtx, lease.candidate.query), lease.candidate.client) {
 				schemas.AddUpstreamLatency(gateCtx, time.Since(pullStart))
 				if eventErr != nil {
 					streamErr = eventErr

@@ -1296,6 +1296,125 @@ func TestUpstreamContextDropsTransportOwnedHeaders(t *testing.T) {
 	require.Empty(t, configured.Get("Content-Type"), "a configured content type would be sent twice too")
 }
 
+// TestRegisteredQueryReachesEveryUpstreamCall registers a card URL with query
+// parameters and checks what each operation sends on each HTTP binding.
+func TestRegisteredQueryReachesEveryUpstreamCall(t *testing.T) {
+	for _, binding := range []a2a.TransportProtocol{a2a.TransportProtocolJSONRPC, a2a.TransportProtocolHTTPJSON} {
+		for _, tc := range []struct {
+			name, cardQuery, interfaceQuery string
+			otherOrigin                     bool
+			want                            url.Values
+		}{
+			{name: "card query", cardQuery: "?qualifier=prod&accountId=123", want: url.Values{"qualifier": {"prod"}, "accountId": {"123"}}},
+			{name: "encoded and repeated values", cardQuery: "?qualifier=my%20prod%2B1&tag=a&tag=b", want: url.Values{"qualifier": {"my prod+1"}, "tag": {"a", "b"}}},
+			{name: "interface value wins", cardQuery: "?qualifier=card&accountId=123", interfaceQuery: "?qualifier=interface", want: url.Values{"qualifier": {"interface"}, "accountId": {"123"}}},
+			{name: "interface query only", interfaceQuery: "?qualifier=interface", want: url.Values{"qualifier": {"interface"}}},
+			{name: "other origin", cardQuery: "?qualifier=card", interfaceQuery: "?region=eu", otherOrigin: true, want: url.Values{"region": {"eu"}}},
+			{name: "no query", want: url.Values{}},
+		} {
+			t.Run(string(binding)+"/"+tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				var requests []*http.Request
+				record := func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						mu.Lock()
+						requests = append(requests, r.Clone(context.Background()))
+						mu.Unlock()
+						next.ServeHTTP(w, r)
+					})
+				}
+				agentMux := http.NewServeMux()
+				agentMux.Handle("/rest/", record(http.StripPrefix("/rest", a2asrv.NewRESTHandler(&taskUpstream{}))))
+				agentMux.Handle("/rpc", record(a2asrv.NewJSONRPCHandler(&taskUpstream{})))
+				agentServer := httptest.NewServer(agentMux)
+				t.Cleanup(agentServer.Close)
+				cardMux := agentMux
+				cardServer := agentServer
+				var origins []string
+				if tc.otherOrigin {
+					cardMux = http.NewServeMux()
+					cardServer = httptest.NewServer(cardMux)
+					t.Cleanup(cardServer.Close)
+					origins = []string{agentServer.URL}
+				}
+				path := "/rpc"
+				if binding == a2a.TransportProtocolHTTPJSON {
+					path = "/rest"
+				}
+				cardMux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{
+					Name: "tasks", Version: "1", Capabilities: a2a.AgentCapabilities{Streaming: true},
+					SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(agentServer.URL+path+tc.interfaceQuery, binding)},
+				}))
+
+				m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+				require.NoError(t, err)
+				t.Cleanup(m.Close)
+				_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: cardServer.URL + agentCardPath + tc.cardQuery, CredentialOrigins: origins})
+				require.NoError(t, err)
+				client := gatewayClientFor(t, m, "tasks")
+
+				message := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}
+				_, err = client.SendMessage(context.Background(), message)
+				require.NoError(t, err)
+				for _, err := range client.SendStreamingMessage(context.Background(), message) {
+					require.NoError(t, err)
+				}
+				_, err = client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: "upstream-task"})
+				require.NoError(t, err)
+
+				mu.Lock()
+				defer mu.Unlock()
+				require.Len(t, requests, 3)
+				for _, r := range requests {
+					require.Equal(t, tc.want, r.URL.Query(), "%s %s", r.Method, r.URL)
+					if r.Method == http.MethodPost {
+						require.Len(t, r.Header.Values("Content-Type"), 1)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestRegisteredQueryKeepsOperationParameters checks that an HTTP+JSON operation
+// with its own query parameters sends both sets.
+func TestRegisteredQueryKeepsOperationParameters(t *testing.T) {
+	var got atomic.Value
+	mux := http.NewServeMux()
+	upstream := httptest.NewServer(mux)
+	t.Cleanup(upstream.Close)
+	mux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{Name: "tasks", Version: "1", SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(upstream.URL+"/rest", a2a.TransportProtocolHTTPJSON)}}))
+	rest := http.StripPrefix("/rest", a2asrv.NewRESTHandler(&taskUpstream{}))
+	mux.HandleFunc("/rest/", func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.URL.Query())
+		rest.ServeHTTP(w, r)
+	})
+	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: upstream.URL + agentCardPath + "?qualifier=prod"})
+	require.NoError(t, err)
+	_, err = gatewayClientFor(t, m, "tasks").ListTasks(context.Background(), &a2a.ListTasksRequest{ContextID: "conversation"})
+	require.NoError(t, err)
+	query := got.Load().(url.Values)
+	require.Equal(t, []string{"prod"}, query["qualifier"])
+	require.Equal(t, []string{"conversation"}, query["contextId"])
+}
+
+// BenchmarkWithUpstreamQuery measures the per-call cost of the registered query.
+// An agent without one must add no allocations.
+func BenchmarkWithUpstreamQuery(b *testing.B) {
+	for name, query := range map[string]url.Values{"none": nil, "two_params": {"qualifier": {"prod"}, "accountId": {"123"}}} {
+		b.Run(name, func(b *testing.B) {
+			ctx := context.Background()
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = withUpstreamQuery(ctx, query)
+			}
+		})
+	}
+}
+
 func TestAcceptedCredentialForwardingOptionAndPrecedence(t *testing.T) {
 	credential := schemas.AcceptedBifrostCredential{Header: "Authorization", Value: "Bearer accepted"}
 	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyAcceptedCredential, credential)
