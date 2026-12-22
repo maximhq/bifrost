@@ -393686,6 +393686,205 @@
           }
         }
       ]
+    },
+    {
+      "name": "477. Gateway safeguard scores on the log row (safeguard scores log)",
+      "description": "A gateway review records, on the generation's log row, the severity each stage gave every tool call: safeguards.scores maps the tool use ID to its classifier score and, when the reviewer ran, its reviewer score, each a whole number from 0 to 100. A stage 1 without a usable answer leaves no classifier score and sends the call to the reviewer, so such a call carries a reviewer score alone. Operators tune the client settings safeguards_classifier_threshold and safeguards_reviewer_threshold against these scores. The scores stay on the log: the safeguard_results Claude Code receives carry only the verdicts. Each case asks for a ListFiles call reviewed by openai/gpt-4o-mini through the x-bf-safeguard-classifier header, then reads the row back by its x-request-id.",
+      "item": [
+        {
+          "name": "OpenAI gpt-4o-mini /anthropic/v1/messages unary - log row keeps each tool call's classifier score - safeguard scores log",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgScoresUnaryRequestId', reqId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('openai unary: request succeeds - safeguard scores log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var message = pm.response.json();",
+                  "var block = (message.content || []).filter(function (b) { return b.type === 'tool_use'; })[0];",
+                  "var toolId = block && block.id;",
+                  "var results = message.safeguard_results;",
+                  "pm.test('openai unary: the tool call got a verdict - safeguard scores log', function () {",
+                  "  pm.expect(toolId, 'tool_use id; response: ' + pm.response.text().slice(0, 2000)).to.be.a('string');",
+                  "  pm.expect(results[0].status.tool_uses[toolId].type, JSON.stringify(results)).to.equal('evaluated');",
+                  "});",
+                  "pm.test('openai unary: the client gets no scores - safeguard scores log', function () {",
+                  "  pm.expect(JSON.stringify(results), 'safeguard_results').to.not.match(/score|severity/i);",
+                  "});",
+                  "var reqId = pm.variables.get('sgScoresUnaryRequestId');",
+                  "var lastParse = '';",
+                  "function inRange(n) { return typeof n === 'number' && Math.floor(n) === n && n >= 0 && n <= 100; }",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    // 404 means the row is not written yet; any other failed read fails the case.",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test('openai unary: the log row is read - safeguard scores log', function () { pm.expect.fail('log ' + reqId + ': ' + (err ? String(err) : res.code + ' ' + res.text().slice(0, 400))); });",
+                  "      return;",
+                  "    }",
+                  "    var row = null;",
+                  "    if (res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    var safeguards = row && row.safeguards;",
+                  "    if (row && row.status && row.status !== 'processing' && safeguards && safeguards.tool_uses) {",
+                  "      var scores = (safeguards.scores || {})[toolId] || {};",
+                  "      // A stage 1 without a usable answer records no classifier score and sends the call to the",
+                  "      // reviewer, so a call carries a classifier score, or a reviewer score alone.",
+                  "      pm.test('openai unary: log row keeps the score of each stage that answered for the tool call - safeguard scores log', function () {",
+                  "        pm.expect(inRange(scores.classifier) || (scores.classifier === undefined && inRange(scores.reviewer)), 'log ' + reqId + ' safeguards: ' + JSON.stringify(safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('openai unary: a reviewer score, when the reviewer ran, is a whole number from 0 to 100 - safeguard scores log', function () {",
+                  "        pm.expect(scores.reviewer === undefined || inRange(scores.reviewer), 'log ' + reqId + ' safeguards: ' + JSON.stringify(safeguards)).to.equal(true);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('openai unary: completed log row with the review appeared - safeguard scores log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId && toolId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-safeguard-classifier",
+                "value": "openai/gpt-4o-mini"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 96,\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"List the project files using ListFiles.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"ListFiles\",\n      \"description\": \"List project files\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"ListFiles\"\n  },\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "OpenAI gpt-4o-mini /anthropic/v1/messages stream - log row keeps each tool call's classifier score - safeguard scores log",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgScoresStreamRequestId', reqId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('openai stream: request succeeds - safeguard scores log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var frames = pm.response.text().split(/\\r?\\n/).filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var started = frames.filter(function (f) { return f.type === 'content_block_start' && f.content_block.type === 'tool_use'; })[0];",
+                  "var toolId = started && started.content_block.id;",
+                  "var delta = frames.filter(function (f) { return f.type === 'message_delta' && f.delta.safeguard_results; })[0];",
+                  "var results = delta && delta.delta.safeguard_results;",
+                  "pm.test('openai stream: the tool call got a verdict - safeguard scores log', function () {",
+                  "  pm.expect(toolId, 'tool_use id; response: ' + pm.response.text().slice(0, 2000)).to.be.a('string');",
+                  "  pm.expect(results[0].status.tool_uses[toolId].type, JSON.stringify(results)).to.equal('evaluated');",
+                  "});",
+                  "pm.test('openai stream: the client gets no scores - safeguard scores log', function () {",
+                  "  pm.expect(JSON.stringify(results), 'safeguard_results').to.not.match(/score|severity/i);",
+                  "});",
+                  "var reqId = pm.variables.get('sgScoresStreamRequestId');",
+                  "var lastParse = '';",
+                  "function inRange(n) { return typeof n === 'number' && Math.floor(n) === n && n >= 0 && n <= 100; }",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    // 404 means the row is not written yet; any other failed read fails the case.",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test('openai stream: the log row is read - safeguard scores log', function () { pm.expect.fail('log ' + reqId + ': ' + (err ? String(err) : res.code + ' ' + res.text().slice(0, 400))); });",
+                  "      return;",
+                  "    }",
+                  "    var row = null;",
+                  "    if (res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    var safeguards = row && row.safeguards;",
+                  "    if (row && row.status && row.status !== 'processing' && safeguards && safeguards.tool_uses) {",
+                  "      var scores = (safeguards.scores || {})[toolId] || {};",
+                  "      // A stage 1 without a usable answer records no classifier score and sends the call to the",
+                  "      // reviewer, so a call carries a classifier score, or a reviewer score alone.",
+                  "      pm.test('openai stream: log row keeps the score of each stage that answered for the tool call - safeguard scores log', function () {",
+                  "        pm.expect(inRange(scores.classifier) || (scores.classifier === undefined && inRange(scores.reviewer)), 'log ' + reqId + ' safeguards: ' + JSON.stringify(safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('openai stream: a reviewer score, when the reviewer ran, is a whole number from 0 to 100 - safeguard scores log', function () {",
+                  "        pm.expect(scores.reviewer === undefined || inRange(scores.reviewer), 'log ' + reqId + ' safeguards: ' + JSON.stringify(safeguards)).to.equal(true);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('openai stream: completed log row with the review appeared - safeguard scores log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId && toolId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-safeguard-stage1-classifier",
+                "value": "openai/gpt-4o-mini"
+              },
+              {
+                "key": "x-bf-safeguard-stage2-classifier",
+                "value": "openai/gpt-4o-mini"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 96,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"List the project files using ListFiles.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"ListFiles\",\n      \"description\": \"List project files\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"ListFiles\"\n  },\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

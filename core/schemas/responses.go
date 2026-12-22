@@ -42,15 +42,29 @@ import (
 // 1. CORE API REQUEST/RESPONSE STRUCTURES
 // =============================================================================
 
+// SafeguardScores are the severities a gateway review gave one tool call, 0 to 100. A stage that
+// did not run, or gave no usable answer, is nil.
+type SafeguardScores struct {
+	Classifier *int `json:"classifier,omitempty"`
+	Reviewer   *int `json:"reviewer,omitempty"`
+}
+
+// SafeguardReport is what a gateway review tells the generation's log once it settles: each tool
+// use's outcome and the scores behind it. Both are nil when the review ended without verdicts.
+type SafeguardReport struct {
+	Outcomes map[string]string
+	Scores   map[string]SafeguardScores
+}
+
 type BifrostResponsesRequest struct {
-	GatewaySafeguardLog    func(func(map[string]string)) `json:"-"` // Transport completion callback for the generation log.
-	GatewaySafeguardReview bool                          `json:"-"` // Strip native fields only on unsupported attempts when gateway review is configured.
-	Provider               ModelProvider                 `json:"provider"`
-	Model                  string                        `json:"model"`
-	Input                  []ResponsesMessage            `json:"input,omitempty"`
-	Params                 *ResponsesParameters          `json:"params,omitempty"`
-	Fallbacks              []Fallback                    `json:"fallbacks,omitempty"`
-	RawRequestBody         []byte                        `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	GatewaySafeguardLog    func(func(SafeguardReport)) `json:"-"` // Transport completion callback for the generation log.
+	GatewaySafeguardReview bool                        `json:"-"` // Strip native fields only on unsupported attempts when gateway review is configured.
+	Provider               ModelProvider               `json:"provider"`
+	Model                  string                      `json:"model"`
+	Input                  []ResponsesMessage          `json:"input,omitempty"`
+	Params                 *ResponsesParameters        `json:"params,omitempty"`
+	Fallbacks              []Fallback                  `json:"fallbacks,omitempty"`
+	RawRequestBody         []byte                      `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
 
 	// NamespaceToolAliases maps each flattened tool name back to the namespace and
 	// function the caller sent. Core dispatch sets it on the prepared copy when the

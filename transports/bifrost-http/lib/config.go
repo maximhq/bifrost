@@ -1817,6 +1817,9 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 			return fmt.Errorf("oauth2_server_config.issuer_url must be set to a non-empty value when mcp_server_auth_mode is oauth or both")
 		}
 	}
+	if err := configstore.ValidateSafeguardThresholds(cc); err != nil {
+		return err
+	}
 	// Failing rather than ignoring it: falling back to the issuer would send
 	// browsers to a hostname they may not resolve.
 	if err := configstore.ValidateOAuth2BrowserBaseURL(cc.OAuth2ServerConfig); err != nil {
@@ -9767,6 +9770,9 @@ func (c *Config) ShouldIntersectEntityAccessProfiles() bool {
 	return c.ClientConfig != nil && c.ClientConfig.EntityAccessProfileMode == configstoreTables.EntityAccessProfileModeIntersect
 }
 
+// SafeguardModels returns the classifier pair the provider sets, the client config's pair, and
+// whether the client config's compat setting converts decisions requests to responses, which makes
+// every stage 1 call use the decisions path.
 func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global *schemas.SafeguardsClassifier, emulate bool) {
 	c.Mu.RLock()
 	defer c.Mu.RUnlock()
@@ -9774,6 +9780,24 @@ func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global 
 	if c.ClientConfig != nil {
 		global = c.ClientConfig.SafeguardsClassifier
 		emulate = c.ClientConfig.Compat.ConvertDecisionToResponses
+	}
+	return
+}
+
+// SafeguardThresholds returns the stage 1 and stage 2 thresholds from the client config, each
+// DefaultSafeguardThreshold when unset. Every provider and model reviews against the same two.
+func (c *Config) SafeguardThresholds() (classifier, reviewer int) {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	classifier, reviewer = schemas.DefaultSafeguardThreshold, schemas.DefaultSafeguardThreshold
+	if c.ClientConfig == nil {
+		return
+	}
+	if t := c.ClientConfig.SafeguardsClassifierThreshold; t != nil {
+		classifier = *t
+	}
+	if t := c.ClientConfig.SafeguardsReviewerThreshold; t != nil {
+		reviewer = *t
 	}
 	return
 }

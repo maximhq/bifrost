@@ -244,6 +244,8 @@
           "description": "Controls behavior when an inference request carries both an IDP access token (Authorization: Bearer <jwt>) and a virtual key (x-bf-vk header). 'error' rejects with 400. 'prefer_vk' drops the IDP token and authenticates via the VK. 'prefer_idp' (default) uses the IDP token for identity."
         },
         "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
+        "safeguards_classifier_threshold": {"type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "Stage 1 severity at or above which gateway review sends a tool call to the reviewer, whichever classifier model runs. Unset means 50. Lower it to catch more of what the reviewer would flag, at the cost of more reviewer calls."},
+        "safeguards_reviewer_threshold": {"type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "Stage 2 severity at or above which gateway review flags a tool call, whichever reviewer model runs. Unset means 50."},
         "extra_fields_placement": {
           "type": "string",
           "enum": [

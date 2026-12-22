@@ -351,6 +351,8 @@
 			"safeguardsSentHelp": "プロバイダーに転送したリクエストにセーフガードが含まれていたかどうかです。対応していないモデルでは Bifrost が削除します。",
 			"safeguardResultsReceived": "結果を受信",
 			"safeguardResultsReceivedHelp": "プロバイダーのレスポンスにセーフガードの結果が含まれていたかどうかです。",
+			"safeguardClassifierScore": "分類器 {{score}}",
+			"safeguardReviewerScore": "レビュー担当 {{score}}",
 			"safeguardsBadge": "セーフガード: {{verdict}}",
 			"parentRequestID": "親リクエスト ID",
 			"filterThisSession": "· このセッションをフィルター",

@@ -358,6 +358,8 @@
 			"safeguardsSentHelp": "Whether the request forwarded to the provider included safeguards. Bifrost removes them for models that do not support them.",
 			"safeguardResultsReceived": "Results received",
 			"safeguardResultsReceivedHelp": "Whether the provider's response included safeguard results.",
+			"safeguardClassifierScore": "Classifier {{score}}",
+			"safeguardReviewerScore": "Reviewer {{score}}",
 			"safeguardsBadge": "Safeguards: {{verdict}}",
 			"parentRequestID": "Parent Request ID",
 			"filterThisSession": "· Filter this session",

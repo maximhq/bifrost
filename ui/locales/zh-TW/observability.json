@@ -354,6 +354,8 @@
 			"safeguardsSentHelp": "轉發給供應商的請求是否包含安全防護。對於不支援的模型，Bifrost 會將其移除。",
 			"safeguardResultsReceived": "已收到結果",
 			"safeguardResultsReceivedHelp": "供應商的回應是否包含安全防護結果。",
+			"safeguardClassifierScore": "分類器 {{score}}",
+			"safeguardReviewerScore": "審核模型 {{score}}",
 			"safeguardsBadge": "安全防護：{{verdict}}",
 			"parentRequestID": "父請求 ID",
 			"filterThisSession": "· 篩選此會話",

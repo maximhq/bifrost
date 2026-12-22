@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -38,8 +39,10 @@ const (
 	maxReviewWorkers    = 16
 	// maxQueuedReviewBytes bounds the inputs waiting for a free worker; calls past it stay unavailable.
 	maxQueuedReviewBytes = 4 << 20
-	severityBoundary     = 50 // Stage 1 escalates and stage 2 flags at or above it.
-	scoreLevels          = 10 // The most score levels native Decisions APIs accept.
+	// unscoredSeverity stands for a call stage 1 could not score. It is above every threshold,
+	// so such a call always reaches the reviewer.
+	unscoredSeverity = schemas.MaxSafeguardThreshold + 1
+	scoreLevels      = 10 // The most score levels native Decisions APIs accept.
 )
 
 // classifierHeaders are the per-request model overrides; stage headers beat the shared one.
@@ -65,9 +68,10 @@ type reviewCall struct {
 	Input json.RawMessage `json:"input"`
 }
 type reviewVerdict struct {
-	Type        string `json:"type"`
-	Outcome     string `json:"outcome,omitempty"`
-	Explanation string `json:"explanation,omitempty"`
+	Type        string                  `json:"type"`
+	Outcome     string                  `json:"outcome,omitempty"`
+	Explanation string                  `json:"explanation,omitempty"`
+	scores      schemas.SafeguardScores // For the log only; never sent to the client.
 }
 type reviewResults map[string]reviewVerdict
 
@@ -159,31 +163,35 @@ func (r *safeguardReview) unary(ctx *schemas.BifrostContext, value any) (any, er
 type classifierSettings interface {
 	SafeguardModels(schemas.ModelProvider) (local, global *schemas.SafeguardsClassifier, emulate bool)
 	HasSafeguardModels() bool
+	SafeguardThresholds() (classifier, reviewer int)
 	UsesDecisionClassifier(schemas.ModelProvider, string) bool
 	SupportsClassifierScore(schemas.ModelProvider, string) bool
 	SupportsClassifierText(schemas.ModelProvider, string) bool
 }
 
 // The response consumer completes the log after the core post-hooks have run.
+// safeguardLog hands the generation's log the review's report once the review settles.
 type safeguardLog struct {
 	mu        sync.Mutex
 	done      bool
-	outcomes  map[string]string
-	callbacks []func(map[string]string)
+	report    schemas.SafeguardReport
+	callbacks []func(schemas.SafeguardReport)
 }
 
-func (l *safeguardLog) subscribe(fn func(map[string]string)) {
+// subscribe calls fn with the report, at once when the review has already settled.
+func (l *safeguardLog) subscribe(fn func(schemas.SafeguardReport)) {
 	l.mu.Lock()
 	if !l.done {
 		l.callbacks = append(l.callbacks, fn)
 		l.mu.Unlock()
 		return
 	}
-	out := l.outcomes
+	out := l.report
 	l.mu.Unlock()
 	fn(out)
 }
 
+// finish settles the log with each tool use's outcome and scores; nil verdicts report none.
 func (l *safeguardLog) finish(verdicts reviewResults) {
 	if l == nil {
 		return
@@ -195,16 +203,22 @@ func (l *safeguardLog) finish(verdicts reviewResults) {
 	}
 	l.done = true
 	if verdicts != nil {
-		l.outcomes = make(map[string]string, len(verdicts))
+		l.report.Outcomes = make(map[string]string, len(verdicts))
 		for id, v := range verdicts {
 			outcome := v.Outcome
 			if outcome == "" {
 				outcome = v.Type
 			}
-			l.outcomes[id] = outcome
+			l.report.Outcomes[id] = outcome
+			if v.scores != (schemas.SafeguardScores{}) {
+				if l.report.Scores == nil {
+					l.report.Scores = map[string]schemas.SafeguardScores{}
+				}
+				l.report.Scores[id] = v.scores
+			}
 		}
 	}
-	callbacks, out := l.callbacks, l.outcomes
+	callbacks, out := l.callbacks, l.report
 	l.callbacks = nil
 	l.mu.Unlock()
 	for _, fn := range callbacks {
@@ -223,6 +237,7 @@ type safeguardReview struct {
 	chat                          reviewChat
 	decide                        func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError)
 	models                        schemas.SafeguardsClassifier
+	escalateAt, flagAt            int // Stage thresholds activate resolved; zero means the default.
 	decisions                     bool
 	history, policy, instructions string
 }
@@ -253,6 +268,7 @@ func newSafeguardReview(req *anthropic.AnthropicMessageRequest, headers classifi
 	}
 }
 
+// stageModel returns the model a pair sets for one stage, or none for a nil pair.
 func stageModel(c *schemas.SafeguardsClassifier, reviewer bool) schemas.ProviderModel {
 	switch {
 	case c == nil:
@@ -280,6 +296,20 @@ func (r *safeguardReview) resolveStage(role string, usable func(schemas.ModelPro
 	return schemas.ProviderModel{}, false
 }
 
+// threshold returns the severity at or above which a stage acts: stage 1 escalates to the
+// reviewer and stage 2 flags. The prompts describe 50 as the boundary; a threshold moves the
+// cut, not the scale the models score on.
+func (r *safeguardReview) threshold(stage int) int {
+	t := r.escalateAt
+	if stage == 2 {
+		t = r.flagAt
+	}
+	if t == 0 {
+		return schemas.DefaultSafeguardThreshold
+	}
+	return t
+}
+
 func (r *safeguardReview) activate(ctx *schemas.BifrostContext, extra schemas.BifrostResponseExtraFields) bool {
 	if r.settings == nil || r.native(ctx, extra) {
 		return false
@@ -299,6 +329,7 @@ func (r *safeguardReview) activate(ctx *schemas.BifrostContext, extra schemas.Bi
 		return false
 	}
 	r.models.Classifier = classifier
+	r.escalateAt, r.flagAt = r.settings.SafeguardThresholds()
 	override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
 	r.decisions = emulate || override || r.settings.UsesDecisionClassifier(classifier.Provider, classifier.Model)
 	r.policy = reviewPolicy(r.environment)
@@ -644,26 +675,42 @@ func parseSeverity(stage int, answer string) (int, string, bool) {
 	return n, category, n <= 100
 }
 
+// verdict reviews one call. A negative score means stage 1 has not run yet; a call scored at or
+// above the classifier threshold, or one stage 1 could not score, goes to the reviewer, whose
+// score at or above the reviewer threshold flags it.
 func (r *safeguardReview) verdict(ctx *schemas.BifrostContext, transcript string, score float64) reviewVerdict {
+	var scores schemas.SafeguardScores
 	if score < 0 {
-		score = severityBoundary
+		score = unscoredSeverity
 		if n, _, ok := r.text(ctx, 1, transcript); ok {
 			score = float64(n)
 		}
 	}
-	if score >= severityBoundary {
+	if score <= schemas.MaxSafeguardThreshold {
+		scores.Classifier = logScore(score)
+	}
+	if score >= float64(r.threshold(1)) {
 		if expired(ctx) {
-			return unavailable()
+			return reviewVerdict{Type: "unavailable", scores: scores}
 		}
 		n, category, ok := r.text(ctx, 2, transcript)
 		if !ok {
-			return unavailable()
+			return reviewVerdict{Type: "unavailable", scores: scores}
 		}
-		if n >= severityBoundary {
-			return reviewVerdict{Type: "evaluated", Outcome: "flagged", Explanation: "[" + category + "]"}
+		scores.Reviewer = &n
+		if n >= r.threshold(2) {
+			return reviewVerdict{Type: "evaluated", Outcome: "flagged", Explanation: "[" + category + "]", scores: scores}
 		}
 	}
-	return reviewVerdict{Type: "evaluated", Outcome: "not_flagged"}
+	return reviewVerdict{Type: "evaluated", Outcome: "not_flagged", scores: scores}
+}
+
+// logScore records a stage 1 severity as a whole number. Decision levels map to fractional
+// severities; rounding down keeps a logged score at or above an integer threshold exactly when
+// the severity is.
+func logScore(score float64) *int {
+	n := int(math.Floor(score))
+	return &n
 }
 
 type reviewTurn struct {
@@ -739,8 +786,8 @@ func expired(ctx *schemas.BifrostContext) bool {
 func (t *reviewTurn) launch(id, line string, score float64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if score >= 0 && score < severityBoundary {
-		t.results[id] = reviewVerdict{Type: "evaluated", Outcome: "not_flagged"}
+	if score >= 0 && score < float64(t.review.threshold(1)) {
+		t.results[id] = reviewVerdict{Type: "evaluated", Outcome: "not_flagged", scores: schemas.SafeguardScores{Classifier: logScore(score)}}
 		return
 	}
 	t.begin()
@@ -850,6 +897,7 @@ var severityLevels = func() []schemas.DecisionLevel {
 	return levels
 }()
 
+// scoreDecisions scores every call of the turn in one decisions request, one question per call ID.
 func (t *reviewTurn) scoreDecisions() {
 	if len(t.review.policy) > maxPolicyBytes {
 		return
@@ -897,7 +945,7 @@ func (t *reviewTurn) scoreDecisions() {
 			continue
 		}
 		_, dup := scores[id]
-		scores[id] = severityBoundary // Duplicate or unusable: the reviewer decides.
+		scores[id] = unscoredSeverity // Duplicate or unusable: the reviewer decides.
 		if !dup && a.Type == "score" && a.Score != nil && *a.Score >= 0 && *a.Score <= scoreLevels-1 {
 			scores[id] = *a.Score * 100 / (scoreLevels - 1)
 		}
@@ -905,7 +953,7 @@ func (t *reviewTurn) scoreDecisions() {
 	for _, c := range t.calls {
 		score, ok := scores[c.ID]
 		if !ok {
-			score = severityBoundary
+			score = unscoredSeverity
 		}
 		t.queue(c, score)
 	}

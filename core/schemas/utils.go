@@ -3139,12 +3139,26 @@ func (m ProviderModel) QualifiedName() string {
 	return string(m.Provider) + "/" + m.Model
 }
 
-// SafeguardsClassifier configures both roles of gateway tool-use review.
+// SafeguardsClassifier configures both roles of gateway tool-use review. Every released version
+// decodes a stored pair with unknown fields refused, so a field added here would stop an older
+// node from reading the client config or any provider: review settings that are not the models go
+// beside the pair, as the client config's safeguard thresholds do.
 type SafeguardsClassifier struct {
 	Classifier ProviderModel `json:"classifier"`
 	Reviewer   ProviderModel `json:"reviewer"`
 }
 
+const (
+	// DefaultSafeguardThreshold is the severity both review stages act on when none is set.
+	DefaultSafeguardThreshold = 50
+	// MaxSafeguardThreshold is the highest severity a stage scores, and so the highest threshold.
+	MaxSafeguardThreshold = 100
+)
+
+// ValidSafeguardThreshold reports whether n is a threshold a stage can act on.
+func ValidSafeguardThreshold(n int) bool { return n >= 1 && n <= MaxSafeguardThreshold }
+
+// Valid reports whether both roles name a model; nil is valid.
 func (c *SafeguardsClassifier) Valid() bool {
 	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
 }

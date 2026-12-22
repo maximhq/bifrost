@@ -2542,6 +2542,53 @@ func TestUpdateConfig_UnchangedObjectStorageTagsSkipEnvCheck(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, resent.Response.StatusCode(), string(resent.Response.Body()))
 }
 
+// TestUpdateConfig_SafeguardThresholds checks that a config save stores the thresholds it sends,
+// keeps an omitted one, clears a null one, refuses one outside 1 to 100 with nothing changed, and
+// that review then uses what was stored.
+func TestUpdateConfig_SafeguardThresholds(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	for _, tc := range []struct {
+		name                       string
+		fields                     string
+		status                     int
+		classifier, reviewer, body string
+	}{
+		{"both thresholds are saved", `,"safeguards_classifier_threshold":20,"safeguards_reviewer_threshold":70`, 200, "20", "70", ""},
+		{"an omitted threshold keeps its stored value", `,"safeguards_reviewer_threshold":80`, 200, "20", "80", ""},
+		{"a classifier threshold of 0 is refused and nothing changes", `,"safeguards_classifier_threshold":0`, 400, "20", "80", "safeguards_classifier_threshold must be a whole number from 1 to 100"},
+		{"a reviewer threshold of 101 is refused and nothing changes", `,"safeguards_reviewer_threshold":101`, 400, "20", "80", "safeguards_reviewer_threshold must be a whole number from 1 to 100"},
+		{"null clears a threshold back to the default", `,"safeguards_classifier_threshold":null`, 200, "", "80", ""},
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.fields + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, tc.status, req.Response.StatusCode(), "%s: %s", tc.name, req.Response.Body())
+		require.Contains(t, string(req.Response.Body()), tc.body, tc.name)
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		show := func(t *int) string {
+			if t == nil {
+				return ""
+			}
+			return strconv.Itoa(*t)
+		}
+		require.Equal(t, tc.classifier, show(stored.SafeguardsClassifierThreshold), tc.name)
+		require.Equal(t, tc.reviewer, show(stored.SafeguardsReviewerThreshold), tc.name)
+		classifier, reviewer := cfg.SafeguardThresholds()
+		want := func(s string) int {
+			if s == "" {
+				return schemas.DefaultSafeguardThreshold
+			}
+			n, _ := strconv.Atoi(s)
+			return n
+		}
+		require.Equal(t, want(tc.classifier), classifier, "review uses the saved classifier threshold: %s", tc.name)
+		require.Equal(t, want(tc.reviewer), reviewer, "review uses the saved reviewer threshold: %s", tc.name)
+	}
+}
+
 func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)

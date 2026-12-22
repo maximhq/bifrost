@@ -334,6 +334,8 @@
 			"safeguardsSentHelp": "Indique si la requête transmise au fournisseur incluait des garde-fous. Bifrost les retire pour les modèles qui ne les prennent pas en charge.",
 			"safeguardResultsReceived": "Résultats reçus",
 			"safeguardResultsReceivedHelp": "Indique si la réponse du fournisseur incluait des résultats de garde-fous.",
+			"safeguardClassifierScore": "Classificateur {{score}}",
+			"safeguardReviewerScore": "Réviseur {{score}}",
 			"safeguardsBadge": "Garde-fous : {{verdict}}",
 			"parentRequestID": "ID de la requête parente",
 			"filterThisSession": "· Filtrer cette session",

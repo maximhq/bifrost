@@ -1,7 +1,10 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -381,6 +384,45 @@ func TestSafeguardModelNames(t *testing.T) {
 	for _, input := range []string{qualified, legacy} {
 		assert.Error(t, json.Unmarshal([]byte(input), &models))
 	}
+}
+
+// TestSafeguardsClassifierKeepsTheFieldsEveryReleaseReads pins the stored pair's JSON fields.
+// Released versions decode the pair with unknown fields refused, in config.json and in the
+// client and provider config rows, so one more field here stops an older node from starting or
+// from loading any provider. A new review setting goes beside the pair instead.
+func TestSafeguardsClassifierKeepsTheFieldsEveryReleaseReads(t *testing.T) {
+	jsonFields := func(v any) []string {
+		var names []string
+		typ := reflect.TypeOf(v)
+		for i := 0; i < typ.NumField(); i++ {
+			if tag := typ.Field(i).Tag.Get("json"); tag != "-" {
+				names = append(names, strings.Split(tag, ",")[0])
+			}
+		}
+		return names
+	}
+	assert.Equal(t, []string{"classifier", "reviewer"}, jsonFields(SafeguardsClassifier{}))
+	assert.Equal(t, []string{"provider", "model"}, jsonFields(ProviderModel{}))
+
+	// The released decoder: the same shape, unknown fields refused.
+	type releasedModel struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+	}
+	type releasedPair struct {
+		Classifier releasedModel `json:"classifier"`
+		Reviewer   releasedModel `json:"reviewer"`
+	}
+	stored, err := json.Marshal(&SafeguardsClassifier{
+		Classifier: ProviderModel{Provider: "openai", Model: "quick"},
+		Reviewer:   ProviderModel{Provider: "openrouter", Model: "anthropic/deep"},
+	})
+	require.NoError(t, err)
+	decoder := json.NewDecoder(bytes.NewReader(stored))
+	decoder.DisallowUnknownFields()
+	var released releasedPair
+	require.NoError(t, decoder.Decode(&released), string(stored))
+	assert.Equal(t, "anthropic/deep", released.Reviewer.Model)
 }
 
 func TestSafeguardModelWhitespace(t *testing.T) {

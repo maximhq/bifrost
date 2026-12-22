@@ -963,12 +963,13 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 		subscribe := s.Await
 		s.Await = nil
 		p.heldGuardrailRows.Store(entry.ID, &writeQueueEntry{log: entry, callback: callback})
-		subscribe(func(outcomes map[string]string) {
+		subscribe(func(report schemas.SafeguardReport) {
 			if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); !held {
 				return // Cleanup already wrote the row.
 			}
-			if outcomes != nil {
-				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
+			if report.Outcomes != nil {
+				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, report.Outcomes)
+				entry.SafeguardsParsed.Scores = report.Scores
 			}
 			// Claimed above, so it is written here even if shutdown starts meanwhile.
 			if deferred := entry.DeferredGuardrail; deferred != nil {
