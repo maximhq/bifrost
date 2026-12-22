@@ -46,6 +46,7 @@ export const KnownProvidersNames = [
 	"typesafe",
 	"soniox",
 	"coreweave_forge",
+	"uncensoredlabs",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -218,6 +219,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	typesafe: "TypeSafe",
 	soniox: "Soniox",
 	coreweave_forge: "CoreWeave Forge",
+	uncensoredlabs: "UncensoredLabs",
 } as const;
 
 // Helper function to get provider label, supporting custom providers
