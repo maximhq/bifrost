@@ -4130,7 +4130,7 @@ func TestClearAnthropicPassthroughForNonNativeProvider(t *testing.T) {
 			// x-api-key on the Anthropic provider. Clearing it here would make an Anthropic
 			// fallback after a non-native attempt send the account key alongside the caller's
 			// OAuth token. The flag is gated at the key-selection read site instead —
-			// see isKeySkippingAllowed.
+			// see IsKeySkippingAllowed.
 			if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); !skip {
 				t.Error("SkipKeySelection was cleared; it must be gated at the read site, not mutated per attempt")
 			}

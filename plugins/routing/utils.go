@@ -51,14 +51,14 @@ func (p *RoutingPlugin) resolveGovernanceScope(ctx *schemas.BifrostContext) (rul
 // reads as a fallback that never ran (#3261). The chain is left as it was written: the refusal is
 // governance's to make, per attempt. The warning is logged under engine and names who wrote the
 // chain, a routing rule ("Rule") or a model router ("Model router"), so an operator looks in the
-// right place. Only a matched rule or router target that names fallbacks pays for the check, and
-// the access it reads was already resolved for this request.
-func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, engine, writer, name string, fallbacks []schemas.Fallback) {
-	access, err := p.governance.ResolveAccess(ctx)
-	if err != nil || access == nil {
-		return
-	}
+// right place. Only a matched rule or router target that names fallbacks pays for the check. Each
+// fallback is judged on the access governance will match it against.
+func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, engine, writer, name string, requestType schemas.RequestType, fallbacks []schemas.Fallback) {
 	for _, fb := range fallbacks {
+		access, err := p.governance.ResolveFallbackAccess(ctx, fb.Provider, requestType)
+		if err != nil || access == nil {
+			return
+		}
 		// A model check also fails for a provider the access does not allow, so an allowed fallback
 		// costs one check and the provider is asked only to word a refusal.
 		if access.IsModelAllowed(string(fb.Provider), fb.Model) {

@@ -4,6 +4,7 @@ package governance
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -170,10 +171,7 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 		// A batch item's model, and any request whose credential bypasses key selection (a direct
 		// key, or a bearer that is the credential itself), reaches the provider as written: no key
 		// alias is resolved for it, so it is held to its literal name.
-		modelAccess := access
-		if evaluationRequest.LiteralModel || hasDirectKeyAuth(ctx) || bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
-			modelAccess = r.literalAccess(access)
-		}
+		modelAccess := requestAccess(ctx, access, r.modelCatalog, r.governanceInMemoryStore, provider, requestType, evaluationRequest.LiteralModel)
 		if !modelAccess.IsModelAllowed(string(provider), model) {
 			return &EvaluationResult{
 				Decision: DecisionModelBlocked,
@@ -320,25 +318,53 @@ func reasonFromErr(err error, decision Decision) string {
 	return fmt.Sprintf("policy violation (%s)", decision)
 }
 
-// literalAccess is access matched without key aliases, for a model that reaches the provider as
-// written. See literalAccessFor.
-func (r *BudgetResolver) literalAccess(access schemas.Access) schemas.Access {
-	return literalAccessFor(access, r.modelCatalog, r.governanceInMemoryStore)
+// requestAccess is the access a request's model is matched against: access itself when key selection
+// resolves the model, and its literal form when the model reaches the provider as written (literal, a
+// direct key, or skip key selection). Admission, limit settlement, limit usage for routing and
+// model listings all take it from here, so they answer alike for one request.
+func requestAccess(ctx *schemas.BifrostContext, access schemas.Access, catalog *modelcatalog.ModelCatalog, store InMemoryStore, provider schemas.ModelProvider, requestType schemas.RequestType, literal bool) schemas.Access {
+	if access == nil || (!literal && !runsAsWritten(ctx)) {
+		return access
+	}
+	return literalAccessFor(access, catalog, store, callerCredentialServes(ctx, store, provider, requestType))
+}
+
+// plainModelName reports whether every provider reads model as the name it is. A provider that puts the
+// model in its URL drops empty and dot segments and ends the path at a query, and Gemini drops a leading
+// "models/", so any of those can name a model that blacklists and per-model limits would not match.
+func plainModelName(model string) bool {
+	if strings.HasPrefix(model, "models/") || strings.ContainsAny(model, `?#%\`) ||
+		strings.ContainsFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return false
+	}
+	for segment := range strings.SplitSeq(model, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // literalAccessFor rebuilds access without the alias-target source, so a blacklist on a model the name
 // would become through a key alias does not refuse a name that is never resolved. The matcher resolves
 // the provider's configuration as GovernancePlugin.modelMatcher does, so the custom-provider exemption
 // still applies, but on a copy with its keys cleared: key aliases are the only thing
-// IsModelAllowedForProvider reads them for. Without a catalog names match as written. Admission and
-// limit settlement both use it, so a literal request answers to the permits that admitted it.
-func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog, store InMemoryStore) schemas.Access {
+// IsModelAllowedForProvider reads them for. Without a catalog names match as written.
+//
+// callerCredential says the caller's own credential serves the request (see callerCredentialServes).
+// An unrestricted allowlist then allows every model: the catalog answers one with what the configured
+// keys can serve, and none of them is used. Explicit lists and blacklists are matched as always. A name
+// that is not a plain one (see plainModelName) still needs the catalog to know it.
+func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog, store InMemoryStore, callerCredential bool) schemas.Access {
 	if access == nil {
 		return nil
 	}
 	var matcher grant.ModelMatcher
 	if catalog != nil {
 		matcher = func(provider, model string, allowed []string) bool {
+			if callerCredential && schemas.WhiteList(allowed).IsUnrestricted() && plainModelName(model) {
+				return true
+			}
 			var providerConfig *configstore.ProviderConfig
 			if store != nil {
 				if config, ok := configuredProvider(store, schemas.ModelProvider(provider)); ok {
