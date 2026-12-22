@@ -110,6 +110,8 @@ const (
 	chatGPTPassthroughPrefix  = "/chatgpt_passthrough"
 	chatGPTCodexModelsPath    = "/backend-api/codex/models"
 	chatGPTCodexResponsesPath = "/backend-api/codex/responses"
+	// chatGPTCodexRealtimeCallsPath creates a realtime voice call; its body names the model at session.model.
+	chatGPTCodexRealtimeCallsPath = "/backend-api/codex/realtime/calls"
 
 	// ChatGPTCodexResponsesRoute is the Codex responses route. A POST streams over HTTP; a
 	// WebSocket upgrade on the same path is served by the Codex WebSocket relay.
@@ -164,9 +166,9 @@ func NewChatGPTCodexTurn(bifrostCtx *schemas.BifrostContext, frame []byte, safeH
 }
 
 // NewChatGPTPassthroughRouter creates a passthrough router for /chatgpt_passthrough.
-// Restricted to the Codex model list and responses endpoints, the two routes Codex calls
-// through a gateway when users sign in with ChatGPT; this is not a general-purpose
-// ChatGPT backend proxy.
+// Restricted to the Codex endpoints under /backend-api/codex that Codex calls through a
+// gateway when users sign in with ChatGPT; this is not a general-purpose ChatGPT backend
+// proxy. Any other path under the prefix gets a JSON 404.
 func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
 	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
 		Provider:    schemas.OpenAI,
@@ -190,12 +192,42 @@ func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 		StripPrefix: []string{
 			chatGPTPassthroughPrefix,
 		},
+		AllowedRoutes: chatGPTCodexAllowedRoutes(),
 		// The GET upgrade on the responses path is registered by the Codex WebSocket relay.
-		AllowedRoutes: []PassthroughRoute{
-			{Method: fasthttp.MethodGet, Path: chatGPTPassthroughPrefix + chatGPTCodexModelsPath},
-			{Method: fasthttp.MethodPost, Path: ChatGPTCodexResponsesRoute},
+		ExternalRoutes: []PassthroughRoute{{Method: fasthttp.MethodGet, Path: ChatGPTCodexResponsesRoute}},
+		// A realtime call names its model at session.model, which governance does not read: a key
+		// that restricts models is refused for naming none, and one that allows every model passes.
+		// Budgets and rate limits set for the voice model itself are therefore not applied to it;
+		// key-level and wildcard limits are. A top-level model would let a restricted key be
+		// admitted on one model while chatgpt.com runs another, so it is refused.
+		NestedModelPath: func(method, path string) bool {
+			return method == fasthttp.MethodPost && path == chatGPTCodexRealtimeCallsPath
 		},
 	})
+}
+
+// chatGPTCodexPostRoutes are the Codex endpoints besides responses that Codex calls under its
+// ChatGPT base URL when users sign in with ChatGPT: image generation and edits, realtime voice
+// calls, memory summaries and remote compaction. Each is a POST.
+var chatGPTCodexPostRoutes = [...]string{
+	"/backend-api/codex/images/generations",
+	"/backend-api/codex/images/edits",
+	chatGPTCodexRealtimeCallsPath,
+	"/backend-api/codex/memories/trace_summarize",
+	chatGPTCodexResponsesPath + "/compact",
+}
+
+// chatGPTCodexAllowedRoutes lists the method and path pairs the ChatGPT passthrough router forwards.
+func chatGPTCodexAllowedRoutes() []PassthroughRoute {
+	routes := make([]PassthroughRoute, 0, 2+len(chatGPTCodexPostRoutes))
+	routes = append(routes,
+		PassthroughRoute{Method: fasthttp.MethodGet, Path: chatGPTPassthroughPrefix + chatGPTCodexModelsPath},
+		PassthroughRoute{Method: fasthttp.MethodPost, Path: ChatGPTCodexResponsesRoute},
+	)
+	for _, path := range chatGPTCodexPostRoutes {
+		routes = append(routes, PassthroughRoute{Method: fasthttp.MethodPost, Path: chatGPTPassthroughPrefix + path})
+	}
+	return routes
 }
 
 // NewAzurePassthroughRouter creates a passthrough router for /azure_passthrough.
