@@ -21794,14 +21794,13 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.NotEmpty(t, table.ConfigHash)
 	})
 
-	t.Run("zero interval upgrades the old hash without resetting API edits", func(t *testing.T) {
+	t.Run("adding an explicit zero to a file with no interval preserves other API edits", func(t *testing.T) {
 		for _, optional := range []bool{false, true} {
 			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingURL: &fileURL}}
 			if optional {
 				file.Pricing.LiveModelsSyncInterval = new(int64(300))
 				file.Pricing.MCPLibraryURL = new("https://example.com/mcp")
 			}
-			// The previous resolver ignored zero, hashing a nil pricing interval.
 			db, _, _ := ResolveFrameworkPricingConfig(nil, file)
 			oldHash := db.ConfigHash
 			db.PricingURL, db.PricingURLPublicOnly = &dbURL, true
@@ -21864,7 +21863,6 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 				PricingURL: new("env." + name), PricingSyncInterval: &seconds,
 				ModelParametersURL: new("https://file.example.com/params.json"),
 			}}
-			// The old resolver stored no hash while the environment variable was missing.
 			db, _, _ := ResolveFrameworkPricingConfig(nil, nil)
 			db.PricingURL, db.PricingURLPublicOnly = &dbURL, true
 			db.ModelParametersURL, db.ModelParametersURLPublicOnly = new("https://api.example.com/params.json"), true
@@ -21891,50 +21889,79 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 			require.Equal(t, dbSyncSeconds, *catalog.PricingSyncInterval)
 
 			file.Pricing.PricingSyncInterval = new(int64(10800))
-			changed, catalog, save := ResolveFrameworkPricingConfig(row, file)
-			require.True(t, save)
-			require.NotEqual(t, row.ConfigHash, changed.ConfigHash)
-			require.Equal(t, int64(10800), *catalog.PricingSyncInterval)
+			next, _, save := ResolveFrameworkPricingConfig(row, file)
+			require.False(t, save)
+			require.Equal(t, row, next)
+
+			t.Run(fmt.Sprintf("environment resolves with initial interval %d", seconds), func(t *testing.T) {
+				t.Setenv(name, fileURL)
+				changed, catalog, save := ResolveFrameworkPricingConfig(next, file)
+				require.True(t, save)
+				require.NotEqual(t, row.ConfigHash, changed.ConfigHash)
+				require.Equal(t, fileURL, *catalog.PricingURL)
+				require.False(t, catalog.PricingURLPublicOnly)
+				require.Equal(t, int64(10800), *catalog.PricingSyncInterval)
+			})
 		}
 	})
 
-	t.Run("unresolved pricing URL does not hide an explicit interval", func(t *testing.T) {
+	t.Run("losing a pricing URL variable preserves the stored hash and API edits", func(t *testing.T) {
 		const name = "BIFROST_TEST_MISSING_PRICING_MIRROR"
-		t.Setenv(name, "")
-		require.NoError(t, os.Unsetenv(name))
 		for _, seconds := range []int64{0, 7200} {
-			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
-				PricingURL: new("env." + name), PricingSyncInterval: &seconds,
-			}}
-			db := &tables.TableFrameworkConfig{
-				PricingURL: &dbURL, PricingURLPublicOnly: true, PricingSyncInterval: &dbSyncSeconds,
-				ConfigHash: "previous-file",
-			}
-			row, catalog, save := ResolveFrameworkPricingConfig(db, file)
-			require.True(t, save)
-			require.Equal(t, seconds, *catalog.PricingSyncInterval)
-			require.Equal(t, seconds, *row.PricingSyncInterval)
-			require.Equal(t, dbURL, *row.PricingURL)
-			require.True(t, row.PricingURLPublicOnly)
-			require.NotEqual(t, db.ConfigHash, row.ConfigHash)
+			t.Run(fmt.Sprintf("API interval %d", seconds), func(t *testing.T) {
+				t.Setenv(name, fileURL)
+				file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
+					PricingURL:             new("env." + name),
+					PricingSyncInterval:    new(int64(86400)),
+					ModelParametersURL:     new("https://file.example.com/params.json"),
+					MCPLibraryURL:          new("https://file.example.com/mcp.json"),
+					MCPLibrarySyncInterval: new(int64(3600)),
+					LiveModelsSyncInterval: new(int64(300)),
+				}}
+				db, _, _ := ResolveFrameworkPricingConfig(nil, file)
+				require.NotEmpty(t, db.ConfigHash)
+				require.Equal(t, fileURL, *db.PricingURL)
+				db.PricingSyncInterval = &seconds
+				db.PricingURL, db.PricingURLPublicOnly = &dbURL, true
+				db.ModelParametersURL, db.ModelParametersURLPublicOnly = new("https://api.example.com/params.json"), true
+				db.MCPLibraryURL, db.MCPLibraryURLPublicOnly = new("https://api.example.com/mcp.json"), true
+				db.MCPLibrarySyncInterval = new(int64(7200))
+				db.LiveModelsSyncInterval = new(int64(600))
 
-			// An API edit survives a restart with the same unresolved file.
-			row.PricingSyncInterval = new(int64(14400))
-			next, catalog, save := ResolveFrameworkPricingConfig(row, file)
-			require.False(t, save)
-			require.Equal(t, row.ConfigHash, next.ConfigHash)
-			require.Equal(t, int64(14400), *catalog.PricingSyncInterval)
-			require.Equal(t, dbURL, *catalog.PricingURL)
-			require.True(t, catalog.PricingURLPublicOnly)
+				require.NoError(t, os.Unsetenv(name))
+				row, catalog, save := ResolveFrameworkPricingConfig(db, file)
+				require.Equal(t, seconds, *catalog.PricingSyncInterval)
+				require.False(t, save)
+				require.Equal(t, db, row)
+				require.Equal(t, dbURL, *catalog.PricingURL)
+				require.True(t, catalog.PricingURLPublicOnly)
+				require.True(t, catalog.ModelParametersURLPublicOnly)
+				require.True(t, catalog.MCPLibraryURLPublicOnly)
 
-			t.Run(fmt.Sprintf("environment resolves with interval %d", seconds), func(t *testing.T) {
+				t.Run("restoring the same URL leaves API edits intact", func(t *testing.T) {
+					t.Setenv(name, fileURL)
+					next, _, save := ResolveFrameworkPricingConfig(row, file)
+					require.False(t, save)
+					require.Equal(t, db, next)
+				})
+
+				// A file edit waits for the URL to resolve, even if it disables sync.
+				file.Pricing.PricingSyncInterval = new(int64(0))
+				if seconds == 0 {
+					file.Pricing.PricingSyncInterval = new(int64(10800))
+				}
+				next, _, save := ResolveFrameworkPricingConfig(row, file)
+				require.False(t, save)
+				require.Equal(t, db, next)
 				t.Setenv(name, fileURL)
 				resolved, catalog, save := ResolveFrameworkPricingConfig(next, file)
 				require.True(t, save)
 				require.NotEqual(t, next.ConfigHash, resolved.ConfigHash)
 				require.Equal(t, fileURL, *catalog.PricingURL)
 				require.False(t, catalog.PricingURLPublicOnly)
-				require.Equal(t, seconds, *catalog.PricingSyncInterval)
+				require.Equal(t, *file.Pricing.PricingSyncInterval, *catalog.PricingSyncInterval)
+				_, _, save = ResolveFrameworkPricingConfig(resolved, file)
+				require.False(t, save)
 			})
 		}
 	})

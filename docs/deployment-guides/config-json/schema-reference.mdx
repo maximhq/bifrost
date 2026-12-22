@@ -434,9 +434,9 @@ Controls model pricing catalog sync and background model discovery:
 
 Set `framework.pricing.pricing_sync_interval` to `0` to skip pricing and model parameter downloads at startup, on settings changes and in the background. Bifrost loads any rows already in the config store. With an empty store, the datasheets stay empty until you select **Force Sync Now** in **Model Settings** or call `POST /api/pricing/force-sync`. A manual sync updates both datasheets and leaves automatic sync off.
 
-If `pricing_url` references a missing environment variable, Bifrost keeps the stored URL and its access restrictions. On upgrade from a version that saved no file hash for this case, Bifrost also keeps the stored interval unless the file explicitly sets `pricing_sync_interval` to `0`.
+If a `pricing_url` environment variable goes missing after Bifrost has saved a file hash, Bifrost keeps the stored settings, including any interval saved through the API. Edits to `framework.pricing` wait until the variable resolves. Restoring the same URL without changing the file preserves API edits. A different URL or a file edit makes the file settings take effect on restart.
 
-API edits survive a restart while both the file settings and their resolved environment values stay the same. For example, if `pricing_url` is `env.PRICING_URL` and you later define `PRICING_URL`, the next restart applies the resolved URL and any `pricing_sync_interval` specified in the file.
+If the variable is missing and there is no saved file hash, Bifrost keeps the stored URL and its access restrictions. It keeps the stored interval unless the file explicitly sets `pricing_sync_interval` to `0`. Defining the variable for the first time applies the resolved URL and any interval specified in the file on the next restart.
 
 Only a full sync advances the last successful sync time. The endpoint returns HTTP 500 if either datasheet fails to sync or the node skips it. A closed sync gate prevents the node from fetching a datasheet even when the source is healthy. In that case the endpoint returns the same `failed to force pricing sync` message as a failed download.
 

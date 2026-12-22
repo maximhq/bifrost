@@ -7200,9 +7200,10 @@ func ResolveFrameworkPricingConfig(
 	// Folded into the same predicate so a config.json edit that touches only
 	// live_models_sync_interval still registers as a file change.
 	fileHasHashableOptionalConfig := fileHasHashableMCPConfig || fileLiveModelsSyncSeconds != nil || fileOpenAPIURL != nil
-	// An unresolved URL cannot replace a stored URL. Keep its literal in the
-	// digest when another field is set so an interval edit applies only once.
-	if (filePricingURL != nil && !skipURLBackfill) || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig {
+	hasFileSettings := (filePricingURL != nil && !skipURLBackfill) || (fileModelParametersURL != nil && !skipModelParamsURLBackfill) || fileSyncSeconds != nil || fileHasHashableOptionalConfig
+	// A missing pricing_url variable makes the file incomparable with a saved
+	// hash. Keep that hash and defer file edits until the URL resolves.
+	if hasFileSettings && (!skipURLBackfill || storedHash == "") {
 		opts := configstore.FrameworkConfigHashOptions{
 			MCPLibraryURL:          fileMCPLibraryURL,
 			MCPLibrarySyncInterval: fileMCPLibrarySyncSeconds,
@@ -7217,9 +7218,8 @@ func ResolveFrameworkPricingConfig(
 			logger.Warn("failed to compute framework config hash: %v", err)
 		} else {
 			fileHash = h
-			// Older versions ignored an explicit zero and hashed a nil interval.
-			// If only that encoding changed, apply zero once and preserve API edits
-			// to the other settings, including the URLs' public-only flags.
+			// If the stored hash matches the file with the interval omitted,
+			// apply the explicit zero once and preserve all other API edits.
 			if storedHash != "" && storedHash != h && fileSyncSeconds != nil && *fileSyncSeconds == modelcatalog.PricingSyncDisabled {
 				legacy, err := configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, nil, opts)
 				legacyZero = err == nil && legacy == storedHash
@@ -7228,9 +7228,8 @@ func ResolveFrameworkPricingConfig(
 	}
 
 	hashChanged := fileHash != "" && fileHash != storedHash
-	// The old resolver recorded no hash when pricing_url could not resolve.
-	// Save the first hash as a baseline and keep API edits. An explicit zero
-	// still opts out once, just as it does when upgrading the old zero hash.
+	// With no saved hash, use the unresolved reference as a baseline. Only
+	// an explicit zero takes precedence over a stored interval on this boot.
 	firstUnresolvedHash := hashChanged && storedHash == "" && skipURLBackfill
 	fileChanged := hashChanged && !legacyZero && !firstUnresolvedHash
 	applyFileInterval := fileSyncSeconds != nil && (fileChanged || (hashChanged && *fileSyncSeconds == modelcatalog.PricingSyncDisabled))
