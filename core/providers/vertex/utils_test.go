@@ -2938,7 +2938,7 @@ func TestVertexNativeStructuredOutputKey(t *testing.T) {
 			return e
 		}, ":rawPredict", false},
 		{"count tokens keeps the tool", func() *schemas.BifrostError {
-			_, e := provider.CountTokens(newCtx(), on, responses("claude-sonnet-5-5"))
+			_, e := provider.CountTokens(newCtx(), on, responses("claude-sonnet-5"))
 			return e
 		}, "/count-tokens:rawPredict", false},
 	} {

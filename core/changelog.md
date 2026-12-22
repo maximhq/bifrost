@@ -1,0 +1,1 @@
+- fix: Claude Opus 5.6 and Sonnet 5.6 (and Fable/Mythos 5.2) get the name rules of their version: no disabled thinking, no forced tool choice, computer toolset instead of the dated tools

@@ -691,7 +691,8 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 		// conflicting tool-choice directives and the structured-output contract
 		// can silently break.
 		if responseFormatTool == nil {
-			if choice, ok := buildBedrockServerToolChoice(bifrostReq.Params, filteredTools); ok {
+			if choice, ok := buildBedrockServerToolChoice(bifrostReq.Params, filteredTools); ok &&
+				caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
 				bedrockReq.AdditionalModelRequestFields.Set("tool_choice", choice)
 			}
 		}

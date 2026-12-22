@@ -2743,23 +2743,46 @@ func IsFable51(model string) bool {
 	return strings.Contains(m, "5-1") || strings.Contains(m, "5.1")
 }
 
+// Claude5Minor returns the minor version of a Claude 5.x model of the given
+// family ("opus", "sonnet", ...): 6 for claude-opus-5-6, 0 for claude-opus-5 and
+// -1 for any other name. Dashed, dotted, Bedrock, Vertex and date-suffixed forms
+// match. Three or more digits after the major version are a date and digits before a
+// letter a size (opus-5-1m), not a minor.
+func Claude5Minor(model, family string) int {
+	_, rest, ok := strings.Cut(strings.ToLower(model), family+"-5")
+	if !ok || (rest != "" && rest[0] >= '0' && rest[0] <= '9') {
+		return -1
+	}
+	if rest == "" || (rest[0] != '-' && rest[0] != '.') {
+		return 0
+	}
+	minor, digits := 0, 0
+	for _, c := range rest[1:] {
+		if c >= 'a' && c <= 'z' {
+			return 0
+		}
+		if c < '0' || c > '9' {
+			break
+		}
+		if digits++; digits > 2 {
+			return 0
+		}
+		minor = minor*10 + int(c-'0')
+	}
+	return minor
+}
+
 // IsOpus55Plus checks if the model is Claude Opus 5.5 or later, which dropped
 // forced tool use and made thinking always-on: tool_choice "any"/"tool" and
 // thinking:{"type":"disabled"} each return a 400 at every effort level. Matches
 // the Bedrock/Vertex/date-suffixed forms.
 //
-// Only the versions known to have dropped them are matched here; a later model
-// that also drops them is carried by the datasheet rather than this fallback.
 // The sibling thinking:{"type":"enabled"} rejection is already covered by the
 // adaptive-only gate these models share with Opus 4.7+.
 //
 // Source: https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5
 func IsOpus55Plus(model string) bool {
-	m := strings.ToLower(model)
-	if !strings.Contains(m, "opus") {
-		return false
-	}
-	return strings.Contains(m, "5-5") || strings.Contains(m, "5.5")
+	return Claude5Minor(model, "opus") >= 5
 }
 
 // openAIDecisionModelPrefixes are the model families OpenAI serves on its
@@ -2784,8 +2807,12 @@ func DefaultSupportsDecisions(model string) bool {
 
 // DefaultSupportsForcedToolChoice is the name-based fallback for
 // ModelCaps.SupportsForcedToolChoice, used when the datasheet says nothing.
+// Claude Fable and Mythos 5.1+, Opus 5.5+ and Sonnet 5.5+ reject it.
+//
+// Source: https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use
 func DefaultSupportsForcedToolChoice(model string) bool {
-	return !IsFable51(model) && !IsOpus55Plus(model)
+	return Claude5Minor(model, "fable") < 1 && Claude5Minor(model, "mythos") < 1 &&
+		!IsOpus55Plus(model) && Claude5Minor(model, "sonnet") < 5
 }
 
 // IsLlamaModel checks if the model is a Meta Llama model.

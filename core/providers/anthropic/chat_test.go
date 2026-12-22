@@ -1838,10 +1838,10 @@ func TestBuildAnthropicChatRequestBody_VertexNativeStructuredOutput(t *testing.T
 		{name: "haiku 3.5 keeps the tool", model: "claude-3-5-haiku@20241022", optIn: true, want: "tool"},
 		{name: "datasheet false outranks the name", model: "claude-sonnet-5-5", optIn: true, override: new(false), want: "tool"},
 		{name: "datasheet true outranks the name", model: "claude-opus-4-1", optIn: true, override: new(true), want: "native"},
-		{name: "key without the opt-in", model: "claude-sonnet-5-5", want: "tool"},
+		{name: "key without the opt-in", model: "claude-sonnet-5", want: "tool"},
 		{name: "assistant prefill keeps the tool", model: "claude-sonnet-4-5", optIn: true, lastAssistant: true, want: "tool"},
 		{name: "prefill the model trims goes native", model: "claude-sonnet-5-5", optIn: true, lastAssistant: true, noPrefill: true, want: "native"},
-		{name: "re-send after a schema rejection keeps the tool", model: "claude-sonnet-5-5", optIn: true, forceTool: true, want: "tool"},
+		{name: "re-send after a schema rejection keeps the tool", model: "claude-sonnet-5", optIn: true, forceTool: true, want: "tool"},
 		{name: "a file with citations keeps the tool", model: "claude-sonnet-5-5", optIn: true, tail: []schemas.ChatMessage{citedFile}, want: "tool"},
 		{name: "a file without the opt-in keeps the tool", model: "claude-sonnet-5-5", tail: []schemas.ChatMessage{citedFile}, want: "tool"},
 	} {
