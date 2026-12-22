@@ -389,7 +389,13 @@ def test_model_tags_contract():
         for status in ("404", "503"):
             if "application/json" not in op["responses"][status].get("content", {}):
                 problems.append(f"{where} setModelTags {status}: no application/json error body")
-    bundle_entry = bundle_op["requestBody"]["content"]["application/json"]["schema"]["items"]
+    source_batch = source_op["requestBody"]["content"]["application/json"]["schema"]
+    bundle_batch = bundle_op["requestBody"]["content"]["application/json"]["schema"]
+    for where, batch in (("paths/management/providers.yaml", source_batch), ("openapi.json", bundle_batch)):
+        # The handler answers 400 above 1000 entries, so schema validators must say so too.
+        if (batch.get("minItems"), batch.get("maxItems")) != (1, 1000):
+            problems.append(f"{where} setModelTags batch: minItems={batch.get('minItems')}, maxItems={batch.get('maxItems')}, want 1 and 1000")
+    bundle_entry = bundle_batch["items"]
     for where, entry in (("schemas/management/providers.yaml", source_entry), ("openapi.json", bundle_entry)):
         if entry.get("additionalProperties") is not False:
             problems.append(f"{where} ModelTagsEntry: additionalProperties is not false")
