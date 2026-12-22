@@ -4356,7 +4356,7 @@ func TestMCPClientConfigToTable_CarriesClientCredentials(t *testing.T) {
 // TestMCPClientConfigToTable_CarriesAWSSigV4: the config.json row keeps the
 // aws_sigv4 block, so it is hashed and stored on sync.
 func TestMCPClientConfigToTable_CarriesAWSSigV4(t *testing.T) {
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
 	row, err := mcpClientConfigToTable(&schemas.MCPClientConfig{Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: cfg})
 	require.NoError(t, err)
 	require.NotNil(t, row.AWSSigV4)
@@ -27106,11 +27106,11 @@ func TestPinMCPClientImmutableFields_MaxProtocolVersion(t *testing.T) {
 // keeps the stored one, which the client cannot run without; a declared block wins.
 func TestPinMCPClientImmutableFields_AWSSigV4(t *testing.T) {
 	initTestLogger()
-	stored := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
-	declared := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
+	stored := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
+	declared := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
 	for _, tc := range []struct {
 		name       string
-		file, want *schemas.MCPAWSSigV4Config
+		file, want *schemas.AWSSigV4Config
 	}{
 		{"omitted keeps the stored block", nil, stored},
 		{"declared wins", declared, declared},
@@ -27186,7 +27186,7 @@ func TestLoadMCPConfig_FileReloadKeepsSavedExposeLists(t *testing.T) {
 func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
-	fileMCP := func(tools schemas.WhiteList, block *schemas.MCPAWSSigV4Config) *schemas.MCPConfig {
+	fileMCP := func(tools schemas.WhiteList, block *schemas.AWSSigV4Config) *schemas.MCPConfig {
 		return &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{{
 			Name:             "gateway",
 			ConnectionType:   schemas.MCPConnectionTypeHTTP,
@@ -27196,8 +27196,8 @@ func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 			ToolsToExecute:   tools,
 		}}}
 	}
-	region := func(r string) *schemas.MCPAWSSigV4Config {
-		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(r)}
+	region := func(r string) *schemas.AWSSigV4Config {
+		return &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(r)}
 	}
 	storedRegion := func(t *testing.T, store configstore.ConfigStore, id string) string {
 		t.Helper()

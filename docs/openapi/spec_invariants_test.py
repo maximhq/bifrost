@@ -1097,8 +1097,8 @@ def test_mcp_client_credentials_contract_matches_server_validation():
 
 
 
-def test_mcp_aws_sigv4_contract_matches_server_validation():
-    """MCPAWSSigV4Config.Validate (core/schemas/mcp.go) refuses an external_id or session_name
+def test_aws_sigv4_contract_matches_server_validation():
+    """AWSSigV4Config.Validate (core/schemas/awssigv4.go) refuses an external_id or session_name
     that is set without a role_arn that is set. The published OpenAPI schema must say the same."""
     import copy
 
@@ -1113,16 +1113,16 @@ def test_mcp_aws_sigv4_contract_matches_server_validation():
     def inline(node):
         if isinstance(node, dict):
             ref = node.get("$ref", "")
-            if ref.endswith("common.yaml#/EnvVar"):
+            if ref.endswith("#/EnvVar"):
                 return inline(copy.deepcopy(common["EnvVar"]))
-            if ref.startswith("#/"):
-                return inline(copy.deepcopy(mcp[ref[2:]]))
+            if ref.startswith("./mcp.yaml#/"):
+                return inline(copy.deepcopy(mcp[ref.removeprefix("./mcp.yaml#/")]))
             return {key: inline(value) for key, value in node.items()}
         if isinstance(node, list):
             return [inline(value) for value in node]
         return node
 
-    block = inline(mcp["MCPAWSSigV4Config"])
+    block = inline(common["AWSSigV4Config"])
     role = "arn:aws:iam::123456789012:role/gateway"
     cases = [
         ("region only", {"region": "us-east-1"}, True),
@@ -1438,7 +1438,7 @@ check("every operation declares its own security", test_every_operation_declares
 check("injected_tools schemas match config.schema.json", test_injected_tools_contract_matches_config_schema)
 check("oauth_key_config grant rules match server validation", test_oauth_key_config_contract_matches_server_validation)
 check("mcp client_credentials rules match server validation", test_mcp_client_credentials_contract_matches_server_validation)
-check("mcp aws_sigv4 rules match server validation", test_mcp_aws_sigv4_contract_matches_server_validation)
+check("aws_sigv4 rules match server validation", test_aws_sigv4_contract_matches_server_validation)
 check("oauth token_url descriptions state the loopback and URL-part rules", test_oauth_token_url_descriptions_state_the_server_rules)
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)
 check("adaptive routing PUT descriptions state that an empty reroute_target is stored as pool", test_adaptive_routing_put_descriptions_state_the_empty_reroute_target)

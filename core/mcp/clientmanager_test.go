@@ -27,9 +27,9 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/mcp/credstore"
-	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/network/proxytest"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -530,7 +530,7 @@ func TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
 	state := &schemas.MCPClientState{Name: "gateway", State: schemas.MCPConnectionStateHealthy, ExecutionConfig: &schemas.MCPClientConfig{
 		ID: "client-sigv4-refresh", Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
-		ConnectionString: schemas.NewSecretVar(front.URL), AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-7")},
+		ConnectionString: schemas.NewSecretVar(front.URL), AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-7")},
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
@@ -543,7 +543,7 @@ func TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce(t *testing.T) {
 
 	refusalsLeft.Store(2)
 	_, _, err = m.AcquireClientConn(ctx, state)
-	var rejected *utils.AWSSigV4RejectedError
+	var rejected *awsauth.AWSSigV4RejectedError
 	require.ErrorAs(t, err, &rejected, "a second refusal is reported, not retried again")
 	assert.Equal(t, int32(3), refusals.Load(), "one refresh per connection, never a loop")
 }
@@ -564,7 +564,7 @@ func TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock(t *testin
 	config := &schemas.MCPClientConfig{
 		ID: "client-sticky-sigv4", Name: "sticky_sigv4", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
-		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-8")},
+		AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-8")},
 	}
 	require.NoError(t, m.AddClient(context.Background(), config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
@@ -578,7 +578,7 @@ func TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock(t *testin
 
 	before := len(rec.headerValues("Authorization"))
 	updated := *config
-	updated.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-9")}
+	updated.AWSSigV4 = &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-9")}
 	require.NoError(t, m.UpdateClientCredentials(config.ID, &updated))
 	assert.True(t, signedSince(before, "us-mcp-test-9"), "the redial is signed for the new region")
 	m.mu.RLock()
@@ -598,8 +598,8 @@ func TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock(t *testing.T) {
 	} {
 		t.Setenv(k, v)
 	}
-	block := func(region string) *schemas.MCPAWSSigV4Config {
-		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+	block := func(region string) *schemas.AWSSigV4Config {
+		return &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region)}
 	}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
 	config := &schemas.MCPClientConfig{
@@ -1004,7 +1004,7 @@ func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
 
 	signed, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{
 		Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4,
-		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1"), Service: "execute-api"},
+		AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1"), Service: "execute-api"},
 	})
 	require.NoError(t, err)
 	auth := authorizationSeenBy(t, signed)
@@ -1013,7 +1013,7 @@ func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
 
 	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeClientCredentials} {
 		// A stray block on another auth type is ignored, never signed with.
-		plain, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{AuthType: authType, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}})
+		plain, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{AuthType: authType, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}})
 		require.NoError(t, err)
 		_, isPlain := plain.Transport.(*http.Transport)
 		assert.True(t, isPlain, "auth type %s must not sign", authType)
@@ -1039,7 +1039,7 @@ func TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned(t *testing.T) {
 	config := &schemas.MCPClientConfig{
 		ID: "api", Name: "api_gateway", ConnectionType: schemas.MCPConnectionTypeOpenAPI,
 		AuthType:      schemas.MCPAuthTypeAWSSigV4,
-		AWSSigV4:      &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-2"), Service: "execute-api"},
+		AWSSigV4:      &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-2"), Service: "execute-api"},
 		OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "{}"},
 	}
 	conn, _, err := m.createOpenAPIConnection(context.Background(), config, nil)
@@ -2203,7 +2203,7 @@ func TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer(t *testing.T) {
 		config := newOpenAPITestConfig("petstore", "listPets")
 		config.AuthType = schemas.MCPAuthTypeAWSSigV4
 		config.Headers = nil
-		config.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region), Service: "execute-api"}
+		config.AWSSigV4 = &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region), Service: "execute-api"}
 		return config
 	}
 	config := signed("us-east-1")
@@ -2222,23 +2222,23 @@ func TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer(t *testing.T) {
 func TestUpdateClient_AWSSigV4BlockValidated(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
-	signed := func(block *schemas.MCPAWSSigV4Config) *schemas.MCPClientConfig {
+	signed := func(block *schemas.AWSSigV4Config) *schemas.MCPClientConfig {
 		config := newOpenAPITestConfig("petstore", "listPets")
 		config.AuthType = schemas.MCPAuthTypeAWSSigV4
 		config.Headers = nil
 		config.AWSSigV4 = block
 		return config
 	}
-	config := signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
+	config := signed(&schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
 	require.NoError(t, m.AddClient(context.Background(), config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
-	assert.ErrorContains(t, m.UpdateClient(config.ID, signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "s3"})), "aws_sigv4.service must be one of")
+	assert.ErrorContains(t, m.UpdateClient(config.ID, signed(&schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "s3"})), "aws_sigv4.service must be one of")
 	assert.ErrorContains(t, m.UpdateClient(config.ID, signed(nil)), "aws_sigv4 is required")
-	withHeader := signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
+	withHeader := signed(&schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
 	withHeader.Headers = map[string]schemas.SecretVar{"X-Amz-Date": *schemas.NewSecretVar("x")}
 	assert.ErrorContains(t, m.UpdateClient(config.ID, withHeader), "is set by the SigV4 signer")
-	assert.ErrorContains(t, m.UpdateClientCredentials(config.ID, signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("nowhere")})), "aws_sigv4.region must be an AWS region")
+	assert.ErrorContains(t, m.UpdateClientCredentials(config.ID, signed(&schemas.AWSSigV4Config{Region: schemas.NewSecretVar("nowhere")})), "aws_sigv4.region must be an AWS region")
 
 	m.mu.RLock()
 	assert.Equal(t, "execute-api", m.clientMap[config.ID].ExecutionConfig.AWSSigV4.Service, "a refused update leaves the stored block")
@@ -2855,7 +2855,7 @@ func TestPerCallConnFor_AWSSigV4ChangeRebuilds(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
 	sigv4 := func(region string) *schemas.MCPClientConfig {
 		return &schemas.MCPClientConfig{ID: "percall-sigv4", Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP,
-			AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}}
+			AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region)}}
 	}
 	m.mu.Lock()
 	m.clientMap["percall-sigv4"] = &schemas.MCPClientState{Name: "gateway", ExecutionConfig: sigv4("us-east-1")}
