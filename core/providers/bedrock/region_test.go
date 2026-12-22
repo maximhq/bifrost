@@ -210,3 +210,48 @@ func TestResolveBedrockRegion(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveBedrockRegion_StampsNonDefaultRegion verifies the resolved region
+// is stamped on ctx (BifrostContextKeyBedrockRegion) when it is non-default, and
+// left unstamped for the default region — so the pricing path can resolve the
+// same region the request actually went to without disturbing the existing
+// bare-lookup behavior for default-region requests.
+func TestResolveBedrockRegion_StampsNonDefaultRegion(t *testing.T) {
+	keyRegion := "us-gov-west-1"
+	key := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar(keyRegion),
+		},
+	}
+
+	// Non-default key region — stamps ctx.
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got := resolveBedrockRegion(ctx, key, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, keyRegion, got)
+	v, ok := ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.True(t, ok, "ctx should be stamped with the non-default region")
+	assert.Equal(t, keyRegion, v)
+
+	// Default key region — ctx NOT stamped.
+	defaultKey := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	ctx2 := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got2 := resolveBedrockRegion(ctx2, defaultKey, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, "us-east-1", got2)
+	_, ok2 := ctx2.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.False(t, ok2, "ctx should not be stamped for the default region")
+
+	// Model-string prefix wins — stamps the prefixed region.
+	ctx3 := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got3 := resolveBedrockRegion(ctx3, key, "us-gov-east-1/amazon.nova-lite-v1:0")
+	assert.Equal(t, "us-gov-east-1", got3)
+	v3, ok3 := ctx3.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.True(t, ok3, "ctx should be stamped with the model-string region")
+	assert.Equal(t, "us-gov-east-1", v3)
+
+	// nil ctx — no panic, no stamp (best-effort).
+	assert.Equal(t, "us-gov-west-1", resolveBedrockRegion(nil, key, "anthropic.claude-3-5-sonnet-20241022-v2:0"))
+}

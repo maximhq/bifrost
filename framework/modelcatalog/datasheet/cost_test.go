@@ -8842,3 +8842,93 @@ func BenchmarkComputeEmbeddingCostRegional(b *testing.B) {
 		})
 	}
 }
+
+// TestResolvePricing_RegionalRowWinsForBedrockGovCloud verifies that a GovCloud
+// (or other regional) datasheet row beats the bare US row for a bedrock request
+// whose region is known via LookupScopes.Region — the region comes from the
+// BifrostContext stamp set by resolveBedrockRegion.
+func TestResolvePricing_RegionalRowWinsForBedrockGovCloud(t *testing.T) {
+	regional := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00001),
+		OutputCostPerToken: bifrost.Ptr(0.00005),
+	}
+	us := configstoreTables.TableModelPricing{
+		Model:              "anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00002),
+		OutputCostPerToken: bifrost.Ptr(0.00010),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+		makeKeyNormalized(us.Model, us.Provider, us.Mode):                     us,
+	})
+	info := schemas.RoutingInfo{Provider: "bedrock", Model: "anthropic.claude-sonnet-5"}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken))
+	assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
+}
+
+// TestResolvePricing_RegionalRowFallsBackToUSRow verifies that when no regional
+// row exists for the configured region, the lookup falls back to the bare
+// (US) row rather than returning nil.
+func TestResolvePricing_RegionalRowFallsBackToUSRow(t *testing.T) {
+	us := configstoreTables.TableModelPricing{
+		Model:              "anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00002),
+		OutputCostPerToken: bifrost.Ptr(0.00010),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(us.Model, us.Provider, us.Mode): us,
+	})
+	info := schemas.RoutingInfo{Provider: "bedrock", Model: "anthropic.claude-sonnet-5"}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00002, derefF(p.InputCostPerToken))
+	assert.Equal(t, 0.00010, derefF(p.OutputCostPerToken))
+}
+
+// TestResolvePricing_RegionalRowRegionPrefixModel verifies that a region-prefixed
+// model string (e.g. "us-gov-west-1/anthropic.claude-sonnet-5") is priced by the
+// exact-row match — the regional prefix is part of the row, not stripped.
+func TestResolvePricing_RegionalRowRegionPrefixModel(t *testing.T) {
+	regional := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00001),
+		OutputCostPerToken: bifrost.Ptr(0.00005),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+	})
+	info := schemas.RoutingInfo{Provider: "bedrock", Model: "us-gov-west-1/anthropic.claude-sonnet-5"}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken))
+}
+
+// TestResolvePricing_RegionalRowIgnoresNonBedrockProvider verifies the regional
+// prefix is only applied for bedrock — openai rows are never re-prefixed.
+func TestResolvePricing_RegionalRowIgnoresNonBedrockProvider(t *testing.T) {
+	us := configstoreTables.TableModelPricing{
+		Model:              "gpt-4o",
+		Provider:           "openai",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00002),
+		OutputCostPerToken: bifrost.Ptr(0.00010),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(us.Model, us.Provider, us.Mode): us,
+	})
+	info := schemas.RoutingInfo{Provider: "openai", Model: "gpt-4o"}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "openai", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00002, derefF(p.InputCostPerToken))
+}

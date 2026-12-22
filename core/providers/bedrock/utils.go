@@ -75,19 +75,30 @@ func parseBedrockRegionAndModel(model string) (region, bareModel string) {
 // BedrockKeyConfig.Region > DefaultBedrockRegion. The model-string prefix
 // stays highest since it's the most explicit signal — when an admin types a
 // region into their model ID they expect that to win.
+// The resolved region is stamped on ctx (BifrostContextKeyBedrockRegion) for
+// non-default regions so the pricing path prices the same region the request
+// actually went to — without it, a GovCloud request would price against the
+// US rate card. Default-region requests are left unstamped.
 func resolveBedrockRegion(ctx *schemas.BifrostContext, key schemas.Key, model string) string {
-	if region, _ := parseBedrockRegionAndModel(model); region != "" {
-		return region
-	}
-	if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
+	region := DefaultBedrockRegion
+	if modelRegion, _ := parseBedrockRegionAndModel(model); modelRegion != "" {
+		region = modelRegion
+	} else if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
 		if v := ra.Config.Region.GetValue(); v != "" {
-			return v
+			region = v
+		} else if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
+			region = key.BedrockKeyConfig.Region.GetValue()
 		}
+	} else if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
+		region = key.BedrockKeyConfig.Region.GetValue()
 	}
-	if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
-		return key.BedrockKeyConfig.Region.GetValue()
+	// Stamp the resolved region on ctx so the pricing path resolves the same
+	// region the request went to. Default-region requests are left unstamped:
+	// they keep the bare lookup exactly as before.
+	if ctx != nil && region != DefaultBedrockRegion {
+		ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, region)
 	}
-	return DefaultBedrockRegion
+	return region
 }
 
 // awsPartitionForRegion returns the ARN partition a region belongs to. AWS defines

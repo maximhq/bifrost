@@ -3,6 +3,7 @@ package datasheet
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -2765,6 +2766,25 @@ func populateOutputImageCount(imageUsage *schemas.ImageUsage, dataLen int) {
 	}
 }
 
+// bedrockRegionPrefixRegex mirrors the region-prefix check in core/providers/bedrock
+// (parseBedrockRegionAndModel) so the pricing path can recognise a "<region>/<model>"
+// wire model without importing the provider package.
+var bedrockRegionPrefixRegex = regexp.MustCompile(`^[a-z]{2,3}(?:-[a-z]+)+-\d+$`)
+
+// regionPrefixedCandidate returns "<region>/<candidate>" when candidate does not already
+// carry an AWS region prefix, or "" when it already does. Bedrock pricing rows are stored
+// either as bare model names (US) or as "<region>/<model>" (regional, e.g. us-gov-west-1),
+// and the bare lookup must never win over a regional row for a regional run.
+func regionPrefixedCandidate(candidate, region string) string {
+	if region == "" || candidate == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(candidate, '/'); idx > 0 && bedrockRegionPrefixRegex.MatchString(candidate[:idx]) {
+		return ""
+	}
+	return region + "/" + candidate
+}
+
 // ---------------------------------------------------------------------------
 // Pricing resolution
 // ---------------------------------------------------------------------------
@@ -2824,6 +2844,20 @@ func (s *Store) resolvePricing(routingInfo schemas.RoutingInfo, requestType sche
 	for _, candidate := range []string{serverSideFallbackModel, aliasModelName, aliasModelID, routingInfo.Model} {
 		if candidate == "" {
 			continue
+		}
+		// Bedrock: a run that resolved a region (e.g. a GovCloud run) prices against the
+		// regional row first — "<region>/<model>" — so the US rate card never leaks into
+		// a regional run. The bare lookup still runs as the fallback when no regional row
+		// exists.
+		if catalogProvider == string(schemas.Bedrock) && scopes.Region != "" {
+			if regional := regionPrefixedCandidate(candidate, scopes.Region); regional != "" {
+				base, exists := s.getBasePricing(regional, catalogProvider, requestType)
+				if exists && base != nil {
+					result, _ := s.applyPricingOverrides(overrideKey, requestType, *base, scopes)
+					return &result
+				}
+				s.logger.Debug("pricing not found for regional candidate %s, trying %s", regional, candidate)
+			}
 		}
 		base, exists := s.getBasePricing(candidate, catalogProvider, requestType)
 		if exists && base != nil {
