@@ -393,6 +393,34 @@ func TestConvertToBifrostContext_CacheNoStoreHeaderIgnoresCase(t *testing.T) {
 	}
 }
 
+// TestConvertToBifrostContext_FileStoreHeader pins x-bf-file-store: anthropic or openai, in any
+// case and with surrounding space, picks that file store, and any other value leaves the choice
+// unset so the provider's default store applies.
+func TestConvertToBifrostContext_FileStoreHeader(t *testing.T) {
+	for value, want := range map[string]schemas.FileStore{
+		"anthropic":   schemas.FileStoreAnthropic,
+		"Anthropic":   schemas.FileStoreAnthropic,
+		" anthropic ": schemas.FileStoreAnthropic,
+		"openai":      schemas.FileStoreOpenAI,
+		"OPENAI":      schemas.FileStoreOpenAI,
+		"claude":      "",
+		"azure":       "",
+	} {
+		t.Run(value, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("x-bf-file-store", value)
+
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+			defer cancel()
+
+			got, _ := bifrostCtx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore)
+			if got != want {
+				t.Errorf("x-bf-file-store %q: store = %q, want %q", value, got, want)
+			}
+		})
+	}
+}
+
 // TestConvertToBifrostContext_PrefixWildcardDirectForwarding verifies that
 // prefix wildcard patterns like "anthropic-*" work for direct header forwarding
 // (without x-bf-eh- prefix).
@@ -1123,6 +1151,21 @@ func BenchmarkConvertToBifrostContextVirtualKeyHeader(b *testing.B) {
 	ctx.Request.Header.Set("Content-Type", "application/json")
 	ctx.Request.Header.Set("User-Agent", "OpenAI/Python 2.8.1")
 	ctx.Request.Header.Set("x-bf-vk", "sk-bf-benchmark-vk")
+	b.ReportAllocs()
+	for b.Loop() {
+		_, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+		cancel()
+	}
+}
+
+// BenchmarkConvertToBifrostContextFileStoreHeader measures the header walk on a file request that
+// picks Foundry's Claude store with x-bf-file-store.
+func BenchmarkConvertToBifrostContextFileStoreHeader(b *testing.B) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Request.Header.Set("User-Agent", "Anthropic/Python 0.75.0")
+	ctx.Request.Header.Set("x-model-provider", "azure")
+	ctx.Request.Header.Set("x-bf-file-store", "anthropic")
 	b.ReportAllocs()
 	for b.Loop() {
 		_, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})

@@ -392845,6 +392845,623 @@
           ]
         }
       ]
+    },
+    {
+      "name": "599. Azure passthrough reaches Foundry's Claude file store (azure-passthrough-claude-files)",
+      "description": "Foundry keeps Claude files in their own store at {endpoint}/anthropic/v1/files, separate from the Azure OpenAI store at /openai/v1/files, and that store accepts only x-api-key: an api-key header gets 401. The Azure passthrough chose the API-key header from the body's model only, so a file call, which carries no model, went out with api-key and every /azure_passthrough/anthropic/v1/files request failed with 401. The passthrough now sends x-api-key whenever the path starts with /anthropic/, as it already did for Claude models. These rows run the store's lifecycle through /azure_passthrough with Bifrost supplying the configured Azure key: upload, metadata, list, content and delete. Foundry refuses to download a file that was uploaded rather than made by a tool, so the content row expects that 400 from the content API; a 401 or 404 there would mean the call never reached the Claude store. Downloading a tool-generated file is not exercised: the test resource's deployment refuses code execution. All rows were 401 before the fix.",
+      "item": [
+        {
+          "name": "599.01 azure claude store: upload via /azure_passthrough/anthropic/v1/files (azure-passthrough-claude-files)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Upload answered with a Claude file object', function () {",
+                  "  pm.expect(j.type, pm.response.text()).to.eql('file');",
+                  "  pm.expect(String(j.id).indexOf('file_'), pm.response.text()).to.eql(0);",
+                  "  pm.expect(j.downloadable, pm.response.text()).to.eql(false);",
+                  "});",
+                  "pm.collectionVariables.set('azurePtClaudeFileId', j.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.pdf",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure_passthrough/anthropic/v1/files",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure_passthrough",
+                "anthropic",
+                "v1",
+                "files"
+              ]
+            }
+          }
+        },
+        {
+          "name": "599.02 azure claude store: metadata via /azure_passthrough (azure-passthrough-claude-files)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Metadata is the uploaded file', function () {",
+                  "  pm.expect(j.type, pm.response.text()).to.eql('file');",
+                  "  pm.expect(j.id, pm.response.text()).to.eql(pm.collectionVariables.get('azurePtClaudeFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/azure_passthrough/anthropic/v1/files/{{azurePtClaudeFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure_passthrough",
+                "anthropic",
+                "v1",
+                "files",
+                "{{azurePtClaudeFileId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "599.03 azure claude store: list via /azure_passthrough includes the upload (azure-passthrough-claude-files)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('List carries the uploaded file', function () {",
+                  "  pm.expect(j.data, pm.response.text()).to.be.an('array');",
+                  "  var id = pm.collectionVariables.get('azurePtClaudeFileId');",
+                  "  pm.expect(j.data.some(function (f) { return f && f.id === id; }), 'file ' + id + ' missing from list: ' + pm.response.text().slice(0, 300)).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/azure_passthrough/anthropic/v1/files?limit=100",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure_passthrough",
+                "anthropic",
+                "v1",
+                "files"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "599.04 [EXPECT-400] azure claude store: content of an uploaded file is refused by the content API (azure-passthrough-claude-files)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// 400 not-downloadable comes from Foundry's Claude content API; 401 (wrong auth header) or 404 (wrong store) would not.",
+                  "pm.test('Refusal is not_downloadable from the Claude store', function () {",
+                  "  var t = pm.response.text() || '';",
+                  "  pm.expect(t.toLowerCase().indexOf('not downloadable'), t.slice(0, 300)).to.not.eql(-1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/azure_passthrough/anthropic/v1/files/{{azurePtClaudeFileId}}/content",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure_passthrough",
+                "anthropic",
+                "v1",
+                "files",
+                "{{azurePtClaudeFileId}}",
+                "content"
+              ]
+            }
+          }
+        },
+        {
+          "name": "599.05 azure claude store: delete via /azure_passthrough (cleanup) (azure-passthrough-claude-files)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Delete confirms the uploaded file', function () {",
+                  "  pm.expect(j.type, pm.response.text()).to.eql('file_deleted');",
+                  "  pm.expect(j.id, pm.response.text()).to.eql(pm.collectionVariables.get('azurePtClaudeFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/azure_passthrough/anthropic/v1/files/{{azurePtClaudeFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure_passthrough",
+                "anthropic",
+                "v1",
+                "files",
+                "{{azurePtClaudeFileId}}"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "600. Azure x-bf-file-store picks Foundry's Claude file store (azure-file-store-header)",
+      "description": "Microsoft Foundry keeps Claude files in their own store at {endpoint}/anthropic/v1/files, apart from the Azure OpenAI files at /openai/v1/files, and a file id from one is not found in the other. Code execution on azure/claude-* writes its output files to the Claude store, but every Azure file operation went to the Azure OpenAI store, so those files could not be read through Bifrost: /anthropic/v1/files/{id}/content with x-model-provider: azure answered 404. The x-bf-file-store request header now picks the store: anthropic sends the operation to the Claude store (Anthropic's Files API, x-api-key, anthropic-version, the Files API beta), and openai or no header keeps the Azure OpenAI store. These rows run the Claude store's lifecycle with the header on the /anthropic, /v1 and /openai file routes: upload, metadata on all three routes, list, content, delete. Foundry refuses to download a file that was uploaded rather than made by a tool, so the content row expects that 400 from the Claude store's content API. A control row reads the same id with no header and expects the Azure OpenAI store's 404, pinning the default (folder 62 covers Azure OpenAI files through /anthropic). Before the change the upload failed with purpose is required, since the header was ignored and the call went to the Azure OpenAI store.",
+      "item": [
+        {
+          "name": "600.01 azure claude store: upload via /anthropic/v1/files with x-bf-file-store (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Upload answered with a Claude file object', function () {",
+                  "  pm.expect(j.type, pm.response.text()).to.eql('file');",
+                  "  pm.expect(String(j.id).indexOf('file_'), pm.response.text()).to.eql(0);",
+                  "  pm.expect(j.mime_type, pm.response.text()).to.eql('application/pdf');",
+                  "  pm.expect(j.downloadable, pm.response.text()).to.eql(false);",
+                  "});",
+                  "pm.collectionVariables.set('azureClaudeStoreFileId', j.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-model-provider",
+                "value": "azure"
+              },
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.pdf",
+                  "type": "file",
+                  "contentType": "application/pdf"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/files",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "files"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.02 azure claude store: metadata via /anthropic/v1/files with x-bf-file-store (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Answer is the file uploaded to the Claude store', function () {",
+                  "  pm.expect(j.id, pm.response.text()).to.eql(pm.collectionVariables.get('azureClaudeStoreFileId'));",
+                  "});",
+                  "pm.test('Metadata keeps the Claude store fields', function () {",
+                  "  pm.expect(j.type, pm.response.text()).to.eql('file');",
+                  "  pm.expect(j.mime_type, pm.response.text()).to.eql('application/pdf');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-model-provider",
+                "value": "azure"
+              },
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/files/{{azureClaudeStoreFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "files",
+                "{{azureClaudeStoreFileId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.03 azure claude store: list via /anthropic/v1/files with x-bf-file-store includes the upload (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('List carries the uploaded file', function () {",
+                  "  pm.expect(j.data, pm.response.text()).to.be.an('array');",
+                  "  var id = pm.collectionVariables.get('azureClaudeStoreFileId');",
+                  "  pm.expect(j.data.some(function (f) { return f && f.id === id; }), 'file ' + id + ' missing from list: ' + pm.response.text().slice(0, 300)).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-model-provider",
+                "value": "azure"
+              },
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/files?limit=100",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "files"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.04 [EXPECT-400] azure claude store: content of an uploaded file is refused by the Claude content API (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// 400 not-downloadable comes from the Claude store's content API; the Azure OpenAI store would answer 404.",
+                  "pm.test('Refusal is not_downloadable from the Claude store', function () {",
+                  "  var t = pm.response.text() || '';",
+                  "  pm.expect(t.toLowerCase().indexOf('not downloadable'), t.slice(0, 300)).to.not.eql(-1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-model-provider",
+                "value": "azure"
+              },
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/files/{{azureClaudeStoreFileId}}/content",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "files",
+                "{{azureClaudeStoreFileId}}",
+                "content"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.05 azure claude store: metadata via native /v1/files?provider=azure with x-bf-file-store (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Answer is the file uploaded to the Claude store', function () {",
+                  "  pm.expect(j.id, pm.response.text()).to.eql(pm.collectionVariables.get('azureClaudeStoreFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/{{azureClaudeStoreFileId}}?provider=azure",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "{{azureClaudeStoreFileId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "azure"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.06 azure claude store: metadata via /openai/v1/files?provider=azure with x-bf-file-store (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Answer is the file uploaded to the Claude store', function () {",
+                  "  pm.expect(j.id, pm.response.text()).to.eql(pm.collectionVariables.get('azureClaudeStoreFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/files/{{azureClaudeStoreFileId}}?provider=azure",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "files",
+                "{{azureClaudeStoreFileId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "azure"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.07 [EXPECT-404] azure: without x-bf-file-store the same id is looked up in the Azure OpenAI store (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// No header keeps the default store, Azure OpenAI, where a Claude store file id does not exist.",
+                  "pm.test('404 came from the Azure OpenAI store', function () {",
+                  "  pm.expect(pm.response.text(), 'expected a not-found answer').to.match(/not.?found|cannot be found/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-model-provider",
+                "value": "azure"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/files/{{azureClaudeStoreFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "files",
+                "{{azureClaudeStoreFileId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "600.08 azure claude store: delete via /anthropic/v1/files with x-bf-file-store (cleanup) (azure-file-store-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "pm.test('Delete confirms the uploaded file', function () {",
+                  "  pm.expect(j.type, pm.response.text()).to.eql('file_deleted');",
+                  "  pm.expect(j.id, pm.response.text()).to.eql(pm.collectionVariables.get('azureClaudeStoreFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-model-provider",
+                "value": "azure"
+              },
+              {
+                "key": "x-bf-file-store",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/files/{{azureClaudeStoreFileId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "files",
+                "{{azureClaudeStoreFileId}}"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
