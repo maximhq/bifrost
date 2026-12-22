@@ -439,7 +439,7 @@ In direct-only mode, all requests use hash matching regardless of the `x-bf-cach
 
 ### Vector stores in direct-only mode
 
-Every vector store works in direct-only mode. **Redis/Valkey-compatible stores** are the lightest choice: they store no vector for metadata-only entries, and all cache fields are indexed as TAG fields for fast exact-match lookups. pgvector also stores no vector for metadata-only entries. Weaviate, Qdrant, Pinecone, and Chromem require a vector for every entry, so the plugin stores a fixed placeholder vector with each one; it needs no embedding provider, and lookups still match on the request hash alone.
+Every vector store works in direct-only mode. **Redis/Valkey-compatible stores** are the lightest choice: they store no vector for metadata-only entries, and the fields the cache filters on are indexed as TAG fields for fast exact-match lookups. pgvector also stores no vector for metadata-only entries. Weaviate, Qdrant, Pinecone, and Chromem require a vector for every entry, so the plugin stores a fixed placeholder vector with each one; it needs no embedding provider, and lookups still match on the request hash alone.
 
 ---
 
@@ -734,6 +734,8 @@ Either way, before saving such a change:
 
 - point `vector_store_namespace` at a fresh name, **or**
 - drop the existing class/index in your vector store.
+
+On Redis/Valkey, a running Bifrost recreates a dropped index with its current dimension on the next semantic search. Use a fresh namespace there, or drop the index only after the plugin is disabled or Bifrost is stopped on every replica.
 </Warning>
 
 ---
