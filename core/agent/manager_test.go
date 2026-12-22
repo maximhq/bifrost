@@ -1284,12 +1284,16 @@ func TestUpstreamContextDropsTransportOwnedHeaders(t *testing.T) {
 	ctx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(http.Header{
 		"A2a-Version":  {"1.0"},
 		"Accept":       {"text/event-stream"},
+		"Content-Type": {"application/json"},
 		"X-End-To-End": {"keep"},
 	}))
 	got := upstreamServiceParams(ctx, nil)
 	require.Empty(t, got.Get(a2a.SvcParamVersion), "the gateway's own client stamps the upstream protocol version")
 	require.Empty(t, got.Get("Accept"), "the selected upstream transport owns content negotiation")
+	require.Empty(t, got.Get("Content-Type"), "the selected upstream transport sets its own content type")
 	require.Equal(t, "keep", got.Get("X-End-To-End"))
+	configured := upstreamServiceParams(ctx, http.Header{"Content-Type": {"application/json"}})
+	require.Empty(t, configured.Get("Content-Type"), "a configured content type would be sent twice too")
 }
 
 func TestAcceptedCredentialForwardingOptionAndPrecedence(t *testing.T) {

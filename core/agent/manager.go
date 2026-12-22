@@ -2693,7 +2693,11 @@ func upstreamServiceParams(ctx context.Context, managed http.Header) http.Header
 	// an agent without streaming support makes the server emit SSE to a JSON
 	// decoder.
 	requestHeaders.Del("Accept")
-	return sanitizeUpstreamHeaders(requestHeaders, managed)
+	params := sanitizeUpstreamHeaders(requestHeaders, managed)
+	// The SDK transport also sets its own Content-Type, and adds rather than
+	// replaces, so a forwarded or configured copy would be sent twice.
+	params.Del("Content-Type")
+	return params
 }
 
 func provesNoDelivery(err error) bool {
