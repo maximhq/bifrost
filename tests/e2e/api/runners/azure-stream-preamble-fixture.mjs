@@ -151,6 +151,28 @@ const retryCalls = new Map();
 
 const server = http.createServer(async (req, res) => {
 	const path = new URL(req.url, "http://localhost").pathname;
+	if (req.method === "POST" && (path === "/anthropic/v1/messages/count_tokens" || path === "/base/anthropic/v1/messages/count_tokens")) {
+		let model;
+		try {
+			req.setEncoding("utf8");
+			let body = "";
+			for await (const chunk of req) body += chunk;
+			model = JSON.parse(body).model;
+		} catch {
+			res.writeHead(400).end("invalid fixture request");
+			return;
+		}
+		if (model !== "claude-sonnet-4-5") {
+			res.writeHead(400).end("unknown fixture model");
+			return;
+		}
+		// The /base path is reached through NetworkConfig.BaseURL; the root path is
+		// reached through an explicit Azure key endpoint. Different counts prove which
+		// endpoint the resolver chose.
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ input_tokens: path.startsWith("/base/") ? 13 : 29 }));
+		return;
+	}
 	const route = routes[path];
 	if (req.method !== "POST" || !route) {
 		res.writeHead(404).end();
