@@ -180,17 +180,13 @@ The explicit port keeps the fixture aligned with the Azure endpoints in the dedi
 Start an isolated gateway on port 8790 (make sure it is free) with the dedicated config:
 
 ```bash
-# Keep an existing workspace and add the local modules; create it when absent.
-if [ -f go.work ]; then
-  go work use ./core ./transports ./framework
-else
-  make setup-workspace
-fi
 azure_fixture_dir=$(mktemp -d)
 cp tests/e2e/api/provider_config/azure-count-tokens-baseurl.config.json "$azure_fixture_dir/config.json"
+# Use a temporary workspace with this checkout's modules; do not modify an existing go.work.
+GOWORK="$azure_fixture_dir/go.work" go work init ./core ./framework ./transports
 mkdir -p transports/bifrost-http/ui
 touch transports/bifrost-http/ui/.tmp
-go run ./transports/bifrost-http -app-dir "$azure_fixture_dir" -host 127.0.0.1 -port 8790
+GOWORK="$azure_fixture_dir/go.work" go run ./transports/bifrost-http -app-dir "$azure_fixture_dir" -host 127.0.0.1 -port 8790
 ```
 
 Run the cases in a third terminal:
