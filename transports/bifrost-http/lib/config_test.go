@@ -29501,6 +29501,18 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 		})
 	}
 
+	for returnURL, want := range map[string]bool{
+		"/workspace/home":         true,
+		"/":                       true,
+		"//evil.test/workspace/":  false, // scheme-relative: another host
+		"/\\evil.test/workspace/": false, // a browser reads the backslash as a slash
+		"https://app.example.com": false,
+		"workspace/home":          false,
+		"":                        false,
+	} {
+		require.Equal(t, want, IsMCPOAuthReturnPath(returnURL), "IsMCPOAuthReturnPath(%q)", returnURL)
+	}
+
 	got, err := ResolveMCPOAuthReturnURL("", nil)
 	require.NoError(t, err, "no return_url keeps the Bifrost page")
 	require.Empty(t, got)
@@ -29515,4 +29527,24 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 	listed[0] = "https://evil.test"
 	require.Equal(t, []string{"https://app.example.com"}, cfg.GetMCPOAuthReturnURLAllowlist(), "callers get a copy")
 	require.Nil(t, (*Config)(nil).GetMCPOAuthReturnURLAllowlist())
+}
+
+func TestNativeDecisionModel_Alchemy(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.Alchemy && model == "org/systemone-v1" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(true)}
+		}
+		if provider == schemas.Alchemy && model == "org/systemone-disabled" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(false)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	assert.True(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-v1", "org/systemone-v1"),
+		"Alchemy model marked supports_decisions=true in datasheet must be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-disabled", "org/systemone-disabled"),
+		"Alchemy model marked supports_decisions=false must not be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "zai-org/GLM-5.3", "zai-org/GLM-5.3"),
+		"Alchemy model without datasheet row must fall back to false (no invented prefix)")
 }
