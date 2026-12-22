@@ -1207,6 +1207,7 @@ func TestAnthropicMessagesShortCircuit_Validation(t *testing.T) {
 		{name: "valid_request", body: `{"model":"claude-sonnet-4-5","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`},
 		{name: "max_tokens_omitted_is_allowed", body: `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`},
 		{name: "max_tokens_null_is_treated_as_omitted", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "max_tokens_null_then_negative_duplicate_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 1"},
 		{name: "max_tokens_one_is_allowed", body: `{"model":"claude-sonnet-4-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`},
 		{name: "max_tokens_zero_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 1"},
 		{name: "max_tokens_negative_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 1"},
@@ -1265,6 +1266,61 @@ func TestAnthropicMessagesShortCircuit_Validation(t *testing.T) {
 			}
 			if got := gjson.GetBytes(body, "error.message").String(); got != tc.wantMessage {
 				t.Errorf("expected message %q, got %q", tc.wantMessage, got)
+			}
+		})
+	}
+}
+
+// BenchmarkAnthropicMessagesShortCircuit measures the /v1/messages validation
+// short circuit on a valid request (positive and omitted max_tokens) over a short
+// and a long conversation. A positive max_tokens must not touch the raw body.
+func BenchmarkAnthropicMessagesShortCircuit(b *testing.B) {
+	build := func(messages int, maxTokens string) string {
+		var sb strings.Builder
+		sb.WriteString(`{"model":"claude-sonnet-4-5",`)
+		sb.WriteString(maxTokens)
+		sb.WriteString(`"messages":[`)
+		for i := 0; i < messages; i++ {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			sb.WriteString(`{"role":"` + role + `","content":"` + strings.Repeat("a", 512) + `"}`)
+		}
+		sb.WriteString(`]}`)
+		return sb.String()
+	}
+	for _, tc := range []struct {
+		name      string
+		messages  int
+		maxTokens string
+	}{
+		{"positive_max_tokens_10_messages", 10, `"max_tokens":1024,`},
+		{"positive_max_tokens_1000_messages", 1000, `"max_tokens":1024,`},
+		{"omitted_max_tokens_10_messages", 10, ``},
+		{"omitted_max_tokens_1000_messages", 1000, ``},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := build(tc.messages, tc.maxTokens)
+			req := &anthropic.AnthropicMessageRequest{}
+			if err := sonic.Unmarshal([]byte(body), req); err != nil {
+				b.Fatalf("failed to parse request body: %v", err)
+			}
+			reqCtx := &fasthttp.RequestCtx{}
+			reqCtx.Request.Header.SetMethod(fasthttp.MethodPost)
+			reqCtx.Request.SetRequestURI("/anthropic/v1/messages")
+			reqCtx.Request.SetBodyString(body)
+			bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if handled, err := anthropicMessagesShortCircuit(reqCtx, bifrostCtx, req); handled || err != nil {
+					b.Fatalf("valid request was not passed through: handled=%v err=%v", handled, err)
+				}
 			}
 		})
 	}

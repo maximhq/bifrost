@@ -128,10 +128,8 @@ func anthropicRefuseThreadContinue(ctx *fasthttp.RequestCtx, bifrostCtx *schemas
 func validateAnthropicMessageRequest(req *anthropic.AnthropicMessageRequest, rawBody []byte) *schemas.BifrostError {
 	// The parsed value is checked first so a valid request never scans the raw body;
 	// the lookup only runs when max_tokens parsed as below 1 (sent as 0/negative, or absent).
-	if req.MaxTokens < 1 {
-		if maxTokens := gjson.GetBytes(rawBody, "max_tokens"); maxTokens.Exists() && maxTokens.Type != gjson.Null {
-			return newAnthropicInvalidRequestError("max_tokens: Input should be greater than or equal to 1")
-		}
+	if req.MaxTokens < 1 && rawBodySentMaxTokens(rawBody) {
+		return newAnthropicInvalidRequestError("max_tokens: Input should be greater than or equal to 1")
 	}
 	if len(req.Messages) == 0 {
 		return newAnthropicInvalidRequestError("messages: at least one message is required")
@@ -145,6 +143,29 @@ func validateAnthropicMessageRequest(req *anthropic.AnthropicMessageRequest, raw
 		}
 	}
 	return nil
+}
+
+// rawBodySentMaxTokens reports whether the request body carries a non-null
+// top-level max_tokens member. The first match is looked up without copying the
+// body; only when that match is null does it visit every top-level member, so a
+// duplicate key (for example a null followed by -5) cannot hide a non-null value.
+func rawBodySentMaxTokens(rawBody []byte) bool {
+	first := gjson.GetBytes(rawBody, "max_tokens")
+	if !first.Exists() {
+		return false
+	}
+	if first.Type != gjson.Null {
+		return true
+	}
+	sent := false
+	gjson.ParseBytes(rawBody).ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "max_tokens" && value.Type != gjson.Null {
+			sent = true
+			return false
+		}
+		return true
+	})
+	return sent
 }
 
 // newAnthropicInvalidRequestError builds the 400 invalid_request_error that
