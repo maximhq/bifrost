@@ -5009,8 +5009,17 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 						logger.Warn("virtual key %s (%s): value in config.json differs from the active value; rotating - active value moves to previous (grace %s), config.json value is now active", existingVirtualKey.ID, existingVirtualKey.Name, cooldown)
 						now := time.Now().UTC()
 						configData.Governance.VirtualKeys[i].RotatedAt = &now
-						if cooldown > 0 {
-							configData.Governance.VirtualKeys[i].PreviousValue = existingVirtualKey.Value
+						switch {
+						case cooldown <= 0:
+						case currentVal == "":
+							// The active value is an env/vault ref that no longer resolves, so there
+							// is no value to keep for the grace period.
+							logger.Warn("virtual key %s (%s): active value %q could not be resolved; rotating with no grace period, so the previous value stops working now", existingVirtualKey.ID, existingVirtualKey.Name, existingVirtualKey.Value.GetRawRef())
+						default:
+							// Keep the resolved value, not its ref: a ref can stop resolving
+							// later, and every save of a row whose previous value does not
+							// resolve is refused.
+							configData.Governance.VirtualKeys[i].PreviousValue = *schemas.NewSecretVar(currentVal)
 							expiresAt := now.Add(cooldown)
 							configData.Governance.VirtualKeys[i].PreviousValueExpiresAt = &expiresAt
 						}

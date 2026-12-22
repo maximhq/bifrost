@@ -10577,6 +10577,83 @@ func TestSQLite_VirtualKey_HashMismatch_FileSync(t *testing.T) {
 	}
 }
 
+// loadVirtualKeyFromRef writes a config.json whose one virtual key takes its value from ref, with a
+// rotation grace period, and loads it. It fails the test on a load error or a fatal log.
+func loadVirtualKeyFromRef(t *testing.T, tempDir, ref string) *Config {
+	t.Helper()
+	logger := initTestLogger()
+	// Written by hand: marshaling a SecretVar writes its resolved value, not the plain ref string.
+	configJSON := fmt.Sprintf(`{
+		"client": {"vk_rotation_cooldown": "168h"},
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
+		"governance": {"virtual_keys": [{"id": "vk-1", "name": "ref-key", "value": %q}]}
+	}`, filepath.Join(tempDir, "config.db"), ref)
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(configJSON), 0o644))
+	config, err := LoadConfig(context.Background(), tempDir)
+	require.NoError(t, err)
+	require.Empty(t, logger.Fatals())
+	require.Equal(t, ref, verifyVirtualKeyInDB(t, config.ConfigStore, "vk-1").Value.GetRawRef())
+	return config
+}
+
+// TestSQLite_VirtualKey_RotationFromUnresolvableRefHasNoGracePeriod checks that a key whose stored
+// env ref no longer resolves still loads when config.json moves it to another ref, rotating with
+// no previous value instead of keeping a ref that cannot resolve.
+func TestSQLite_VirtualKey_RotationFromUnresolvableRefHasNoGracePeriod(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+
+	t.Setenv("BIFROST_TEST_VK_OLD", "sk-bf-old-key")
+	config1 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_OLD")
+	config1.Close(ctx)
+
+	// The value moves to another ref and the old variable is gone.
+	require.NoError(t, os.Unsetenv("BIFROST_TEST_VK_OLD"))
+	t.Setenv("BIFROST_TEST_VK_NEW", "sk-bf-new-key")
+	config2 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_NEW")
+	defer config2.Close(ctx)
+
+	stored := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	assert.Equal(t, "env.BIFROST_TEST_VK_NEW", stored.Value.GetRawRef())
+	assert.Equal(t, "sk-bf-new-key", stored.Value.GetValue())
+	assert.False(t, stored.PreviousValue.IsSet(), "no previous value is kept when the old one cannot be resolved")
+	assert.Nil(t, stored.PreviousValueExpiresAt)
+}
+
+// TestSQLite_VirtualKey_RotationKeepsThePreviousValueNotItsRef checks that a rotation from
+// config.json keeps the retired key itself for the grace period, so it still authenticates and the
+// row can still be saved after the variable that held it is removed.
+func TestSQLite_VirtualKey_RotationKeepsThePreviousValueNotItsRef(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+
+	t.Setenv("BIFROST_TEST_VK_OLD", "sk-bf-old-key")
+	config1 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_OLD")
+	config1.Close(ctx)
+
+	t.Setenv("BIFROST_TEST_VK_NEW", "sk-bf-new-key")
+	config2 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_NEW")
+	defer config2.Close(ctx)
+
+	stored := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	assert.Equal(t, "sk-bf-new-key", stored.Value.GetValue())
+	assert.Equal(t, "sk-bf-old-key", stored.PreviousValue.GetValue())
+	assert.False(t, stored.PreviousValue.IsFromSecret(), "the previous value is the key, not a ref")
+	require.NotNil(t, stored.PreviousValueExpiresAt)
+	assert.True(t, stored.HasActivePreviousValue(time.Now()))
+
+	// With the old variable gone, the retired key still authenticates and the row still saves.
+	require.NoError(t, os.Unsetenv("BIFROST_TEST_VK_OLD"))
+	byOld, err := config2.ConfigStore.GetVirtualKeyByValue(ctx, "sk-bf-old-key")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-1", byOld.ID)
+	reread := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	reread.Description = "edited after the variable was removed"
+	require.NoError(t, config2.ConfigStore.UpdateVirtualKey(ctx, reread))
+}
+
 // TestSQLite_VirtualKey_DBOnlyVK_Preserved tests that VK added via DB is preserved on reload
 func TestSQLite_VirtualKey_DBOnlyVK_Preserved(t *testing.T) {
 	initTestLogger()
