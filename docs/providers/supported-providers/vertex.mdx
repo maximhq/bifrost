@@ -452,7 +452,7 @@ func (a *MyAccount) GetKeysForProvider(ctx *context.Context, provider schemas.Mo
 | `project_number`      | No       | GCP project number (required for fine-tuned models)                                                |
 | `force_single_region` | No       | When `true`, always call `region` and skip multi-region promotion of multi-region-only models     |
 | `use_session_routing`     | No       | When `true`, send `prompt_cache_key` to Gemini models as `session_id` (see [Session routing](#session-routing)) |
-| `use_native_structured_output` | No | When `true`, send Claude response formats as native structured outputs (see [Structured outputs on Claude](#structured-outputs-on-claude)) |
+| `use_native_structured_output` | No | When `true`, send Claude response formats as native structured outputs and keep `strict` on tools (see [Structured outputs on Claude](#structured-outputs-on-claude)) |
 
 **Key-level fields:**
 
@@ -1043,9 +1043,9 @@ Refer to [Anthropic documentation](/providers/supported-providers/anthropic) for
 
 ### Structured outputs on Claude
 
-By default Bifrost sends a `json_schema` response format (`response_format` on Chat Completions, `text.format` on Responses) on Claude models as a synthetic tool, `bf_so_<name>`, and returns the tool input as the message text. Models that reject forced tool use, such as Sonnet 5.5 and Opus 5.5, can skip the tool and answer in prose.
+By default Bifrost sends a `json_schema` response format (`response_format` on Chat Completions, `text.format` on Responses) on Claude models as a synthetic tool, `bf_so_<name>`, and returns the tool input as the message text. Models that reject forced tool use, such as Sonnet 5.5 and Opus 5.5, can skip the tool and answer in prose. `strict` on a tool is removed, so tool inputs are not constrained to the tool's schema.
 
-Set `use_native_structured_output: true` on the key to send the schema as `output_config.format` instead, which constrains the output to the schema. It applies to Claude 4.5 and later by default; a model's `supports_native_structured_output` capability in the datasheet takes precedence. Earlier models, requests that end with an assistant prefill, and requests that enable citations on a document in a message keep the synthetic tool. If Claude rejects a schema it cannot compile natively, such as one with too many optional properties, Bifrost re-sends the request once with the synthetic tool.
+Set `use_native_structured_output: true` on the key to send the schema as `output_config.format` instead, which constrains the output to the schema, and to keep `strict` on tools (strict tool use). It applies to Claude 4.5 and later by default; a model's `supports_native_structured_output` capability in the datasheet takes precedence. Earlier models, requests that end with an assistant prefill, and requests that enable citations on a document in a message keep the synthetic tool. If Claude rejects a schema it cannot compile natively, such as one with too many optional properties, Bifrost re-sends the request once with the synthetic tool.
 
 Enable it only after the GCP organization policy `constraints/vertexai.allowedPartnerModelFeatures` allows `publishers/anthropic:structured_outputs`. The feature is denied by default for projects in an organization, and Vertex rejects those requests with `400 FAILED_PRECONDITION`. See [Claude structured outputs on Vertex AI](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/structured-outputs).
 

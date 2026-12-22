@@ -2784,6 +2784,9 @@ func TestVertexSessionRoutingSendsPromptCacheKey(t *testing.T) {
 // TestVertexNativeStructuredOutputKey pins use_native_structured_output on the wire: a Claude 4.5+
 // response format goes out as output_config.format on every Claude route when the key opts in, and as
 // the forced bf_so_* tool otherwise. Older Claude models and count tokens keep the tool either way.
+// A tool's strict flag follows the same opt-in, since Vertex serves strict tool use under the same
+// structured_outputs partner feature; it reaches Claude 4.5+ on an opted-in key, including on a raw
+// /anthropic passthrough body and on a request that falls back to the synthetic tool.
 func TestVertexNativeStructuredOutputKey(t *testing.T) {
 	const message = `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"{\"n\":3}"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 	const stream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
@@ -2866,13 +2869,26 @@ func TestVertexNativeStructuredOutputKey(t *testing.T) {
 		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	}
 	var responseFormat interface{} = json.RawMessage(`{"type":"json_schema","json_schema":{"name":"r","strict":true,"schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}`)
+	lookupParams := &schemas.ToolFunctionParameters{
+		Type:       "object",
+		Properties: schemas.OrderedMapFromMap(map[string]any{"mode": map[string]any{"type": "string", "enum": []any{"alpha", "beta"}}}),
+		Required:   []string{"mode"},
+	}
 	chat := func(model string) *schemas.BifrostChatRequest {
 		return &schemas.BifrostChatRequest{
 			Provider: schemas.Vertex,
 			Model:    model,
 			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
-			Params:   &schemas.ChatParameters{ResponseFormat: &responseFormat},
+			Params: &schemas.ChatParameters{
+				ResponseFormat: &responseFormat,
+				Tools:          []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "lookup", Parameters: lookupParams, Strict: new(true)}}},
+			},
 		}
+	}
+	chatWithPrefill := func(model string) *schemas.BifrostChatRequest {
+		req := chat(model)
+		req.Input = append(req.Input, schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("{")}})
+		return req
 	}
 	responses := func(model string) *schemas.BifrostResponsesRequest {
 		return &schemas.BifrostResponsesRequest{
@@ -2887,12 +2903,16 @@ func TestVertexNativeStructuredOutputKey(t *testing.T) {
 					Properties: schemas.OrderedMapFromMap(map[string]any{"n": map[string]any{"type": "integer"}}),
 					Required:   []string{"n"},
 				},
+			}}, Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  new("lookup"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: lookupParams, Strict: new(true)},
 			}}},
 		}
 	}
 
 	var anthropicIngress anthropic.AnthropicMessageRequest
-	if err := json.Unmarshal([]byte(`{"model":"vertex/claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}}`), &anthropicIngress); err != nil {
+	if err := json.Unmarshal([]byte(`{"model":"vertex/claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","strict":true,"input_schema":{"type":"object","properties":{"mode":{"type":"string","enum":["alpha","beta"]}},"required":["mode"],"additionalProperties":false}}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}}}`), &anthropicIngress); err != nil {
 		t.Fatalf("anthropic body: %v", err)
 	}
 	fromAnthropic := func() *schemas.BifrostResponsesRequest {
@@ -2900,47 +2920,70 @@ func TestVertexNativeStructuredOutputKey(t *testing.T) {
 		req.Provider, req.Model = schemas.Vertex, "claude-sonnet-5-5"
 		return req
 	}
+	// A /anthropic body with a strict tool and no output_config.format is sent as the client's raw bytes.
+	rawAnthropic := func(model string) (*schemas.BifrostContext, *schemas.BifrostResponsesRequest) {
+		ctx := newCtx()
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		body := `{"model":"` + model + `","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","strict":true,"input_schema":{"type":"object","properties":{"mode":{"type":"string","enum":["alpha","beta"]}},"required":["mode"],"additionalProperties":false}}]}`
+		return ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: model, RawRequestBody: []byte(body)}
+	}
 
 	for _, tc := range []struct {
 		name       string
 		call       func() *schemas.BifrostError
 		wantPath   string
 		wantNative bool
+		wantStrict bool
+		noFormat   bool
 	}{
 		{"/v1/chat/completions", func() *schemas.BifrostError {
 			_, e := provider.ChatCompletion(newCtx(), on, chat("claude-sonnet-5-5"))
 			return e
-		}, ":rawPredict", true},
+		}, ":rawPredict", true, true, false},
 		{"/v1/chat/completions stream", func() *schemas.BifrostError {
 			return drain(provider.ChatCompletionStream(newCtx(), noHooks, nil, on, chat("claude-sonnet-5-5")))
-		}, ":streamRawPredict", true},
+		}, ":streamRawPredict", true, true, false},
 		{"/v1/responses", func() *schemas.BifrostError {
 			_, e := provider.Responses(newCtx(), on, responses("claude-sonnet-5-5"))
 			return e
-		}, ":rawPredict", true},
+		}, ":rawPredict", true, true, false},
 		{"/v1/responses stream", func() *schemas.BifrostError {
 			return drain(provider.ResponsesStream(newCtx(), noHooks, nil, on, responses("claude-sonnet-5-5")))
-		}, ":streamRawPredict", true},
+		}, ":streamRawPredict", true, true, false},
 		{"/anthropic/v1/messages output_config.format", func() *schemas.BifrostError {
 			_, e := provider.Responses(newCtx(), on, fromAnthropic())
 			return e
-		}, ":rawPredict", true},
+		}, ":rawPredict", true, true, false},
 		{"key without the flag keeps the tool", func() *schemas.BifrostError {
 			_, e := provider.ChatCompletion(newCtx(), off, chat("claude-sonnet-4-5"))
 			return e
-		}, ":rawPredict", false},
+		}, ":rawPredict", false, false, false},
 		{"key without the flag keeps the tool on responses", func() *schemas.BifrostError {
 			_, e := provider.Responses(newCtx(), off, responses("claude-sonnet-4-5"))
 			return e
-		}, ":rawPredict", false},
+		}, ":rawPredict", false, false, false},
 		{"Claude before 4.5 keeps the tool", func() *schemas.BifrostError {
 			_, e := provider.ChatCompletion(newCtx(), on, chat("claude-opus-4-1"))
 			return e
-		}, ":rawPredict", false},
+		}, ":rawPredict", false, false, false},
+		{"opted-in key keeps strict when an assistant prefill forces the tool", func() *schemas.BifrostError {
+			_, e := provider.ChatCompletion(newCtx(), on, chatWithPrefill("claude-sonnet-5-5"))
+			return e
+		}, ":rawPredict", false, true, false},
+		{"/anthropic/v1/messages raw strict tool", func() *schemas.BifrostError {
+			ctx, req := rawAnthropic("claude-haiku-5-5")
+			_, e := provider.Responses(ctx, on, req)
+			return e
+		}, ":rawPredict", false, true, true},
+		{"/anthropic/v1/messages raw strict tool without the flag", func() *schemas.BifrostError {
+			ctx, req := rawAnthropic("claude-haiku-5-5")
+			_, e := provider.Responses(ctx, off, req)
+			return e
+		}, ":rawPredict", false, false, true},
 		{"count tokens keeps the tool", func() *schemas.BifrostError {
 			_, e := provider.CountTokens(newCtx(), on, responses("claude-sonnet-5-5"))
 			return e
-		}, "/count-tokens:rawPredict", false},
+		}, "/count-tokens:rawPredict", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()
@@ -2956,8 +2999,17 @@ func TestVertexNativeStructuredOutputKey(t *testing.T) {
 				t.Fatalf("upstream requests = %+v, want one to *%s", got, tc.wantPath)
 			}
 			body := got[0].body
+			if strict := gjson.Get(body, `tools.#(name=="lookup").strict`); strict.Exists() != tc.wantStrict {
+				t.Fatalf("lookup tool strict sent = %v, want %v; body %s", strict.Exists(), tc.wantStrict, body)
+			}
 			format := gjson.Get(body, "output_config.format")
 			soTool := gjson.Get(body, `tools.#(name=="bf_so_r")`)
+			if tc.noFormat {
+				if format.Exists() || soTool.Exists() {
+					t.Fatalf("request without a response format grew one; body %s", body)
+				}
+				return
+			}
 			if tc.wantNative {
 				if format.Get("type").String() != "json_schema" || !format.Get("schema.properties.n").Exists() {
 					t.Fatalf("output_config.format = %s, want the json_schema; body %s", format.Raw, body)

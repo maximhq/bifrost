@@ -150,7 +150,7 @@ VertexKeyConfig:
     use_native_structured_output:
       type: boolean
       default: false
-      description: Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.
+      description: Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool, and keep strict on tools. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.
     aws_workload_identity:
       type: object
       description: >-

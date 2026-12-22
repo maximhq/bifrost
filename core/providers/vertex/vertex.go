@@ -850,7 +850,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 
 		// Strip unsupported body fields for Vertex — covers both structured and raw passthrough paths.
 		var stripErr error
-		jsonBody, stripErr = anthropic.StripUnsupportedFieldsFromRawBody(jsonBody, schemas.Vertex, capModel)
+		jsonBody, stripErr = anthropic.StripUnsupportedFieldsFromRawBody(jsonBody, schemas.Vertex, capModel, key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput)
 		if stripErr != nil {
 			if mt != nil {
 				mt.EndSpan(mh, schemas.SpanStatusError, stripErr.Error())
@@ -1116,7 +1116,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 
 			// Strip unsupported body fields for Vertex — covers both structured and raw passthrough paths.
 			var stripErr error
-			jsonData, stripErr = anthropic.StripUnsupportedFieldsFromRawBody(jsonData, schemas.Vertex, capModel)
+			jsonData, stripErr = anthropic.StripUnsupportedFieldsFromRawBody(jsonData, schemas.Vertex, capModel, key.VertexKeyConfig != nil && key.VertexKeyConfig.UseNativeStructuredOutput)
 			if stripErr != nil {
 				if mt != nil {
 					mt.EndSpan(mh, schemas.SpanStatusError, stripErr.Error())

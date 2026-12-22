@@ -596,7 +596,7 @@ func TestSupportsPerMessageOutputConfig_DatasheetTrueEnablesMantleModel(t *testi
 	assert.False(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Bedrock, model)))
 
 	t.Run("raw strip keeps the field", func(t *testing.T) {
-		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.BedrockMantle, model)
+		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.BedrockMantle, model, false)
 		require.NoError(t, err)
 		assert.Equal(t, "medium", providerUtils.GetJSONField(out, "messages.1.output_config.effort").String(), "body=%s", out)
 	})
@@ -631,7 +631,7 @@ func TestSupportsPerMessageOutputConfig_DatasheetFalseDisablesAnthropic(t *testi
 	setProviderOverride(t, schemas.Anthropic, "claude-opus-5-5", schemas.ModelCapabilities{SupportsMidConvOutputConfig: &no})
 
 	assert.False(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Anthropic, "claude-opus-5-5")))
-	out, err := StripUnsupportedFieldsFromRawBody([]byte(perMessageEffortRawBody), schemas.Anthropic, "claude-opus-5-5")
+	out, err := StripUnsupportedFieldsFromRawBody([]byte(perMessageEffortRawBody), schemas.Anthropic, "claude-opus-5-5", false)
 	require.NoError(t, err)
 	assert.False(t, providerUtils.JSONFieldExists(out, "messages.1.output_config"), "body=%s", out)
 	assert.Equal(t, "medium", providerUtils.GetJSONField(out, "output_config.effort").String(), "top-level effort must survive")

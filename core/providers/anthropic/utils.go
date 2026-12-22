@@ -350,8 +350,10 @@ func hoistedPerMessageEffort(effort, thinkingType string, caps schemas.ModelCaps
 // separately by ValidateToolsForProvider; this helper handles request-level
 // fields (strip silently, since they're additive enhancements).
 //
+// nativeStructuredOutput is the key's structured-outputs opt-in (Vertex); see keepsStrictTools.
+//
 // Mutates req in place. Safe to call multiple times.
-func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider schemas.ModelProvider, model string) {
+func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider schemas.ModelProvider, model string, nativeStructuredOutput bool) {
 	if req == nil {
 		return
 	}
@@ -636,7 +638,7 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		if tool.EagerInputStreaming != nil && !caps.SupportsEagerInputStreaming(features.EagerInputStreaming) {
 			tool.EagerInputStreaming = nil
 		}
-		if tool.Strict != nil && !features.StructuredOutputs {
+		if tool.Strict != nil && !keepsStrictTools(features, caps, nativeStructuredOutput) {
 			tool.Strict = nil
 		}
 	}
@@ -671,12 +673,12 @@ func setRawServiceTier(jsonBody []byte, tier *schemas.BifrostServiceTier) ([]byt
 //     scopes (all stripped when !features.PromptCachingScope).
 //   - per-tool: defer_loading, allowed_callers (AdvancedToolUse bundle),
 //     input_examples (narrow InputExamples flag), eager_input_streaming
-//     (EagerInputStreaming), strict (StructuredOutputs).
+//     (EagerInputStreaming), strict (keepsStrictTools).
 //
 // Unknown providers: safe default — no stripping (parity with the typed helper).
 // Unknown edit types in context_management: left in place for the provider
 // to reject (parity with the typed helper).
-func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelProvider, model string) ([]byte, error) {
+func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelProvider, model string, nativeStructuredOutput bool) ([]byte, error) {
 	if len(jsonBody) == 0 {
 		return jsonBody, nil
 	}
@@ -1233,7 +1235,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 					return nil, fmt.Errorf("strip raw %s.eager_input_streaming: %w", base, err)
 				}
 			}
-			if !features.StructuredOutputs && providerUtils.JSONFieldExists(jsonBody, base+".strict") {
+			if !keepsStrictTools(features, caps, nativeStructuredOutput) && providerUtils.JSONFieldExists(jsonBody, base+".strict") {
 				jsonBody, err = providerUtils.DeleteJSONField(jsonBody, base+".strict")
 				if err != nil {
 					return nil, fmt.Errorf("strip raw %s.strict: %w", base, err)
@@ -1878,7 +1880,7 @@ func ThinkingDropBlockRetryNoop(ctx *schemas.BifrostContext, rawBody []byte, pro
 	if useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !useRaw || len(rawBody) == 0 {
 		return false
 	}
-	sent, err := StripUnsupportedFieldsFromRawBody(rawBody, provider, schemas.ResolveCanonicalModel(ctx, model))
+	sent, err := StripUnsupportedFieldsFromRawBody(rawBody, provider, schemas.ResolveCanonicalModel(ctx, model), false)
 	if err != nil {
 		return false
 	}
@@ -2007,6 +2009,15 @@ func DefaultSupportsNativeStructuredOutput(model string) bool {
 	m := strings.ToLower(model)
 	return strings.Contains(m, "4-5") || strings.Contains(m, "4.5") || strings.Contains(m, "4-6") || strings.Contains(m, "4.6") ||
 		IsOpus47Plus(m) || IsSonnet5Plus(m) || IsHaiku5Plus(m) || IsFableFamily(m)
+}
+
+// keepsStrictTools reports whether a tool's strict flag reaches the provider: always on hosts that
+// serve structured outputs, and on a key that opts in to them (Vertex) for the models that take them.
+// Vertex serves strict tool use under the same structured_outputs partner feature as
+// output_config.format, which an organization policy denies by default, hence the opt-in.
+func keepsStrictTools(features ProviderFeatureSupport, caps schemas.ModelCaps, nativeStructuredOutput bool) bool {
+	return features.StructuredOutputs ||
+		(nativeStructuredOutput && caps.SupportsNativeStructuredOutput(DefaultSupportsNativeStructuredOutput(caps.Model())))
 }
 
 // useNativeStructuredOutput reports whether an opted-in request can carry its schema as
