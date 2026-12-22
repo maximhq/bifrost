@@ -6,6 +6,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -186,7 +187,8 @@ func assertBedrockReasoningItemSnapshot(t *testing.T, item *schemas.ResponsesMes
 
 	require.NotNil(t, item.ResponsesReasoning.EncryptedContent,
 		"summary text must not reach replay unsigned")
-	assert.Equal(t, wantSignature, *item.ResponsesReasoning.EncryptedContent)
+	assert.Equal(t, claudeSignatureLabel(wantSignature), *item.ResponsesReasoning.EncryptedContent,
+		"Claude's signature rides in encrypted_content labelled as a signature")
 }
 
 // TestBedrockReasoningItemSummaryNextTextPath covers the close path taken when a text
@@ -439,5 +441,10 @@ func TestBedrockReasoningItemTextlessBlockKeepsEmptySummary(t *testing.T) {
 	assert.Empty(t, items[0].ResponsesReasoning.Summary,
 		"a text-less block keeps the signature-only replay shape")
 	require.NotNil(t, items[0].ResponsesReasoning.EncryptedContent)
-	assert.Equal(t, "sig-only", *items[0].ResponsesReasoning.EncryptedContent)
+	assert.Equal(t, claudeSignatureLabel("sig-only"), *items[0].ResponsesReasoning.EncryptedContent)
+}
+
+// claudeSignatureLabel is how a Claude signature rides in encrypted_content.
+func claudeSignatureLabel(signature string) string {
+	return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
 }

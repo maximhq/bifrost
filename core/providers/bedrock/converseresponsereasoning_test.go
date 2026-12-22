@@ -166,7 +166,7 @@ func TestConverseResponseMixedReasoningRoundTrip(t *testing.T) {
 				{Text: schemas.Ptr("answer")},
 			}
 			upstream := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{Role: BedrockMessageRoleAssistant, Content: content}}}
-			bifrost, err := upstream.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+			bifrost, err := upstream.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), "")
 			require.NoError(t, err)
 			bifrost.Model = unsignedReasoningClaude
 			rendered, err := ToBedrockConverseResponse(bifrost)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -46,8 +47,8 @@ func TestToBifrostChatResponse_PreservesRedactedThinking(t *testing.T) {
 	if details[0].Type != schemas.BifrostReasoningDetailsTypeEncrypted {
 		t.Errorf("details[0].Type = %q, want %q", details[0].Type, schemas.BifrostReasoningDetailsTypeEncrypted)
 	}
-	if details[0].Data == nil || *details[0].Data != "ENCRYPTED_PAYLOAD" {
-		t.Errorf("details[0].Data = %v, want ENCRYPTED_PAYLOAD", details[0].Data)
+	if want := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, "ENCRYPTED_PAYLOAD"); details[0].Data == nil || *details[0].Data != want {
+		t.Errorf("details[0].Data = %v, want %s", details[0].Data, want)
 	}
 	if details[0].Index != 0 || details[1].Index != 1 {
 		t.Errorf("detail indices = %d, %d, want 0, 1", details[0].Index, details[1].Index)
@@ -219,8 +220,8 @@ func TestToBifrostChatCompletionStream_RedactedThinkingStart(t *testing.T) {
 	if delta.ReasoningDetails[0].Type != schemas.BifrostReasoningDetailsTypeEncrypted {
 		t.Errorf("detail type = %q, want %q", delta.ReasoningDetails[0].Type, schemas.BifrostReasoningDetailsTypeEncrypted)
 	}
-	if delta.ReasoningDetails[0].Data == nil || *delta.ReasoningDetails[0].Data != "ENCRYPTED_PAYLOAD" {
-		t.Errorf("detail data = %v, want ENCRYPTED_PAYLOAD", delta.ReasoningDetails[0].Data)
+	if want := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, "ENCRYPTED_PAYLOAD"); delta.ReasoningDetails[0].Data == nil || *delta.ReasoningDetails[0].Data != want {
+		t.Errorf("detail data = %v, want %s", delta.ReasoningDetails[0].Data, want)
 	}
 
 	// A redacted block without data (or with empty data) and a plain text
@@ -295,5 +296,62 @@ func TestToBifrostChatCompletionStream_MixedReasoningBlocksKeepDistinctIndices(t
 	}).ToBifrostChatCompletionStream(ctx, "", state)
 	if got := detailIndexes(resp); len(got) != 1 || got[0] != 2 {
 		t.Errorf("redacted block 2: detail indices = %v, want [2]", got)
+	}
+}
+
+// A labelled Claude token in a reasoning.encrypted detail goes back as the block it came
+// from, with Claude's own value: redacted thinking as redacted_thinking data, a signature
+// (a Bedrock stream's, bridged from Responses) on a thinking block. An unlabelled detail,
+// from a history older than labels, goes out byte for byte as before.
+func TestToAnthropicChatRequest_ReadsLabelledClaudeTokens(t *testing.T) {
+	data := "EtADCnwIFBgCKkDredactedThinkingPayload+/="
+	signature := "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMsignature"
+	for name, tc := range map[string]struct {
+		detail string
+		want   AnthropicContentBlock
+	}{
+		"labelled redacted data": {
+			providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data),
+			AnthropicContentBlock{Type: AnthropicContentBlockTypeRedactedThinking, Data: new(data)},
+		},
+		"labelled signature": {
+			providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature),
+			AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: new(""), Signature: new(signature)},
+		},
+		"unlabelled data": {
+			data,
+			AnthropicContentBlock{Type: AnthropicContentBlockTypeRedactedThinking, Data: new(data)},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			detail := tc.detail
+			result, err := ToAnthropicChatRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-6",
+				Input: []schemas.ChatMessage{
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+					{
+						Role:    schemas.ChatMessageRoleAssistant,
+						Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hi")},
+						ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+							{Index: 0, Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: &detail},
+						}},
+					},
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("again")}},
+				},
+				Params: &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(2048), Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high")}},
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			got, _ := json.Marshal(result.Messages[1].Content.ContentBlocks[0])
+			want, _ := json.Marshal(tc.want)
+			if string(got) != string(want) {
+				raw, _ := json.Marshal(result.Messages[1])
+				t.Fatalf("assistant turn = %s, want first block %s", raw, want)
+			}
+		})
 	}
 }

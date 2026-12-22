@@ -1333,7 +1333,8 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 
 	// Convert using the new response converter
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
-	bifrostResponse, err := bedrockResponse.ToBifrostChatResponse(ctx, request.Model)
+	// Labelling reads the model an alias resolves to: the alias name itself matches no family.
+	bifrostResponse, err := bedrockResponse.ToBifrostChatResponse(ctx, schemas.ResolveCanonicalModel(ctx, request.Model))
 	if err != nil {
 		if convTracer != nil {
 			convTracer.EndSpan(convHandle, schemas.SpanStatusError, err.Error())
@@ -1343,6 +1344,9 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 	if convTracer != nil {
 		convTracer.EndSpan(convHandle, schemas.SpanStatusOk, "")
 	}
+
+	// The converter wrote the resolved model; the reply names the model the request did, as Responses does.
+	bifrostResponse.Model = request.Model
 
 	// Override finish reason for structured output (Converse API only)
 	if _, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok {
@@ -1587,6 +1591,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		}
 
 		streamState := NewBedrockStreamStateWithContext(ctx)
+		streamState.model = schemas.ResolveCanonicalModel(ctx, request.Model) // the model an alias resolves to, for labelling
 		var isAccumulatingStructuredOutput, sawCallerToolUse, usedStructuredOutputTool bool
 		var structuredOutputBuilder strings.Builder
 		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
@@ -1939,7 +1944,8 @@ func (provider *BedrockProvider) Responses(ctx *schemas.BifrostContext, key sche
 
 	// Convert using the new response converter
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
-	bifrostResponse, err := bedrockResponse.ToBifrostResponsesResponse(ctx)
+	// Labelling reads the model an alias resolves to: the alias name itself matches no family.
+	bifrostResponse, err := bedrockResponse.ToBifrostResponsesResponse(ctx, schemas.ResolveCanonicalModel(ctx, request.Model))
 	if err != nil {
 		if convTracer != nil {
 			convTracer.EndSpan(convHandle, schemas.SpanStatusError, err.Error())

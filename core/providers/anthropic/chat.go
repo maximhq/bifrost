@@ -1125,12 +1125,27 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				for _, reasoningDetail := range msg.ChatAssistantMessage.ReasoningDetails {
 					// reasoning.encrypted details carrying data hold an anthropic
 					// redacted_thinking payload; replay the block as-is so the API
-					// can decrypt it. Encrypted details without data (e.g. gemini
+					// can decrypt it. A labelled Claude signature (a Bedrock stream's,
+					// bridged from Responses) goes back on a thinking block, which is
+					// where Claude reads it. Encrypted details without data (e.g. gemini
 					// thought signatures) keep the thinking-block mapping below.
 					if reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && reasoningDetail.Data != nil && *reasoningDetail.Data != "" {
+						kind, payload, labelled := providerUtils.ClaudeReasoningToken(*reasoningDetail.Data)
+						if labelled && kind == providerUtils.ReasoningTokenKindSignature {
+							content = append(content, AnthropicContentBlock{
+								Type:      AnthropicContentBlockTypeThinking,
+								Signature: new(payload),
+								Thinking:  new(""),
+							})
+							continue
+						}
+						data := reasoningDetail.Data
+						if labelled {
+							data = new(payload)
+						}
 						content = append(content, AnthropicContentBlock{
 							Type: AnthropicContentBlockTypeRedactedThinking,
-							Data: reasoningDetail.Data,
+							Data: data,
 						})
 						continue
 					}
@@ -1405,7 +1420,7 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 					reasoningDetails = append(reasoningDetails, schemas.ChatReasoningDetails{
 						Index: len(reasoningDetails),
 						Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-						Data:  c.Data,
+						Data:  new(providerUtils.LabelClaudeRedactedData(*c.Data)),
 					})
 				}
 			}
@@ -1925,7 +1940,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.Bi
 										{
 											Index: state.reasoningDetailIndex(*chunk.Index),
 											Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-											Data:  chunk.ContentBlock.Data,
+											Data:  new(providerUtils.LabelClaudeRedactedData(*chunk.ContentBlock.Data)),
 										},
 									},
 								},
