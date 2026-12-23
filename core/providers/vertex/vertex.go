@@ -1278,6 +1278,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			nil,
 			provider.logger,
 			postHookSpanFinalizer,
+			provider.networkConfig.StreamReadBufferSize(),
 		)
 	} else {
 		var authHeader map[string]string
@@ -1864,6 +1865,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			nil,
 			provider.logger,
 			postHookSpanFinalizer,
+			provider.networkConfig.StreamReadBufferSize(),
 		)
 	} else if publisher := responsesPublisher(ctx, request.Model); publisher != "" {
 		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, publisher, request)
@@ -2493,6 +2495,7 @@ func (provider *VertexProvider) SpeechStream(ctx *schemas.BifrostContext, postHo
 		postHookRunner,
 		provider.logger,
 		postHookSpanFinalizer,
+		provider.networkConfig.StreamReadBufferSize(),
 	)
 }
 
