@@ -8,6 +8,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -314,6 +315,44 @@ func TestConsentOAuth2AuthorizeRequest_AtomicPendingTransition(t *testing.T) {
 	got, err = s.GetOAuth2AuthorizeRequestByID(ctx, "req-1")
 	require.NoError(t, err)
 	assert.Equal(t, "code-hash-1", *got.CodeHash)
+}
+
+// TestConsentOAuth2AuthorizeRequestForVirtualKey_OnlyWhileTheKeyHasTheValue pins that a
+// virtual-key consent is written only while the key row still has the presented value: after a
+// rotation the old value's hash no longer matches, the write returns ErrVirtualKeyValueChanged and
+// the request stays pending; with the current value it is recorded, once.
+func TestConsentOAuth2AuthorizeRequestForVirtualKey_OnlyWhileTheKeyHasTheValue(t *testing.T) {
+	s := setupOAuth2TestStore(t)
+	ctx := context.Background()
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-before"), IsActive: &active}
+	require.NoError(t, s.CreateVirtualKey(ctx, vk))
+	seedAuthorizeRequest(t, s, "req-old", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+	seedAuthorizeRequest(t, s, "req-new", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+
+	vk.Value = *schemas.NewSecretVar("sk-bf-after")
+	require.NoError(t, s.UpdateVirtualKey(ctx, vk))
+
+	consent := func(id string) *tables.TableOAuth2AuthorizeRequest {
+		return &tables.TableOAuth2AuthorizeRequest{ID: id, CodeHash: strPtr("code-" + id), BfMode: "vk", BfSub: "vk-1", UpdatedAt: time.Now()}
+	}
+	err := s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-old"), encrypt.HashSHA256("sk-bf-before"))
+	assert.ErrorIs(t, err, ErrVirtualKeyValueChanged)
+	got, err := s.GetOAuth2AuthorizeRequestByID(ctx, "req-old")
+	require.NoError(t, err)
+	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusPending, got.Status, "a consent given with the old value leaves the request pending")
+	assert.Nil(t, got.CodeHash)
+
+	require.NoError(t, s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-new"), encrypt.HashSHA256("sk-bf-after")))
+	got, err = s.GetOAuth2AuthorizeRequestByID(ctx, "req-new")
+	require.NoError(t, err)
+	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusConsented, got.Status)
+	assert.Equal(t, "vk-1", got.BfSub)
+
+	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-new"), encrypt.HashSHA256("sk-bf-after"))
+	assert.ErrorIs(t, err, ErrNotFound, "a second consent of the same request matches nothing")
+	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-old"), encrypt.HashSHA256("sk-bf-after"))
+	require.NoError(t, err, "the request left pending can still be consented with the current value")
 }
 
 // TestDenyOAuth2AuthorizeRequest_OnlyFromPending pins that refusing a sign-in on the consent page
