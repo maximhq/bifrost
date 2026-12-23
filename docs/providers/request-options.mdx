@@ -191,7 +191,7 @@ A direct key is **not** authentication. If [`enforce_auth_on_inference`](../depl
 </Note>
 
 <Warning>
-A direct key only replaces the provider credential — it bypasses the **key pool**: no weighted selection, no rotation or fallback across alternate keys, and no per-key model restrictions. It also takes precedence over every key pin: a matched routing rule's target `key_id` and the caller's `x-bf-api-key-id` / `x-bf-api-key` are not used for the attempt that uses the caller's key. **Governance still applies:** with a virtual key alongside it, that key's budgets, rate limits, allow-lists, and routing are enforced and the spend counts against its budget. Enable `allow_direct_keys` only when callers should manage their own provider credentials.
+A direct key only replaces the provider credential — it bypasses the **key pool**: no weighted selection, no rotation or fallback across alternate keys, and no per-key model restrictions. It also takes precedence over every key pin: a matched routing rule's target `key_id` and the caller's `x-bf-api-key-id` / `x-bf-api-key` are not used for the attempt that uses the caller's key. **Governance still applies:** with a virtual key alongside it, that key's budgets, rate limits, allow-lists, and routing are enforced and the spend counts against its budget. An allow-list of `["*"]` then permits any model of the provider, whatever the configured keys cover. Block lists match the model name exactly as sent; add a [`regex:` entry](/features/governance/virtual-keys) to cover other spellings of a name. Enable `allow_direct_keys` only when callers should manage their own provider credentials.
 </Warning>
 
 <Note>
@@ -199,7 +199,7 @@ A direct key is used on the first provider of the request's chain, its retries i
 </Note>
 
 <Note>
-A direct key belongs to one provider, so listing models with one never fans out to every provider. The drop-in model routes list only their own provider (`/openai/v1/models` lists OpenAI, `/anthropic/v1/models` Anthropic, `/genai/v1beta/models` Gemini), and answer `400` when that provider is not configured; `x-bf-model-provider` names another one. `GET /v1/models` must name the provider with `?provider=`, and a listing across all providers (`/v1/models` without one, or `x-bf-model-provider: all`) is refused with `400`.
+A direct key belongs to one provider, so listing models with one never fans out to every provider. The drop-in model routes list only their own provider (`/openai/v1/models` lists OpenAI, `/anthropic/v1/models` Anthropic, `/genai/v1beta/models` Gemini), and answer `400` when that provider is not configured; `x-bf-model-provider` names another one. `GET /v1/models` must name the provider with `?provider=`, and a listing across all providers (`/v1/models` without one, or `x-bf-model-provider: all`) is refused with `400`. The listing carries the models the provider returns for the caller's key, narrowed to what the virtual key allows.
 </Note>
 
 <Tabs>
@@ -222,7 +222,7 @@ ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{
     ID:     "caller-provided",
     Name:   "caller-provided",
     Value:  schemas.EnvVar{Val: "sk-your-real-openai-key"},
-    Models: []string{},
+    Models: []string{"*"},
     Weight: 1.0,
 })
 

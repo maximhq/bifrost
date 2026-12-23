@@ -86,10 +86,10 @@ func CanProviderKeyValueBeEmpty(providerKey schemas.ModelProvider) bool {
 	return providerKey == schemas.Vertex || providerKey == schemas.Bedrock || providerKey == schemas.BedrockMantle || providerKey == schemas.SageMaker || providerKey == schemas.VLLM || providerKey == schemas.Azure || providerKey == schemas.Ollama || providerKey == schemas.SGL || providerKey == schemas.Databricks
 }
 
-// isKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
+// IsKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
 // is set where the caller's OAuth token is the upstream credential: Claude Code on Anthropic, and
 // ChatGPT/Codex tokens on OpenAI passthrough, which pins its provider so no fallback inherits it.
-func isKeySkippingAllowed(baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
+func IsKeySkippingAllowed(baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
 	if baseProvider == schemas.Anthropic {
 		return true
 	}

@@ -151,10 +151,14 @@ func hydrateOpenAIRequestFromLargePayloadMetadata(ctx *fasthttp.RequestCtx, bifr
 }
 
 // openAILargePayloadPreHook populates model + stream from LargePayloadMetadata
-// when body parsing is skipped under large payload mode.
+// when body parsing is skipped under large payload mode. An Azure SDK's direct key is
+// marked as Azure's, so a bare model goes to Azure when the catalog lists it there or nowhere.
 func openAILargePayloadPreHook(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
 	hydrateOpenAIRequestFromLargePayloadMetadata(ctx, bifrostCtx, req)
 	schemas.ExtractAndSetUserAgentFromHeaders(extractHeadersFromRequest(ctx), bifrostCtx)
+	if _, direct := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct && IsAzureSDKRequest(ctx) {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyIsAzureUserAgent, true)
+	}
 	return nil
 }
 

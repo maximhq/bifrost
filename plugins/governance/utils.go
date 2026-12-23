@@ -223,6 +223,23 @@ func hasDirectKeyAuth(ctx *schemas.BifrostContext) bool {
 	return ok
 }
 
+// isCallerCredentialUsed reports whether the caller's own credential, not a configured key, is what
+// this attempt sends to provider: a direct key, or a token that skips key selection on a provider core
+// skips it for. The skip flag stays on the context across fallbacks, so the provider is checked the
+// way core checks it; core drops a direct key before any fallback. A keyless custom provider is sent
+// no key at all, a direct one included.
+func isCallerCredentialUsed(ctx *schemas.BifrostContext, store InMemoryStore, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	if hasDirectKeyAuth(ctx) {
+		if store == nil {
+			return true
+		}
+		config, ok := configuredProvider(store, provider)
+		return !ok || config.CustomProviderConfig == nil || !config.CustomProviderConfig.IsKeyLess
+	}
+	return bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) &&
+		bifrost.IsKeySkippingAllowed(configuredBaseProvider(store, provider), requestType)
+}
+
 // presentedGrantBearingCredential reports whether the request carried a credential that should have
 // produced a grant. Two do: a virtual key, and the identity a caller authenticated as. Each names an
 // entity whose access is configured somewhere, so failing to find that entity is a failed

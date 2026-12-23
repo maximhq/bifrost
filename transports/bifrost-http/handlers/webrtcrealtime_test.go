@@ -1,20 +1,29 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/azure"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/pion/webrtc/v4"
@@ -453,6 +462,158 @@ func TestNewRealtimeRelayContextCarriesResolvedAlias(t *testing.T) {
 	}
 }
 
+// A WebRTC turn is checked on a context derived from the relay, so the relay carries the caller's direct
+// key: without it governance would hold each turn to what the configured keys serve.
+func TestNewRealtimeRelayContextCarriesDirectKeyToTurns(t *testing.T) {
+	t.Parallel()
+
+	for _, direct := range []bool{true, false} {
+		requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if direct {
+			requestCtx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "header-provided"})
+		}
+		relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+		defer relayCancel()
+		turnCtx := newRealtimeTurnContext(relayCtx, "", "session", "", realtimeTurnSourceEI, "", nil)
+		if _, got := turnCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); got != direct {
+			t.Errorf("request has a direct key: %v, turn has one: %v", direct, got)
+		}
+	}
+}
+
+// TestWebRTCRealtimeSessionFollowsTheCredential opens sessions through the HTTP handler, with real peers and
+// the governance plugin, on a model the configured key does not serve. The virtual key allows every model,
+// so on the caller's own key the session opens and its turns run. On the configured key it never opens,
+// also through a client secret minted on that key and sent as a direct key.
+func TestWebRTCRealtimeSessionFollowsTheCredential(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const model = "gpt-realtime-mini"
+	for _, tc := range []struct {
+		name         string
+		mintedOn     string // key the client secret was minted on; empty sends no client secret
+		direct       bool
+		wantUpstream string // credential the provider is sent; empty when the session must not open
+	}{
+		{name: "direct key", direct: true, wantUpstream: "Bearer caller-key"},
+		{name: "configured key"},
+		{name: "client secret minted on a configured key", mintedOn: "openai-key", direct: true},
+		{name: "client secret minted on a direct key", mintedOn: "header-provided", direct: true, wantUpstream: "Bearer ek_upstream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newWebRTCTestPeer(t)
+			provider.pc.OnDataChannel(provider.bind)
+			upstreamAuth := make(chan string, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamAuth <- r.Header.Get("Authorization")
+				err := provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: r.FormValue("sdp")})
+				var answer webrtc.SessionDescription
+				if err == nil {
+					answer, err = provider.pc.CreateAnswer(nil)
+				}
+				gathered := webrtc.GatheringCompletePromise(provider.pc)
+				if err == nil {
+					err = provider.pc.SetLocalDescription(answer)
+				}
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				<-gathered
+				_, _ = w.Write([]byte(provider.pc.LocalDescription().SDP))
+			}))
+			t.Cleanup(upstream.Close)
+
+			log := bifrost.NewNoOpLogger()
+			kv, err := kvstore.New(kvstore.Config{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = kv.Close() })
+			catalog := modelcatalog.NewTestCatalog(nil)
+			keys := []schemas.Key{{ID: "openai-key", Name: "openai-key", Models: schemas.WhiteList{"gpt-realtime"}, Value: *schemas.NewSecretVar("configured-key"), Weight: 1}}
+			config := &lib.Config{
+				ClientConfig: &configstore.ClientConfig{AllowDirectKeys: true, EnforceAuthOnInference: true},
+				ModelCatalog: catalog,
+				KVStore:      kv,
+				Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {
+					Keys:                     keys,
+					NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
+					ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+				}},
+			}
+			catalog.SetKeyConfigForProvider(schemas.OpenAI, keys)
+			catalog.UpsertLive(schemas.OpenAI, "openai-key", false, []string{"gpt-realtime"})
+			plugin, err := governance.Init(t.Context(), nil, log, nil, &configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{{
+				ID: "vk", Name: "vk", Value: *schemas.NewSecretVar("sk-bf-webrtc"), IsActive: new(true),
+				ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+			}}}, catalog, nil, scribeInMemoryStore{config})
+			require.NoError(t, err)
+			client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+				Account: lib.NewBaseAccount(config), Logger: log, ModelCatalog: catalog, LLMPlugins: []schemas.LLMPlugin{plugin},
+			})
+			require.NoError(t, err)
+			t.Cleanup(client.Shutdown)
+			handler := NewWebRTCRealtimeHandler(client, config)
+			t.Cleanup(handler.Close)
+
+			browser := newWebRTCTestPeer(t)
+			_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+			require.NoError(t, err)
+			channel, err := browser.pc.CreateDataChannel("oai-events", nil)
+			require.NoError(t, err)
+			browser.bind(channel)
+			offer, err := browser.pc.CreateOffer(nil)
+			require.NoError(t, err)
+
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			require.NoError(t, writer.WriteField("sdp", gatheredSDP(t, browser.pc, offer)))
+			require.NoError(t, writer.WriteField("session", `{"type":"realtime","model":"openai/`+model+`"}`))
+			require.NoError(t, writer.Close())
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetRequestURI("/v1/realtime/calls")
+			ctx.Request.Header.SetMethod(http.MethodPost)
+			ctx.Request.Header.SetContentType(writer.FormDataContentType())
+			ctx.Request.SetBody(body.Bytes())
+			ctx.Request.Header.Set("x-bf-vk", "sk-bf-webrtc")
+			if tc.direct {
+				ctx.Request.Header.Set("x-bf-direct-key", "true")
+				ctx.Request.Header.Set("Authorization", "Bearer caller-key")
+			}
+			if tc.mintedOn != "" {
+				minted := &schemas.BifrostPassthroughResponse{Body: fmt.Appendf(nil, `{"value":"ek_upstream","expires_at":%d}`, time.Now().Add(time.Minute).Unix())}
+				require.Nil(t, replaceAndCacheRealtimeEphemeralToken(kv, minted, tc.mintedOn, "sk-bf-webrtc"))
+				var secret struct {
+					Value string `json:"value"`
+				}
+				require.NoError(t, json.Unmarshal(minted.Body, &secret))
+				ctx.Request.Header.Set("Authorization", "Bearer "+secret.Value)
+			}
+
+			handler.handleRequest(ctx)
+			if tc.wantUpstream == "" {
+				require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+				require.Contains(t, string(ctx.Response.Body()), "no keys found that support model")
+				require.Empty(t, upstreamAuth, "a refused session must not reach the provider")
+				return
+			}
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Equal(t, tc.wantUpstream, <-upstreamAuth)
+			require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(ctx.Response.Body())}))
+			browser.waitOpen(t)
+			provider.waitOpen(t)
+
+			browser.send(t, `{"type":"response.create"}`)
+			select {
+			case event := <-provider.messages:
+				require.Contains(t, event, "response.create")
+			case refusal := <-browser.messages:
+				t.Fatalf("the turn was refused: %s", refusal)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the turn never reached the provider")
+			}
+		})
+	}
+}
+
 func TestNewRealtimeRelayContextCopiesValuesWithoutRequestCancellation(t *testing.T) {
 	type metadataKey uint8
 	const userKey metadataKey = 0
@@ -790,6 +951,29 @@ func TestApplyRealtimeEphemeralKeyMapping_RestoresVirtualKeyAndKeyID(t *testing.
 		t.Fatalf("api key id context = %#v, want %q", got, "key_123")
 	}
 }
+
+// A minted token sent as a direct key stays one only when a direct key minted it: a token minted on a
+// configured key runs on that key, so it must be held to what the configured keys may serve.
+func TestApplyRealtimeEphemeralKeyMapping_DirectKeyMarkerFollowsTheMint(t *testing.T) {
+	t.Parallel()
+
+	for mintedOn, wantDirect := range map[string]bool{"key_123": false, "": false, "header-provided": true} {
+		bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		key, ok := lib.DirectKeyFromHeaders(directKeyStore{}, "true", "Bearer ek_bf_token", "", "")
+		if !ok {
+			t.Fatal("the token was not read as a direct key")
+		}
+		bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
+		applyRealtimeEphemeralKeyMapping(bifrostCtx, realtimeEphemeralKeyMapping{KeyID: mintedOn, VirtualKey: "sk-bf-test"})
+		if _, direct := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct != wantDirect {
+			t.Errorf("minted on %q: direct key = %v, want %v", mintedOn, direct, wantDirect)
+		}
+	}
+}
+
+type directKeyStore struct{ lib.HandlerStore }
+
+func (directKeyStore) ShouldAllowDirectKeys() bool { return true }
 
 // malformedSimulcastOffer is a syntactically valid offer whose simulcast
 // attribute carries an empty rid segment (`send ;`). Older pion releases

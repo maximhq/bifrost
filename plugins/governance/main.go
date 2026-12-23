@@ -170,6 +170,8 @@ type BaseGovernancePlugin interface {
 	// request context concretely because resolution reads request-scoped values off it, which a
 	// plain context.Context carrying the same request cannot provide.
 	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
+	// ResolveFallbackAccess is the access a fallback on provider will be matched against.
+	ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error)
 	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus
 	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
@@ -808,7 +810,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 		}
 		access := g.Access()
 		if access != nil && runsAsWritten(ctx) {
-			access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore)
+			access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, isCallerCredentialUsed(ctx, p.inMemoryStore, evaluationRequest.Provider, evaluationRequest.RequestType))
 		}
 		return resolveLimitsWith(ctx, p.store, access, evaluationRequest.Provider, evaluationRequest.Model)
 	}()
@@ -1102,6 +1104,27 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 	return access, nil
 }
 
+// ResolveFallbackAccess is the access a fallback on provider will be matched against, asked before
+// the chain runs. Core drops the first attempt's direct key and key pins before any fallback, so none
+// of them counts; a token that skips key selection stays (see isCallerCredentialUsed). A key the fallback
+// itself pins is not known here, so an alias is judged over every key the permit allows.
+func (p *GovernancePlugin) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
+	access, err := p.ResolveAccess(ctx)
+	if err != nil || access == nil {
+		return access, err
+	}
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
+		return literalAccessFor(access, p.modelCatalog, p.inMemoryStore, bifrost.IsKeySkippingAllowed(configuredBaseProvider(p.inMemoryStore, provider), requestType)), nil
+	}
+	full, ok := access.(*grant.Access)
+	if !ok {
+		return access, nil
+	}
+	// WithModelMatcher copies, so the request's own access is left as it is. Without a context the
+	// matcher and the alias targets see no direct key and no pin.
+	return full.WithModelMatcher(nil).WithKeyScopedMatcher(p.modelMatcher(nil)).WithAliasTargets(p.aliasTargets(nil)), nil
+}
+
 // newAccess folds the permits into an access whose model checks resolve key aliases the way key
 // selection will for this request: through the model catalog, over the keys that can serve it.
 func (p *GovernancePlugin) newAccess(ctx *schemas.BifrostContext, bases []schemas.Permit, levelMode grant.CompositionMode, scoping schemas.Permit, mode grant.CompositionMode) *grant.Access {
@@ -1148,7 +1171,7 @@ func contextOf(ctx *schemas.BifrostContext) context.Context {
 // no key that can serve the name, and core refuses that request at key selection anyway; so the
 // common alias request reads nothing from the context. A request that runs as written (a direct key,
 // skip key selection) never has an alias resolved, but is admitted on the literal access (see
-// literalAccessFor), so this access only widens what such a request may be told it reaches.
+// literalAccessFor), so this access never decides what such a request may use.
 func allowedThroughKeys(ctx context.Context, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, allowed, keyIDs []string) bool {
 	if providerConfig == nil || !modelcatalog.HasKeyAliases(providerConfig.Keys) {
 		return catalog.IsModelAllowedForProvider(provider, model, providerConfig, schemas.WhiteList(allowed))
@@ -1777,6 +1800,9 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// call that has already happened, and resolving now would answer for whatever configuration has
 	// become in the meantime.
 	access := ctx.Grant().Access()
+	if access != nil && (requestType == schemas.ListModelsRequest || requestType == schemas.PassthroughRequest) && runsAsWritten(ctx) {
+		access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, isCallerCredentialUsed(ctx, p.inMemoryStore, provider, requestType))
+	}
 
 	// A request that presented something sees only the models it may use, and a credential that
 	// resolved to nothing lists nothing. A request that presented nothing is unrestricted and its

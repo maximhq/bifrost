@@ -2391,10 +2391,12 @@ func TestListModelsDirectKeyStaysOnTheRouteProvider(t *testing.T) {
 	ctx := list("/openai/v1/models", map[string]string{"Authorization": "Bearer sk-caller-openai"})
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 	require.Equal(t, map[string][]string{"openai": {"Bearer sk-caller-openai"}}, take(), "the caller's OpenAI key must reach OpenAI only")
+	require.Contains(t, string(ctx.Response.Body()), "gpt-4o-mini", "the listing must carry the models OpenAI answered with")
 
 	ctx = list("/anthropic/v1/models", map[string]string{"x-api-key": "sk-caller-anthropic"})
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 	require.Equal(t, map[string][]string{"anthropic": {"sk-caller-anthropic"}}, take(), "the caller's Anthropic key must reach Anthropic only")
+	require.Contains(t, string(ctx.Response.Body()), "claude-test", "the listing must carry the models Anthropic answered with")
 
 	ctx = list("/openai/v1/models", map[string]string{"Authorization": "Bearer sk-caller-openai", "x-bf-model-provider": "all"})
 	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
