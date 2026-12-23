@@ -167,6 +167,11 @@ func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
 			_, _ = w.Write(make([]byte, maxFetchBytes+1))
 			return
 		}
+		if r.URL.Path == "/moved.png" {
+			w.Header().Set("Location", "https://alice:SECRET@files.example/%zz?sig=SECRET")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
 		http.NotFound(w, r)
 	})
 	proxied := func(proxyURL string) context.Context {
@@ -186,6 +191,7 @@ func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
 	}{
 		{"not found", proxied(proxy.URL), "http://203.0.113.10/gone.png?sig=SECRET", `fetch "http://203.0.113.10/gone.png" returned non-2xx status 404`},
 		{"over the size limit", proxied(proxy.URL), "http://203.0.113.10/huge.png", "limit"},
+		{"redirect to an invalid URL", proxied(proxy.URL), "http://203.0.113.10/moved.png", "redirect to an invalid URL"},
 		{"unsupported scheme", t.Context(), "ftp://example.com/x.png", `unsupported URL scheme "ftp"`},
 		{"non-public address", t.Context(), "http://10.0.0.1/x.png", "non-public address"},
 		{"host does not resolve", t.Context(), "http://no-such-host.invalid/x.png", "DNS lookup failed"},
@@ -204,6 +210,9 @@ func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
 			}
 			if ok && !strings.Contains(bifrostErr.Error.Message, tt.wantMessage) {
 				t.Errorf("message = %q, want it to contain %q", bifrostErr.Error.Message, tt.wantMessage)
+			}
+			if strings.Contains(err.Error(), "SECRET") {
+				t.Errorf("error leaks a credential: %v", err)
 			}
 			if IsInvalidRequestError(err) {
 				t.Error("a converter that may leave an unreachable resource out must still be able to")

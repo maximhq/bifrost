@@ -54,7 +54,12 @@ func RedactURLForError(resourceURL string) string {
 func sanitizeFetchError(err error, redacted string) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return &url.Error{Op: urlErr.Op, URL: redacted, Err: urlErr.Err}
+		cause := urlErr.Err
+		// net/http quotes a Location header it cannot parse, credentials included.
+		if cause != nil && strings.HasPrefix(cause.Error(), "failed to parse Location header") {
+			cause = errors.New("redirect to an invalid URL")
+		}
+		return &url.Error{Op: urlErr.Op, URL: redacted, Err: cause}
 	}
 	return err
 }
