@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -4594,8 +4595,13 @@ func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
 // initialize is part of that call, so it must stop at the client's tool
 // execution timeout rather than the longer global code-mode timeout.
 func TestCodeMode_PerCallHungInitializeStopsAtClientToolTimeout(t *testing.T) {
+	var handshakeHits atomic.Int32
 	release := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if isMCPHandshake(string(body)) {
+			handshakeHits.Add(1)
+		}
 		select {
 		case <-r.Context().Done():
 		case <-release:
@@ -4651,13 +4657,23 @@ func TestCodeMode_PerCallHungInitializeStopsAtClientToolTimeout(t *testing.T) {
 		},
 	)
 	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("ExecuteTool returned error: %v", err)
+	content, isError := vfsToolResponse(t, msg, err)
+	if handshakeHits.Load() == 0 {
+		t.Fatal("hung handshake never reached the mock server")
 	}
-	if msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
-		t.Fatalf("expected a tool reply, got %+v", msg)
+	if !isError {
+		t.Fatalf("expected the nested call to fail, got: %s", content)
+	}
+	if !strings.Contains(content, "context deadline exceeded") {
+		t.Fatalf("expected the reply to report the deadline failure, got: %s", content)
 	}
 	if elapsed >= 3*time.Second {
-		t.Fatalf("nested per-call initialize must stop at the 1s client timeout, took %v: %s", elapsed, *msg.Content.ContentStr)
+		t.Fatalf("nested per-call initialize must stop at the 1s client timeout, took %v: %s", elapsed, content)
 	}
+}
+
+// isMCPHandshake reports whether body is the first JSON-RPC request of a
+// per-call dial: legacy initialize, or server/discover on the modern revision.
+func isMCPHandshake(body string) bool {
+	return strings.Contains(body, `"method":"initialize"`) || strings.Contains(body, `"method":"server/discover"`)
 }
