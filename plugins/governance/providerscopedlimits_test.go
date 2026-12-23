@@ -44,8 +44,8 @@ func providerScopeTestCatalog(t *testing.T) *modelcatalog.ModelCatalog {
 }
 
 // providerScopeTestProviderConfig gives one of the key's providers a budget and a rate limit of its own,
-// which on the holder's side is the only place a limit can be attached to a single provider rather than
-// to the holder itself.
+// which on the owner's side is the only place a limit can be attached to a single provider rather than
+// to the owner itself.
 func providerScopeTestProviderConfig(provider string, budget *configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit) configstoreTables.TableVirtualKeyProviderConfig {
 	pc := buildProviderConfigWithRateLimit(provider, []string{"*"}, rateLimit)
 	pc.Budgets = []configstoreTables.TableBudget{*budget}
@@ -58,7 +58,7 @@ func providerScopeTestProviderConfig(provider string, budget *configstoreTables.
 // asymmetry an assertion finds is the code's, not the fixture's.
 //
 // The deployment itself contributes nothing here (no provider row and no model config), so every limit
-// on the resolved list is one a holder funds, and the exact-set assertions read as a statement about
+// on the resolved list is one an owner funds, and the exact-set assertions read as a statement about
 // provider scoping alone.
 func providerScopeTestStore(t *testing.T) *LocalGovernanceStore {
 	t.Helper()
@@ -126,7 +126,7 @@ func providerScopeTestResponse(provider schemas.ModelProvider, model string) *sc
 	}
 }
 
-// A limit a holder carries answers the same for every provider the holder may reach; a limit hanging off
+// A limit an owner carries answers the same for every provider the owner may reach; a limit hanging off
 // one of its provider configs answers only for that provider. Both halves are asserted from the same
 // fixture and in both directions, because a filter that compared each config against some fixed provider
 // instead of the request's would satisfy one direction while draining a provider nobody used on the other.
@@ -167,9 +167,9 @@ func TestProviderScopedLimitsFundOnlyTheirOwnProvider(t *testing.T) {
 			require.NotNil(t, settled, "the key resolves, so the request has a grant to settle limits on")
 
 			assert.ElementsMatch(t, tc.budgets, limitIDsOf(settled.Budgets()),
-				"the holder's own budgets plus this provider's, and no other provider's")
+				"the owner's own budgets plus this provider's, and no other provider's")
 			assert.ElementsMatch(t, tc.rateLimits, limitIDsOf(settled.RateLimits()),
-				"the holder's own rate limits plus this provider's, and no other provider's")
+				"the owner's own rate limits plus this provider's, and no other provider's")
 		})
 	}
 }
@@ -183,7 +183,7 @@ func TestProviderScopedLimitsFundOnlyTheirOwnProvider(t *testing.T) {
 // The charged sets are derived from what actually moved and compared exactly, so they fail both for a
 // provider that was billed without being on the list and for one on the list that was never billed. The
 // counters are then pinned to what one request costs rather than to merely non-zero, because a limit
-// reached twice through two walks over the holder's shape moves every counter it owns and so stays inside
+// reached twice through two walks over the owner's shape moves every counter it owns and so stays inside
 // that derived set.
 func TestARequestIsChargedOnlyToTheProviderConfigItUsed(t *testing.T) {
 	cases := []struct {

@@ -425,7 +425,7 @@ func (p *GovernancePlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostCont
 //
 // It reads the request's access off its grant rather than taking a credential: what governs a
 // request is what granted it, and a rule asking "how much room is left" wants the answer for every
-// holder paying, which for a caller granted access by something other than a key is not answerable
+// owner paying, which for a caller granted access by something other than a key is not answerable
 // from a key at all. Nothing is passed, so nothing can be passed wrongly.
 func (p *GovernancePlugin) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
 	return p.store.GetBudgetAndRateLimitStatus(ctx, provider, model, budgetBaselines, tokenBaselines, requestBaselines)
@@ -778,7 +778,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 
 	// Step 4: what the request can afford. One check over every limit covering this attempt, the
 	// deployment's provider limits, the model configs that apply, and whatever the permits are
-	// funded by, so no step here knows what kind of holder is paying.
+	// funded by, so no step here knows what kind of owner is paying.
 	if result.Decision == DecisionAllow {
 		result = p.resolver.evaluateLimits(ctx, evaluationRequest, limits)
 	}
@@ -1162,14 +1162,14 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// Build pricing scopes from context using the governance VK ID (not the raw VK token)
 	pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(provider))
 
-	// A caller can ask for the holder's usage not to be counted, leaving what the deployment and the
+	// A caller can ask for its owners' usage not to be counted, leaving what the deployment and the
 	// user answer to still counted.
-	skipHolderUsage := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking)
+	skipOwnerUsage := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking)
 	// A passthrough call is charged when the provider reported something billable on it, whether or
 	// not a model was ever named. A Vertex custom endpoint names one nowhere — not in the path, which
 	// carries an endpoint id, and not in the body — yet the limits it answers to were settled on its
-	// grant before the call, and the holder's own limits never depended on a model to begin with:
-	// HolderLimits takes no model at all.
+	// grant before the call, and the owner's own limits never depended on a model to begin with:
+	// OwnerLimits takes no model at all.
 	//
 	// Reported usage, rather than the request type, is what admits it. The raw routes carry metadata
 	// traffic too — a file retrieve, a job status poll — and those spend nothing, so counting them
@@ -1192,12 +1192,12 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			accountedBudgets, accountedRateLimits = limits.Budgets(), limits.RateLimits()
 		}
 		accountedBudgets, accountedRateLimits = p.limitsForKeyThatRan(ctx, provider, requestedModel, accountedBudgets, accountedRateLimits)
-		if skipHolderUsage {
-			// The holder's usage is not being counted, so nothing it funds is billed or recorded. What
+		if skipOwnerUsage {
+			// The owners' usage is not being counted, so nothing they fund is billed or recorded. What
 			// the deployment and the user fund still is: those are owed whatever granted the request,
 			// and dropping them would let a caller spend against them without limit.
-			accountedBudgets = grant.LimitsFrom(accountedBudgets, untrackedHolderKinds...)
-			accountedRateLimits = grant.LimitsFrom(accountedRateLimits, untrackedHolderKinds...)
+			accountedBudgets = grant.LimitsFrom(accountedBudgets, untrackedOwnerKinds...)
+			accountedRateLimits = grant.LimitsFrom(accountedRateLimits, untrackedOwnerKinds...)
 		}
 		// The usage sync rebuilds counters from these IDs, so they must match what is billed below.
 		budgetIDs, rateLimitIDs := limitIDsOf(accountedBudgets), limitIDsOf(accountedRateLimits)
@@ -1379,7 +1379,7 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	// Create usage update for tracker (business logic) - MCP requests track request count and tool cost.
 	//
 	// Tool execution names no provider and no model, so what it answers to is whatever funds the
-	// holder, read from the limits settled when the tool call was evaluated, the same list that
+	// owner, read from the limits settled when the tool call was evaluated, the same list that
 	// admitted it.
 	//
 	// Not gated on a credential. Skipping accounting when no key was presented would mean a request
@@ -1390,9 +1390,9 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 		budgets, rateLimits = limits.Budgets(), limits.RateLimits()
 	}
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
-		// The holder's usage is not being counted; what the deployment and the user answer to still is.
-		budgets = grant.LimitsFrom(budgets, untrackedHolderKinds...)
-		rateLimits = grant.LimitsFrom(rateLimits, untrackedHolderKinds...)
+		// The owners' usage is not being counted; what the deployment and the user answer to still is.
+		budgets = grant.LimitsFrom(budgets, untrackedOwnerKinds...)
+		rateLimits = grant.LimitsFrom(rateLimits, untrackedOwnerKinds...)
 	}
 	// Record what the call answered to, the way PostLLMHook does for inference. The logging plugin
 	// reads these keys when it completes the tool log, so a tool call is attributable to the same

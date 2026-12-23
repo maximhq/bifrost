@@ -1391,36 +1391,36 @@ func TestBudgetResolver_EvaluateRequest_SkipModelCheckAllowsBlockedModel(t *test
 	assertDecision(t, DecisionAllow, result)
 }
 
-// Enforcement no longer names the holder kinds to check, so a deployment that funds requests from
+// Enforcement no longer names the owner kinds to check, so a deployment that funds requests from
 // something this package has never heard of gets those limits enforced without registering anything.
 // The alternative fails open: a limit gathered for the attempt, recorded against it, and then neither
 // checked nor charged.
-func TestEvaluateLimitsEnforcesAnUnfamiliarHolderKind(t *testing.T) {
+func TestEvaluateLimitsEnforcesAnUnfamiliarOwnerKind(t *testing.T) {
 	logger := NewMockLogger()
 	exhausted := buildBudgetWithUsage("b-somewhere-else", 100.0, 100.0, "1d")
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
-	// The live store loads only the limits a holder it knows names; a deployment's own holder
+	// The live store loads only the limits an owner it knows names; a deployment's own owner
 	// installs its limits into the store directly.
 	reloadBudget(t, store, exhausted.ID, exhausted)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
 	ctx := emptyCtx()
 
-	// Limits funded by a holder kind declared nowhere in this package: what a deployment resolving
+	// Limits funded by an owner kind declared nowhere in this package: what a deployment resolving
 	// its own permits settles.
 	limits := grant.NewLimits([]schemas.Limit{{
-		ID:         exhausted.ID,
-		HolderKind: "some_deployment_holder",
-		HolderID:   "h1",
-		HolderName: "Someone",
+		ID:        exhausted.ID,
+		OwnerKind: "some_deployment_owner",
+		OwnerID:   "h1",
+		OwnerName: "Someone",
 	}}, nil)
 	ctx.Grant().SetLimits(limits)
 
 	result := resolver.evaluateLimits(ctx, &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, limits)
 
 	assert.Equal(t, DecisionBudgetExceeded, result.Decision,
-		"a holder this package does not know still refuses a request it cannot afford")
+		"an owner this package does not know still refuses a request it cannot afford")
 	assert.Contains(t, result.Reason, "Budget exceeded")
 }
 
@@ -1430,17 +1430,17 @@ func TestEvaluateLimitsEnforcesAnUnfamiliarHolderKind(t *testing.T) {
 // whichever credential produced them.
 func TestEvaluateLimitsEnforcesTheSettledLimitsWhicheverCredentialProducedThem(t *testing.T) {
 	logger := NewMockLogger()
-	exhausted := buildBudgetWithUsage("b-holder", 100.0, 100.0, "1d")
+	exhausted := buildBudgetWithUsage("b-owner", 100.0, 100.0, "1d")
 	// The key the settled limit names holds the budget, so the live store loads it.
-	holder := buildVirtualKeyWithBudget("vk1", "sk-bf-holder", "holder", exhausted)
+	owner := buildVirtualKeyWithBudget("vk1", "sk-bf-owner", "owner", exhausted)
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		VirtualKeys: []configstoreTables.TableVirtualKey{*holder},
+		VirtualKeys: []configstoreTables.TableVirtualKey{*owner},
 		Budgets:     []configstoreTables.TableBudget{*exhausted},
 	}, nil, nil)
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	held := []schemas.Limit{{ID: exhausted.ID, HolderKind: string(grant.LimitHolderVirtualKey), HolderID: "vk1"}}
+	held := []schemas.Limit{{ID: exhausted.ID, OwnerKind: string(grant.LimitOwnerVirtualKey), OwnerID: "vk1"}}
 
 	evaluate := func(t *testing.T, stamp func(ctx *schemas.BifrostContext)) *EvaluationResult {
 		t.Helper()
@@ -1451,7 +1451,7 @@ func TestEvaluateLimitsEnforcesTheSettledLimitsWhicheverCredentialProducedThem(t
 		return resolver.evaluateLimits(ctx, &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, limits)
 	}
 
-	t.Run("an exhausted holder refuses the request", func(t *testing.T) {
+	t.Run("an exhausted owner refuses the request", func(t *testing.T) {
 		assert.Equal(t, DecisionBudgetExceeded, evaluate(t, func(*schemas.BifrostContext) {}).Decision)
 	})
 

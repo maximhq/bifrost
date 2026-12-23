@@ -2262,7 +2262,7 @@ func TestPostMCPHook_TracksVirtualKeyUsageWhenUserIDPresent(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "user1")
 	// Evaluating the tool call settles the limits it answers to, and billing reads them from there.
 	// Tool execution names no provider and no model, so what it answers to is whatever funds the
-	// holder.
+	// owner.
 	settled, settleErr := resolveLimits(ctx, store, "", "")
 	require.NoError(t, settleErr)
 	require.NotNil(t, settled)
@@ -2778,7 +2778,7 @@ func TestStore_CheckVirtualKeyScopedModelBudget_OnlyAppliesToMatchingVK(t *testi
 	assert.Equal(t, DecisionAllow, decision)
 }
 
-// A holder's own model config does not replace the deployment's: a request is subject to both, and
+// An owner's own model config does not replace the deployment's: a request is subject to both, and
 // each is counted once. The two used to be enforced by separate checks, which is why the scoped one
 // deliberately excluded global; now one check sees every limit covering the request, and what keeps
 // them from double-counting is that they are distinct budgets rather than separate code paths.
@@ -2793,12 +2793,12 @@ func TestStore_ScopedAndGlobalModelBudgetsBothApply(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	// The holder has no model config of its own, so only the deployment's applies, and it refuses.
-	holderBudgets, _ := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
-	require.Empty(t, holderBudgets, "nothing of the holder's")
+	// The owner has no model config of its own, so only the deployment's applies, and it refuses.
+	ownerBudgets, _ := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
+	require.Empty(t, ownerBudgets, "nothing of the owner's")
 	budgets, _ := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "gpt-4")
 	require.Len(t, budgets, 1, "the deployment's model budget")
-	assert.Equal(t, string(grant.LimitHolderModelConfig), budgets[0].HolderKind)
+	assert.Equal(t, string(grant.LimitOwnerModelConfig), budgets[0].OwnerKind)
 
 	_, err = store.CheckBudgets(context.Background(), budgets, nil)
 	assert.Error(t, err, "the deployment's exhausted model budget refuses the request")

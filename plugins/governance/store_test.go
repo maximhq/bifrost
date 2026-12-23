@@ -1497,7 +1497,7 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 }
 
 // Routing can ask for status on a request nothing has resolved access for yet. That is not an error
-// and must not panic: the deployment's own limits still apply, and there is simply no holder to add.
+// and must not panic: the deployment's own limits still apply, and there is simply no owner to add.
 func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
 	logger := NewMockLogger()
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
@@ -1936,13 +1936,13 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 
 		assert.ElementsMatch(t,
 			[]string{"b-provider", "b-model", "b-vk", "b-team", "b-customer"}, budgetIDs,
-			"the holder chain, plus the provider and model config this attempt draws on")
+			"the owner chain, plus the provider and model config this attempt draws on")
 	})
 
-	t.Run("dropping what the holder funds keeps what the deployment does", func(t *testing.T) {
-		// What a request whose holder is deliberately not being counted is billed. The provider and
+	t.Run("dropping what the owner funds keeps what the deployment does", func(t *testing.T) {
+		// What a request whose owner is deliberately not being counted is billed. The provider and
 		// the model config are owed whatever granted the request, so they stay.
-		budgets := grant.LimitsFrom(settle(t, schemas.OpenAI, "gpt-4o").Budgets(), untrackedHolderKinds...)
+		budgets := grant.LimitsFrom(settle(t, schemas.OpenAI, "gpt-4o").Budgets(), untrackedOwnerKinds...)
 
 		assert.ElementsMatch(t, []string{"b-provider", "b-model"}, limitIDsOf(budgets))
 	})
@@ -2059,7 +2059,7 @@ func TestResolveLimits(t *testing.T) {
 	})
 
 	t.Run("a request carrying no access still answers to the deployment", func(t *testing.T) {
-		// Nothing granted it anything, so no holder pays for it; the deployment's own limits bind it
+		// Nothing granted it anything, so no owner pays for it; the deployment's own limits bind it
 		// all the same, and they are settled on its grant like anyone else's.
 		ctx := emptyCtx()
 
@@ -2240,7 +2240,7 @@ func TestModelConfigScopesForIgnoresExtraScopedIDsResolvers(t *testing.T) {
 	RegisterExtraScopedIDsResolver(func(_ context.Context, _, _ string) []ScopedID {
 		return []ScopedID{
 			{Scope: "batch_only", ScopeID: "b-1"}, // Kind deliberately empty
-			{Scope: "with_kind", ScopeID: "w-1", Kind: grant.LimitHolderModelConfig},
+			{Scope: "with_kind", ScopeID: "w-1", Kind: grant.LimitOwnerModelConfig},
 		}
 	})
 
@@ -2248,7 +2248,7 @@ func TestModelConfigScopesForIgnoresExtraScopedIDsResolvers(t *testing.T) {
 
 	require.Len(t, scopes, 1, "a nil permit selects the deployment's global scope and nothing else")
 	assert.Equal(t, configstoreTables.ModelConfigScopeGlobal, scopes[0].name)
-	assert.Equal(t, grant.LimitHolderModelConfig, scopes[0].kind)
+	assert.Equal(t, grant.LimitOwnerModelConfig, scopes[0].kind)
 	for _, s := range scopes {
 		assert.NotEqual(t, "batch_only", s.name, "a resolver-supplied scope must not reach request-time enforcement here")
 		assert.NotEqual(t, "with_kind", s.name, "a resolver-supplied scope must not reach request-time enforcement here")
@@ -3024,7 +3024,7 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, key, byID, "both lookups serve the same refreshed key")
 		reqCtx := emptyCtx()
-		budgets, _ := store.HolderLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
+		budgets, _ := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
 		for _, b := range budgets {
 			if b.ID == "budget-a" || b.ID == "budget-b" {
 				charged = append(charged, b.ID)

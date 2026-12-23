@@ -588,7 +588,7 @@ func settleAccounting(t *testing.T, plugin *GovernancePlugin) {
 // checked against. A Vertex custom endpoint names a model nowhere — not in the path,
 // which carries an endpoint id, and not in the body, which carries instances — yet the
 // virtual key's own limits never depended on a model to begin with: they are the key's,
-// and HolderLimits takes no model at all. Dropping the usage left such a request checked
+// and OwnerLimits takes no model at all. Dropping the usage left such a request checked
 // against a counter it could never move, so a workload made entirely of them ran without
 // bound while the key reported nothing spent.
 // Both forwarding request types are covered, because both are charged by the same branch and

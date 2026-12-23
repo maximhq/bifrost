@@ -440,9 +440,9 @@ func settleAttemptLimits(ctx *schemas.BifrostContext, store GovernanceStore, pro
 	return limits
 }
 
-// evaluateHolderLimits runs the limits a grant carries, plus the deployment's, through that same
+// evaluateOwnerLimits runs the limits a grant carries, plus the deployment's, through that same
 // check, which is what the funnel does once a request's access is resolved.
-func evaluateHolderLimits(r *BudgetResolver, ctx *schemas.BifrostContext, _ schemas.Access, provider schemas.ModelProvider, model string) *EvaluationResult {
+func evaluateOwnerLimits(r *BudgetResolver, ctx *schemas.BifrostContext, _ schemas.Access, provider schemas.ModelProvider, model string) *EvaluationResult {
 	return r.evaluateLimits(ctx, &EvaluationRequest{Provider: provider, Model: model},
 		resolveLimitsForTest(r, ctx, provider, model))
 }
@@ -576,8 +576,8 @@ func scopedModelLimits(gs *LocalGovernanceStore, ctx context.Context, scope, sco
 		if mc == nil {
 			continue
 		}
-		budgets = append(budgets, grant.LimitsHeldBy(grant.LimitHolderVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, mc.BudgetIDs...)...)
-		rateLimits = append(rateLimits, grant.LimitsHeldBy(grant.LimitHolderVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, idList(mc.RateLimitID)...)...)
+		budgets = append(budgets, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, mc.BudgetIDs...)...)
+		rateLimits = append(rateLimits, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, idList(mc.RateLimitID)...)...)
 	}
 	return budgets, rateLimits
 }
@@ -599,17 +599,17 @@ func chargeScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, scope
 // its rate-limit counterpart.
 func chargeGrantBudgets(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, cost float64) error {
 	permit := gs.permitForVirtualKey(ctx, vk)
-	heldBudgets, _ := gs.HolderLimits(ctx, permit)
+	ownedBudgets, _ := gs.OwnerLimits(ctx, permit)
 	providerBudgets, _ := gs.PermitProviderLimits(ctx, permit, provider)
-	return gs.ChargeBudgets(ctx, append(heldBudgets, providerBudgets...), cost)
+	return gs.ChargeBudgets(ctx, append(ownedBudgets, providerBudgets...), cost)
 }
 
 // chargeGrantRateLimits counts usage against the rate limits a key's permit is funded by: its own, its provider configs' for this provider, and its team's and customer's.
 func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
 	permit := gs.permitForVirtualKey(ctx, vk)
-	_, heldRateLimits := gs.HolderLimits(ctx, permit)
+	_, ownedRateLimits := gs.OwnerLimits(ctx, permit)
 	_, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
-	return gs.ChargeRateLimits(ctx, append(heldRateLimits, providerRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
+	return gs.ChargeRateLimits(ctx, append(ownedRateLimits, providerRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
 }
 
 // checkGrantBudgets checks what a key's grant is funded by: the key's own, its provider configs' for
@@ -617,7 +617,7 @@ func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *re
 // what is per-provider and the rest comes from the store.
 func checkGrantBudgets(gs *LocalGovernanceStore, bifrostCtx *schemas.BifrostContext, vk *registry.VirtualKey, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
 	permit := gs.permitForVirtualKey(bifrostCtx, vk)
-	heldBudgets, _ := gs.HolderLimits(bifrostCtx, permit)
+	ownedBudgets, _ := gs.OwnerLimits(bifrostCtx, permit)
 	providerBudgets, _ := gs.PermitProviderLimits(bifrostCtx, permit, provider)
-	return gs.CheckBudgets(bifrostCtx, append(heldBudgets, providerBudgets...), baselines)
+	return gs.CheckBudgets(bifrostCtx, append(ownedBudgets, providerBudgets...), baselines)
 }

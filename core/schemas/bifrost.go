@@ -675,7 +675,7 @@ const (
 	// []string (budget IDs applicable to this request - set by governance plugin)
 	//
 	// Deprecated: use the IDs of ctx.Grant().Limits().Budgets() instead, checking Grant() and
-	// Limits() for nil. The two differ when the holder's usage is not tracked
+	// Limits() for nil. The two differ when the owners' usage is not tracked
 	// (BifrostContextKeySkipVirtualKeyUsageTracking): governance then writes only the provider-level
 	// and model-config budgets, a user's model configs included, while Budgets() still lists every
 	// budget the attempt answers to. A reader recording what an attempt is billed against must apply
@@ -685,7 +685,7 @@ const (
 	// []string (rate limit IDs applicable to this request - set by governance plugin)
 	//
 	// Deprecated: use the IDs of ctx.Grant().Limits().RateLimits() instead, checking Grant() and
-	// Limits() for nil. The two differ when the holder's usage is not tracked
+	// Limits() for nil. The two differ when the owners' usage is not tracked
 	// (BifrostContextKeySkipVirtualKeyUsageTracking): governance then writes only the provider-level
 	// and model-config rate limits, a user's model configs included, while RateLimits() still lists
 	// every rate limit the attempt answers to. A reader recording what an attempt is billed against

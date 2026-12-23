@@ -731,7 +731,7 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		_, rateLimits := gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
 		require.Len(t, rateLimits, 1, "%s: the model config holds its rate limit", name)
 		require.Equal(t, "rl-mc", rateLimits[0].ID, name)
-		require.Equal(t, "mc-1", rateLimits[0].HolderID, name)
+		require.Equal(t, "mc-1", rateLimits[0].OwnerID, name)
 		rateLimit := gs.LoadRateLimit(ctx, "rl-mc")
 		require.NotNil(t, rateLimit, name)
 		require.Equal(t, int64(10), *rateLimit.RequestMaxLimit, name)

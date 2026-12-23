@@ -47,7 +47,7 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
-	// Which customer pays is decided when the holder's limits are resolved, so that is what this reads.
+	// Which customer pays is decided when the owner's limits are resolved, so that is what this reads.
 	holds := func(limits []schemas.Limit, id string) bool {
 		for _, limit := range limits {
 			if limit.ID == id {
@@ -56,15 +56,15 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 		}
 		return false
 	}
-	holderLimits := func(ctx *schemas.BifrostContext) ([]schemas.Limit, []schemas.Limit) {
-		return store.HolderLimits(ctx, store.permitForVirtualKey(ctx, rec))
+	ownerLimits := func(ctx *schemas.BifrostContext) ([]schemas.Limit, []schemas.Limit) {
+		return store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
 	}
 	hasCustomerBudget := func(ctx *schemas.BifrostContext) bool {
-		budgets, _ := holderLimits(ctx)
+		budgets, _ := ownerLimits(ctx)
 		return holds(budgets, "customer-budget")
 	}
 	hasCustomerRateLimit := func(ctx *schemas.BifrostContext) bool {
-		_, rateLimits := holderLimits(ctx)
+		_, rateLimits := ownerLimits(ctx)
 		return holds(rateLimits, "customer-rl")
 	}
 
