@@ -42,6 +42,39 @@ func checkLimitRefsRoundTrip(t *testing.T, store LogStore, db *gorm.DB) {
 	}
 }
 
+// checkNodeUsageChargesLimits scans a node's rows with and without the callback: it receives each row once
+// per counter the row names, with what the row used, and changes nothing else about the scan.
+func checkNodeUsageChargesLimits(t *testing.T, store LogStore) {
+	t.Helper()
+	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, 0
+	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
+	ctx, now := context.Background(), time.Now().UTC().Truncate(time.Second)
+	node, other := "charging-node", "other-node"
+	row := func(id, status string, node *string, refs schemas.LimitRefs) *Log {
+		return &Log{ID: id, Timestamp: now, CreatedAt: now, Object: "chat.completion", Provider: "openai", Model: "m", Status: status, ClusterNodeID: node,
+			LimitRefs: refs, BudgetIDsParsed: []string{"b"}, Cost: schemas.Ptr(0.5), TotalTokens: 100, CachedReadTokens: 30}
+	}
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
+		row("charge-1", "success", &node, append(testLimitRefs, testLimitRefs...)), row("charge-2", "success", &node, testLimitRefs[:1]),
+		row("charge-3", "success", &node, nil), row("charge-4", "error", &node, testLimitRefs), row("charge-5", "success", &other, testLimitRefs),
+	}))
+	from := NodeUsageCursor{Timestamp: now.Add(-time.Minute)}
+	plain, err := store.GetNodeUsageAfter(ctx, node, from, NodeUsageWindows{})
+	require.NoError(t, err)
+	charged := make(map[schemas.LimitRef][]LoggedUsage)
+	withRefs, err := store.GetNodeUsageAfter(ctx, node, from, NodeUsageWindows{OnLimitUsage: func(ref schemas.LimitRef, usage LoggedUsage) {
+		require.True(t, usage.Timestamp.Equal(now), "%s", usage.Timestamp)
+		usage.Timestamp = time.Time{}
+		charged[ref] = append(charged[ref], usage)
+	}})
+	require.NoError(t, err)
+	used := LoggedUsage{Cost: 0.5, Tokens: 100, CachedReadTokens: 30}
+	require.Equal(t, map[schemas.LimitRef][]LoggedUsage{testLimitRefs[0]: {used, used}, testLimitRefs[1]: {used}}, charged)
+	require.Equal(t, 3, plain.RowCount)
+	require.Equal(t, plain, withRefs)
+}
+
 // limitRefsModels is the model of each table limitRefsStep covers.
 var limitRefsModels = map[string]any{"logs": &Log{}, "mcp_tool_logs": &MCPToolLog{}, "agent_logs": &AgentLog{}, "relay_logs": &RelayLog{}}
 
@@ -76,6 +109,7 @@ func TestLogTablesKeepLimitRefs(t *testing.T) {
 		db := store.db
 		checkLimitRefsMigration(t, db)
 		checkLimitRefsRoundTrip(t, store, db)
+		checkNodeUsageChargesLimits(t, store)
 	})
 	t.Run("postgres", func(t *testing.T) {
 		db := trySetupPostgresDB(t)
@@ -91,9 +125,11 @@ func TestLogTablesKeepLimitRefs(t *testing.T) {
 		require.NoError(t, triggerMigrations(context.Background(), db, testLogger{}))
 		checkLimitRefsMigration(t, db)
 		checkLimitRefsRoundTrip(t, &RDBLogStore{db: db, logger: testLogger{}}, db)
+		checkNodeUsageChargesLimits(t, &RDBLogStore{db: db, logger: testLogger{}})
 	})
 	t.Run("clickhouse", func(t *testing.T) {
 		store := trySetupClickHouseStore(t)
 		checkLimitRefsRoundTrip(t, store, store.db)
+		checkNodeUsageChargesLimits(t, store)
 	})
 }

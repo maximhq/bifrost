@@ -127,6 +127,34 @@ func (gs *LocalGovernanceStore) UpdateLimitCounter(key CounterKey, fn func(st Co
 	})
 }
 
+// EachCounterCharged calls fn with every counter a request charged to limit ref counts under: the counter
+// as it counts now, an ended period's usage gone, and what the request adds to it. It changes nothing. It is
+// how a request known only from its log finds the counters ChargeLimits charged.
+func (gs *LocalGovernanceStore) EachCounterCharged(ref schemas.LimitRef, usage CounterUsage, cachedReadTokens int64, fn func(key CounterKey, st CounterState, charge CounterUsage)) {
+	limit, ok := gs.live.Collections.Limits.Get(ref.ID)
+	if !ok {
+		return
+	}
+	if limit.ExcludeCachedReadTokens {
+		usage.Tokens = netOfCachedReads(usage.Tokens, cachedReadTokens)
+	}
+	now := time.Now()
+	for i := range limit.Windows {
+		w := &limit.Windows[i]
+		key := CounterKey{WindowID: w.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}
+		began, ok := gs.consumerBegan(w, key)
+		if !ok {
+			continue
+		}
+		held, _ := gs.limitCounters.Get(key)
+		st := counterAt(limit, w, began, held, now)
+		if start, over := periodOver(limit, w, &st, now); over {
+			st.begin(start)
+		}
+		fn(key, st, usage)
+	}
+}
+
 // currentCounter is counterAt for a stored counter, or st as it is when its window or consumer is gone.
 func (gs *LocalGovernanceStore) currentCounter(key CounterKey, st *CounterState, now time.Time) CounterState {
 	limit, w, ok := gs.limitOfWindow(key.WindowID)
