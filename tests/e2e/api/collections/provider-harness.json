@@ -595,6 +595,11 @@
       "type": "string"
     },
     {
+      "key": "bedrockSettledBatchArn",
+      "value": "arn%3Aaws%3Abedrock%3Aus-east-1%3A000000000000%3Amodel-invocation-job%2Fplaceholder",
+      "type": "string"
+    },
+    {
       "key": "azureBatchDeployment",
       "value": "replace-me-global-batch-deployment",
       "type": "string"
@@ -201018,7 +201023,7 @@
     },
     {
       "name": "155. Fixture-gated coverage (fixtures supplied through collection variables)",
-      "description": "Rows that need an account resource the harness cannot create, expressed as [PREVIEW] cases that read the resource from a collection variable. Nothing runs by default (include_preview=1 is required) and every variable defaults to a clearly fake placeholder. Set the variable with --env-var or --global-var, for example --env-var openaiVectorStoreId=vs_abc. Variables: openaiVectorStoreId (155.1); bedrockBatchRoleArn/bedrockBatchInputS3Uri/bedrockBatchOutputS3Uri/bedrockBatchModelId (155.5a-c, which share h155JobArnEnc and must run in order); bedrockProvisionedModelArn, bedrockAppInferenceProfileArn, bedrockPromptArn (155.6-155.8; the value must be URL-encoded because it sits in the path); bedrockVideoB64 (155.9, a base64 mp4); vertexAiSearchDatastore and vertexRagCorpus (155.10/155.11); azureSearchEndpoint/azureSearchIndex/azureSearchKey (155.12); vertexGemmaModel (155.15, a self-deployed endpoint); anthropicSettledBatchId (155.16). Sora and Veo (155.3/155.4) are paid and slow: create only, no polling. Spend-limit ids go through extra-header forwarding (x-bf-eh-x-goog-spend-limit-id reaches Vertex as x-goog-spend-limit-id, pinned by 161.12); its Provisioned Throughput analog is service_tier priority/flex, sent to Vertex as the X-Vertex-AI-LLM-Shared-Request-Type header on the global endpoint (155.18); that header is not observable from the response, so the case asserts the request still succeeds. The Bedrock stop and Anthropic results bodies are carved out of the generic shape check in __skipShape.",
+      "description": "Rows that need an account resource the harness cannot create, expressed as [PREVIEW] cases that read the resource from a collection variable. Nothing runs by default (include_preview=1 is required) and every variable defaults to a clearly fake placeholder. Set the variable with --env-var or --global-var, for example --env-var openaiVectorStoreId=vs_abc. Variables: openaiVectorStoreId (155.1); bedrockBatchRoleArn/bedrockBatchInputS3Uri/bedrockBatchOutputS3Uri/bedrockBatchModelId (155.5a-c, which share h155JobArnEnc and must run in order); bedrockProvisionedModelArn, bedrockAppInferenceProfileArn, bedrockPromptArn (155.6-155.8; the value must be URL-encoded because it sits in the path); bedrockVideoB64 (155.9, a base64 mp4); vertexAiSearchDatastore and vertexRagCorpus (155.10/155.11); azureSearchEndpoint/azureSearchIndex/azureSearchKey (155.12); vertexGemmaModel (155.15, a self-deployed endpoint); anthropicSettledBatchId (155.16); bedrockSettledBatchArn (155.21, a URL-encoded job ARN). Sora and Veo (155.3/155.4) are paid and slow: create only, no polling. Spend-limit ids go through extra-header forwarding (x-bf-eh-x-goog-spend-limit-id reaches Vertex as x-goog-spend-limit-id, pinned by 161.12); its Provisioned Throughput analog is service_tier priority/flex, sent to Vertex as the X-Vertex-AI-LLM-Shared-Request-Type header on the global endpoint (155.18); that header is not observable from the response, so the case asserts the request still succeeds. The Bedrock stop and Anthropic results bodies are carved out of the generic shape check in __skipShape.",
       "item": [
         {
           "name": "155.1 [PREVIEW] openai/gpt-4o-mini responses file_search over a real vector store returns results (file search)",
@@ -201984,6 +201989,53 @@
                 "exec": [
                   "var j = pm.response.json();",
                   "pm.test('model invoked the web_fetch server tool', function () { pm.expect((j.content || []).some(function (b) { return b.type === 'server_tool_use' && b.name === 'web_fetch'; }), pm.response.text().slice(0, 800)).to.equal(true); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "155.21 [PREVIEW] bedrock native batch retrieve for a settled batch reports the job's request_counts (bedrock batch counts) - #9911",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/batches/{{bedrockSettledBatchArn}}?provider=bedrock",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "batches",
+                "{{bedrockSettledBatchArn}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request_counts come from the manifest in the job folder', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(pm.response.code, t.slice(0, 800)).to.equal(200);",
+                  "  var c = pm.response.json().request_counts;",
+                  "  pm.expect(c, t.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(c.total, t.slice(0, 800)).to.be.above(0);",
+                  "  pm.expect((c.completed || 0) + (c.failed || 0), t.slice(0, 800)).to.equal(c.total);",
+                  "});"
                 ]
               }
             }
