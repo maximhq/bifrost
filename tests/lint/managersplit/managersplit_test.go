@@ -417,7 +417,7 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 // when the allowlist does not name it, and on an allowlist entry that no longer names one. A handler
 // does the database work and calls its manager; a manager makes memory follow; a core runtime reads
 // configuration through the account. When a crossing cannot move, or a core store holds state the
-// runtime owns, add it to allowlist.txt with its group and reason.
+// runtime owns, ask the owner to approve an allowlist.txt entry.
 func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 	repo := filepath.Join("..", "..", "..")
 	handlers, server, lib := parseTransport(t, "handlers"), parseTransport(t, "server"), parseTransport(t, "lib")
@@ -436,17 +436,17 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 	}
 	for _, f := range unlisted {
 		if f.Kind == CoreStore {
-			t.Errorf("store interface in core: %s; a core runtime reads configuration through the account, so remove it, or allowlist state the runtime owns with its reason", f)
+			t.Errorf("store interface in core: %s; a core runtime reads configuration through the account, so remove it, or ask the owner to approve an allowlist entry for state the runtime owns", f)
 			continue
 		}
 		if f.Kind == ManagerVerb || f.Kind == ManagerFlag {
-			t.Errorf("manager method named for no memory step, or taking a flag: %s; name it Reload<X>, Remove<X> or Evict<X>, split a flag into a Reload and a Remove, or allowlist an action or an input with its reason", f)
+			t.Errorf("manager method named for no memory step, or taking a flag: %s; name it Reload<X>, Remove<X> or Evict<X>, split a flag into a Reload and a Remove, or ask the owner to approve an allowlist entry for an action or an input", f)
 			continue
 		}
-		t.Errorf("crossing between handler and manager: %s; move the database work into the handler and the memory work into the manager, or allowlist it with its reason", f)
+		t.Errorf("crossing between handler and manager: %s; move the database work into the handler and the memory work into the manager, or ask the owner to approve an allowlist entry", f)
 	}
 	for _, entry := range stale {
-		t.Errorf("allowlist entry names nothing any more, remove it: %s", entry)
+		t.Errorf("allowlist entry names nothing any more, ask the owner to approve removing it: %s", entry)
 	}
 }
 
@@ -568,9 +568,9 @@ func TestRepositoryHandlersRollBackNothingAfterACommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range unlisted {
-		t.Errorf("rollback after a commit: %s; keep the write and answer the manager's failure with SendReloadFailure, or allowlist it with its reason", f)
+		t.Errorf("rollback after a commit: %s; keep the write and answer the manager's failure with SendReloadFailure, or ask the owner to approve an allowlist entry", f)
 	}
 	for _, entry := range stale {
-		t.Errorf("allowlist entry names nothing any more, remove it: %s", entry)
+		t.Errorf("allowlist entry names nothing any more, ask the owner to approve removing it: %s", entry)
 	}
 }
