@@ -41,13 +41,14 @@ const (
 )
 
 // Governance kinds: virtual keys, the teams and customers they sit under, the budgets and rate
-// limits those hold, model configs, and virtual MCPs.
+// limits those hold, limits with their windows, model configs, and virtual MCPs.
 const (
 	KindVirtualKey  Kind = "virtual_key"
 	KindTeam        Kind = "team"
 	KindCustomer    Kind = "customer"
 	KindBudget      Kind = "budget"
 	KindRateLimit   Kind = "rate_limit"
+	KindLimit       Kind = "limit"
 	KindModelConfig Kind = "model_config"
 	KindVirtualMCP  Kind = "virtual_mcp"
 )
@@ -112,6 +113,7 @@ type Collections struct {
 	Customers          *Collection[registry.Customer]
 	Budgets            *Collection[registry.Budget]
 	RateLimits         *Collection[registry.RateLimit]
+	Limits             *Collection[registry.Limit] // every limit, each with its windows
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
@@ -602,8 +604,8 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 // team or customer above them is removed, re-read with the reference cleared, and key-scoped
 // model configs go with their key. Every read of keys goes through o's keyReads, interning the
 // keys' grant sets, at most DefaultReadBatch keys at a time, since each key read binds the keys' IDs
-// again in its grant preloads; and every read of limits reads o's limit owners with the registry's
-// own.
+// again in its grant preloads; and every read of budgets and rate limits reads o's limit owners with
+// the registry's own. Limits (KindLimit) are read with their windows and link to no other kind.
 func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	var err error
 	if c.Customers, err = s.Register(KindCustomer, []Kind{KindBudget, KindRateLimit}, Loader[registry.Customer]{
@@ -685,6 +687,13 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ChildOf(KindModelConfig, registry.RateLimitModelConfigID, o.limits.RateLimitsByModelConfigs, Cascade),
 		ChildOf(KindProvider, registry.RateLimitProvider, o.limits.RateLimitsByProviders, Cascade),
 	}, buildLimitLinks(rateLimitLinks)...)...); err != nil {
+		return err
+	}
+	if c.Limits, err = s.Register(KindLimit, nil, Loader[registry.Limit]{
+		ID:   registry.LimitID,
+		Page: registry.LimitsPage,
+		ByID: registry.LimitsByID,
+	}); err != nil {
 		return err
 	}
 	if c.VirtualMCPs, err = s.Register(KindVirtualMCP, nil, Loader[registry.VirtualMCP]{

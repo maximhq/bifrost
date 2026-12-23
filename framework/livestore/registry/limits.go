@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
@@ -388,6 +390,96 @@ func readRateLimits(ctx context.Context, db *gorm.DB, extra []LimitOwner, where 
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// Limit is the record of one limit as its rows store it: the governance_limits row's columns,
+// embedded, and the limit's windows (its governance_limit_windows rows) in ID order, none for a
+// limit with no window. The record is shared: readers never change it.
+type Limit struct {
+	tables.TableLimit
+	Windows []LimitWindow
+}
+
+// LimitWindow is one window of a limit record: the governance_limit_windows row's columns, embedded,
+// and ParsedResetPeriod, ResetPeriod's window length as tables.ResetLength reads it, which the loader
+// fills so the governance store reads the length rather than parse the period. A length of 0 or below
+// is a window that never resets. The row's Limit field is never filled: the window's limit is the
+// record holding it.
+type LimitWindow struct {
+	tables.TableLimitWindow
+	ParsedResetPeriod time.Duration
+}
+
+// LimitID is a limit record's primary key.
+func LimitID(l *Limit) string { return l.ID }
+
+// LimitsPage reads up to limit limits with IDs after the cursor, in ID order, with their windows,
+// and returns the next cursor, "" after the last page. A limit this version cannot read fails the
+// read, as readLimits says.
+func LimitsPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*Limit, string, error) {
+	recs, err := readLimits(ctx, db, func(q *gorm.DB) *gorm.DB {
+		return q.Where("id > ?", after).Order("id").Limit(limit)
+	})
+	if err != nil || len(recs) < limit {
+		return recs, "", err
+	}
+	return recs, recs[len(recs)-1].ID, nil
+}
+
+// LimitsByID reads the limits with these IDs, with their windows; an ID with no row is left out, and
+// a limit this version cannot read fails the read, as readLimits says.
+func LimitsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Limit, error) {
+	return readLimits(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
+}
+
+// readLimits reads the limit rows where selects, then the windows of all of them in one query, in
+// limit and ID order, each with its reset period's length. A window whose stored quarter definition
+// does not decode fails the read naming its limit, with configstore.ErrConfigUnreadable, rather than
+// with the bare error the read gives.
+func readLimits(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Limit, error) {
+	var rows []tables.TableLimit
+	if err := where(db.WithContext(ctx)).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make([]*Limit, len(rows))
+	byID := make(map[string]*Limit, len(rows))
+	ids := make([]string, len(rows))
+	for i := range rows {
+		out[i] = &Limit{TableLimit: rows[i]}
+		byID[rows[i].ID] = out[i]
+		ids[i] = rows[i].ID
+	}
+	var windows []tables.TableLimitWindow
+	q := db.WithContext(ctx)
+	if err := q.Where(queryscope.InStrings(q, "limit_id", ids)).Order("limit_id").Order("id").Find(&windows).Error; err != nil {
+		return nil, undecodableLimit(ctx, db, ids, err)
+	}
+	for _, w := range windows {
+		if l := byID[w.LimitID]; l != nil {
+			l.Windows = append(l.Windows, LimitWindow{TableLimitWindow: w, ParsedResetPeriod: tables.ResetLength(w.ResetPeriod)})
+		}
+	}
+	return out, nil
+}
+
+// undecodableLimit returns the error a read of the windows of the limits ids fails with, given the
+// read's own error. A window whose stored value does not decode fails the read of every window read
+// with it, so the windows are then read limit by limit to name the limit holding it; any other
+// failure is returned as it is.
+func undecodableLimit(ctx context.Context, db *gorm.DB, ids []string, err error) error {
+	if !isDecodeError(err) {
+		return err
+	}
+	for _, id := range ids {
+		var windows []tables.TableLimitWindow
+		if rowErr := db.WithContext(ctx).Where("limit_id = ?", id).Find(&windows).Error; isDecodeError(rowErr) {
+			return fmt.Errorf("limit %q: %w: %w", id, configstore.ErrConfigUnreadable, rowErr)
+		}
+	}
+	return err
 }
 
 // LimitOwner is one way a holder holds a budget or rate limit, as the loader reads it: From is the

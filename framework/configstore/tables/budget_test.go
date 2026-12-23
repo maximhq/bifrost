@@ -271,6 +271,42 @@ func TestParseDurationQuarter(t *testing.T) {
 	assert.Error(t, err, "a bare suffix with no multiplier must be rejected")
 }
 
+// TestResetLengthIsParseDurationsLengthOrZero checks that ResetLength is the length ParseDuration
+// returns for a duration it parses, "never" and a non-positive one included, and 0 for one it
+// returns an error for, in every branch that can.
+func TestResetLengthIsParseDurationsLengthOrZero(t *testing.T) {
+	for _, tc := range []struct {
+		name, duration string
+		length         time.Duration
+		err            string
+	}{
+		{name: "hours", duration: "90m", length: 90 * time.Minute},
+		{name: "month", duration: "1M", length: 30 * 24 * time.Hour},
+		{name: "never", duration: ResetDurationNever, length: time.Duration(math.MaxInt64)},
+		{name: "non-positive", duration: "0h"},
+		{name: "negative", duration: "-1h", length: -time.Hour},
+		{name: "invalid", duration: "bogus", err: `time: invalid duration "bogus"`},
+		{name: "invalid day", duration: "xd", err: "invalid day duration: xd"},
+		{name: "invalid week", duration: "xw", err: "invalid week duration: xw"},
+		{name: "invalid month", duration: "xM", err: "invalid month duration: xM"},
+		{name: "invalid quarter", duration: "xQ", err: "invalid quarter duration: xQ"},
+		{name: "invalid year", duration: "xY", err: "invalid year duration: xY"},
+		{name: "empty", duration: "", err: "duration is empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			length, err := ParseDuration(tc.duration)
+			if tc.err == "" {
+				assert.NoError(t, err)
+				assert.Equal(t, length, ResetLength(tc.duration))
+			} else {
+				assert.EqualError(t, err, tc.err)
+				assert.Zero(t, ResetLength(tc.duration))
+			}
+			assert.Equal(t, tc.length, ResetLength(tc.duration))
+		})
+	}
+}
+
 // TestBudgetResetConfigRoundTripsThroughDatabase verifies the quarter definition
 // survives a save/reload cycle via the JSON column.
 func TestBudgetResetConfigRoundTripsThroughDatabase(t *testing.T) {

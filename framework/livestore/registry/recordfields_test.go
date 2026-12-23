@@ -259,13 +259,13 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 
 // TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills holds the kinds
 // TestRecordsHoldOnlyWhatTheirLoaderFills does not write to the same rule: for providers, provider
-// keys, budgets, rate limits, agents, folders, prompts, prompt versions, model routers, routing
+// keys, budgets, rate limits, limits, agents, folders, prompts, prompt versions, model routers, routing
 // rules, pricing overrides, virtual MCPs, webhook endpoints, relays, relay routes, plugins and MCP
 // user discoveries it writes rows that together set every column the records are read from, through the
 // store's own writes where it has one, reads them through each kind's loader, and fails for a
 // record field no record fills unless the kind's list names it with the reason its loader leaves it
 // empty. A record that holds a configuration type declared outside the registry (a provider's
-// config, a key, a relay) has that type's fields checked apart, as the MCP client's are; a model
+// config, a key, a relay, a limit's windows) has that type's fields checked apart, as the MCP client's are; a model
 // router's settings are held to the rule by configstore's round trip, and the targets, routing and
 // hashes its loader reads with it here.
 func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
@@ -429,6 +429,22 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc", "rl-provider"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
+
+	// A limit with every column set, and a window with every column set; the window is a record
+	// struct of the limit's, so its fields are checked under Windows.
+	insert(t, db, &tables.TableLimit{
+		ID: "limit-1", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1"), Provider: ptr("openai"), Model: "gpt-4o",
+		CalendarAligned: true, ExcludeCachedReadTokens: true,
+	})
+	insert(t, db, &tables.TableLimitWindow{
+		ID: "window-1", LimitID: "limit-1", ResetPeriod: "1Q", MaxCost: ptr(10.0), MaxTokens: ptr(int64(1000)), MaxRequests: ptr(int64(5)),
+		ResetConfig: &tables.BudgetResetConfig{QuarterStartMonth: 4}, UsageResetAt: &now, CalendarAlignedAt: &now, AlignedFromPeriod: ptr("1M"),
+	})
+	limits, err := LimitsByID(ctx, db, []string{"limit-1"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "limit", limits, map[string]string{
+		"Windows.Limit": "declares the window's foreign key to its limit; the window's limit is the record holding it",
+	})
 
 	upstreamAuth := func(token string) *schemas.UpstreamAuth {
 		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *secret("Bearer " + token)}}

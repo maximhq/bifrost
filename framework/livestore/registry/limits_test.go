@@ -231,6 +231,100 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 	require.Empty(t, rows, "a key with no rate limit has none")
 }
 
+// limitWindowIDs maps each limit record's ID to its windows' IDs, in the order the record holds them.
+func limitWindowIDs(recs []*Limit) map[string][]string {
+	out := make(map[string][]string, len(recs))
+	for _, l := range recs {
+		ids := make([]string, 0, len(l.Windows))
+		for _, w := range l.Windows {
+			ids = append(ids, w.ID)
+		}
+		out[LimitID(l)] = ids
+	}
+	return out
+}
+
+// TestLimitsAreReadWithTheirWindows checks the limit loader: pages walk every limit in ID order
+// across the cursor, each record holding its own windows in ID order and none of another limit's (a
+// limit with no window holds none), each window holds its reset period's length, a read by ID
+// leaves a missing ID out, a window deleted since the last read is gone from the limit's next read,
+// and a window whose stored quarter definition does not decode fails the read.
+func TestLimitsAreReadWithTheirWindows(t *testing.T) {
+	ctx := context.Background()
+	db := newProviderDB(t, nil).DB()
+	insert(t, db,
+		&tables.TableLimit{ID: "limit-a", Scope: "virtual_key", ScopeID: ptr("vk-a")},
+		&tables.TableLimit{ID: "limit-b", Scope: "virtual_key", ScopeID: ptr("vk-a"), Provider: ptr("openai"), CalendarAligned: true},
+		&tables.TableLimit{ID: "limit-c", Scope: "global"},
+	)
+	// Written out of ID order, so the order the record holds comes from the read.
+	insert(t, db,
+		&tables.TableLimitWindow{ID: "w-a-month", LimitID: "limit-a", ResetPeriod: "1M", MaxCost: ptr(200.0)},
+		&tables.TableLimitWindow{ID: "w-b-minute", LimitID: "limit-b", ResetPeriod: "1m", MaxRequests: ptr(int64(60))},
+		&tables.TableLimitWindow{ID: "w-a-hour", LimitID: "limit-a", ResetPeriod: "1h", MaxTokens: ptr(int64(20000))},
+		&tables.TableLimitWindow{ID: "w-a-day", LimitID: "limit-a", ResetPeriod: "1d", MaxCost: ptr(10.0)},
+	)
+
+	var walked []*Limit
+	pages, after := 0, ""
+	for {
+		recs, next, err := LimitsPage(ctx, db, after, 2)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(recs), 2, "a page holds at most the limits asked for")
+		walked = append(walked, recs...)
+		pages++
+		if next == "" {
+			break
+		}
+		after = next
+	}
+	require.Equal(t, 2, pages, "three limits read two at a time take two pages")
+	require.Equal(t, map[string][]string{
+		"limit-a": {"w-a-day", "w-a-hour", "w-a-month"},
+		"limit-b": {"w-b-minute"},
+		"limit-c": {},
+	}, limitWindowIDs(walked), "every limit, each with its own windows in ID order")
+	require.Equal(t, []string{"limit-a", "limit-b", "limit-c"}, []string{LimitID(walked[0]), LimitID(walked[1]), LimitID(walked[2])}, "limits in ID order")
+	require.True(t, walked[1].CalendarAligned, "the limit's own columns are read")
+	require.Equal(t, "openai", *walked[1].Provider)
+	lengths := make(map[string]time.Duration)
+	for _, l := range walked {
+		for _, w := range l.Windows {
+			lengths[w.ID] = w.ParsedResetPeriod
+		}
+	}
+	require.Equal(t, map[string]time.Duration{
+		"w-a-day": 24 * time.Hour, "w-a-hour": time.Hour, "w-a-month": 30 * 24 * time.Hour, "w-b-minute": time.Minute,
+	}, lengths, "each window holds its reset period's length, parsed as it was read")
+
+	recs, err := LimitsByID(ctx, db, []string{"limit-b", "missing", "limit-a"})
+	require.NoError(t, err)
+	require.Equal(t, map[string][]string{
+		"limit-a": {"w-a-day", "w-a-hour", "w-a-month"},
+		"limit-b": {"w-b-minute"},
+	}, limitWindowIDs(recs), "a missing limit is left out")
+
+	require.NoError(t, db.Where("id = ?", "w-a-hour").Delete(&tables.TableLimitWindow{}).Error)
+	recs, err = LimitsByID(ctx, db, []string{"limit-a"})
+	require.NoError(t, err)
+	require.Equal(t, map[string][]string{"limit-a": {"w-a-day", "w-a-month"}}, limitWindowIDs(recs), "a deleted window is gone on the next read")
+
+	recs, err = LimitsByID(ctx, db, nil)
+	require.NoError(t, err)
+	require.Empty(t, recs, "no ID reads no limit")
+
+	require.NoError(t, db.Table("governance_limit_windows").Where("id = ?", "w-b-minute").UpdateColumn("reset_config", "{not json").Error)
+	_, err = LimitsByID(ctx, db, []string{"limit-a", "limit-b"})
+	require.ErrorIs(t, err, configstore.ErrConfigUnreadable, "a window whose quarter definition does not decode fails the read")
+	require.Contains(t, err.Error(), `"limit-b"`, "the error names the limit")
+	_, _, err = LimitsPage(ctx, db, "", 10)
+	require.ErrorIs(t, err, configstore.ErrConfigUnreadable, "and so does a page holding its limit")
+	require.Contains(t, err.Error(), `"limit-b"`, "the error names the limit")
+	recs, err = LimitsByID(ctx, db, []string{"limit-a", "limit-c"})
+	require.NoError(t, err, "a read that reaches no unreadable window loads")
+	require.Len(t, recs, 2)
+}
+
 // postgresAdminDSN reaches the local test Postgres the config store's own tests use
 // (tests/docker-compose.yml).
 const postgresAdminDSN = "host=localhost user=bifrost password=bifrost_password dbname=bifrost port=5432 sslmode=disable"
