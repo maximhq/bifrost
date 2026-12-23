@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { aliasConfigSchema, modelProviderKeySchema, vertexKeyConfigSchema } from "./schemas";
 import { parseVertexEndpointURL } from "../vertexEndpoint";
+import { ProviderFormSchema } from "../schemas/providerForm";
+import { DefaultNetworkConfig } from "@/lib/constants/config";
 
 const secret = (value: string) => ({ value, ref: "" });
 const base = { project_id: secret("my-project"), region: secret("us-central1") };
@@ -159,5 +161,31 @@ describe("Vertex bucket list", () => {
 		const result = vertexKeyConfigSchema.safeParse({ ...base, batch_gcs_config: { buckets: [{ bucket_name: "" }] } });
 		expect(result.success).toBe(false);
 		expect(result.error?.issues.map((issue) => issue.path.join("."))).toContain("batch_gcs_config.buckets.0.bucket_name");
+	});
+
+	it("rejects an empty bucket name in the provider form too", () => {
+		const form = (bucket_name: string) => ({
+			selectedProvider: "vertex",
+			isDirty: true,
+			networkConfig: DefaultNetworkConfig,
+			keys: [
+				{
+					id: "k1",
+					name: "vertex",
+					value: "",
+					models: ["*"],
+					weight: 1,
+					vertex_key_config: { project_id: "my-project", region: "us-central1", batch_gcs_config: { buckets: [{ bucket_name }] } },
+				},
+			],
+		});
+		const result = ProviderFormSchema.safeParse(form(""));
+		expect(result.success).toBe(false);
+		expect(result.error?.issues.map((issue) => issue.path.join("."))).toContain(
+			"keys.0.vertex_key_config.batch_gcs_config.buckets.0.bucket_name",
+		);
+		expect(ProviderFormSchema.safeParse(form("team-batch")).error?.issues.map((issue) => issue.path.join(".")) ?? []).not.toContain(
+			"keys.0.vertex_key_config.batch_gcs_config.buckets.0.bucket_name",
+		);
 	});
 });

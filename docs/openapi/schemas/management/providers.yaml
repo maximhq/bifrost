@@ -164,6 +164,7 @@ VertexKeyConfig:
             properties:
               bucket_name:
                 type: string
+                minLength: 1
               prefix:
                 type: string
                 description: GCS object name prefix. Names a folder, so "jobs" and "jobs/" both mean objects under "jobs/".

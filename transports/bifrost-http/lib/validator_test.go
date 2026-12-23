@@ -5645,7 +5645,9 @@ func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
 	}
 }
 
-// A Vertex key may list the Cloud Storage buckets it serves; each entry needs a bucket name.
+// TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig checks the bucket list a Vertex key may
+// carry: entries with a name and an optional prefix pass, and an entry with no name, an empty
+// name, or an unknown field fails.
 func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig(t *testing.T) {
 	config := func(bucketEntry string) []byte {
 		return []byte(`{
@@ -5673,6 +5675,9 @@ func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig(t *testing.T) {
 	}
 	if err := ValidateConfigSchema(config(`{"prefix": "jobs/"}`), loadLocalSchema(t)); err == nil {
 		t.Error("expected a bucket entry without 'bucket_name' to fail validation")
+	}
+	if err := ValidateConfigSchema(config(`{"bucket_name": ""}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected a bucket entry with an empty 'bucket_name' to fail validation")
 	}
 	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "is_default": true}`), loadLocalSchema(t)); err == nil {
 		t.Error("expected an unknown field inside a bucket entry to fail validation")
