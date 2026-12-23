@@ -355,7 +355,7 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	dumper = t.store.GetLimitCounterDumper(ctx, nil)
+	dumper = t.store.GetLimitCounterDumper(ctx, nil, nil)
 	if err := dumper(ctx); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
@@ -562,7 +562,7 @@ func (t *UsageTracker) Cleanup() error {
 	if err := dumper(context.Background()); err != nil {
 		t.logger.Error("final rate-limit dump on shutdown failed: %v", err)
 	}
-	dumper = t.store.GetLimitCounterDumper(context.Background(), nil)
+	dumper = t.store.GetLimitCounterDumper(context.Background(), nil, nil)
 	if err := dumper(context.Background()); err != nil {
 		t.logger.Error("final limit counter dump on shutdown failed: %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 	"sort"
@@ -299,7 +300,7 @@ type GovernanceStore interface {
 	// Dump operations capture counters and return a writer to invoke after releasing accounting locks.
 	GetRateLimitDumper(ctx context.Context, tokenBaselines map[string]int64, requestBaselines map[string]int64) func(context.Context) error
 	GetBudgetDumper(ctx context.Context, baselines map[string]float64) func(context.Context) error
-	GetLimitCounterDumper(ctx context.Context, remote RemoteUsage) func(context.Context) error
+	GetLimitCounterDumper(ctx context.Context, remote RemoteUsage, remoteKeys iter.Seq[CounterKey]) func(context.Context) error
 	// CleanUpLimitCounters drops the counters of removed windows, and their rows when saved is set.
 	CleanUpLimitCounters(ctx context.Context, saved bool) error
 	// Budget and rate limit status queries for routing with baseline support
@@ -3706,7 +3707,8 @@ func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
 				gs.removedWindows.Put(row.WindowID, struct{}{})
 				continue
 			}
-			st := CounterState{TotalUsage: CounterUsage{Cost: row.Cost, Tokens: row.Tokens, Requests: row.Requests}}
+			saved := CounterUsage{Cost: row.Cost, Tokens: row.Tokens, Requests: row.Requests}
+			st := CounterState{TotalUsage: saved, LastDBUsage: saved}
 			if row.WindowStart != nil {
 				st.Start = unixNanos(*row.WindowStart)
 			}
@@ -3727,28 +3729,49 @@ func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
 }
 
 // GetLimitCounterDumper captures every counter of a held window, with what remote returns for it added,
-// and returns their database writer. The capture does no database I/O, so a caller can release its
+// and returns their database writer. remoteKeys names the counters other nodes hold, so that one this node
+// never charged is saved too; nil names none. The capture does no database I/O, so a caller can release its
 // accounting locks before it writes.
-func (gs *LocalGovernanceStore) GetLimitCounterDumper(_ context.Context, remote RemoteUsage) func(context.Context) error {
+func (gs *LocalGovernanceStore) GetLimitCounterDumper(_ context.Context, remote RemoteUsage, remoteKeys iter.Seq[CounterKey]) func(context.Context) error {
 	if gs.configStore == nil {
 		return func(context.Context) error { return nil }
 	}
+	now := time.Now()
 	var rows []configstoreTables.TableLimitCounter
-	gs.limitCounters.Range(func(key CounterKey, st *CounterState) bool {
-		if _, _, ok := gs.limitOfWindow(key.WindowID); !ok {
-			return true
-		}
+	capture := func(key CounterKey, st *CounterState) {
 		used := st.TotalUsage
 		if remote != nil {
-			used.add(remote(key))
+			used.add(remote(key, st.ResetAt))
 		}
 		rows = append(rows, configstoreTables.TableLimitCounter{
 			WindowID: key.WindowID, ConsumerType: key.ConsumerType, ConsumerID: key.ConsumerID,
 			Cost: used.Cost, Tokens: used.Tokens, Requests: used.Requests,
 			WindowStart: savedInstant(st.Start), UsageResetAt: savedInstant(st.ResetAt), PeriodsFrom: savedInstant(st.PeriodsFrom),
 		})
+	}
+	gs.limitCounters.Range(func(key CounterKey, st *CounterState) bool {
+		if _, _, ok := gs.limitOfWindow(key.WindowID); ok {
+			// As it reads now: usage a Reset Usage cleared is never saved with other nodes' newer usage.
+			cur := gs.currentCounter(key, st, now)
+			capture(key, &cur)
+		}
 		return true
 	})
+	if remoteKeys != nil {
+		for key := range remoteKeys {
+			if _, held := gs.limitCounters.Get(key); held {
+				continue
+			}
+			limit, w, ok := gs.limitOfWindow(key.WindowID)
+			if !ok {
+				continue
+			}
+			if began, ok := gs.consumerBegan(w, key); ok {
+				cur := counterAt(limit, w, began, nil, now)
+				capture(key, &cur)
+			}
+		}
+	}
 	// One order for every node, so two saving at once take their row locks in the same sequence.
 	slices.SortFunc(rows, func(a, b configstoreTables.TableLimitCounter) int {
 		return compareCounterKeys(CounterKey{WindowID: a.WindowID, ConsumerType: a.ConsumerType, ConsumerID: a.ConsumerID},
