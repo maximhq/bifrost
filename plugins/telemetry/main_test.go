@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/valyala/fasthttp"
 )
 
 // newTestPlugin builds a PrometheusPlugin on a fresh registry with no pricing manager (cost
@@ -1443,6 +1444,108 @@ func TestQueueWaitHistogramObservesRecordedWait(t *testing.T) {
 	}
 	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0.04 {
 		t.Fatalf("upstream latency = %vs, want 0.04s: a saturated queue must not move it", got)
+	}
+}
+
+// A custom-dimension header whose value is not valid UTF-8 is recorded with the bad bytes
+// replaced, so the HTTP metrics take it and the scrape stays valid.
+func TestHTTPMiddlewareReplacesInvalidUTF8InDimensionHeaders(t *testing.T) {
+	p, err := Init(&Config{CustomLabels: []string{"env"}}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/v1/chat/completions")
+	req.Header.SetBytesKV([]byte("x-bf-dim-env"), []byte("bad\xffval"))
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	p.HTTPMiddleware(func(*fasthttp.RequestCtx) {})(&ctx)
+
+	mfs, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "http_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "env" && l.GetValue() == "bad\ufffdval" && m.GetCounter().GetValue() == 1 {
+					return
+				}
+			}
+		}
+	}
+	t.Fatal("no http_requests_total series with env=\"bad\ufffdval\"")
+}
+
+func TestHTTPMiddlewareReplacesInvalidUTF8InPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, uri, route, want string
+	}{
+		{"no route template", "http://bifrost/v1/models/%ff", "", "/v1/models/\ufffd"},
+		{"truncated sequence", "http://bifrost/v1/files/a%c3%28b", "", "/v1/files/a\ufffd(b"},
+		{"route template", "http://bifrost/v1/models/%ff", "/v1/models/{model:*}", "/v1/models/{model:*}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			var req fasthttp.Request
+			req.SetRequestURI(tc.uri)
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			if tc.route != "" {
+				ctx.SetUserValue(string(schemas.BifrostContextKeyHTTPRoute), tc.route)
+			}
+			p.HTTPMiddleware(func(c *fasthttp.RequestCtx) { c.SetStatusCode(fasthttp.StatusUnauthorized) })(&ctx)
+
+			mfs, err := p.registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather: %v", err)
+			}
+			for _, mf := range mfs {
+				if mf.GetName() != "http_requests_total" {
+					continue
+				}
+				for _, m := range mf.GetMetric() {
+					for _, l := range m.GetLabel() {
+						if l.GetName() == "path" && l.GetValue() == tc.want && m.GetCounter().GetValue() == 1 {
+							return
+						}
+					}
+				}
+			}
+			t.Fatalf("no http_requests_total series with path=%q", tc.want)
+		})
+	}
+}
+
+// BenchmarkPathLabel measures reading a request's path label in the HTTP middleware: from the
+// route template, from a path no route matched, and from one that is not valid UTF-8.
+func BenchmarkPathLabel(b *testing.B) {
+	for _, tc := range []struct {
+		name, uri, route string
+	}{
+		{"route template", "http://bifrost/v1/models/openai%2Fgpt-4o", "/v1/models/{model:*}"},
+		{"raw path", "http://bifrost/v1/models/openai%2Fgpt-4o", ""},
+		{"raw path invalid", "http://bifrost/v1/models/%ff", ""},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var req fasthttp.Request
+			req.SetRequestURI(tc.uri)
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			if tc.route != "" {
+				ctx.SetUserValue(string(schemas.BifrostContextKeyHTTPRoute), tc.route)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				collectPrometheusKeyValues(&ctx)
+			}
+		})
 	}
 }
 
