@@ -1996,6 +1996,13 @@ func HandleOpenAIChatCompletionStreaming(
 						// report a zero-latency stream start (and zero inter-token latencies).
 						response.ExtraFields.Latency = time.Since(lastChunkTime).Milliseconds()
 						lastChunkTime = time.Now()
+						// The frame was queued for raw capture like every other frame, so drain it
+						// here: without this the next content chunk would attach the queued progress
+						// frame to its own raw bundle and the integration would emit it a second time.
+						if sendBackRawResponse {
+							response.ExtraFields.RawResponse = drainPendingRawFrames()
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatOpenAIChatCompletionChunk
+						}
 						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, &response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
 					}
 					continue

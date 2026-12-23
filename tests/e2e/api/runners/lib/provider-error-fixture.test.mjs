@@ -159,6 +159,11 @@ test("upstream-progress-stream emits prompt_progress only when return_progress i
   const firstContent = frames.findIndex((f) => f.choices && f.choices[0] && f.choices[0].delta && typeof f.choices[0].delta.content === "string" && f.choices[0].delta.content.length > 0);
   assert.ok(firstProgress >= 0, "no progress frame");
   assert.ok(firstContent > firstProgress, "progress frames must precede the first content delta");
+  // Comparing only the first progress frame would pass a response ordered
+  // progress, content, progress, so also require that no progress frame arrives
+  // at or after the first content delta.
+  const lastProgress = frames.reduce((acc, f, i) => (f.prompt_progress ? i : acc), -1);
+  assert.ok(lastProgress < firstContent, "a progress frame arrived after the first content delta");
   const plain = await post(base);
   assert.equal(plain.status, 200);
   const text = await plain.text();

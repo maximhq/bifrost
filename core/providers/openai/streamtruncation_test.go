@@ -3548,11 +3548,14 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 				if !ok {
 					break collect
 				}
-				if chunk == nil || chunk.BifrostChatResponse == nil {
+				if chunk == nil {
 					continue
 				}
 				if chunk.BifrostError != nil {
 					t.Fatalf("unexpected stream error: %+v", chunk.BifrostError)
+				}
+				if chunk.BifrostChatResponse == nil {
+					continue
 				}
 				resp := chunk.BifrostChatResponse
 				now := time.Now()
@@ -3593,4 +3596,54 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 	}
 	t.Run("progress first", func(t *testing.T) { run(t, false) })
 	t.Run("role first", func(t *testing.T) { run(t, true) })
+}
+
+// With raw capture on, every frame is queued before it is dispatched. The progress branch
+// must drain that queue before it sends: otherwise the next content chunk attaches the
+// queued progress frame to its own raw bundle and the integration emits the progress frame
+// twice - once as the normalized progress response and again inside the content raw bundle.
+func TestChatStreamProgressRawResponseIsDrainedByTheProgressChunk(t *testing.T) {
+	frame := func(payload string) string {
+		return `data: {"id":"chatcmpl-raw","object":"chat.completion.chunk","created":1,"model":"repro-model",` + payload + `}` + "\n\n"
+	}
+	server := completeSSEServer(t, frame(`"choices":[],"prompt_progress":{"total":100,"cache":0,"processed":50,"time_ms":500}`)+
+		frame(`"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]`)+
+		frame(`"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]`)+
+		"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := rawCaptureStreamProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	var progressRaw string
+	var allRaw []string
+	for _, chunk := range collectChunks(t, stream) {
+		if chunk.BifrostChatResponse == nil || chunk.BifrostChatResponse.ExtraFields.RawResponse == nil {
+			continue
+		}
+		raw := fmt.Sprintf("%v", chunk.BifrostChatResponse.ExtraFields.RawResponse)
+		allRaw = append(allRaw, raw)
+		if chunk.BifrostChatResponse.PromptProgress != nil {
+			progressRaw = raw
+		}
+	}
+
+	if progressRaw == "" {
+		t.Fatal("the progress chunk carried no raw response: the progress branch did not drain the queued frame")
+	}
+	if !strings.Contains(progressRaw, "prompt_progress") {
+		t.Errorf("the progress chunk's raw response does not carry the progress frame: %s", progressRaw)
+	}
+	// Each upstream frame must appear exactly once across all raw responses: a progress
+	// frame left queued would ride on the next content chunk and be emitted twice.
+	joined := strings.Join(allRaw, "\n\n")
+	if n := strings.Count(joined, "prompt_progress"); n != 1 {
+		t.Errorf("the progress frame should appear exactly once across all raw responses, got %d: %s", n, joined)
+	}
+	if n := strings.Count(joined, `"content":"hello"`); n != 1 {
+		t.Errorf("the content frame should appear exactly once across all raw responses, got %d: %s", n, joined)
+	}
 }
