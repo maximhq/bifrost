@@ -206187,60 +206187,23 @@
       ]
     },
     {
-      "name": "MCP OAuth client registration limit per address (register-limit) [SERIAL]",
-      "description": "Pins the per-address limit on POST /oauth2/register (RFC 7591 dynamic client registration is open by design, and every accepted registration is a stored row). One address may make 60 valid registration attempts per hour; the next is answered 429 temporarily_unavailable with Retry-After and no client_id. Case 1 sends 60 registrations from its pre-request script, each of which must answer 201 or 429 (earlier folders in the same run register from the same address, so some of the allowance may already be spent), then sends one more and expects 429. Case 2 sends a body with no redirect_uris and expects 400: validation runs before the count, so a malformed request is told what is wrong even from an address that is past the limit. This folder uses up the address's allowance for the hour, so it sits after the last folder that registers a client, and a second run against the same server inside that hour gets 429 in those earlier folders; restart the server between runs. Needs mcp_server_auth_mode oauth or both, which the harness profile sets. The case names carry the mcp keyword so PROVIDER=mcp runs keep them, like the other MCP OAuth rows. No provider spend.",
+      "name": "MCP OAuth client registration limit per address (register-limit)",
+      "description": "Pins the wire shape of POST /oauth2/register under the per-address limit (RFC 7591 dynamic client registration is open by design, and every accepted registration is a stored row). One address may make 60 valid registrations per hour per replica. Case 1 sends one valid registration and expects 201 with a client_id, so a limiter that refuses valid registrations fails the run. Case 2 sends a body with no redirect_uris and expects 400: validation runs before the count, so a malformed request is told what is wrong and does not use up the allowance. The exact boundary (registrations 1 to 60 answer 201, the 61st answers 429 temporarily_unavailable with Retry-After) is pinned by the Go test TestHandleRegister_BoundsRegistrationsPerAddress with its own limiter, because every harness folder registers from the same runner address and the count already spent before this folder is unknown. Needs mcp_server_auth_mode oauth or both, which the harness profile sets. The case names carry the mcp keyword so PROVIDER=mcp runs keep them, like the other MCP OAuth rows. No provider spend.",
       "item": [
         {
-          "name": "[EXPECT-429] mcp oauth2 register past 60 registrations from one address - register limit",
+          "name": "[EXPECT-201] mcp oauth2 register a valid client under the limit - register limit",
           "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var unexpected = [];",
-                  "var sent = 0;",
-                  "function next() {",
-                  "  if (sent >= 60) {",
-                  "    pm.collectionVariables.set('registerLimitUnexpected', unexpected.join('; '));",
-                  "    return;",
-                  "  }",
-                  "  sent++;",
-                  "  pm.sendRequest({",
-                  "    url: pm.variables.get('baseUrl') + '/oauth2/register',",
-                  "    method: 'POST',",
-                  "    header: { 'Content-Type': 'application/json' },",
-                  "    body: { mode: 'raw', raw: '{\"client_name\": \"register-limit harness\", \"redirect_uris\": [\"http://127.0.0.1:1234/cb\"]}' }",
-                  "  }, function (err, res) {",
-                  "    if (err) {",
-                  "      unexpected.push('request ' + sent + ': ' + err);",
-                  "    } else if (res.code !== 201 && res.code !== 429) {",
-                  "      unexpected.push('request ' + sent + ': ' + res.code + ' ' + res.text());",
-                  "    }",
-                  "    next();",
-                  "  });",
-                  "}",
-                  "pm.collectionVariables.unset('registerLimitUnexpected');",
-                  "next();"
-                ]
-              }
-            },
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('the 60 registrations before the limit answered 201 or 429 - register limit', function () {",
-                  "  pm.expect(pm.collectionVariables.get('registerLimitUnexpected'), 'failed: ' + pm.collectionVariables.get('registerLimitUnexpected')).to.equal('');",
+                  "pm.test('valid registration under the limit exact response status - register limit', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "pm.test('registration past the limit exact response status - register limit', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(429);",
-                  "});",
-                  "pm.test('registration past the limit says when to retry and issues no client - register limit', function () {",
+                  "pm.test('valid registration under the limit issues a client - register limit', function () {",
                   "  var body = pm.response.json();",
-                  "  pm.expect(body.error, 'failed: ' + pm.response.text()).to.equal('temporarily_unavailable');",
-                  "  pm.expect(body.client_id, 'failed: ' + pm.response.text()).to.equal(undefined);",
-                  "  pm.expect(Number(pm.response.headers.get('Retry-After')), 'failed: Retry-After ' + pm.response.headers.get('Retry-After')).to.be.above(0);",
+                  "  pm.expect(body.client_id, 'failed: ' + pm.response.text()).to.be.a('string').and.not.empty;",
                   "});"
                 ]
               }
@@ -206265,14 +206228,14 @@
           }
         },
         {
-          "name": "[EXPECT-400] mcp oauth2 register with no redirect_uris is still told what is wrong past the limit - register limit",
+          "name": "[EXPECT-400] mcp oauth2 register with no redirect_uris is told what is wrong and not counted - register limit",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('malformed registration past the limit exact response status - register limit', function () {",
+                  "pm.test('malformed registration exact response status - register limit', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
                   "});",
                   "pm.test('malformed registration is refused for its content, not for the limit - register limit', function () {",

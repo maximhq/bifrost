@@ -1891,11 +1891,14 @@ func TestLimitRegistrationsAttachesTheLimit(t *testing.T) {
 }
 
 // Dynamic client registration is open by design (RFC 7591), and every accepted
-// registration is a stored row. One address can register a bounded number of
-// clients per window; past that it is told to retry later and nothing is stored.
+// registration is a stored row. One address can register oauth2RegisterLimit (60)
+// clients per window, each answered 201; the next is told to retry later and
+// nothing is stored. The limiter is the one LimitRegistrations attaches, so the
+// boundary is the shipped one; the wire harness cannot pin it because every
+// harness folder registers from the same runner address.
 func TestHandleRegister_BoundsRegistrationsPerAddress(t *testing.T) {
 	h, store, _ := newIssuanceHandler(t)
-	h.registerLimiter = newIPRateLimiter(3, time.Hour)
+	h.LimitRegistrations()
 
 	const valid = `{"client_name":"limited","redirect_uris":["http://127.0.0.1:1234/cb"]}`
 	register := func(body string) *fasthttp.RequestCtx {
@@ -1917,17 +1920,18 @@ func TestHandleRegister_BoundsRegistrationsPerAddress(t *testing.T) {
 	for range 5 {
 		require.Equal(t, fasthttp.StatusBadRequest, register(`{"client_name":"no redirect uris"}`).Response.StatusCode())
 	}
-	for i := range 3 {
+	for i := range oauth2RegisterLimit {
 		ctx := register(valid)
 		require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "registration %d: %s", i+1, ctx.Response.Body())
 	}
-	require.EqualValues(t, 3, storedClients())
+	require.EqualValues(t, oauth2RegisterLimit, storedClients())
 
 	refused := register(valid)
-	require.Equal(t, fasthttp.StatusTooManyRequests, refused.Response.StatusCode(), string(refused.Response.Body()))
-	assert.NotEmpty(t, string(refused.Response.Header.Peek("Retry-After")))
+	require.Equal(t, fasthttp.StatusTooManyRequests, refused.Response.StatusCode(), "registration %d: %s", oauth2RegisterLimit+1, refused.Response.Body())
+	assert.Equal(t, "3600", string(refused.Response.Header.Peek("Retry-After")))
+	assert.Contains(t, string(refused.Response.Body()), "temporarily_unavailable")
 	assert.NotContains(t, string(refused.Response.Body()), "client_id")
-	assert.EqualValues(t, 3, storedClients(), "a refused registration stores nothing")
+	assert.EqualValues(t, oauth2RegisterLimit, storedClients(), "a refused registration stores nothing")
 }
 
 // The registration limiter runs on every valid registration. The benchmark covers an address
