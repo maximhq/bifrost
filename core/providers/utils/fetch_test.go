@@ -158,6 +158,60 @@ func TestFetchAndEncodeURL_ErrorsAreRedacted(t *testing.T) {
 	}
 }
 
+// TestFetchAndEncodeURL_FailureIsACallerError pins that a resource that cannot be fetched is
+// answered with a 400 naming the cause, through any wrapping a converter adds, while a
+// canceled request and an unreachable proxy, which are not the caller's input, are not.
+func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/huge.png" {
+			_, _ = w.Write(make([]byte, maxFetchBytes+1))
+			return
+		}
+		http.NotFound(w, r)
+	})
+	proxied := func(proxyURL string) context.Context {
+		return context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{
+			Type: schemas.HTTPProxy,
+			URL:  schemas.NewSecretVar(proxyURL),
+		})
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name        string
+		ctx         context.Context
+		url         string
+		wantMessage string // empty when the failure is not the caller's
+	}{
+		{"not found", proxied(proxy.URL), "http://203.0.113.10/gone.png?sig=SECRET", `fetch "http://203.0.113.10/gone.png" returned non-2xx status 404`},
+		{"over the size limit", proxied(proxy.URL), "http://203.0.113.10/huge.png", "limit"},
+		{"unsupported scheme", t.Context(), "ftp://example.com/x.png", `unsupported URL scheme "ftp"`},
+		{"non-public address", t.Context(), "http://10.0.0.1/x.png", "non-public address"},
+		{"host does not resolve", t.Context(), "http://no-such-host.invalid/x.png", "DNS lookup failed"},
+		{"canceled request", canceled, "http://10.0.0.1/x.png", ""},
+		{"unreachable proxy", proxied("http://127.0.0.1:1"), "http://203.0.113.10/x.png", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := FetchAndEncodeURL(tt.ctx, tt.url)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			bifrostErr, ok := AsBifrostBadRequestError(fmt.Errorf("failed to convert image: %w", err))
+			if ok != (tt.wantMessage != "") {
+				t.Fatalf("reported as a caller error = %v for %v", ok, err)
+			}
+			if ok && !strings.Contains(bifrostErr.Error.Message, tt.wantMessage) {
+				t.Errorf("message = %q, want it to contain %q", bifrostErr.Error.Message, tt.wantMessage)
+			}
+			if IsInvalidRequestError(err) {
+				t.Error("a converter that may leave an unreachable resource out must still be able to")
+			}
+		})
+	}
+}
+
 // TestFetchAndEncodeURL_KeepsFetchUserAgent pins that a remote file fetch sends its own
 // bifrost-fetch/1 User-Agent whether the Bifrost User-Agent is on or off: the fetch sets
 // it before DoHTTPRequest, which keeps any User-Agent other than the library default. The

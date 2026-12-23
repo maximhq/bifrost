@@ -2114,6 +2114,26 @@ func TestInlineRemoteURLSourcesForwardsUnfetchableSchemes(t *testing.T) {
 	}
 }
 
+// TestInlineURLSourcesErrorReportsAnUnfetchableURLAsBadRequest: Claude on Vertex takes no URL
+// source, so bifrost downloads it. A URL that cannot be fetched is the caller's to fix, a 400;
+// any other inlining failure stays an operation error.
+func TestInlineURLSourcesErrorReportsAnUnfetchableURLAsBadRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, _, _, err := (&VertexProvider{}).resolveURLSource(ctx, schemas.Key{}, "http://127.0.0.1/doc.pdf", true)
+	if err == nil {
+		t.Fatal("expected the loopback fetch to be refused")
+	}
+	bifrostErr := inlineURLSourcesError("failed to inline URL sources", fmt.Errorf("wrapped: %w", err))
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %v, want 400 for %v", bifrostErr.StatusCode, err)
+	}
+	if other := inlineURLSourcesError("failed to inline URL sources", errors.New("boom")); other.StatusCode != nil {
+		t.Errorf("status = %d for an internal failure, want none", *other.StatusCode)
+	}
+}
+
 // TestVertexGeminiGCSFileURLSurvivesInlining is the end-to-end regression for the
 // reported failure: a video file block carrying a gs:// URI must reach the Gemini
 // converter intact and come out as a fileData part. TestVertexGeminiImageURLSchemesAllowGCS

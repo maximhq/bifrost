@@ -395216,6 +395216,150 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. An image URL that cannot be fetched is a 400 (unfetchable url source) (#9541)",
+      "description": "Claude on Bedrock and Vertex takes no URL source, so the gateway downloads the image and sends the bytes. A download that failed was answered with a 500 api_error (\"failed to convert bifrost request to the expected provider request body\"), which clients retry although the request can never succeed. It is now a 400 invalid_request_error that names the URL without its query and says why the fetch failed. The URL is a private address, which the fetcher refuses at once, so the cases need no network and never reach the provider (no cost). 600.1 and 600.2 pin Bedrock (non-streaming and streaming), 600.3 pins Vertex.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 600.1 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages unfetchable image url - #9541",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock: an image URL that cannot be fetched is a 400 naming the URL - #9541', function () {",
+                  "  var txt = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + txt).to.equal(400);",
+                  "  var err = pm.response.json().error || {};",
+                  "  pm.expect(err.type, txt).to.equal('invalid_request_error');",
+                  "  pm.expect(err.message, txt).to.include('http://10.0.0.1/x.png');",
+                  "  pm.expect(txt, 'the URL query is a credential').to.not.include('SECRET');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"image\",\n          \"source\": {\n            \"type\": \"url\",\n            \"url\": \"http://10.0.0.1/x.png?sig=SECRET\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 600.2 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages streaming unfetchable image url - #9541",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock stream: an image URL that cannot be fetched is a 400 naming the URL - #9541', function () {",
+                  "  var txt = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + txt).to.equal(400);",
+                  "  var err = pm.response.json().error || {};",
+                  "  pm.expect(err.type, txt).to.equal('invalid_request_error');",
+                  "  pm.expect(err.message, txt).to.include('http://10.0.0.1/x.png');",
+                  "  pm.expect(txt, 'the URL query is a credential').to.not.include('SECRET');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"image\",\n          \"source\": {\n            \"type\": \"url\",\n            \"url\": \"http://10.0.0.1/x.png?sig=SECRET\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe.\"\n        }\n      ]\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 600.3 vertex/claude-sonnet-4-6 /anthropic/v1/messages unfetchable image url - #9541",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex: an image URL that cannot be fetched is a 400 naming the URL - #9541', function () {",
+                  "  var txt = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + txt).to.equal(400);",
+                  "  var err = pm.response.json().error || {};",
+                  "  pm.expect(err.type, txt).to.equal('invalid_request_error');",
+                  "  pm.expect(err.message, txt).to.include('http://10.0.0.1/x.png');",
+                  "  pm.expect(txt, 'the URL query is a credential').to.not.include('SECRET');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-4-6\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"image\",\n          \"source\": {\n            \"type\": \"url\",\n            \"url\": \"http://10.0.0.1/x.png?sig=SECRET\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

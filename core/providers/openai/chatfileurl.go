@@ -116,8 +116,8 @@ func extensionMatchesMediaType(ext, mediaType string) bool {
 // Blocks that already carry a file_id or file_data are left untouched.
 // Returns a plain error rather than a *schemas.BifrostError: every caller runs inside
 // CheckContextAndGetRequestBody's converter closure, which already wraps a returned error as
-// NewBifrostOperationError(ErrRequestBodyConversion, err). Building the structured error here would
-// duplicate that and then be discarded.
+// NewBifrostOperationError(ErrRequestBodyConversion, err), or as a 400 when the fetch failed.
+// Building the structured error here would duplicate that and then be discarded.
 func ResolveChatFileURLs(ctx *schemas.BifrostContext, provider schemas.ModelProvider, req *OpenAIChatRequest) error {
 	if req == nil || (provider != schemas.OpenAI && provider != schemas.Azure) {
 		return nil

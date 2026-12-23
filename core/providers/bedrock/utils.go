@@ -2822,7 +2822,7 @@ func convertImageToBedrockSource(ctx context.Context, model, imageURL string) (*
 	} else if strings.HasPrefix(imageURL, "s3://") {
 		// Same guard the document path carries, for the same reason: bedrockS3LocationFromURL
 		// rejects a bucket with no object key, and falling through hands the reference to the
-		// http(s) fetch path, whose "scheme s3 is not allowed" refusal is both a 500 and untrue
+		// http(s) fetch path, whose "scheme s3 is not allowed" refusal is untrue
 		// on a model that reads s3Location. The caller mistyped a URI; tell them that.
 		return nil, providerUtils.InvalidRequestErrorf("invalid s3:// image reference %q: expected s3://bucket/key", imageURL)
 	}
