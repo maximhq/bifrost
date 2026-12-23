@@ -129,7 +129,7 @@ resource "google_service_account" "bifrost" {
   lifecycle {
     precondition {
       condition     = var.service != "cloud-run" || contains(["*", "0.0.0.0/0", "::/0"], var.allowed_cidr) || var.ingress_cidr_enforced_by_caller
-      error_message = "allowed_cidr is narrower than 0.0.0.0/0, but it does not restrict a Cloud Run service: its run.app URL is reached without any network rule the module can write, and neither the service's ingress setting nor the IAM members granted roles/run.invoker filter by source address. Only a load balancer of yours in front that enforces it (for example with a Cloud Armor policy), with the service's ingress limited to internal and Cloud Load Balancing, which blocks direct internet access to the run.app URL (internal sources that setting admits, such as VPC, Shared VPC, VPN or Interconnect networks, can still reach the URL directly and skip the load balancer's policy). Set that up and set ingress_cidr_enforced_by_caller = true, or leave allowed_cidr open."
+      error_message = "allowed_cidr is narrower than 0.0.0.0/0, but it does not restrict a Cloud Run service: its run.app URL is reached without any network rule the module can write, and neither the service's ingress setting (cloud_run_ingress) nor the IAM members allowed to invoke it (cloud_run_invoker_members) filter by source address. Only a load balancer of yours in front that enforces it (for example with a Cloud Armor policy), with the service's ingress limited to internal and Cloud Load Balancing (cloud_run_ingress = \"INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER\"), which blocks direct internet access to the run.app URL (internal sources that setting admits, such as VPC, Shared VPC, VPN or Interconnect networks, can still reach the URL directly and skip the load balancer's policy). Set that up and set ingress_cidr_enforced_by_caller = true, or leave allowed_cidr open."
     }
   }
 }
@@ -247,6 +247,11 @@ module "cloud_run" {
   # Optional features
   create_load_balancer = var.create_load_balancer
   domain_name          = var.domain_name
+
+  # Who can invoke the service and from which networks
+  allow_unauthenticated = var.cloud_run_allow_unauthenticated
+  ingress               = var.cloud_run_ingress
+  invoker_members       = var.cloud_run_invoker_members
 
   # The first revision reads its secrets and opens the instance as soon as it
   # starts, so the grants it needs exist before it.

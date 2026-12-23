@@ -52,7 +52,10 @@ case "$1" in
     elif [ "$2" = pull ]; then exit 0
     else echo "No state file was found!" >&2; exit 1; fi
     if [ "$2" = pull ]; then printf '%s\n' "$S"; elif ! grep -qE '"resources":[[:space:]]*\[[[:space:]]*\]' <<<"$S"; then echo "${TF_REMOTE_STATE:-random_id.suffix}"; fi ;;
-  output) case "${3:-}" in service_url) echo http://lb.example ;; setup_token) echo tok-k8s ;; cluster_name) echo tf-cluster ;; cluster_region) echo tf-region ;; cluster_project) echo tf-project ;; cluster_resource_group) echo tf-rg ;; esac ;;
+  # TF_SERVICE_TYPE stands for the example's service_type (ClusterIP, its
+  # default, unless set): with ClusterIP the
+  # example's service_url is null, which `terraform output -raw` refuses.
+  output) case "${3:-}" in service_url) if [ "${TF_SERVICE_TYPE:-ClusterIP}" = LoadBalancer ]; then echo http://lb.example; else echo "Error: Unsupported value for raw output" >&2; exit 1; fi ;; service_type) if [ "${TF_SERVICE_TYPE_FAIL:-0}" = 1 ]; then echo "Error: Output \"service_type\" not found" >&2; exit 1; fi; echo "${TF_SERVICE_TYPE:-ClusterIP}" ;; kubernetes_namespace) echo bifrost ;; service_name) echo bifrost-service ;; setup_token) echo tok-k8s ;; cluster_name) echo tf-cluster ;; cluster_region) echo tf-region ;; cluster_project) echo tf-project ;; cluster_resource_group) echo tf-rg ;; esac ;;
   *) echo "unexpected: terraform $*" >&2; exit 1 ;;
 esac
 STUB
@@ -76,7 +79,8 @@ if run "$WORK/tfbin:$WORK/tools"; then
   grep -q '^kubeconfig_context=' "$WORK/calls" || fail "first run: TF_VAR_kubeconfig_context must be exported before the phase 2 apply; without it a stale kubeconfig_context in terraform.tfvars points the kubernetes provider at the wrong cluster"
   [[ "$(grep -c '^terraform apply ' "$WORK/calls")" == 2 ]] || fail "first run: expected two applies, got $(grep -c '^terraform apply ' "$WORK/calls")"
   grep -q 'tok-k8s' "$WORK/log" || fail "first run: setup token not printed"
-  grep -q 'http://lb.example' "$WORK/log" || fail "first run: service URL not printed"
+  grep -q 'port-forward --address 127.0.0.1 svc/bifrost-service 8080:80' "$WORK/log" || fail "first run: the default ClusterIP deploy must print the loopback port-forward line"
+  grep -q 'http://lb.example' "$WORK/log" && fail "first run: the default ClusterIP deploy must not print a public URL"
 else
   cat "$WORK/log" >&2; fail "first run: script exited non-zero"
 fi
@@ -348,6 +352,275 @@ pin_run TF_INIT_FAIL=1 && fail "AKS-PIN-17: a failing terraform init must stop a
 cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AKS-PIN-17: a rerun whose terraform init failed changed terraform.tfvars"
 pin_reset
 rm -f "$PIN_FILE"
+
+# The exposure cases replace sleep so a script that still polls for a
+# public address fails at once instead of after its full wait.
+mkdir -p "$WORK/nosleep"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/nosleep/sleep"
+chmod +x "$WORK/nosleep/sleep"
+
+# AKS-EXPOSE-1: with the example's default ClusterIP Service the script does not
+# wait for a public address and prints how to reach the dashboard through a
+# loopback port-forward: the kube context, the namespace and the Service.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TF_SERVICE_TYPE=ClusterIP run "$WORK/nosleep:$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Waiting for the public load balancer' "$WORK/log" && fail "AKS-EXPOSE-1: a ClusterIP deploy must not wait for a public load balancer address"
+  grep -q '^terraform refresh' "$WORK/calls" && fail "AKS-EXPOSE-1: a ClusterIP deploy must not poll terraform refresh for a public address"
+  grep -q 'http://lb.example' "$WORK/log" && fail "AKS-EXPOSE-1: a ClusterIP deploy must not print a public URL"
+  pf="$(grep -E 'kubectl .*port-forward' "$WORK/log" | head -n 1 || true)"
+  [ -n "$pf" ] || fail "AKS-EXPOSE-1: no kubectl port-forward line printed; log: $(tr '\n' ' ' < "$WORK/log")"
+  grep -Eq -- '(-n|--namespace)[ =]+bifrost' <<<"$pf" || fail "AKS-EXPOSE-1: the port-forward line must name the namespace, got: $pf"
+  grep -Eq 'svc/[A-Za-z0-9-]+' <<<"$pf" || fail "AKS-EXPOSE-1: the port-forward line must name the Service, got: $pf"
+  grep -q '0\.0\.0\.0' <<<"$pf" && fail "AKS-EXPOSE-1: the port-forward line must bind loopback only, got: $pf"
+  grep -q -- '--address' <<<"$pf" && ! grep -Eq -- '--address[ =](127\.0\.0\.1|localhost)' <<<"$pf" && fail "AKS-EXPOSE-1: --address must be loopback, got: $pf"
+  grep -qF 'tf-cluster' "$WORK/log" || fail "AKS-EXPOSE-1: the kube context (tf-cluster) must be printed"
+  grep -q 'tok-k8s' "$WORK/log" || fail "AKS-EXPOSE-1: the setup token must still be printed"
+else
+  cat "$WORK/log" >&2; fail "AKS-EXPOSE-1: a ClusterIP deploy exited non-zero"
+fi
+
+# AKS-EXPOSE-2: an operator who chose a LoadBalancer Service still gets the
+# public URL, as today.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TF_SERVICE_TYPE=LoadBalancer run "$WORK/nosleep:$WORK/tfbin:$WORK/tools"; then
+  grep -q 'http://lb.example' "$WORK/log" || fail "AKS-EXPOSE-2: a LoadBalancer deploy must print the public URL"
+  grep -q 'tok-k8s' "$WORK/log" || fail "AKS-EXPOSE-2: the setup token must be printed"
+else
+  cat "$WORK/log" >&2; fail "AKS-EXPOSE-2: a LoadBalancer deploy exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-DIGEST-1: BIFROST_IMAGE_DIGEST pins the image: a new terraform.tfvars
+# gets image_digest, and the settings show <repository>@<digest>.
+DIGEST="sha256:$(printf 'ab%.0s' $(seq 1 32))"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export BIFROST_IMAGE_DIGEST="$DIGEST"
+if run "$WORK/tfbin:$WORK/tools"; then
+  grep -qxF "image_digest     = \"$DIGEST\"" "$EXAMPLE/terraform.tfvars" || fail "AKS-DIGEST-1: terraform.tfvars lacks image_digest = \"$DIGEST\""
+  grep -qF "@$DIGEST" "$WORK/log" || fail "AKS-DIGEST-1: the settings must show the image pinned by digest"
+else
+  cat "$WORK/log" >&2; fail "AKS-DIGEST-1: script exited non-zero"
+fi
+
+# AKS-DIGEST-2: a malformed digest stops the script before it writes
+# terraform.tfvars.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export BIFROST_IMAGE_DIGEST="latest"
+if run "$WORK/tfbin:$WORK/tools"; then
+  fail "AKS-DIGEST-2: a malformed BIFROST_IMAGE_DIGEST must stop the script"
+fi
+[ ! -f "$EXAMPLE/terraform.tfvars" ] || fail "AKS-DIGEST-2: terraform.tfvars was written for a malformed digest"
+grep -q 'BIFROST_IMAGE_DIGEST must be' "$WORK/log" || fail "AKS-DIGEST-2: the error must name BIFROST_IMAGE_DIGEST; log: $(tr '\n' ' ' < "$WORK/log")"
+unset BIFROST_IMAGE_DIGEST
+
+# AKS-DIGEST-3: without a digest the written terraform.tfvars has no
+# image_digest, so the tag decides the image.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'image_digest' "$EXAMPLE/terraform.tfvars" && fail "AKS-DIGEST-3: terraform.tfvars must not set image_digest without BIFROST_IMAGE_DIGEST"
+else
+  cat "$WORK/log" >&2; fail "AKS-DIGEST-3: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-KCTX-1: phase 2 applies to the context the script just wrote, through
+# explicit -var flags, also when a kept terraform.tfvars names another
+# context and kubeconfig file, and the port-forward line names the same ones.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+run "$WORK/tfbin:$WORK/tools" >/dev/null 2>&1 || true
+printf 'kubeconfig_context = "stale-ctx"\nkubeconfig_path    = "/stale/kubeconfig"\n' >> "$EXAMPLE/terraform.tfvars"
+if run "$WORK/tfbin:$WORK/tools"; then
+  pf="$(grep -E 'kubectl .*port-forward' "$WORK/log" | head -n 1 || true)"
+  ctx="$(sed -n 's/.*--context \([^ ]*\).*/\1/p' <<<"$pf")"
+  cfg="$(sed -n 's/.*--kubeconfig \([^ ]*\).*/\1/p' <<<"$pf")"
+  apply_line="$(grep '^terraform apply' "$WORK/calls" | grep -v -- '-target' | tail -n 1)"
+  [ -n "$ctx" ] && [ -n "$cfg" ] || fail "AKS-KCTX-1: the port-forward line must name --context and --kubeconfig, got: $pf"
+  grep -qF -- "kubeconfig_context=$ctx" <<<"$apply_line" || fail "AKS-KCTX-1: phase 2 must apply with -var kubeconfig_context=$ctx, got: $apply_line"
+  grep -qF -- "kubeconfig_path=$cfg" <<<"$apply_line" || fail "AKS-KCTX-1: phase 2 must apply with -var kubeconfig_path=$cfg, got: $apply_line"
+  grep -q 'stale' <<<"$pf" && fail "AKS-KCTX-1: the port-forward line must not name the stale context or file"
+else
+  cat "$WORK/log" >&2; fail "AKS-KCTX-1: script exited non-zero"
+fi
+
+# AKS-STYPE-1: an unreadable service_type stops the script with a message
+# instead of entering the public address wait.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export TF_SERVICE_TYPE_FAIL=1
+if run "$WORK/nosleep:$WORK/tfbin:$WORK/tools"; then
+  fail "AKS-STYPE-1: an unreadable service_type must fail the script"
+fi
+grep -q 'Could not read the service_type output' "$WORK/log" || fail "AKS-STYPE-1: the failure must say service_type could not be read; log: $(tail -3 "$WORK/log" | tr '\n' ' ')"
+grep -q '^terraform refresh' "$WORK/calls" && fail "AKS-STYPE-1: no public address wait after an unreadable service_type"
+unset TF_SERVICE_TYPE_FAIL
+
+# AKS-IMG-1: on a rerun the settings show the image the kept terraform.tfvars
+# deploys, not BIFROST_IMAGE_DIGEST.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+run "$WORK/tfbin:$WORK/tools" >/dev/null 2>&1 || true
+sed -i.bak 's/^image_tag *=.*/image_tag        = "v1.2.3"/' "$EXAMPLE/terraform.tfvars" && rm -f "$EXAMPLE/terraform.tfvars.bak"
+export BIFROST_IMAGE_DIGEST="sha256:$(printf 'cd%.0s' $(seq 1 32))"
+if run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Image: *maximhq/bifrost:v1.2.3' "$WORK/log" || fail "AKS-IMG-1: the settings must show the kept image maximhq/bifrost:v1.2.3; log: $(grep 'Image:' "$WORK/log")"
+  grep -q '@sha256:cdcd' "$WORK/log" && fail "AKS-IMG-1: the settings must not show a digest the kept file does not hold"
+else
+  cat "$WORK/log" >&2; fail "AKS-IMG-1: script exited non-zero"
+fi
+unset BIFROST_IMAGE_DIGEST
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-DESTROY-1: every teardown line names the kubeconfig file and context
+# phase 2 applied with, on the ClusterIP and the LoadBalancer exit, also when a
+# kept terraform.tfvars names stale ones.
+for stype in ClusterIP LoadBalancer; do
+  rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+  run "$WORK/nosleep:$WORK/tfbin:$WORK/tools" >/dev/null 2>&1 || true
+  printf 'kubeconfig_context = "stale-ctx"\nkubeconfig_path    = "/stale/kubeconfig"\n' >> "$EXAMPLE/terraform.tfvars"
+  if TF_SERVICE_TYPE=$stype run "$WORK/nosleep:$WORK/tfbin:$WORK/tools"; then
+    apply_line="$(grep '^terraform apply' "$WORK/calls" | grep -v -- '-target' | tail -n 1)"
+    ctx="$(sed -n 's/.*kubeconfig_context=\([^ ]*\).*/\1/p' <<<"$apply_line")"
+    cfg="$(sed -n 's/.*kubeconfig_path=\([^ ]*\).*/\1/p' <<<"$apply_line")"
+    destroy_lines="$(grep 'terraform destroy' "$WORK/log" || true)"
+    [ -n "$destroy_lines" ] || fail "AKS-DESTROY-1 ($stype): no teardown line printed"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      grep -qF -- "kubeconfig_context=$ctx" <<<"$line" || fail "AKS-DESTROY-1 ($stype): teardown must pass kubeconfig_context=$ctx, got: $line"
+      grep -qF -- "kubeconfig_path=$cfg" <<<"$line" || fail "AKS-DESTROY-1 ($stype): teardown must pass kubeconfig_path=$cfg, got: $line"
+      grep -q 'stale' <<<"$line" && fail "AKS-DESTROY-1 ($stype): teardown must not name the stale context or file: $line"
+    done <<<"$destroy_lines"
+  else
+    cat "$WORK/log" >&2; fail "AKS-DESTROY-1 ($stype): script exited non-zero"
+  fi
+done
+
+# AKS-IMG-2: the settings say where the image comes from: the saved
+# terraform.tfvars, with TF_VAR_image_digest filling a value it omits; and a
+# *.auto.tfvars file, which outranks terraform.tfvars, is named instead of a
+# guess.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+run "$WORK/tfbin:$WORK/tools" >/dev/null 2>&1 || true
+if TF_VAR_image_digest="sha256:$(printf 'ab%.0s' $(seq 1 32))" run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Image: *maximhq/bifrost@sha256:abab' "$WORK/log" || fail "AKS-IMG-2: TF_VAR_image_digest fills the digest the kept file omits; log: $(grep 'Image:' "$WORK/log")"
+  grep -q 'saved terraform.tfvars' "$WORK/log" || fail "AKS-IMG-2: the settings must say the image is read from the saved terraform.tfvars; log: $(grep -A1 'Image:' "$WORK/log")"
+else
+  cat "$WORK/log" >&2; fail "AKS-IMG-2: script exited non-zero"
+fi
+printf 'image_tag = "v9.9.9"\n' > "$EXAMPLE/override.auto.tfvars"
+if run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Image: .*override.auto.tfvars' "$WORK/log" || fail "AKS-IMG-2: an auto tfvars file decides the image and must be named; log: $(grep 'Image:' "$WORK/log")"
+else
+  cat "$WORK/log" >&2; fail "AKS-IMG-2: script exited non-zero with an auto tfvars file"
+fi
+rm -f "$EXAMPLE/override.auto.tfvars" "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-IMG-3: a digest that comes only from TF_VAR_image_digest is shown but
+# never written to the new terraform.tfvars, so a rerun without it shows the
+# tag again.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+env_digest="sha256:$(printf 'ef%.0s' $(seq 1 32))"
+if TF_VAR_image_digest="$env_digest" run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'image_digest' "$EXAMPLE/terraform.tfvars" && fail "AKS-IMG-3: TF_VAR_image_digest must not be written to terraform.tfvars: $(grep image_digest "$EXAMPLE/terraform.tfvars")"
+  grep -q "Image: *maximhq/bifrost@$env_digest" "$WORK/log" || fail "AKS-IMG-3: the first run must show the digest Terraform takes from TF_VAR_image_digest; log: $(grep 'Image:' "$WORK/log")"
+else
+  cat "$WORK/log" >&2; fail "AKS-IMG-3: first run exited non-zero"
+fi
+if run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Image: *maximhq/bifrost:latest' "$WORK/log" || fail "AKS-IMG-3: a rerun without the variable must show the tag; log: $(grep 'Image:' "$WORK/log")"
+else
+  cat "$WORK/log" >&2; fail "AKS-IMG-3: rerun exited non-zero"
+fi
+
+# AKS-IMG-4: an explicit image_digest = null in the kept file is set, not
+# omitted, so TF_VAR_image_digest does not change what is shown.
+printf 'image_digest = null\n' >> "$EXAMPLE/terraform.tfvars"
+if TF_VAR_image_digest="$env_digest" run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Image: *maximhq/bifrost:latest' "$WORK/log" || fail "AKS-IMG-4: image_digest = null must win over TF_VAR_image_digest in the display; log: $(grep 'Image:' "$WORK/log")"
+else
+  cat "$WORK/log" >&2; fail "AKS-IMG-4: script exited non-zero"
+fi
+# An assignment the script cannot read is reported, not guessed.
+sed -i.bak 's/^image_digest = null$/image_digest = var.other/' "$EXAMPLE/terraform.tfvars" && rm -f "$EXAMPLE/terraform.tfvars.bak"
+if run "$WORK/tfbin:$WORK/tools"; then
+  grep -q 'Image: *decided by terraform.tfvars' "$WORK/log" || fail "AKS-IMG-4: an unreadable image_digest must be reported, not guessed; log: $(grep 'Image:' "$WORK/log")"
+else
+  grep -q 'Image: *decided by terraform.tfvars' "$WORK/log" || { cat "$WORK/log" >&2; fail "AKS-IMG-4: an unreadable image_digest must be reported"; }
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-TFVARS-VALUE: a name prefix, region, repository or project id that would
+# break out of its quotes in terraform.tfvars stops the script before the file
+# is written.
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if BIFROST_NAME_PREFIX='bad"prefix' run "$WORK/tfbin:$WORK/tools"; then
+  fail "AKS-TFVARS-VALUE (name prefix): a value with a quote must stop the script"
+else
+  grep -q 'name_prefix' "$WORK/log" || fail "AKS-TFVARS-VALUE (name prefix): the refusal must name name_prefix; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AKS-TFVARS-VALUE (name prefix): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if BIFROST_IMAGE_REPOSITORY='evil"repo' run "$WORK/tfbin:$WORK/tools"; then
+  fail "AKS-TFVARS-VALUE (repository): a value with a quote must stop the script"
+else
+  grep -q 'image_repository' "$WORK/log" || fail "AKS-TFVARS-VALUE (repository): the refusal must name image_repository; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AKS-TFVARS-VALUE (repository): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if AZURE_LOCATION='us-east-1"x' run "$WORK/tfbin:$WORK/tools"; then
+  fail "AKS-TFVARS-VALUE (region): a value with a quote must stop the script"
+else
+  grep -q 'region' "$WORK/log" || fail "AKS-TFVARS-VALUE (region): the refusal must name region; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AKS-TFVARS-VALUE (region): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-TFVARS-TAG: an image tag from BIFROST_IMAGE_TAG outside OCI tag syntax
+# stops the script before terraform.tfvars is written; a valid custom tag is
+# written as given.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if BIFROST_IMAGE_TAG='v1"x' run "$WORK/tfbin:$WORK/tools"; then
+  fail "AKS-TFVARS-TAG: an image tag with a quote must stop the script"
+else
+  grep -q 'image_tag' "$WORK/log" || fail "AKS-TFVARS-TAG: the refusal must name image_tag; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AKS-TFVARS-TAG: terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if BIFROST_IMAGE_TAG=my_build-1.2.3 run "$WORK/tfbin:$WORK/tools"; then
+  grep -q '^image_tag *= *"my_build-1.2.3"' "$EXAMPLE/terraform.tfvars" \
+    || fail "AKS-TFVARS-TAG: a valid custom tag must be written as given: $(grep image_tag "$EXAMPLE/terraform.tfvars")"
+else
+  cat "$WORK/log" >&2; fail "AKS-TFVARS-TAG: a valid custom tag must not stop the script"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-CLOUDSHELL: the dashboard steps say how a browser reaches the
+# loopback port-forward when the script ran in a cloud shell, and how to run
+# the port-forward on your own computer instead.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TF_SERVICE_TYPE=ClusterIP run "$WORK/nosleep:$WORK/tfbin:$WORK/tools"; then
+  grep -qF 'web preview' "$WORK/log" || fail "AKS-CLOUDSHELL: the dashboard steps must name web preview; log: $(grep -A3 'Dashboard:' "$WORK/log" | tr '\\n' ' ')"
+  grep -qF 'az aks get-credentials' "$WORK/log" || fail "AKS-CLOUDSHELL: the dashboard steps must name az aks get-credentials; log: $(grep -A3 'Dashboard:' "$WORK/log" | tr '\\n' ' ')"
+else
+  cat "$WORK/log" >&2; fail "AKS-CLOUDSHELL: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AKS-DIGEST-RERUN: a rerun keeps terraform.tfvars, which decides the image, so
+# an inherited malformed BIFROST_IMAGE_DIGEST is not read and does not stop it;
+# a new deployment still refuses it.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run "$WORK/tfbin:$WORK/tools"; then
+  cp "$EXAMPLE/terraform.tfvars" "$WORK/rerun-kept.tfvars"
+  if BIFROST_IMAGE_DIGEST=latest run "$WORK/tfbin:$WORK/tools"; then
+    cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/rerun-kept.tfvars" || fail "AKS-DIGEST-RERUN: the rerun must keep terraform.tfvars as it was"
+  else
+    fail "AKS-DIGEST-RERUN: a rerun with a kept terraform.tfvars must ignore BIFROST_IMAGE_DIGEST; log: $(tr '\n' ' ' < "$WORK/log" | cut -c1-400)"
+  fi
+else
+  cat "$WORK/log" >&2; fail "AKS-DIGEST-RERUN: first run exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
 
 if [[ $FAILED -ne 0 ]]; then
   exit 1

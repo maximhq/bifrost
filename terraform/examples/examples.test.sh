@@ -132,6 +132,57 @@ for dir in "$ROOT"/*/; do
   [[ "$without" == '"latest"' ]] || fail "EX-DEFAULT-LATEST ($name): variables.tf image_tag default is $without, expected \"latest\""
 done
 
+# eval_var <example-dir> <variable>: the variable as a run of that example
+# sees it with no tfvars file, from its variables.tf alone.
+eval_var() {
+  local dir="$WORK/evalvar"
+  rm -rf "${dir:?}"; mkdir -p "$dir"
+  cp "$1/variables.tf" "$dir/"
+  (cd "$dir" && echo "var.$2" | "$TERRAFORM" console -input=false -no-color)
+}
+
+# EX-K8S-CLUSTERIP: the Kubernetes examples with a service_type input default
+# to ClusterIP, so a run with the defaults has no public address.
+for name in aws-eks-postgres azure-aks-postgres gcp-gke-postgres; do
+  got="$(eval_var "$ROOT/$name" service_type 2>"$WORK/err")" \
+    || { fail "EX-K8S-CLUSTERIP ($name): service_type does not evaluate: $(tr '\n' ' ' < "$WORK/err")"; continue; }
+  [[ "$got" == '"ClusterIP"' ]] || fail "EX-K8S-CLUSTERIP ($name): service_type default is $got, expected \"ClusterIP\""
+done
+
+# EX-K8S-NO-INGRESS: the Kubernetes examples that go through the root module
+# create no public ingress by default; the generic one already does not.
+for name in azure-aks gcp-gke kubernetes; do
+  got="$(eval_var "$ROOT/$name" create_load_balancer 2>"$WORK/err")" \
+    || { fail "EX-K8S-NO-INGRESS ($name): create_load_balancer does not evaluate: $(tr '\n' ' ' < "$WORK/err")"; continue; }
+  [[ "$got" == "false" ]] || fail "EX-K8S-NO-INGRESS ($name): create_load_balancer default is $got, expected false"
+done
+
+# EX-ACCESS-INPUTS: the aws-ecs and gcp-cloud-run-postgres examples expose the
+# access inputs the other examples have, with defaults that keep their plan.
+for spec in "aws-ecs allowed_cidr \"0.0.0.0/0\"" \
+  "gcp-cloud-run-postgres allowed_cidr \"0.0.0.0/0\"" \
+  "gcp-cloud-run-postgres cloud_run_allow_unauthenticated true" \
+  "gcp-cloud-run-postgres cloud_run_ingress \"INGRESS_TRAFFIC_ALL\"" \
+  "gcp-cloud-run-postgres cloud_run_invoker_members []"; do
+  read -r name var want <<<"$spec"
+  got="$(eval_var "$ROOT/$name" "$var" 2>"$WORK/err" | tr -d '\n' | tr -s ' ')" \
+    || { fail "EX-ACCESS-INPUTS ($name): $var does not evaluate: $(tr '\n' ' ' < "$WORK/err")"; continue; }
+  [[ "$got" == "$want" || "$got" == "tolist($want)" || "$got" == "tolist([])" && "$want" == "[]" ]] \
+    || fail "EX-ACCESS-INPUTS ($name): $var default is $got, expected $want"
+done
+
+# EX-IMAGE-DIGEST: every example takes an image_digest, unset by default, so
+# the tag decides the image unless the operator pins a digest.
+for dir in "$ROOT"/*/; do
+  dir="${dir%/}"
+  [ -f "$dir/terraform.tfvars.example" ] || continue
+  name="$(basename "$dir")"
+  got="$(eval_var "$dir" image_digest 2>"$WORK/err")" \
+    || { fail "EX-IMAGE-DIGEST ($name): image_digest does not evaluate: $(tr '\n' ' ' < "$WORK/err")"; continue; }
+  # terraform console prints a typed null as tostring(null).
+  [[ "$got" == "null" || "$got" == "tostring(null)" ]] || fail "EX-IMAGE-DIGEST ($name): image_digest default is $got, expected null"
+done
+
 [[ $EXAMPLES -eq 10 ]] || fail "EX-COUNT: expected 10 examples with a terraform.tfvars.example, found $EXAMPLES"
 
 # EX-CI: Terraform CI runs this test.

@@ -105,3 +105,17 @@ example_aks_postgres_network_policy_set | module.bifrost.module.aks[0].azurerm_k
 example_aks_network_policy_omitted | module.bifrost.module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_plugin | "azure"
 example_aks_network_policy_omitted | module.bifrost.module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | <unknown>
 example_aks_network_policy_set | module.bifrost.module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | "calico"
+example_aks_network_policy_omitted | module.bifrost.module.azure[0].module.aks[0].kubernetes_ingress_v1.bifrost[0] | - | <absent>
+example_aks_ingress_opt_in | module.bifrost.module.azure[0].module.aks[0].kubernetes_ingress_v1.bifrost[0] | - | <present>
+example_aks_ingress_opt_in | module.bifrost.module.azure[0].module.aks[0].kubernetes_ingress_v1.bifrost[0] | spec.0.rule.0.host | "bifrost.example.com"
+example_aks_ingress_caller_enforced | module.bifrost.module.azure[0].module.aks[0].kubernetes_ingress_v1.bifrost[0] | metadata.0.annotations | {"kubernetes.io/ingress.class": "nginx"}
+example_aks_ingress_caller_enforced | module.bifrost.module.azure[0].azurerm_network_security_group.this | security_rule.0.source_address_prefix | "AzureFrontDoor.Backend"
+# The aws-ecs and gcp-cloud-run-postgres examples expose the access inputs;
+# their defaults plan what they did before.
+example_ecs_defaults_keep_the_open_range | module.bifrost.module.aws[0].aws_vpc_security_group_ingress_rule.container_port[0] | cidr_ipv4 | "0.0.0.0/0"
+example_ecs_allowed_cidr_narrows_the_service | module.bifrost.module.aws[0].aws_vpc_security_group_ingress_rule.container_port[0] | cidr_ipv4 | "198.51.100.0/24"
+example_cloud_run_defaults_stay_public | module.bifrost.module.cloud_run[0].google_cloud_run_v2_service_iam_member.public_access[0] | member | "allUsers"
+example_cloud_run_defaults_stay_public | module.bifrost.module.cloud_run[0].google_cloud_run_v2_service.bifrost | ingress | "INGRESS_TRAFFIC_ALL"
+example_cloud_run_access_inputs_reach_the_service | module.bifrost.module.cloud_run[0].google_cloud_run_v2_service_iam_member.public_access[0] | - | <absent>
+example_cloud_run_access_inputs_reach_the_service | module.bifrost.module.cloud_run[0].google_cloud_run_v2_service.bifrost | ingress | "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+example_cloud_run_access_inputs_reach_the_service | module.bifrost.module.cloud_run[0].google_cloud_run_v2_service_iam_member.invoker["serviceAccount:caller@test-project.iam.gserviceaccount.com"] | member | "serviceAccount:caller@test-project.iam.gserviceaccount.com"

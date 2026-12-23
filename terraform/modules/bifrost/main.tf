@@ -118,7 +118,8 @@ locals {
     kubernetes = ["deployment"]
   }
 
-  image             = "${var.image_repository}:${var.image_tag}"
+  # A digest pins the image and wins over the tag.
+  image             = var.image_digest != null ? "${var.image_repository}@${var.image_digest}" : "${var.image_repository}:${var.image_tag}"
   container_port    = 8080
   health_check_path = "/health"
 }
@@ -260,6 +261,11 @@ module "gcp" {
   service_type                       = var.service_type
   setup_token                        = var.setup_token
   create_private_services_connection = var.create_private_services_connection
+
+  # Who can invoke the Cloud Run service and from which networks.
+  cloud_run_allow_unauthenticated = var.cloud_run_allow_unauthenticated
+  cloud_run_ingress               = var.cloud_run_ingress
+  cloud_run_invoker_members       = var.cloud_run_invoker_members
 }
 
 # --- Azure ---
@@ -311,6 +317,10 @@ module "azure" {
 
   # AKS: the caller's own enforcement of a narrow allowed_cidr.
   ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
+
+  # Flexible Server firewall: the Azure-wide marker rule and named addresses.
+  database_allow_azure_services = var.database_allow_azure_services
+  database_allowed_ips          = var.database_allowed_ips
 }
 
 # --- Generic Kubernetes ---

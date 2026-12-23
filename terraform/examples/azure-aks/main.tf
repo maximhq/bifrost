@@ -22,6 +22,7 @@ module "bifrost" {
   service        = "aks"
   region         = var.region
   image_tag      = var.image_tag
+  image_digest   = var.image_digest
   name_prefix    = var.name_prefix
 
   # Config: use a file as base, override with variables
@@ -39,7 +40,12 @@ module "bifrost" {
   create_cluster       = var.create_cluster
   node_count           = var.node_count
   create_load_balancer = var.create_load_balancer
-  network_policy       = var.network_policy
+  domain_name          = var.domain_name
+
+  allowed_cidr = var.allowed_cidr
+  # Caller enforcement of a narrow allowed_cidr on the Ingress.
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
+  network_policy                  = var.network_policy
 
   # Autoscaling
   enable_autoscaling = var.enable_autoscaling

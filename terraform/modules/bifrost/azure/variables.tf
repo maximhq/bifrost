@@ -262,3 +262,25 @@ variable "network_policy" {
     error_message = "network_policy must be null, \"azure\" or \"calico\"."
   }
 }
+
+variable "database_allow_azure_services" {
+  description = "With create_database, keep the Flexible Server firewall rule 0.0.0.0-0.0.0.0, Azure's \"allow Azure services\" marker, which admits any Azure-hosted address (other subscriptions included). Set false and list the cluster's or container group's outbound addresses in database_allowed_ips for a narrower firewall; without either, nothing reaches the server."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "database_allowed_ips" {
+  description = "With create_database, public IPv4 addresses admitted by the Flexible Server firewall, one rule each, for example the AKS cluster's outbound IPs. Use with database_allow_azure_services = false. Not 0.0.0.0, Azure's marker for every Azure address (that is database_allow_azure_services). Each address gets one rule keyed by the address and named after it (allow-ip-198-51-100-7), so a duplicate is one rule and removing, adding or reordering entries changes no other address's rule. The addresses must be known at plan time: one a resource of the same configuration creates, such as the cluster's outbound IP, needs an apply of its own first (or -target)."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for ip in var.database_allowed_ips : can(regex("^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$", ip))])
+    error_message = "database_allowed_ips takes single IPv4 addresses such as 203.0.113.7, not CIDR ranges or host names."
+  }
+  validation {
+    condition     = !contains(var.database_allowed_ips, "0.0.0.0")
+    error_message = "database_allowed_ips cannot hold 0.0.0.0, Azure's marker for every Azure address; that rule is database_allow_azure_services."
+  }
+}

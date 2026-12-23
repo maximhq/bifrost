@@ -1,5 +1,5 @@
 output "service_url" {
-  description = "Public URL of the Bifrost LoadBalancer Service (populated once the cloud load balancer is provisioned)."
+  description = "Public URL of the Bifrost LoadBalancer Service when service_type is LoadBalancer (populated once the cloud load balancer is provisioned); null for ClusterIP."
   value       = module.bifrost.external_url
 }
 
@@ -28,3 +28,19 @@ output "cluster_resource_group" {
   description = "Cluster resource group; deploy/aks/deploy.sh reads it for get-credentials."
   value       = module.bifrost.cluster_resource_group
 }
+
+output "service_type" {
+  description = "Kubernetes Service type of the deployment. With ClusterIP there is no public address: reach the dashboard with kubectl port-forward."
+  value       = var.service_type
+}
+
+output "kubernetes_namespace" {
+  description = "Kubernetes namespace Bifrost runs in."
+  value       = module.bifrost.kubernetes_namespace
+}
+
+output "service_name" {
+  description = "Name of the Kubernetes Service in front of Bifrost, for kubectl port-forward."
+  value       = module.bifrost.kubernetes_service_name
+}
+

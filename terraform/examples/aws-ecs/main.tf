@@ -18,6 +18,7 @@ module "bifrost" {
   service        = "ecs"
   region         = var.region
   image_tag      = var.image_tag
+  image_digest   = var.image_digest
   name_prefix    = var.name_prefix
 
   # Config: use a file as base, override with variables
@@ -33,6 +34,7 @@ module "bifrost" {
   cpu                  = var.cpu
   memory               = var.memory
   create_load_balancer = var.create_load_balancer
+  allowed_cidr         = var.allowed_cidr
 
   # Autoscaling
   enable_autoscaling = var.enable_autoscaling

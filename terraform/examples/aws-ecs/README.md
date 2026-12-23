@@ -29,6 +29,10 @@ Two approaches can be combined:
 
 See `terraform.tfvars.example` for examples of both.
 
+## Access
+
+`allowed_cidr` (default `0.0.0.0/0`) is the source range the ALB security group admits with `create_load_balancer`, or the task security group without one. Set your VPN or office range for production. ECS takes an IPv4 range or address.
+
 ## Cleanup
 
 ```bash

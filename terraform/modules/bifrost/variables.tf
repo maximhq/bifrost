@@ -169,6 +169,16 @@ variable "image_repository" {
   default     = "maximhq/bifrost"
 }
 
+variable "image_digest" {
+  description = "Image digest (sha256:<64 hex>). When set, the image is pinned as <image_repository>@<image_digest> and image_tag is ignored. Use the digest of the multi-arch index so every node architecture resolves."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.image_digest))
+    error_message = "image_digest must be null or sha256: followed by 64 lowercase hex characters."
+  }
+}
+
 # --- Infrastructure ---
 variable "region" {
   description = "Cloud provider region (e.g. us-east-1, us-central1, eastus)."
@@ -262,7 +272,7 @@ variable "existing_security_group_ids" {
 
 # --- Optional features ---
 variable "create_load_balancer" {
-  description = "Create a load balancer. ECS: creates an ALB. EKS: creates a Kubernetes Ingress with ALB annotations (requires AWS Load Balancer Controller). GKE: creates a GCE Ingress. AKS: creates a Kubernetes Ingress."
+  description = "Create a load balancer. ECS: creates an ALB. EKS: creates a Kubernetes Ingress with ALB annotations (requires AWS Load Balancer Controller). GKE: creates a GCE Ingress. AKS: creates a Kubernetes Ingress. Cloud Run: not read; the service serves its own HTTPS URL and cloud_run_allow_unauthenticated makes it public."
   type        = bool
   default     = false
 }
@@ -530,5 +540,56 @@ variable "network_policy" {
   validation {
     condition     = var.network_policy == null ? true : contains(["azure", "calico"], var.network_policy)
     error_message = "network_policy must be null, \"azure\" or \"calico\"."
+  }
+}
+
+variable "cloud_run_allow_unauthenticated" {
+  description = "gcp / cloud-run only. Grant allUsers roles/run.invoker so anyone can call the service URL without a Google identity. Off by default: only the members in cloud_run_invoker_members (and project principals that hold run.invoker) can call it. Bifrost authenticates these callers only while enforce_auth_on_inference is on, the default for a new deployment; an existing deployment keeps its stored value, so check it first."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "cloud_run_ingress" {
+  description = "gcp / cloud-run only. Which networks can reach the service: INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  type        = string
+  default     = "INGRESS_TRAFFIC_ALL"
+  nullable    = false
+  validation {
+    condition     = contains(["INGRESS_TRAFFIC_ALL", "INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"], var.cloud_run_ingress)
+    error_message = "cloud_run_ingress must be INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  }
+}
+
+variable "cloud_run_invoker_members" {
+  description = "gcp / cloud-run only. IAM members granted roles/run.invoker on the service, such as serviceAccount:caller@project.iam.gserviceaccount.com or group:team@example.com. allUsers and allAuthenticatedUsers are refused here: name the principals that need access. cloud_run_allow_unauthenticated grants allUsers, which admits callers without a Google identity, and is only for a deliberately public service. Each member gets one grant keyed by the member, so a duplicate is one grant and removing, adding or reordering entries changes no other member's grant. The members must be known at plan time: a principal created in the same configuration needs an apply of its own first (or -target)."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for m in var.cloud_run_invoker_members : !contains(["allUsers", "allAuthenticatedUsers"], m)])
+    error_message = "cloud_run_invoker_members cannot hold allUsers or allAuthenticatedUsers: name the principals that need access. cloud_run_allow_unauthenticated = true grants allUsers, which admits callers without a Google identity."
+  }
+}
+
+variable "database_allow_azure_services" {
+  description = "Azure only. With create_database, keep the Flexible Server firewall rule 0.0.0.0-0.0.0.0, Azure's \"allow Azure services\" marker, which admits any Azure-hosted address (other subscriptions included). Set false and list the cluster's or container group's outbound addresses in database_allowed_ips for a narrower firewall; without either, nothing reaches the server."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "database_allowed_ips" {
+  description = "Azure only. With create_database, public IPv4 addresses admitted by the Flexible Server firewall, one rule each, for example the AKS cluster's outbound IPs. Use with database_allow_azure_services = false. Not 0.0.0.0, Azure's marker for every Azure address (that is database_allow_azure_services). Each address gets one rule keyed by the address and named after it (allow-ip-198-51-100-7), so a duplicate is one rule and removing, adding or reordering entries changes no other address's rule. The addresses must be known at plan time: one a resource of the same configuration creates, such as the cluster's outbound IP, needs an apply of its own first (or -target)."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for ip in var.database_allowed_ips : can(regex("^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$", ip))])
+    error_message = "database_allowed_ips takes single IPv4 addresses such as 203.0.113.7, not CIDR ranges or host names."
+  }
+  validation {
+    condition     = !contains(var.database_allowed_ips, "0.0.0.0")
+    error_message = "database_allowed_ips cannot hold 0.0.0.0, Azure's marker for every Azure address; that rule is database_allow_azure_services."
   }
 }
