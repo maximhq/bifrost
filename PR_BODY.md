@@ -20,3 +20,11 @@ Bedrock and Bedrock Mantle keys carry a `region` that is used to sign the AWS re
 
 - `go test ./core/providers/bedrock/... ./core/providers/bedrockmantle/... ./framework/modelcatalog/datasheet/ -count=1` — bedrock and bedrockmantle pass; datasheet passes except a pre-existing, environment-dependent failure in `TestFeedHTTPClientDoesNotLeaveAnAPISavedNameToTheProxy` (the local resolver on this machine answers `.invalid` names, so the unresolved-name refusal does not trigger). That test does not touch this change's code paths and is unrelated to it.
 - `go test ./framework/modelcatalog/datasheet/ -run 'TestResolvePricing' -count=1` — all regional-row tests pass.
+
+## Benchmark (base commit a2d3797 vs. this PR, `-benchmem -count=3`, Apple M6)
+
+Base (bare lookup, no regional pass): ~632 ns/op, ~2960 B/op, 7 allocs/op.
+This PR, regional hit: ~621 ns/op, 3024 B/op, 8 allocs/op.
+This PR, regional miss (falls back to bare): ~1650 ns/op, ~4723 B/op, 16 allocs/op.
+
+The hit path is effectively unchanged; the miss path adds a regional probe (~+1.0 us, +8 allocs) only when the regional row is absent.

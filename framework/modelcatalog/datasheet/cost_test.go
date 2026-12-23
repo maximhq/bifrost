@@ -8843,6 +8843,52 @@ func BenchmarkComputeEmbeddingCostRegional(b *testing.B) {
 	}
 }
 
+// BenchmarkResolvePricing_RegionalLookup exercises the regional pricing pass on
+// the request path: LookupScopes.Region set for a non-default Bedrock region
+// (a hit and a miss). The hit case is the regional row present; the miss case is
+// no regional row (falls back to the bare US row).
+func BenchmarkResolvePricing_RegionalLookup(b *testing.B) {
+	regional := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00001),
+		OutputCostPerToken: bifrost.Ptr(0.00005),
+	}
+	us := configstoreTables.TableModelPricing{
+		Model:              "anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00002),
+		OutputCostPerToken: bifrost.Ptr(0.00010),
+	}
+	b.Run("hit", func(b *testing.B) {
+		s := testStoreWithPricing(b, map[string]configstoreTables.TableModelPricing{
+			makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+			makeKeyNormalized(us.Model, us.Provider, us.Mode):                     us,
+		})
+		info := schemas.RoutingInfo{Provider: "bedrock", Model: "anthropic.claude-sonnet-5"}
+		scopes := LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = s.resolvePricing(info, schemas.ChatCompletionRequest, scopes)
+		}
+	})
+	b.Run("miss", func(b *testing.B) {
+		s := testStoreWithPricing(b, map[string]configstoreTables.TableModelPricing{
+			makeKeyNormalized(us.Model, us.Provider, us.Mode): us,
+		})
+		info := schemas.RoutingInfo{Provider: "bedrock", Model: "anthropic.claude-sonnet-5"}
+		scopes := LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = s.resolvePricing(info, schemas.ChatCompletionRequest, scopes)
+		}
+	})
+}
+
 // TestResolvePricing_RegionalRowWinsForBedrockGovCloud verifies that a GovCloud
 // (or other regional) datasheet row beats the bare US row for a bedrock request
 // whose region is known via LookupScopes.Region — the region comes from the
