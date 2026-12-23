@@ -453,6 +453,25 @@ func TestNewRealtimeRelayContextCarriesResolvedAlias(t *testing.T) {
 	}
 }
 
+// A WebRTC turn is checked on a context derived from the relay, so the relay carries the caller's direct
+// key: without it governance would hold each turn to what the configured keys serve.
+func TestNewRealtimeRelayContextCarriesDirectKeyToTurns(t *testing.T) {
+	t.Parallel()
+
+	for _, direct := range []bool{true, false} {
+		requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if direct {
+			requestCtx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "header-provided"})
+		}
+		relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+		defer relayCancel()
+		turnCtx := newRealtimeTurnContext(relayCtx, "", "session", "", realtimeTurnSourceEI, "", nil)
+		if _, got := turnCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); got != direct {
+			t.Errorf("request has a direct key: %v, turn has one: %v", direct, got)
+		}
+	}
+}
+
 func TestNewRealtimeRelayContextCopiesValuesWithoutRequestCancellation(t *testing.T) {
 	type metadataKey uint8
 	const userKey metadataKey = 0

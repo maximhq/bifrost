@@ -770,6 +770,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyVirtualKey,
 		schemas.BifrostContextKeyAPIKeyName,
 		schemas.BifrostContextKeyAPIKeyID,
+		schemas.BifrostContextKeyDirectKey,
 		schemas.BifrostContextKeyExtraHeaders,
 		schemas.BifrostContextKeyRequestHeaders,
 		schemas.BifrostContextKeyUserAgent,
