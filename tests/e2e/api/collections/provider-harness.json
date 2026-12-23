@@ -202726,6 +202726,95 @@
           }
         },
         {
+          "name": "vertex minimaxai/minimax-m2-maas /genai_passthrough/v1/projects/{project}/locations/global/endpoints/openapi/chat/completions streamed with no stream_options ends with a usage chunk - passthrough-stream-usage",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A streamed completion reports what it consumed only in a trailing chunk that carries a",
+                  "// usage object, sent before the [DONE] line. The passthrough route asks the upstream for that",
+                  "// chunk on every streamed chat or text completion, whatever the caller put in the body.",
+                  "// The Vertex OpenAI-compatible MaaS endpoint takes stream_options as the typed route sends it.",
+                  "var text = pm.response.text();",
+                  "pm.test('vertex MaaS passthrough stream, no stream_options: status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.equal(200); });",
+                  "var frames = 0;",
+                  "var doneSeen = false;",
+                  "var usageBeforeDone = null;",
+                  "var usageAfterDone = false;",
+                  "var dataAfterDone = false;",
+                  "var errorFrame = null;",
+                  "var badFrames = 0;",
+                  "var generated = '';",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data) { return; }",
+                  "  // [DONE] is the last data line of the stream: anything after it is a failure.",
+                  "  if (doneSeen) { dataAfterDone = true; }",
+                  "  if (data === '[DONE]') { doneSeen = true; return; }",
+                  "  var frame;",
+                  "  // A data line that is not JSON is corrupted completion data, not something to skip.",
+                  "  try { frame = JSON.parse(data); } catch (e) { badFrames += 1; return; }",
+                  "  frames += 1;",
+                  "  if (frame && frame.error && !errorFrame) { errorFrame = frame.error; }",
+                  "  // The text the model produced: delta.content on a chat stream, text on a text completion stream.",
+                  "  (frame && frame.choices || []).forEach(function (c) { generated += (c && c.delta && typeof c.delta.content === 'string' ? c.delta.content : '') + (c && c.delta && typeof c.delta.reasoning_content === 'string' ? c.delta.reasoning_content : '') + (c && typeof c.text === 'string' ? c.text : ''); });",
+                  "  if (frame && frame.usage && typeof frame.usage === 'object' && frame.usage.total_tokens > 0) {",
+                  "    if (doneSeen) { usageAfterDone = true; } else { usageBeforeDone = frame.usage; }",
+                  "  }",
+                  "});",
+                  "pm.test('vertex MaaS passthrough stream, no stream_options: response is an SSE stream that ends with [DONE]', function () {",
+                  "  pm.expect(frames, 'no SSE data chunks: ' + text).to.be.above(0);",
+                  "  pm.expect(doneSeen, 'no [DONE] line: ' + text).to.be.true;",
+                  "  pm.expect(dataAfterDone, 'a data line arrived after [DONE]: ' + text).to.be.false;",
+                  "  pm.expect(errorFrame, 'the stream carried an error frame: ' + text).to.equal(null);",
+                  "  pm.expect(badFrames, badFrames + ' data line(s) were not valid JSON: ' + text).to.equal(0);",
+                  "  pm.expect(generated.length, 'the stream carried no generated text: ' + text).to.be.above(0);",
+                  "});",
+                  "pm.test('vertex MaaS passthrough stream, no stream_options: a chunk carries usage.total_tokens above 0 before [DONE]', function () {",
+                  "  pm.expect(usageBeforeDone, 'no usage chunk before [DONE]: ' + text).to.be.an('object');",
+                  "  pm.expect(usageBeforeDone.total_tokens, 'usage: ' + JSON.stringify(usageBeforeDone)).to.be.above(0);",
+                  "  pm.expect(usageAfterDone, 'usage chunk arrived after [DONE]: ' + text).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"minimaxai/minimax-m2-maas\",\n  \"stream\": true,\n  \"max_tokens\": 64,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say hi.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/endpoints/openapi/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "endpoints",
+                "openapi",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
           "name": "openai gpt-4o-mini /openai_passthrough/v1/chat/completions non-streamed with no stream_options is sent as written - passthrough-stream-usage",
           "event": [
             {

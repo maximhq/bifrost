@@ -5316,10 +5316,14 @@ func (provider *VertexProvider) PassthroughStream(
 	}
 
 	if len(req.Body) > 0 && strings.Contains(strings.ToLower(string(fasthttpReq.Header.ContentType())), "application/json") {
-		if rewritten, changed := rewritePassthroughBody(req.Body, projectID, keyRegion); changed {
+		body := req.Body
+		if withUsage, changed := vertexPassthroughStreamBody(req.Method, path, body); changed {
+			body = withUsage
+		}
+		if rewritten, changed := rewritePassthroughBody(body, projectID, keyRegion); changed {
 			fasthttpReq.SetBodyRaw(rewritten)
 		} else {
-			fasthttpReq.SetBody(req.Body)
+			fasthttpReq.SetBody(body)
 		}
 	} else if len(req.Body) > 0 {
 		fasthttpReq.SetBody(req.Body)

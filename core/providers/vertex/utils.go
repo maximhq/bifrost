@@ -9,6 +9,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
@@ -490,6 +491,40 @@ func isPublisherOpenAIPassthroughPath(path string) bool {
 	rest := path[idx+len("/publishers/"):]
 	slash := strings.IndexByte(rest, '/')
 	return slash > 0 && strings.HasPrefix(rest[slash:], "/v1/")
+}
+
+// vertexPassthroughStreamBody returns the body to send upstream for a streamed Vertex passthrough
+// call, with stream_options.include_usage asked for where the partner surface reports usage only when
+// asked. The typed routes always ask on these surfaces (see ChatCompletionStream), so the passthrough
+// route gets the same metering:
+//   - the OpenAI-compatible MaaS endpoint (/endpoints/openapi/chat/completions and /completions),
+//     by the same route rule as OpenAI; the publishers' /v1/responses API reports usage on its own;
+//   - the Mistral publisher (:streamRawPredict and :rawPredict) when the body is a chat
+//     (it has "messages"), the body the typed route sends there.
+//
+// Anthropic and Gemini paths report usage without asking and are returned unchanged, as is any
+// non-POST. The method and path are checked before the body is read. changed reports whether the
+// body differs from the input; the input slice is never modified.
+func vertexPassthroughStreamBody(method, path string, body []byte) (updated []byte, changed bool) {
+	if !strings.EqualFold(method, "POST") || len(body) == 0 {
+		return body, false
+	}
+	switch PassthroughWireFormat(path) {
+	case schemas.OpenAI:
+		return openai.EnsurePassthroughStreamUsage(method, path, body)
+	case schemas.Mistral:
+		if idx := strings.IndexByte(path, '?'); idx >= 0 {
+			path = path[:idx]
+		}
+		if !strings.HasSuffix(path, ":streamRawPredict") && !strings.HasSuffix(path, ":rawPredict") {
+			return body, false
+		}
+		if !gjson.GetBytes(body, "messages").IsArray() {
+			return body, false
+		}
+		return openai.EnsureChatStreamUsageBody(body)
+	}
+	return body, false
 }
 
 // PassthroughWireFormat reports which provider's wire shape a Vertex passthrough path speaks:

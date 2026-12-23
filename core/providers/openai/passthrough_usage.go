@@ -75,6 +75,16 @@ func EnsurePassthroughStreamUsage(method, path string, body []byte) (updated []b
 	if !PassthroughStreamUsageRoute(method, path) {
 		return body, false
 	}
+	return EnsureChatStreamUsageBody(body)
+}
+
+// EnsureChatStreamUsageBody applies the body half of EnsurePassthroughStreamUsage, for a caller that
+// has already decided the route is a streamed chat or text completion in OpenAI shapes (for example a
+// partner route whose path does not end in /chat/completions). The body is returned with
+// stream_options.include_usage set to true when it is a JSON object with "stream": true, no
+// include_usage true and no data_sources; otherwise it is returned unchanged. changed reports which.
+// The input slice is never modified.
+func EnsureChatStreamUsageBody(body []byte) (updated []byte, changed bool) {
 	// A JSON object starts with "{" after optional whitespace. Checking that byte keeps a
 	// body that is left unchanged from being copied just to learn its type.
 	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(body) {
