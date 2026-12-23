@@ -5903,13 +5903,13 @@
               "properties": {
                 "type": {
                   "type": "string",
-                  "enum": ["none", "headers", "oauth"],
+                  "enum": ["none", "headers", "oauth", "aws_sigv4"],
                   "description": "Authentication type."
                 },
                 "headers": {
                   "type": "object",
                   "additionalProperties": { "type": "string" },
-                  "description": "Headers to attach (for type 'headers'). Values can use env. or vault. prefix."
+                  "description": "Headers to attach. Required for type 'headers'; sent alongside the signature for type 'aws_sigv4', where Authorization, X-Amz-* and x-bf-* names other than x-bf-vk are refused. Values can use env. or vault. prefix."
                 },
                 "oauth": {
                   "type": "object",
@@ -5948,6 +5948,42 @@
                   },
                   "additionalProperties": false
                 },
+                "aws_sigv4": {
+                  "type": "object",
+                  "description": "AWS SigV4 signing for type 'aws_sigv4': Bifrost signs every request to the agent with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first. For agents on Amazon Bedrock AgentCore Runtime and other AWS-hosted agents that require IAM.",
+                  "properties": {
+                    "region": {
+                      "type": "string",
+                      "pattern": "^([a-z]{2}(-[a-z]+)+-[0-9]+|env\\..+|vault\\..+)$",
+                      "description": "AWS region requests are signed for, such as us-east-1 or us-gov-west-1. Can use env. or vault. prefix."
+                    },
+                    "service": {
+                      "type": "string",
+                      "enum": ["", "bedrock-agentcore", "aws-mcp", "lambda", "execute-api"],
+                      "description": "SigV4 signing name. Empty (default): bedrock-agentcore. lambda for Lambda function URLs, execute-api for API Gateway."
+                    },
+                    "role_arn": {
+                      "type": "string",
+                      "pattern": "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[\\w+=,.@/-]+|env\\..+|vault\\..+)$",
+                      "description": "IAM role to assume before signing. Omitted: sign with Bifrost's own identity. Can use env. or vault. prefix."
+                    },
+                    "external_id": {
+                      "type": "string",
+                      "description": "External ID for the AssumeRole call, when the role's trust policy requires one. Requires role_arn. Can use env. or vault. prefix."
+                    },
+                    "session_name": {
+                      "type": "string",
+                      "pattern": "^(|[\\w+=,.@-]{2,64}|env\\..+|vault\\..+)$",
+                      "description": "Role session name. Empty (default): bifrost-session. Requires role_arn. Can use env. or vault. prefix."
+                    }
+                  },
+                  "required": ["region"],
+                  "dependentRequired": {
+                    "external_id": ["role_arn"],
+                    "session_name": ["role_arn"]
+                  },
+                  "additionalProperties": false
+                },
                 "security_schemes": {
                   "type": "array",
                   "items": { "type": "string" },
@@ -5968,6 +6004,14 @@
               },
               "additionalProperties": false,
               "allOf": [
+                {
+                  "if": {
+                    "properties": { "type": { "const": "aws_sigv4" } },
+                    "required": ["type"]
+                  },
+                  "then": { "required": ["aws_sigv4"] },
+                  "else": { "not": { "required": ["aws_sigv4"] } }
+                },
                 {
                   "if": {
                     "properties": { "type": { "const": "oauth" } },

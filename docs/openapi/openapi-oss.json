@@ -98296,7 +98296,8 @@
             "enum": [
               "none",
               "headers",
-              "oauth"
+              "oauth",
+              "aws_sigv4"
             ]
           },
           "headers": {
@@ -98332,10 +98333,361 @@
                   }
                 }
               ]
-            }
+            },
+            "description": "Headers to attach. Required for type headers. With type aws_sigv4 they are sent alongside the signature; Authorization, X-Amz-* and x-bf-* names other than x-bf-vk are refused.\n"
           },
           "oauth": {
             "$ref": "#/components/schemas/AgentUpstreamOAuthConfig"
+          },
+          "aws_sigv4": {
+            "type": "object",
+            "required": [
+              "region"
+            ],
+            "properties": {
+              "region": {
+                "description": "AWS region requests are signed for, such as us-east-1 or us-gov-west-1.\nSupports env.VAR_NAME and vault.path references. A value from a\nreference is redacted in API responses; a literal is returned as set.\n",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Resolved form, as returned by GET responses",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "description": "Resolved value (redacted in GET responses for secret fields)"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "plain_text",
+                          "env",
+                          "vault"
+                        ],
+                        "description": "Source type of the value"
+                      }
+                    }
+                  }
+                ]
+              },
+              "service": {
+                "type": "string",
+                "enum": [
+                  "",
+                  "bedrock-agentcore",
+                  "aws-mcp",
+                  "lambda",
+                  "execute-api"
+                ],
+                "description": "SigV4 signing name. Empty: bedrock-agentcore (AgentCore Gateway).\naws-mcp for the AWS MCP Server, lambda for Lambda function URLs,\nexecute-api for API Gateway.\n"
+              },
+              "role_arn": {
+                "description": "IAM role to assume before signing. Omitted: requests are signed with\nBifrost's own identity from the default credential chain (environment,\nEKS Pod Identity, IRSA, instance profile). Supports env.VAR_NAME and\nvault.path references.\n",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Resolved form, as returned by GET responses",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "description": "Resolved value (redacted in GET responses for secret fields)"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "plain_text",
+                          "env",
+                          "vault"
+                        ],
+                        "description": "Source type of the value"
+                      }
+                    }
+                  }
+                ]
+              },
+              "external_id": {
+                "description": "External ID for the AssumeRole call, when the role's trust policy\nrequires one. Requires role_arn. Supports env.VAR_NAME and vault.path\nreferences. Always masked in API responses, also when entered as a\nliteral. On update, sending the mask back keeps the stored value, also\nwhen role_arn changes; send the new external ID when the new role needs\na different one. On create, send the value itself or a reference.\n",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Resolved form, as returned by GET responses",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "description": "Resolved value (redacted in GET responses for secret fields)"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "plain_text",
+                          "env",
+                          "vault"
+                        ],
+                        "description": "Source type of the value"
+                      }
+                    }
+                  }
+                ]
+              },
+              "session_name": {
+                "description": "Role session name, 2 to 64 of letters, digits and +=,.@_-. Empty:\nbifrost-session. Requires role_arn. Supports env.VAR_NAME and\nvault.path references.\n",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Resolved form, as returned by GET responses",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "description": "Resolved value (redacted in GET responses for secret fields)"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "plain_text",
+                          "env",
+                          "vault"
+                        ],
+                        "description": "Source type of the value"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "external_id"
+                      ],
+                      "properties": {
+                        "external_id": {
+                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "type",
+                                "ref"
+                              ],
+                              "properties": {
+                                "type": {
+                                  "enum": [
+                                    "env",
+                                    "vault"
+                                  ]
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "type": {
+                                  "const": "plain_text"
+                                }
+                              },
+                              "if": {
+                                "not": {
+                                  "required": [
+                                    "type"
+                                  ]
+                                }
+                              },
+                              "then": {
+                                "not": {
+                                  "required": [
+                                    "ref"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "session_name"
+                      ],
+                      "properties": {
+                        "session_name": {
+                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "type",
+                                "ref"
+                              ],
+                              "properties": {
+                                "type": {
+                                  "enum": [
+                                    "env",
+                                    "vault"
+                                  ]
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "type": {
+                                  "const": "plain_text"
+                                }
+                              },
+                              "if": {
+                                "not": {
+                                  "required": [
+                                    "type"
+                                  ]
+                                }
+                              },
+                              "then": {
+                                "not": {
+                                  "required": [
+                                    "ref"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "role_arn"
+                  ],
+                  "properties": {
+                    "role_arn": {
+                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "type",
+                            "ref"
+                          ],
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "env",
+                                "vault"
+                              ]
+                            },
+                            "ref": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "value"
+                          ],
+                          "properties": {
+                            "value": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "type": {
+                              "const": "plain_text"
+                            }
+                          },
+                          "if": {
+                            "not": {
+                              "required": [
+                                "type"
+                              ]
+                            }
+                          },
+                          "then": {
+                            "not": {
+                              "required": [
+                                "ref"
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                },
+                "description": "external_id and session_name apply to role_arn."
+              }
+            ],
+            "additionalProperties": false,
+            "description": "AWS SigV4 signing for auth type \"aws_sigv4\". There are no static keys: the\ncredentials come from the environment Bifrost runs in. region, role_arn,\nexternal_id and session_name accept a bare string on input and are returned\nas `{value, ref, type}` objects in API responses. external_id is always\nredacted; the other fields are redacted when held in a reference.\n"
           },
           "security_schemes": {
             "type": "array",
@@ -98353,7 +98705,26 @@
         "required": [
           "type"
         ],
-        "description": "Shared upstream authentication. Header auth requires nonempty headers. OAuth uses client credentials and requires client_id, client_secret, and a token, discovery, or provider URL. Interactive OAuth is not supported. Using environment or vault secret references requires dashboard authentication for card inspection, creation, and updates. Operator declarations in config.json may use these references. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication."
+        "if": {
+          "properties": {
+            "type": {
+              "const": "aws_sigv4"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "aws_sigv4"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "aws_sigv4"
+            ]
+          }
+        },
+        "description": "Shared upstream authentication. Header auth requires nonempty headers. OAuth uses client credentials and requires client_id, client_secret, and a token, discovery, or provider URL. Interactive OAuth is not supported. Type aws_sigv4 requires aws_sigv4 and signs every request with Bifrost's own AWS identity, so it requires dashboard authentication, except for operator declarations in config.json. Using environment or vault secret references requires dashboard authentication for card inspection, creation, and updates. Operator declarations in config.json may use these references. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication."
       },
       "AgentUpstreamOAuthConfig": {
         "type": "object",

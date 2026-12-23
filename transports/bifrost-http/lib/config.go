@@ -440,8 +440,10 @@ func (a *AgentRegistrationFileConfig) validate() error {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return errors.New("agent_card_url must be an absolute HTTP(S) URL without user info")
 	}
-	_, err = agent.ValidateCredentialOrigins(a.CredentialOrigins)
-	return err
+	if _, err = agent.ValidateCredentialOrigins(a.CredentialOrigins); err != nil {
+		return err
+	}
+	return agent.ValidateAWSSigV4(a.toRegistration())
 }
 
 // toRegistration converts a file declaration into the domain model the

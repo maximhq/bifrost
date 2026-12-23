@@ -3,8 +3,12 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -32,6 +36,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttpadaptor"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -679,7 +685,7 @@ func TestValidateUpstreamAuthRejectsUnsupportedAndIncompleteOAuth(t *testing.T) 
 		schemas.MCPAuthTypeTokenExchange,
 	} {
 		t.Run(string(authType), func(t *testing.T) {
-			require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: authType}), "supported types are none, headers, and oauth")
+			require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: authType}), "supported types are none, headers, oauth, and aws_sigv4")
 		})
 	}
 	require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth}), "inline client_id and client_secret")
@@ -1399,6 +1405,50 @@ func TestRegisteredQueryKeepsOperationParameters(t *testing.T) {
 	query := got.Load().(url.Values)
 	require.Equal(t, []string{"prod"}, query["qualifier"])
 	require.Equal(t, []string{"conversation"}, query["contextId"])
+}
+
+// TestUpstreamURLIsHiddenFromCallers fails calls in ways that Go's HTTP client reports
+// with the full request URL, whose path and query callers must not see.
+func TestUpstreamURLIsHiddenFromCallers(t *testing.T) {
+	message := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}
+	requireHidden := func(t *testing.T, client *a2aclient.Client, want string) {
+		t.Helper()
+		_, sendErr := client.SendMessage(context.Background(), message)
+		var streamErr error
+		for _, err := range client.SendStreamingMessage(context.Background(), message) {
+			streamErr = err
+		}
+		for _, err := range []error{sendErr, streamErr} {
+			require.ErrorContains(t, err, want)
+			require.NotContains(t, err.Error(), "private-path")
+			require.NotContains(t, err.Error(), "private-query")
+		}
+	}
+	for _, binding := range []a2a.TransportProtocol{a2a.TransportProtocolJSONRPC, a2a.TransportProtocolHTTPJSON} {
+		t.Run(string(binding), func(t *testing.T) {
+			mux := http.NewServeMux()
+			upstream := httptest.NewServer(mux)
+			t.Cleanup(upstream.Close)
+			mux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{
+				Name: "failing", Version: "1", Capabilities: a2a.AgentCapabilities{Streaming: true},
+				SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(upstream.URL+"/private-path", binding)},
+			}))
+			mux.HandleFunc("/private-path/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
+			mux.HandleFunc("/private-path", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
+			m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+			require.NoError(t, err)
+			t.Cleanup(m.Close)
+			cardURL := upstream.URL + agentCardPath + "?token=private-query"
+			_, err = m.Create(context.Background(), CreateRequest{Name: "failing", AgentCardURL: cardURL})
+			require.NoError(t, err)
+
+			requireHidden(t, gatewayClientFor(t, m, "failing"), "403")
+			upstream.Close()
+			requireHidden(t, gatewayClientFor(t, m, "failing"), "connection refused")
+			m.runtimes.store("undiscovered", m.buildRuntime(schemas.AgentRegistration{Name: "undiscovered", AgentCardURL: cardURL, Enabled: true}))
+			requireHidden(t, gatewayClientFor(t, m, "undiscovered"), "connection refused")
+		})
+	}
 }
 
 // BenchmarkWithUpstreamQuery measures the per-call cost of the registered query.
@@ -3411,6 +3461,572 @@ func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
 				} else if err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+const (
+	sigV4AccessKey     = "AKIDAGENTTEST"
+	sigV4SecretKey     = "agent-test-secret"
+	sigV4SessionHeader = "X-Amzn-Bedrock-Agentcore-Runtime-Session-Id"
+	// The path AgentCore serves a runtime on, with its ARN percent-encoded.
+	sigV4RuntimePath = "/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-west-2%3A123456789012%3Aruntime%2Fagent-1/invocations/"
+)
+
+// sigV4Regions numbers the regions sigV4Region hands out. Credential providers are
+// cached per region for the life of the process, so tests must not share one.
+var sigV4Regions atomic.Int32
+
+func sigV4Region() string { return "us-agent-" + strconv.Itoa(int(sigV4Regions.Add(1))) }
+
+// withAWSCredentials leaves the AWS default chain with one static identity.
+func withAWSCredentials(t testing.TB) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, value := range map[string]string{
+		"AWS_ACCESS_KEY_ID": sigV4AccessKey, "AWS_SECRET_ACCESS_KEY": sigV4SecretKey, "AWS_SESSION_TOKEN": "",
+		"AWS_PROFILE": "", "AWS_ROLE_ARN": "", "AWS_WEB_IDENTITY_TOKEN_FILE": "", "AWS_EC2_METADATA_DISABLED": "true",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI": "", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "",
+	} {
+		t.Setenv(name, value)
+	}
+}
+
+func awsEscape(value string, keepSlash bool) string {
+	var b strings.Builder
+	for i := range len(value) {
+		c := value[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.IndexByte("-._~", c) >= 0 || c == '/' && keepSlash {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// checkSigV4 verifies a received request from the SigV4 specification, without the
+// AWS SDK that signed it, and returns the names of the signed headers.
+func checkSigV4(r *http.Request, body []byte, region, accessKey string) ([]string, error) {
+	authorization, ok := strings.CutPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ")
+	if !ok || len(r.Header.Values("Authorization")) != 1 {
+		return nil, fmt.Errorf("unsigned request, Authorization %q", r.Header.Values("Authorization"))
+	}
+	fields := map[string]string{}
+	for field := range strings.SplitSeq(authorization, ", ") {
+		name, value, _ := strings.Cut(field, "=")
+		fields[name] = value
+	}
+	credential, scope, _ := strings.Cut(fields["Credential"], "/")
+	date := r.Header.Get("X-Amz-Date")
+	if want := date[:min(8, len(date))] + "/" + region + "/bedrock-agentcore/aws4_request"; credential != accessKey || scope != want {
+		return nil, fmt.Errorf("credential %q, want %s/%s", fields["Credential"], accessKey, want)
+	}
+	names := strings.Split(fields["SignedHeaders"], ";")
+	var headers strings.Builder
+	for _, name := range names {
+		value := strings.Join(r.Header.Values(name), ",")
+		switch name {
+		case "host":
+			value = r.Host
+		case "content-length":
+			value = strconv.FormatInt(r.ContentLength, 10)
+		}
+		headers.WriteString(name + ":" + strings.Join(strings.Fields(value), " ") + "\n")
+	}
+	path, _, _ := strings.Cut(r.RequestURI, "?")
+	var query []string
+	for name, values := range r.URL.Query() {
+		for _, value := range values {
+			query = append(query, awsEscape(name, false)+"="+awsEscape(value, false))
+		}
+	}
+	slices.Sort(query)
+	digest := func(data string) string {
+		sum := sha256.Sum256([]byte(data))
+		return hex.EncodeToString(sum[:])
+	}
+	sign := func(key []byte, data string) []byte {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(data))
+		return mac.Sum(nil)
+	}
+	canonical := strings.Join([]string{r.Method, awsEscape(path, true), strings.Join(query, "&"), headers.String(), fields["SignedHeaders"], digest(string(body))}, "\n")
+	key := []byte("AWS4" + sigV4SecretKey)
+	for part := range strings.SplitSeq(scope, "/") {
+		key = sign(key, part)
+	}
+	if hex.EncodeToString(sign(key, "AWS4-HMAC-SHA256\n"+date+"\n"+scope+"\n"+digest(canonical))) != fields["Signature"] {
+		return nil, errors.New("signature does not match the request")
+	}
+	return names, nil
+}
+
+type sigV4Request struct {
+	*http.Request
+	body   string
+	signed []string
+}
+
+// sigV4Agent serves an A2A agent that refuses every request without a valid
+// signature, and returns its card URL and what it accepted.
+func sigV4Agent(t *testing.T, binding a2a.TransportProtocol, region, accessKey string) (string, func() []sigV4Request) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []sigV4Request
+	mux := http.NewServeMux()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		signed, err := checkSigV4(r, body, region, accessKey)
+		if err != nil {
+			t.Errorf("%s %s: %v", r.Method, r.RequestURI, err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		seen = append(seen, sigV4Request{Request: r.Clone(context.Background()), body: string(body), signed: signed})
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if rest, ok := strings.CutPrefix(r.URL.EscapedPath(), strings.TrimSuffix(sigV4RuntimePath, "/")); ok {
+			if binding == a2a.TransportProtocolHTTPJSON {
+				r.URL.Path, r.URL.RawPath = rest, ""
+				a2asrv.NewRESTHandler(&taskUpstream{}).ServeHTTP(w, r)
+				return
+			}
+			a2asrv.NewJSONRPCHandler(&taskUpstream{}).ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	mux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{
+		Name: "signed", Version: "1", Capabilities: a2a.AgentCapabilities{Streaming: true},
+		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL+sigV4RuntimePath, binding)},
+	}))
+	return server.URL + agentCardPath + "?qualifier=my%20prod", func() []sigV4Request {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
+}
+
+func sigV4Auth(region string) *schemas.UpstreamAuth {
+	return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region)}}
+}
+
+func sigV4Manager(t testing.TB) *Manager {
+	t.Helper()
+	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	return m
+}
+
+// fakeSTS answers AssumeRole with status, handing out sigV4SecretKey as the role's key.
+func fakeSTS(t *testing.T, status int) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(status)
+		if status != http.StatusOK {
+			_, _ = io.WriteString(w, `<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>User: arn:aws:sts::111122223333:assumed-role/bifrost/i-1 is not authorized to perform sts:AssumeRole</Message></Error><RequestId>1</RequestId></ErrorResponse>`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIAROLE</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>token</SessionToken><Expiration>%s</Expiration></Credentials><AssumedRoleUser><Arn>arn:aws:sts::444455556666:assumed-role/target/s</Arn><AssumedRoleId>AROA:s</AssumedRoleId></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>`, sigV4SecretKey, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("AWS_ENDPOINT_URL_STS", server.URL)
+}
+
+// fasthttpGatewayClient calls an agent through the fasthttp bridge the gateway
+// serves it on, sending headers with each request.
+func fasthttpGatewayClient(t *testing.T, m *Manager, name string, headers http.Header) *a2aclient.Client {
+	t.Helper()
+	protocol, ok := m.ProtocolHandler(name)
+	require.True(t, ok)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &fasthttp.Server{Handler: fasthttpadaptor.NewFastHTTPHandler(protocol)}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = listener.Close() })
+	httpClient := &http.Client{Transport: &headerTransport{base: http.DefaultTransport, headers: headers}}
+	client, err := a2aclient.NewFromEndpoints(context.Background(), []*a2a.AgentInterface{a2a.NewAgentInterface("http://"+listener.Addr().String(), a2a.TransportProtocolJSONRPC)}, a2aclient.WithJSONRPCTransport(httpClient))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Destroy() })
+	return client
+}
+
+// TestAWSSigV4SignsEveryUpstreamRequest registers and calls an agent that checks
+// each signature, on both HTTP bindings and with and without an assumed role.
+func TestAWSSigV4SignsEveryUpstreamRequest(t *testing.T) {
+	for _, tc := range []struct {
+		binding       a2a.TransportProtocol
+		role, session bool
+	}{
+		{a2a.TransportProtocolJSONRPC, false, true},
+		{a2a.TransportProtocolJSONRPC, true, false},
+		{a2a.TransportProtocolHTTPJSON, false, true},
+		{a2a.TransportProtocolHTTPJSON, true, false},
+	} {
+		t.Run(fmt.Sprintf("%s/role=%v/session=%v", tc.binding, tc.role, tc.session), func(t *testing.T) {
+			withAWSCredentials(t)
+			region, accessKey := sigV4Region(), sigV4AccessKey
+			auth := sigV4Auth(region)
+			auth.Headers = map[string]schemas.SecretVar{"x-bf-vk": *schemas.NewSecretVar("vk"), "X-Team": *schemas.NewSecretVar("search")}
+			if tc.role {
+				fakeSTS(t, http.StatusOK)
+				auth.AWSSigV4.RoleARN = schemas.NewSecretVar("arn:aws:iam::444455556666:role/target")
+				accessKey = "ASIAROLE"
+			}
+			cardURL, seen := sigV4Agent(t, tc.binding, region, accessKey)
+			m := sigV4Manager(t)
+			_, err := m.Inspect(context.Background(), "", InspectRequest{AgentCardURL: cardURL, DiscoveryAuth: auth})
+			require.NoError(t, err)
+			_, err = m.Create(context.Background(), CreateRequest{Name: "signed", AgentCardURL: cardURL, DiscoveryAuth: auth, RuntimeAuth: auth})
+			require.NoError(t, err)
+			cardFetches := len(seen())
+			require.Equal(t, 2, cardFetches)
+
+			// A caller must not be able to replace any part of the signature.
+			headers := http.Header{"Authorization": {"Bearer caller"}, "X-Amz-Date": {"20200101T000000Z"}, "X-Amz-Security-Token": {"caller"}, "X-Forwarded-For": {"192.0.2.1"}}
+			sessionID := strings.Repeat("s", 36)
+			if tc.session {
+				headers.Set(sigV4SessionHeader, sessionID)
+			}
+			client := fasthttpGatewayClient(t, m, "signed", headers)
+			message := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))
+			message.ContextID = "conversation-1"
+			_, err = client.SendMessage(context.Background(), &a2a.SendMessageRequest{Message: message})
+			require.NoError(t, err)
+			events := 0
+			for _, err := range client.SendStreamingMessage(context.Background(), &a2a.SendMessageRequest{Message: message}) {
+				require.NoError(t, err)
+				events++
+			}
+			require.Equal(t, 1, events)
+			_, err = client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: "upstream-task"})
+			require.NoError(t, err)
+
+			calls := seen()[cardFetches:]
+			require.Len(t, calls, 3)
+			for i, call := range calls {
+				require.Equal(t, url.Values{"qualifier": {"my prod"}}, call.URL.Query())
+				require.Equal(t, []string{"vk"}, call.Header.Values("x-bf-vk"))
+				require.NotContains(t, call.signed, "x-bf-vk")
+				require.Contains(t, call.signed, "x-team")
+				if tc.session {
+					require.Equal(t, []string{sessionID}, call.Header.Values(sigV4SessionHeader))
+					require.Contains(t, call.signed, strings.ToLower(sigV4SessionHeader))
+				} else {
+					require.Empty(t, call.Header.Values(sigV4SessionHeader), "Bifrost must not add a session of its own")
+				}
+				if i < 2 {
+					require.Contains(t, call.body, `"contextId":"conversation-1"`)
+				}
+			}
+		})
+	}
+}
+
+// TestAWSSigV4SignsRedirectsAndCapturesBodyOnce follows a same-origin redirect with
+// raw capture on: both hops are signed, and hashing the body does not record it twice.
+func TestAWSSigV4SignsRedirectsAndCapturesBodyOnce(t *testing.T) {
+	withAWSCredentials(t)
+	region := sigV4Region()
+	var hops atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if _, err := checkSigV4(r, body, region, sigV4AccessKey); err != nil {
+			t.Errorf("%s: %v", r.RequestURI, err)
+		}
+		hops.Add(1)
+		if r.URL.Path == "/first" {
+			http.Redirect(w, r, "/second", http.StatusTemporaryRedirect)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := sigV4Manager(t).clientForContext(context.Background(), sigV4Auth(region), nil, true)
+	require.NoError(t, err)
+
+	var captures schemas.A2ARawCaptureManager
+	ctx := context.WithValue(context.Background(), schemas.A2ARawCaptureContextKey, captures.Start("sigv4"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, server.URL+"/first", strings.NewReader("request body"))
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(2), hops.Load())
+	raw, _ := schemas.GetA2ARawCapture(ctx).Snapshot()
+	require.NotNil(t, raw)
+	decoded, err := base64.StdEncoding.DecodeString(*raw)
+	require.NoError(t, err)
+	require.Equal(t, "request body", string(decoded))
+}
+
+// TestAWSSigV4CredentialFailureIsHiddenFromCallers refuses Bifrost's AssumeRole call.
+// The refusal names an AWS account and role, which only an administrator may see.
+func TestAWSSigV4CredentialFailureIsHiddenFromCallers(t *testing.T) {
+	const secret = "111122223333"
+	withAWSCredentials(t)
+	fakeSTS(t, http.StatusForbidden)
+	region := sigV4Region()
+	failing := sigV4Auth(region)
+	failing.AWSSigV4.RoleARN = schemas.NewSecretVar("arn:aws:iam::444455556666:role/target")
+	cardURL, _ := sigV4Agent(t, a2a.TransportProtocolJSONRPC, region, sigV4AccessKey)
+	m := sigV4Manager(t)
+
+	_, err := m.Create(context.Background(), CreateRequest{Name: "refused", AgentCardURL: cardURL, DiscoveryAuth: failing, RuntimeAuth: failing})
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, secret, "an administrator needs the reason")
+	_, err = m.Inspect(context.Background(), "", InspectRequest{AgentCardURL: cardURL, DiscoveryAuth: failing})
+	require.ErrorContains(t, err, secret)
+
+	message := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}
+	requireHidden := func(t *testing.T, err error) {
+		t.Helper()
+		require.ErrorContains(t, err, "could not get AWS credentials")
+		for _, detail := range []string{secret, "444455556666", "123456789012", "qualifier"} {
+			require.NotContains(t, err.Error(), detail)
+		}
+	}
+	streamError := func(client *a2aclient.Client) (streamErr error) {
+		for _, err := range client.SendStreamingMessage(context.Background(), message) {
+			streamErr = err
+		}
+		return streamErr
+	}
+
+	t.Run("calls", func(t *testing.T) {
+		_, err := m.Create(context.Background(), CreateRequest{Name: "runtime", AgentCardURL: cardURL, DiscoveryAuth: sigV4Auth(region), RuntimeAuth: failing})
+		require.NoError(t, err)
+		client := gatewayClientFor(t, m, "runtime")
+		_, err = client.SendMessage(context.Background(), message)
+		requireHidden(t, err)
+		requireHidden(t, streamError(client))
+	})
+	t.Run("lazy discovery", func(t *testing.T) {
+		reg := schemas.AgentRegistration{Name: "stored", AgentCardURL: cardURL, Enabled: true, DiscoveryAuth: failing, RuntimeAuth: failing}
+		m.runtimes.store("stored", m.buildRuntime(reg))
+		client := gatewayClientFor(t, m, "stored")
+		_, err := client.SendMessage(context.Background(), message)
+		requireHidden(t, err)
+		requireHidden(t, streamError(client))
+
+		withExtension := a2aclient.AttachServiceParams(context.Background(), a2aclient.ServiceParams{a2a.SvcParamExtensions: {"https://example.com/ext"}})
+		_, err = client.SendMessage(withExtension, message)
+		requireHidden(t, err)
+
+		card, ok := m.CardHandler("stored", "")
+		require.True(t, ok)
+		recorder := httptest.NewRecorder()
+		card.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
+		require.Equal(t, http.StatusBadGateway, recorder.Code)
+		require.NotContains(t, recorder.Body.String(), secret)
+	})
+}
+
+// TestAWSRefusalIsHiddenFromCallers answers with an IAM refusal, which names Bifrost's
+// AWS identity, from a URL that names its account. An A2A error with the same status still
+// reaches the caller.
+func TestAWSRefusalIsHiddenFromCallers(t *testing.T) {
+	withAWSCredentials(t)
+	var body atomic.Value
+	body.Store(`{"message":"User: arn:aws:sts::111122223333:assumed-role/bifrost/i-1 is not authorized to perform: execute-api:Invoke"}`)
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	mux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{
+		Name: "signed", Version: "1", Capabilities: a2a.AgentCapabilities{Streaming: true},
+		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL+"/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-west-2%3A123456789012%3Aruntime%2Fagent/invocations", a2a.TransportProtocolHTTPJSON)},
+	}))
+	mux.HandleFunc("/runtimes/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, body.Load().(string))
+	})
+	auth := sigV4Auth(sigV4Region())
+	m := sigV4Manager(t)
+	_, err := m.Create(context.Background(), CreateRequest{Name: "refusing", AgentCardURL: server.URL + agentCardPath, DiscoveryAuth: auth, RuntimeAuth: auth})
+	require.NoError(t, err)
+	client := gatewayClientFor(t, m, "refusing")
+	message := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}
+	calls := map[string]func() error{
+		"send": func() error { _, err := client.SendMessage(context.Background(), message); return err },
+		"get": func() error {
+			_, err := client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: "task"})
+			return err
+		},
+		"stream": func() (streamErr error) {
+			for _, err := range client.SendStreamingMessage(context.Background(), message) {
+				streamErr = err
+			}
+			return streamErr
+		},
+	}
+	for name, call := range calls {
+		err := call()
+		require.ErrorContains(t, err, "403", name)
+		for _, detail := range []string{"111122223333", "123456789012", server.URL} {
+			require.NotContains(t, err.Error(), detail, name)
+		}
+	}
+	body.Store(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"the agent says no"}}`)
+	for name, call := range calls {
+		require.ErrorContains(t, call(), "the agent says no", name)
+	}
+}
+
+// TestAWSSigV4UnresolvedRoleIsNotSignedAsBifrost loads an agent whose role reference no
+// longer resolves, as after a restart without the variable. Signing without the role
+// would use Bifrost's own, possibly broader, identity.
+func TestAWSSigV4UnresolvedRoleIsNotSignedAsBifrost(t *testing.T) {
+	withAWSCredentials(t)
+	region := sigV4Region()
+	cardURL, requests := sigV4Agent(t, a2a.TransportProtocolJSONRPC, region, sigV4AccessKey)
+	auth := sigV4Auth(region)
+	auth.AWSSigV4.RoleARN = schemas.NewSecretVar("env.AGENT_ROLE_THAT_IS_NOT_SET")
+	m := sigV4Manager(t)
+	m.runtimes.store("stored", m.buildRuntime(schemas.AgentRegistration{Name: "stored", AgentCardURL: cardURL, Enabled: true, DiscoveryAuth: auth, RuntimeAuth: auth}))
+	_, err := gatewayClientFor(t, m, "stored").GetTask(context.Background(), &a2a.GetTaskRequest{ID: "task"})
+	require.ErrorContains(t, err, "could not get AWS credentials")
+	require.NotContains(t, err.Error(), "AGENT_ROLE_THAT_IS_NOT_SET")
+	require.Empty(t, requests(), "nothing may reach the agent")
+}
+
+// TestPreserveMaskedAuthRefusesMissingSigV4Settings: a mask with nothing stored behind it
+// must not clear the setting, which for a role would mean signing without it.
+func TestPreserveMaskedAuthRefusesMissingSigV4Settings(t *testing.T) {
+	stored := sigV4Auth("us-west-2")
+	for name, set := range map[string]func(*schemas.AWSSigV4Config, *schemas.SecretVar){
+		"role":         func(c *schemas.AWSSigV4Config, v *schemas.SecretVar) { c.RoleARN = v },
+		"external id":  func(c *schemas.AWSSigV4Config, v *schemas.SecretVar) { c.ExternalID = v },
+		"session name": func(c *schemas.AWSSigV4Config, v *schemas.SecretVar) { c.SessionName = v },
+	} {
+		submitted := sigV4Auth("us-west-2")
+		set(submitted.AWSSigV4, schemas.NewSecretVar("some-long-secret-value").Redacted())
+		_, err := preserveMaskedAuth(submitted, stored)
+		require.ErrorContains(t, err, "cannot preserve missing upstream aws_sigv4 settings", name)
+	}
+}
+
+// TestAWSSigV4CredentialFailureKeepsTheInterface: missing credentials say nothing about
+// the agent's endpoint, so traffic must stay on the interface its card prefers.
+func TestAWSSigV4CredentialFailureKeepsTheInterface(t *testing.T) {
+	failure := &url.Error{Op: "Post", URL: "https://example.com", Err: &awsCredentialsError{cause: &net.OpError{Op: "dial", Err: errors.New("sts unreachable")}}}
+	require.False(t, interfaceFailure(callerError(failure)))
+	require.False(t, retryableEndpointFailure(callerError(failure)))
+}
+
+// TestStoredUnsupportedAuthTypeFailsTheCall loads a registration written by another
+// version. It used to crash the process from the background initialization.
+func TestStoredUnsupportedAuthTypeFailsTheCall(t *testing.T) {
+	m := sigV4Manager(t)
+	auth := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange}
+	m.runtimes.store("stored", m.buildRuntime(schemas.AgentRegistration{Name: "stored", AgentCardURL: "http://127.0.0.1:1/card", Enabled: true, DiscoveryAuth: auth}))
+	_, err := gatewayClientFor(t, m, "stored").GetTask(context.Background(), &a2a.GetTaskRequest{ID: "task"})
+	require.ErrorContains(t, err, "unsupported Agent Gateway upstream auth type")
+}
+
+func TestAWSSigV4RefusesGRPCOnlyAgents(t *testing.T) {
+	upstream, _, state := fixture(t, nil, nil)
+	defer upstream.Close()
+	state.card.SupportedInterfaces = []*a2a.AgentInterface{a2a.NewAgentInterface(strings.TrimPrefix(upstream.URL, "http://"), a2a.TransportProtocolGRPC)}
+	_, err := sigV4Manager(t).Create(context.Background(), CreateRequest{Name: "grpc-only", AgentCardURL: upstream.URL + agentCardPath, RuntimeAuth: sigV4Auth("us-west-2")})
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, "does not support GRPC interfaces")
+}
+
+func TestValidateAWSSigV4(t *testing.T) {
+	with := func(change func(*schemas.UpstreamAuth)) *schemas.UpstreamAuth {
+		auth := sigV4Auth("us-west-2")
+		change(auth)
+		return auth
+	}
+	header := func(name string) func(*schemas.UpstreamAuth) {
+		return func(auth *schemas.UpstreamAuth) {
+			auth.Headers = map[string]schemas.SecretVar{name: *schemas.NewSecretVar("value")}
+		}
+	}
+	for _, tc := range []struct {
+		name               string
+		auth               *schemas.UpstreamAuth
+		forward, overrides bool
+		want               string
+	}{
+		{name: "valid", auth: sigV4Auth("us-west-2")},
+		{name: "extra header", auth: with(header("X-Team"))},
+		{name: "Bifrost key header", auth: with(header("X-BF-VK"))},
+		{name: "forwarded credential", auth: sigV4Auth("us-west-2"), forward: true},
+		{name: "forwarded credential overriding", auth: sigV4Auth("us-west-2"), forward: true, overrides: true, want: "forward_accepted_credential_overrides_auth"},
+		{name: "no block", auth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeAWSSigV4}, want: "aws_sigv4 is required"},
+		{name: "block on another type", auth: with(func(auth *schemas.UpstreamAuth) { auth.Type = schemas.MCPAuthTypeNone }), want: "can only be set"},
+		{name: "bad region", auth: sigV4Auth("oregon"), want: "aws_sigv4.region"},
+		{name: "Authorization header", auth: with(header("authorization")), want: "set by the SigV4 signer"},
+		{name: "X-Amz header", auth: with(header("X-Amz-Date")), want: "set by the SigV4 signer"},
+		{name: "other x-bf header", auth: with(header("x-bf-team")), want: "cannot be sent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, normalizeErr := normalize(CreateRequest{Name: "agent", AgentCardURL: "https://agent.example/card", RuntimeAuth: tc.auth, ForwardAcceptedCredential: tc.forward, ForwardAcceptedCredentialOverridesAuth: tc.overrides})
+			fileErr := ValidateAWSSigV4(&schemas.AgentRegistration{RuntimeAuth: tc.auth, ForwardAcceptedCredential: tc.forward, ForwardAcceptedCredentialOverridesAuth: tc.overrides})
+			for _, err := range []error{normalizeErr, fileErr} {
+				if tc.want == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.want)
+				}
+			}
+		})
+	}
+	require.NoError(t, ValidateAWSSigV4(&schemas.AgentRegistration{DiscoveryAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders}}), "other auth types are not checked here")
+}
+
+// TestMaskedAWSSigV4SettingsAreRestored sends a saved block back as the management
+// API returned it.
+func TestMaskedAWSSigV4SettingsAreRestored(t *testing.T) {
+	stored := sigV4Auth("us-west-2")
+	stored.AWSSigV4.RoleARN = schemas.NewSecretVar("arn:aws:iam::444455556666:role/target")
+	stored.AWSSigV4.ExternalID = schemas.NewSecretVar("external-secret")
+	submitted := stored.Redacted()
+	require.NotContains(t, submitted.AWSSigV4.ExternalID.GetValue(), "external-secret")
+	encoded, err := json.Marshal(submitted)
+	require.NoError(t, err)
+	submitted = &schemas.UpstreamAuth{}
+	require.NoError(t, json.Unmarshal(encoded, submitted))
+
+	_, err = preserveMaskedAuth(submitted, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeNone})
+	require.ErrorContains(t, err, "cannot preserve missing upstream aws_sigv4 settings")
+	restored, err := preserveMaskedAuth(submitted, stored)
+	require.NoError(t, err)
+	require.True(t, stored.AWSSigV4.Equal(restored.AWSSigV4))
+}
+
+// BenchmarkUpstreamTransportSigning measures one outbound request without and with
+// SigV4. Agents that do not sign must not pay for it.
+func BenchmarkUpstreamTransportSigning(b *testing.B) {
+	withAWSCredentials(b)
+	for name, auth := range map[string]*schemas.UpstreamAuth{"none": nil, "aws_sigv4": sigV4Auth(sigV4Region())} {
+		b.Run(name, func(b *testing.B) {
+			m := &Manager{httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+			})}}
+			client, err := m.clientFor(auth, nil, true)
+			require.NoError(b, err)
+			body := strings.Repeat("x", 1024)
+			b.ReportAllocs()
+			for b.Loop() {
+				req, err := http.NewRequest(http.MethodPost, "https://agent.example/invocations", strings.NewReader(body))
+				if err != nil {
+					b.Fatal(err)
+				}
+				resp, err := client.Transport.RoundTrip(req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = resp.Body.Close()
 			}
 		})
 	}

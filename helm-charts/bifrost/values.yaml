@@ -2050,7 +2050,7 @@ bifrost:
   #     forward_accepted_credential_overrides_auth: false # Forward it as Authorization, replacing configured runtime auth
   #     credential_origins: ["https://research.internal:9000"] # Additional origins permitted for runtime requests; card origin is automatic
   #     virtual_key_ids: []                            # Virtual key IDs granted access to this agent
-  #     discovery_auth:                                # Auth for fetching the agent card (types: none, headers, oauth)
+  #     discovery_auth:                                # Auth for fetching the agent card (types: none, headers, oauth, aws_sigv4)
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_DISCOVERY_TOKEN"
@@ -2058,6 +2058,19 @@ bifrost:
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_RUNTIME_AUTH"
+  #   # An agent on Amazon Bedrock AgentCore Runtime. Percent-encode the runtime ARN in the URL.
+  #   - name: "agentcore-research"
+  #     agent_card_url: "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/<encoded-runtime-arn>/invocations/.well-known/agent-card.json?qualifier=DEFAULT"
+  #     discovery_auth:
+  #       type: "aws_sigv4"
+  #       aws_sigv4:
+  #         region: "us-east-1"
+  #         role_arn: "env.AGENTCORE_ROLE_ARN"         # Optional: role to assume before signing
+  #     runtime_auth:
+  #       type: "aws_sigv4"
+  #       aws_sigv4:
+  #         region: "us-east-1"
+  #         role_arn: "env.AGENTCORE_ROLE_ARN"
 
   # Relays: raw HTTP relays to non-LLM APIs, served at /relay/{name}/{path}. Bifrost injects the
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered

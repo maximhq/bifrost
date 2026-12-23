@@ -56,12 +56,19 @@ AgentUpstreamAuth:
       - none
       - headers
       - oauth
+      - aws_sigv4
     headers:
       type: object
       additionalProperties:
         $ref: ./common.yaml#/EnvVar
+      description: >
+        Headers to attach. Required for type headers. With type aws_sigv4 they are
+        sent alongside the signature; Authorization, X-Amz-* and x-bf-* names other
+        than x-bf-vk are refused.
     oauth:
       $ref: '#/AgentUpstreamOAuthConfig'
+    aws_sigv4:
+      $ref: ./common.yaml#/AWSSigV4Config
     security_schemes:
       type: array
       items:
@@ -72,9 +79,20 @@ AgentUpstreamAuth:
       $ref: '#/AgentUpstreamTLSConfig'
   required:
   - type
+  if:
+    properties:
+      type:
+        const: aws_sigv4
+  then:
+    required: [aws_sigv4]
+  else:
+    not:
+      required: [aws_sigv4]
   description: Shared upstream authentication. Header auth requires nonempty headers. OAuth uses client
     credentials and requires client_id, client_secret, and a token, discovery, or provider URL. Interactive
-    OAuth is not supported. Using environment or vault secret references requires
+    OAuth is not supported. Type aws_sigv4 requires aws_sigv4 and signs every request
+    with Bifrost's own AWS identity, so it requires dashboard authentication, except
+    for operator declarations in config.json. Using environment or vault secret references requires
     dashboard authentication for card inspection, creation, and updates. Operator
     declarations in config.json may use these references. Preserving stored secrets
     through masked placeholders on an update also requires dashboard authentication.

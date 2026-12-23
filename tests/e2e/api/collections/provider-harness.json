@@ -398078,6 +398078,104 @@
           }
         }
       ]
+    },
+    {
+      "name": "602. Agents signed with AWS SigV4 are validated on registration (agent-gateway-sigv4)",
+      "description": "POST /api/agents accepts aws_sigv4 upstream auth and refuses settings it could not sign with, before contacting the agent. Signing itself needs an upstream that verifies signatures and runs in tests/agentgateway (TestLifecycleSignsWithSigV4) and core/agent. No provider calls and nothing is stored; run with FEATURE=agent-gateway-sigv4.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 602.1 openai agent-gateway-sigv4 POST /api/agents aws_sigv4 without its settings is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Before agents supported aws_sigv4 this was a 400 for an unsupported auth type: red.",
+                  "pm.test('602.1 aws_sigv4 without an aws_sigv4 block is a 400 naming it', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.include('aws_sigv4 is required for aws_sigv4 auth type');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness-agent-sigv4-probe\",\n  \"agent_card_url\": \"https://agent.example.invalid/card?qualifier=prod\",\n  \"runtime_auth\": {\n    \"type\": \"aws_sigv4\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 602.2 openai agent-gateway-sigv4 POST /api/agents aws_sigv4 with an Authorization header is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Before agents supported aws_sigv4 this was a 400 for an unsupported auth type: red.",
+                  "pm.test('602.2 a configured header the signer sets is a 400 naming the header', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.include('is set by the SigV4 signer and cannot be configured');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness-agent-sigv4-probe\",\n  \"agent_card_url\": \"https://agent.example.invalid/card?qualifier=prod\",\n  \"runtime_auth\": {\n    \"type\": \"aws_sigv4\",\n    \"aws_sigv4\": {\n      \"region\": \"us-east-1\"\n    },\n    \"headers\": {\n      \"Authorization\": {\n        \"value\": \"token\"\n      }\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }

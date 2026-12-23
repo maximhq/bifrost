@@ -2863,6 +2863,13 @@ func hashAgentUpstreamAuth(h hash.Hash, label string, auth *schemas.UpstreamAuth
 			writeHashField(h, label+":oauth:scope", scope)
 		}
 	}
+	if auth.AWSSigV4 != nil {
+		writeHashField(h, label+":aws_sigv4:service", auth.AWSSigV4.SigningService())
+		hashAgentSecretVar(h, label+":aws_sigv4:region", auth.AWSSigV4.Region)
+		hashAgentSecretVar(h, label+":aws_sigv4:role_arn", auth.AWSSigV4.RoleARN)
+		hashAgentSecretVar(h, label+":aws_sigv4:external_id", auth.AWSSigV4.ExternalID)
+		hashAgentSecretVar(h, label+":aws_sigv4:session_name", auth.AWSSigV4.SessionName)
+	}
 	if auth.TLS != nil {
 		writeHashField(h, label+":tls:insecure_skip_verify", strconv.FormatBool(auth.TLS.InsecureSkipVerify))
 		hashAgentSecretVar(h, label+":tls:ca_cert_pem", auth.TLS.CACertPEM)

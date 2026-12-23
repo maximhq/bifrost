@@ -29,6 +29,8 @@ Enter the complete **agent card URL**, including the path to the card, for examp
 
 If your agent needs query parameters, include them in this URL, for example `https://research.example.com/.well-known/agent-card.json?qualifier=prod`. Bifrost sends them when it fetches the card and on every call to a `JSONRPC` or `HTTP+JSON` interface on the same origin. If the interface's own URL sets the same parameter, the interface's value is used. See [Query parameters](./transports-and-recovery#query-parameters).
 
+For an agent on Amazon Bedrock AgentCore Runtime, follow [Agents on Amazon Bedrock AgentCore](./authentication#agents-on-amazon-bedrock-agentcore).
+
 <Accordion title="Fetching a private agent card">
 
 Before selecting **Fetch**, expand **Card fetch options** and enter the credentials required to read the card. Bifrost uses these credentials for card discovery. Configure credentials for sending work separately under **Request authentication**.

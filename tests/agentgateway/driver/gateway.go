@@ -98,16 +98,21 @@ func (g *Gateway) Do(ctx context.Context, method, path string, body any, header 
 }
 
 // RegisterAgent creates an enabled registration. With allowByDefault false,
-// callers need an explicit grant (for example on a virtual key) to use it.
-func (g *Gateway) RegisterAgent(ctx context.Context, name, cardURL string, allowByDefault bool) error {
-	status, body, err := g.Do(ctx, http.MethodPost, "/api/agents", map[string]any{
+// callers need an explicit grant (for example on a virtual key) to use it. auth is
+// sent upstream on both the card fetch and protocol calls; nil sends none.
+func (g *Gateway) RegisterAgent(ctx context.Context, name, cardURL string, allowByDefault bool, auth map[string]any) error {
+	registration := map[string]any{
 		"name":                        name,
 		"agent_card_url":              cardURL,
 		"enabled":                     true,
 		"allow_by_default":            allowByDefault,
 		"forward_accepted_credential": false,
 		"forward_accepted_credential_overrides_auth": false,
-	}, nil)
+	}
+	if auth != nil {
+		registration["discovery_auth"], registration["runtime_auth"] = auth, auth
+	}
+	status, body, err := g.Do(ctx, http.MethodPost, "/api/agents", registration, nil)
 	if err != nil {
 		return fmt.Errorf("register Agent: %w", err)
 	}
