@@ -395266,18 +395266,29 @@
           }
         },
         {
-          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - gmi/Qwen/Qwen3.8-Flash",
+          "name": "/v1/chat/completions stream - SSE chunks carry answer text and end with a finish_reason - gmi/Qwen/Qwen3.8-Flash",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('stream completes', function () {",
+                  "pm.test('stream returns answer text and finishes', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
-                  "  var text = pm.response.text();",
-                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
-                  "  pm.expect(text, 'no finish_reason in stream').to.match(/\"finish_reason\":\"(stop|length)\"/);",
+                  "  var content = '', finished = false;",
+                  "  pm.response.text().split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var payload = line.slice(5).trim();",
+                  "    if (!payload || payload === '[DONE]') { return; }",
+                  "    var chunk;",
+                  "    try { chunk = JSON.parse(payload); } catch (e) { throw new Error('malformed SSE event: ' + payload.slice(0, 300)); }",
+                  "    var choice = chunk.choices && chunk.choices[0];",
+                  "    if (!choice) { return; }",
+                  "    if (choice.delta && typeof choice.delta.content === 'string') { content += choice.delta.content; }",
+                  "    if (choice.finish_reason) { finished = true; }",
+                  "  });",
+                  "  pm.expect(content.trim(), 'no delta.content in stream: ' + pm.response.text().slice(0, 800)).to.not.be.empty;",
+                  "  pm.expect(finished, 'no finish_reason in stream: ' + pm.response.text().slice(0, 800)).to.be.true;",
                   "});"
                 ]
               }
@@ -395293,7 +395304,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gmi/Qwen/Qwen3.8-Flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+              "raw": "{\n  \"model\": \"gmi/Qwen/Qwen3.8-Flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 512,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
