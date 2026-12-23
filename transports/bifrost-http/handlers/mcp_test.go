@@ -958,6 +958,7 @@ func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", &network.PrivateTargetNotAllowedError{Host: "127.0.0.1", IP: net.ParseIP("127.0.0.1")})))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrOAuthDiscoveryFailed)), "endpoints the caller has to provide")
 	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(errors.New("discovery failed")))
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrInvalidAuthorizeURL)), "an authorize_url the caller typed that is not a web address")
 }
 
 // capturingAddMCPManager records the config the add handler hands the manager, then stops the add.
@@ -1342,6 +1343,62 @@ func TestUpdateMCPClient_EndpointChangeNeedsStoredSecretResent(t *testing.T) {
 			assert.Equal(t, "https://new-as.example.com/token", stored.TokenURL)
 			assert.Equal(t, "new-client", stored.GetResolvedClientID())
 			assert.Equal(t, tc.sentSecret, stored.ClientSecret.GetValue(), "a public client stays without a secret")
+		})
+	}
+}
+
+// The authorize URL is opened in the user's browser, so an update cannot store
+// one that is not an absolute http(s) URL; the stored config is left as it was.
+func TestUpdateMCPClient_RefusesNonWebAuthorizeURL(t *testing.T) {
+	for _, authorizeURL := range []string{"javascript:alert(1)", "data:text/html,x", "/relative/authorize", "https:///authorize"} {
+		t.Run(authorizeURL, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := newRealOAuth2Store(t)
+			bg := context.Background()
+			oauthRow := &configtables.TableOauthConfig{
+				ID:           "oauth-1",
+				ClientID:     schemas.NewSecretVar("client"),
+				ClientSecret: schemas.NewSecretVar("old-secret"),
+				AuthorizeURL: "https://as.example.com/authorize",
+				TokenURL:     "https://as.example.com/token",
+				RedirectURI:  "http://localhost:8080/api/oauth/callback",
+				Status:       "authorized",
+				ServerURL:    "https://mcp.example.com/mcp",
+			}
+			require.NoError(t, store.CreateOauthConfig(bg, oauthRow))
+			existing := &schemas.MCPClientConfig{
+				ID: "client-1", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("https://mcp.example.com/mcp"),
+				AuthType:         schemas.MCPAuthTypeOauth,
+				OauthConfigID:    new(oauthRow.ID),
+			}
+			require.NoError(t, store.CreateMCPClientConfig(bg, existing))
+			cfg := &lib.Config{
+				MCPConfig:     &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{existing}},
+				ClientConfig:  &configstore.ClientConfig{},
+				ConfigStore:   store,
+				OAuthProvider: oauth2.NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError)),
+			}
+			manager := &capturingUpdateMCPManager{}
+			h := &MCPHandler{store: cfg, mcpManager: manager, mcpCredentialCacheManager: &recordingCredentialCache{}}
+
+			body, err := json.Marshal(map[string]any{"oauth_config": map[string]any{"authorize_url": authorizeURL, "client_secret": "new-secret"}})
+			require.NoError(t, err)
+			var req fasthttp.Request
+			req.SetBody(body)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, nil, nil)
+			ctx.SetUserValue("id", existing.ID)
+			h.updateMCPClient(ctx)
+
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Contains(t, string(ctx.Response.Body()), "invalid authorize_url")
+			assert.Nil(t, manager.got, "nothing applied")
+			stored, err := store.GetOauthConfigByID(bg, oauthRow.ID)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			assert.Equal(t, "https://as.example.com/authorize", stored.AuthorizeURL, "a refused edit changes nothing")
+			assert.Equal(t, "old-secret", stored.ClientSecret.GetValue())
 		})
 	}
 }
