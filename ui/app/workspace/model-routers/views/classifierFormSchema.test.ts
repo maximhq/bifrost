@@ -10,11 +10,13 @@ import {
 	isTierCriteriaEmpty,
 	lastKnownTierDefaults,
 	decisionGuidanceFormValues,
+	unsetDecisionGuidanceFills,
 	decisionTimeoutFieldValue,
 	fromLocalDateTime,
 	nextSuggestionRun,
 	shouldSeedLLMPrompt,
 	suggestionsFormValues,
+	type SuggestionsFormValues,
 	tierCriteriaFormValues,
 	tierCriteriaReseedValues,
 	tierCriteriaToReseed,
@@ -229,19 +231,21 @@ describe("Decision complexity configuration", () => {
 				embedding: { provider: "openai", model: "text-embedding-3-small" },
 			},
 		};
-		const payload = toSuggestionsPayload(toFormValues(saved).suggestions, saved.suggestions);
-		expect(payload.embedding).toEqual({ provider: "openai", model: "text-embedding-3-small" });
-		expect(toSuggestionsPayload(toFormValues(saved).suggestions, { ...saved.suggestions!, embedding: undefined })).not.toHaveProperty(
-			"embedding",
-		);
-
-		// The gateway refuses an embedding model on any other classifier, so a
-		// router switched away from decision drops it on save.
-		expect(toAnalyzerPayload(toFormValues(saved), saved).suggestions?.embedding).toEqual(saved.suggestions!.embedding);
-		for (const classifier of ["semantic", "llm"] as const) {
-			const switched = { ...toFormValues(saved), classifier };
-			expect(toAnalyzerPayload(switched, saved).suggestions, classifier).not.toHaveProperty("embedding");
-		}
+		const values = toFormValues(saved);
+		expect(values.suggestions.embedding_provider).toBe("openai");
+		expect(values.suggestions.embedding_model).toBe("text-embedding-3-small");
+		expect(toAnalyzerPayload(values, saved).suggestions?.embedding).toEqual({ provider: "openai", model: "text-embedding-3-small" });
+		// Cleared in the form, it is no longer sent.
+		const cleared = { ...values, suggestions: { ...values.suggestions, embedding_provider: "", embedding_model: "" } };
+		expect(toAnalyzerPayload(cleared, saved).suggestions).not.toHaveProperty("embedding");
+		// The gateway refuses it on any other classifier, so a router switched
+		// away from the decision model does not send it.
+		const semantic = {
+			...values,
+			classifier: "semantic" as const,
+			semantic: { ...values.semantic, provider: "openai", embedding_model: "x" },
+		};
+		expect(toAnalyzerPayload(semantic, saved).suggestions).not.toHaveProperty("embedding");
 	});
 
 	test("keeps a small sample rate through the form instead of rounding it to zero", () => {
@@ -268,9 +272,10 @@ describe("Decision complexity configuration", () => {
 		}
 	});
 
-	test("turns suggestions off, keeping their settings, when the classifier is not semantic", () => {
-		// The gateway refuses suggestions on any other classifier: they cluster
-		// in the semantic classifier's embedding space.
+	test("turns suggestions off, keeping their settings, on the llm classifier only", () => {
+		// The gateway refuses suggestions on the llm classifier, which has no
+		// space to cluster in; a decision-model router clusters in its
+		// suggestions embedding model, so its suggestions stay on.
 		const saved: AnalyzerConfig = {
 			classifier: "semantic",
 			keywords: { simple_keywords: ["simple"], medium_keywords: ["medium"], complex_keywords: ["complex"] },
@@ -285,17 +290,16 @@ describe("Decision complexity configuration", () => {
 			},
 		};
 		const values = toFormValues(saved);
-		for (const classifier of ["llm", "decision"] as const) {
-			const switched = {
-				...values,
-				classifier,
-				llm: { ...values.llm, ...DEFAULT_MODEL },
-				decision: { ...values.decision, ...DEFAULT_MODEL },
-			};
-			const payload = toAnalyzerPayload(switched, saved);
-			expect(payload.suggestions?.enabled, classifier).toBe(false);
-			expect(payload.suggestions?.model, classifier).toBe("gpt-4.1-mini");
-		}
+		const switched = (classifier: "llm" | "decision") => ({
+			...values,
+			classifier,
+			llm: { ...values.llm, ...DEFAULT_MODEL },
+			decision: { ...values.decision, ...DEFAULT_MODEL },
+		});
+		const llm = toAnalyzerPayload(switched("llm"), saved);
+		expect(llm.suggestions?.enabled).toBe(false);
+		expect(llm.suggestions?.model).toBe("gpt-4.1-mini");
+		expect(toAnalyzerPayload(switched("decision"), saved).suggestions?.enabled).toBe(true);
 		expect(toAnalyzerPayload(values, saved).suggestions?.enabled).toBe(true);
 	});
 
@@ -848,6 +852,30 @@ describe("Decision classification guidance", () => {
 		});
 	});
 
+	// Defaults usually land after the saved config, and after an edit to some
+	// other field the form is not reset. Each field with no saved override that
+	// is still empty and untouched is filled then, so staging into a tier never
+	// starts from an empty list that would replace the shipped examples.
+	test("fills unset untouched fields once defaults arrive, whatever else is set or edited", () => {
+		const saved = { previous_message_count: 1, criteria: { SIMPLE: { definition: "custom definition" } } };
+		const current = decisionGuidanceFormValues(saved, undefined);
+		current.criteria.SIMPLE.definition = "custom definition";
+		const edited = (tier: string, field: string) => tier === "MEDIUM" && field === "examples";
+		const fills = unsetDecisionGuidanceFills(current, saved, DECISION_DEFAULTS, edited);
+		expect(fills).toEqual([
+			{ tier: "SIMPLE", field: "signals", value: ["s-signal"] },
+			{ tier: "SIMPLE", field: "examples", value: ["s-example"] },
+			{ tier: "MEDIUM", field: "definition", value: "medium definition" },
+			{ tier: "MEDIUM", field: "signals", value: ["m-signal"] },
+			{ tier: "COMPLEX", field: "definition", value: "complex definition" },
+			{ tier: "COMPLEX", field: "signals", value: ["c-signal"] },
+			{ tier: "COMPLEX", field: "examples", value: ["c-example"] },
+		]);
+		expect(unsetDecisionGuidanceFills(current, saved, undefined, edited)).toEqual([]);
+		const filled = decisionGuidanceFormValues(saved, DECISION_DEFAULTS);
+		expect(unsetDecisionGuidanceFills(filled, saved, DECISION_DEFAULTS, () => false)).toEqual([]);
+	});
+
 	test("sends seeded guidance for the gateway to reduce against its defaults", () => {
 		const parsed = analyzerConfigSchema.safeParse(decisionValues(decisionGuidanceFormValues(undefined, DECISION_DEFAULTS)));
 		expect(parsed.success).toBe(true);
@@ -869,6 +897,62 @@ describe("Decision classification guidance", () => {
 			previous_message_count: 1,
 			timeout: "1500ms",
 		});
+	});
+
+	test("a decision router's suggestions need their own embedding model and another judge", () => {
+		const seeded = decisionGuidanceFormValues(undefined, DECISION_DEFAULTS);
+		const withSuggestions = (patch: Partial<SuggestionsFormValues>) => {
+			const base = decisionValues(seeded);
+			return analyzerConfigSchema.safeParse({
+				...base,
+				suggestions: {
+					...base.suggestions,
+					enabled: true,
+					provider: "openai",
+					model: "gpt-5",
+					tier_classifier: "llm" as const,
+					tier_provider: "openai",
+					tier_model: "gpt-5",
+					...patch,
+				},
+			});
+		};
+		const paths = (parsed: ReturnType<typeof withSuggestions>) =>
+			parsed.success ? [] : parsed.error.issues.map((issue) => issue.path.join("."));
+		expect(paths(withSuggestions({}))).toContain("suggestions.embedding_model");
+		expect(withSuggestions({ embedding_provider: "openai", embedding_model: "text-embedding-3-small" }).success).toBe(true);
+		expect(paths(withSuggestions({ embedding_provider: "openai" }))).toContain("suggestions.embedding_model");
+		expect(paths(withSuggestions({ embedding_model: "text-embedding-3-small" }))).toContain("suggestions.embedding_provider");
+		// Off, they keep their settings without one.
+		expect(withSuggestions({ enabled: false }).success).toBe(true);
+		// The router's own decision model cannot judge its tiers; another can.
+		const embedding = { embedding_provider: "openai", embedding_model: "text-embedding-3-small" };
+		const own = {
+			...embedding,
+			tier_classifier: "decision" as const,
+			tier_provider: DEFAULT_MODEL.provider,
+			tier_model: DEFAULT_MODEL.model,
+		};
+		expect(paths(withSuggestions(own))).toContain("suggestions.tier_model");
+		expect(withSuggestions({ ...own, tier_model: "another-decision-model" }).success).toBe(true);
+	});
+
+	// The suggestions embedding model is sent only by a decision-model router,
+	// and its fields show only for one: a half-filled pair left from the
+	// decision classifier does not block Save on another.
+	test("the suggestions embedding pair is checked only for a decision-model router", () => {
+		const base = decisionValues(decisionGuidanceFormValues(undefined, DECISION_DEFAULTS));
+		const semantic = { ...base.semantic, provider: "openai", embedding_model: "text-embedding-3-small" };
+		for (const half of [{ embedding_provider: "openai" }, { embedding_model: "text-embedding-3-small" }]) {
+			const parsed = analyzerConfigSchema.safeParse({
+				...base,
+				classifier: "semantic" as const,
+				semantic,
+				keywords: { simple_keywords: ["hi"], medium_keywords: ["summarize this"], complex_keywords: ["prove this"] },
+				suggestions: { ...base.suggestions, ...half },
+			});
+			expect(parsed.success ? [] : parsed.error.issues.map((issue) => issue.path.join("."))).toEqual([]);
+		}
 	});
 
 	test("bounds examples at 60 and signals at 12 per tier", () => {
