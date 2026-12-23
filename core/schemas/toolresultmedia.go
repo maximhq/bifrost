@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -195,7 +196,13 @@ func ResponsesToolResultMediaPlaceholder(block ResponsesMessageContentBlock) (st
 	case block.HasFlatAudio() && block.Audio == nil:
 		if block.AudioURL != nil {
 			if mimeType, isBase64, payload, ok := ParseDataURL(*block.AudioURL); ok && isBase64 {
-				size := Base64PayloadSize(payload)
+				digits := 0
+				for _, r := range payload {
+					if r != '=' && !unicode.IsSpace(r) {
+						digits++
+					}
+				}
+				size := base64.RawStdEncoding.DecodedLen(digits)
 				return fmt.Sprintf("[%s, %s returned by the tool, not shown]", mimeType, byteSize(size)), true
 			}
 		}

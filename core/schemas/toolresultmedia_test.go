@@ -298,6 +298,13 @@ func TestFlatToolAudioPlaceholderExcludesPadding(t *testing.T) {
 
 func TestFlatToolAudioPlaceholderWrappedSize(t *testing.T) {
 	for payload, size := range map[string]int{
+		"QUJD":                                 3,
+		"Q U\tJ\r\nD ":                         3,
+		"QUI=":                                 2,
+		"Q\tU I\f=\n":                          2,
+		"QQ==":                                 1,
+		"Q Q\t=\r\n =\t":                       1,
+		"\t \v\u00a0":                          0,
 		"Uk\r\nlGRg=\r\n=\n":                   4,
 		"-_8":                                  2,
 		"\r\n":                                 0,
