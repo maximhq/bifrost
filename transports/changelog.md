@@ -26,6 +26,8 @@
 
 ## ✨ Features
 
+- **Pricing Override Boundary Wildcards** - Pricing override forms and configuration schemas accept prefix (`gpt-4*`), suffix (`*-free`), and contains (`*sonnet*`) patterns while continuing to reject interior wildcards such as `gpt-*-mini` (#6112) (thanks [@qixiangyang](https://github.com/qixiangyang)!)
+
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
