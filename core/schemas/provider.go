@@ -737,6 +737,11 @@ const InjectedToolNameWebSearch = "web_search"
 // OpenAIConfig holds OpenAI Responses API configuration, honoured by the OpenAI, Fireworks, Bedrock, Bedrock Mantle and Vertex providers.
 type OpenAIConfig struct {
 	DisableStore bool `json:"disable_store"` // When true, forces store=false on outgoing OpenAI-compatible Responses requests (default: false)
+	// ExcludeChatGPTPassthroughFromLimits leaves requests on the ChatGPT sign-in passthrough
+	// (/chatgpt_passthrough) out of budgets and rate limits: they are neither checked nor charged,
+	// while their cost is still logged. Those calls run on the caller's ChatGPT plan, not on a
+	// provider key the gateway pays for. Read on the openai provider only (default: false).
+	ExcludeChatGPTPassthroughFromLimits bool `json:"exclude_chatgpt_passthrough_from_limits,omitempty"`
 }
 
 func (config *ProviderConfig) CheckAndSetDefaults() {

@@ -8837,6 +8837,11 @@
         "disable_store": {
           "type": "boolean",
           "description": "Force store=false on outgoing Responses API requests (openai, fireworks, the OpenAI-compatible bedrock and bedrock_mantle surfaces, and the vertex publisher Responses API)."
+        },
+        "exclude_chatgpt_passthrough_from_limits": {
+          "type": "boolean",
+          "default": false,
+          "description": "Read on the openai provider only. When true, requests on the ChatGPT sign-in passthrough (/chatgpt_passthrough) that run on the caller's own ChatGPT token are not checked against or charged to budgets and rate limits; their cost is still logged and their log row carries metadata usage_not_charged. Access checks still apply. A request without a ChatGPT token is served by the stored OpenAI key and is charged as usual."
         }
       },
       "additionalProperties": false

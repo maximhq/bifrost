@@ -658,6 +658,25 @@ func TestReservedKey_SkipProviderCheckIsProtected(t *testing.T) {
 	}
 }
 
+// TestReservedKey_UsageNotChargedIsProtected pins BifrostContextKeyUsageNotCharged as reserved.
+// A request carrying it is charged to no budget or rate limit, so a restricted (plugin) write
+// must not be able to set it.
+func TestReservedKey_UsageNotChargedIsProtected(t *testing.T) {
+	if !isReservedKey(BifrostContextKeyUsageNotCharged) {
+		t.Fatal("BifrostContextKeyUsageNotCharged must be a reserved key")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	ctx.BlockRestrictedWrites()
+
+	// A restricted write must be silently dropped, leaving the request charged.
+	ctx.SetValue(BifrostContextKeyUsageNotCharged, true)
+	if v := ctx.Value(BifrostContextKeyUsageNotCharged); v != nil {
+		t.Fatalf("reserved key set under BlockRestrictedWrites: got %v, want nil", v)
+	}
+}
+
 // TestReservedKey_AuthCredentialIsProtected pins BifrostContextKeyAuthCredential as reserved.
 // Delegated token exchange trusts it to say which credential authenticated the request, so a
 // restricted (plugin) write must not be able to replace it.

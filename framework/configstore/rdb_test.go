@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -760,6 +761,35 @@ func TestUpdateProvidersConfig_RawRequestResponseModeRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unset, all, "explicit all must hash like unset so existing hashes stay stable")
 	assert.NotEqual(t, unset, errorsOnly)
+}
+
+// TestUpdateProvidersConfig_ExcludeChatGPTPassthroughFromLimitsRoundTrip pins that the openai
+// provider's setting survives save and reload, that turning it on changes the config hash, and that
+// leaving it off keeps the hash an existing openai_config already has.
+func TestUpdateProvidersConfig_ExcludeChatGPTPassthroughFromLimitsRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	cfg := ProviderConfig{OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true, ExcludeChatGPTPassthroughFromLimits: true}}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": cfg}))
+
+	result, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, result["openai"].OpenAIConfig)
+	assert.True(t, result["openai"].OpenAIConfig.ExcludeChatGPTPassthroughFromLimits)
+	assert.True(t, result["openai"].OpenAIConfig.DisableStore)
+
+	off, err := (&ProviderConfig{OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}}).GenerateConfigHash("openai")
+	require.NoError(t, err)
+	on, err := cfg.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	assert.NotEqual(t, off, on, "turning the setting on must change the hash so a config.json edit is picked up")
+
+	// GenerateConfigHash hashes the sonic encoding of OpenAIConfig, so pin that exact encoding: with the
+	// setting off it must be byte-for-byte what an openai_config without the field produced.
+	data, err := sonic.Marshal(&schemas.OpenAIConfig{DisableStore: true})
+	require.NoError(t, err)
+	assert.Equal(t, `{"disable_store":true}`, string(data), "the setting is omitted when off, so existing hashes stay stable")
 }
 
 func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
