@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
@@ -35,7 +36,23 @@ func (p *GovernancePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schema
 	if access == nil {
 		return req, nil, nil
 	}
-	allowed, lookupErr := relayCallAllowed(ctx, access, req, p.relayJobStartRoute)
+	callerVKID := ""
+	if req.StatusJob != nil && p.objectOwnershipEnforced() {
+		callerVKID = requestVirtualKeyID(ctx)
+	}
+	allowed, otherStarter, lookupErr := relayCallAllowed(ctx, access, req, p.relayStatusJob, callerVKID)
+	if otherStarter {
+		// A job another virtual key started is answered as not found, as other stored provider
+		// objects are, so its existence is not confirmed to another key.
+		ctx.SetValue(governanceRejectedContextKey, true)
+		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			Type:           bifrost.Ptr(string(DecisionAccessBlocked)),
+			StatusCode:     bifrost.Ptr(404),
+			Error:          &schemas.ErrorField{Message: fmt.Sprintf("Relay '%s': job '%s' not found", req.RelayName, req.StatusJob.JobID)},
+			ExtraFields:    schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied, RequestType: schemas.RelayRequest},
+		}}, nil
+	}
 	if lookupErr != nil {
 		// A failed store read is no refusal: the caller retries instead of being told it lacks access.
 		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
@@ -143,51 +160,95 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 	return errors.Join(errs...)
 }
 
-// relayJobStartRouteLookup names the route that started a relay job, "" when its row predates
-// recording it.
-type relayJobStartRouteLookup func(ctx context.Context, relayName, routeKey, jobID string) (string, error)
+// relayStatusJobRecord is what Bifrost recorded about the job a status check names: the route
+// that started it ("" when its row predates recording it) and the virtual key that started it
+// ("" for a job started with no key, or a row from before starters were recorded).
+type relayStatusJobRecord struct {
+	startRouteID string
+	starterVKID  string
+}
 
-// relayJobStartRoute reads the route that started a relay job from the config store, the way the
-// provider-job ownership checks read their job rows (see providerjobs.go). With no config store it
-// names none, so the routes sharing the job's template stand in.
-func (p *GovernancePlugin) relayJobStartRoute(ctx context.Context, relayName, routeKey, jobID string) (string, error) {
+// relayStatusJobLookup reads the record of the newest job for an upstream id. A job Bifrost has no
+// row for reads as the zero record.
+type relayStatusJobLookup func(ctx context.Context, relayName, routeKey, jobID string) (relayStatusJobRecord, error)
+
+// relayStatusJob reads the newest job row for an upstream id from the config store, the way the
+// provider-job ownership checks read their job rows (see providerjobs.go). One read answers both
+// the start route and the starter. With no config store it reads the zero record, so the routes
+// sharing the job's template stand in and no starter is known.
+func (p *GovernancePlugin) relayStatusJob(ctx context.Context, relayName, routeKey, jobID string) (relayStatusJobRecord, error) {
 	if p.configStore == nil {
-		return "", nil
+		return relayStatusJobRecord{}, nil
 	}
-	return jobaccounting.RelayJobStartRoute(ctx, p.configStore, relayName, routeKey, jobID)
+	_, newest, err := jobaccounting.NewestRelayJob(ctx, p.configStore, relayName, routeKey, jobID)
+	if err != nil || newest == nil {
+		return relayStatusJobRecord{}, err
+	}
+	var record relayStatusJobRecord
+	if newest.VirtualKeyID != nil {
+		record.starterVKID = *newest.VirtualKeyID
+	}
+	if newest.Params != nil {
+		snap, err := relay.ParseJobSnapshot(*newest.Params)
+		if err != nil {
+			return relayStatusJobRecord{}, err
+		}
+		record.startRouteID = snap.RouteID
+	}
+	return record, nil
 }
 
 // relayCallAllowed reports whether access allows this relay call: its matched route along with
 // every route a variant of its path would match, or for a status check on a job Bifrost started,
-// the route that started the job. That route is read only when the matched route does not already
-// allow the call, and a failed read is returned.
-func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.BifrostRelayRequest, startRoute relayJobStartRouteLookup) (bool, error) {
-	allowed := access.IsRelayAllowed(req.RelayName, req.RouteID)
+// the route that started the job.
+//
+// callerVKID is the virtual key to answer a status check for, "" when job ownership is not
+// enforced or the caller holds no key. When it is set, every status check reads the job's record,
+// even on a granted route, and otherStarter reports a job another virtual key started. A job with
+// no recorded starter is answered to every key the route allows. Otherwise the record is read only
+// when the matched route does not allow the call. A failed read is returned when the answer needs
+// it; a granted route is served as before when only the starter check could not be made.
+//
+// Time O(templates) store reads for a status check, none for any other call; no allocation beyond
+// what the store read does.
+func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.BifrostRelayRequest, lookup relayStatusJobLookup, callerVKID string) (allowed, otherStarter bool, err error) {
+	routeAllowed := access.IsRelayAllowed(req.RelayName, req.RouteID)
 	for _, routeID := range req.ShadowRouteIDs {
-		allowed = allowed && access.IsRelayAllowed(req.RelayName, routeID)
+		routeAllowed = routeAllowed && access.IsRelayAllowed(req.RelayName, routeID)
 	}
-	if allowed {
-		return true, nil
+	if req.StatusJob == nil || (routeAllowed && callerVKID == "") {
+		return routeAllowed, false, nil
 	}
-	if req.StatusJob == nil {
-		return false, nil
-	}
+	allowed = routeAllowed
 	for _, template := range req.StatusJob.Templates {
-		routeIDs := template.FallbackRouteIDs
-		startID, err := startRoute(ctx, req.RelayName, template.RouteKey, req.StatusJob.JobID)
-		if err != nil {
-			return false, err
+		record, readErr := lookup(ctx, req.RelayName, template.RouteKey, req.StatusJob.JobID)
+		if readErr != nil {
+			if routeAllowed {
+				return true, false, nil
+			}
+			return false, false, readErr
 		}
-		if startID != "" {
-			routeIDs = []string{startID}
+		if callerVKID != "" && record.starterVKID != "" && record.starterVKID != callerVKID {
+			return false, true, nil
+		}
+		if allowed {
+			continue
+		}
+		routeIDs := template.FallbackRouteIDs
+		if record.startRouteID != "" {
+			routeIDs = []string{record.startRouteID}
 		}
 		for _, routeID := range routeIDs {
 			if access.IsRelayAllowed(req.RelayName, routeID) {
-				return true, nil
+				allowed = true
+				break
 			}
 		}
+		if allowed && callerVKID == "" {
+			return true, false, nil
+		}
 	}
-	return false, nil
+	return allowed, false, nil
 }
 
 // deniedRelayRoute returns the route a refusal is about: the matched route when it is not granted,

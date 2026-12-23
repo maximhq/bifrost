@@ -142,6 +142,50 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
     ],
   }),
   item({
+    name: "setup: create a second run-scoped virtual key, also granted harness-relay-jobs",
+    method: "POST",
+    url: "{{baseUrl}}/api/governance/virtual-keys",
+    headers: { "Content-Type": "application/json" },
+    body: {
+      "name": "harness-relay-jobs-other-{{$guid}}",
+      "is_active": true,
+      "relay_grants": [
+        {
+          "relay_name": "harness-relay-jobs"
+        }
+      ]
+    },
+    test: [
+      "pm.test('second jobs key created: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200); });",
+      "var vk = (pm.response.json() || {}).virtual_key || {};",
+      "var vkValue = (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value;",
+      "pm.test('second jobs key: has an id and a value', function () { pm.expect(vk.id, 'key id').to.be.a('string').and.not.empty; pm.expect(typeof vkValue, 'key value type').to.eql('string'); });",
+      "pm.collectionVariables.set('relayJobsOtherVkId', vk.id);",
+      "pm.collectionVariables.set('relayJobsOtherVkValue', vkValue);",
+    ],
+  }),
+  item({
+    name: "[EXPECT-404] a status check from another key granted the same relay is answered not found and the upstream is never called",
+    method: "POST",
+    url: "{{baseUrl}}/relay/harness-relay-jobs/v1/textract?tag={{relayReqId}}",
+    headers: { "x-request-id": "{{relayReqId}}", "x-bf-vk": "{{relayJobsOtherVkValue}}", "Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "Textract.GetDocumentAnalysis" },
+    body: "{\"JobId\": \"{{relayJobOk}}\"}",
+    pre: [
+      ...mint("2-other"),
+    ],
+    test: [
+      "var UPSTREAM = pm.variables.get('relayUpstreamUrl') || 'http://127.0.0.1:8783';",
+      "var ID = pm.variables.get('relayReqId');",
+      "pm.test('other key status check: HTTP 404', function () { pm.expect(pm.response.code, 'expected 404, got: ' + pm.response.code + ' ' + pm.response.text()).to.eql(404); });",
+      "pm.test('other key status check: the reply says not found', function () { pm.expect(pm.response.text().toLowerCase(), pm.response.text()).to.include('not found'); });",
+      "pm.sendRequest({ url: UPSTREAM + '/__relay/hits?tag=' + encodeURIComponent(ID), method: 'GET' }, function (err, res) {",
+      "  pm.test('the relay upstream fixture answers on ' + UPSTREAM, function () { pm.expect(err ? String(err) : res.code, 'start it with: node tests/e2e/api/runners/relay-upstream-fixture.mjs').to.eql(200); });",
+      "  if (err || res.code !== 200) { return; }",
+      "  pm.test('other key status check: the upstream is never called', function () { pm.expect(res.json().hits, res.text()).to.eql(0); });",
+      "});",
+    ],
+  }),
+  item({
     name: "the job settles once at 3 pages x $0.05, charged to the start call's key",
     method: "GET",
     url: "{{baseUrl}}/health",

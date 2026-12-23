@@ -179,7 +179,7 @@ func (s *relayJobStore) GetProviderJob(_ context.Context, id string) (*configsto
 
 // record stores generation 1 of a relay job, started on startRouteID ("" for a row from before
 // start routes were recorded).
-func (s *relayJobStore) record(t *testing.T, relayName, routeKey, jobID, startRouteID string) {
+func (s *relayJobStore) record(t testing.TB, relayName, routeKey, jobID, startRouteID string) {
 	t.Helper()
 	params, err := json.Marshal(map[string]any{"route_id": startRouteID, "job": map[string]any{"status_path": "status", "poll": map[string]any{"method": "GET", "path": "/jobs/{{job.id}}"}}})
 	require.NoError(t, err)
@@ -220,9 +220,16 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	assert.Nil(t, call("", "", statusCheck("on-search")), "a status check on a job started on a granted route is allowed")
 	assert.NotNil(t, call("", "", statusCheck("on-extract")), "a status check on a job started elsewhere is refused")
 	assert.Nil(t, call("", "", statusCheck("unrecorded")), "a row with no start route falls back to the routes sharing the template")
+	// With job ownership enforced, every status check reads the job's row to learn its starter.
+	jobs.reads = 0
+	assert.Nil(t, call(search, "/search", statusCheck("on-extract")), "a matched route that is granted is allowed")
+	assert.NotZero(t, jobs.reads, "with ownership enforced the job's row is read, for its starter")
+	// With it off, a granted route needs no job lookup.
+	p.objectOwnershipEnforcedFn = func() bool { return false }
 	jobs.reads = 0
 	assert.Nil(t, call(search, "/search", statusCheck("on-extract")), "a matched route that is granted needs no job lookup")
 	assert.Zero(t, jobs.reads, "the job's row is not read when the matched route allows the call")
+	p.objectOwnershipEnforcedFn = nil
 
 	jobs.err = errors.New("connection reset")
 	short := call("", "", statusCheck("on-search"))
@@ -238,6 +245,7 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	assert.Nil(t, call(search, "/search", nil), "a variant reaching a granted route is allowed")
 
 	all, _ := newPluginForEndpoints(t, "tavily")
+	all.objectOwnershipEnforcedFn = func() bool { return false }
 	allJobs := &relayJobStore{rows: map[string]*configstoreTables.TableProviderJob{}}
 	all.configStore = allJobs
 	req := endpointReq("tavily")
@@ -245,7 +253,7 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	_, short, err := all.PreRelayHook(a2aVKCtx(pteTestVKValue), req)
 	require.NoError(t, err)
 	assert.Nil(t, short, "an all-routes grant allows an unmatched status check")
-	assert.Zero(t, allJobs.reads, "and never reads the job's row")
+	assert.Zero(t, allJobs.reads, "and, with ownership not enforced, never reads the job's row")
 }
 
 func TestPostRelayHookChargesOverallLimits(t *testing.T) {
@@ -351,4 +359,128 @@ func TestPreRelayHookDirectKeyIsNotACallerCredential(t *testing.T) {
 	_, short, err = p.PreRelayHook(directKeyCtx(), endpointReq("tavily"))
 	require.NoError(t, err)
 	assert.Nil(t, short, "with authentication optional the call is unrestricted, as for any key-less request")
+}
+
+// newPluginWithTwoRelayKeys builds a plugin holding two virtual keys, sk-bf-pte (vk-pte) and
+// sk-bf-other (vk-other), each granted every route of relayName, over a relay job store.
+func newPluginWithTwoRelayKeys(t testing.TB, relayName string) (*GovernancePlugin, *relayJobStore) {
+	t.Helper()
+	logger := NewMockLogger()
+	grant := func(vkID string) []configstoreTables.TableVirtualKeyRelayGrant {
+		return []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayName: relayName, Routes: schemas.WhiteList{"*"}}}
+	}
+	starter := buildVirtualKey("vk-pte", pteTestVKValue, "starter", true)
+	starter.RelayConfigs = grant(starter.ID)
+	other := buildVirtualKey("vk-other", "sk-bf-other", "other", true)
+	other.RelayConfigs = grant(other.ID)
+	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*starter, *other},
+	}, nil, nil)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: new(false)}, logger, store, nil, nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	jobs := &relayJobStore{rows: map[string]*configstoreTables.TableProviderJob{}}
+	plugin.configStore = jobs
+	return plugin, jobs
+}
+
+// recordStartedBy stores generation 1 of a relay job as record does, started by the virtual key
+// starterID ("" for a job started with no key).
+func (s *relayJobStore) recordStartedBy(t testing.TB, relayName, routeKey, jobID, starterID string) {
+	t.Helper()
+	s.record(t, relayName, routeKey, jobID, "")
+	id, _ := jobaccounting.RelayJobRowID(relayName, routeKey, jobID, 1)
+	if starterID != "" {
+		s.rows[id].VirtualKeyID = new(starterID)
+	}
+}
+
+// relayStatusCheck is a status check on jobID, matched by no route, as the relay manager sends one.
+func relayStatusCheck(relayName, jobID string) *schemas.BifrostRelayRequest {
+	req := endpointReq(relayName)
+	req.Method, req.Path = "GET", "/jobs/"+jobID
+	req.StatusJob = &schemas.RelayStatusJob{JobID: jobID, Templates: []schemas.RelayStatusTemplate{{RouteKey: "poll"}}}
+	return req
+}
+
+// A status check on a relay job Bifrost started is answered only for the virtual key that started
+// it, under client.enforce_vk_object_ownership, with the same 404 other stored provider objects
+// give another key. A second key granted the same route is refused; the starter is served.
+func TestPreRelayHookStatusCheckAnswersOnlyTheStarter(t *testing.T) {
+	p, jobs := newPluginWithTwoRelayKeys(t, "tavily")
+	jobs.recordStartedBy(t, "tavily", "poll", "job-a", "vk-pte")
+
+	_, short, err := p.PreRelayHook(a2aVKCtx("sk-bf-other"), relayStatusCheck("tavily", "job-a"))
+	require.NoError(t, err)
+	require.NotNil(t, short, "another key granted the same route must not read the starter's job")
+	require.NotNil(t, short.Error.StatusCode)
+	assert.Equal(t, 404, *short.Error.StatusCode)
+	assert.Contains(t, short.Error.Error.Message, "not found")
+
+	_, short, err = p.PreRelayHook(a2aVKCtx(pteTestVKValue), relayStatusCheck("tavily", "job-a"))
+	require.NoError(t, err)
+	assert.Nil(t, short, "the key that started the job reads its status")
+}
+
+// The cases around the starter rule behave as before: with the ownership switch off another key
+// reads the job; a job started with no key is readable by every key granted the route; a job
+// Bifrost has no record of, a row that cannot be read, and a key-less status check, are let
+// through as today.
+func TestPreRelayHookStatusCheckUnchangedOutsideOwnedJobs(t *testing.T) {
+	t.Run("ownership switch off", func(t *testing.T) {
+		p, jobs := newPluginWithTwoRelayKeys(t, "tavily")
+		p.objectOwnershipEnforcedFn = func() bool { return false }
+		jobs.recordStartedBy(t, "tavily", "poll", "job-a", "vk-pte")
+		_, short, err := p.PreRelayHook(a2aVKCtx("sk-bf-other"), relayStatusCheck("tavily", "job-a"))
+		require.NoError(t, err)
+		assert.Nil(t, short)
+	})
+	t.Run("job with no recorded starter", func(t *testing.T) {
+		p, jobs := newPluginWithTwoRelayKeys(t, "tavily")
+		jobs.recordStartedBy(t, "tavily", "poll", "job-legacy", "")
+		_, short, err := p.PreRelayHook(a2aVKCtx("sk-bf-other"), relayStatusCheck("tavily", "job-legacy"))
+		require.NoError(t, err)
+		assert.Nil(t, short)
+	})
+	t.Run("job with no record", func(t *testing.T) {
+		p, _ := newPluginWithTwoRelayKeys(t, "tavily")
+		_, short, err := p.PreRelayHook(a2aVKCtx("sk-bf-other"), relayStatusCheck("tavily", "job-unknown"))
+		require.NoError(t, err)
+		assert.Nil(t, short)
+	})
+	t.Run("job row read error", func(t *testing.T) {
+		p, jobs := newPluginWithTwoRelayKeys(t, "tavily")
+		jobs.recordStartedBy(t, "tavily", "poll", "job-a", "vk-pte")
+		jobs.err = errors.New("connection reset")
+		_, short, err := p.PreRelayHook(a2aVKCtx("sk-bf-other"), relayStatusCheck("tavily", "job-a"))
+		require.NoError(t, err)
+		assert.Nil(t, short, "a key granted every route is served as today when the row cannot be read")
+	})
+	t.Run("key-less status check", func(t *testing.T) {
+		p, jobs := newPluginWithTwoRelayKeys(t, "tavily")
+		jobs.recordStartedBy(t, "tavily", "poll", "job-a", "vk-pte")
+		_, short, err := p.PreRelayHook(anonymousA2ACtx(), relayStatusCheck("tavily", "job-a"))
+		require.NoError(t, err)
+		assert.Nil(t, short)
+	})
+}
+
+// BenchmarkPreRelayHookStatusCheck measures a status check by the key that started the job on a
+// route the key is granted, with job ownership enforced and not.
+func BenchmarkPreRelayHookStatusCheck(b *testing.B) {
+	for _, enforced := range []bool{true, false} {
+		b.Run(fmt.Sprintf("ownership enforced=%t", enforced), func(b *testing.B) {
+			p, jobs := newPluginWithTwoRelayKeys(b, "tavily")
+			p.objectOwnershipEnforcedFn = func() bool { return enforced }
+			jobs.recordStartedBy(b, "tavily", "poll", "job-a", "vk-pte")
+			req := relayStatusCheck("tavily", "job-a")
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, short, err := p.PreRelayHook(a2aVKCtx(pteTestVKValue), req); err != nil || short != nil {
+					b.Fatal(err, short)
+				}
+			}
+		})
+	}
 }
