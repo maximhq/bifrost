@@ -217,11 +217,11 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `model_router.reset`                  | A router's reference phrases go back to the built-in defaults.                      |
 | `model_router.targets_updated`        | A router's targets change: the models it sends requests, or each tier, to.          |
 | `model_router.routing_updated`        | A router is turned on or off, or its scope, priority, condition, or chaining changes. |
-| `model_router.phrases_added`          | Reference phrases are added to a semantic router, or examples to a decision-model router's tiers. |
+| `model_router.phrases_added`          | Reference phrases are added to a semantic router, or examples or signals to a decision-model router's tiers. |
 | `model_router.warmup_retried`         | A failed semantic warmup of a router is started again.                              |
 | `model_routing_suggestion_run.started`   | A suggestion run is started for a router, on demand.                             |
 | `model_routing_suggestion_run.cancelled` | A queued or running suggestion run is stopped.                                   |
-| `model_routing_suggestion.accepted`      | A suggestion is accepted, directly or by adding its phrases or examples to the router. |
+| `model_routing_suggestion.accepted`      | A suggestion is accepted, directly or by adding its phrases, examples or signals to the router. |
 | `model_routing_suggestion.dismissed`     | A suggestion is dismissed, so later runs do not propose it again.                |
 | `model_routing_suggestion.open`          | An accepted or dismissed suggestion is reopened.                                 |
 | `model_routing_impact_check.started`     | An impact check of a decision-model router's draft is queued, to price what it would change. |
