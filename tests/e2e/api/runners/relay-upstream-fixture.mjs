@@ -45,8 +45,10 @@ import { bounded, fixtureLimits, helperURL } from "./lib/relay-fixture-bounds.mj
 //                        status, content_type ("" sends none), headers, delay_ms (before the headers),
 //                        body (a string is sent as is, an object as JSON; absent echoes the request with
 //                        its raw url), pad_bytes (a "pad" string placed first in an object body),
-//                        events [{data, delay_ms}] (SSE, text/event-stream unless content_type is set),
-//                        chunks [{data, delay_ms}] (a plain chunked stream), stall_ms (after the last
+//                        events [{data, delay_ms, repeat}] (SSE, text/event-stream unless content_type is
+//                        set), chunks [{data, delay_ms, repeat}] (a plain chunked stream; repeat writes the
+//                        part that many times, at most MAX_PART_REPEAT, so a reply can outgrow the request
+//                        body bound), stall_ms (after the last
 //                        event or chunk, before the reply ends), gzip (compress the body and send
 //                        Content-Encoding: gzip)
 //   GET  /v1/redirect    302 to /v1/elsewhere?<the query it received>
@@ -74,6 +76,8 @@ const port = Number(process.env.RELAY_UPSTREAM_FIXTURE_PORT || "8783");
 const host = process.env.RELAY_UPSTREAM_FIXTURE_HOST || "127.0.0.1";
 // Bounds on what one request may cost the fixture (fixtureLimits says each and what lowers it).
 const { MAX_BODY_BYTES, BODY_READ_MS, MAX_WAIT_MS, MAX_PAD_BYTES } = fixtureLimits(process.env);
+// MAX_PART_REPEAT bounds how many times one event or chunk is written.
+const MAX_PART_REPEAT = 128;
 
 const hits = new Map();
 const lastBodies = new Map();
@@ -185,7 +189,9 @@ const program = async (req, res, url, path, raw, body) => {
 			await wait(part.delay_ms);
 			if (res.destroyed) return;
 			const data = typeof part.data === "string" ? part.data : JSON.stringify(part.data);
-			res.write(events ? `data: ${data}\n\n` : data);
+			for (let i = bounded(part.repeat, 1, MAX_PART_REPEAT); i > 0 && !res.destroyed; i--) {
+				if (!res.write(events ? `data: ${data}\n\n` : data)) await new Promise((resolve) => res.once("drain", resolve));
+			}
 		}
 		await wait(cfg.stall_ms);
 		if (!res.destroyed) res.end();

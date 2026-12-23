@@ -133,7 +133,7 @@ export const errorsAndLimits = folder("Errors and limits: timeout message, body 
 ]);
 
 export const timeouts = folder("Timeouts, delays, large replies and an unreachable upstream",
-  "A run-scoped relay under /v1/program with timeout_seconds 3, priced at a $0.001 fee plus usage.n x $0.01, and a second one pointed at a closed port. A reply slower than usual but inside the timeout succeeds; a body that stalls after its headers still times out; a buffered reply has no size cap of its own, so a 3 MB reply (sent through the fixture's client in summary mode, to keep it out of the newman report) comes back whole, is priced from a field after the padding and its row counts every byte; an upstream that cannot be reached answers 502 and charges nothing.", [
+  "A run-scoped relay under /v1/program with timeout_seconds 3, priced at a $0.001 fee plus usage.n x $0.01, and a second one pointed at a closed port. A reply slower than usual but inside the timeout succeeds; a body that stalls after its headers still times out; a buffered reply is held whole only up to 64 MiB, so a 3 MB reply (sent through the fixture's client in summary mode, to keep it out of the newman report) comes back whole, is priced from a field after the padding and its row counts every byte; an upstream that cannot be reached answers 502 and charges nothing.", [
   item({
     name: "[EXPECT-201] setup: create a run-scoped relay with a 3 second timeout and one aimed at a closed port",
     method: "POST",
@@ -229,6 +229,55 @@ export const timeouts = folder("Timeouts, delays, large replies and an unreachab
       "      // Only a 200 whose row has not landed yet is retried.",
       "      if (!s.total_requests && attempt < 20) { return setTimeout(function () { stats(attempt + 1); }, 500); }",
       "      pm.test('large reply: one row counting every byte, priced from the trailing usage', function () { var dump = r2.text(); pm.expect(s.total_requests, dump).to.eql(1); pm.expect(s.total_bytes_out, dump).to.eql(BYTES); pm.expect(near(s.total_cost, 0.021), dump).to.be.true; });",
+      "    });",
+      "  }",
+      "  stats(0);",
+      "});",
+    ],
+  }),
+  item({
+    name: "a buffered reply of exactly 64 MiB, the bound, comes back whole",
+    method: "GET",
+    url: "{{baseUrl}}/health",
+    pre: [
+      ...mint("bound"),
+    ],
+    helpers: true,
+    test: [
+      "// 64 chunks of 1 MiB with no event-stream type, so the Auto route reads the reply whole; summary mode keeps it out of the report.",
+      "var MIB = new Array(1048577).join('z');",
+      "var spec = { url: BASE + '/relay/' + pm.collectionVariables.get('relayGapNet') + '/b', headers: { 'Content-Type': 'application/json', 'x-request-id': ID }, json: { __reply: { content_type: 'application/json', chunks: [{ data: MIB, repeat: 64 }] } }, summary: true };",
+      "pm.sendRequest({ url: UPSTREAM + '/__relay/send', method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify(spec) } }, function (err, res) {",
+      "  pm.test('64 MiB reply: the fixture client answered 200', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });",
+      "  if (err || res.code !== 200) { return; }",
+      "  var out = res.json();",
+      "  pm.test('64 MiB reply: 200 with every byte', function () { pm.expect(out.status, JSON.stringify(out)).to.eql(200); pm.expect(out.bytes, JSON.stringify(out)).to.eql(67108864); });",
+      "});",
+    ],
+  }),
+  item({
+    name: "a buffered reply past 64 MiB is refused with 502 instead of held whole",
+    method: "GET",
+    url: "{{baseUrl}}/health",
+    pre: [
+      ...mint("past"),
+    ],
+    helpers: true,
+    test: [
+      "// 65 chunks of 1 MiB with no event-stream type, so the Auto route would read the reply whole.",
+      "var MIB = new Array(1048577).join('z');",
+      "var spec = { url: BASE + '/relay/' + pm.collectionVariables.get('relayGapNet') + '/b', headers: { 'Content-Type': 'application/json', 'x-request-id': ID }, json: { __reply: { content_type: 'application/json', chunks: [{ data: MIB, repeat: 65 }] } }, summary: true };",
+      "pm.sendRequest({ url: UPSTREAM + '/__relay/send', method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify(spec) } }, function (err, res) {",
+      "  pm.test('past the bound: the fixture client answered 200', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });",
+      "  if (err || res.code !== 200) { return; }",
+      "  var out = res.json();",
+      "  pm.test('past the bound: 502 naming the 64 MiB bound, not the reply', function () { pm.expect(out.status, JSON.stringify(out)).to.eql(502); pm.expect(out.bytes, JSON.stringify(out)).to.be.below(1048576); pm.expect(String(out.head), JSON.stringify(out)).to.include('64 MiB'); });",
+      "  // Stats by request id carry the row's status and cost without its body.",
+      "  function stats(attempt) {",
+      "    api('GET', '/api/relay-logs/stats?request_id=' + encodeURIComponent(ID), undefined, function (e2, r2, s) {",
+      "      if (e2 || r2.code !== 200) { return pm.test('past the bound: stats lookup answers 200', function () { pm.expect.fail(e2 ? String(e2) : r2.code + ' ' + r2.text()); }); }",
+      "      if (!s.total_requests && attempt < 20) { return setTimeout(function () { stats(attempt + 1); }, 500); }",
+      "      pm.test('past the bound: one error row with no charge', function () { var dump = r2.text(); pm.expect(s.total_requests, dump).to.eql(1); pm.expect(s.error_count, dump).to.eql(1); pm.expect(s.total_cost || 0, dump).to.eql(0); });",
       "    });",
       "  }",
       "  stats(0);",

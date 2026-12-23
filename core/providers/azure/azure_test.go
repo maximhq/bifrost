@@ -1129,3 +1129,236 @@ func BenchmarkAzureCountTokens(b *testing.B) {
 		})
 	}
 }
+
+// azureSpeechStreamEvent is one SSE speech delta event carrying audio, ended
+// by sep.
+func azureSpeechStreamEvent(audio []byte, sep string) []byte {
+	payload, _ := json.Marshal(map[string]any{"type": "speech.audio.delta", "audio": audio})
+	return append(append([]byte("data: "), payload...), sep...)
+}
+
+// newAzureSpeechStreamUpstream serves /openai/v1/audio/speech by writing each
+// part as its own flushed write.
+func newAzureSpeechStreamUpstream(t testing.TB, parts [][]byte) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for _, part := range parts {
+			if _, err := w.Write(part); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// azureSpeechStreamResult is what one SpeechStream call delivered.
+type azureSpeechStreamResult struct {
+	audio  []byte
+	deltas int
+	done   bool
+	err    *schemas.BifrostError
+}
+
+// runAzureSpeechStream runs SpeechStream against server and collects the stream.
+func runAzureSpeechStream(t testing.TB, server *httptest.Server) azureSpeechStreamResult {
+	t.Helper()
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	postHook := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return resp, err
+	}
+	request := &schemas.BifrostSpeechRequest{
+		Provider: schemas.Azure,
+		Model:    "gpt-4o-mini-tts",
+		Input:    &schemas.SpeechInput{Input: "hello"},
+		Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: schemas.Ptr("alloy")}},
+	}
+	stream, bifrostErr := newAzureDecisionProvider(t).SpeechStream(ctx, postHook, nil, newAzureDecisionKey(server.URL), request)
+	if bifrostErr != nil {
+		t.Fatalf("SpeechStream: %+v", bifrostErr.Error)
+	}
+	var out azureSpeechStreamResult
+	for chunk := range stream {
+		if chunk.BifrostError != nil && out.err == nil {
+			out.err = chunk.BifrostError
+		}
+		if r := chunk.BifrostSpeechStreamResponse; r != nil {
+			if r.Type == schemas.SpeechStreamResponseTypeDone {
+				out.done = true
+			} else {
+				out.deltas++
+				out.audio = append(out.audio, r.Audio...)
+			}
+		}
+	}
+	return out
+}
+
+// TestAzureSpeechStreamRefusesAnOversizedUnterminatedEvent: an event that
+// grows past 10 MiB without its terminating blank line ends the stream with
+// an error instead of being buffered until it ends.
+func TestAzureSpeechStreamRefusesAnOversizedUnterminatedEvent(t *testing.T) {
+	oversized := append([]byte("data: "), bytes.Repeat([]byte("A"), 11<<20)...)
+	parts := [][]byte{oversized, []byte("\n\n"), azureSpeechStreamEvent([]byte("tail"), "\n\n"), []byte("data: [DONE]\n\n")}
+	got := runAzureSpeechStream(t, newAzureSpeechStreamUpstream(t, parts))
+	if got.err == nil {
+		t.Fatalf("an 11 MiB unterminated event was buffered whole and the stream completed (done=%v, audio=%q)", got.done, got.audio)
+	}
+	if got.done {
+		t.Errorf("the stream reported completion after the oversized event")
+	}
+}
+
+// TestAzureSpeechStreamFraming: events are delivered whole whether they are
+// coalesced into one read, fragmented across many, separated by CRLF pairs, or
+// close to the event size bound.
+func TestAzureSpeechStreamFraming(t *testing.T) {
+	a, b, c := []byte("audio-1"), []byte("audio-2"), []byte("audio-3")
+	done := []byte("data: [DONE]\n\n")
+	coalesced := bytes.Join([][]byte{azureSpeechStreamEvent(a, "\n\n"), azureSpeechStreamEvent(b, "\n\n"), azureSpeechStreamEvent(c, "\n\n"), done}, nil)
+	var fragmented [][]byte
+	for i := 0; i < len(coalesced); i += 3 {
+		fragmented = append(fragmented, coalesced[i:min(i+3, len(coalesced))])
+	}
+	crlf := bytes.Join([][]byte{azureSpeechStreamEvent(a, "\r\n\r\n"), azureSpeechStreamEvent(b, "\r\n\r\n"), azureSpeechStreamEvent(c, "\r\n\r\n"), []byte("data: [DONE]\r\n\r\n")}, nil)
+	big := bytes.Repeat([]byte{0x00, 0x0a, 0x0a, 0xff}, (7<<20)/4) // base64 of it is about 9.3 MiB
+	nearLimit := [][]byte{azureSpeechStreamEvent(big, "\n\n"), azureSpeechStreamEvent(a, "\n\n"), done}
+
+	for _, tc := range []struct {
+		name      string
+		parts     [][]byte
+		wantAudio []byte
+		deltas    int
+	}{
+		{name: "several events in one read", parts: [][]byte{coalesced}, wantAudio: []byte("audio-1audio-2audio-3"), deltas: 3},
+		{name: "events fragmented across reads", parts: fragmented, wantAudio: []byte("audio-1audio-2audio-3"), deltas: 3},
+		{name: "CRLF separators", parts: [][]byte{crlf}, wantAudio: []byte("audio-1audio-2audio-3"), deltas: 3},
+		{name: "near-limit event then more frames", parts: nearLimit, wantAudio: append(append([]byte{}, big...), a...), deltas: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runAzureSpeechStream(t, newAzureSpeechStreamUpstream(t, tc.parts))
+			if got.err != nil {
+				t.Fatalf("stream error: %+v", got.err.Error)
+			}
+			if !got.done {
+				t.Errorf("no done event")
+			}
+			if got.deltas != tc.deltas {
+				t.Errorf("deltas = %d, want %d", got.deltas, tc.deltas)
+			}
+			if !bytes.Equal(got.audio, tc.wantAudio) {
+				t.Errorf("audio is %d bytes, want %d bytes", len(got.audio), len(tc.wantAudio))
+			}
+		})
+	}
+}
+
+// BenchmarkAzureSpeechStreamFraming measures framing a speech stream whose
+// events arrive coalesced in large writes and fragmented in small ones.
+func BenchmarkAzureSpeechStreamFraming(b *testing.B) {
+	var events [][]byte
+	for i := 0; i < 64; i++ {
+		events = append(events, azureSpeechStreamEvent(bytes.Repeat([]byte{byte(i)}, 4096), "\n\n"))
+	}
+	events = append(events, []byte("data: [DONE]\n\n"))
+	body := bytes.Join(events, nil)
+	var fragmented [][]byte
+	for i := 0; i < len(body); i += 512 {
+		fragmented = append(fragmented, body[i:min(i+512, len(body))])
+	}
+	var short [][]byte
+	for i := 0; i < 4096; i++ {
+		short = append(short, azureSpeechStreamEvent([]byte{byte(i)}, "\n\n"))
+	}
+	short = append(short, []byte("data: [DONE]\n\n"))
+	manyShort := bytes.Join(short, nil)
+	for _, tc := range []struct {
+		name  string
+		parts [][]byte
+	}{{name: "coalesced", parts: [][]byte{body}}, {name: "fragmented", parts: fragmented}, {name: "many short LF events per read", parts: [][]byte{manyShort}}} {
+		b.Run(tc.name, func(b *testing.B) {
+			server := newAzureSpeechStreamUpstream(b, tc.parts)
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := runAzureSpeechStream(b, server); got.err != nil || !got.done {
+					b.Fatalf("stream ended without completing: %+v", got.err)
+				}
+			}
+		})
+	}
+}
+
+// TestAzureSpeechStreamErrorBodyIsBoundedByTheIdleTimeout: a non-200 speech
+// stream reply whose body stops arriving is given up at the stream idle
+// timeout, with response streaming on and the large-response threshold off,
+// instead of being read until the upstream closes or the total deadline of
+// three idle periods.
+func TestAzureSpeechStreamErrorBodyIsBoundedByTheIdleTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"slow`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); server.Close() })
+
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 400*time.Millisecond)
+	request := &schemas.BifrostSpeechRequest{
+		Provider: schemas.Azure,
+		Model:    "gpt-4o-mini-tts",
+		Input:    &schemas.SpeechInput{Input: "hello"},
+		Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: schemas.Ptr("alloy")}},
+	}
+	type result struct{ err *schemas.BifrostError }
+	done := make(chan result, 1)
+	go func() {
+		_, bifrostErr := newAzureDecisionProvider(t).SpeechStream(ctx, func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			return r, e
+		}, nil, newAzureDecisionKey(server.URL), request)
+		done <- result{bifrostErr}
+	}()
+	select {
+	case got := <-done:
+		if got.err == nil {
+			t.Fatal("a 429 reply must fail the call")
+		}
+	case <-time.After(time.Second):
+		// The total deadline would end the read at 1.2s (three idle periods), so
+		// returning within 1s shows the 400ms per-read idle timeout ended it.
+		t.Fatal("the stalled error body held SpeechStream past the 400ms idle timeout")
+	}
+}
+
+// TestAzureSpeechStreamBoundsAnEventWhoseSeparatorArrivesWithItsLastBytes: an
+// event that passes 10 MiB in the same read that brings its separator is
+// refused like one that passes it while still unterminated.
+func TestAzureSpeechStreamBoundsAnEventWhoseSeparatorArrivesWithItsLastBytes(t *testing.T) {
+	first := append([]byte("data: "), bytes.Repeat([]byte("A"), (10<<20)-1000)...)
+	last := append(bytes.Repeat([]byte("A"), 2000), "\n\n"...)
+	parts := [][]byte{first, last, azureSpeechStreamEvent([]byte("tail"), "\n\n"), []byte("data: [DONE]\n\n")}
+	got := runAzureSpeechStream(t, newAzureSpeechStreamUpstream(t, parts))
+	if got.err == nil {
+		t.Fatalf("an event of 10 MiB and 1000 bytes was accepted because its separator came in the same read (done=%v)", got.done)
+	}
+	if got.done {
+		t.Errorf("the stream reported completion after the oversized event")
+	}
+}

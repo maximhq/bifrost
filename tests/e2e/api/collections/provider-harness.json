@@ -395005,6 +395005,190 @@
           }
         }
       ]
+    },
+    {
+      "name": "605. Streamed request error body that cannot be bounded is replaced by a fixed message (provider error fixture)",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs and an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, as for folder 154, and run with providerErrorFixture=1; every case is skipped otherwise. A streamed request's error body is read with a bound: at most 512 KiB of decoded bytes, each read ended by the stream idle timeout, and only gzip, deflate, br and zstd are decoded. A body the gateway cannot read within that bound is replaced by a fixed message, so the client gets the upstream status and that message, never the upstream bytes. The fixture model upstream-error-encoding answers 502 with an error body declared as Content-Encoding: compress; 605.1 pins the streamed chat answer.",
+      "item": [
+        {
+          "name": "605.1 [EXPECT-502] openai upstream-error-encoding streamed chat error body in an undecodable encoding is replaced by the fixed message (streamed error body bound)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('605.1 the upstream status reaches the client', function () {",
+                  "  pm.expect(pm.response.code, 'want 502, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(502);",
+                  "});",
+                  "pm.test('605.1 the error is the fixed message, not the upstream body', function () {",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error && j.error.message, pm.response.text()).to.include(\"the provider's error response body could not be read\");",
+                  "  pm.expect(pm.response.text(), 'upstream bytes reached the client').to.not.include('upstream error body marker');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-error-encoding\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "607. Streamed request error bodies are read up to 512 KiB and within the stream idle timeout (provider error fixture)",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs and an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, as for folder 154, and run with providerErrorFixture=1; every case is skipped otherwise. The fixture's OpenAI-compatible provider idle_fixture has stream_idle_timeout_in_seconds 1. 607.1: upstream-error-stalled answers 502 declaring a 1000-byte error body, sends its start and stops; the gateway gives the body up at the 1 second idle timeout and answers 502 with its fixed message, long before the fixture closes the connection (15 seconds). 607.2: upstream-error-oversized answers 400 with an error body of more than 600 KiB; the gateway reads 512 KiB of it, so the error message carries exactly 524288 bytes of the upstream body.",
+      "item": [
+        {
+          "name": "607.1 [EXPECT-502] idle_fixture openai upstream-error-stalled streamed chat error body that stops arriving ends at the stream idle timeout (streamed error body limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('607.1 the upstream status reaches the client', function () {",
+                  "  pm.expect(pm.response.code, 'want 502, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(502);",
+                  "});",
+                  "pm.test('607.1 the body is given up at the 1 second idle timeout and replaced by the fixed message', function () {",
+                  "  pm.expect(pm.response.responseTime, 'answered after ' + pm.response.responseTime + ' ms').to.be.below(5000);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error && j.error.message, pm.response.text()).to.include(\"the provider's error response body could not be read\");",
+                  "  pm.expect(pm.response.text(), 'the partial upstream body reached the client').to.not.include('stalled upstream error body marker');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"idle_fixture/upstream-error-stalled\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "607.2 [EXPECT-400] idle_fixture openai upstream-error-oversized streamed chat error body past 512 KiB is read up to 512 KiB (streamed error body limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('607.2 the upstream status reaches the client', function () {",
+                  "  pm.expect(pm.response.code, 'want 400, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(400);",
+                  "});",
+                  "pm.test('607.2 the error carries exactly the first 512 KiB of the upstream body', function () {",
+                  "  var m = (pm.response.json().error || {}).message || '';",
+                  "  pm.expect(m.indexOf(\"provider API error: {\\\"error\\\":{\\\"message\\\":\\\"oversized-error-marker \"), m.slice(0, 120)).to.equal(0);",
+                  "  pm.expect(m.length - 20, 'upstream bytes in the message').to.equal(524288);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"idle_fixture/upstream-error-oversized\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

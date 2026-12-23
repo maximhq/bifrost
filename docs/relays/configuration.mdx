@@ -337,7 +337,7 @@ In `config.json`, this gives a slow API 30 seconds per call, lets its streams st
 }
 ```
 
-A normal (not streamed) reply has no size limit of its own, as an LLM provider's reply has none, but Bifrost holds it whole while it reads it. For large replies such as files or audio, make the route [stream](./routes#streaming).
+A normal (not streamed) reply is held whole while Bifrost reads it, so it is limited to **64 MiB**. A larger reply is refused with a `502` that names the limit, and the call is logged as an error and charged nothing. The same limit applies to a job poll and to an auto route whose reply is not server-sent events. When large payload optimization is on (its response threshold set), a reply past that threshold is forwarded as a stream instead, of any size, unless the call is billed from usage or a job the route reads in the reply body; such a call, and a job poll, keep the 64 MiB limit. For large replies such as files or audio, make the route [stream](./routes#streaming): a streamed reply has no size limit, and every byte is forwarded and metered.
 
 A timeout error names the setting that fired and its value, for example *the upstream did not answer within 30 seconds; raise timeout_seconds in relay "web-search"'s network settings*. A timeout well short of the relay's timeout comes from a fixed connection limit, such as the 10-second TLS handshake, which no setting raises: it reads *connecting to the upstream timed out after N seconds*, so check the network path to the API and its TLS. A Go SDK caller whose own context deadline runs out before the relay's timeout sees *the request's own deadline passed after N seconds*, and one that set its own stream idle timeout sees that value named as its own, with no relay setting to raise.
 

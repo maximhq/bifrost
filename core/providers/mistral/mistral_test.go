@@ -688,3 +688,32 @@ func TestMistralModelRetrieve(t *testing.T) {
 	require.NotNil(t, bifrostErr)
 	require.Equal(t, schemas.Ptr(http.StatusBadRequest), bifrostErr.StatusCode)
 }
+
+// TestMistralTranscriptionStreamReturnsASmallErrorBodyParsed pins that a short,
+// complete error reply to a streamed transcription reaches the caller with its status
+// and the provider's own message.
+func TestMistralTranscriptionStreamReturnsASmallErrorBodyParsed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"object":"error","message":"Invalid model: voxtral-nope","type":"invalid_model","param":null,"code":"1500"}`))
+	}))
+	defer server.Close()
+
+	provider := mistral.NewMistralProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+	passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	_, bifrostErr := provider.TranscriptionStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, schemas.Key{Value: *schemas.NewSecretVar("mi-test")}, &schemas.BifrostTranscriptionRequest{
+		Provider: schemas.Mistral,
+		Model:    "voxtral-nope",
+		Input:    &schemas.TranscriptionInput{File: []byte("RIFF0000WAVE"), Filename: "a.wav"},
+	})
+	require.NotNil(t, bifrostErr, "a 400 reply must fail the call")
+	require.NotNil(t, bifrostErr.StatusCode)
+	require.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.Error)
+	require.Contains(t, bifrostErr.Error.Message, "Invalid model: voxtral-nope")
+}
