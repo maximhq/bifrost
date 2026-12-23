@@ -25,6 +25,15 @@ VERSION="$1"
 
 echo "🚀 Preparing bifrost-http v$VERSION release..."
 
+# The workflow checked out the commit this release starts from (the earlier
+# writers' release commit, or the approved commit). Nothing is pulled: the
+# dependency commit goes on top of it and is published only on top of it.
+: "${RELEASE_START_SHA:?RELEASE_START_SHA is required (the commit this release starts from)}"
+if [[ "$(git rev-parse HEAD)" != "$RELEASE_START_SHA" ]]; then
+  echo "❌ Error: HEAD is not the release start commit $RELEASE_START_SHA"
+  exit 1
+fi
+
 # Get core and framework versions from version files
 CORE_VERSION="v$(tr -d '\n\r' < core/version)"
 FRAMEWORK_VERSION="v$(tr -d '\n\r' < framework/version)"
@@ -126,32 +135,27 @@ echo "✅ Transport build validation successful"
 # Note: Migration tests run as a separate CI job (test-migrations) before this release job
 
 # Commit and push changes if any
-# First, pull latest changes to avoid conflicts
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [ "$CURRENT_BRANCH" = "HEAD" ]; then
   # In detached HEAD state (common in CI), use GITHUB_REF_NAME or default to main
   CURRENT_BRANCH="${GITHUB_REF_NAME:-main}"
 fi
 
-echo "Pulling latest changes from origin/$CURRENT_BRANCH..."
-if ! git pull origin "$CURRENT_BRANCH"; then
-  echo "❌ Error: git pull origin $CURRENT_BRANCH failed"
-  exit 1
-fi
-
 # Stage any changes made to transports/
 git add transports/
 
-# Check if there are staged changes after pulling
+# Check if there are staged changes
 if ! git diff --cached --quiet; then
   git config user.name "github-actions[bot]"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   echo "🔧 Committing and pushing changes..."
-  git commit -m "transports: update dependencies --skip-ci"
-  git push -u origin HEAD
+  git commit -m "transports: update dependencies --skip-ci" -m "$("$SCRIPT_DIR/release-push-commit.sh" --trailer)"
 else
   echo "ℹ️ No staged changes to commit"
 fi
+# Publishes the commit (if any) as a fast-forward of the start commit, fails when
+# the branch moved after it, and writes sha=: the commit the gateway is built from.
+"$SCRIPT_DIR/release-push-commit.sh" "$RELEASE_START_SHA" "$CURRENT_BRANCH" >/dev/null
 
 echo "✅ Prep complete for bifrost-http v$VERSION"
 echo "success=true" >> "$GITHUB_OUTPUT"

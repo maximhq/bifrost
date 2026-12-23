@@ -126,17 +126,16 @@ OPENCODE_ANTHROPIC_CASES="${OPENCODE_ANTHROPIC_CASES:-TestCLIs/opencode-anthropi
 # regression still fails after every attempt.
 CLI_RERUN_ATTEMPTS="${CLI_RERUN_ATTEMPTS:-2}"
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "❌ jq is required" >&2
-  exit 1
-fi
-
-# shellcheck source=./harness-gateway.sh
-source "$SCRIPT_DIR/harness-gateway.sh"
-
-trap harness_stop_gateway EXIT
-
-source "$SCRIPT_DIR/setup-go-workspace.sh"
+# CLI_HARNESS_PHASE: "install" installs the coding CLIs and stops; "run" uses the
+# CLIs an earlier install left in $CLI_TOOLS_DIR and installs nothing; unset does
+# both. The release workflow runs the install in a step of its own whose
+# environment holds no provider or cloud secret, then the run in the step that
+# has them.
+CLI_HARNESS_PHASE="${CLI_HARNESS_PHASE:-all}"
+case "$CLI_HARNESS_PHASE" in
+  install|run|all) ;;
+  *) echo "❌ CLI_HARNESS_PHASE must be install, run or empty, got '$CLI_HARNESS_PHASE'" >&2; exit 1 ;;
+esac
 
 # Resolve-then-`npm ci`, rather than `npm install -g <pkg>@<version>`.
 #
@@ -154,25 +153,64 @@ source "$SCRIPT_DIR/setup-go-workspace.sh"
 #
 # Local prefix, not -g: node_modules/.bin on PATH is all the harness needs, since
 # the Go runner launches the CLIs by bare name (tests/e2e/clis/runner_test.go).
-echo "📦 Installing coding CLIs (pinned)..."
-rm -rf "$CLI_TOOLS_DIR"
-mkdir -p "$CLI_TOOLS_DIR"
-printf '%s\n' '{"name":"bifrost-cli-harness-tools","version":"0.0.0","private":true}' \
-  > "$CLI_TOOLS_DIR/package.json"
-(
-  cd "$CLI_TOOLS_DIR"
-  npm install --package-lock-only --no-audit --no-fund \
-    "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" \
-    "@openai/codex@$CODEX_VERSION" \
-    "opencode-ai@$OPENCODE_VERSION"
-  npm ci --no-audit --no-fund
-)
+#
+# The install sees none of the job's secrets: npm and every package script run in
+# an environment built from scratch (search path, home, temp dir, locale, proxy and
+# CA settings only). Lifecycle scripts are off for the whole tree; afterwards only
+# the CLIs that cannot start without their own install script (it links the
+# platform binary) run it, alone. Codex ships its binary through optional
+# dependencies and has no install script.
+CLI_PACKAGES_WITH_INSTALL_SCRIPTS=(@anthropic-ai/claude-code opencode-ai)
+SCRUBBED_ENV=(env -i "PATH=$PATH" "HOME=$HOME")
+for var in TMPDIR LANG LC_ALL HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy \
+  NODE_EXTRA_CA_CERTS SSL_CERT_FILE npm_config_cache npm_config_registry; do
+  if [[ -n "${!var:-}" ]]; then
+    SCRUBBED_ENV+=("$var=${!var}")
+  fi
+done
+if [[ "$CLI_HARNESS_PHASE" != run ]]; then
+  echo "📦 Installing coding CLIs (pinned)..."
+  rm -rf "$CLI_TOOLS_DIR"
+  mkdir -p "$CLI_TOOLS_DIR"
+  printf '%s\n' '{"name":"bifrost-cli-harness-tools","version":"0.0.0","private":true}' \
+    > "$CLI_TOOLS_DIR/package.json"
+  (
+    cd "$CLI_TOOLS_DIR"
+    "${SCRUBBED_ENV[@]}" npm install --package-lock-only --ignore-scripts --no-audit --no-fund \
+      "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" \
+      "@openai/codex@$CODEX_VERSION" \
+      "opencode-ai@$OPENCODE_VERSION"
+    "${SCRUBBED_ENV[@]}" npm ci --ignore-scripts --no-audit --no-fund
+    "${SCRUBBED_ENV[@]}" npm rebuild "${CLI_PACKAGES_WITH_INSTALL_SCRIPTS[@]}"
+  )
+fi
+if [[ ! -d "$CLI_TOOLS_DIR/node_modules/.bin" ]]; then
+  echo "❌ no coding CLIs installed in $CLI_TOOLS_DIR (run with CLI_HARNESS_PHASE=install first)" >&2
+  exit 1
+fi
 export PATH="$CLI_TOOLS_DIR/node_modules/.bin:$PATH"
+SCRUBBED_ENV[2]="PATH=$PATH"
 mkdir -p "$REPORTS_DIR"
 cp "$CLI_TOOLS_DIR/package-lock.json" "$REPORTS_DIR/cli-tools-lock.json"
-echo "  claude:   $(claude --version 2>&1 | head -n1)"
-echo "  codex:    $(codex --version 2>&1 | head -n1)"
-echo "  opencode: $(opencode --version 2>&1 | head -n1)"
+echo "  claude:   $("${SCRUBBED_ENV[@]}" claude --version 2>&1 | head -n1)"
+echo "  codex:    $("${SCRUBBED_ENV[@]}" codex --version 2>&1 | head -n1)"
+echo "  opencode: $("${SCRUBBED_ENV[@]}" opencode --version 2>&1 | head -n1)"
+
+if [[ "$CLI_HARNESS_PHASE" == install ]]; then
+  exit 0
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "❌ jq is required" >&2
+  exit 1
+fi
+
+# shellcheck source=./harness-gateway.sh
+source "$SCRIPT_DIR/harness-gateway.sh"
+
+trap harness_stop_gateway EXIT
+
+source "$SCRIPT_DIR/setup-go-workspace.sh"
 
 harness_build_gateway
 harness_seed_app_dir "$APP_DIR"

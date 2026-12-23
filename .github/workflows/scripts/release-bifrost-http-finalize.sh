@@ -87,8 +87,9 @@ fi
 echo "🏷️ Creating tag: $TAG_NAME"
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-git tag "$TAG_NAME" -m "Release transports v$VERSION" -m "$CHANGELOG_BODY"
-git push origin "$TAG_NAME"
+# Tags HEAD, the module's release commit; a rerun finds an existing tag on it and
+# goes on, and a tag on another commit fails the job (release-tag.sh).
+"$(dirname "$0")/release-tag.sh" "$TAG_NAME" "Release transports v$VERSION" "$CHANGELOG_BODY"
 
 # Create GitHub release
 TITLE="Bifrost HTTP v$VERSION"
@@ -99,10 +100,23 @@ if [[ "$VERSION" == *-* ]]; then
   PRERELEASE_FLAG="--prerelease"
 fi
 
-LATEST_FLAG=""
-if [[ "$VERSION" != *-* ]]; then
-  LATEST_FLAG="--latest"
+# The release is marked latest only when no newer stable release exists on origin
+# (release-newest-stable.sh, the same check the R2 latest/ copy uses), so a retry of
+# an older release never takes the mark from a newer one; an older stable release is
+# created with --latest=false, since gh would otherwise mark it by date. A check
+# that fails stops the job before the release is created.
+NEWEST_STABLE="$(dirname "$0")/release-newest-stable.sh"
+# release-latest-flag:begin
+if ! STANDING="$("$NEWEST_STABLE" "$VERSION")"; then
+  echo "::error::could not tell whether v$VERSION is the newest stable release" >&2
+  exit 1
 fi
+case "$STANDING" in
+  newest) LATEST_FLAG="--latest" ;;
+  older) LATEST_FLAG="--latest=false" ;;
+  *) LATEST_FLAG="" ;;
+esac
+# release-latest-flag:end
 
 # Generate plugin version summary
 PLUGIN_UPDATES=""
@@ -161,26 +175,20 @@ if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
 fi
 
 echo "🎉 Creating GitHub release for $TITLE..."
-gh release create "$TAG_NAME" \
-  --title "$TITLE" \
-  --notes "$BODY" \
-  ${PRERELEASE_FLAG} ${LATEST_FLAG}
+if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+  echo "ℹ️ Release $TAG_NAME already exists. Skipping creation."
+else
+  gh release create "$TAG_NAME" \
+    --title "$TITLE" \
+    --notes "$BODY" \
+    ${PRERELEASE_FLAG} ${LATEST_FLAG}
+fi
 
 echo "✅ Bifrost HTTP released successfully"
 
-# Copy versioned R2 path to latest/ for stable releases
-if [[ "$VERSION" != *-* ]]; then
-  if [ -n "${R2_ENDPOINT:-}" ] && [ -n "${R2_BUCKET:-}" ]; then
-    echo "📤 Copying versioned binaries to latest/ on R2..."
-    R2_ENDPOINT="$(echo "$R2_ENDPOINT" | tr -d '[:space:]')"
-    aws s3 sync "s3://$R2_BUCKET/bifrost/v$VERSION/" "s3://$R2_BUCKET/bifrost/latest/" \
-      --endpoint-url "$R2_ENDPOINT" \
-      --profile "${R2_AWS_PROFILE:-R2}" \
-      --no-progress \
-      --delete
-    echo "✅ Latest binaries updated on R2"
-  fi
-fi
+# Copy the versioned R2 path to latest/ when this is the newest stable release
+# (release-promote-latest.sh), so a retry of an older release never moves it back.
+"$(dirname "$0")/release-promote-latest.sh" "$VERSION"
 
 # Print summary
 echo ""

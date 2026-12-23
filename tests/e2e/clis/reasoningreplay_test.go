@@ -248,3 +248,31 @@ func assertNotContains(t *testing.T, haystack, needle, label string) {
 		t.Errorf("%s: did not expect %q in config:\n%s", label, needle, haystack)
 	}
 }
+
+// TestFilterCLIEnvKeepsOnlyAllowedVariables pins that a CLI process gets the
+// variables a process needs and the cell's own ones, never the job's provider
+// or cloud secrets, and that a cell's variable wins over an inherited one.
+func TestFilterCLIEnvKeepsOnlyAllowedVariables(t *testing.T) {
+	inherited := []string{
+		"PATH=/usr/bin", "HOME=/home/runner", "LC_ALL=C.UTF-8", "XDG_CONFIG_HOME=/x",
+		"OPENAI_API_KEY=sk-marker", "AWS_SECRET_ACCESS_KEY=aws-marker", "GEMINI_API_KEY=g-marker",
+		"HTTPS_PROXY=http://proxy:3128", "malformed",
+	}
+	cell := []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic", "ANTHROPIC_API_KEY=gateway-key", "HOME=/tmp/cell-home"}
+	got := filterCLIEnv(inherited, cell)
+	joined := strings.Join(got, "\n")
+	for _, secret := range []string{"sk-marker", "aws-marker", "g-marker"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("CLI environment carries a job secret %q: %v", secret, got)
+		}
+	}
+	for _, want := range []string{"PATH=/usr/bin", "LC_ALL=C.UTF-8", "XDG_CONFIG_HOME=/x", "HTTPS_PROXY=http://proxy:3128", "ANTHROPIC_API_KEY=gateway-key"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("CLI environment is missing %q: %v", want, got)
+		}
+	}
+	// exec.Cmd uses the last value of a repeated name, so the cell's HOME wins.
+	if got[len(got)-1] != "HOME=/tmp/cell-home" {
+		t.Fatalf("the cell's variables must come last: %v", got)
+	}
+}

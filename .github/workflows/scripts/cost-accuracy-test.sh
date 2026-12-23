@@ -145,11 +145,43 @@ start_postgres() {
       -c "CREATE DATABASE \"${POSTGRES_DB}\";" >/dev/null
 }
 
-build_binaries() {
-  if [ ! -d "${BENCHMARK_DIR}" ]; then
-    log "cloning bifrost-benchmarking"
+# check_benchmark_checkout: in CI (CI or GITHUB_ACTIONS set) the workflow checks
+# out the reviewed commit of bifrost-benchmarking, named by BENCHMARK_SHA; the
+# checkout is run as it is and is never pulled or cloned, and a missing checkout
+# or one at another commit stops the run before anything is built. Outside CI a
+# missing checkout is cloned, and when BENCHMARK_SHA is set the checkout must be
+# at it too.
+check_benchmark_checkout() {
+  local in_ci=0
+  if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
+    in_ci=1
+  fi
+  if [ "${in_ci}" = "1" ]; then
+    if [[ ! "${BENCHMARK_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "BENCHMARK_SHA must name the reviewed bifrost-benchmarking commit in CI (got '${BENCHMARK_SHA:-}')" >&2
+      exit 1
+    fi
+    if [ ! -d "${BENCHMARK_DIR}" ]; then
+      echo "no bifrost-benchmarking checkout at ${BENCHMARK_DIR}; CI checks out ${BENCHMARK_SHA} there" >&2
+      exit 1
+    fi
+  elif [ ! -d "${BENCHMARK_DIR}" ]; then
+    echo "cloning bifrost-benchmarking into ${BENCHMARK_DIR}" >&2
+    mkdir -p "$(dirname "${BENCHMARK_DIR}")"
     git clone --depth 1 https://github.com/maximhq/bifrost-benchmarking.git "${BENCHMARK_DIR}"
   fi
+  if [ -n "${BENCHMARK_SHA:-}" ]; then
+    local head
+    head="$(git -C "${BENCHMARK_DIR}" rev-parse HEAD 2>/dev/null || true)"
+    if [ "${head}" != "${BENCHMARK_SHA}" ]; then
+      echo "bifrost-benchmarking at ${BENCHMARK_DIR} is at '${head}', not the reviewed commit BENCHMARK_SHA=${BENCHMARK_SHA}" >&2
+      exit 1
+    fi
+  fi
+}
+
+build_binaries() {
+  check_benchmark_checkout
 
   mkdir -p "${ROOT_DIR}/tmp" "${ROOT_DIR}/transports/bifrost-http/ui"
   touch "${ROOT_DIR}/transports/bifrost-http/ui/.gitkeep"
