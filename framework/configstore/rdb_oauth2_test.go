@@ -8,7 +8,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -336,23 +335,54 @@ func TestConsentOAuth2AuthorizeRequestForVirtualKey_OnlyWhileTheKeyHasTheValue(t
 	consent := func(id string) *tables.TableOAuth2AuthorizeRequest {
 		return &tables.TableOAuth2AuthorizeRequest{ID: id, CodeHash: strPtr("code-" + id), BfMode: "vk", BfSub: "vk-1", UpdatedAt: time.Now()}
 	}
-	err := s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-old"), encrypt.HashSHA256("sk-bf-before"))
+	err := s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-old"), "sk-bf-before")
 	assert.ErrorIs(t, err, ErrVirtualKeyValueChanged)
 	got, err := s.GetOAuth2AuthorizeRequestByID(ctx, "req-old")
 	require.NoError(t, err)
 	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusPending, got.Status, "a consent given with the old value leaves the request pending")
 	assert.Nil(t, got.CodeHash)
 
-	require.NoError(t, s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-new"), encrypt.HashSHA256("sk-bf-after")))
+	require.NoError(t, s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-new"), "sk-bf-after"))
 	got, err = s.GetOAuth2AuthorizeRequestByID(ctx, "req-new")
 	require.NoError(t, err)
 	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusConsented, got.Status)
 	assert.Equal(t, "vk-1", got.BfSub)
 
-	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-new"), encrypt.HashSHA256("sk-bf-after"))
+	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-new"), "sk-bf-after")
 	assert.ErrorIs(t, err, ErrNotFound, "a second consent of the same request matches nothing")
-	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-old"), encrypt.HashSHA256("sk-bf-after"))
+	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-old"), "sk-bf-after")
 	require.NoError(t, err, "the request left pending can still be consented with the current value")
+}
+
+// TestConsentOAuth2AuthorizeRequestForVirtualKey_AcceptsAPlaintextRow pins that the consent write
+// accepts the same key rows the value lookup does: a row not yet migrated to hashed values (NULL
+// value_hash, plaintext value) consents with its value, and once that key is rotated its old value
+// is refused.
+func TestConsentOAuth2AuthorizeRequestForVirtualKey_AcceptsAPlaintextRow(t *testing.T) {
+	s := setupOAuth2TestStore(t)
+	ctx := context.Background()
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-plain", Name: "vk-plain", Value: *schemas.NewSecretVar("sk-bf-plain"), IsActive: &active}
+	require.NoError(t, s.CreateVirtualKey(ctx, vk))
+	require.NoError(t, s.DB().Exec("UPDATE governance_virtual_keys SET value_hash = NULL, value = ?, encryption_status = 'plain_text' WHERE id = ?", "sk-bf-plain", "vk-plain").Error)
+	found, err := s.GetVirtualKeyByValue(ctx, "sk-bf-plain")
+	require.NoError(t, err)
+	require.Equal(t, "vk-plain", found.ID, "the lookup resolves the plaintext row")
+	seedAuthorizeRequest(t, s, "req-plain", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+	seedAuthorizeRequest(t, s, "req-rotated", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+	consent := func(id string) *tables.TableOAuth2AuthorizeRequest {
+		return &tables.TableOAuth2AuthorizeRequest{ID: id, CodeHash: strPtr("code-" + id), BfMode: "vk", BfSub: "vk-plain", UpdatedAt: time.Now()}
+	}
+
+	require.NoError(t, s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-plain"), "sk-bf-plain"))
+	got, err := s.GetOAuth2AuthorizeRequestByID(ctx, "req-plain")
+	require.NoError(t, err)
+	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusConsented, got.Status)
+
+	vk.Value = *schemas.NewSecretVar("sk-bf-rotated")
+	require.NoError(t, s.UpdateVirtualKey(ctx, vk))
+	err = s.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, consent("req-rotated"), "sk-bf-plain")
+	assert.ErrorIs(t, err, ErrVirtualKeyValueChanged, "the old value of a rotated key is refused")
 }
 
 // TestDenyOAuth2AuthorizeRequest_OnlyFromPending pins that refusing a sign-in on the consent page

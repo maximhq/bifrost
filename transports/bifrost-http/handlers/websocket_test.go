@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -681,4 +682,96 @@ func TestDashboardSocketsCloseWithTheirSession(t *testing.T) {
 	requireSocketClosed(t, other, "s2 socket")
 	requireSocketClosed(t, noSession, "socket with no session")
 	waitForClientCount(t, h, 0)
+}
+
+// stalledSessionSockets registers n sockets opened under session whose write lock is held, as by
+// a broadcast stuck on a slow peer, and returns the function that releases them.
+func stalledSessionSockets(h *WebSocketHandler, session string, n int) ([]*WebSocketClient, func()) {
+	clients := make([]*WebSocketClient, n)
+	h.mu.Lock()
+	for i := range clients {
+		client := &WebSocketClient{sessionToken: session}
+		client.mu.Lock()
+		clients[i] = client
+		h.clients[new(websocket.Conn)] = client
+	}
+	h.mu.Unlock()
+	return clients, func() {
+		for _, client := range clients {
+			client.mu.Unlock()
+		}
+	}
+}
+
+// TestDashboardSocketsCloseWithinOneDeadline checks ending a session answers within one bound
+// however many of its sockets are stalled: the sockets close together, the wait for them is one
+// dashboardSocketCloseWait deadline in total, they are marked closing at once so new writes skip
+// them, and each still closes once its stalled write lets go.
+func TestDashboardSocketsCloseWithinOneDeadline(t *testing.T) {
+	SetLogger(&mockLogger{})
+	prev := dashboardSocketCloseWait
+	dashboardSocketCloseWait = 200 * time.Millisecond
+	t.Cleanup(func() { dashboardSocketCloseWait = prev })
+	h := NewWebSocketHandler(context.Background(), nil)
+	clients, release := stalledSessionSockets(h, "s1", 5)
+	_, releaseOther := stalledSessionSockets(h, "s2", 1)
+	defer releaseOther()
+
+	start := time.Now()
+	h.CloseSessionClients("s1")
+	elapsed := time.Since(start)
+	if elapsed > dashboardSocketCloseWait+300*time.Millisecond {
+		t.Fatalf("ending a session with 5 stalled sockets took %s, want about %s", elapsed, dashboardSocketCloseWait)
+	}
+	for i, client := range clients {
+		if !client.closing.Load() {
+			t.Fatalf("socket %d is not marked closing", i)
+		}
+		if err := h.sendMessageSafely(client, websocket.TextMessage, []byte("x"), nil); !errors.Is(err, errWebSocketClientClosed) {
+			t.Fatalf("a write to closing socket %d should skip it without waiting, got %v", i, err)
+		}
+	}
+
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for _, client := range clients {
+		for {
+			client.mu.Lock()
+			closed := client.closed
+			client.mu.Unlock()
+			if closed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("a stalled socket did not close once its write let go")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// BenchmarkCloseSessionClients measures ending a session that has 100 open sockets among 1000,
+// none of them stalled: the cost of the match and of closing the matched sockets together.
+func BenchmarkCloseSessionClients(b *testing.B) {
+	SetLogger(&mockLogger{})
+	h := NewWebSocketHandler(context.Background(), nil)
+	for range 900 {
+		h.clients[new(websocket.Conn)] = &WebSocketClient{sessionToken: "other"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		keys := make([]*websocket.Conn, 100)
+		for i := range keys {
+			keys[i] = new(websocket.Conn)
+			h.clients[keys[i]] = &WebSocketClient{sessionToken: "s1"}
+		}
+		b.StartTimer()
+		h.CloseSessionClients("s1")
+		b.StopTimer()
+		for _, key := range keys {
+			delete(h.clients, key)
+		}
+		b.StartTimer()
+	}
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -535,7 +534,7 @@ func (h *OAuth2ConsentHandler) resolveIdentity(ctx *fasthttp.RequestCtx, body co
 // virtualKeyConsentRecorder is the store capability that records a virtual-key-mode consent only
 // while the key still has the value the consent was given with. RDBConfigStore implements it.
 type virtualKeyConsentRecorder interface {
-	ConsentOAuth2AuthorizeRequestForVirtualKey(ctx context.Context, req *configtables.TableOAuth2AuthorizeRequest, valueHash string) error
+	ConsentOAuth2AuthorizeRequestForVirtualKey(ctx context.Context, req *configtables.TableOAuth2AuthorizeRequest, value string) error
 }
 
 // recordConsent writes the consent. A virtual-key-mode consent goes through the store's
@@ -544,7 +543,7 @@ type virtualKeyConsentRecorder interface {
 func (h *OAuth2ConsentHandler) recordConsent(ctx context.Context, req *configtables.TableOAuth2AuthorizeRequest, bfMode schemas.MCPAuthMode, vkValue string) error {
 	if bfMode == schemas.MCPAuthModeVK {
 		if recorder, ok := h.store.ConfigStore.(virtualKeyConsentRecorder); ok {
-			return recorder.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, req, encrypt.HashSHA256(vkValue))
+			return recorder.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, req, vkValue)
 		}
 	}
 	return h.store.ConfigStore.ConsentOAuth2AuthorizeRequest(ctx, req)

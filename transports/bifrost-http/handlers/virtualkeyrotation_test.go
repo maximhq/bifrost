@@ -195,8 +195,8 @@ func (s *rotateAfterLookupStore) GetVirtualKeyByValue(ctx context.Context, value
 
 // ConsentOAuth2AuthorizeRequestForVirtualKey forwards to the wrapped store, so the wrapper keeps
 // the store's value-checked consent write and only moves the rotation into the lookup.
-func (s *rotateAfterLookupStore) ConsentOAuth2AuthorizeRequestForVirtualKey(ctx context.Context, req *configstoreTables.TableOAuth2AuthorizeRequest, valueHash string) error {
-	return s.ConfigStore.(virtualKeyConsentRecorder).ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, req, valueHash)
+func (s *rotateAfterLookupStore) ConsentOAuth2AuthorizeRequestForVirtualKey(ctx context.Context, req *configstoreTables.TableOAuth2AuthorizeRequest, value string) error {
+	return s.ConfigStore.(virtualKeyConsentRecorder).ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, req, value)
 }
 
 // plainConsentStore hides every method the ConfigStore interface does not list, including the
