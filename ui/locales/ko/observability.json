@@ -328,6 +328,8 @@
 			"copyRequestBody": "요청 본문 복사",
 			"deleteLog": "로그 삭제",
 			"clientDisconnect": "클라이언트 연결 끊김",
+			"notChargedToLimits": "제한 미청구",
+			"notChargedToLimitsTooltip": "호출자의 ChatGPT 요금제로 결제되어 예산이나 속도 제한에 포함되지 않습니다.",
 			"async": "비동기",
 			"directCache": "다이렉트 캐시",
 			"semanticCache": "의미론적 캐시",

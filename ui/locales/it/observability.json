@@ -333,6 +333,8 @@
 			"copyRequestBody": "Copia corpo richiesta",
 			"deleteLog": "Elimina log",
 			"clientDisconnect": "Disconnessione del client",
+			"notChargedToLimits": "Non addebitato ai limiti",
+			"notChargedToLimitsTooltip": "Pagato dal piano ChatGPT del chiamante; non conteggiato nei budget o nei limiti di frequenza.",
 			"async": "Asincrono",
 			"directCache": "Cache diretta",
 			"semanticCache": "Cache semantica",

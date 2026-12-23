@@ -328,6 +328,8 @@
 			"copyRequestBody": "复制请求体",
 			"deleteLog": "删除日志",
 			"clientDisconnect": "客户端断开连接",
+			"notChargedToLimits": "不计入限额",
+			"notChargedToLimitsTooltip": "由调用方的 ChatGPT 套餐支付；不计入预算或速率限制。",
 			"async": "异步",
 			"directCache": "直接缓存",
 			"semanticCache": "语义缓存",

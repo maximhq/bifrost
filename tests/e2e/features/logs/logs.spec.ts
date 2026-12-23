@@ -806,6 +806,78 @@ test.describe("LLM Logs", () => {
         await expect(section.getByTestId("logdetails-safeguards-reviewer-score-toolu_e2e_cleared")).toHaveCount(0);
       });
     });
+
+    test.describe("Usage not charged badge", () => {
+      // Serves an openai passthrough row with the given metadata as the only row of the logs page, and by id.
+      async function mockMetadataLog(page: Page, metadata: Record<string, unknown> | undefined) {
+        const timestamp = new Date().toISOString();
+        const log = {
+          id: `synthetic-usage-not-charged-${Date.now()}`,
+          object: "responses",
+          timestamp,
+          created_at: timestamp,
+          provider: "openai",
+          model: "gpt-5.5",
+          number_of_retries: 0,
+          fallback_index: 0,
+          status: "success",
+          stream: true,
+          latency: 120,
+          cost: 0.0265,
+          input_history: [],
+          responses_input_history: [],
+          metadata,
+        };
+        await page.route((url) => url.pathname === "/api/logs", async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({ json: {
+            logs: [log],
+            pagination: { limit: 50, offset: 0, sort_by: "timestamp", order: "desc" },
+            stats: {
+              total_requests: 1,
+              success_rate: 100,
+              user_facing_success_rate: 100,
+              user_facing_total_requests: 1,
+              average_latency: 120,
+              total_tokens: 0,
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_cost: 0.0265,
+            },
+            has_logs: true,
+          } });
+        });
+        await page.route((url) => url.pathname === `/api/logs/${log.id}`, async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({ json: log });
+        });
+      }
+
+      test("should show the badge with a keyboard-reachable tooltip when usage_not_charged is true", async ({ page, logsPage }) => {
+        await mockMetadataLog(page, { usage_not_charged: true });
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        const badge = logsPage.logDetailSheet.getByTestId("logdetails-usage-not-charged-badge");
+        await expect(badge).toBeVisible();
+        await expect(badge).toHaveText("Not charged to limits");
+        // Start on the badge, step back with Shift+Tab to the control before it, then reach the badge
+        // with Tab alone: focus() would also reach an element outside the tab order.
+        await badge.focus();
+        await page.keyboard.press("Shift+Tab");
+        await expect(badge).not.toBeFocused();
+        await page.keyboard.press("Tab");
+        await expect(badge).toBeFocused();
+        await expect(page.getByRole("tooltip")).toBeVisible();
+      });
+
+      test("should not show the badge without usage_not_charged", async ({ page, logsPage }) => {
+        await mockMetadataLog(page, { team: "e2e" });
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        await expect(logsPage.logDetailSheet.getByText("gpt-5.5").first()).toBeVisible();
+        await expect(logsPage.logDetailSheet.getByTestId("logdetails-usage-not-charged-badge")).toHaveCount(0);
+      });
+    });
   });
 
   test.describe("Pagination", () => {

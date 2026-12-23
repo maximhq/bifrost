@@ -331,6 +331,8 @@
 			"copyRequestBody": "複製請求體",
 			"deleteLog": "刪除日誌",
 			"clientDisconnect": "用戶端中斷連線",
+			"notChargedToLimits": "不計入限額",
+			"notChargedToLimitsTooltip": "由呼叫者的 ChatGPT 方案支付；不計入預算或速率限制。",
 			"async": "非同步",
 			"directCache": "直接快取",
 			"semanticCache": "語義快取",

@@ -335,6 +335,8 @@
 			"copyRequestBody": "Copy request body",
 			"deleteLog": "Delete log",
 			"clientDisconnect": "Client disconnect",
+			"notChargedToLimits": "Not charged to limits",
+			"notChargedToLimitsTooltip": "Paid by the caller's ChatGPT plan; not counted toward budgets or rate limits.",
 			"async": "Async",
 			"directCache": "Direct Cache",
 			"semanticCache": "Semantic Cache",

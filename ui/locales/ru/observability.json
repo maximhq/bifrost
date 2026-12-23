@@ -345,6 +345,8 @@
 			"copyRequestBody": "Копировать тело запроса",
 			"deleteLog": "Удалить журнал",
 			"clientDisconnect": "Отключение клиента",
+			"notChargedToLimits": "Не списано с лимитов",
+			"notChargedToLimitsTooltip": "Оплачивается тарифным планом ChatGPT вызывающего; не учитывается в бюджетах и лимитах скорости.",
 			"async": "Асинхронно",
 			"directCache": "Прямой кэш",
 			"semanticCache": "Семантический кэш",

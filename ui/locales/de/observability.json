@@ -333,6 +333,8 @@
 			"copyRequestBody": "Request-Body kopieren",
 			"deleteLog": "Protokoll löschen",
 			"clientDisconnect": "Clientverbindung getrennt",
+			"notChargedToLimits": "Nicht auf Limits angerechnet",
+			"notChargedToLimitsTooltip": "Über den ChatGPT-Tarif des Aufrufers abgerechnet; nicht auf Budgets oder Ratenlimits angerechnet.",
 			"async": "Asynchron",
 			"directCache": "Direkter Cache",
 			"semanticCache": "Semantischer Cache",
