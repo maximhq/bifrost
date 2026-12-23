@@ -165,8 +165,9 @@ func TestSubmitJob_CarriesForwardCandidatesNotSelection(t *testing.T) {
 	submitCtx.SetForwardCandidates(candidates)
 	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.OpenAI)
 	require.NoError(t, err)
-	submitCtx.SelectForwardedHeaders(matcher)
-	require.Equal(t, 1, submitCtx.ForwardedHeaders().Len())
+	delivery := submitCtx.ForDelivery()
+	delivery.SelectForwardedHeaders(matcher)
+	require.Equal(t, 1, delivery.ForwardedHeaders().Len())
 
 	var gotCandidates *schemas.ForwardCandidates
 	var gotSelected *schemas.ForwardedHeaders
@@ -178,7 +179,7 @@ func TestSubmitJob_CarriesForwardCandidatesNotSelection(t *testing.T) {
 		return map[string]string{"status": "ok"}, nil
 	}
 
-	job, err := executor.SubmitJob(submitCtx, 3600, operation, schemas.ChatCompletionRequest)
+	job, err := executor.SubmitJob(delivery, 3600, operation, schemas.ChatCompletionRequest)
 	require.NoError(t, err)
 	require.NotNil(t, job)
 	waitForJobCompletion(t, &done)
