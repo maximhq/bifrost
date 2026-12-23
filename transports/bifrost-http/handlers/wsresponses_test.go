@@ -663,12 +663,32 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 		require.NoError(t, err)
 		session, err := h.sessions.Create(clientConn)
 		require.NoError(t, err)
+		session.SetUpstreamReleaser(pool.Discard)
 		upstream, err := pool.Get(key, nil, nil)
 		require.NoError(t, err, "session %d could not borrow: the previous session's connection was never released", i)
 		session.SetUpstream(upstream)
-		h.endSession(clientConn)
+		h.endSession(clientConn, session)
 		assert.True(t, upstream.IsClosed(), "the pinned connection is closed with its session")
 	}
+
+	// A handler shutdown closes every session through SessionManager.CloseAll, which empties the
+	// manager before the connection's own teardown runs. The pinned connection's slot is freed
+	// exactly once on that path too.
+	shut := &WSResponsesHandler{pool: pool, sessions: bfws.NewSessionManager(10)}
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+	require.NoError(t, err)
+	session, err := shut.sessions.Create(clientConn)
+	require.NoError(t, err)
+	session.SetUpstreamReleaser(pool.Discard) // as handleUpgrade does
+	upstream, err := pool.Get(key, nil, nil)
+	require.NoError(t, err)
+	session.SetUpstream(upstream)
+	shut.Close()
+	shut.endSession(clientConn, session)
+	assert.True(t, upstream.IsClosed(), "the pinned connection is closed by the shutdown")
+	again, err := pool.GetFresh(key, nil, nil)
+	require.NoError(t, err, "a handler shutdown left the pinned connection's slot counted")
+	pool.Discard(again)
 }
 
 // wsTwoKeyAccount exposes OpenAI with two equally weighted keys, both served from baseURL, so a
