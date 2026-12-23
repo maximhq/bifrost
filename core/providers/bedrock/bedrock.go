@@ -3834,8 +3834,9 @@ func (provider *BedrockProvider) BatchList(ctx *schemas.BifrostContext, keys []s
 
 // fetchBatchManifest fetches the manifest.json.out from S3 to get record counts.
 // Returns nil if manifest doesn't exist (job still in progress) or on error.
-func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext, key schemas.Key, region, outputS3Uri string) *BedrockBatchManifest {
-	if outputS3Uri == "" {
+func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext, key schemas.Key, region, outputS3Uri, jobARN string) *BedrockBatchManifest {
+	jobID := jobARN[strings.LastIndexByte(jobARN, '/')+1:]
+	if outputS3Uri == "" || jobID == "" {
 		return nil
 	}
 
@@ -3845,11 +3846,11 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 		return nil
 	}
 
-	// Manifest is at: {output_s3_uri}/manifest.json.out
-	base := strings.Trim(prefix, "/")
-	manifestKey := "manifest.json.out"
-	if base != "" {
-		manifestKey = base + "/manifest.json.out"
+	// Bedrock writes a job's output under a folder named after the job ID, the last ARN segment:
+	// {output_s3_uri}/{job_id}/manifest.json.out
+	manifestKey := jobID + "/manifest.json.out"
+	if base := strings.Trim(prefix, "/"); base != "" {
+		manifestKey = base + "/" + manifestKey
 	}
 	// The read is signed with the key's credentials, so it follows the key's bucket list
 	// like any other file read. A job whose output the key does not list reports no counts.
@@ -4022,7 +4023,7 @@ func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys
 			outputURI := bedrockResp.OutputDataConfig.S3OutputDataConfig.S3Uri
 			result.OutputFileID = &outputURI
 			// Fetch manifest to get record counts (only available after job starts processing)
-			manifest := provider.fetchBatchManifest(ctx, key, region, outputURI)
+			manifest := provider.fetchBatchManifest(ctx, key, region, outputURI, bedrockResp.JobArn)
 			if manifest != nil {
 				result.RequestCounts = toBifrostBatchRequestCounts(bedrockResp.Status, manifest)
 			}

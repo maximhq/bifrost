@@ -422,6 +422,7 @@ func TestBedrockBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 	})
 
 	t.Run("the manifest is read only from a location the key lists", func(t *testing.T) {
+		const jobARN = "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/job1"
 		var hits atomic.Int64
 		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
@@ -433,16 +434,16 @@ func TestBedrockBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 		require.NoError(t, err)
 		provider.client = &http.Client{Transport: &regionTaggingTransport{target: target, transport: ts.Client().Transport}, Timeout: 5 * time.Second}
 
-		assert.Nil(t, provider.fetchBatchManifest(testBedrockCtx(), listed, "us-east-1", "s3://someone-elses/out/"))
+		assert.Nil(t, provider.fetchBatchManifest(testBedrockCtx(), listed, "us-east-1", "s3://someone-elses/out/", jobARN))
 		assert.EqualValues(t, 0, hits.Load(), "a manifest outside the bucket list was requested with the key's credentials")
 
-		provider.fetchBatchManifest(testBedrockCtx(), listed, "us-east-1", "s3://team-batch/jobs/out/")
+		provider.fetchBatchManifest(testBedrockCtx(), listed, "us-east-1", "s3://team-batch/jobs/out/", jobARN)
 		assert.EqualValues(t, 1, hits.Load(), "a manifest inside the bucket list is still read")
 
 		// The job ARN is caller input, so a restricted caller's key with no list reports no counts.
-		assert.Nil(t, provider.fetchBatchManifest(restrictedStorageCtx(), open, "us-east-1", "s3://anything/out/"))
+		assert.Nil(t, provider.fetchBatchManifest(restrictedStorageCtx(), open, "us-east-1", "s3://anything/out/", jobARN))
 		assert.EqualValues(t, 1, hits.Load(), "a restricted caller's manifest was read through a key that lists no bucket")
-		provider.fetchBatchManifest(testBedrockCtx(), open, "us-east-1", "s3://anything/out/")
+		provider.fetchBatchManifest(testBedrockCtx(), open, "us-east-1", "s3://anything/out/", jobARN)
 		assert.EqualValues(t, 2, hits.Load(), "an unrestricted caller still reads the manifest through a key with no list")
 	})
 
