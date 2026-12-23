@@ -393,6 +393,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cloudflare.com:443
             api.cohere.ai:443
             api.deepseek.com:443
@@ -528,6 +529,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
@@ -896,6 +898,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cloudflare.com:443
             api.cohere.ai:443
             api.deepseek.com:443
@@ -1033,6 +1036,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
@@ -1396,6 +1400,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -1641,6 +1646,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -1725,6 +1731,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -1776,6 +1783,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -1870,6 +1878,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -1915,6 +1924,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2068,6 +2078,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2252,6 +2263,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2383,6 +2395,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
@@ -2558,6 +2571,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2662,6 +2676,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2771,6 +2786,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2867,6 +2883,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -2936,6 +2953,7 @@ jobs:
             inference.baseten.co:443
             llm.kimchi.dev:443
             api.inference.alchemy.com:443
+            api.gmi-serving.com:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -3042,6 +3060,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -3181,6 +3200,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -3316,6 +3336,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -3468,6 +3489,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GMI_API_KEY: ${{ secrets.GMI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
