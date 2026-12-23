@@ -641,7 +641,7 @@ func bindCallbackToStartingBrowser(t *testing.T, h *OAuthHandler, req *fasthttp.
 		return
 	}
 	const value = "the-browser-that-started-this-flow"
-	recorded, err := h.store.ConfigStore.RecordOAuthFlowBrowserBinding(context.Background(), flow.ID, state, oauthFlowBindingHash([]byte(value)))
+	_, recorded, err := h.store.ConfigStore.RecordOAuthFlowBrowserBinding(context.Background(), flow.ID, state, oauthFlowBindingHash([]byte(value)))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	req.Header.SetCookie(oauthFlowCookieName(state), value)
@@ -806,6 +806,7 @@ type failingFlowClaimStore struct {
 	configstore.ConfigStore
 }
 
+// ClaimOauthUserSessionByState fails as a database fault would.
 func (s failingFlowClaimStore) ClaimOauthUserSessionByState(context.Context, string) (*tables.TableMCPOauthFlow, error) {
 	return nil, errors.New("database unavailable")
 }
@@ -828,7 +829,7 @@ func TestHandleOAuthCallback_ClaimErrorKeepsTheBrowserCookie(t *testing.T) {
 		RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
 	}))
 	const browserValue = "starting-browser"
-	recorded, err := store.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", oauthFlowBindingHash([]byte(browserValue)))
+	_, recorded, err := store.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", oauthFlowBindingHash([]byte(browserValue)))
 	require.NoError(t, err)
 	require.True(t, recorded)
 
@@ -862,7 +863,7 @@ func BenchmarkOAuthCallbackBrowserCheck(b *testing.B) {
 		RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
 	}))
 	const browserValue = "benchmark-browser-value"
-	recorded, err := store.RecordOAuthFlowBrowserBinding(bgCtx(), "flow-1", "state-1", oauthFlowBindingHash([]byte(browserValue)))
+	_, recorded, err := store.RecordOAuthFlowBrowserBinding(bgCtx(), "flow-1", "state-1", oauthFlowBindingHash([]byte(browserValue)))
 	require.NoError(b, err)
 	require.True(b, recorded)
 

@@ -9635,14 +9635,33 @@ func (s *RDBConfigStore) RecordOAuthFlowDestination(ctx context.Context, id, sta
 // RecordOAuthFlowBrowserBinding writes only the hash that ties a per-user flow to the browser that
 // started it, while the flow is still pending with state, so a sign-in renewed meanwhile keeps its
 // new state and verifier. Starting the flow again replaces the hash: the latest browser finishes it.
-func (s *RDBConfigStore) RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error) {
-	result := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
-		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
-		Update("browser_binding_hash", bindingHash)
-	if result.Error != nil {
-		return false, fmt.Errorf("failed to record the browser binding on oauth flow %s: %w", id, result.Error)
+// The row's expiry is read in the same transaction, so the caller's cookie lasts exactly as long as
+// the row it binds; if either statement fails the transaction rolls back and the earlier binding
+// stays in place.
+func (s *RDBConfigStore) RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (time.Time, bool, error) {
+	var expiresAt time.Time
+	var recorded bool
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&tables.TableMCPOauthFlow{}).
+			Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+			Update("browser_binding_hash", bindingHash)
+		if result.Error != nil {
+			return fmt.Errorf("failed to record the browser binding on oauth flow %s: %w", id, result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		var flow tables.TableMCPOauthFlow
+		if err := tx.Select("expires_at").Where("id = ? AND state = ?", id, state).Take(&flow).Error; err != nil {
+			return fmt.Errorf("failed to read the expiry of oauth flow %s: %w", id, err)
+		}
+		expiresAt, recorded = flow.ExpiresAt, true
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, false, err
 	}
-	return result.RowsAffected > 0, nil
+	return expiresAt, recorded, nil
 }
 
 // ---------- Per-User OAuth Token CRUD ----------

@@ -1487,6 +1487,7 @@ type staleFlowSnapshotStore struct {
 	configstore.ConfigStore
 }
 
+// GetOauthUserSessionByID returns the stored row with its expiry moved an hour into the past.
 func (s staleFlowSnapshotStore) GetOauthUserSessionByID(ctx context.Context, id string) (*tables.TableMCPOauthFlow, error) {
 	flow, err := s.ConfigStore.GetOauthUserSessionByID(ctx, id)
 	if flow != nil {

@@ -268,27 +268,21 @@ func bindOAuthFlowToBrowser(ctx *fasthttp.RequestCtx, store configstore.ConfigSt
 		return fmt.Errorf("failed to generate the browser value: %w", err)
 	}
 	secret := hex.EncodeToString(raw)
-	recorded, err := store.RecordOAuthFlowBrowserBinding(ctx, flowID, state, oauthFlowBindingHash([]byte(secret)))
+	// The cookie lives as long as the row it was bound to, so the expiry comes from the same write
+	// as the binding: an earlier read of the flow may predate a renewal that gave the row this state
+	// and a later expiry, and a failed read must not leave a new binding without its cookie.
+	expiresAt, recorded, err := store.RecordOAuthFlowBrowserBinding(ctx, flowID, state, oauthFlowBindingHash([]byte(secret)))
 	if err != nil {
 		return err
 	}
 	if !recorded {
 		return schemas.ErrOAuth2FlowNotPending
 	}
-	// The cookie lives as long as the row it was bound to. An earlier read of the flow may predate
-	// a renewal that gave the row this state and a later expiry.
-	bound, err := store.GetOauthUserSessionByState(ctx, state)
-	if err != nil {
-		return err
-	}
-	if bound == nil {
-		return schemas.ErrOAuth2FlowNotPending
-	}
 	cookie := fasthttp.AcquireCookie()
 	defer fasthttp.ReleaseCookie(cookie)
 	cookie.SetKey(oauthFlowCookieName(state))
 	cookie.SetValue(secret)
-	cookie.SetExpire(bound.ExpiresAt)
+	cookie.SetExpire(expiresAt)
 	cookie.SetPath("/")
 	cookie.SetHTTPOnly(true)
 	cookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)

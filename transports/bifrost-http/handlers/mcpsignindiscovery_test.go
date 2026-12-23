@@ -198,7 +198,7 @@ func callOAuthCallback(t *testing.T, h *OAuthHandler, state string) string {
 	require.NoError(t, err)
 	require.NotNil(t, flow)
 	const browserValue = "test-browser-value"
-	recorded, err := h.store.ConfigStore.RecordOAuthFlowBrowserBinding(context.Background(), flow.ID, state, oauthFlowBindingHash([]byte(browserValue)))
+	_, recorded, err := h.store.ConfigStore.RecordOAuthFlowBrowserBinding(context.Background(), flow.ID, state, oauthFlowBindingHash([]byte(browserValue)))
 	require.NoError(t, err)
 	require.True(t, recorded)
 	req.Header.SetCookie(oauthFlowCookieName(state), browserValue)
