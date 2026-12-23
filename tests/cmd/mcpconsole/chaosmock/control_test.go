@@ -645,6 +645,9 @@ func headersSeen(t *testing.T, fleet *chaosmock.Fleet, name string) map[string][
 	return state.Counters.HeadersSeen
 }
 
+// The redirect_to fault answers MCP requests with a redirect to the given URL (307 by default),
+// and every server records the headers it is sent, so a test can see what a redirected client
+// carried to the other origin.
 func TestControlRedirectFaultAnswersWithLocationAndServersRecordHeaders(t *testing.T) {
 	fleet := controlFleet(t)
 	fleet.Add("beta").Tools().Set([]chaosmock.Tool{{Name: "beta_tool"}})

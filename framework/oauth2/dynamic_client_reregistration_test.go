@@ -458,7 +458,7 @@ func dcrFixture(t *testing.T, as *evictableAuthServer, store *dcrConfigStore, pr
 	require.NoError(t, store.db.Create(&tables.TableMCPClient{
 		ClientID:      dcrMCPClientID,
 		Name:          "grafana",
-		OauthConfigID: bifrost.Ptr(initiation.OauthConfigID),
+		OauthConfigID: new(initiation.OauthConfigID),
 	}).Error)
 	require.NoError(t, store.db.Create(&tables.TableMCPOauthToken{
 		ID:            dcrTokenID,
@@ -1724,9 +1724,7 @@ func TestInitiateOAuthFlow_RequiresHTTPAuthorizeURL(t *testing.T) {
 				RedirectURI:  dcrRedirectURI,
 				ServerURL:    "https://mcp.example.com",
 			})
-			require.Error(t, err)
-			// The wrapped text pins the refusal the HTTP layer maps to a 400.
-			assert.Contains(t, err.Error(), "invalid authorize_url", "the HTTP layer answers 400 for this refusal")
+			require.ErrorIs(t, err, ErrInvalidAuthorizeURL, "the HTTP layer answers 400 for this refusal")
 			assert.Contains(t, err.Error(), "authorize_url")
 		})
 	}
@@ -1774,6 +1772,8 @@ func TestInitiateOAuthFlow_SuppliedAuthorizeURLIgnoresDiscoveredAuthorizationEnd
 	assert.Equal(t, "https://as.example.com/authorize", stored.AuthorizeURL)
 }
 
+// Discovered metadata names an authorization endpoint only when it is an absolute http(s)
+// URL; an empty one or another scheme (javascript:, data:) in any letter case does not count.
 func TestHasAuthorizationEndpoint_RequiresHTTPURL(t *testing.T) {
 	assert.True(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "https://as.example.com/authorize"}))
 	assert.True(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "http://localhost:9000/authorize?tenant=a"}))
@@ -1803,14 +1803,13 @@ func TestBuildUpstreamAuthorizeURL_RequiresHTTPStoredAuthorizeURL(t *testing.T) 
 				ID: "stored-config", ClientID: schemas.NewSecretVar("client-id"), AuthorizeURL: tc.authorizeURL,
 				TokenURL: "https://as.example.com/token", RedirectURI: dcrRedirectURI, Status: "authorized",
 			}).Error)
-			require.NoError(t, store.db.Create(&tables.TableMCPClient{ClientID: dcrMCPClientID, Name: "grafana", OauthConfigID: bifrost.Ptr("stored-config")}).Error)
+			require.NoError(t, store.db.Create(&tables.TableMCPClient{ClientID: dcrMCPClientID, Name: "grafana", OauthConfigID: new("stored-config")}).Error)
 			_, flowID, err := provider.InitiateUserOAuthFlow(ctx, "stored-config", dcrMCPClientID, dcrRedirectURI, schemas.MCPAuthModeAdmin, "", "")
 			require.NoError(t, err)
 
 			authorizeURL, err := provider.BuildAdminUpstreamAuthorizeURL(ctx, flowID)
 			if tc.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "invalid authorize_url")
+				require.ErrorIs(t, err, ErrInvalidAuthorizeURL)
 				assert.Empty(t, authorizeURL)
 				assert.Contains(t, err.Error(), "authorize_url")
 				return
