@@ -19,17 +19,30 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// Cache the same completion usage fields sent to clients, so explicit zeros
-// survive without a separate metadata format. Encoding stays sonic.Marshal as
-// before the fix; only Chat/Text responses with an explicit zero are wrapped.
+// Cache explicit usage zeros and the restored stream shape. CustomToolsRestored
+// is internal and disappears on replay, so omit the upstream function wrapper
+// from the cached copy only. Other hooks still need the original raw capture.
 func marshalCachedResponse(res *schemas.BifrostResponse) ([]byte, error) {
-	if res.ChatResponse != nil {
-		if view := res.ChatResponse.WithPreservedUsage(); view != res.ChatResponse {
+	if chat := res.ChatResponse; chat != nil {
+		if chat.ExtraFields.CustomToolsRestored && chat.ExtraFields.RawResponse != nil {
+			frame := *chat
+			frame.ExtraFields.RawResponse = nil
+			chat = &frame
+		}
+		if view := chat.WithPreservedUsage(); view != res.ChatResponse {
 			return sonic.Marshal(&struct {
 				*schemas.BifrostResponse
 				ChatResponse any
 			}{res, view})
 		}
+	}
+	if event := res.ResponsesStreamResponse; event != nil && event.ExtraFields.CustomToolsRestored && event.ExtraFields.RawResponse != nil {
+		frame := *event
+		frame.ExtraFields.RawResponse = nil
+		return sonic.Marshal(&struct {
+			*schemas.BifrostResponse
+			ResponsesStreamResponse *schemas.BifrostResponsesStreamResponse
+		}{res, &frame})
 	}
 	if res.TextCompletionResponse != nil {
 		if view := res.TextCompletionResponse.WithPreservedUsage(); view != res.TextCompletionResponse {

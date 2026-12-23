@@ -934,8 +934,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 				(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
 		// Fable 5.1+ rejects a forced tool_choice outright, so the synthetic tool
 		// is left unpinned there too and reached under Converse's default "auto".
-		if !caps.SyntheticSOToolChoiceOmitted(schemas.IsLlamaModelFamily(ctx, bifrostReq.Model)) && !thinkingEnabled &&
-			caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
+		if shouldPinStructuredOutput(ctx, caps, bifrostReq.Model, thinkingEnabled, chatChoiceNone(bifrostReq.Params.ToolChoice)) {
 			bedrockReq.ToolConfig.ToolChoice = &BedrockToolChoice{
 				Tool: &BedrockToolChoiceTool{
 					Name: responseFormatTool.ToolSpec.Name,
@@ -2840,9 +2839,7 @@ func chatNativeOutputConfig(ctx *schemas.BifrostContext, caps schemas.ModelCaps,
 		return nil
 	}
 	// Converse has no "none" choice: only the pinned bf_so_* tool keeps the model off the caller's tools.
-	if tc := params.ToolChoice; len(params.Tools) > 0 && tc != nil &&
-		((tc.ChatToolChoiceStr != nil && *tc.ChatToolChoiceStr == string(schemas.ChatToolChoiceTypeNone)) ||
-			(tc.ChatToolChoiceStruct != nil && tc.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone)) {
+	if len(params.Tools) > 0 && chatChoiceNone(params.ToolChoice) {
 		return nil
 	}
 	rf, ok := schemas.ParseChatResponseFormat(params.ResponseFormat)
@@ -2867,9 +2864,7 @@ func responsesNativeOutputConfig(ctx *schemas.BifrostContext, caps schemas.Model
 		return nil
 	}
 	// Converse has no "none" choice: only the pinned bf_so_* tool keeps the model off the caller's tools.
-	if tc := params.ToolChoice; len(tools) > 0 && tc != nil &&
-		((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone)) {
+	if len(tools) > 0 && responsesChoiceNone(params.ToolChoice) {
 		return nil
 	}
 	if _, acceptAll, err := textConfig.Format.JSONSchema.CompositeSchema(); err != nil || acceptAll {
@@ -2943,6 +2938,14 @@ func setNativeStructuredOutputStrict(ctx *schemas.BifrostContext, model string, 
 	format.Set("strict", true)
 	text.Set("format", format)
 	req.AdditionalModelRequestFields.Set("text", text)
+}
+
+// GPT accepts a pin even with reasoning enabled. When caller tools are
+// disabled, only the synthetic tool may run to produce the requested schema.
+func shouldPinStructuredOutput(ctx *schemas.BifrostContext, caps schemas.ModelCaps, model string, thinking, none bool) bool {
+	return (!thinking || (none && schemas.IsOpenAIModelFamily(ctx, model))) &&
+		!caps.SyntheticSOToolChoiceOmitted(schemas.IsLlamaModelFamily(ctx, model)) &&
+		caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model()))
 }
 
 // supportsNativeStructuredOutput reports whether the model takes outputConfig.textFormat.
@@ -4078,11 +4081,7 @@ func applyConverseToolControls(ctx *schemas.BifrostContext, req *BedrockConverse
 		if !serial {
 			return
 		}
-		if chatChoice != nil && ((chatChoice.ChatToolChoiceStr != nil && *chatChoice.ChatToolChoiceStr == "none") ||
-			(chatChoice.ChatToolChoiceStruct != nil && chatChoice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone)) {
-			return
-		}
-		if !responsesChoiceNone(choice) {
+		if !chatChoiceNone(chatChoice) && !responsesChoiceNone(choice) {
 			applyBedrockParallelToolUse(req)
 		}
 	case schemas.ModelFamilyOpenAI:
@@ -4094,6 +4093,11 @@ func applyConverseToolControls(ctx *schemas.BifrostContext, req *BedrockConverse
 		}
 		applyGPTToolControls(ctx, req, historyOnly, choice, serial)
 	}
+}
+
+func chatChoiceNone(choice *schemas.ChatToolChoice) bool {
+	return choice != nil && ((choice.ChatToolChoiceStr != nil && *choice.ChatToolChoiceStr == "none") ||
+		(choice.ChatToolChoiceStruct != nil && choice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone))
 }
 
 func responsesChoiceNone(choice *schemas.ResponsesToolChoice) bool {
@@ -4114,14 +4118,39 @@ func applyGPTToolControls(ctx *schemas.BifrostContext, req *BedrockConverseReque
 		case responsesChoiceNone(choice):
 			override = "none"
 		case c != nil && c.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
-			allowed := *c
-			allowed.Tools = slices.Clone(c.Tools)
-			for i, t := range allowed.Tools {
-				if t.Name != nil {
-					allowed.Tools[i].Name = schemas.Ptr(bedrockAliasToolName(ctx, *t.Name))
+			// gpt-oss rejects the Responses allowed_tools object on Converse.
+			// Leave tool selection at its default and keep independent controls.
+			if strings.Contains(schemas.ResolveCanonicalModel(ctx, req.ModelID), "gpt-oss") {
+				break
+			}
+			// Only functions (including rewritten custom tools) survive on GPT
+			// Converse. Match their wire names after filtering and aliasing.
+			available := make(map[string]struct{}, len(req.ToolConfig.Tools))
+			for _, tool := range req.ToolConfig.Tools {
+				if tool.ToolSpec != nil {
+					available[tool.ToolSpec.Name] = struct{}{}
 				}
 			}
-			override = &allowed
+			allowed := *c
+			allowed.Tools = make([]schemas.ResponsesToolChoiceAllowedToolDef, 0, len(c.Tools))
+			for _, t := range c.Tools {
+				if t.Type != string(schemas.ResponsesToolTypeFunction) || t.Name == nil {
+					continue
+				}
+				name := bedrockAliasToolName(ctx, *t.Name)
+				if _, ok := available[name]; ok {
+					if name != *t.Name {
+						t.Name = schemas.Ptr(name)
+					}
+					allowed.Tools = append(allowed.Tools, t)
+				}
+			}
+			if len(allowed.Tools) == 0 {
+				// Defaulting to auto would authorize tools outside the allowlist.
+				override = "none"
+			} else {
+				override = &allowed
+			}
 		}
 	}
 	if override == nil && !serial {

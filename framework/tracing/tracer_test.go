@@ -1245,9 +1245,11 @@ func TestPopulateLLMResponseAttributes_ErrorPathHonorsIgnoreProviderCost(t *test
 		name     string
 		ignore   bool
 		wantCost bool
+		legacy   bool
 	}{
 		{name: "provider cost trusted", ignore: false, wantCost: true},
 		{name: "provider cost ignored", ignore: true, wantCost: false},
+		{name: "legacy provider cost ignored", ignore: true, legacy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := modelcatalog.NewTestCatalog(nil)
@@ -1261,11 +1263,10 @@ func TestPopulateLLMResponseAttributes_ErrorPathHonorsIgnoreProviderCost(t *test
 			span.LLM = &schemas.LLMSpanData{RequestType: schemas.ChatCompletionRequest}
 
 			bifrostErr := &schemas.BifrostError{}
-			bifrostErr.ExtraFields.RequestType = schemas.ChatCompletionRequest
-			bifrostErr.PopulateRoutingInfo(schemas.RoutingInfo{
-				Provider: "cortecs",
-				Model:    "unpriced-model",
-			})
+			bifrostErr.PopulateExtraFields(schemas.ChatCompletionRequest, "cortecs", "unpriced-model", "")
+			if !tc.legacy {
+				bifrostErr.PopulateRoutingInfo(schemas.RoutingInfo{Provider: "cortecs", Model: "unpriced-model"})
+			}
 			bifrostErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
 				PromptTokens: 100,
 				TotalTokens:  100,
@@ -1725,24 +1726,49 @@ func TestPopulateLLMResponseAttributes_PricesEstimatedCancelledUsage(t *testing.
 	tracer := NewTracer(NewTraceStore(time.Hour, nil), modelcatalog.NewTestCatalogWithDatasheet(ds), bifrost.NewNoOpLogger())
 	defer tracer.Stop()
 
+	for _, tc := range []struct {
+		name, requested, resolved string
+		route                     schemas.RoutingInfo
+	}{
+		{"routing info wins", "alias", "deployment", schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"}},
+		{"legacy resolved", "alias", "gpt-4o", schemas.RoutingInfo{}},
+		{"legacy requested", "gpt-4o", "", schemas.RoutingInfo{Provider: schemas.OpenAI}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := newHandleTestCtx(tracer)
+			_, handle := tracer.StartSpanID(ctx, "llm", schemas.SpanKindLLMCall)
+			span := tracer.SpanFromHandle(handle)
+			require.NotNil(t, span)
+			span.LLM = &schemas.LLMSpanData{RequestType: schemas.ChatCompletionStreamRequest}
+			cancelled := &schemas.BifrostError{Error: &schemas.ErrorField{Type: schemas.Ptr(schemas.RequestCancelled)}}
+			cancelled.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, tc.requested, tc.resolved)
+			cancelled.ExtraFields.RoutingInfo = tc.route
+			cancelled.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
+				PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160,
+				Estimation: &schemas.TokenUsageEstimation{Prompt: true, Completion: true, Tokenizer: "o200k_base"},
+			}
+			tracer.PopulateLLMResponseAttributes(schemas.NewBifrostContext(ctx, time.Now()), handle, nil, cancelled)
+			got, ok := span.GetAttribute(schemas.AttrUsageCost)
+			require.True(t, ok, "no cost recorded for the estimated usage")
+			require.InDelta(t, 120*2.5e-6+40*1e-5, got, 1e-12)
+			require.Equal(t, tc.route, cancelled.ExtraFields.RoutingInfo)
+		})
+	}
+}
+
+func BenchmarkPopulateBilledUsage(b *testing.B) {
+	tracer := NewTracer(NewTraceStore(time.Hour, nil), modelcatalog.NewTestCatalog(nil), nil)
+	defer tracer.Stop()
 	_, ctx := newHandleTestCtx(tracer)
 	_, handle := tracer.StartSpanID(ctx, "llm", schemas.SpanKindLLMCall)
-	span := tracer.SpanFromHandle(handle)
-	require.NotNil(t, span)
-	span.LLM = &schemas.LLMSpanData{RequestType: schemas.ChatCompletionStreamRequest}
-
-	cancelled := &schemas.BifrostError{Error: &schemas.ErrorField{Type: schemas.Ptr(schemas.RequestCancelled)}}
-	cancelled.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
-	cancelled.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"})
-	cancelled.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
-		PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160,
-		Estimation: &schemas.TokenUsageEstimation{Prompt: true, Completion: true, Tokenizer: "o200k_base"},
+	tracer.SpanFromHandle(handle).LLM = &schemas.LLMSpanData{RequestType: schemas.ChatCompletionStreamRequest}
+	bctx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	failure := &schemas.BifrostError{Error: &schemas.ErrorField{Type: schemas.Ptr(schemas.RequestCancelled)}}
+	failure.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+	failure.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"})
+	failure.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{Cost: &schemas.BifrostCost{TotalCost: 0.01}}
+	b.ReportAllocs()
+	for b.Loop() {
+		tracer.PopulateLLMResponseAttributes(bctx, handle, nil, failure)
 	}
-
-	tracer.PopulateLLMResponseAttributes(schemas.NewBifrostContext(ctx, time.Now()), handle, nil, cancelled)
-
-	got, ok := span.GetAttribute(schemas.AttrUsageCost)
-	require.True(t, ok, "no cost recorded for the estimated usage")
-	// gpt-4o testdata: 2.5e-6 input, 1e-5 output.
-	require.InDelta(t, float64(120)*2.5e-6+float64(40)*1e-5, got, 1e-12)
 }

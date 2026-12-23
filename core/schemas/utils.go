@@ -112,14 +112,9 @@ func IsKnownProvider(provider string) bool {
 // Only splits on "/" when the prefix is a known Bifrost provider, so model
 // namespaces like "meta-llama/Llama-3.1-8B" are preserved as-is.
 func ParseModelString(model string, defaultProvider ModelProvider) (ModelProvider, string) {
-	// Check if model contains a provider prefix (only split on first "/" to preserve model names with "/")
-	if strings.Contains(model, "/") {
-		parts := strings.SplitN(model, "/", 2)
-		if len(parts) == 2 && IsKnownProvider(parts[0]) {
-			return ModelProvider(parts[0]), parts[1]
-		}
+	if provider, bare, ok := strings.Cut(model, "/"); ok && IsKnownProvider(provider) {
+		return ModelProvider(provider), bare
 	}
-	// No known provider prefix found, return default provider and the original model
 	return defaultProvider, model
 }
 
@@ -2994,35 +2989,17 @@ var (
 //	"text-embedding-3-large-beta"     -> ("text-embedding-3-large", "beta")
 //	"claude-sonnet-4.5"               -> ("claude-sonnet-4.5", "")
 func SplitModelAndVersion(id string) (base, version string) {
-	if id == "" {
-		return "", ""
+	// A date occupies exactly the last ten bytes and must be a complete
+	// suffix. Avoid splitting and rejoining every ID during model listings.
+	if start := len(id) - len("2006-01-02"); start >= 0 && (start == 0 || id[start-1] == '-') && openAIDateRe.MatchString(id[start:]) {
+		return id[:max(0, start-1)], id[start:]
 	}
-
-	parts := strings.Split(id, "-")
-	n := len(parts)
-	if n == 0 {
-		return "", ""
-	}
-
-	// 1. Try OpenAI-style date: last 3 parts, e.g. "2024-09-12".
-	if n >= 3 {
-		last3 := strings.Join(parts[n-3:], "-")
-		if openAIDateRe.MatchString(last3) {
-			base := strings.Join(parts[:n-3], "-")
-			return base, last3
-		}
-	}
-
-	// 2. Try Anthropic-style date (20250514) or tagged versions (v1, beta, etc.) in last part.
-	if n >= 2 {
-		last := parts[n-1]
+	if i := strings.LastIndexByte(id, '-'); i >= 0 {
+		last := id[i+1:]
 		if anthropicDateRe.MatchString(last) || taggedVersionRe.MatchString(last) {
-			base := strings.Join(parts[:n-1], "-")
-			return base, last
+			return id[:i], last
 		}
 	}
-
-	// 3. No recognized version suffix.
 	return id, ""
 }
 

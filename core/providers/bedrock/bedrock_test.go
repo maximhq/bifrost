@@ -10048,6 +10048,39 @@ func TestBedrockNativeStructuredOutput_ClaudePrefill(t *testing.T) {
 	}
 }
 
+func TestGPTConverseReasoningWithStructuredOutputAndToolChoiceNone(t *testing.T) {
+	const model = "global.openai.gpt-6.2-sol"
+	params := &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+			Name: "get_weather", Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+		}}},
+		Reasoning:  &schemas.ChatReasoning{Effort: schemas.Ptr("medium")},
+		ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("none")},
+	}
+	req := nativeSOChatRequest(model, greetingSchema, params)
+	for _, api := range []string{"chat", "responses"} {
+		t.Run(api, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var out *bedrock.BedrockConverseRequest
+			var err error
+			if api == "chat" {
+				out, err = bedrock.ToBedrockChatCompletionRequest(ctx, req)
+			} else {
+				out, err = bedrock.ToBedrockResponsesRequest(ctx, req.ToResponsesRequest())
+			}
+			require.NoError(t, err)
+			assertSyntheticStructuredOutput(t, out)
+			require.NotNil(t, out.ToolConfig.ToolChoice)
+			require.NotNil(t, out.ToolConfig.ToolChoice.Tool)
+			require.Equal(t, "bf_so_greeting", out.ToolConfig.ToolChoice.Tool.Name)
+			if out.AdditionalModelRequestFields != nil {
+				_, found := out.AdditionalModelRequestFields.Get("tool_choice")
+				require.False(t, found)
+			}
+		})
+	}
+}
+
 // TestBedrockNativeStructuredOutput_ToolChoiceNone: Converse has no "none" choice, so with tools the
 // native path lets the model call one; "none" keeps bf_so_* pinned, as before native output.
 func TestBedrockNativeStructuredOutput_ToolChoiceNone(t *testing.T) {

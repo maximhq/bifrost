@@ -320,9 +320,10 @@ func forwardAzureDeploymentChatFields(ctx *fasthttp.RequestCtx, bifrostCtx *sche
 // openAIRawPassthrough reports whether the raw upstream bytes are already the
 // caller's OpenAI wire format. A converted request (chat served through Responses,
 // text through chat, Responses through chat) carries the other API's raw bytes, so
-// the Bifrost response is serialized instead.
+// the Bifrost response is serialized instead. Restored custom tools also
+// change the event shape and may suppress wrapper-only frames.
 func openAIRawPassthrough(extra *schemas.BifrostResponseExtraFields) bool {
-	return extra.Provider == schemas.OpenAI && extra.RawResponse != nil && extra.ConvertedRequestType == ""
+	return extra.Provider == schemas.OpenAI && extra.RawResponse != nil && extra.ConvertedRequestType == "" && !extra.CustomToolsRestored
 }
 
 // openAIResponsesWireConverter maps a Bifrost responses payload to the OpenAI wire JSON shape.

@@ -2030,3 +2030,109 @@ func TestGPTConverseToolControls(t *testing.T) {
 		})
 	}
 }
+
+func TestGPTOSSConverseAllowedTools(t *testing.T) {
+	for _, model := range []string{"openai.gpt-oss-120b-1:0", "openai.gpt-oss-20b-1:0", "deployment"} {
+		t.Run(model, func(t *testing.T) {
+			ctx := surfaceTestCtx()
+			if model == "deployment" {
+				ctx = withAlias(model, "openai.gpt-oss-120b-1:0", "")
+			}
+			params := &schemas.ChatParameters{Tools: parallelChatTools("red", "blue"), ParallelToolCalls: schemas.Ptr(false)}
+			for _, tool := range params.Tools {
+				tool.Function.Parameters = &schemas.ToolFunctionParameters{Type: "object"}
+			}
+			if err := json.Unmarshal([]byte(`{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"blue"}}]}}`), &params.ToolChoice); err != nil {
+				t.Fatal(err)
+			}
+			req := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: model, Params: params,
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Call blue")}}}}
+			chat, err := ToBedrockChatCompletionRequest(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responses, err := ToBedrockResponsesRequest(ctx, req.ToResponsesRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for api, out := range map[string]*BedrockConverseRequest{"chat": chat, "responses": responses} {
+				if out.ToolConfig == nil || len(out.ToolConfig.Tools) != 2 || out.ToolConfig.ToolChoice != nil {
+					t.Errorf("%s: expected both original tools and no pin, got %+v", api, out.ToolConfig)
+				}
+				if _, ok := out.AdditionalModelRequestFields.Get("tool_choice"); ok {
+					t.Errorf("%s: gpt-oss rejects allowed_tools", api)
+				}
+				if v, ok := out.AdditionalModelRequestFields.Get("parallel_tool_calls"); !ok || v != false {
+					t.Errorf("%s: missing parallel_tool_calls=false", api)
+				}
+			}
+		})
+	}
+}
+
+func TestGPTConverseFilteredAllowedTools(t *testing.T) {
+	for _, mode := range []string{"auto", "required"} {
+		for _, keepBlue := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/keepBlue=%t", mode, keepBlue), func(t *testing.T) {
+				ctx := surfaceTestCtx()
+				var params schemas.ResponsesParameters
+				if err := json.Unmarshal([]byte(`{
+					"tools":[{"type":"function","name":"team.blue","parameters":{"type":"object"}},{"type":"web_search"}],
+					"tool_choice":{"type":"allowed_tools","tools":[{"type":"web_search"},{"type":"function","name":"team.blue"}]}
+				}`), &params); err != nil {
+					t.Fatal(err)
+				}
+				choice := params.ToolChoice.ResponsesToolChoiceStruct
+				choice.Mode = &mode
+				if !keepBlue {
+					choice.Tools = choice.Tools[:1]
+				}
+				out, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+					Provider: schemas.Bedrock, Model: "global.openai.gpt-6.2-sol",
+					Input: []schemas.ResponsesMessage{glmUserMessage("Use blue")}, Params: &params,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out.ToolConfig == nil || len(out.ToolConfig.Tools) != 1 || out.ToolConfig.Tools[0].ToolSpec == nil {
+					t.Fatalf("expected one surviving tool, got %+v", out.ToolConfig)
+				}
+				fields, err := providerUtils.MarshalSorted(out.AdditionalModelRequestFields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := providerUtils.GetJSONField(fields, "tool_choice")
+				if !keepBlue {
+					if got.String() != "none" {
+						t.Fatalf("filtered allowlist must not authorize blue: %s", fields)
+					}
+				} else if got.Get("mode").String() != mode || got.Get("tools.#").Int() != 1 ||
+					got.Get("tools.0.name").String() != out.ToolConfig.Tools[0].ToolSpec.Name {
+					t.Fatalf("wrong filtered allowlist: %s", fields)
+				}
+				if choice.Tools[0].Type != "web_search" || (keepBlue && *choice.Tools[1].Name != "team.blue") {
+					t.Fatal("mutated caller's allowlist")
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkGPTConverseAllowedTools(b *testing.B) {
+	ctx := surfaceTestCtx()
+	var choice schemas.ResponsesToolChoice
+	if err := json.Unmarshal([]byte(`{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"blue"}]}`), &choice); err != nil {
+		b.Fatal(err)
+	}
+	for _, model := range []string{"openai.gpt-oss-120b-1:0", "global.openai.gpt-6.2-sol"} {
+		b.Run(model, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &BedrockConverseRequest{ModelID: model, ToolConfig: &BedrockToolConfig{
+					Tools: []BedrockTool{{ToolSpec: &BedrockToolSpec{Name: "blue"}}},
+				}}
+				applyGPTToolControls(ctx, req, false, &choice, false)
+			}
+		})
+	}
+}

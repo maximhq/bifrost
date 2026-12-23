@@ -23,7 +23,10 @@ func modelSupportsThinking(model *schemas.Model) bool {
 		return *model.Reasoning.Supported
 	}
 	provider, bare := schemas.ParseModelString(strings.TrimPrefix(model.ID, "models/"), schemas.Gemini)
-	return schemas.ResolveModelCaps(provider, bare).SupportsReasoning(defaultSupportsReasoning(bare))
+	if supported, ok := schemas.ListedModelReasoning(provider, bare); ok {
+		return supported
+	}
+	return defaultSupportsReasoning(bare)
 }
 
 func (response *GeminiListModelsResponse) ToBifrostListModelsResponse(providerKey schemas.ModelProvider, allowedModels schemas.WhiteList, blacklistedModels schemas.BlackList, aliases schemas.KeyAliases, unfiltered bool) *schemas.BifrostListModelsResponse {
