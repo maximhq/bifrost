@@ -605,7 +605,8 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 // model configs go with their key. Every read of keys goes through o's keyReads, interning the
 // keys' grant sets, at most DefaultReadBatch keys at a time, since each key read binds the keys' IDs
 // again in its grant preloads; and every read of budgets and rate limits reads o's limit owners with
-// the registry's own. Limits (KindLimit) are read with their windows and link to no other kind.
+// the registry's own. Limits (KindLimit) are read with their windows, found by a
+// window's ID through registry.LimitByWindow, and link to no other kind.
 func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	var err error
 	if c.Customers, err = s.Register(KindCustomer, []Kind{KindBudget, KindRateLimit}, Loader[registry.Customer]{
@@ -693,7 +694,9 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ID:   registry.LimitID,
 		Page: registry.LimitsPage,
 		ByID: registry.LimitsByID,
-	}); err != nil {
+	},
+		MultiIndex(registry.LimitByWindow, registry.LimitWindowIDs),
+	); err != nil {
 		return err
 	}
 	if c.VirtualMCPs, err = s.Register(KindVirtualMCP, nil, Loader[registry.VirtualMCP]{

@@ -3,6 +3,8 @@ package schemas
 import (
 	"context"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // fakeForeignContextKey is a context key that belongs to no package here, standing in for
@@ -160,5 +162,17 @@ func TestDerivedContextWithoutAncestorGrantHasNone(t *testing.T) {
 	foreign := NewBifrostContext(context.WithValue(context.Background(), fakeForeignContextKey{}, "v"), NoDeadline)
 	if foreign.Grant() != nil {
 		t.Fatal("a foreign parent offers no grant")
+	}
+}
+
+// CountsForOwner is true for a limit, or a key's type and ID, that names no consumer.
+func TestALimitWithNoConsumerCountsForItsOwner(t *testing.T) {
+	for _, tc := range []struct {
+		consumerType, consumerID string
+		want                     bool
+	}{{"", "", true}, {"consumer", "a", false}, {"consumer", "", false}, {"", "a", false}} {
+		limit := Limit{ID: "l", OwnerKind: "owner", OwnerID: "o", ConsumerType: tc.consumerType, ConsumerID: tc.consumerID}
+		require.Equal(t, tc.want, limit.CountsForOwner(), "%+v", tc)
+		require.Equal(t, tc.want, CountsForOwner(tc.consumerType, tc.consumerID), "%+v", tc)
 	}
 }

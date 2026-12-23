@@ -1,0 +1,334 @@
+package governance
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
+)
+
+// CounterKey names one usage counter: a limit's window and the consumer whose usage it counts, with an
+// empty type and ID for the limit's owner. Every part comes from configuration, so every node files the
+// same usage under the same key and none makes an ID.
+type CounterKey struct {
+	WindowID     string
+	ConsumerType string
+	ConsumerID   string
+}
+
+// CounterUsage is an amount of usage in the three units a window can cap.
+type CounterUsage struct {
+	Cost     float64
+	Tokens   int64
+	Requests int64
+}
+
+// CounterState is one counter's usage in one period of its window. The store holds it behind a pointer
+// and never changes a stored state: every change stores a new one with a compare-and-swap, so a reader
+// sees the usage and the period it belongs to together.
+type CounterState struct {
+	// TotalUsage is what this node knows was used in the period. Other nodes' usage is added at the check.
+	TotalUsage CounterUsage
+	Start      int64 // when the period began, in Unix nanoseconds
+	ResetAt    int64 // when the usage was last cleared, by its period's end or a Reset Usage, in Unix nanoseconds; 0 when it never was
+	// PeriodsFrom is when the rolling periods are counted from, in Unix nanoseconds: 0 for the window's creation,
+	// set for a consumer that brought its own schedule. Nothing here changes it.
+	PeriodsFrom int64
+}
+
+// anchor is the instant the rolling periods st counts of w are counted from. A changed reset period keeps it.
+func (st *CounterState) anchor(w *registry.LimitWindow) time.Time {
+	if st.PeriodsFrom != 0 {
+		return timeOfNanos(st.PeriodsFrom, time.UTC)
+	}
+	return w.CreatedAt
+}
+
+// begin starts a new period at start with no usage.
+func (st *CounterState) begin(start int64) {
+	st.TotalUsage, st.Start, st.ResetAt = CounterUsage{}, start, max(st.ResetAt, start)
+}
+
+// chargeCutoff is when a request must have started, at the earliest, to count here: the period's start
+// when the period before it was cleared, and 0, which takes every request, when none was. A Reset Usage
+// inside the period does not move it, so a request in flight during the reset still counts; nor does
+// moving the period onto the calendar, which clears nothing.
+func (st *CounterState) chargeCutoff() int64 { return min(st.ResetAt, st.Start) }
+
+// RemoteUsage returns the usage other nodes counted under key. Nil means this store counts every use
+// itself.
+type RemoteUsage func(key CounterKey) CounterUsage
+
+// ConsumerStart returns when a consumer was given what it counts on, and false when the consumer no
+// longer exists.
+type ConsumerStart func(consumerType, consumerID string) (time.Time, bool)
+
+// SetConsumerStart sets how the store learns that a consumer exists and since when. A build that
+// gives one limit to several consumers sets it before any request is governed; until then a limit counts
+// for its owner only.
+func (gs *LocalGovernanceStore) SetConsumerStart(fn ConsumerStart) {
+	gs.consumerStart.Store(&fn)
+}
+
+// consumerBegan is when key's consumer began to count on w: the window's creation, or the time the consumer
+// was given the limit when that is later. It does not move the periods, which are the window's for everyone.
+// ok is false for a consumer that is gone or that no build answers for: it is neither checked nor charged, so
+// usage settled after a consumer was deleted leaves no counter behind.
+func (gs *LocalGovernanceStore) consumerBegan(w *registry.LimitWindow, key CounterKey) (began time.Time, ok bool) {
+	if schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
+		return w.CreatedAt, true
+	}
+	fn := gs.consumerStart.Load()
+	if fn == nil || *fn == nil {
+		return time.Time{}, false
+	}
+	since, ok := (*fn)(key.ConsumerType, key.ConsumerID)
+	if since.Before(w.CreatedAt) {
+		since = w.CreatedAt
+	}
+	return since, ok
+}
+
+// periodStart is when the period of w holding now began, for a counter whose rolling periods are counted
+// from anchor: a calendar boundary when the limit is calendar aligned and the period has one, otherwise
+// a whole number of periods after anchor. It reads only its arguments, so every node computes the same
+// instant. A window that never resets has one period, which began at anchor.
+func periodStart(limit *registry.Limit, w *registry.LimitWindow, anchor, now time.Time) time.Time {
+	if limit.CalendarAligned && configstoreTables.IsCalendarAlignableDuration(w.ResetPeriod) {
+		return configstoreTables.GetCalendarPeriodStart(w.ResetPeriod, now, w.ResetConfig.QuarterStart())
+	}
+	return configstoreTables.RollingWindowStart(anchor, w.ParsedResetPeriod, now)
+}
+
+// periodOver reports whether the period st counts has ended at now, and when the current one began. The
+// check, the charge and the reset sweep all ask it, so they never disagree about a period.
+func periodOver(limit *registry.Limit, w *registry.LimitWindow, st *CounterState, now time.Time) (start int64, over bool) {
+	if w.ParsedResetPeriod <= 0 {
+		return 0, false
+	}
+	anchor := st.anchor(w)
+	began, target := timeOfNanos(st.Start, time.UTC), periodStart(limit, w, anchor, now)
+	if limit.CalendarAligned && configstoreTables.IsCalendarAlignableDuration(w.ResetPeriod) {
+		return unixNanos(target), target.After(began)
+	}
+	return unixNanos(target), configstoreTables.RollingResetDue(anchor, began, target, w.ParsedResetPeriod)
+}
+
+// counterAt is the counter of w that st, the state stored for it, stands for: st itself, or for a
+// counter no charge has written yet (st nil) zero usage in the period now falls in. began is when the counter's
+// consumer began to count on w. A stored count
+// cleared before the window's last Reset Usage reads as zero: that reset is one write to the window,
+// however many consumers count on it. So is a switch to calendar periods: the rolling period open at the switch
+// keeps its usage and its last clear and counts from the calendar boundary, and one that had ended reads as the
+// next one without usage. A counter not written yet has the same start and last clear there, so nodes agree on
+// both whether or not they counted. It does not say whether the period has ended; periodOver does.
+func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, st *CounterState, now time.Time) CounterState {
+	var cur CounterState
+	if st != nil {
+		cur = *st
+		anchor, start := cur.anchor(w), timeOfNanos(cur.Start, time.UTC)
+		if opened, boundary, ok := w.CarriedPeriod(anchor); ok && start.Before(boundary) {
+			if d := configstoreTables.ResetLength(*w.AlignedFromPeriod); d > 0 && configstoreTables.RollingResetDue(anchor, start, opened, d) {
+				cur.begin(unixNanos(opened))
+			}
+			cur.Start = max(cur.Start, unixNanos(boundary))
+		}
+	} else {
+		anchor := cur.anchor(w)
+		start := periodStart(limit, w, anchor, now)
+		cleared := start
+		if opened, boundary, ok := w.CarriedPeriod(anchor); ok && start.Equal(boundary) {
+			cleared = opened
+			if opened.After(start) {
+				start = opened
+			}
+		}
+		cur.Start = unixNanos(start)
+		// Nothing was cleared in the period the consumer began in, so no request is too old for it.
+		if cleared.After(began) {
+			cur.ResetAt = unixNanos(cleared)
+		}
+	}
+	if w.UsageResetAt != nil {
+		if reset := unixNanos(*w.UsageResetAt); reset > cur.ResetAt {
+			cur.TotalUsage, cur.ResetAt = CounterUsage{}, reset
+		}
+	}
+	return cur
+}
+
+// CheckLimits reports whether any window of the given limits has reached one of its caps. Each limit is
+// read once, in the order given, on its consumer's counter with what remote returns for it added, and
+// refused in its owner's name. The first limit over a token or request cap is reported at once, naming
+// every such cap it has reached. A spent cost cap is reported, the first found, only when no limit is over
+// a token or request cap. A window whose period has ended is skipped until the reset sweep or a charge
+// starts the next one, and a live session's continuation is not held to request caps.
+func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schemas.Limit, remote RemoteUsage) (Decision, error) {
+	if len(limits) == 0 {
+		return DecisionAllow, nil
+	}
+	continuation := isLiveSessionContinuation(ctx)
+	now := time.Now()
+	var costSpent error // the first spent cost cap
+	for _, held := range limits {
+		limit, ok := gs.live.Collections.Limits.Get(held.ID)
+		if !ok {
+			continue
+		}
+		var tokens, requests bool
+		var violations []string
+		for i := range limit.Windows {
+			w := &limit.Windows[i]
+			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
+			began, ok := gs.consumerBegan(w, key)
+			if !ok {
+				continue
+			}
+			st, _ := gs.limitCounters.Get(key)
+			used := counterAt(limit, w, began, st, now)
+			if _, over := periodOver(limit, w, &used, now); over {
+				continue
+			}
+			if remote != nil {
+				other := remote(key)
+				used.TotalUsage.Cost += other.Cost
+				used.TotalUsage.Tokens += other.Tokens
+				used.TotalUsage.Requests += other.Requests
+			}
+			if costSpent == nil && w.MaxCost != nil && used.TotalUsage.Cost >= *w.MaxCost {
+				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, *w.MaxCost)
+			}
+			if w.MaxTokens != nil && used.TotalUsage.Tokens >= *w.MaxTokens {
+				tokens = true
+				violations = append(violations, fmt.Sprintf("token limit exceeded (%d/%d, %s)", used.TotalUsage.Tokens, *w.MaxTokens, rateLimitResetCadence(&w.ResetPeriod)))
+			}
+			if !continuation && w.MaxRequests != nil && used.TotalUsage.Requests >= *w.MaxRequests {
+				requests = true
+				violations = append(violations, fmt.Sprintf("request limit exceeded (%d/%d, %s)", used.TotalUsage.Requests, *w.MaxRequests, rateLimitResetCadence(&w.ResetPeriod)))
+			}
+		}
+		if len(violations) == 0 {
+			continue
+		}
+		decision := DecisionRateLimited
+		switch {
+		case !requests:
+			decision = DecisionTokenLimited
+		case !tokens:
+			decision = DecisionRequestLimited
+		}
+		return decision, fmt.Errorf("rate limit violated for %s: %s", limitLabel(held), violations)
+	}
+	if costSpent != nil {
+		return DecisionBudgetExceeded, costSpent
+	}
+	return DecisionAllow, nil
+}
+
+// ChargeLimits adds usage to the counter each limit names, in every window it has, so a request is
+// billed to exactly what it was checked against. Each window counts all three units whether or not it
+// caps them, in one swap, so no reader sees a request's tokens without its cost. A limit that leaves
+// cached reads out counts the tokens net of the cached reads ctx carries. A window whose period has
+// ended starts its next one first, and one that cleared a period the request ctx names started in is
+// not charged.
+func (gs *LocalGovernanceStore) ChargeLimits(ctx context.Context, limits []schemas.Limit, usage CounterUsage) {
+	settlement := usageSettlementOf(ctx)
+	startedAt := settlement.startedAt().Truncate(gs.logTimestampPrecision)
+	now := time.Now()
+	for _, held := range limits {
+		limit, ok := gs.live.Collections.Limits.Get(held.ID)
+		if !ok {
+			continue
+		}
+		charge := usage
+		if limit.ExcludeCachedReadTokens {
+			charge.Tokens = netOfCachedReads(usage.Tokens, settlement.cachedReadTokens)
+		}
+		for i := range limit.Windows {
+			w := &limit.Windows[i]
+			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
+			began, ok := gs.consumerBegan(w, key)
+			if !ok {
+				continue
+			}
+			gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {
+				next := counterAt(limit, w, began, st, now)
+				start, over := periodOver(limit, w, &next, now)
+				if over {
+					next.begin(start)
+				}
+				if !countsAfterUsageReset(startedAt, next.chargeCutoff()) {
+					return next, over
+				}
+				next.TotalUsage.Cost += charge.Cost
+				next.TotalUsage.Tokens += charge.Tokens
+				next.TotalUsage.Requests += charge.Requests
+				return next, over || charge != CounterUsage{}
+			})
+		}
+	}
+}
+
+// ResetExpiredCounters starts the next period of every stored counter whose period has ended, with no
+// usage, and returns the counters it reset. A counter whose window or consumer is gone is left as
+// it is: nothing reads it.
+func (gs *LocalGovernanceStore) ResetExpiredCounters() []CounterKey {
+	now := time.Now()
+	var reset []CounterKey
+	gs.limitCounters.Range(func(key CounterKey, _ *CounterState) bool {
+		limit, w, ok := gs.limitOfWindow(key.WindowID)
+		if !ok {
+			return true
+		}
+		began, ok := gs.consumerBegan(w, key)
+		if !ok {
+			return true
+		}
+		if gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {
+			next := counterAt(limit, w, began, st, now)
+			start, over := periodOver(limit, w, &next, now)
+			if over {
+				next.begin(start)
+			}
+			return next, over
+		}) {
+			reset = append(reset, key)
+		}
+		return true
+	})
+	return reset
+}
+
+// limitOfWindow returns the limit holding the window id, and that window.
+func (gs *LocalGovernanceStore) limitOfWindow(id string) (*registry.Limit, *registry.LimitWindow, bool) {
+	limit, ok := gs.live.Collections.Limits.GetBy(registry.LimitByWindow, id)
+	if !ok {
+		return nil, nil, false
+	}
+	for i := range limit.Windows {
+		if limit.Windows[i].ID == id {
+			return limit, &limit.Windows[i], true
+		}
+	}
+	return nil, nil, false
+}
+
+// changeCounter stores what fn returns for the state held under key, nil when none is, retrying against
+// whatever another writer stored first, and reports whether it stored. fn may run more than once and
+// returns false to store nothing.
+func (gs *LocalGovernanceStore) changeCounter(key CounterKey, fn func(st *CounterState) (CounterState, bool)) bool {
+	for {
+		st, _ := gs.limitCounters.Get(key)
+		next, ok := fn(st)
+		if !ok {
+			return false
+		}
+		if livestore.CompareAndSwap(gs.limitCounters, key, st, &next) {
+			return true
+		}
+	}
+}

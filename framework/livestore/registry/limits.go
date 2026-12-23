@@ -413,6 +413,18 @@ type LimitWindow struct {
 // LimitID is a limit record's primary key.
 func LimitID(l *Limit) string { return l.ID }
 
+// LimitByWindow names the index that finds a limit by the ID of one of its windows.
+const LimitByWindow = "window"
+
+// LimitWindowIDs is the IDs of a limit's windows, the keys LimitByWindow finds it under.
+func LimitWindowIDs(l *Limit) []string {
+	ids := make([]string, len(l.Windows))
+	for i := range l.Windows {
+		ids[i] = l.Windows[i].ID
+	}
+	return ids
+}
+
 // LimitsPage reads up to limit limits with IDs after the cursor, in ID order, with their windows,
 // and returns the next cursor, "" after the last page. A limit this version cannot read fails the
 // read, as readLimits says.
