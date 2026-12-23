@@ -119,6 +119,7 @@
             "group": "Migration Guides",
             "icon": "arrow-up-right-dots",
             "pages": [
+              "migration-guides/v3.0.0",
               "migration-guides/v2.0.0",
               "migration-guides/v1.5.0"
             ]
@@ -146,6 +147,7 @@
                 "icon": "bars-progress",
                 "pages": [
                   "providers/supported-providers/overview",
+                  "providers/supported-providers/alchemy",
                   "providers/supported-providers/anthropic",
                   "providers/supported-providers/azure",
                   "providers/supported-providers/azure-model-router",
@@ -156,6 +158,7 @@
                   "providers/supported-providers/cerebras",
                   "providers/supported-providers/cloudflare",
                   "providers/supported-providers/cohere",
+                  "providers/supported-providers/coreweave-forge",
                   "providers/supported-providers/databricks",
                   "providers/supported-providers/deepseek",
                   "providers/supported-providers/elevenlabs",
@@ -189,7 +192,6 @@
                   "providers/supported-providers/xai"
                 ]
               },
-              "providers/routing-rules",
               "providers/provider-routing",
               "providers/session-affinity",
               "providers/aliasing-models",
@@ -297,7 +299,7 @@
               "features/drop-in-replacement",
               "features/retries-and-fallbacks",
               "features/routers",
-              "features/complexity-router",
+              "features/router-conditions",
               "features/warp",
               "features/bifrost-mcp-server",
               "features/compat-plugin",
@@ -422,6 +424,9 @@
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
                       "integrations/guardrails/dash-security",
+                      "integrations/guardrails/nvidia-content-safety",
+                      "integrations/guardrails/mistral-shieldstral",
+                      "integrations/guardrails/wingback",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -716,6 +721,9 @@
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
               "integrations/guardrails/dash-security",
+              "integrations/guardrails/nvidia-content-safety",
+              "integrations/guardrails/mistral-shieldstral",
+              "integrations/guardrails/wingback",
               "integrations/guardrails/a10"
             ]
           },
@@ -2118,6 +2126,7 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.2",
               "changelogs/v2.9.1",
               "changelogs/v2.9.0",
               "changelogs/v2.8.0",
@@ -2370,6 +2379,7 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
+              "changelogs/ent-v2.9.2",
               "changelogs/ent-v2.9.1",
               "changelogs/ent-v2.9.0",
               "changelogs/ent-v2.8.0",
@@ -2497,6 +2507,7 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
+              "changelogs/edge-v1.1.1",
               "changelogs/edge-v1.1.0",
               {
                 "group": "November 2026",
@@ -2574,6 +2585,7 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.54",
               "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",
               "changelogs/helm-v2.1.51",
@@ -2728,11 +2740,15 @@
     },
     {
       "source": "/features/routing-rules",
-      "destination": "/providers/routing-rules"
+      "destination": "/features/routers"
     },
     {
       "source": "/features/governance/routing-rules",
-      "destination": "/providers/routing-rules"
+      "destination": "/features/routers"
+    },
+    {
+      "source": "/providers/routing-rules",
+      "destination": "/features/routers"
     },
     {
       "source": "/migrations/litellm",
@@ -2788,7 +2804,11 @@
     },
     {
       "source": "/features/governance/complexity-router",
-      "destination": "/features/complexity-router"
+      "destination": "/features/routers"
+    },
+    {
+      "source": "/features/complexity-router",
+      "destination": "/features/routers"
     },
     {
       "source": "/integrations/guardrails/lakera",

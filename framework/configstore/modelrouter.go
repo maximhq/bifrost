@@ -44,17 +44,25 @@ const (
 // is nil (see defaultModelRouterRouting). A config.json entry that omits
 // either leaves the stored one as it is.
 type ModelRouter struct {
-	ID                       string                  `json:"id"`
-	Name                     string                  `json:"name"`
-	Description              string                  `json:"description,omitempty"`
-	Mode                     string                  `json:"mode,omitempty"`                        // "classifier" (the default) or "conditional"
-	Meta                     *tables.ModelRouterMeta `json:"-"`                                     // set by the upgrade from routing rules; see tables.ModelRouterMeta
-	MigratedFromRoutingRules bool                    `json:"migrated_from_routing_rules,omitempty"` // read-only, derived from Meta on every read
+	ID                       string                    `json:"id"`
+	Name                     string                    `json:"name"`
+	Description              string                    `json:"description,omitempty"`
+	Mode                     string                    `json:"mode,omitempty"`                        // "classifier" (the default) or "conditional"
+	Migration                *ModelRouterFileMigration `json:"migration,omitempty"`                   // consumed only when loading config.json
+	Meta                     *tables.ModelRouterMeta   `json:"-"`                                     // immutable migration metadata, see tables.ModelRouterMeta
+	MigratedFromRoutingRules bool                      `json:"migrated_from_routing_rules,omitempty"` // read-only, derived from Meta on every read
 	// Classifier settings, flattened into the router's JSON; a conditional router keeps the defaults.
 	ComplexityAnalyzerConfig
 	Targets    []tables.TableModelRouterTarget `json:"targets,omitempty"` // a classifier router's model per tier, or a conditional router's targets; written by SetModelRouterTargets
 	Routing    *ModelRouterRouting             `json:"routing,omitempty"` // which requests it takes; written by SetModelRouterRouting
 	ConfigHash string                          `json:"-"`                 // hash of the config.json entry's name, description, targets and routing last applied
+}
+
+// ModelRouterFileMigration carries the migration CLI's hints across a file
+// reload. Neither field is part of the router's settings or its file hash.
+type ModelRouterFileMigration struct {
+	PreviousPriority *int   `json:"previous_priority,omitempty"`
+	ChainGroup       string `json:"chain_group,omitempty"`
 }
 
 // ValidateModelRouterIdentity trims a router's id, name and description in

@@ -768,6 +768,28 @@ func TestValidateConfigSchema_ProviderKey_MissingWeight(t *testing.T) {
 	}
 }
 
+// providers allows unknown keys, so the alchemy entry only shows when an invalid alchemy
+// block is rejected: without it, any object would pass under "alchemy".
+func TestValidateConfigSchema_AlchemyProvider(t *testing.T) {
+	valid := `{
+		"providers": {
+			"alchemy": {
+				"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY", "weight": 1.0, "models": ["zai-org/GLM-5.3"]}],
+				"network_config": {"default_request_timeout_in_seconds": 300, "max_retries": 2},
+				"concurrency_and_buffer_size": {"concurrency": 10, "buffer_size": 100}
+			}
+		}
+	}`
+	if err := ValidateConfigSchema([]byte(valid), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected alchemy with the shared provider settings to pass validation, got error: %v", err)
+	}
+
+	missingWeight := `{"providers": {"alchemy": {"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY"}]}}}`
+	if err := ValidateConfigSchema([]byte(missingWeight), loadLocalSchema(t)); err == nil {
+		t.Error("expected an alchemy key missing 'weight' to fail validation")
+	}
+}
+
 // =============================================================================
 // Governance Budget Required Fields Tests
 // =============================================================================
@@ -1410,6 +1432,48 @@ func TestValidateConfigSchema_MCPClientConfig_PerUserDiscovery(t *testing.T) {
 	off := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers", "per_user_discovery": false}]}}`
 	if err := ValidateConfigSchema([]byte(off), schema); err != nil {
 		t.Errorf("expected per_user_discovery false to be accepted on any auth type, got: %v", err)
+	}
+}
+
+// last_user_credential "enabled" is accepted by the config schema only on
+// per_user_oauth, the one auth type that keeps an admin discovery credential.
+func TestValidateConfigSchema_MCPClientConfig_LastUserCredential(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, tc := range []struct {
+		name   string
+		client string
+		valid  bool
+	}{
+		{"oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "oauth"`, false},
+		{"per_user_oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_oauth"`, true},
+		{"headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers"`, false},
+		{"per_user_headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"]`, false},
+		{"token_exchange", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "token_exchange", "token_exchange": {"audience": "api://notes", "client_id": "exchange-app"}`, false},
+		{"no auth_type", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "notes", ` + tc.client + `, "last_user_credential": "enabled"}]}}`
+			err := ValidateConfigSchema([]byte(config), schema)
+			if tc.valid && err != nil {
+				t.Errorf("expected last_user_credential to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("expected last_user_credential to be rejected")
+			}
+		})
+	}
+
+	for value, valid := range map[string]bool{`"inherit"`: true, `"disabled"`: true, `"on"`: false, `true`: false} {
+		config := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers", "last_user_credential": ` + value + `}]}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("last_user_credential %s on a headers client: valid = %v, got: %v", value, valid, err)
+		}
+	}
+	for value, valid := range map[string]bool{`true`: true, `false`: true, `"enabled"`: false} {
+		config := `{"client": {"mcp_last_user_credential": ` + value + `}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("client.mcp_last_user_credential %s: valid = %v, got: %v", value, valid, err)
+		}
 	}
 }
 
@@ -3247,7 +3311,7 @@ func TestSchemaClassifierRulesApplyToClassifierRoutersOnly(t *testing.T) {
 }
 
 // The schema refuses governance.routing_rules and governance.complexity_analyzer_config, which
-// v3.0.0 removed: the loader refuses a file that declares either (refuseRemovedRoutingConfig), so
+// v3.0.0 removed: the loader refuses a file that declares either (validateRoutingConfig), so
 // the schema does not declare them. A model router's tier_boundaries is refused with the other
 // retired classifier fields (TestSchemaModelRouterRefusesRetiredClassifierFields).
 func TestSchemaRefusesRemovedRoutingKeys(t *testing.T) {
@@ -3484,12 +3548,12 @@ func workloadIssuer(fields string) string {
 	return `,"workloadIdentity":{"additionalTrustedIssuers":[{"name":"IdP","issuerUrl":"https://idp.example","audiences":["a"],` + fields + `}]}`
 }
 
-// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider inherits from
-// the enterprise mapping.ProvisioningConfig: Cross App Access (crossAppAccess), workload
+// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider shares:
+// Cross App Access (crossAppAccess), workload
 // identity (workloadIdentity), the token exchange host allowlist (tokenExchangeHosts),
-// accessProfileResolutionStrategy and the minimum session lifetime (minSessionDuration). Each
-// provider's config refuses unknown keys, so a provider missing one of them rejects a config
-// the loader accepts.
+// accessProfileResolutionStrategy, the minimum session lifetime (minSessionDuration),
+// disableClaimMerge and skipUsersWithoutRole. Each provider's config refuses unknown keys, so a provider missing one of
+// them rejects a config the loader accepts.
 func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 	compiled := compileSchema(t)
 
@@ -3512,7 +3576,9 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 				`"workloadIdentity":{"additionalTrustedIssuers":[{"name":"AWS prod","kind":"aws","issuerUrl":"https://abc.tokens.sts.global.api.aws","audiences":["https://bifrost.example"]}]},` +
 				`"tokenExchangeHosts":["auth.example.com","login.example.com:8443"],` +
 				`"accessProfileResolutionStrategy":"order",` +
-				`"minSessionDuration":"8h"`
+				`"minSessionDuration":"8h",` +
+				`"disableClaimMerge":true,` +
+				`"skipUsersWithoutRole":true`
 			if err := validateConfig(t, compiled, scimConfig(provider, extra)); err != nil {
 				t.Fatalf("expected config to validate, got: %v", err)
 			}
@@ -3552,6 +3618,10 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 		{name: "tokenExchangeHosts rejects a URL", extra: `,"tokenExchangeHosts":["https://auth.example.com"]`, wantError: true},
 		{name: "tokenExchangeHosts rejects a path", extra: `,"tokenExchangeHosts":["auth.example.com/oauth2"]`, wantError: true},
 		{name: "accessProfileResolutionStrategy rejects unknown values", extra: `,"accessProfileResolutionStrategy":"first"`, wantError: true},
+		{name: "disableClaimMerge false is valid", extra: `,"disableClaimMerge":false`},
+		{name: "disableClaimMerge rejects a string", extra: `,"disableClaimMerge":"true"`, wantError: true},
+		{name: "skipUsersWithoutRole false is valid", extra: `,"skipUsersWithoutRole":false`},
+		{name: "skipUsersWithoutRole rejects a string", extra: `,"skipUsersWithoutRole":"true"`, wantError: true},
 		{name: "minSessionDuration accepts whole days", extra: `,"minSessionDuration":"1d"`},
 		{name: "minSessionDuration accepts compound h/m/s pairs", extra: `,"minSessionDuration":"1h30m"`},
 		{name: "minSessionDuration rejects a number", extra: `,"minSessionDuration":1800`, wantError: true},

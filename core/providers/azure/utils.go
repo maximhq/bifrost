@@ -101,6 +101,7 @@ func isAzureChatStreamPreamble(response *schemas.BifrostChatResponse) bool {
 	if response.PromptProgress != nil {
 		return false
 	}
+	// A non-empty ExtraParams counts as output here: converted streams mark held text that way, so do not clear it.
 	if len(response.SearchResults) > 0 || len(response.Videos) > 0 ||
 		len(response.Citations) > 0 || len(response.ExtraParams) > 0 {
 		return false

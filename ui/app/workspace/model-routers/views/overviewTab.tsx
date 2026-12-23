@@ -91,22 +91,12 @@ const TIER_LABEL_KEYS = { SIMPLE: "tierSimple", MEDIUM: "tierMedium", COMPLEX: "
 	string
 >;
 
-// tiersWithFallbacks counts the tiers whose models carry fallbacks: the sheet
-// keeps one list per tier, written onto each of its models.
-export function tiersWithFallbacks(router: ModelRouter): number {
-	return COMPLEXITY_TIER_VALUES.filter((tier) =>
-		(router.targets ?? []).some((target) => target.tier === tier && (target.fallbacks?.length ?? 0) > 0),
-	).length;
-}
-
-// conditionalFallbackNames names a conditional router's fallbacks for the overview. They are kept
-// on each of its targets, the same list on every one unless a write outside the dashboard set them
-// apart, so each distinct list is named once, in order; within a list every entry counts, two
-// pinned to different keys of one model included.
-export function conditionalFallbackNames(router: ModelRouter): string[] {
+// Targets share a fallback list across a conditional router or within a classifier
+// tier. Show each distinct list once, keeping its order and separately pinned keys.
+export function fallbackNames(targets: ModelRouterTarget[]): string[] {
 	const listed = new Set<string>();
 	const names: string[] = [];
-	for (const target of router.targets ?? []) {
+	for (const target of targets) {
 		const fallbacks = target.fallbacks ?? [];
 		const list = JSON.stringify(fallbacks);
 		if (fallbacks.length === 0 || listed.has(list)) continue;
@@ -114,6 +104,13 @@ export function conditionalFallbackNames(router: ModelRouter): string[] {
 		names.push(...fallbacks.map(normalizeFallback).map((fallback) => [fallback.provider, fallback.model].filter(Boolean).join("/")));
 	}
 	return names;
+}
+
+export function tierFallbacks(byTier: ReturnType<typeof targetsByTier>) {
+	return COMPLEXITY_TIER_VALUES.flatMap((tier) => {
+		const names = fallbackNames(byTier[tier]);
+		return names.length ? [{ tier, names }] : [];
+	});
 }
 
 // modelLabel names a target in the overview's short lines: its model, or its
@@ -270,7 +267,6 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 	const targetNames = Array.from(
 		new Set((router.targets ?? []).map((target) => target.model || target.provider || t("facts.requestModel"))),
 	);
-	const fallbackNames = conditionalFallbackNames(router);
 	// A classifier router whose empty tiers go to the next router is set up once
 	// one tier has a model; one that keeps the request's model needs every tier.
 	const everyTierSet = modelsSet === COMPLEXITY_TIER_VALUES.length;
@@ -354,6 +350,25 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 						.join(", ");
 		return { line: t("facts.tierModel", { tier: tierName, model }), detail: t("facts.tierDetail", { tier: tierName, targets: detail }) };
 	});
+	const fallbacks = conditional
+		? fallbackNames(router.targets ?? [])
+		: tierFallbacks(byTier).map(({ tier, names }) =>
+				t("facts.tierDetail", { tier: tcpx(TIER_LABEL_KEYS[tier]), targets: names.join(", ") }),
+			);
+	const fallbackDetail = [fallbacks.join(conditional ? ", " : " · ") || t("facts.noFallbacks"), cutoffLine].filter(Boolean).join(" · ");
+	const fallbackFact = (
+		<Fact
+			label={t("facts.fallbacks")}
+			value={
+				conditional
+					? t("facts.fallbackCount", { count: fallbacks.length })
+					: t("facts.fallbackTiers", { count: fallbacks.length, total: tiersSet })
+			}
+			sub={<span title={fallbackDetail}>{fallbackDetail}</span>}
+			onClick={onEdit}
+			testId="model-router-fact-fallbacks"
+		/>
+	);
 	// Which requests the router takes: its condition itself, whole on hover, then
 	// where it takes them, its priority, and whether the walk goes on after it.
 	const routingFact = (
@@ -482,13 +497,7 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 						onClick={onEdit}
 						testId="model-router-fact-targets"
 					/>
-					<Fact
-						label={t("facts.fallbacks")}
-						value={t("facts.fallbackCount", { count: fallbackNames.length })}
-						sub={[fallbackNames.join(", ") || t("facts.noFallbacks"), cutoffLine].filter(Boolean).join(" · ")}
-						onClick={onEdit}
-						testId="model-router-fact-fallbacks"
-					/>
+					{fallbackFact}
 					{routingFact}
 				</FactStrip>
 			) : (
@@ -518,13 +527,7 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 						onClick={onEdit}
 						testId="model-router-fact-models"
 					/>
-					<Fact
-						label={t("facts.fallbacks")}
-						value={t("facts.fallbackTiers", { count: tiersWithFallbacks(router), total: tiersSet })}
-						sub={[tiersWithFallbacks(router) === 0 ? t("facts.noFallbacks") : undefined, cutoffLine].filter(Boolean).join(" · ")}
-						onClick={onEdit}
-						testId="model-router-fact-fallbacks"
-					/>
+					{fallbackFact}
 					{routingFact}
 				</FactStrip>
 			)}

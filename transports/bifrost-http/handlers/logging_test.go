@@ -20,6 +20,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -178,6 +180,50 @@ func serveLogs(t *testing.T, uri string, serve func(*fasthttp.RequestCtx), userV
 	return rc
 }
 
+// routerRankingStore uses the real ranking reader for both the API and Warp.
+// Rules carry no router ID, just as they did before migration.
+func routerRankingStore(t *testing.T) (logstore.LogStore, *gorm.DB) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := logstore.NewLogStore(ctx, &logstore.Config{
+		Enabled: true, Type: logstore.LogStoreTypeSQLite,
+		Config: &logstore.SQLiteConfig{Path: t.TempDir() + "/logs.db"},
+	}, &mockLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	return store, store.(interface {
+		ScopedDB(context.Context) *gorm.DB
+	}).ScopedDB(ctx)
+}
+
+func mixedRouterRankings(t *testing.T) logstore.LogStore {
+	t.Helper()
+	store, db := routerRankingStore(t)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	seed := func(id, name string, legacy bool, count int, cost float64, at time.Time) {
+		var rule, router any
+		if legacy {
+			rule = id
+		} else {
+			router = id
+		}
+		for i := range count {
+			require.NoError(t, db.Exec(`INSERT INTO logs (id,timestamp,created_at,object_type,provider,model,status,routing_rule_id,routing_rule_name,model_router_id,model_router_name,total_tokens,cost)
+   VALUES (?, ?, ?, 'chat_completion', 'openai', 'm', 'success', ?, ?, ?, ?, 10, ?)`,
+				fmt.Sprintf("%s-%d-%d", id, at.Unix(), i), at, at, rule, name, router, name, cost).Error)
+		}
+	}
+	before, now := start.Add(-time.Minute), start.Add(time.Minute)
+	seed("tier-medium", "Medium tier", true, 50, 0, before)
+	seed("tier-simple", "Simple tier", true, 5, 0.2, before)
+	seed("support", "Support (old name)", false, 40, 0, before)
+	seed("tier-medium", "Medium tier", true, 30, 0.1, now)
+	seed("tier-simple", "Simple tier", false, 25, 0.08, now)
+	seed("support", "Support (old name)", false, 50, 0.1, now)
+	seed("old-promo", "Old promo", true, 4, 0, now)
+	return store
+}
+
 // TestRouterFiltersReadLogsFromBeforeRouters pins how a router filter and the router ranking read
 // logs written before model routers replaced routing rules, which name a rule and no router. A
 // rule's rows go with the router that has the rule's id, else the first router made from it. A
@@ -187,18 +233,7 @@ func serveLogs(t *testing.T, uri string, serve func(*fasthttp.RequestCtx), userV
 // the router's summed totals.
 func TestRouterFiltersReadLogsFromBeforeRouters(t *testing.T) {
 	SetLogger(&mockLogger{})
-	mgr := &dashboardLogManager{rankings: map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend{
-		logstore.RankingDimensionModelRouter: {
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "support", Name: "Support (old name)", TotalRequests: 50, TotalCost: 5}, Trend: logstore.DimensionRankingTrend{HasPreviousPeriod: true, RequestsTrend: 10}},
-			// Right after the upgrade: the rule's rows (50 requests before, 30 now) outnumber the
-			// router's own (5 before, 25 now), and the router's requests are flat at 55 overall.
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "tier-medium", Name: "Medium tier", TotalRequests: 30, TotalTokens: 300, TotalCost: 3},
-				Trend: logstore.DimensionRankingTrend{HasPreviousPeriod: true, RequestsTrend: -40, TokensTrend: schemas.Ptr[float64](-40)}},
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "tier-simple", Name: "Simple tier", TotalRequests: 25, TotalTokens: 250, TotalCost: 2},
-				Trend: logstore.DimensionRankingTrend{HasPreviousPeriod: true, RequestsTrend: 400, TokensTrend: schemas.Ptr[float64](400), CostTrend: schemas.Ptr[float64](100)}},
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "old-promo", Name: "Old promo", TotalRequests: 4}},
-		},
-	}}
+	mgr := &dashboardLogManager{rankingStore: mixedRouterRankings(t)}
 	h := &LoggingHandler{logManager: mgr, config: routersMadeFromRules(t)}
 
 	for _, tc := range []struct {
@@ -227,7 +262,8 @@ func TestRouterFiltersReadLogsFromBeforeRouters(t *testing.T) {
 		require.ElementsMatch(t, tc.rules, mgr.lastLLMFilters.RoutingRuleIDs, tc.query)
 	}
 
-	rc := serveLogs(t, "/api/logs/rankings?dimension=model_router", h.getDimensionRankings)
+	const rankingURL = "/api/logs/rankings?dimension=model_router&start_time=2026-12-01T00:00:00Z&end_time=2026-12-01T01:00:00Z"
+	rc := serveLogs(t, rankingURL, h.getDimensionRankings)
 	var ranked logstore.DimensionRankingResult
 	require.NoError(t, json.Unmarshal(rc.Response.Body(), &ranked))
 	counts, names := map[string]int64{}, map[string]string{}
@@ -242,12 +278,12 @@ func TestRouterFiltersReadLogsFromBeforeRouters(t *testing.T) {
 	require.NotNil(t, merged.TokensTrend)
 	require.Zero(t, *merged.TokensTrend, "550 tokens before, 550 now")
 	require.NotNil(t, merged.CostTrend)
-	require.InDelta(t, 400.0, *merged.CostTrend, 1e-9, "the rule's cost had no trend, so it counts as zero before: 1 before, 5 now")
-	require.Equal(t, 10.0, ranked.Rankings[1].Trend.RequestsTrend, "a row nothing was added to keeps the store's trend")
+	require.InDelta(t, 400.0, *merged.CostTrend, 1e-9, "the rule was free before: 1 before, 5 now")
+	require.Equal(t, 25.0, ranked.Rankings[1].Trend.RequestsTrend, "a standalone router compares its own totals")
 	require.Equal(t, map[string]string{"tier-simple": "Simple tier", "support": "Support desk", "old-promo": "Old promo"}, names,
 		"routers under their current names; one no router takes keeps its logged name")
 
-	rc = serveLogs(t, "/api/logs/rankings?dimension=model_router&limit=1", h.getDimensionRankings)
+	rc = serveLogs(t, rankingURL+"&limit=1", h.getDimensionRankings)
 	ranked = logstore.DimensionRankingResult{}
 	require.NoError(t, json.Unmarshal(rc.Response.Body(), &ranked))
 	require.Len(t, ranked.Rankings, 1)
@@ -283,11 +319,7 @@ func TestWarpReadsModelRoutersAsTheLogsAPIDoes(t *testing.T) {
 	mgr := &dashboardLogManager{
 		searchLogs:   []logstore.Log{old},
 		modelRouters: []loggingplugin.KeyPair{{ID: "tier-medium", Name: "Medium tier"}, {ID: "old-promo", Name: "Old promo"}},
-		rankings: map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend{logstore.RankingDimensionModelRouter: {
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "support", TotalRequests: 50}},
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "tier-simple", TotalRequests: 30}},
-			{DimensionRankingEntry: logstore.DimensionRankingEntry{ID: "tier-medium", TotalRequests: 25}},
-		}},
+		rankingStore: mixedRouterRankings(t),
 	}
 	reader := NewWarpLogReader(mgr, routersMadeFromRules(t).LiveStore)
 	filters := &logstore.SearchFilters{ModelRouterIDs: []string{"tier-simple"}}
@@ -308,7 +340,9 @@ func TestWarpReadsModelRoutersAsTheLogsAPIDoes(t *testing.T) {
 	require.Equal(t, []warp.KeyPair{{ID: "tier-simple", Name: "Simple tier"}, {ID: "old-promo", Name: "Old promo (deleted)"}}, routers)
 
 	one := 1
-	ranked, err := reader.GetDimensionRankings(ctx, &logstore.SearchFilters{RankingLimit: &one}, logstore.RankingDimensionModelRouter)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	ranked, err := reader.GetDimensionRankings(ctx, &logstore.SearchFilters{RankingLimit: &one, StartTime: &start, EndTime: &end}, logstore.RankingDimensionModelRouter)
 	require.NoError(t, err)
 	require.Len(t, ranked.Rankings, 1)
 	require.Equal(t, "tier-simple", ranked.Rankings[0].ID)
@@ -1111,6 +1145,42 @@ func TestRecalculateLogCostsResolvesPeriodFilter(t *testing.T) {
 	}
 }
 
+// TestRecalculateLogCostsRejectsContentSearchWithoutAccess checks a body content_search cannot
+// be used to count matching logs by callers who may not read log content.
+func TestRecalculateLogCostsRejectsContentSearchWithoutAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		canView    bool
+		wantStatus int
+		wantJobs   int
+	}{
+		{name: "denied", canView: false, wantStatus: fasthttp.StatusForbidden, wantJobs: 0},
+		{name: "allowed", canView: true, wantStatus: fasthttp.StatusAccepted, wantJobs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			mgr := &dashboardLogManager{}
+			store := newFakeSidekiqStore()
+			h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
+			h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
+			h.SetLogContentAccessChecker(staticContentAccess{llm: tc.canView})
+
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.SetRequestURI("/api/logs/recalculate-cost")
+			req.Header.SetContentType("application/json")
+			req.SetBodyString(`{"filters":{"period":"1h","content_search":"secret"}}`)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+
+			h.recalculateLogCosts(ctx)
+
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Equal(t, tc.wantJobs, store.createdCount())
+		})
+	}
+}
+
 // TestRecalculateLogCostsResolvesCalendarPeriodInTimezone verifies a calendar
 // period in the body starts at midnight in the body's timezone.
 func TestRecalculateLogCostsResolvesCalendarPeriodInTimezone(t *testing.T) {
@@ -1557,7 +1627,8 @@ func (s *fakeSidekiqStore) FinalizeCancelledSidekiqJob(ctx context.Context, id, 
 }
 
 type dashboardLogManager struct {
-	failStats bool
+	rankingStore logstore.LogStore
+	failStats    bool
 	// statsCalls records every GetStats filter in call order, so tests that
 	// trigger more than one stats query (compare_to_previous) can assert on both
 	// windows rather than just the last one.
@@ -1690,6 +1761,9 @@ func (m *dashboardLogManager) GetDimensionRankings(ctx context.Context, filters 
 	m.rankingMu.Lock()
 	m.lastRankingFilters = *filters
 	m.rankingMu.Unlock()
+	if m.rankingStore != nil {
+		return m.rankingStore.GetDimensionRankings(ctx, *filters, dimension)
+	}
 	rows := append([]logstore.DimensionRankingWithTrend(nil), m.rankings[dimension]...)
 	return &logstore.DimensionRankingResult{Dimension: dimension, Rankings: rows}, nil
 }
@@ -2838,4 +2912,97 @@ func TestFilterDataCacheSingleFlightKeepsNothingIdle(t *testing.T) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	require.Len(t, cache.builds, 1, "only the key still held keeps a lock")
+}
+
+// A merged rule can have traffic only before the upgrade. It still contributes
+// to the comparison even when the current window contains just the router.
+func TestRouterRankingIncludesPreviousOnlyRules(t *testing.T) {
+	ctx := context.Background()
+	live := routersMadeFromRules(t).LiveStore
+	store, db := routerRankingStore(t)
+	mgr := &dashboardLogManager{rankingStore: store}
+	start := time.Now().UTC().Truncate(time.Hour)
+	end := start.Add(time.Hour)
+	for _, r := range []struct {
+		id      string
+		cost    float64
+		tokens  int
+		current bool
+	}{
+		{"tier-simple", 10, 10, false}, {"tier-medium", 90, 90, false}, {"tier-simple", 100, 50, true},
+	} {
+		at := start.Add(-time.Minute)
+		var rule, router any = r.id, nil
+		if r.current {
+			at = start.Add(time.Minute)
+			rule, router = nil, r.id
+		}
+		require.NoError(t, db.Exec(`INSERT INTO logs (id, timestamp, created_at, object_type, provider, model, status, routing_rule_id, model_router_id, total_tokens, cost)
+     VALUES (?, ?, ?, 'chat_completion', 'openai', 'm', 'success', ?, ?, ?, ?)`, fmt.Sprintf("%s-%t", r.id, r.current), at, at, rule, router, r.tokens, r.cost).Error)
+	}
+	filters := WithRouterRules(live, &logstore.SearchFilters{StartTime: &start, EndTime: &end, ModelRouterIDs: []string{"tier-simple"}})
+	rank := func(ctx context.Context) *logstore.DimensionRankingResult {
+		ranked, err := rankModelRouters(ctx, mgr, live, filters)
+		require.NoError(t, err)
+		return ranked
+	}
+	ranked := rank(ctx)
+	require.Len(t, ranked.Rankings, 1)
+	row := ranked.Rankings[0]
+	require.Equal(t, "tier-simple", row.ID)
+	require.Equal(t, 100.0, row.TotalCost)
+	require.Equal(t, -50.0, row.Trend.RequestsTrend)
+	require.Equal(t, schemas.Ptr(-50.0), row.Trend.TokensTrend)
+	require.Equal(t, schemas.Ptr(0.0), row.Trend.CostTrend)
+
+	scoped := queryscope.WithDimensionScope(ctx, func(col string) ([]string, bool) {
+		return []string{"tier-simple"}, col == logstore.ModelRouterOrRuleID
+	})
+	visible := rank(scoped)
+	require.Len(t, visible.Rankings, 1)
+	require.Zero(t, visible.Rankings[0].Trend.RequestsTrend, "the previous period respects the same dimension scope")
+}
+
+func TestRouterRankingKeepsStoreLimitWithoutMergedIDs(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	router := &registry.ModelRouter{Router: configstore.ModelRouter{
+		ID: "support", Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"support"}},
+	}}
+	require.NoError(t, live.LoadRecords(t.Context(), []livestore.Record{livestore.Rec(live.Collections.ModelRouters, router)}))
+	mgr := &dashboardLogManager{}
+	filters := &logstore.SearchFilters{RankingLimit: schemas.Ptr(3)}
+	_, err = rankModelRouters(t.Context(), mgr, live, filters)
+	require.NoError(t, err)
+	require.Equal(t, filters.RankingLimit, mgr.lastRankingFilters.RankingLimit)
+}
+
+// BenchmarkRankModelRouters isolates the work around the log manager. The
+// manager returns no rows so the benchmark excludes SQL and result handling.
+func BenchmarkRankModelRouters(b *testing.B) {
+	for _, merged := range []bool{false, true} {
+		b.Run(fmt.Sprintf("merged=%t", merged), func(b *testing.B) {
+			live, err := livestore.New()
+			require.NoError(b, err)
+			defer live.Close()
+			var records []livestore.Record
+			for i := range 1000 {
+				r := configstore.ModelRouter{ID: fmt.Sprintf("router-%d", i)}
+				if merged && i == 0 {
+					r.Meta = &tables.ModelRouterMeta{RoutingRuleIDs: []string{r.ID, "old-rule"}}
+				}
+				records = append(records, livestore.Rec(live.Collections.ModelRouters, &registry.ModelRouter{Router: r}))
+			}
+			ctx := b.Context()
+			require.NoError(b, live.LoadRecords(ctx, records))
+			mgr, filters := &dashboardLogManager{}, &logstore.SearchFilters{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := rankModelRouters(ctx, mgr, live, filters); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
