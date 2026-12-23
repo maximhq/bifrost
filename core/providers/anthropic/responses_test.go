@@ -5377,3 +5377,65 @@ func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) r
 	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
 	return reflect.Value{}
 }
+
+// A chat-completions upstream that cuts a turn inside a tool call must reach
+// /anthropic/v1/messages as max_tokens, not as a tool_use the client should run.
+func TestToAnthropicResponses_ChatLengthFinishReasonsAreMaxTokens(t *testing.T) {
+	toolCall := schemas.ChatAssistantMessageToolCall{
+		ID:   schemas.Ptr("call_1"),
+		Type: schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{
+			Name:      schemas.Ptr("write_file"),
+			Arguments: `{"path": "notes.txt", "content": "line 1`,
+		},
+	}
+
+	for _, finishReason := range []string{"length", "model_length"} {
+		t.Run(finishReason+"/non-streaming", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp := ToAnthropicResponsesResponse(ctx, (&schemas.BifrostChatResponse{
+				Choices: []schemas.BifrostResponseChoice{{
+					FinishReason: schemas.Ptr(finishReason),
+					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+						Role:                 schemas.ChatMessageRoleAssistant,
+						ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{toolCall}},
+					}},
+				}},
+			}).ToBifrostResponsesResponse())
+
+			if resp.StopReason != AnthropicStopReasonMaxTokens {
+				t.Errorf("stop_reason = %q, want %q", resp.StopReason, AnthropicStopReasonMaxTokens)
+			}
+		})
+
+		t.Run(finishReason+"/streaming", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			state := schemas.AcquireChatToResponsesStreamState()
+			defer schemas.ReleaseChatToResponsesStreamState(state)
+
+			chunk := &schemas.BifrostChatResponse{
+				ID:    "chatcmpl-test",
+				Model: "mistral-large-latest",
+				Choices: []schemas.BifrostResponseChoice{{
+					FinishReason: schemas.Ptr(finishReason),
+					ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{
+						Role:      schemas.Ptr(string(schemas.ChatMessageRoleAssistant)),
+						ToolCalls: []schemas.ChatAssistantMessageToolCall{toolCall},
+					}},
+				}},
+			}
+
+			var stopReasons []AnthropicStopReason
+			for _, event := range chunk.ToBifrostResponsesStreamResponse(state) {
+				for _, out := range ToAnthropicResponsesStreamResponse(ctx, event) {
+					if out.Type == AnthropicStreamEventTypeMessageDelta && out.Delta != nil && out.Delta.StopReason != nil {
+						stopReasons = append(stopReasons, *out.Delta.StopReason)
+					}
+				}
+			}
+			if !slices.Equal(stopReasons, []AnthropicStopReason{AnthropicStopReasonMaxTokens}) {
+				t.Errorf("message_delta stop_reason = %q, want [%q]", stopReasons, AnthropicStopReasonMaxTokens)
+			}
+		})
+	}
+}
