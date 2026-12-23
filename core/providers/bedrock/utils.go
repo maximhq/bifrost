@@ -801,7 +801,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 					}
 				} else {
 					if tokenBudget < anthropic.MinimumReasoningMaxTokens {
-						return fmt.Errorf("reasoning.max_tokens must be >= %d for anthropic", anthropic.MinimumReasoningMaxTokens)
+						return providerUtils.InvalidRequestErrorf("reasoning.max_tokens must be >= %d for anthropic", anthropic.MinimumReasoningMaxTokens)
 					}
 					thinkingConfig := map[string]any{
 						"type":          "enabled",

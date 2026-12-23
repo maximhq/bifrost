@@ -173,6 +173,44 @@ func TestDocumentCitationsChatRejectsConflictingSources(t *testing.T) {
 	require.Contains(t, bad.Error.Message, "cannot be combined")
 }
 
+// Thinking that does not fit max_tokens is the caller's input, so it is a 400 and not a conversion failure (500).
+func TestReasoningBudgetTooLowIsABadRequest(t *testing.T) {
+	const model = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+	high, tooLow := schemas.Ptr("high"), schemas.Ptr(100)
+	chat := func(maxTokens int, reasoning *schemas.ChatReasoning) error {
+		_, err := bedrock.ToBedrockChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock, Model: model,
+			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hi")}}},
+			Params: &schemas.ChatParameters{MaxCompletionTokens: &maxTokens, Reasoning: reasoning},
+		})
+		return err
+	}
+	responses := func(maxTokens int, reasoning *schemas.ResponsesParametersReasoning) error {
+		_, err := bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock, Model: model,
+			Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hi")}}},
+			Params: &schemas.ResponsesParameters{MaxOutputTokens: &maxTokens, Reasoning: reasoning},
+		})
+		return err
+	}
+	for name, tt := range map[string]struct {
+		err  error
+		want string
+	}{
+		"chat effort":      {chat(64, &schemas.ChatReasoning{Effort: high}), "max_tokens must be greater than 1024"},
+		"chat budget":      {chat(2048, &schemas.ChatReasoning{MaxTokens: tooLow}), "reasoning.max_tokens must be >= 1024"},
+		"responses effort": {responses(64, &schemas.ResponsesParametersReasoning{Effort: high}), "max_tokens must be greater than 1024"},
+		"responses budget": {responses(2048, &schemas.ResponsesParametersReasoning{MaxTokens: tooLow}), "reasoning.max_tokens must be >= 1024"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad, ok := providerUtils.AsBifrostBadRequestError(tt.err)
+			require.True(t, ok, "got %v", tt.err)
+			require.Equal(t, 400, *bad.StatusCode)
+			require.Contains(t, bad.Error.Message, tt.want)
+		})
+	}
+}
+
 // An empty file_data beside file_content is no second source: it is ignored, as on the Anthropic path.
 func TestDocumentCitationsEmptyFileDataIsNotAConflict(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)

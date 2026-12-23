@@ -2709,7 +2709,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						}
 					} else {
 						if tokenBudget < anthropic.MinimumReasoningMaxTokens {
-							return nil, fmt.Errorf("reasoning.max_tokens must be >= %d for anthropic", anthropic.MinimumReasoningMaxTokens)
+							return nil, providerUtils.InvalidRequestErrorf("reasoning.max_tokens must be >= %d for anthropic", anthropic.MinimumReasoningMaxTokens)
 						}
 						bedrockReq.AdditionalModelRequestFields.Set("thinking", map[string]any{
 							"type":          "enabled",
