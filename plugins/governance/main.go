@@ -1014,7 +1014,7 @@ func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 	//
 	// A server tool that names a model of its own (Anthropic's advisor) has the provider run that
 	// model on the key's behalf within the same request, so it is a body model just the same.
-	var bodyModelLimits map[string]string // limit id -> the body model that settled it
+	var bodyModelLimits map[schemas.LimitRef]string // limit and consumer -> the body model that settled it
 	isPassthrough := req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest
 	toolModels := serverToolModels(req)
 	if isPassthrough || len(toolModels) > 0 {
@@ -1046,14 +1046,12 @@ func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 					Error: bifrostError,
 				}, nil
 			}
-			if g := ctx.Grant(); g != nil && g.Limits() != nil {
+			for _, limit := range settledLimits(ctx) {
 				if bodyModelLimits == nil {
-					bodyModelLimits = make(map[string]string)
+					bodyModelLimits = make(map[schemas.LimitRef]string)
 				}
-				for _, limit := range append(g.Limits().Budgets(), g.Limits().RateLimits()...) {
-					if _, seen := bodyModelLimits[limit.ID]; !seen {
-						bodyModelLimits[limit.ID] = bodyModel
-					}
+				if _, seen := bodyModelLimits[limit.Ref()]; !seen {
+					bodyModelLimits[limit.Ref()] = bodyModel
 				}
 			}
 		}
@@ -1187,17 +1185,18 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		// check used. A request that reached here without being evaluated answers to nothing and is
 		// billed nothing, which is the only consistent answer: charging what was never checked is the
 		// divergence this exists to prevent.
-		var accountedBudgets, accountedRateLimits []schemas.Limit
+		var accountedBudgets, accountedRateLimits, accountedLimits []schemas.Limit
 		if limits := ctx.Grant().Limits(); limits != nil {
-			accountedBudgets, accountedRateLimits = limits.Budgets(), limits.RateLimits()
+			accountedBudgets, accountedRateLimits, accountedLimits = limits.Budgets(), limits.RateLimits(), limits.Limits()
 		}
-		accountedBudgets, accountedRateLimits = p.limitsForKeyThatRan(ctx, provider, requestedModel, accountedBudgets, accountedRateLimits)
+		accountedBudgets, accountedRateLimits, accountedLimits = p.limitsForKeyThatRan(ctx, provider, requestedModel, accountedBudgets, accountedRateLimits, accountedLimits)
 		if skipOwnerUsage {
 			// The owners' usage is not being counted, so nothing they fund is billed or recorded. What
 			// the deployment and the user fund still is: those are owed whatever granted the request,
 			// and dropping them would let a caller spend against them without limit.
 			accountedBudgets = grant.LimitsFrom(accountedBudgets, untrackedOwnerKinds...)
 			accountedRateLimits = grant.LimitsFrom(accountedRateLimits, untrackedOwnerKinds...)
+			accountedLimits = grant.LimitsFrom(accountedLimits, untrackedOwnerKinds...)
 		}
 		// The usage sync rebuilds counters from these IDs, so they must match what is billed below.
 		budgetIDs, rateLimitIDs := limitIDsOf(accountedBudgets), limitIDsOf(accountedRateLimits)
@@ -1238,7 +1237,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 				}
 			}()
 			// Use the requested model for usage tracking
-			p.postHookWorker(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, routingMetadata)
+			p.postHookWorker(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, accountedLimits, routingMetadata)
 		}()
 	}
 
@@ -1385,14 +1384,15 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	// Not gated on a credential. Skipping accounting when no key was presented would mean a request
 	// the deployment does charge for goes unbilled, and asking the key here would be a second answer
 	// to a question the grant already settled.
-	var budgets, rateLimits []schemas.Limit
+	var budgets, rateLimits, windowed []schemas.Limit
 	if limits := ctx.Grant().Limits(); limits != nil {
-		budgets, rateLimits = limits.Budgets(), limits.RateLimits()
+		budgets, rateLimits, windowed = limits.Budgets(), limits.RateLimits(), limits.Limits()
 	}
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
 		// The owners' usage is not being counted; what the deployment and the user answer to still is.
 		budgets = grant.LimitsFrom(budgets, untrackedOwnerKinds...)
 		rateLimits = grant.LimitsFrom(rateLimits, untrackedOwnerKinds...)
+		windowed = grant.LimitsFrom(windowed, untrackedOwnerKinds...)
 	}
 	// Record what the call answered to, the way PostLLMHook does for inference. The logging plugin
 	// reads these keys when it completes the tool log, so a tool call is attributable to the same
@@ -1418,6 +1418,7 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 		HasUsageData:     toolCost > 0, // Has usage data if we have a cost
 		Budgets:          budgets,
 		RateLimits:       rateLimits,
+		Limits:           windowed,
 	}
 
 	// Queue usage update asynchronously using tracker
@@ -1665,7 +1666,7 @@ func responsesUsageTokens(usage *schemas.ResponsesResponseUsage) (gross, cachedR
 //   - isFinalChunk: Whether the request is the final chunk
 //   - skipRequestCount: Whether this is a session continuation that must not count as a request
 //   - pricingScopes: Prebuilt pricing lookup scopes using governance VK ID (nil if not applicable)
-func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
+func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits, limits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
 	success := responseSucceeded(result)
 	billedReason := "success"
 
@@ -1729,6 +1730,7 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			BilledReason:     billedReason,
 			Budgets:          budgets,
 			RateLimits:       rateLimits,
+			Limits:           limits,
 		}
 
 		// Queue usage update asynchronously using tracker

@@ -211,6 +211,20 @@ func TestNewLimits(t *testing.T) {
 		assert.Equal(t, []string{"r-team"}, limitIDs(limits.RateLimits()))
 	})
 
+	t.Run("each consumer of a limit is held to it once", func(t *testing.T) {
+		// One limit given to two consumers counts each one's usage apart, so both are kept.
+		held := func(id string) schemas.Limit {
+			return schemas.Limit{ID: "l1", ConsumerType: "consumer", ConsumerID: id}
+		}
+		given := []schemas.Limit{held("a"), held("b"), held("a")}
+		limits := NewLimits(nil, nil, given...)
+		given[0].ID = "mutated"
+		limits.Limits()[1].ID = "mutated"
+
+		assert.Equal(t, []schemas.Limit{held("a"), held("b")}, limits.Limits())
+		assert.Nil(t, NewLimits(budgets, rateLimits).Limits())
+	})
+
 	t.Run("the same limit reached as two owners keeps the first", func(t *testing.T) {
 		// A degenerate configuration, but it has to resolve to something deterministic rather than
 		// to one row billed under two names.

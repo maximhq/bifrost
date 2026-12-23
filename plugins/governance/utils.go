@@ -788,32 +788,39 @@ func resolveLimitsWith(ctx *schemas.BifrostContext, store GovernanceStore, acces
 	if g == nil {
 		return nil, nil
 	}
-	budgets, rateLimits, err := store.GatherLimits(ctx, access, provider, model)
+	budgets, rateLimits, windowed, err := store.GatherLimits(ctx, access, provider, model)
 	if err != nil {
 		return nil, err
 	}
-	limits := grant.NewLimits(budgets, rateLimits)
+	limits := grant.NewLimits(budgets, rateLimits, windowed...)
 	g.SetLimits(limits)
 	return limits, nil
+}
+
+// settledLimits is every limit of every kind settled on ctx's grant, nil when none was.
+func settledLimits(ctx *schemas.BifrostContext) []schemas.Limit {
+	g := ctx.Grant()
+	if g == nil || g.Limits() == nil {
+		return nil
+	}
+	return slices.Concat(g.Limits().Budgets(), g.Limits().RateLimits(), g.Limits().Limits())
 }
 
 // refuseUnchargedBodyModelLimits refuses a passthrough request when a model its body names settled
 // a limit that the request's own pass did not: usage is charged against that pass alone, and a mixed
 // task array cannot be split by model, so the body model's budget or rate limit would be checked
 // and never charged. The caller sends one model per request instead.
-func refuseUnchargedBodyModelLimits(ctx *schemas.BifrostContext, bodyModelLimits map[string]string) *schemas.LLMPluginShortCircuit {
+func refuseUnchargedBodyModelLimits(ctx *schemas.BifrostContext, bodyModelLimits map[schemas.LimitRef]string) *schemas.LLMPluginShortCircuit {
 	if len(bodyModelLimits) == 0 {
 		return nil
 	}
-	charged := map[string]struct{}{}
-	if g := ctx.Grant(); g != nil && g.Limits() != nil {
-		for _, limit := range append(g.Limits().Budgets(), g.Limits().RateLimits()...) {
-			charged[limit.ID] = struct{}{}
-		}
+	charged := map[schemas.LimitRef]struct{}{}
+	for _, limit := range settledLimits(ctx) {
+		charged[limit.Ref()] = struct{}{}
 	}
 	var models []string
-	for id, model := range bodyModelLimits {
-		if _, ok := charged[id]; !ok && !slices.Contains(models, model) {
+	for ref, model := range bodyModelLimits {
+		if _, ok := charged[ref]; !ok && !slices.Contains(models, model) {
 			models = append(models, model)
 		}
 	}
@@ -1194,27 +1201,27 @@ func responseSucceeded(result *schemas.BifrostResponse) bool {
 // settled list is kept only where the two agree: nothing is charged that was not checked. Without
 // alias targets, or without a reported key, the settled list is returned as is. A request naming no
 // alias pays one context read.
-func (p *GovernancePlugin) limitsForKeyThatRan(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgets, rateLimits []schemas.Limit) ([]schemas.Limit, []schemas.Limit) {
+func (p *GovernancePlugin) limitsForKeyThatRan(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgets, rateLimits, limits []schemas.Limit) (chargedBudgets, chargedRateLimits, chargedLimits []schemas.Limit) {
 	settled, _ := ctx.Value(aliasLimitTargetsContext).(settledAliasTargets)
 	if len(settled.targets) == 0 || settled.provider != provider || settled.model != model {
-		return budgets, rateLimits
+		return budgets, rateLimits, limits
 	}
 	// The usual case: every eligible key maps the alias to one model, and the key that ran did.
 	if ra := schemas.GetResolvedAlias(ctx); len(settled.targets) == 1 && ra != nil && ra.Config != nil && ra.Config.ModelID == settled.targets[0] {
-		return budgets, rateLimits
+		return budgets, rateLimits, limits
 	}
 	keyID := keyThatRan(ctx)
 	g := ctx.Grant()
 	if keyID == "" || g == nil {
-		return budgets, rateLimits
+		return budgets, rateLimits, limits
 	}
 	ctx.SetValue(chargedKeyContext, keyID)
-	ranBudgets, ranRateLimits, err := p.store.GatherLimits(ctx, g.Access(), provider, model)
+	ranBudgets, ranRateLimits, ranLimits, err := p.store.GatherLimits(ctx, g.Access(), provider, model)
 	ctx.ClearValue(chargedKeyContext)
 	if err != nil {
-		return budgets, rateLimits
+		return budgets, rateLimits, limits
 	}
-	return limitsAlsoIn(budgets, ranBudgets), limitsAlsoIn(rateLimits, ranRateLimits)
+	return limitsAlsoIn(budgets, ranBudgets), limitsAlsoIn(rateLimits, ranRateLimits), limitsAlsoIn(limits, ranLimits)
 }
 
 // keyThatRan is the key of the attempt being charged: the selected key, or, once core has cleared it
@@ -1230,15 +1237,15 @@ func keyThatRan(ctx *schemas.BifrostContext) string {
 	return ""
 }
 
-// limitsAlsoIn is the limits of settled whose IDs ran also names, in settled's order.
+// limitsAlsoIn is the limits of settled that ran also names, by ID and consumer, in settled's order.
 func limitsAlsoIn(settled, ran []schemas.Limit) []schemas.Limit {
-	keep := make(map[string]bool, len(ran))
+	keep := make(map[schemas.LimitRef]bool, len(ran))
 	for _, limit := range ran {
-		keep[limit.ID] = true
+		keep[limit.Ref()] = true
 	}
 	out := make([]schemas.Limit, 0, len(settled))
 	for _, limit := range settled {
-		if keep[limit.ID] {
+		if keep[limit.Ref()] {
 			out = append(out, limit)
 		}
 	}

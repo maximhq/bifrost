@@ -83,13 +83,14 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	if resp.Usage != nil {
 		cost = resp.Usage.Cost
 	}
-	var budgets, rateLimits []schemas.Limit
+	var budgets, rateLimits, windowed []schemas.Limit
 	if limits := ctx.Grant().Limits(); limits != nil {
-		budgets, rateLimits = limits.Budgets(), limits.RateLimits()
+		budgets, rateLimits, windowed = limits.Budgets(), limits.RateLimits(), limits.Limits()
 	}
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
 		budgets = grant.LimitsFrom(budgets, untrackedOwnerKinds...)
 		rateLimits = grant.LimitsFrom(rateLimits, untrackedOwnerKinds...)
+		windowed = grant.LimitsFrom(windowed, untrackedOwnerKinds...)
 	}
 	// Recorded for the logging plugin, which writes them on the Relay Logs row and on the job
 	// row a job route starts, so a settlement charges the same limits the start call did.
@@ -113,6 +114,7 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 		HasUsageData:     cost > 0,
 		Budgets:          budgets,
 		RateLimits:       rateLimits,
+		Limits:           windowed,
 	}
 	p.wg.Add(1)
 	go func() {

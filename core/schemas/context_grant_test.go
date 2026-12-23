@@ -49,6 +49,7 @@ type fakeLimits struct{ budgets []Limit }
 
 func (l *fakeLimits) Budgets() []Limit    { return l.budgets }
 func (l *fakeLimits) RateLimits() []Limit { return nil }
+func (l *fakeLimits) Limits() []Limit     { return nil }
 
 func TestGrantIsNilUntilInstalled(t *testing.T) {
 	ctx := NewBifrostContext(context.Background(), NoDeadline)
