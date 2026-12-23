@@ -140,17 +140,36 @@ func ResolveChatGPTPassthroughProvider(ctx *fasthttp.RequestCtx, store lib.Handl
 	return provider, 0, nil
 }
 
+// chatGPTUsageNotCharged reports whether ChatGPT sign-in passthrough calls stay out of budgets and
+// rate limits. They run on the caller's ChatGPT plan, so the openai provider can opt to log their
+// cost without charging it to anything the gateway funds.
+func chatGPTUsageNotCharged(store lib.HandlerStore) bool {
+	return store != nil && store.IsChatGPTPassthroughExcludedFromLimits()
+}
+
+// markUsageNotCharged marks a request as paid outside the gateway: governance skips the budget and
+// rate-limit checks and charges nothing, and logging records the row as usage_not_charged. Access
+// checks (which models and providers the caller may use) still apply.
+func markUsageNotCharged(bifrostCtx *schemas.BifrostContext) {
+	bifrostCtx.SetValue(schemas.BifrostContextKeyUsageNotCharged, true)
+	bifrostCtx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
+}
+
 // NewChatGPTCodexTurn builds the passthrough request for one Codex responses turn that arrived
 // as a WebSocket response.create frame, under the rules the HTTP route applies to a POST: the
 // model is read strictly from the frame, the caller's ChatGPT token is the upstream credential
-// so key selection is skipped, and plugins that rewrite text get the Responses body rewriter.
+// so key selection is skipped, the turn is left out of budgets and rate limits when the openai
+// provider says so, and plugins that rewrite text get the Responses body rewriter.
 // The frame is the request body as sent; nothing is re-encoded.
-func NewChatGPTCodexTurn(bifrostCtx *schemas.BifrostContext, frame []byte, safeHeaders map[string]string) (*schemas.BifrostPassthroughRequest, error) {
+func NewChatGPTCodexTurn(bifrostCtx *schemas.BifrostContext, store lib.HandlerStore, frame []byte, safeHeaders map[string]string) (*schemas.BifrostPassthroughRequest, error) {
 	model, _, err := parsePassthroughBody("application/json", frame)
 	if err != nil {
 		return nil, err
 	}
 	bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+	if chatGPTUsageNotCharged(store) {
+		markUsageNotCharged(bifrostCtx)
+	}
 	req := &schemas.BifrostPassthroughRequest{
 		Method:       fasthttp.MethodPost,
 		Path:         chatGPTCodexResponsesPath,
@@ -189,6 +208,8 @@ func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 			}
 			return nil
 		},
+		// These calls run on the caller's ChatGPT plan; the openai provider may leave them out of limits.
+		UsageNotCharged: chatGPTUsageNotCharged,
 		StripPrefix: []string{
 			chatGPTPassthroughPrefix,
 		},

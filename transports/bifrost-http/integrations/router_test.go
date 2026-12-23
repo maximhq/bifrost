@@ -1903,7 +1903,7 @@ func TestNewChatGPTCodexTurn(t *testing.T) {
 	headers := map[string]string{"chatgpt-account-id": "acct"}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	req, err := NewChatGPTCodexTurn(ctx, frame, headers)
+	req, err := NewChatGPTCodexTurn(ctx, nil, frame, headers)
 	require.NoError(t, err)
 	require.Equal(t, string(frame), string(req.Body))
 	require.Equal(t, "gpt-5-codex", req.Model)
@@ -1923,8 +1923,26 @@ func TestNewChatGPTCodexTurn(t *testing.T) {
 	require.Contains(t, string(rewritten), "mail [EMAIL]")
 	require.Equal(t, string(frame), string(req.Body), "rewriting must not touch the forwarded frame")
 
-	_, err = NewChatGPTCodexTurn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), []byte(`{"type":"response.create"`), headers)
+	charged, _ := ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+	require.False(t, charged, "without a store saying otherwise a turn is charged")
+
+	_, err = NewChatGPTCodexTurn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), nil, []byte(`{"type":"response.create"`), headers)
 	require.Error(t, err)
+}
+
+// TestNewChatGPTCodexTurnUsageNotCharged pins that a websocket turn follows the openai provider's
+// setting the way an HTTP turn does: on, the turn is left out of budgets and rate limits; off, it is not.
+func TestNewChatGPTCodexTurnUsageNotCharged(t *testing.T) {
+	frame := []byte(`{"type":"response.create","model":"gpt-5-codex","input":[]}`)
+	for _, excluded := range []bool{true, false} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, err := NewChatGPTCodexTurn(ctx, &mockHandlerStore{chatGPTPassthroughExcludedFromLimits: excluded}, frame, nil)
+		require.NoError(t, err)
+		notCharged, _ := ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+		skipLimits, _ := ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool)
+		require.Equal(t, excluded, notCharged)
+		require.Equal(t, excluded, skipLimits)
+	}
 }
 
 // passthroughRewriteCustom is a custom provider based on Anthropic that may forward every passthrough route.
@@ -2524,6 +2542,8 @@ type codexPassthroughReceipt struct {
 	skipKeySelection bool
 	skipModelCheck   bool
 	modelListFilter  schemas.PassthroughModelListFilter
+	usageNotCharged  bool
+	skipLimits       bool
 }
 
 // GetName identifies the isolated test plugin.
@@ -2544,6 +2564,8 @@ func (p *codexPassthroughReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *s
 	p.skipKeySelection, _ = ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
 	p.skipModelCheck, _ = ctx.Value(schemas.BifrostContextKeySkipModelCheck).(bool)
 	p.modelListFilter, _ = ctx.Value(schemas.BifrostContextKeyPassthroughModelListFilter).(schemas.PassthroughModelListFilter)
+	p.usageNotCharged, _ = ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+	p.skipLimits, _ = ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool)
 	status := 403
 	return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Message: "synthetic policy denial"}}}, nil
 }
@@ -2735,6 +2757,54 @@ func TestChatGPTPassthroughForwardsAstraResponsesInputUnchanged(t *testing.T) {
 	require.NotNil(t, plugin.request)
 	require.Equal(t, "gpt-6.3-astra", plugin.request.PassthroughRequest.Model)
 	require.Equal(t, body, string(plugin.request.PassthroughRequest.Body))
+}
+
+// TestChatGPTPassthroughUsageNotCharged pins when a passthrough call is left out of budgets and rate
+// limits: only on the ChatGPT route, only when the openai provider opts in, and only when the caller's
+// ChatGPT token is what pays. A call the stored OpenAI key serves is the gateway's spend and is charged.
+func TestChatGPTPassthroughUsageNotCharged(t *testing.T) {
+	const chatGPTToken = "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature"
+	cases := []struct {
+		name     string
+		excluded bool
+		openai   bool // the /openai_passthrough route instead of the ChatGPT one
+		path     string
+		auth     string
+		want     bool
+	}{
+		{name: "toggle on, ChatGPT token", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: chatGPTToken, want: true},
+		{name: "toggle off, ChatGPT token", excluded: false, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: chatGPTToken, want: false},
+		{name: "toggle on, stored key serves a non-ChatGPT token", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: "Bearer sk-not-a-chatgpt-token", want: false},
+		{name: "toggle on, no Authorization", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", want: false},
+		{name: "toggle on, OpenAI passthrough route", excluded: true, openai: true, path: "/openai_passthrough/v1/responses", auth: chatGPTToken, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			store := &mockHandlerStore{chatGPTPassthroughExcludedFromLimits: tc.excluded}
+			r := router.New()
+			if tc.openai {
+				NewOpenAIPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+			} else {
+				NewChatGPTPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod("POST")
+			ctx.Request.SetRequestURI(tc.path)
+			ctx.Request.Header.SetContentType("application/json")
+			if tc.auth != "" {
+				ctx.Request.Header.Set("Authorization", tc.auth)
+			}
+			ctx.Request.SetBodyString(`{"model":"gpt-5.5","input":[]}`)
+			r.Handler(&ctx)
+			require.NotNil(t, plugin.request, "the request must reach the plugin pipeline")
+			require.Equal(t, tc.want, plugin.usageNotCharged)
+			require.Equal(t, tc.want, plugin.skipLimits, "a call left out of limits must also skip their checks")
+		})
+	}
 }
 
 // TestChatGPTPassthroughForwardsCodexModelList covers Codex fetching its model list through the gateway

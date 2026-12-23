@@ -143,6 +143,8 @@ func (s testHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) (s
 	return "", false, false
 }
 
+func (s testHandlerStore) IsChatGPTPassthroughExcludedFromLimits() bool { return false }
+
 func TestExtractRealtimeTokenFromAuth(t *testing.T) {
 	t.Parallel()
 

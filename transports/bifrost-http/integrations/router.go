@@ -593,6 +593,10 @@ type PassthroughConfig struct {
 	BodyModelKeyOnly bool // the BodyModelKey is the only body field that names the model, for an upstream that ignores "model"
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
 	ModelList func(method, path string) schemas.PassthroughModelListFilter
+	// UsageNotCharged, when it reports true, marks a request that runs on the caller's own forwarded
+	// credential as paid outside the gateway: governance neither checks nor charges budgets and rate
+	// limits for it, and its log row records the cost anyway. A request the stored key serves is charged.
+	UsageNotCharged func(store lib.HandlerStore) bool
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -3923,12 +3927,13 @@ func parseMultipartPassthroughBody(body []byte, boundary string) (model string, 
 // The token is only forwarded to a TLS upstream (RFC 6750 section 5.3): a non-https
 // UpstreamURL override never receives it. An empty override means the provider's
 // operator-configured BaseURL, which carries the same trust as its stored keys.
-func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders map[string]string, provider schemas.ModelProvider, authHeader string, upstreamURL string) {
+// It reports whether the caller's token was forwarded, so the call runs on the caller's credential.
+func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders map[string]string, provider schemas.ModelProvider, authHeader string, upstreamURL string) bool {
 	if authHeader == "" {
-		return
+		return false
 	}
 	if upstreamURL != "" && !strings.HasPrefix(strings.ToLower(upstreamURL), "https://") {
-		return
+		return false
 	}
 	forward := false
 	switch provider {
@@ -3939,10 +3944,11 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 		forward = upstreamURL == chatGPTUpstreamURL && isChatGPTBearer(authHeader)
 	}
 	if !forward {
-		return
+		return false
 	}
 	safeHeaders["authorization"] = authHeader
 	bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+	return true
 }
 
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
@@ -4103,7 +4109,12 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
-	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
+	callerPays := applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
+	// Only a call that runs on the caller's own credential can be left out of limits: without one the
+	// gateway's stored key serves it, and that spend is the gateway's.
+	if callerPays && cfg.UsageNotCharged != nil && cfg.UsageNotCharged(g.handlerStore) {
+		markUsageNotCharged(bifrostCtx)
+	}
 	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
 	}

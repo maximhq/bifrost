@@ -398300,6 +398300,631 @@
           }
         }
       ]
+    },
+    {
+      "name": "475. OpenAI ChatGPT passthrough budget exclusion (chatgpt-passthrough-exclude-limits) [SERIAL] [PROVIDER:openai]",
+      "description": "Pins openai_config.exclude_chatgpt_passthrough_from_limits on /chatgpt_passthrough/backend-api/codex/responses. Mutates shared openai provider config via GET/PUT /api/providers/openai, so the whole folder is tagged [SERIAL] [PROVIDER:openai] (matching Folder 455). Sequence: (475.1) read current openai provider config and snapshot openai_config; (475.2) PUT /api/providers/openai with only openai_config.exclude_chatgpt_passthrough_from_limits set to true (never sending keys, which updateProvider rejects); (475.3) create a virtual key with a tiny budget (max_limit: 0.0000001, reset_duration: 1h) allowing openai; (475.4) send one cheap /v1/chat/completions call through that VK and poll GET /api/governance/virtual-keys/{id}?from_memory=true until the budget is exhausted; (475.5) send POST /chatgpt_passthrough/backend-api/codex/responses with x-bf-vk and NO ChatGPT bearer token (served by the stored OpenAI key) and assert HTTP 402 budget rejection; (475.6, gated on chatgptAccessToken just like Folder 257) send POST /chatgpt_passthrough/backend-api/codex/responses with the same exhausted-budget VK and Authorization: Bearer {{chatgptAccessToken}}, assert HTTP 200 passthrough_stream, poll /api/logs, and assert metadata.usage_not_charged === true; (475.7) cleanup runs even on failure to restore the original openai_config via PUT /api/providers/openai, delete the virtual key, and delete the created log rows (logging console.error and continuing on cleanup failures).",
+      "item": [
+        {
+          "name": "475.1 openai setup: read provider config before enabling exclude_chatgpt_passthrough_from_limits (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('unc_ex_put_on');",
+                  "pm.collectionVariables.unset('unc_ex_orig_openai_cfg');",
+                  "pm.collectionVariables.unset('unc_ex_restore_fallback');",
+                  "pm.collectionVariables.unset('unc_ex_restore_body');",
+                  "pm.collectionVariables.unset('unc_ex_setting_on');",
+                  "pm.collectionVariables.unset('unc_ex_run');",
+                  "pm.collectionVariables.unset('unc_ex_vk_id');",
+                  "pm.collectionVariables.unset('unc_ex_vk_value');",
+                  "pm.collectionVariables.unset('unc_ex_budget_exhausted');",
+                  "pm.collectionVariables.unset('unc_ex_seed_log_id');",
+                  "pm.collectionVariables.unset('unc_ex_pos_log_id');",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({ key: 'Authorization', value: 'Bearer ' + managementToken }); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var cfg = {};",
+                  "try { cfg = pm.response.json() || {}; } catch (e) { cfg = {}; }",
+                  "pm.test('chatgpt-passthrough-exclude-limits setup: openai provider config read', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 500)).to.eql(200);",
+                  "  pm.expect(cfg.network_config, 'missing network_config: ' + txt.slice(0, 500)).to.be.an('object');",
+                  "  pm.expect(cfg.concurrency_and_buffer_size, 'missing concurrency_and_buffer_size: ' + txt.slice(0, 500)).to.be.an('object');",
+                  "});",
+                  "if (code === 200 && cfg.network_config && cfg.concurrency_and_buffer_size) {",
+                  "  var origOpenAI = (cfg.openai_config && typeof cfg.openai_config === 'object') ? cfg.openai_config : null;",
+                  "  var nextOpenAI = {",
+                  "    disable_store: !!(origOpenAI && origOpenAI.disable_store),",
+                  "    exclude_chatgpt_passthrough_from_limits: true",
+                  "  };",
+                  "  function buildPut(openaiCfg) {",
+                  "    var body = {",
+                  "      network_config: cfg.network_config,",
+                  "      concurrency_and_buffer_size: cfg.concurrency_and_buffer_size,",
+                  "      send_back_raw_request: !!cfg.send_back_raw_request,",
+                  "      send_back_raw_response: !!cfg.send_back_raw_response,",
+                  "      store_raw_request_response: !!cfg.store_raw_request_response,",
+                  "      ignore_provider_cost: !!cfg.ignore_provider_cost,",
+                  "      openai_config: openaiCfg",
+                  "    };",
+                  "    if (cfg.raw_request_response_mode) { body.raw_request_response_mode = cfg.raw_request_response_mode; }",
+                  "    return body;",
+                  "  }",
+                  "  pm.collectionVariables.set('unc_ex_orig_openai_cfg', JSON.stringify(origOpenAI));",
+                  "  pm.collectionVariables.set('unc_ex_put_on', JSON.stringify(buildPut(nextOpenAI)));",
+                  "  pm.collectionVariables.set('unc_ex_restore_fallback', JSON.stringify(buildPut(origOpenAI)));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai"
+              ]
+            }
+          }
+        },
+        {
+          "name": "475.2 openai setup: enable openai_config.exclude_chatgpt_passthrough_from_limits (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('unc_ex_put_on')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({ key: 'Authorization', value: 'Bearer ' + managementToken }); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('chatgpt-passthrough-exclude-limits setup: setting enabled on openai provider', function () {",
+                  "  pm.expect(code, 'PUT /api/providers/openai failed: ' + txt.slice(0, 500)).to.eql(200);",
+                  "  pm.expect(body.openai_config && body.openai_config.exclude_chatgpt_passthrough_from_limits, 'expected exclude_chatgpt_passthrough_from_limits=true: ' + txt.slice(0, 500)).to.eql(true);",
+                  "});",
+                  "if (code === 200 && body.openai_config && body.openai_config.exclude_chatgpt_passthrough_from_limits === true) {",
+                  "  pm.collectionVariables.set('unc_ex_setting_on', '1');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{unc_ex_put_on}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai"
+              ]
+            }
+          }
+        },
+        {
+          "name": "475.3 openai setup: create virtual key with tiny budget (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('unc_ex_setting_on')) { pm.execution.skipRequest(); }",
+                  "var run = 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.set('unc_ex_run', run);",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({ key: 'Authorization', value: 'Bearer ' + managementToken }); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var vk = body.virtual_key || {};",
+                  "var vkVal = (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value;",
+                  "pm.test('chatgpt-passthrough-exclude-limits setup: tiny-budget virtual key created', function () {",
+                  "  pm.expect(code, 'POST /api/governance/virtual-keys failed: ' + txt.slice(0, 500)).to.eql(200);",
+                  "  pm.expect(vk.id, 'missing virtual key id: ' + txt.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(vkVal, 'missing virtual key value: ' + txt.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "});",
+                  "if (code === 200 && vk.id && vkVal) {",
+                  "  pm.collectionVariables.set('unc_ex_vk_id', vk.id);",
+                  "  pm.collectionVariables.set('unc_ex_vk_value', vkVal);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-chatgpt-exclude-limits-{{unc_ex_run}}\",\"budgets\":[{\"max_limit\":0.0000001,\"reset_duration\":\"1h\"}],\"provider_configs\":[{\"provider\":\"openai\",\"weight\":1,\"allowed_models\":[\"*\"],\"key_ids\":[\"*\"]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            }
+          }
+        },
+        {
+          "name": "475.4 openai gpt-4o-mini setup: spend tiny VK budget and wait for settlement (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('unc_ex_vk_value')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var vkId = pm.collectionVariables.get('unc_ex_vk_id') || '';",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var reqId = pm.response ? pm.response.headers.get('x-bifrost-request-id') : null;",
+                  "if (reqId) { pm.collectionVariables.set('unc_ex_seed_log_id', reqId); }",
+                  "pm.test('chatgpt-passthrough-exclude-limits setup: seed chat call succeeds', function () {",
+                  "  pm.expect(code, 'seed chat failed: ' + txt.slice(0, 500)).to.eql(200);",
+                  "});",
+                  "if (code !== 200 || !vkId) { return; }",
+                  "// Governance settles budget spend asynchronously; poll the in-memory VK until current_usage >= max_limit.",
+                  "function pollBudget(attempt) {",
+                  "  var headers = { 'Content-Type': 'application/json' };",
+                  "  if (managementToken) { headers['Authorization'] = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({ url: BASE + '/api/governance/virtual-keys/' + encodeURIComponent(vkId) + '?from_memory=true', method: 'GET', header: headers }, function (err, res) {",
+                  "    var j = null; try { j = res ? res.json() : null; } catch (e) { j = null; }",
+                  "    var vk = (j && j.virtual_key) || {};",
+                  "    var budgets = vk.budgets || [];",
+                  "    var exhausted = budgets.some(function (b) { return typeof b.current_usage === 'number' && typeof b.max_limit === 'number' && b.current_usage >= b.max_limit; });",
+                  "    if (!err && res && res.code === 200 && !exhausted && attempt < 15) {",
+                  "      setTimeout(function () { pollBudget(attempt + 1); }, 500);",
+                  "      return;",
+                  "    }",
+                  "    pm.test('chatgpt-passthrough-exclude-limits setup: VK budget settled and exhausted', function () {",
+                  "      pm.expect(err, 'poll error: ' + String(err)).to.be.null;",
+                  "      pm.expect(res && res.code, 'VK read failed: ' + (res ? res.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "      pm.expect(exhausted, 'expected VK budget to be exhausted: ' + JSON.stringify(budgets)).to.eql(true);",
+                  "    });",
+                  "    if (!err && res && res.code === 200 && exhausted) {",
+                  "      pm.collectionVariables.set('unc_ex_budget_exhausted', '1');",
+                  "    }",
+                  "  });",
+                  "}",
+                  "pollBudget(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{unc_ex_vk_value}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"max_tokens\":3}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "475.5 openai /chatgpt_passthrough/backend-api/codex/responses without ChatGPT token is rejected by exhausted VK budget [EXPECT-402] (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('unc_ex_budget_exhausted')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('chatgpt-passthrough-exclude-limits: stored-key passthrough call is still rejected by exhausted budget', function () {",
+                  "  pm.expect(code, 'expected HTTP 402 budget rejection, got ' + code + ': ' + txt.slice(0, 500)).to.eql(402);",
+                  "  pm.expect(txt.toLowerCase(), 'expected budget error message: ' + txt.slice(0, 500)).to.include('budget');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "text/event-stream"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{unc_ex_vk_value}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-5.5\",\"store\":false,\"input\":42}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "475.6 openai /chatgpt_passthrough/backend-api/codex/responses with ChatGPT token bypasses exhausted VK budget and logs usage_not_charged (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Needs a ChatGPT sign-in token (CHATGPT_ACCESS_TOKEN); an OpenAI API key never takes the caller-token path.",
+                  "if (!pm.variables.get('chatgptAccessToken')) {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "if (!pm.collectionVariables.get('unc_ex_budget_exhausted')) {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var reqId = pm.response ? pm.response.headers.get('x-bifrost-request-id') : null;",
+                  "if (reqId) { pm.collectionVariables.set('unc_ex_pos_log_id', reqId); }",
+                  "pm.test('chatgpt-passthrough-exclude-limits: ChatGPT-token call bypasses exhausted budget and succeeds', function () {",
+                  "  pm.expect(code, 'expected HTTP 200, got ' + code + ': ' + txt.slice(0, 500)).to.eql(200);",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), txt.slice(0, 500)).to.eql('passthrough_stream');",
+                  "  pm.expect(reqId, 'missing x-bifrost-request-id header').to.be.a('string').and.not.empty;",
+                  "  // A stream the upstream cut short ends with response.failed, whose message names response.completed,",
+                  "  // so only a parsed event whose type is response.completed counts as completion.",
+                  "  var completed = txt.split('\\n').some(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return false; }",
+                  "    var ev = null;",
+                  "    try { ev = JSON.parse(line.slice(5).trim()); } catch (e) { return false; }",
+                  "    return !!ev && ev.type === 'response.completed';",
+                  "  });",
+                  "  pm.expect(completed, 'stream did not reach response.completed: ' + txt.slice(-500)).to.eql(true);",
+                  "});",
+                  "if (code !== 200 || !reqId) { return; }",
+                  "function mgmtCall(method, path, cb) {",
+                  "  var headers = { 'Content-Type': 'application/json' };",
+                  "  if (managementToken) { headers['Authorization'] = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({ url: BASE + path, method: method, header: headers }, function (err, res) {",
+                  "    var j = null; try { j = res ? res.json() : null; } catch (e) { j = null; }",
+                  "    cb(err, res, j);",
+                  "  });",
+                  "}",
+                  "function pollLog(attempt) {",
+                  "  mgmtCall('GET', '/api/logs?request_id=' + encodeURIComponent(reqId) + '&limit=5', function (err, res, j) {",
+                  "    var logs = (j && j.logs) || [];",
+                  "    if (!err && res && res.code === 200 && logs.length < 1 && attempt < 10) {",
+                  "      setTimeout(function () { pollLog(attempt + 1); }, 1500);",
+                  "      return;",
+                  "    }",
+                  "    pm.test('chatgpt-passthrough-exclude-limits: log row persisted for ChatGPT-token call', function () {",
+                  "      pm.expect(err, 'poll error: ' + String(err)).to.be.null;",
+                  "      pm.expect(res && res.code, 'logs list failed: ' + (res ? res.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "      pm.expect(logs.length, 'expected log row for ' + reqId + ': ' + (res ? res.text().slice(0, 500) : '')).to.be.above(0);",
+                  "    });",
+                  "    if (err || !res || res.code !== 200 || logs.length < 1) { return; }",
+                  "    mgmtCall('GET', '/api/logs/' + encodeURIComponent(reqId), function (err2, res2, row) {",
+                  "      var md = (row && row.metadata) || {};",
+                  "      pm.test('chatgpt-passthrough-exclude-limits: log row carries boolean usage_not_charged: true', function () {",
+                  "        pm.expect(err2, 'log read error: ' + String(err2)).to.be.null;",
+                  "        pm.expect(res2 && res2.code, 'log read failed: ' + (res2 ? res2.text().slice(0, 500) : 'no response')).to.eql(200);",
+                  "        pm.expect(md.usage_not_charged, 'expected usage_not_charged === true in metadata: ' + JSON.stringify(md)).to.eql(true);",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "}",
+                  "pollLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "text/event-stream"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{chatgptAccessToken}}"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{unc_ex_vk_value}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-5.5\",\"instructions\":\"Reply with OK.\",\"store\":false,\"stream\":true,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply with OK.\"}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/chatgpt_passthrough/backend-api/codex/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "chatgpt_passthrough",
+                "backend-api",
+                "codex",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "475.7 openai cleanup: restore original openai_config and delete VK and logs (chatgpt-passthrough-exclude-limits)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var fallback = pm.collectionVariables.get('unc_ex_restore_fallback');",
+                  "if (!fallback) { pm.execution.skipRequest(); return; }",
+                  "pm.collectionVariables.set('unc_ex_restore_body', fallback);",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({ key: 'Authorization', value: 'Bearer ' + managementToken }); }",
+                  "var origRaw = pm.collectionVariables.get('unc_ex_orig_openai_cfg');",
+                  "var origOpenAI = null;",
+                  "try { origOpenAI = origRaw ? JSON.parse(origRaw) : null; } catch (e) { origOpenAI = null; }",
+                  "pm.sendRequest({",
+                  "  url: pm.variables.get('baseUrl') + '/api/providers/openai',",
+                  "  method: 'GET',",
+                  "  header: managementToken ? { Authorization: 'Bearer ' + managementToken } : {}",
+                  "}, function (err, res) {",
+                  "  var cur = null;",
+                  "  try { cur = (!err && res && res.code === 200) ? res.json() : null; } catch (e) { cur = null; }",
+                  "  if (!cur || !cur.network_config || !cur.concurrency_and_buffer_size) { return; }",
+                  "  var restore = {",
+                  "    network_config: cur.network_config,",
+                  "    concurrency_and_buffer_size: cur.concurrency_and_buffer_size,",
+                  "    send_back_raw_request: !!cur.send_back_raw_request,",
+                  "    send_back_raw_response: !!cur.send_back_raw_response,",
+                  "    store_raw_request_response: !!cur.store_raw_request_response,",
+                  "    ignore_provider_cost: !!cur.ignore_provider_cost,",
+                  "    openai_config: origOpenAI",
+                  "  };",
+                  "  if (cur.raw_request_response_mode) { restore.raw_request_response_mode = cur.raw_request_response_mode; }",
+                  "  pm.collectionVariables.set('unc_ex_restore_body', JSON.stringify(restore));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "if (code !== 200) {",
+                  "  console.error('chatgpt-passthrough-exclude-limits cleanup: failed to restore openai provider config (' + code + '): ' + txt.slice(0, 400));",
+                  "}",
+                  "var vkId = pm.collectionVariables.get('unc_ex_vk_id') || '';",
+                  "var logIds = [];",
+                  "if (pm.collectionVariables.get('unc_ex_seed_log_id')) { logIds.push(pm.collectionVariables.get('unc_ex_seed_log_id')); }",
+                  "if (pm.collectionVariables.get('unc_ex_pos_log_id')) { logIds.push(pm.collectionVariables.get('unc_ex_pos_log_id')); }",
+                  "function mgmtCall(method, path, body, cb) {",
+                  "  var headers = { 'Content-Type': 'application/json' };",
+                  "  if (managementToken) { headers['Authorization'] = 'Bearer ' + managementToken; }",
+                  "  var req = { url: BASE + path, method: method, header: headers };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) { cb(err, res); });",
+                  "}",
+                  "function clearVars() {",
+                  "  ['unc_ex_put_on', 'unc_ex_orig_openai_cfg', 'unc_ex_restore_fallback', 'unc_ex_restore_body', 'unc_ex_setting_on', 'unc_ex_run', 'unc_ex_vk_id', 'unc_ex_vk_value', 'unc_ex_budget_exhausted', 'unc_ex_seed_log_id', 'unc_ex_pos_log_id'].forEach(function (k) {",
+                  "    pm.collectionVariables.unset(k);",
+                  "  });",
+                  "}",
+                  "function deleteLogs() {",
+                  "  if (!logIds.length) { clearVars(); return; }",
+                  "  mgmtCall('DELETE', '/api/logs', { ids: logIds }, function (err, res) {",
+                  "    if (err || !res || res.code !== 200) {",
+                  "      console.error('chatgpt-passthrough-exclude-limits cleanup: failed to delete logs ' + JSON.stringify(logIds) + ': ' + (err ? String(err) : (res ? res.code + ' ' + String(res.text() || '').slice(0, 300) : 'no response')));",
+                  "    }",
+                  "    clearVars();",
+                  "  });",
+                  "}",
+                  "if (vkId) {",
+                  "  mgmtCall('DELETE', '/api/governance/virtual-keys/' + encodeURIComponent(vkId), null, function (err, res) {",
+                  "    if (err || !res || res.code !== 200) {",
+                  "      console.error('chatgpt-passthrough-exclude-limits cleanup: failed to delete virtual key ' + vkId + ': ' + (err ? String(err) : (res ? res.code + ' ' + String(res.text() || '').slice(0, 300) : 'no response')));",
+                  "    }",
+                  "    deleteLogs();",
+                  "  });",
+                  "} else {",
+                  "  deleteLogs();",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{unc_ex_restore_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
