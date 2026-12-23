@@ -25,6 +25,7 @@ type SessionHandler struct {
 	// when the gate is not installed (enterprise, or no config store), in which case
 	// is-auth-enabled never reports setup_required.
 	setupLock *AuthMiddleware
+	origins   *AuthMiddleware // its allowed_origins snapshot judges cookie logouts; nil allows only the gateway's own origin
 }
 
 // NewSessionHandler creates a new session handler instance
@@ -33,6 +34,13 @@ func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTic
 		configStore:   configStore,
 		wsTicketStore: wsTicketStore,
 	}
+}
+
+// SetAllowedOriginsSource gives the handler the auth middleware whose client_config.allowed_origins
+// snapshot (replaced on every client config reload) decides which origins may end a session through
+// its cookie. Without one, only the gateway's own origin and same-origin fetch metadata may.
+func (h *SessionHandler) SetAllowedOriginsSource(m *AuthMiddleware) {
+	h.origins = m
 }
 
 // SetSetupLock tells the handler the OSS setup-lock gate is installed, so is-auth-enabled
@@ -258,21 +266,32 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "Authentication is not enabled")
 		return
 	}
-	// Get token from Authorization header
-	token := string(ctx.Request.Header.Peek("Authorization"))
-	token = strings.TrimPrefix(token, "Bearer ")
-
-	// If no token in header, try to get from cookie
-	if token == "" {
-		token = string(ctx.Request.Header.Cookie("token"))
+	// The Authorization header carries its own credential and ends the session it names, from
+	// anywhere. The browser's cookies (the dashboard session, whose session this ends when no
+	// header is sent, and the setup session) ride on requests any same-site page makes, so using
+	// them as the credential or expiring them must come from the dashboard. A request with a
+	// header from another site ends that session and leaves the cookies alone. With no header
+	// and neither cookie there is nothing to end or expire, and the logout is a no-op.
+	token := strings.TrimPrefix(string(ctx.Request.Header.Peek("Authorization")), "Bearer ")
+	cookieToken := string(ctx.Request.Header.Cookie("token"))
+	if cookieToken != "" || len(ctx.Request.Header.Cookie(SetupSessionCookie)) > 0 {
+		if !isCookieSessionOtherOrigin(ctx, h.origins.allowedOriginsSnapshot()) {
+			setSessionTokenCookie(ctx, "", time.Now().Add(-time.Hour*24*30))
+			// Drop any setup session as well, so a later return to the setup lock (auth
+			// disabled again) cannot be re-entered with a cookie from before.
+			setSetupSessionCookie(ctx, "", time.Now().Add(-time.Hour))
+		} else if token == "" {
+			message := cookieSessionOtherOriginMessage
+			if cookieToken == "" {
+				message = setupSessionOtherOriginMessage
+			}
+			SendError(ctx, fasthttp.StatusForbidden, message)
+			return
+		}
 	}
-
-	// clear token from cookies
-	setSessionTokenCookie(ctx, "", time.Now().Add(-time.Hour*24*30))
-
-	// Drop any setup session as well, so a later return to the setup lock (auth disabled
-	// again) cannot be re-entered with a cookie from before.
-	setSetupSessionCookie(ctx, "", time.Now().Add(-time.Hour))
+	if token == "" {
+		token = cookieToken
+	}
 
 	// delete session from database if token exists
 	if token != "" {

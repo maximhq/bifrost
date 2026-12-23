@@ -85,6 +85,36 @@ test.describe("MCP Registry", () => {
       expect(connectionType).toBe("HTTP");
     });
 
+    test("should save a client from the dashboard with only the session cookie, as a same-origin request", async ({
+      mcpRegistryPage,
+      page,
+      baseURL,
+    }) => {
+      const clientData = createHTTPClientData();
+      const createRequest = page.waitForRequest(
+        (request) => request.method() === "POST" && new URL(request.url()).pathname.endsWith("/api/mcp/client"),
+        { timeout: 60000 },
+      );
+
+      const created = await mcpRegistryPage.createClient(clientData);
+      createdClients.push(clientData.name);
+      expect(created).toBe(true);
+
+      // The browser's own headers on the save: the session cookie is the only credential and the
+      // request carries the dashboard's own Origin, so a browser-origin check on cookie sessions must
+      // let it through. Chromium adds Sec-Fetch-Site at the network layer, where Playwright's request
+      // headers do not show it; the 200 below is what proves the gateway accepted the browser's headers.
+      const sent = await createRequest;
+      const headers = await sent.allHeaders();
+      expect(headers["authorization"]).toBeUndefined();
+      expect(headers["cookie"] ?? "").toMatch(/(?:^|;\s*)token=[^;]+/);
+      expect(headers["origin"]).toBe(new URL(baseURL!).origin);
+      const response = await sent.response();
+      expect(response?.status()).toBe(200);
+
+      expect(await mcpRegistryPage.clientExists(clientData.name)).toBe(true);
+    });
+
     test("should open a client's view sheet from its name with the keyboard", async ({
       mcpRegistryPage,
     }) => {

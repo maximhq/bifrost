@@ -1434,35 +1434,30 @@ const flowStartNotFromPageMessage = "Authentication can only be started from the
 // owner's virtual key or session.
 //
 // The page calls this route with fetch, never by navigating, so a navigation is refused from
-// anywhere. A fetch that names its origin is taken from the gateway's own origin, a localhost
-// origin (the development UI runs on its own port) or an origin the operator listed by name in
-// allowed_origins; the bare "*" names nobody. A request from another site that names no origin
-// (an image, a script) is refused. A same-origin fetch, and a client that sends no fetch
-// metadata at all, go through. Returns true when the request was refused and answered.
+// anywhere. Everything else follows the rule for cookie-authenticated writes
+// (isOtherOriginBrowserWrite), checked before the flow's browser binding changes: same-origin fetch
+// metadata, the gateway's own origin or an origin listed exactly in allowed_origins goes through,
+// and so does a client that sends no fetch metadata at all. Other localhost ports, wildcard
+// patterns, an opaque origin and a request from another site that names no origin are refused.
+// Returns true when the request was refused and answered.
 func (h *MCPSessionsHandler) refuseSteeredFlowStart(ctx *fasthttp.RequestCtx) bool {
-	refuse := func() bool {
+	if string(ctx.Request.Header.Peek("Sec-Fetch-Mode")) == "navigate" ||
+		isOtherOriginBrowserWrite(ctx, h.allowedOrigins(), false) {
 		SendError(ctx, fasthttp.StatusForbidden, flowStartNotFromPageMessage)
 		return true
 	}
-	if string(ctx.Request.Header.Peek("Sec-Fetch-Mode")) == "navigate" {
-		return refuse()
-	}
-	if origin := string(ctx.Request.Header.Peek("Origin")); origin != "" {
-		h.store.Mu.RLock()
-		var allowed []string
-		if h.store.ClientConfig != nil {
-			allowed = h.store.ClientConfig.AllowedOrigins
-		}
-		h.store.Mu.RUnlock()
-		if originExplicitlyAllowed(origin, allowed) || isOwnOrigin(ctx, origin) {
-			return false
-		}
-		return refuse()
-	}
-	if site := string(ctx.Request.Header.Peek("Sec-Fetch-Site")); site != "" && site != "same-origin" {
-		return refuse()
-	}
 	return false
+}
+
+// allowedOrigins returns client_config.allowed_origins. A reload replaces the slice rather than
+// changing it in place, so the header read under the lock stays valid after it is released.
+func (h *MCPSessionsHandler) allowedOrigins() []string {
+	h.store.Mu.RLock()
+	defer h.store.Mu.RUnlock()
+	if h.store.ClientConfig == nil {
+		return nil
+	}
+	return h.store.ClientConfig.AllowedOrigins
 }
 
 // loadAuthorizedFlow looks up the pending flow row. Visibility is enforced
