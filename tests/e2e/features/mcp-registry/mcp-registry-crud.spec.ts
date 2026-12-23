@@ -90,6 +90,19 @@ test.describe("MCP Registry", () => {
       page,
       baseURL,
     }) => {
+      // The cookie is only there when dashboard auth is on. Read that state from the server rather
+      // than assume it, and fail loudly when auth is on but this worker holds no session: the case
+      // would otherwise pass without ever sending the cookie it is meant to check.
+      const authState = await page.request.get("/api/session/is-auth-enabled");
+      expect(authState.status(), await authState.text()).toBe(200);
+      const { is_auth_enabled: authEnabled, has_valid_token: hasSession } = await authState.json();
+      if (authEnabled) {
+        expect(
+          hasSession,
+          "dashboard auth is on but this worker has no session; check BIFROST_ADMIN_USERNAME and BIFROST_ADMIN_PASSWORD",
+        ).toBe(true);
+      }
+
       const clientData = createHTTPClientData();
       const createRequest = page.waitForRequest(
         (request) => request.method() === "POST" && new URL(request.url()).pathname.endsWith("/api/mcp/client"),
@@ -107,7 +120,9 @@ test.describe("MCP Registry", () => {
       const sent = await createRequest;
       const headers = await sent.allHeaders();
       expect(headers["authorization"]).toBeUndefined();
-      expect(headers["cookie"] ?? "").toMatch(/(?:^|;\s*)token=[^;]+/);
+      if (authEnabled) {
+        expect(headers["cookie"] ?? "").toMatch(/(?:^|;\s*)token=[^;]+/);
+      }
       expect(headers["origin"]).toBe(new URL(baseURL!).origin);
       const response = await sent.response();
       expect(response?.status()).toBe(200);
