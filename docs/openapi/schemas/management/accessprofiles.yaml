@@ -568,6 +568,14 @@ PropagateRequest:
   properties:
     dry_run:
       type: boolean
+      description: If true, report who would be affected without changing anything.
+    async:
+      type: boolean
+      description: >-
+        If true, queue the propagation as a background job and answer at once with its
+        `job_id`. Recommended for profiles held by many users. Default false (the request
+        waits for the propagation to finish). Do not combine with `dry_run: true`: send dry
+        runs synchronously, since an async request always applies the change.
     fields:
       type: array
       items:
@@ -606,6 +614,16 @@ PropagateRequest:
 PropagateResponse:
   type: object
   properties:
+    job_id:
+      type: string
+      description: >-
+        Set only when the request sent `async: true`. The ID of the background job; look it
+        up with List background jobs (`GET /api/sidekiq/jobs`).
+    queued_behind:
+      type: string
+      description: >-
+        Set only on an async request whose job waits for another profile's propagation to
+        finish first; names that profile.
     affected_users:
       type: integer
     failed_users:
@@ -622,11 +640,17 @@ PropagateResponse:
         type: string
     applied:
       type: boolean
-      description: False on dry run, true when changes were persisted.
+      description: False on a dry run and on an async request, true when changes were persisted.
     vk_sync_errors:
       type: array
       items:
         type: string
+    affected_entities:
+      type: integer
+      description: Teams, business units and customers holding the profile that were updated.
+    failed_entities:
+      type: integer
+      description: Teams, business units and customers holding the profile that could not be updated.
 
 CloneProfileRequest:
   type: object
