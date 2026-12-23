@@ -833,6 +833,28 @@ func inferenceFileIDs(req *schemas.BifrostRequest) []string {
 	return ids
 }
 
+// storedResponseProviders are the base providers whose Responses API keeps a created response at
+// the upstream, reachable afterwards by its id (retrieve, delete, cancel, input_items and
+// previous_response_id). Bifrost serves the Responses API on every other provider by converting to
+// that provider's own API, which keeps nothing the id can reach, so recording a creator there would
+// only write rows nobody reads.
+var storedResponseProviders = map[schemas.ModelProvider]struct{}{
+	schemas.OpenAI: {},
+	schemas.Azure:  {},
+}
+
+// providerStoresResponses reports whether provider, or the base a custom provider is built on, is
+// one of storedResponseProviders. Time O(1): no read for OpenAI or Azure, one configuration read
+// for any other name; it runs only when a create produced a response id.
+func (p *GovernancePlugin) providerStoresResponses(provider string) bool {
+	name := schemas.ModelProvider(provider)
+	if _, ok := storedResponseProviders[name]; ok {
+		return true
+	}
+	_, ok := storedResponseProviders[configuredBaseProvider(p.inMemoryStore, name)]
+	return ok
+}
+
 // equivalentProviders returns the provider names under which an object on provider may have been
 // recorded: provider itself, and every configured provider that reaches the same upstream, a
 // custom provider and the base it is built on, or two custom providers on one base, when they
@@ -1509,6 +1531,9 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	storedResponseID := createdStoredResponseID(ctx, requestType, result)
 	if storedResponseID == "" {
 		storedResponseID = passthroughCreatedStoredResponseID(ctx, result)
+	}
+	if storedResponseID != "" && !p.providerStoresResponses(provider) {
+		storedResponseID = ""
 	}
 	switch {
 	case storedResponseID != "":

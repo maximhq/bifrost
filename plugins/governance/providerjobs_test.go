@@ -2265,6 +2265,74 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 	assert.Empty(t, owner("resp_whole"), "a deleted response is forgotten")
 }
 
+// A stored response is recorded only on providers whose Responses API stores it: OpenAI, Azure
+// and custom providers built on either. On Anthropic, Gemini, Bedrock and custom providers built on
+// them the Responses API is served by converting to the provider's own API, which keeps nothing the
+// id can reach, so their creates, whole, streamed or raw, write no row.
+func TestPostLLMHookRecordsStoredResponsesOnlyWhereTheProviderStoresThem(t *testing.T) {
+	store := newProviderObjectConfigStore(t)
+	providers := []string{"openai", "azure", "my-openai", "my-azure", "anthropic", "gemini", "bedrock", "my-anthropic"}
+	configs := make([]configstoreTables.TableVirtualKeyProviderConfig, 0, len(providers))
+	for _, name := range providers {
+		configs = append(configs, buildProviderConfig(name, []string{"*"}))
+	}
+	plugin := newAccessTestPlugin(t, buildVirtualKeyWithProviders("vk-mcp-stamp", mcpTestVKValue, "stored-response-providers", configs), nil)
+	plugin.configStore = store
+	plugin.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI:    {},
+		schemas.Azure:     {},
+		schemas.Anthropic: {},
+		schemas.Gemini:    {},
+		schemas.Bedrock:   {},
+		"my-openai":       {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+		"my-azure":        {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Azure}},
+		"my-anthropic":    {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}},
+	}}
+	owner := func(provider, id string) string {
+		rows, err := store.GetProviderObjectsByIDs(context.Background(), []string{configstoreTables.ProviderObjectID(configstoreTables.ProviderObjectKindResponse, provider, id)})
+		require.NoError(t, err)
+		if len(rows) == 0 {
+			return ""
+		}
+		return rows[0].VirtualKeyID
+	}
+	run := func(t *testing.T, req *schemas.BifrostRequest, results ...*schemas.BifrostResponse) {
+		t.Helper()
+		ctx := presentCtx(mcpTestVKValue)
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit)
+		for _, result := range results {
+			_, _, err = plugin.PostLLMHook(ctx, result, nil)
+			require.NoError(t, err)
+		}
+	}
+	stores := map[string]bool{"openai": true, "azure": true, "my-openai": true, "my-azure": true}
+	for _, provider := range providers {
+		t.Run(provider, func(t *testing.T) {
+			name := schemas.ModelProvider(provider)
+			extra := func(requestType schemas.RequestType) schemas.BifrostResponseExtraFields {
+				return schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: name}
+			}
+			wholeID, streamID, rawID := "resp_whole_"+provider, "resp_stream_"+provider, "resp_raw_"+provider
+			run(t, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: name, Model: "m"}},
+				&schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: new(wholeID), ExtraFields: extra(schemas.ResponsesRequest)}})
+			run(t, &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: name, Model: "m"}},
+				&schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCreated,
+					Response: &schemas.BifrostResponsesResponse{ID: new(streamID)}, ExtraFields: extra(schemas.ResponsesStreamRequest)}})
+			run(t, &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: name, Method: "POST", Path: "/v1/responses", Body: []byte(`{"model":"m","input":"x"}`)}},
+				&schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte(`{"id":"` + rawID + `","object":"response"}`), ExtraFields: extra(schemas.PassthroughRequest)}})
+			want := ""
+			if stores[provider] {
+				want = "vk-mcp-stamp"
+			}
+			assert.Equal(t, want, owner(provider, wholeID), "whole create")
+			assert.Equal(t, want, owner(provider, streamID), "streamed create")
+			assert.Equal(t, want, owner(provider, rawID), "raw create")
+		})
+	}
+}
+
 // mergedExtraParamsCtx is presentCtx for a request whose extra_params are merged into the body
 // sent to the provider.
 func mergedExtraParamsCtx(virtualKeyValue string) *schemas.BifrostContext {
