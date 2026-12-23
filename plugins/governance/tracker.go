@@ -352,6 +352,16 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 		}
 		t.logger.Error("failed to dump budgets to database: %v", err)
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	dumper = t.store.GetLimitCounterDumper(ctx, nil)
+	if err := dumper(ctx); err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return
+		}
+		t.logger.Error("failed to dump limit counters to database: %v", err)
+	}
 
 	// ==== PART 4: Sweep expired billing-idempotency keys ====
 	t.sweepBilled()
@@ -547,6 +557,10 @@ func (t *UsageTracker) Cleanup() error {
 	dumper = t.store.GetRateLimitDumper(context.Background(), nil, nil)
 	if err := dumper(context.Background()); err != nil {
 		t.logger.Error("final rate-limit dump on shutdown failed: %v", err)
+	}
+	dumper = t.store.GetLimitCounterDumper(context.Background(), nil)
+	if err := dumper(context.Background()); err != nil {
+		t.logger.Error("final limit counter dump on shutdown failed: %v", err)
 	}
 
 	t.logger.Debug("usage tracker cleanup completed")

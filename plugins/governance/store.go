@@ -2,6 +2,7 @@
 package governance
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -295,6 +297,7 @@ type GovernanceStore interface {
 	// Dump operations capture counters and return a writer to invoke after releasing accounting locks.
 	GetRateLimitDumper(ctx context.Context, tokenBaselines map[string]int64, requestBaselines map[string]int64) func(context.Context) error
 	GetBudgetDumper(ctx context.Context, baselines map[string]float64) func(context.Context) error
+	GetLimitCounterDumper(ctx context.Context, remote RemoteUsage) func(context.Context) error
 	// Budget and rate limit status queries for routing with baseline support
 	// GetBudgetAndRateLimitStatus reports how close the request is to what it answers to for a
 	// provider and model pair, read from the access on its grant. Routing asks this before an attempt's
@@ -321,7 +324,8 @@ const (
 )
 
 // NewLocalGovernanceStore creates a governance store over live, whose collections must already be
-// loaded. It seeds budget and rate limit usage from the limits live holds, and follows every later
+// loaded. It seeds budget and rate limit usage from the limits live holds, loads the saved counters of
+// the limits with windows, and follows every later
 // change to them, to model configs, and through them to the keys lookups use. Close stops that.
 //
 // The modelCatalog parameter is optional (can be nil) and enables cross-provider model matching
@@ -338,6 +342,10 @@ func NewLocalGovernanceStore(ctx context.Context, logger schemas.Logger, configS
 		modelCatalog: modelCatalog,
 	}
 	if err := store.createTables(ctx); err != nil {
+		store.dropTables()
+		return nil, err
+	}
+	if err := store.loadLimitCounters(ctx); err != nil {
 		store.dropTables()
 		return nil, err
 	}
@@ -3653,6 +3661,193 @@ func (gs *LocalGovernanceStore) writeBudgetRows(ctx context.Context, rows []budg
 		}
 	}
 	return nil
+}
+
+// counterPageSize is how many saved counters one read at startup returns.
+const counterPageSize = 5000
+
+// limitCounterKeyColumns is the primary key of a saved counter.
+const limitCounterKeyColumns = "window_id, consumer_type, consumer_id"
+
+// loadLimitCounters reads the saved counters of the windows the live store holds, page by page in key
+// order. It fails rather than start a counter it could not read at zero, since the next save would then
+// write that zero over the usage already spent.
+func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
+	if gs.configStore == nil {
+		return nil
+	}
+	var last configstoreTables.TableLimitCounter
+	for {
+		var page []configstoreTables.TableLimitCounter
+		if err := gs.configStore.DB().WithContext(ctx).
+			Where("("+limitCounterKeyColumns+") > (?, ?, ?)", last.WindowID, last.ConsumerType, last.ConsumerID).
+			Order(limitCounterKeyColumns).Limit(counterPageSize).Find(&page).Error; err != nil {
+			return fmt.Errorf("failed to load limit counters: %w", err)
+		}
+		for i := range page {
+			row := &page[i]
+			if _, _, ok := gs.limitOfWindow(row.WindowID); !ok {
+				continue
+			}
+			st := CounterState{TotalUsage: CounterUsage{Cost: row.Cost, Tokens: row.Tokens, Requests: row.Requests}}
+			if row.WindowStart != nil {
+				st.Start = unixNanos(*row.WindowStart)
+			}
+			if row.UsageResetAt != nil {
+				st.ResetAt = unixNanos(*row.UsageResetAt)
+			}
+			if row.PeriodsFrom != nil {
+				st.PeriodsFrom = unixNanos(*row.PeriodsFrom)
+			}
+			key := CounterKey{WindowID: row.WindowID, ConsumerType: row.ConsumerType, ConsumerID: row.ConsumerID}
+			gs.limitCounters.Put(key, &st)
+		}
+		if len(page) < counterPageSize {
+			return nil
+		}
+		last = page[len(page)-1]
+	}
+}
+
+// GetLimitCounterDumper captures every counter of a held window, with what remote returns for it added,
+// and returns their database writer. The capture does no database I/O, so a caller can release its
+// accounting locks before it writes.
+func (gs *LocalGovernanceStore) GetLimitCounterDumper(_ context.Context, remote RemoteUsage) func(context.Context) error {
+	if gs.configStore == nil {
+		return func(context.Context) error { return nil }
+	}
+	var rows []configstoreTables.TableLimitCounter
+	gs.limitCounters.Range(func(key CounterKey, st *CounterState) bool {
+		if _, _, ok := gs.limitOfWindow(key.WindowID); !ok {
+			return true
+		}
+		used := st.TotalUsage
+		if remote != nil {
+			used.add(remote(key))
+		}
+		rows = append(rows, configstoreTables.TableLimitCounter{
+			WindowID: key.WindowID, ConsumerType: key.ConsumerType, ConsumerID: key.ConsumerID,
+			Cost: used.Cost, Tokens: used.Tokens, Requests: used.Requests,
+			WindowStart: savedInstant(st.Start), UsageResetAt: savedInstant(st.ResetAt), PeriodsFrom: savedInstant(st.PeriodsFrom),
+		})
+		return true
+	})
+	// One order for every node, so two saving at once take their row locks in the same sequence.
+	slices.SortFunc(rows, func(a, b configstoreTables.TableLimitCounter) int {
+		return compareCounterKeys(CounterKey{WindowID: a.WindowID, ConsumerType: a.ConsumerType, ConsumerID: a.ConsumerID},
+			CounterKey{WindowID: b.WindowID, ConsumerType: b.ConsumerType, ConsumerID: b.ConsumerID})
+	})
+	return func(ctx context.Context) error { return gs.writeLimitCounters(ctx, rows) }
+}
+
+// compareCounterKeys is the order in which a save takes the rows of saved counters.
+func compareCounterKeys(a, b CounterKey) int {
+	return cmp.Or(strings.Compare(a.WindowID, b.WindowID), strings.Compare(a.ConsumerType, b.ConsumerType), strings.Compare(a.ConsumerID, b.ConsumerID))
+}
+
+// savedInstant is the column value of a counter's instant: UTC, and NULL for one that is not known.
+func savedInstant(nanos int64) *time.Time {
+	if nanos == 0 {
+		return nil
+	}
+	t := timeOfNanos(nanos, time.UTC)
+	return &t
+}
+
+// limitCounterSaved is when a save writes over a counter's row: the row was cleared no later and holds
+// something else. A counter captured before a reset another node has saved therefore never brings the cleared
+// usage back, and an idle counter gets no new row version. A counter that was never cleared (its
+// usage_reset_at is NULL) counts from the start of its period, so it writes over a row cleared at that start
+// or before. A new period clears the counter too, so the row's window_start is not asked: it is later than the
+// capture's when the window's period was made longer since.
+const limitCounterSaved = "(governance_limit_counters.usage_reset_at IS NULL OR governance_limit_counters.usage_reset_at <= COALESCE(excluded.usage_reset_at, excluded.window_start))" +
+	" AND (governance_limit_counters.cost <> excluded.cost OR governance_limit_counters.tokens <> excluded.tokens" +
+	" OR governance_limit_counters.requests <> excluded.requests" +
+	" OR governance_limit_counters.window_start IS DISTINCT FROM excluded.window_start" +
+	" OR governance_limit_counters.usage_reset_at IS DISTINCT FROM excluded.usage_reset_at)"
+
+// writeLimitCounters saves captured counters in batches, making the row of a counter saved for the first
+// time, so no row stays locked for the whole sweep. Only changedCounters are written: the statement locks
+// every row it is given, also one it then leaves as it is. The IDs of the v2 rows a counter was made from
+// are left as they are.
+func (gs *LocalGovernanceStore) writeLimitCounters(ctx context.Context, rows []configstoreTables.TableLimitCounter) error {
+	for batch := range slices.Chunk(rows, dumpBatchSize) {
+		changed, err := gs.changedCounters(ctx, batch)
+		if err == nil && len(changed) > 0 {
+			err = gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+				return tx.WithContext(ctx).Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "window_id"}, {Name: "consumer_type"}, {Name: "consumer_id"}},
+					DoUpdates: clause.AssignmentColumns([]string{"cost", "tokens", "requests", "window_start", "usage_reset_at"}),
+					Where:     clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: limitCounterSaved}}},
+				}).Create(&changed).Error
+			})
+		}
+		if isDumpDeadlock(err) {
+			// Another node is writing these rows. The usage stays in memory, so the next cycle saves it.
+			gs.logger.Debug("Limit counter dump chunk encountered deadlock (another node is updating) - will retry next cycle")
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to dump limit counters to database: %w", err)
+		}
+	}
+	return nil
+}
+
+// changedCounters returns the counters of batch, in their order, whose row is missing or differs in a column
+// a save updates. It reads the rows without locking them, so an idle counter's row stays free for others.
+func (gs *LocalGovernanceStore) changedCounters(ctx context.Context, batch []configstoreTables.TableLimitCounter) ([]configstoreTables.TableLimitCounter, error) {
+	var rows []configstoreTables.TableLimitCounter
+	if err := savedCountersOf(gs.configStore.DB().WithContext(ctx), batch).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	saved := make(map[CounterKey]*configstoreTables.TableLimitCounter, len(rows))
+	for i := range rows {
+		saved[CounterKey{WindowID: rows[i].WindowID, ConsumerType: rows[i].ConsumerType, ConsumerID: rows[i].ConsumerID}] = &rows[i]
+	}
+	var changed []configstoreTables.TableLimitCounter
+	for _, c := range batch {
+		row := saved[CounterKey{WindowID: c.WindowID, ConsumerType: c.ConsumerType, ConsumerID: c.ConsumerID}]
+		if row == nil || row.Cost != c.Cost || row.Tokens != c.Tokens || row.Requests != c.Requests ||
+			!sameSavedInstant(row.WindowStart, c.WindowStart) || !sameSavedInstant(row.UsageResetAt, c.UsageResetAt) {
+			changed = append(changed, c)
+		}
+	}
+	return changed, nil
+}
+
+// savedCountersOf selects the rows of the counters in batch. On Postgres it looks up one row for each by the
+// whole key, whatever the table's statistics say. With a list per column Postgres reads whole windows until the table
+// is analyzed, so the first save of many counters would take time quadratic in their number.
+func savedCountersOf(db *gorm.DB, batch []configstoreTables.TableLimitCounter) *gorm.DB {
+	windows, types, ids := make([]string, len(batch)), make([]string, len(batch)), make([]string, len(batch))
+	for i := range batch {
+		windows[i], types[i], ids[i] = batch[i].WindowID, batch[i].ConsumerType, batch[i].ConsumerID
+	}
+	if supportsBatchedDump(db) {
+		_, w := queryscope.InSet(db, windows)
+		_, t := queryscope.InSet(db, types)
+		_, c := queryscope.InSet(db, ids)
+		return db.Table("unnest(?::text[], ?::text[], ?::text[]) AS v(w, t, c)", w, t, c).Select("counter.*").
+			Joins("CROSS JOIN LATERAL (SELECT * FROM governance_limit_counters WHERE window_id = v.w AND consumer_type = v.t AND consumer_id = v.c LIMIT 1) AS counter")
+	}
+	return db.Where(queryscope.InStrings(db, "window_id", sortedUnique(windows))).Where(queryscope.InStrings(db, "consumer_type", sortedUnique(types))).
+		Where(queryscope.InStrings(db, "consumer_id", sortedUnique(ids)))
+}
+
+// sortedUnique sorts ids and drops the repeated ones, in place.
+func sortedUnique(ids []string) []string {
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+// sameSavedInstant reports whether a row's instant is the one a counter would save. Postgres keeps
+// microseconds, so less than one apart is the same instant, whatever the time zone it was read in.
+func sameSavedInstant(row, counter *time.Time) bool {
+	if row == nil || counter == nil {
+		return row == counter
+	}
+	return row.Sub(*counter).Abs() < time.Microsecond
 }
 
 // DATABASE METHODS
