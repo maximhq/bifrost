@@ -137,6 +137,9 @@ func SyncMCPLibraryPublicOnly(ctx context.Context, url string, store configstore
 	return syncMCPLibraryFrom(ctx, url, true, store)
 }
 
+// syncMCPLibraryFrom fetches the MCP library catalog at url and stores it, returning the number
+// of servers stored. publicOnly selects the fetch rule: true holds every connection and redirect
+// hop to a public address and refuses file://, false is the config.json rule.
 func syncMCPLibraryFrom(ctx context.Context, url string, publicOnly bool, store configstore.ConfigStore) (int, error) {
 	if url == "" {
 		url = DefaultMCPLibraryURL

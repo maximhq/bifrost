@@ -6555,6 +6555,48 @@ func TestRollbackFrameworkConfigURLPublicOnlyColumnsKeepsTheMarks(t *testing.T) 
 	assert.True(t, cfg.PricingURLPublicOnly, "the mark on the API-saved URL survives")
 }
 
+// olderFrameworkConfig is framework_configs as a binary from before the public-only marks
+// knows it: the same table without the three mark columns.
+type olderFrameworkConfig struct {
+	ID         uint    `gorm:"primaryKey;autoIncrement"`
+	PricingURL *string `gorm:"type:text"`
+}
+
+// TableName maps olderFrameworkConfig to framework_configs.
+func (olderFrameworkConfig) TableName() string { return "framework_configs" }
+
+// TestFrameworkConfigURLPublicOnlyMarksResetByAnOlderWriter pins what a rollback does to the
+// marks: an older binary's UpdateFrameworkConfig deletes the row and inserts one without the mark
+// columns, so after it saves once, the new binary reads every mark back false while the URL stays.
+// That is why the docs say to re-save an API-set catalog URL after a rollback and re-upgrade.
+func TestFrameworkConfigURLPublicOnlyMarksResetByAnOlderWriter(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableFrameworkConfig{}))
+	store := &RDBConfigStore{logger: testMigrationLogger}
+	store.db.Store(db)
+	saved := "https://catalog.example.com/pricing.json"
+	require.NoError(t, store.UpdateFrameworkConfig(ctx, &tables.TableFrameworkConfig{
+		PricingURL: &saved, PricingURLPublicOnly: true, ModelParametersURLPublicOnly: true, MCPLibraryURLPublicOnly: true,
+	}))
+
+	// The older binary's save, as v2.10.0's UpdateFrameworkConfig makes it.
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&olderFrameworkConfig{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&olderFrameworkConfig{PricingURL: &saved}).Error
+	}))
+
+	cfg, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, saved, *cfg.PricingURL, "the URL stays")
+	assert.False(t, cfg.PricingURLPublicOnly)
+	assert.False(t, cfg.ModelParametersURLPublicOnly)
+	assert.False(t, cfg.MCPLibraryURLPublicOnly)
+}
+
 // The add_framework_config_url_public_only_columns step gives framework_configs one mark per
 // catalog URL saving whether it was set through the API. An existing row keeps its URLs, and its
 // marks read back false (the config.json rule), so an upgrade changes no fetch.

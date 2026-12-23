@@ -46,6 +46,10 @@ Transfer the files to your air-gapped host (or bake them into your container ima
 An absolute `file://` URL takes three slashes followed by the path. Relative references are also accepted (`file://./pricing.json` or `file:./pricing.json`) and resolve against the Bifrost process working directory.
 </Note>
 
+<Note>
+Set private-network and `file://` catalog URLs in `config.json`. A pricing, model parameters or MCP library URL saved through the API or the dashboard must be a public `http(s)` address, and every sync fetches it under that same public-address rule. Bifrost records which URLs were saved through the API. After an upgrade to this behavior, or after a rollback to an older version and a re-upgrade, save each API-set catalog URL again to put it under the public-address rule: until then it is fetched as if `config.json` had set it.
+</Note>
+
 **3. Ensure the files are accessible** to the Bifrost process at the configured paths before starting.
 
 ---

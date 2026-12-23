@@ -2740,8 +2740,8 @@ func TestUpdateConfig_MarksAPISavedURLsPublicOnly(t *testing.T) {
 	mirror := "http://10.0.0.5/pricing.json"
 	require.NoError(t, store.UpdateFrameworkConfig(bgCtx(), &configtables.TableFrameworkConfig{
 		PricingURL:         &mirror,
-		ModelParametersURL: bifrost.Ptr(modelcatalog.DefaultModelParametersURL),
-		MCPLibraryURL:      bifrost.Ptr(modelcatalog.DefaultMCPLibraryURL),
+		ModelParametersURL: new(modelcatalog.DefaultModelParametersURL),
+		MCPLibraryURL:      new(modelcatalog.DefaultMCPLibraryURL),
 	}))
 	customURL := newDatasheetServer(t).URL
 
