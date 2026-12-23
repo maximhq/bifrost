@@ -180,6 +180,13 @@ Lists the models your key can use from GMI Cloud's `/v1/models`, prefixed with `
 **Fix**: Add the model's price as a [pricing override](/providers/custom-pricing)
 </Accordion>
 
+<Accordion title="Existing custom provider named gmi">
+**Severity**: Low
+**Behavior**: `gmi` is now a built-in provider name. A custom provider already named `gmi` keeps serving requests, but its settings can no longer be saved and its `config.json` entry is skipped
+**Impact**: Changes to that custom provider are rejected
+**Fix**: Open **Model Providers**. The dashboard flags the custom provider and suggests recreating it under another name, such as `gmi-custom`, or switching to the built-in GMI Cloud provider
+</Accordion>
+
 <Accordion title="Parameter Filtering">
 **Severity**: Low
 **Behavior**: OpenAI-specific parameters filtered out
