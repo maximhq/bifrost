@@ -5383,6 +5383,8 @@ var metadataSystemKeys = map[string]struct{}{
 	"isAsyncRequest":     {},
 	MetadataSkipRequests: {},
 	MetadataSkipTokens:   {},
+	// A bool the transport sets, not a caller label, so it is no use as a filter value.
+	MetadataUsageNotCharged: {},
 }
 
 // isMetadataSystemKey reports whether a metadata key is the system's rather than the caller's, and

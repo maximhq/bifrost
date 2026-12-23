@@ -1,0 +1,1 @@
+- feat: a request the transport marks as paid outside the gateway (a ChatGPT sign-in passthrough call with `exclude_chatgpt_passthrough_from_limits` on) is charged to no budget or rate limit, and no limit id is recorded on its log row

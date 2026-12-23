@@ -833,6 +833,89 @@ func TestAccounting_RefusedPassthroughIsNotARequest(t *testing.T) {
 	}
 }
 
+// A ChatGPT sign-in passthrough call on a deployment that leaves those out of limits runs on the
+// caller's ChatGPT plan, so it is neither checked against nor charged to anything the gateway funds.
+// The transport marks it with BifrostContextKeyUsageNotCharged and BifrostContextKeySkipBudgetAndRateLimits.
+// A key whose budget and rate limit are both spent is still served, nothing moves its counters, and no
+// limit id is stamped for the log row, so the usage sync cannot rebuild a counter from it either. The
+// same key without the mark is refused, and the mark does not widen what models the key may use.
+func TestAccounting_UsageNotChargedPassthroughIsNeitherCheckedNorCharged(t *testing.T) {
+	const model = "gpt-5.5"
+	fixture := func(t *testing.T) (*GovernancePlugin, GovernanceStore) {
+		t.Helper()
+		logger := NewMockLogger()
+		budget := buildBudgetWithUsage("budget-vk", 10, 10, "1h")
+		rl := buildRateLimitWithUsage("rl-vk", 1000, 1000, 5, 5)
+		vk := buildVirtualKeyWithRateLimit("vk-codex", "sk-bf-codex", "Codex VK", rl)
+		vkID := vk.ID
+		budget.VirtualKeyID = &vkID
+		vk.Budgets = []configstoreTables.TableBudget{*budget}
+		vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{buildProviderConfig("openai", []string{model})}
+		store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+			Budgets:     []configstoreTables.TableBudget{*budget},
+			RateLimits:  []configstoreTables.TableRateLimit{*rl},
+		}, nil, nil)
+		require.NoError(t, err)
+		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+		return plugin, store
+	}
+	codexTurn := func(model string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{
+			RequestType: schemas.PassthroughStreamRequest,
+			PassthroughRequest: &schemas.BifrostPassthroughRequest{
+				Provider: schemas.OpenAI, BaseProvider: schemas.OpenAI, Model: model, Method: "POST",
+				Path: "/backend-api/codex/responses", UpstreamURL: "https://chatgpt.com",
+			},
+		}
+	}
+	markNotCharged := func(ctx *schemas.BifrostContext) {
+		ctx.SetValue(schemas.BifrostContextKeyUsageNotCharged, true)
+		ctx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
+	}
+
+	t.Run("unmarked call on a spent key is refused", func(t *testing.T) {
+		plugin, _ := fixture(t)
+		_, shortCircuit, err := plugin.PreLLMHook(presentCtx("sk-bf-codex"), codexTurn(model))
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "the key's budget and rate limit are spent")
+	})
+
+	t.Run("marked call is served and charged nothing", func(t *testing.T) {
+		plugin, store := fixture(t)
+		ctx := presentCtx("sk-bf-codex")
+		markNotCharged(ctx)
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, codexTurn(model))
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit, "a call the caller's ChatGPT plan pays for is not held to the gateway's limits")
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		response := passthroughResponseWithUsage(schemas.PassthroughStreamRequest, model, 5000)
+		response.PassthroughResponse.ExtraFields.Provider = schemas.OpenAI
+		_, _, err = plugin.PostLLMHook(ctx, response, nil)
+		require.NoError(t, err)
+		settleAccounting(t, plugin)
+
+		data := store.GetGovernanceData(context.Background())
+		assert.Equal(t, int64(1000), data.RateLimits["rl-vk"].TokenCurrentUsage, "no tokens are charged")
+		assert.Equal(t, int64(5), data.RateLimits["rl-vk"].RequestCurrentUsage, "no request is charged")
+		assert.InDelta(t, 10.0, data.Budgets["budget-vk"].CurrentUsage, 1e-9, "no cost is charged")
+		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs), "no budget id may reach the log row")
+		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs), "no rate limit id may reach the log row")
+	})
+
+	t.Run("marked call is still held to the key's models", func(t *testing.T) {
+		plugin, _ := fixture(t)
+		ctx := presentCtx("sk-bf-codex")
+		markNotCharged(ctx)
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, codexTurn("gpt-4o"))
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "leaving a call out of limits does not widen what the key may use")
+	})
+}
+
 // BenchmarkResponseSucceeded measures the success check the async accounting worker runs once per
 // settled request: a passthrough response with an upstream error status and a chat response.
 func BenchmarkResponseSucceeded(b *testing.B) {

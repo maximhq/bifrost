@@ -109,7 +109,7 @@ func (p *LoggerPlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schemas.Bi
 	entry.ClientIP = optionalString(p.clientIPFromContext(ctx))
 	// The same metadata LLM and MCP rows carry: the configured logging headers, every x-bf-lh-*
 	// label, the x-bf-dim-* dimensions, and the virtual key's metadata on top.
-	entry.MetadataParsed = mergeVirtualKeyMetadata(p.captureLoggingHeaders(ctx), ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
 	entry.RequestHeadersParsed = relayMatchedHeaders(req)
 	// The body is captured under the policy as the context stands now, or provisionally while
 	// governance has yet to resolve the presented key or the named project (its pre-hook runs
@@ -177,7 +177,7 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	applyRelayGrantAttribution(ctx, entry)
 	// Merged again here, as PostLLMHook does: the key's metadata is stamped by governance, which may
 	// run after this plugin's pre-hook, and the key's values win over caller-sent labels.
-	entry.MetadataParsed = mergeVirtualKeyMetadata(entry.MetadataParsed, ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(entry.MetadataParsed, ctx), ctx)
 	// The pre-hook already recorded the correlation on a pending row; only a row built here (an
 	// evicted call's update, or a call the pre-hook never saw) reads it again.
 	if pending == nil {
