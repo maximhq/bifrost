@@ -840,7 +840,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
 	p.cfgMutex.RLock()
-	if !PresentedAnyCredential(ctx) && p.isVkMandatory != nil && *p.isVkMandatory {
+	if !presentedCredentialFor(ctx, evaluationRequest) && p.isVkMandatory != nil && *p.isVkMandatory {
 		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
 		if p.isEnterprise {
 			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
@@ -1296,6 +1296,12 @@ func (p *GovernancePlugin) PreRequestHook(ctx *schemas.BifrostContext, req *sche
 	// the answer off the permits. Asking the key again would answer a settled question from a second
 	// source. Nothing is refused here: this hook only stamps and prunes, and the funnel refuses.
 	if access == nil || unusablePermit(access) != nil {
+		// A model call admitted on a direct key alone where a credential is required is served,
+		// but no tool may run for it: a tool call needs a grant-bearing credential, so tools
+		// attached here would only be refused mid-loop. The empty list means no tool is attached.
+		if access == nil && p.directKeyOnlyUnderMandatoryAuth(ctx) {
+			ctx.SetValue(schemas.MCPContextKeyIncludeTools, noMCPToolsIncludeList)
+		}
 		return nil
 	}
 

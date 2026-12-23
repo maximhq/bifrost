@@ -331,6 +331,43 @@ func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
 }
 
+// presentedCredentialFor answers Evaluate's first step for one request: did it carry a credential
+// that counts for what it is asking to do? For a model call that is PresentedAnyCredential. A
+// direct key counts there because the caller is supplying the provider credential the call will
+// run on. A relay call and an MCP tool call are different: a relay runs on the credential stored
+// on the relay and a tool runs on the credentials stored for its MCP client, so the direct key is
+// never used and identifies no one. Only a grant-bearing credential (a virtual key or an
+// authenticated identity, such as a dashboard session) answers the question for them. Time O(1);
+// no allocation.
+func presentedCredentialFor(ctx *schemas.BifrostContext, req *EvaluationRequest) bool {
+	if ctx == nil {
+		return false
+	}
+	if req != nil {
+		switch req.RequestType {
+		case schemas.RelayRequest, schemas.MCPToolExecutionRequest:
+			return presentedGrantBearingCredential(ctx)
+		}
+	}
+	return PresentedAnyCredential(ctx)
+}
+
+// noMCPToolsIncludeList is the include-tools value that attaches no tool. It is boxed once so
+// stamping it on a request does not allocate; consumers only read it.
+var noMCPToolsIncludeList any = []string{}
+
+// directKeyOnlyUnderMandatoryAuth reports whether a credential is required on this deployment and
+// the request's only credential is a direct provider key. Such a model call is admitted, but a
+// tool call for it would be refused, so PreRequestHook attaches no tools. Time O(1); no allocation.
+func (p *GovernancePlugin) directKeyOnlyUnderMandatoryAuth(ctx *schemas.BifrostContext) bool {
+	if !hasDirectKeyAuth(ctx) || presentedGrantBearingCredential(ctx) {
+		return false
+	}
+	p.cfgMutex.RLock()
+	defer p.cfgMutex.RUnlock()
+	return p.isVkMandatory != nil && *p.isVkMandatory
+}
+
 // PresentedCredentialResolved reports whether the credential the request presented resolved to
 // usable access. It is the second admission question realtime asks after PresentedAnyCredential:
 // not "was something presented" but "did what was presented turn out to exist". It reads the

@@ -266,6 +266,71 @@ func TestGovernancePlugin_Evaluate_DirectKeySatisfiesMandatoryAuth(t *testing.T)
 	assertDecision(t, DecisionAllow, result)
 }
 
+// directKeyOnlyCtx is a request context whose only credential is a direct provider key.
+func directKeyOnlyCtx() *schemas.BifrostContext {
+	ctx := emptyCtx()
+	ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{
+		ID:    "header-provided",
+		Name:  "header-provided",
+		Value: schemas.SecretVar{Val: "sk-real-openai-key"},
+	})
+	return ctx
+}
+
+// newMandatoryAuthPlugin returns a plugin with no keys loaded whose deployment requires a
+// credential on every request when mandatory is true.
+func newMandatoryAuthPlugin(t *testing.T, mandatory bool) *GovernancePlugin {
+	t.Helper()
+	logger := NewMockLogger()
+	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
+	require.NoError(t, err)
+	return &GovernancePlugin{
+		store:         store,
+		resolver:      NewBudgetResolver(store, nil, logger, nil),
+		isVkMandatory: &mandatory,
+	}
+}
+
+// A direct key is the provider credential a model call runs on, so it answers the
+// credential question for a model call only. An MCP tool call and a relay call run on
+// credentials stored in Bifrost and never use it, so where a credential is required a
+// direct key alone is refused there with 401, as a request with no credential is.
+func TestGovernancePlugin_Evaluate_DirectKeyAloneDoesNotCoverToolOrRelayCalls(t *testing.T) {
+	for _, requestType := range []schemas.RequestType{schemas.MCPToolExecutionRequest, schemas.RelayRequest} {
+		t.Run(string(requestType), func(t *testing.T) {
+			plugin := newMandatoryAuthPlugin(t, true)
+			_, bifrostErr := plugin.Evaluate(directKeyOnlyCtx(), &EvaluationRequest{RequestType: requestType})
+			require.NotNil(t, bifrostErr, "a direct key alone must not admit the %s call when a credential is required", requestType)
+			require.NotNil(t, bifrostErr.StatusCode)
+			assert.Equal(t, 401, *bifrostErr.StatusCode)
+			require.NotNil(t, bifrostErr.Type)
+			assert.Equal(t, "virtual_key_required", *bifrostErr.Type)
+		})
+	}
+}
+
+// Where no credential is required, a tool or relay call carrying only a direct key is
+// admitted as any key-less request is, and a model call on a direct key keeps working
+// where one is required.
+func TestGovernancePlugin_Evaluate_DirectKeyUnchangedOutsideToolAndRelayCalls(t *testing.T) {
+	for _, requestType := range []schemas.RequestType{schemas.MCPToolExecutionRequest, schemas.RelayRequest} {
+		t.Run(string(requestType)+" with auth optional", func(t *testing.T) {
+			result, bifrostErr := newMandatoryAuthPlugin(t, false).Evaluate(directKeyOnlyCtx(), &EvaluationRequest{RequestType: requestType})
+			require.Nil(t, bifrostErr)
+			assertDecision(t, DecisionAllow, result)
+		})
+	}
+	t.Run("chat completion with auth required", func(t *testing.T) {
+		result, bifrostErr := newMandatoryAuthPlugin(t, true).Evaluate(directKeyOnlyCtx(), &EvaluationRequest{
+			Provider:    schemas.OpenAI,
+			Model:       "gpt-4o",
+			RequestType: schemas.ChatCompletionRequest,
+		})
+		require.Nil(t, bifrostErr)
+		assertDecision(t, DecisionAllow, result)
+	})
+}
+
 // TestGovernancePlugin_Evaluate_HeaderWithoutContextDoesNotSatisfyMandatoryAuth verifies callers cannot spoof direct-key auth with only a request header.
 func TestGovernancePlugin_Evaluate_HeaderWithoutContextDoesNotSatisfyMandatoryAuth(t *testing.T) {
 	logger := NewMockLogger()
