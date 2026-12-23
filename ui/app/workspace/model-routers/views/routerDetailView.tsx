@@ -95,13 +95,13 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 	}, [applyFrom, config.saveCount, setSuggestionsView]);
 	// A decision-model router's draft is checked by a job the draft bar starts.
 	const checkBaseline = decisionCheckBaseline(data?.decision);
-	const impactCheck = useImpactCheckStart(routerId, config.staging.active, checkBaseline);
+	const impactCheck = useImpactCheckStart(routerId, config.staging.forKind, checkBaseline);
 	// The check selected on the page, read while it runs, so the draft bar
 	// offers it again instead of a new one until it ends.
 	const [selectedCheckId, setSelectedCheckId] = useQueryState("check", impactCheckParser);
-	// What a check is of: the staged tier examples. While none is staged, the
-	// check is still read, so it is stopped or let go once it ends.
-	const checkStaged = config.staging.active.filter((entry) => entry.kind === "examples").length;
+	// What a check is of: the staged tier examples and signals. While none is
+	// staged, the check is still read, so it is stopped or let go once it ends.
+	const checkStaged = config.staging.active.filter((entry) => entry.list === "examples" || entry.list === "signals").length;
 	const followsCheck = Boolean(selectedCheckId);
 	const [selectedCheckRuns, setSelectedCheckRuns] = useState(true);
 	const { currentData: selectedCheck, error: selectedCheckError } = useGetComplexityImpactCheckQuery(
@@ -316,7 +316,7 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 							enabled={Boolean(data.suggestions?.enabled)}
 							lookbackDays={data.suggestions?.lookback_days ?? config.live.suggestions.lookback_days}
 							kind={suggestionKind}
-							staged={config.staging.active}
+							staged={config.staging.forKind}
 							tierCounts={tierCounts}
 							// The similarity cutoff and the capture status are the semantic
 							// classifier's: a decision-model router has neither.
@@ -345,12 +345,13 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 
 			{showSuggestions && config.staging.active.length > 0 && (
 				<SuggestionsDraftBar
-					groups={config.staging.active.length}
+					groups={config.staging.groups}
 					testsExamples={suggestionKind === "examples"}
 					startingCheck={impactCheck.starting}
 					testable={draftTestable(suggestionKind, data.classifier)}
 					checkWaitsForSave={suggestionKind === "examples" && config.derived.hasUnsavedDecisionCheckChanges}
 					onImpact={currentTab === "suggestions" && suggestionsView === "impact"}
+					reviewable={config.staging.forKind.length > 0}
 					canSave={config.canSave}
 					isSaving={config.isSaving}
 					error={config.submitError}

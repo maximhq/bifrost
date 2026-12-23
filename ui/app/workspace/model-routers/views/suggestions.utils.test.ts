@@ -1,11 +1,12 @@
 import { describe, expect, test } from "vitest";
 import { guidanceEdited, hydratedGuidanceEdited, type HydratedGuidance } from "./classifierFormSchema";
 import type { EditableKeywordConfig, Suggestion, SuggestionRun } from "@/lib/types/modelRouters";
+import { type AnalyzerFormValues, DEFAULT_FORM_VALUES, toAnalyzerPayload } from "./classifierFormSchema";
 import {
 	decisionCheckBaseline,
 	guidanceIsSavedWithStaged,
 	entryToUnstage,
-	stagedEntryOf,
+	draftBarAction,
 	stagingWaitsForSettings,
 	addPhrases,
 	availableWindows,
@@ -24,23 +25,32 @@ import {
 	runWindowDays,
 	stagedPhraseCount,
 	stillStaged,
+	stagedEntryFor,
+	stagedForKind,
+	stagedIds,
 	withStaged,
 	withStagedEdit,
 	withoutStaged,
 	exampleLists,
-	withExampleLists,
+	withCriteriaLists,
+	criteriaLists,
+	isSignal,
+	stagingListFor,
+	refusalMessage,
+	dragRows,
+	savedStagingLists,
 	stagingRoom,
 	stagingReady,
-	combinedRefusal,
 	draftTestable,
 	stagingRefusal,
 	impactCheckDraft,
+	listSections,
 	impactCheckEnded,
 	impactCheckProgress,
 	impactCheckSize,
 	MAX_IMPACT_REQUESTS,
 	type StagedSuggestion,
-	type SuggestionKind,
+	type StagingList,
 } from "./suggestions.utils";
 
 const bank: EditableKeywordConfig = {
@@ -88,38 +98,64 @@ describe("staging suggestions", () => {
 	});
 
 	test("forgets a staged suggestion whose phrases were removed from the list", () => {
-		const staged: StagedSuggestion[] = [
-			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password", "change my email"] },
-			{ id: "b", kind: "phrases", tier: "COMPLEX", phrases: ["plan a migration"] },
+		const staged = [
+			{ id: "a", tier: "SIMPLE" as const, list: "phrases" as const, phrases: ["reset my password", "change my email"] },
+			{ id: "b", tier: "COMPLEX" as const, list: "phrases" as const, phrases: ["plan a migration"] },
 		];
 		const keywords = addPhrases(bank, "SIMPLE", ["reset my password"]);
-		expect(stillStaged(staged, "phrases", keywords)).toEqual([
-			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password"] },
-		]);
+		expect(stillStaged(staged, () => keywords)).toEqual([{ id: "a", tier: "SIMPLE", list: "phrases", phrases: ["reset my password"] }]);
 		expect(stagedPhraseCount(staged)).toBe(3);
 	});
 
-	// The draft holds a semantic router's phrase lists and a decision-model
-	// router's examples at once, and the same text can be in both. A staged
-	// entry is matched only against the lists it was staged into, so taking it
-	// back never removes the other kind's item.
-	test("a staged entry belongs only to the lists it was staged into", () => {
-		const staged: StagedSuggestion[] = [
-			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password"] },
-			{ id: "b", kind: "examples", tier: "SIMPLE", phrases: ["Where is my order"] },
+	// A staged entry stands for an item the save will store, so it counts
+	// (shown as staged, marked accepted once saved) exactly while the save
+	// sends its list: the phrase lists always, a decision router's examples
+	// and signals while the decision block is in use, as the classifier or as
+	// the semantic classifier's fallback. Staged on a decision router, then
+	// saved after a switch, an example or signal is accepted when the save
+	// still stores it and not when it does not.
+	test("a staged entry counts exactly while the save stores its list", () => {
+		const phrase: StagedSuggestion = { id: "p", tier: "SIMPLE", list: "phrases", phrases: ["reset my password"] };
+		const example: StagedSuggestion = { id: "e", tier: "SIMPLE", list: "examples", phrases: ["Answer a direct question"] };
+		const signal: StagedSuggestion = { id: "s", tier: "SIMPLE", list: "signals", phrases: ["Recall one stored fact"] };
+		const criteria = {
+			...DEFAULT_FORM_VALUES.decision.criteria,
+			SIMPLE: { definition: "One short answer.", examples: ["Answer a direct question"], signals: ["Recall one stored fact"] },
+		};
+		const cases: Array<[AnalyzerFormValues["classifier"], AnalyzerFormValues["semantic"]["fallback"]]> = [
+			["decision", "none"],
+			["semantic", "decision"],
+			["semantic", "none"],
+			["semantic", "llm"],
 		];
-		const lists = addPhrases(bank, "SIMPLE", ["reset my password"]);
-		expect(stillStaged(staged, "phrases", lists)).toEqual([staged[0]]);
-		expect(stillStaged(staged, "examples", lists)).toEqual([staged[1]]);
+		for (const [classifier, fallback] of cases) {
+			const values: AnalyzerFormValues = {
+				...DEFAULT_FORM_VALUES,
+				classifier,
+				semantic: { ...DEFAULT_FORM_VALUES.semantic, fallback },
+				keywords: addPhrases(bank, "SIMPLE", ["reset my password"]),
+				decision: { ...DEFAULT_FORM_VALUES.decision, criteria },
+			};
+			const saved = savedStagingLists(values);
+			const active = stillStaged([phrase, example, signal], (list) =>
+				!saved.includes(list) ? undefined : list === "phrases" ? values.keywords : criteriaLists(values.decision.criteria, list),
+			).map((entry) => entry.id);
+			const payload = toAnalyzerPayload(values);
+			const stored = payload.decision?.criteria?.SIMPLE;
+			const name = `${classifier}, fallback ${fallback}`;
+			expect(active.includes("p"), name).toBe(payload.keywords.simple_keywords.includes("reset my password"));
+			expect(active.includes("e"), name).toBe(stored?.examples?.includes("Answer a direct question") ?? false);
+			expect(active.includes("s"), name).toBe(stored?.signals?.includes("Recall one stored fact") ?? false);
+		}
 	});
 
-	// One suggestion staged under each kind, as a classifier switch between
-	// the two stagings allows, keeps one entry per kind: restaging, unstaging
-	// or editing it under one kind leaves the other kind's entry, whose items
-	// are still in its lists, for its discard to take back out.
-	test("a suggestion keeps its entry of each kind staged", () => {
-		const asExamples: StagedSuggestion = { id: "g", kind: "examples", tier: "MEDIUM", phrases: ["Compare two plans"] };
-		const asPhrases: StagedSuggestion = { id: "g", kind: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
+	// One suggestion staged into two lists, as a classifier switch between
+	// the two stagings allows, keeps one entry per list: restaging,
+	// unstaging or editing it in one list leaves its entry in the other,
+	// whose items are still there, for its discard to take back out.
+	test("a suggestion keeps its entry in each list it was staged into", () => {
+		const asExamples: StagedSuggestion = { id: "g", list: "examples", tier: "MEDIUM", phrases: ["Compare two plans"] };
+		const asPhrases: StagedSuggestion = { id: "g", list: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
 		const both = withStaged([asExamples], asPhrases);
 		expect(both).toEqual([asExamples, asPhrases]);
 
@@ -135,31 +171,52 @@ describe("staging suggestions", () => {
 		]);
 	});
 
-	// Undo takes back what its accept staged: the entry of the kind it was
-	// staged as, even after the draft moved to the other kind and staged the
-	// suggestion again there.
-	// An Undo after the draft moved to another classifier still finds what
-	// its accept staged, in the lists of the kind it was staged as.
-	test("an unstage of another kind finds its entry in that kind's lists", () => {
-		const asExamples: StagedSuggestion = { id: "g", kind: "examples", tier: "MEDIUM", phrases: ["Compare two plans", "gone"] };
-		const asPhrases: StagedSuggestion = { id: "g", kind: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
-		const lists = (kind: SuggestionKind) =>
-			kind === "examples"
-				? { simple_keywords: [], medium_keywords: ["Compare two plans"], complex_keywords: [] }
-				: { simple_keywords: [], medium_keywords: ["compare plans"], complex_keywords: [] };
-		const staged = [asExamples, asPhrases];
+	// A decision-model draft's save stores the phrase lists too, so both of a
+	// suggestion's entries can be live at once; the one a row acts on is the
+	// entry in the lists the draft stages into.
+	// An Undo after the draft moved to a classifier whose save no longer
+	// stores the list still takes back what its accept staged there.
+	test("an unstage finds its entry in its own list after a classifier switch", () => {
+		const asExamples: StagedSuggestion = { id: "g", list: "examples", tier: "MEDIUM", phrases: ["Compare two plans", "gone"] };
+		const asSignal: StagedSuggestion = { id: "s", list: "signals", tier: "COMPLEX", phrases: ["multi-step plan"] };
+		const asPhrases: StagedSuggestion = { id: "g", list: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
+		const lists = (list: StagingList) =>
+			list === "phrases"
+				? { simple_keywords: [], medium_keywords: ["compare plans"], complex_keywords: [] }
+				: list === "examples"
+					? { simple_keywords: [], medium_keywords: ["Compare two plans"], complex_keywords: [] }
+					: { simple_keywords: [], medium_keywords: [], complex_keywords: ["multi-step plan"] };
+		const staged = [asExamples, asSignal, asPhrases];
+		// Whatever the draft's classifier, its save storing phrases only or all
+		// three lists, the entry is read against its own list.
 		expect(entryToUnstage(staged, "g", "examples", lists)).toEqual({ ...asExamples, phrases: ["Compare two plans"] });
+		expect(entryToUnstage(staged, "s", "examples", lists)).toEqual(asSignal);
 		expect(entryToUnstage(staged, "g", "phrases", lists)).toEqual(asPhrases);
-		expect(entryToUnstage([asPhrases], "g", "examples", lists)).toBeUndefined();
+		expect(entryToUnstage(staged, "s", "phrases", lists)).toBeUndefined();
 	});
 
-	test("the entry an unstage acts on is the one of the kind it names", () => {
-		const asPhrases: StagedSuggestion = { id: "g", kind: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
-		const asExamples: StagedSuggestion = { id: "g", kind: "examples", tier: "MEDIUM", phrases: ["Compare two plans"] };
-		const both = [asPhrases, asExamples];
-		expect(stagedEntryOf(both, "g", "examples")).toEqual(asExamples);
-		expect(stagedEntryOf(both, "g", "phrases")).toEqual(asPhrases);
-		expect(stagedEntryOf([asPhrases], "g", "examples")).toBeUndefined();
+	test("the entry a row acts on is the one in the lists the draft stages into", () => {
+		const asPhrases: StagedSuggestion = { id: "g", list: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
+		const asExamples: StagedSuggestion = { id: "g", list: "examples", tier: "MEDIUM", phrases: ["Compare two plans"] };
+		const asSignal: StagedSuggestion = { id: "s", list: "signals", tier: "COMPLEX", phrases: ["multi-step plan"] };
+		const staged = [asPhrases, asExamples, asSignal];
+		expect(stagedEntryFor(staged, "g", "examples")).toEqual(asExamples);
+		expect(stagedEntryFor(staged, "g", "phrases")).toEqual(asPhrases);
+		expect(stagedEntryFor(staged, "s", "examples")).toEqual(asSignal);
+		expect(stagedEntryFor(staged, "s", "phrases")).toBeUndefined();
+	});
+
+	// A suggestion staged into two lists is one suggestion: its row shows the
+	// entry the draft's kind acts on, and it is counted and accepted once.
+	test("a suggestion staged into two lists is shown, counted and accepted once", () => {
+		const asPhrases: StagedSuggestion = { id: "g", list: "phrases", tier: "MEDIUM", phrases: ["compare plans"] };
+		const asExamples: StagedSuggestion = { id: "g", list: "examples", tier: "MEDIUM", phrases: ["Compare two plans"] };
+		const asSignal: StagedSuggestion = { id: "s", list: "signals", tier: "COMPLEX", phrases: ["multi-step plan"] };
+		const other: StagedSuggestion = { id: "h", list: "phrases", tier: "SIMPLE", phrases: ["reset my password"] };
+		const staged = [asPhrases, asExamples, asSignal, other];
+		expect(stagedForKind(staged, "examples")).toEqual([asExamples, asSignal]);
+		expect(stagedForKind(staged, "phrases")).toEqual([asPhrases, other]);
+		expect(stagedIds(staged)).toEqual(["g", "s", "h"]);
 	});
 });
 
@@ -175,7 +232,7 @@ describe("filtering suggestions", () => {
 		expect(filterSuggestions(list, { query: "REFUND", category: "all" }, new Set()).map((s) => s.id)).toEqual(["a"]);
 		expect(filterSuggestions(list, { query: "", category: "weak" }, new Set(["c"])).map((s) => s.id)).toEqual(["a"]);
 		expect(filterSuggestions(list, { query: "", category: "template" }, new Set()).map((s) => s.id)).toEqual(["d"]);
-		expect(categoryCounts(list, new Set(["c"]))).toEqual({ all: 3, uncovered: 1, weak: 1, misrouted: 0, mixed: 0, template: 1 });
+		expect(categoryCounts(list, new Set(["c"]))).toEqual({ all: 3, uncovered: 1, weak: 1, misrouted: 0, mixed: 0, template: 1, signal: 0 });
 	});
 });
 
@@ -253,6 +310,12 @@ describe("runs", () => {
 		expect(runProgress(run({ status: "running", stage: "reading" }))).toBeCloseTo(0.05);
 		expect(runProgress(run({ status: "running", stage: "suggesting", clusters_asked: 10, clusters_done: 5 }))).toBeCloseTo(0.6);
 		expect(runProgress(run({ status: "running", stage: "suggesting", clusters_asked: 0, clusters_done: 0 }))).toBeCloseTo(0.3);
+		expect(runProgress(run({ status: "running", stage: "signals" }))).toBeGreaterThan(
+			runProgress(run({ status: "running", stage: "suggesting", clusters_asked: 10, clusters_done: 10 })),
+		);
+		expect(runProgress(run({ status: "running", stage: "signals" }))).toBeLessThan(
+			runProgress(run({ status: "running", stage: "saving" })),
+		);
 		expect(runProgress(run({ status: "running", stage: "saving" }))).toBeCloseTo(0.95);
 	});
 
@@ -295,9 +358,9 @@ describe("staged additions", () => {
 	test("the staged phrases by tier, trimmed, blanks left out", () => {
 		expect(
 			stagedAdditions([
-				{ id: "s1", kind: "phrases", tier: "SIMPLE", phrases: ["a", " "] },
-				{ id: "s2", kind: "phrases", tier: "COMPLEX", phrases: [" c "] },
-				{ id: "s3", kind: "phrases", tier: "SIMPLE", phrases: ["b"] },
+				{ id: "s1", tier: "SIMPLE", list: "phrases", phrases: ["a", " "] },
+				{ id: "s2", tier: "COMPLEX", list: "phrases", phrases: [" c "] },
+				{ id: "s3", tier: "SIMPLE", list: "phrases", phrases: ["b"] },
 			]),
 		).toEqual({ SIMPLE: ["a", "b"], COMPLEX: ["c"] });
 	});
@@ -313,10 +376,102 @@ describe("decision-router examples staging", () => {
 		const lists = exampleLists(criteria);
 		expect(lists).toEqual({ simple_keywords: ["Answer a direct question"], medium_keywords: [], complex_keywords: ["Design a system"] });
 		const staged = addPhrases(lists, "MEDIUM", ["Solve a routine word problem"]);
-		const written = withExampleLists(criteria, staged);
+		const written = withCriteriaLists(criteria, "examples", staged);
 		expect(written.MEDIUM).toEqual({ definition: "medium", signals: [], examples: ["Solve a routine word problem"] });
 		expect(written.SIMPLE.signals).toEqual(["one lookup"]);
 		expect(criteria.MEDIUM.examples, "the criteria given are not modified").toEqual([]);
+	});
+
+	test("signals are read and written the same way, as their own lists", () => {
+		const lists = criteriaLists(criteria, "signals");
+		expect(lists).toEqual({ simple_keywords: ["one lookup"], medium_keywords: [], complex_keywords: [] });
+		const written = withCriteriaLists(criteria, "signals", addPhrases(lists, "MEDIUM", ["Weigh a few dependent steps"]));
+		expect(written.MEDIUM).toEqual({ definition: "medium", signals: ["Weigh a few dependent steps"], examples: [] });
+		expect(written.SIMPLE.examples).toEqual(["Answer a direct question"]);
+		expect(newPhrases(lists, ["ONE lookup", "Recall one fact"]), "a signal is compared with the signals only").toEqual(["Recall one fact"]);
+	});
+
+	test("a signal suggestion is staged into the signals; a decision group into the examples; a semantic one into the phrases", () => {
+		expect(isSignal({ category: "signal" })).toBe(true);
+		expect(isSignal({ category: "misrouted" })).toBe(false);
+		expect(stagingListFor("examples", { category: "signal" })).toBe("signals");
+		expect(stagingListFor("examples", { category: "mixed" })).toBe("examples");
+		expect(stagingListFor("phrases", { category: "weak" })).toBe("phrases");
+		// A signal belongs only in a decision-model router's signal lists: with
+		// the draft on another classifier it has no list to go to.
+		expect(stagingListFor("phrases", { category: "signal" })).toBeNull();
+	});
+
+	// Staging that is closed until the router's settings have loaded checked
+	// nothing against the lists, so it is said as such, never as a duplicate
+	// or a full list.
+	test("groups refused before staging opens are reported as not ready", () => {
+		expect(refusalMessage("examples", [{ refusal: "notReady", list: null }])).toBe("stagingNotReady");
+		expect(
+			refusalMessage("phrases", [
+				{ refusal: "notReady", list: null },
+				{ refusal: "duplicate", list: "phrases" },
+			]),
+		).toBe("stagingNotReady");
+		expect(
+			refusalMessage("examples", [
+				{ refusal: "atCap", list: "examples" },
+				{ refusal: "notReady", list: null },
+			]),
+		).toBe("stagingNotReady");
+	});
+
+	// The toast for groups that staged nothing names the list they were meant
+	// for: a signal refused for room or as listed says so, not the examples.
+	test("a refusal is reported for the list it was staged into", () => {
+		expect(refusalMessage("examples", [{ refusal: "atCap", list: "signals" }])).toBe("atCapSignals");
+		expect(refusalMessage("examples", [{ refusal: "duplicate", list: "signals" }])).toBe("alreadyInSignals");
+		expect(refusalMessage("examples", [{ refusal: "atCap", list: "examples" }])).toBe("atCapExamples");
+		expect(refusalMessage("examples", [{ refusal: "duplicate", list: "examples" }])).toBe("alreadyInExamples");
+		expect(refusalMessage("phrases", [{ refusal: "atCap", list: "phrases" }])).toBe("atCap");
+		expect(refusalMessage("phrases", [{ refusal: "duplicate", list: "phrases" }])).toBe("alreadyInBank");
+		expect(
+			refusalMessage("examples", [
+				{ refusal: "duplicate", list: "examples" },
+				{ refusal: "atCap", list: "signals" },
+			]),
+		).toBe("atCapSignals");
+		expect(refusalMessage("phrases", [{ refusal: "needsDecision", list: null }])).toBe("signalsNeedDecision");
+		expect(refusalMessage("examples", [])).toBe("alreadyInExamples");
+	});
+
+	// A drag carries the selection it starts on, signals included: a signal
+	// can be dropped on another tier as an example group can, as it can be
+	// set to one. A drag that starts on a row outside the selection carries
+	// that row alone, a signal as well.
+	test("a drag carries what it starts on, signals included", () => {
+		type Row = { id: string; category: "misrouted" | "uncovered" | "signal" };
+		const example: Row = { id: "e", category: "misrouted" };
+		const other: Row = { id: "o", category: "uncovered" };
+		const signal: Row = { id: "s", category: "signal" };
+		expect(dragRows(example, new Set(["e", "s", "o"]), [example, signal, other]).map((row) => row.id)).toEqual(["e", "s", "o"]);
+		expect(dragRows(example, new Set(["s"]), [signal]).map((row) => row.id)).toEqual(["e"]);
+		expect(
+			dragRows(signal, new Set(), []).map((row) => row.id),
+			"a signal dragged alone carries itself",
+		).toEqual(["s"]);
+		expect(
+			dragRows(signal, new Set(["e"]), [example]).map((row) => row.id),
+			"never the selection it is not part of",
+		).toEqual(["s"]);
+	});
+
+	test("a staged signal follows the signal lists, a staged example the example lists", () => {
+		const staged = [
+			{ id: "e", tier: "SIMPLE" as const, list: "examples" as const, phrases: ["Answer a direct question"] },
+			{ id: "s", tier: "SIMPLE" as const, list: "signals" as const, phrases: ["one lookup", "gone"] },
+		];
+		const listsOf = (list: "phrases" | "examples" | "signals") => criteriaLists(criteria, list === "signals" ? "signals" : "examples");
+		expect(stillStaged(staged, listsOf)).toEqual([staged[0], { ...staged[1], phrases: ["one lookup"] }]);
+		expect(
+			stillStaged(staged, () => undefined),
+			"lists not known yet keep nothing staged",
+		).toEqual([]);
 	});
 
 	test("an example already in any tier is not staged again, whatever its case", () => {
@@ -329,6 +484,7 @@ describe("decision-router examples staging", () => {
 		expect(stagingRoom("examples", lists, "COMPLEX", 750, 3)).toBe(3);
 		expect(stagingRoom("examples", { ...lists, simple_keywords: ["a", "b", "c", "d"] }, "SIMPLE", 750, 3)).toBe(0);
 		expect(stagingRoom("phrases", lists, "COMPLEX", 5, 3)).toBe(2);
+		expect(stagingRoom("signals", lists, "MEDIUM", 750, 30), "signals take their own per-tier bound").toBe(29);
 	});
 
 	// Staging says why it added nothing, from what it was given: items all
@@ -360,20 +516,13 @@ describe("decision-router examples staging", () => {
 		expect(draftTestable("phrases", "")).toBe(true);
 	});
 
-	// Several groups that staged nothing are reported at cap when any of them
-	// was refused for room, and as already listed only when all were.
-	test("refusals of several groups are at cap when any was refused for room", () => {
-		expect(combinedRefusal(["duplicate", "duplicate"])).toBe("duplicate");
-		expect(combinedRefusal(["duplicate", "atCap"])).toBe("atCap");
-		expect(combinedRefusal([])).toBe("duplicate");
-	});
-
-	// Staging that is closed until the router's settings have loaded checked
-	// nothing against the lists, so it is said as such, never as a duplicate.
-	test("groups refused before staging opens are reported as not ready", () => {
-		expect(combinedRefusal(["notReady"])).toBe("notReady");
-		expect(combinedRefusal(["notReady", "duplicate"])).toBe("notReady");
-		expect(combinedRefusal(["atCap", "notReady"])).toBe("notReady");
+	// The draft bar reviews what the current classifier can test; with only
+	// other kinds staged (phrases kept after the draft moved back to the
+	// decision model) there is nothing to review, so it offers Apply instead.
+	test("the draft bar applies a draft with nothing of the current kind to review", () => {
+		expect(draftBarAction({ onImpact: false, reviewable: true })).toBe("review");
+		expect(draftBarAction({ onImpact: false, reviewable: false })).toBe("apply");
+		expect(draftBarAction({ onImpact: true, reviewable: true })).toBe("apply");
 	});
 
 	// Staging closed until the router's settings load is said beside the
@@ -418,6 +567,12 @@ describe("decision-router examples staging", () => {
 			COMPLEX: { definition: "complex", signals: [], examples: ["Design a system"] },
 		};
 		expect(stagingReady("examples", savedDefinitionOnly, defaults, saved, () => false)).toBe(false);
+		// Examples in, the shipped signals still to come: their list saves whole too.
+		const examplesOnly = {
+			...savedDefinitionOnly,
+			SIMPLE: { definition: "our own", signals: [], examples: [...criteria.SIMPLE.examples] },
+		};
+		expect(stagingReady("examples", examplesOnly, defaults, saved, () => false)).toBe(false);
 		const filled = { ...savedDefinitionOnly, SIMPLE: { ...criteria.SIMPLE, definition: "our own" } };
 		expect(stagingReady("examples", filled, defaults, saved, () => false)).toBe(true);
 		const cleared = (tier: string, field: string) => tier === "SIMPLE" && field !== "definition";
@@ -455,25 +610,28 @@ describe("decision-router examples staging", () => {
 		expect(guidanceEdited(() => true, {}, unchanged)("MEDIUM", "examples"), "a dirty field is edited").toBe(true);
 	});
 
-	test("an impact check's draft holds every staged example, and its key keeps each tier's order", () => {
+	test("an impact check's draft holds every staged example and signal, and its key keeps each tier's order", () => {
 		const staged: StagedSuggestion[] = [
-			{ id: "a", tier: "SIMPLE", kind: "examples", phrases: [" Check a refund ", ""] },
-			{ id: "b", tier: "COMPLEX", kind: "examples", phrases: ["Plan a migration"] },
-			{ id: "a", tier: "SIMPLE", kind: "examples", phrases: ["Track a parcel"] },
-			{ id: "c", tier: "MEDIUM", kind: "examples", phrases: ["  "] },
-			{ id: "d", tier: "MEDIUM", kind: "phrases", phrases: ["a phrase"] },
+			{ id: "a", tier: "SIMPLE", list: "examples", phrases: [" Check a refund ", ""] },
+			{ id: "b", tier: "COMPLEX", list: "signals", phrases: ["Weigh constraints"] },
+			{ id: "a", tier: "SIMPLE", list: "signals", phrases: ["One lookup"] },
+			{ id: "c", tier: "MEDIUM", list: "examples", phrases: ["  "] },
+			{ id: "d", tier: "MEDIUM", list: "phrases", phrases: ["a phrase"] },
 		];
 		const draft = impactCheckDraft(staged);
-		expect(draft.examples).toEqual([
-			{ tier: "SIMPLE", text: "Check a refund" },
-			{ tier: "COMPLEX", text: "Plan a migration" },
-			{ tier: "SIMPLE", text: "Track a parcel" },
+		expect(draft.examples).toEqual([{ tier: "SIMPLE", text: "Check a refund" }]);
+		expect(draft.signals).toEqual([
+			{ tier: "COMPLEX", text: "Weigh constraints" },
+			{ tier: "SIMPLE", text: "One lookup" },
 		]);
 		expect(draft.suggestionIds, "a suggestion staged twice is named once; one with nothing left is not named").toEqual(["a", "b"]);
 		// The decision model reads each tier's examples in order, so an order
 		// within a tier is part of the key, and the order across tiers is not.
 		expect(impactCheckDraft([staged[1], staged[0], ...staged.slice(2)]).key, "another tier between them").toBe(draft.key);
-		expect(impactCheckDraft([...staged].reverse()).key, "a tier's examples in another order").not.toBe(draft.key);
+		for (const list of ["examples", "signals"] as const) {
+			const inOrder = (phrases: string[]) => impactCheckDraft([{ id: "a", tier: "SIMPLE", list, phrases }]).key;
+			expect(inOrder(["One lookup", "Two lookups"]), `a tier's ${list} in another order`).not.toBe(inOrder(["Two lookups", "One lookup"]));
+		}
 		// The key is of the text the check sends: trimmed, its case kept.
 		expect(impactCheckDraft([{ ...staged[0], phrases: ["check a refund"] }, ...staged.slice(1)]).key, "a case edit is a change").not.toBe(
 			draft.key,
@@ -482,7 +640,7 @@ describe("decision-router examples staging", () => {
 			draft.key,
 		);
 		expect(impactCheckDraft([{ ...staged[0], tier: "MEDIUM" }, ...staged.slice(1)]).key).not.toBe(draft.key);
-		expect(impactCheckDraft(staged.slice(0, 4)).key, "a phrase list entry is not part of it").toBe(draft.key);
+		expect(impactCheckDraft([{ ...staged[0], list: "signals" }, ...staged.slice(1)]).key, "an example is not a signal").not.toBe(draft.key);
 		expect(draft.key).toMatch(/^[0-9a-f]{16}$/);
 		// The gateway fills the focus in the order the suggestions are sent,
 		// so they are sent in the order the key reads them: one key, one focus.
@@ -490,6 +648,19 @@ describe("decision-router examples staging", () => {
 		// The check asks about each staged suggestion's own requests, so the
 		// same examples staged from another group are another draft.
 		expect(impactCheckDraft([{ ...staged[1], id: "e" }]).key).not.toBe(impactCheckDraft([staged[1]]).key);
+	});
+
+	test("a decision-model router's list folds into its signals, then its example groups, each in the order listed", () => {
+		const row = (id: string, category: Suggestion["category"]) => ({ id, category });
+		const rows = [row("a", "uncovered"), row("s1", "signal"), row("b", "weak"), row("s2", "signal")];
+		expect(listSections(rows)).toEqual([
+			{ key: "signals", rows: [row("s1", "signal"), row("s2", "signal")] },
+			{ key: "examples", rows: [row("a", "uncovered"), row("b", "weak")] },
+		]);
+		expect(listSections([row("a", "uncovered")]), "an empty section is left out").toEqual([
+			{ key: "examples", rows: [row("a", "uncovered")] },
+		]);
+		expect(listSections([])).toEqual([]);
 	});
 
 	test("an impact check's sample size is a whole number of requests within the bound", () => {
@@ -516,7 +687,7 @@ describe("decision-router examples staging", () => {
 });
 
 describe("an impact check's draft key", () => {
-	const staged: StagedSuggestion[] = [{ id: "g1", kind: "examples", tier: "SIMPLE", phrases: ["Fix a typo"] }];
+	const staged: StagedSuggestion[] = [{ id: "g1", list: "examples", tier: "SIMPLE", phrases: ["Fix a typo"] }];
 	const saved = {
 		provider: "typesafe",
 		model: "jev-latest",
@@ -545,11 +716,13 @@ describe("an impact check's draft key", () => {
 describe("guidanceIsSavedWithStaged", () => {
 	const tier = (examples: string[], definition = "d", signals: string[] = []) => ({ definition, signals, examples });
 	const saved = { SIMPLE: tier(["A", "B"]), MEDIUM: tier([]), COMPLEX: tier([]) };
-	const staged: StagedSuggestion[] = [{ id: "g1", kind: "examples", tier: "SIMPLE", phrases: ["C"] }];
+	const staged: StagedSuggestion[] = [{ id: "g1", list: "examples", tier: "SIMPLE", phrases: ["C"] }];
 
 	test("holds for the saved guidance with the staged examples appended", () => {
 		expect(guidanceIsSavedWithStaged({ ...saved, SIMPLE: tier(["A", "B", "C"]) }, saved, staged)).toBe(true);
 		expect(guidanceIsSavedWithStaged(saved, saved, [])).toBe(true);
+		const signal: StagedSuggestion[] = [{ id: "s1", list: "signals", tier: "MEDIUM", phrases: ["long"] }];
+		expect(guidanceIsSavedWithStaged({ ...saved, MEDIUM: tier([], "d", ["long"]) }, saved, signal)).toBe(true);
 	});
 
 	test("fails once a saved example is removed, or a definition or signal edited", () => {
@@ -561,7 +734,7 @@ describe("guidanceIsSavedWithStaged", () => {
 
 describe("an accept's Undo", () => {
 	const lists: EditableKeywordConfig = { simple_keywords: [], medium_keywords: ["Fix a typo"], complex_keywords: [] };
-	const restaged: StagedSuggestion[] = [{ id: "g1", kind: "examples", tier: "MEDIUM", phrases: ["Fix a typo"], token: 2 }];
+	const restaged: StagedSuggestion[] = [{ id: "g1", list: "examples", tier: "MEDIUM", phrases: ["Fix a typo"], token: 2 }];
 
 	test("takes back only the acceptance that showed it", () => {
 		expect(entryToUnstage(restaged, "g1", "examples", () => lists, 1)).toBeUndefined();
