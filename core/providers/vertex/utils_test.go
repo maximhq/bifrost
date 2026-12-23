@@ -3500,6 +3500,9 @@ func TestVertexPassthroughStreamBodyAsksForUsage(t *testing.T) {
 		{"MaaS caller include_usage true is unchanged", "POST", base + "/endpoints/openapi/chat/completions", chatUsage, chatUsage},
 		{"MaaS non-streamed chat is unchanged", "POST", base + "/endpoints/openapi/chat/completions", unstreamed, unstreamed},
 		{"Mistral body without messages is unchanged", "POST", base + "/publishers/mistralai/models/codestral:streamRawPredict", `{"model":"codestral","prompt":"def","suffix":"","stream":true}`, `{"model":"codestral","prompt":"def","suffix":"","stream":true}`},
+		{"Mistral messages named twice follows the last one", "POST", base + "/publishers/mistralai/models/mistral-large:streamRawPredict", `{"messages":"x","model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`, `{"messages":"x","model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`},
+		{"Mistral messages only inside metadata is unchanged", "POST", base + "/publishers/mistralai/models/codestral:streamRawPredict", `{"model":"codestral","metadata":{"messages":[]},"prompt":"def","stream":true}`, `{"model":"codestral","metadata":{"messages":[]},"prompt":"def","stream":true}`},
+		{"Mistral messages that is not an array is unchanged", "POST", base + "/publishers/mistralai/models/codestral:streamRawPredict", `{"model":"codestral","messages":{"role":"user"},"stream":true}`, `{"model":"codestral","messages":{"role":"user"},"stream":true}`},
 		{"Mistral other method suffix is unchanged", "POST", base + "/publishers/mistralai/models/mistral-large:countTokens", chat, chat},
 		{"publisher Responses API is unchanged", "POST", base + "/publishers/openai/v1/responses", `{"model":"m","input":"hi","stream":true}`, `{"model":"m","input":"hi","stream":true}`},
 		{"Anthropic publisher is unchanged", "POST", base + "/publishers/anthropic/models/claude:streamRawPredict", chat, chat},
@@ -3519,6 +3522,31 @@ func TestVertexPassthroughStreamBodyAsksForUsage(t *testing.T) {
 			}
 			if string(in) != tt.body {
 				t.Fatalf("the caller's body was modified in place: %s", in)
+			}
+		})
+	}
+}
+
+// BenchmarkVertexPassthroughStreamBody measures the stream-usage check on a Vertex Mistral
+// passthrough chat with a 1 MiB conversation. When the caller already asked for usage the body is
+// returned as it is, so the body check must not copy the prompt: the 1 MiB case allocates the same
+// as a two-word prompt (only the path classification allocates). The adds case shows the cost of
+// adding stream_options, which builds the updated body once.
+func BenchmarkVertexPassthroughStreamBody(b *testing.B) {
+	const path = "/projects/p/locations/us-central1/publishers/mistralai/models/mistral-large:streamRawPredict"
+	content := strings.Repeat("a", 1<<20)
+	conversation := `{"model":"m","messages":[{"role":"user","content":"` + content + `"}],"stream":true`
+	for name, body := range map[string][]byte{
+		"usage_already_on_1MiB": []byte(conversation + `,"stream_options":{"include_usage":true}}`),
+		"adds_usage_1MiB":       []byte(conversation + `}`),
+		// The same check on a two-word prompt: what is left on the 1 MiB case is the path
+		// classification, which does not grow with the body.
+		"usage_already_on_small": []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_, _ = vertexPassthroughStreamBody("POST", path, body)
 			}
 		})
 	}

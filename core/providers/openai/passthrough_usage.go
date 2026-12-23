@@ -5,6 +5,7 @@ import (
 	"mime/multipart"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -72,35 +73,36 @@ func ClassifyPassthroughPath(method, path string) schemas.RequestType {
 // data_sources, or a body that is not a JSON object. The input slice is never modified. changed
 // reports whether the returned body differs from the input, so callers need no byte compare.
 func EnsurePassthroughStreamUsage(method, path string, body []byte) (updated []byte, changed bool) {
-	if !PassthroughStreamUsageRoute(method, path) {
+	if !PassthroughStreamUsageRoute(method, path) || !ChatStreamUsageMissing(body) {
 		return body, false
 	}
-	return EnsureChatStreamUsageBody(body)
+	return AddChatStreamUsage(body)
 }
 
-// EnsureChatStreamUsageBody applies the body half of EnsurePassthroughStreamUsage, for a caller that
-// has already decided the route is a streamed chat or text completion in OpenAI shapes (for example a
-// partner route whose path does not end in /chat/completions). The body is returned with
-// stream_options.include_usage set to true when it is a JSON object with "stream": true, no
-// include_usage true and no data_sources; otherwise it is returned unchanged. changed reports which.
-// The input slice is never modified.
-func EnsureChatStreamUsageBody(body []byte) (updated []byte, changed bool) {
-	// A JSON object starts with "{" after optional whitespace. Checking that byte keeps a
-	// body that is left unchanged from being copied just to learn its type.
+// ChatStreamUsageMissing reports whether body is a JSON object with "stream": true, no
+// stream_options.include_usage true and no data_sources, that is, a streamed chat that would end
+// without a usage chunk. It reads the body in place: no allocation, whatever the prompt size.
+func ChatStreamUsageMissing(body []byte) bool {
+	// A JSON object starts with "{" after optional whitespace.
 	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(body) {
-		return body, false
+		return false
 	}
-	if gjson.GetBytes(body, "stream").Type != gjson.True {
-		return body, false
+	// gjson.GetBytes copies what it returns; a string view of the bytes does not.
+	view := unsafe.String(unsafe.SliceData(body), len(body))
+	if gjson.Get(view, "stream").Type != gjson.True {
+		return false
 	}
-	if gjson.GetBytes(body, "stream_options.include_usage").Type == gjson.True {
-		return body, false
+	if gjson.Get(view, "stream_options.include_usage").Type == gjson.True {
+		return false
 	}
 	// A chat that brings its own data sources (Azure OpenAI On Your Data) is served by a
 	// surface that does not take stream_options, so its body is sent as the caller wrote it.
-	if gjson.GetBytes(body, "data_sources").Exists() {
-		return body, false
-	}
+	return !gjson.Get(view, "data_sources").Exists()
+}
+
+// AddChatStreamUsage returns a copy of body with stream_options.include_usage set to true, and
+// whether it did. Call it after ChatStreamUsageMissing; the input slice is never modified.
+func AddChatStreamUsage(body []byte) (updated []byte, changed bool) {
 	updated, err := sjson.SetBytes(body, "stream_options.include_usage", true)
 	if err != nil {
 		return body, false

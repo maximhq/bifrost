@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 
@@ -519,12 +520,26 @@ func vertexPassthroughStreamBody(method, path string, body []byte) (updated []by
 		if !strings.HasSuffix(path, ":streamRawPredict") && !strings.HasSuffix(path, ":rawPredict") {
 			return body, false
 		}
-		if !gjson.GetBytes(body, "messages").IsArray() {
+		// Usage is decided first; only then is a top-level messages array looked for.
+		if !openai.ChatStreamUsageMissing(body) || !topLevelArray(body, "messages") {
 			return body, false
 		}
-		return openai.EnsureChatStreamUsageBody(body)
+		return openai.AddChatStreamUsage(body)
 	}
 	return body, false
+}
+
+// topLevelArray reports whether body's top-level field key is an array, following the last
+// occurrence of a repeated field as JSON decoders do. It walks the fields in place: no allocation.
+func topLevelArray(body []byte, key string) bool {
+	found := false
+	gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body))).ForEach(func(name, value gjson.Result) bool {
+		if name.Str == key {
+			found = value.IsArray()
+		}
+		return true
+	})
+	return found
 }
 
 // PassthroughWireFormat reports which provider's wire shape a Vertex passthrough path speaks:
