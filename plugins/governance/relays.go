@@ -47,8 +47,8 @@ func (p *GovernancePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schema
 		ctx.SetValue(governanceRejectedContextKey, true)
 		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
 			IsBifrostError: true,
-			Type:           bifrost.Ptr(string(DecisionAccessBlocked)),
-			StatusCode:     bifrost.Ptr(404),
+			Type:           new(string(DecisionAccessBlocked)),
+			StatusCode:     new(404),
 			Error:          &schemas.ErrorField{Message: fmt.Sprintf("Relay '%s': job '%s' not found", req.RelayName, req.StatusJob.JobID)},
 			ExtraFields:    schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied, RequestType: schemas.RelayRequest},
 		}}, nil
