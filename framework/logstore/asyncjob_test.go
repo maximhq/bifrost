@@ -739,7 +739,7 @@ func TestSubmitJob_AdmissionRunsBeforeAnyWork(t *testing.T) {
 	}
 
 	var ran atomic.Bool
-	operation := func(*schemas.BifrostContext) (interface{}, *schemas.BifrostError) {
+	operation := func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
 		ran.Store(true)
 		return map[string]string{"status": "ok"}, nil
 	}
@@ -769,6 +769,9 @@ func TestSubmitJob_AdmissionRunsBeforeAnyWork(t *testing.T) {
 	assert.EqualValues(t, 1, jobRows(), "an admitted submit writes its job row")
 }
 
+// TestResolveAsyncJobResultTTL pins how a requested result TTL is resolved: absent, malformed or
+// negative values fall back to the default, values above 30 days are clamped to it, and a configured
+// default longer than 30 days raises the ceiling to itself.
 func TestResolveAsyncJobResultTTL(t *testing.T) {
 	const day = 24 * 60 * 60
 	tests := []struct {
@@ -794,6 +797,8 @@ func TestResolveAsyncJobResultTTL(t *testing.T) {
 	}
 }
 
+// BenchmarkResolveAsyncJobResultTTL measures resolving the result TTL header on an async submit for an
+// absent, an in-range and an over-long value; it runs once per submit and must not allocate.
 func BenchmarkResolveAsyncJobResultTTL(b *testing.B) {
 	for name, requested := range map[string]string{"absent": "", "in range": "7200", "above the ceiling": "3153600000"} {
 		b.Run(name, func(b *testing.B) {
