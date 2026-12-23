@@ -2701,6 +2701,25 @@ func TestPostLLMHookRecordsInteractionsResponsesOnGeminiAndVertex(t *testing.T) 
 	assert.Empty(t, owner("anthropic", "resp_anthropic_background"))
 	create(t, "bedrock", true, background(), false, "resp_bedrock_background")
 	assert.Empty(t, owner("bedrock", "resp_bedrock_background"))
+
+	// The recorded interaction belongs to its creator: another key's retrieve and delete of it are
+	// refused as not found, and the creator still reaches it.
+	const otherValue = "sk-bf-interactions-other"
+	other := newAccessTestPlugin(t, buildVirtualKeyWithProviders("vk-interactions-other", otherValue, "interactions-other", configs), nil)
+	other.configStore = store
+	other.inMemoryStore = plugin.inMemoryStore
+	for name, req := range map[string]*schemas.BifrostRequest{
+		"retrieve": {RequestType: schemas.ResponsesRetrieveRequest, ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.Gemini, ResponseID: "v1_interaction_background"}},
+		"delete":   {RequestType: schemas.ResponsesDeleteRequest, ResponsesDeleteRequest: &schemas.BifrostResponsesDeleteRequest{Provider: schemas.Gemini, ResponseID: "v1_interaction_background"}},
+	} {
+		_, shortCircuit, err := other.PreLLMHook(presentCtx(otherValue), req)
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "%s by another key is refused", name)
+		assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+		_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+		require.NoError(t, err)
+		assert.Nil(t, shortCircuit, "%s by the creator goes through", name)
+	}
 }
 
 // Requests that cannot record a stored response (chat, embeddings and the rest) leave the
