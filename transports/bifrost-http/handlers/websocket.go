@@ -28,13 +28,14 @@ var errWebSocketClientClosed = errors.New("websocket client is closed")
 
 // WebSocketClient represents a connected WebSocket client with its own mutex
 type WebSocketClient struct {
-	conn       *websocket.Conn
-	mu         sync.Mutex // Per-connection mutex for thread-safe writes
-	roleID     uint
-	hasRole    bool
-	localAdmin bool
-	userID     string
-	isAPIKey   bool
+	conn         *websocket.Conn
+	mu           sync.Mutex // Per-connection mutex for thread-safe writes
+	roleID       uint
+	hasRole      bool
+	localAdmin   bool
+	userID       string
+	isAPIKey     bool
+	sessionToken string // dashboard session the upgrade authenticated with ("" when none); ending it closes this socket
 
 	// closed is set under mu once the connection's owning handler is done with
 	// it. It cannot be inferred from conn: fasthttp hands the upgrade handler a
@@ -54,6 +55,24 @@ type WebSocketClient struct {
 func (c *WebSocketClient) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closeLocked()
+}
+
+// end closes a client whose upgrade handler is still running, from another goroutine. close() alone
+// cannot: with fasthttp's default KeepHijackedConns, closing a hijacked connection is a no-op, and
+// the socket closes only when the upgrade handler returns. So end tells the peer why with a close
+// frame, then expires the read deadline so the handler's read fails and it returns, deregistering
+// the client. The client is marked closed first, so no broadcast writes to it in between.
+func (c *WebSocketClient) end(code int, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.conn == nil {
+		return
+	}
+	conn := c.conn
+	now := time.Now()
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), now.Add(time.Second))
+	_ = conn.SetReadDeadline(now)
 	c.closeLocked()
 }
 
@@ -155,6 +174,7 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 		client.localAdmin, _ = ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
 		client.userID, _ = ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
 		client.isAPIKey, _ = ctx.UserValue(schemas.IsAPIKeyAuthContextKey).(bool)
+		client.sessionToken, _ = ctx.UserValue(schemas.BifrostContextKeySessionToken).(string)
 
 		// Register new client
 		h.mu.Lock()
@@ -421,6 +441,48 @@ func (c *WebSocketClient) UserID() string {
 // session.
 func (c *WebSocketClient) IsAPIKey() bool {
 	return c.isAPIKey
+}
+
+// DashboardSockets closes open dashboard sockets when the sessions they were opened under end.
+// Authentication is checked once, at the upgrade, so whatever ends a session must also end its
+// sockets, or they keep receiving events after the logout. The sockets are those of this node:
+// a session ended through another node leaves this node's sockets open until they reconnect.
+type DashboardSockets interface {
+	// CloseSessionClients closes every socket opened under the session token.
+	CloseSessionClients(token string)
+	// CloseAllClients closes every socket, for when every session ends at once.
+	CloseAllClients()
+}
+
+// CloseSessionClients closes every socket opened under the session token. An empty token matches
+// nothing: sockets no session opened end only with CloseAllClients.
+func (h *WebSocketHandler) CloseSessionClients(token string) {
+	if token == "" {
+		return
+	}
+	h.closeClients(func(client *WebSocketClient) bool { return client.sessionToken == token })
+}
+
+// CloseAllClients closes every open socket. The handler keeps accepting new upgrades.
+func (h *WebSocketHandler) CloseAllClients() {
+	h.closeClients(func(*WebSocketClient) bool { return true })
+}
+
+// closeClients ends the sockets match selects. Each socket's upgrade handler then sees its read
+// fail and deregisters it, as on any disconnect. end() runs outside h.mu: it waits on the client's
+// write lock, and a write holding that lock takes h.mu to deregister itself.
+func (h *WebSocketHandler) closeClients(match func(*WebSocketClient) bool) {
+	h.mu.RLock()
+	matched := make([]*WebSocketClient, 0, len(h.clients))
+	for _, client := range h.clients {
+		if match(client) {
+			matched = append(matched, client)
+		}
+	}
+	h.mu.RUnlock()
+	for _, client := range matched {
+		client.end(websocket.ClosePolicyViolation, "session ended")
+	}
 }
 
 // StartHeartbeat starts sending periodic heartbeat messages to keep connections alive

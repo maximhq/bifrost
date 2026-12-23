@@ -112,7 +112,13 @@ type ConfigManager interface {
 type ConfigHandler struct {
 	store         *lib.Config
 	configManager ConfigManager
-	saveMu        sync.Mutex // Serializes updateConfig from snapshot through publication
+	saveMu        sync.Mutex       // Serializes updateConfig from snapshot through publication
+	sockets       DashboardSockets // closes this node's dashboard sockets when a credential change flushes the sessions; nil leaves them open
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets a credential change closes.
+func (h *ConfigHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
 }
 
 // NewConfigHandler creates a new handler for configuration management.
@@ -1526,7 +1532,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 		// Flush all existing sessions if auth details have been changed
 		if authChanged {
-			if err := h.store.ConfigStore.FlushSessions(ctx); err != nil {
+			err := h.store.ConfigStore.FlushSessions(ctx)
+			// Sockets authenticate only at the upgrade, so they end with the credentials they were
+			// opened under, whether or not the flush worked. Clients reconnect with new sessions.
+			if h.sockets != nil {
+				h.sockets.CloseAllClients()
+			}
+			if err != nil {
 				logger.Warn("updated auth config but failed to flush existing sessions, please restart the server: %v", err)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("updated auth config but failed to flush existing sessions, please restart the server: %v", err))
 				return

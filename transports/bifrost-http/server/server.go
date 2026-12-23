@@ -3332,9 +3332,15 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		s.Config.OAuthProvider.SetCredentialsRotatedHook(dropStaleMCPOAuthState(callbacks))
 	}
 	configHandler := handlers.NewConfigHandler(callbacks, s.Config)
+	if s.WebSocketHandler != nil {
+		configHandler.SetDashboardSockets(s.WebSocketHandler)
+	}
 	pluginsHandler := handlers.NewPluginsHandler(callbacks, s.Config.ConfigStore)
 	sessionHandler := handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore)
 	sessionHandler.SetAllowedOriginsSource(s.AuthMiddleware)
+	if s.WebSocketHandler != nil {
+		sessionHandler.SetDashboardSockets(s.WebSocketHandler)
+	}
 	if s.setupLockInstalled && s.AuthMiddleware != nil {
 		sessionHandler.SetSetupLock(s.AuthMiddleware)
 	}

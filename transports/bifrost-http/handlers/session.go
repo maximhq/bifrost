@@ -25,7 +25,8 @@ type SessionHandler struct {
 	// when the gate is not installed (enterprise, or no config store), in which case
 	// is-auth-enabled never reports setup_required.
 	setupLock *AuthMiddleware
-	origins   *AuthMiddleware // its allowed_origins snapshot judges cookie logouts; nil allows only the gateway's own origin
+	origins   *AuthMiddleware  // its allowed_origins snapshot judges cookie logouts; nil allows only the gateway's own origin
+	sockets   DashboardSockets // closes a session's dashboard sockets on this node when logout ends it; nil leaves them open
 }
 
 // NewSessionHandler creates a new session handler instance
@@ -41,6 +42,11 @@ func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTic
 // its cookie. Without one, only the gateway's own origin and same-origin fetch metadata may.
 func (h *SessionHandler) SetAllowedOriginsSource(m *AuthMiddleware) {
 	h.origins = m
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets logout closes with the session.
+func (h *SessionHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
 }
 
 // SetSetupLock tells the handler the OSS setup-lock gate is installed, so is-auth-enabled
@@ -300,6 +306,10 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 			logger.Error("failed to delete session during logout: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to invalidate session. Please try again.")
 			return
+		}
+		// Sockets authenticate only at the upgrade, so the session's sockets end here with its row.
+		if h.sockets != nil {
+			h.sockets.CloseSessionClients(token)
 		}
 	}
 
