@@ -507,7 +507,7 @@ function folderD() {
   const d26 = (extra = {}) => chat("D26: reply with one word: ready.", { tools: [WEATHER], tool_choice: "none", ...extra });
   const d30g = (extra = {}) => chat("D30: reply with one word: ready.", { model: SEARCH_MODEL, max_tokens: 256, ...extra });
   const d30a = (extra = {}) => chat("D30: reply with one word: ready.", { model: ANTHROPIC_MODEL, max_tokens: 64, ...extra });
-  const d31 = (format) => chat("D31: reply with a json object holding one word: ready.", { response_format: format });
+  const d31 = (format, extra = {}) => chat("D31: reply with a json object holding one word: ready.", { response_format: format, ...extra });
 
   return folder("D: direct cache on chat completions", [
     putPlugin("D baseline", DIRECT()),
@@ -647,12 +647,18 @@ function folderD() {
     hit("D30 the same Anthropic request hits", "chat", d30a(), [H.key("d30a")], { same: "d30a" }),
     miss("D30 context_management clear_tool_uses misses", "chat", d30a({ context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("d30a")], { distinct: ["d30a"], save: "d30at" }),
     miss("D30 context_management clear_thinking misses", "chat", d30a({ context_management: contextEdit("clear_thinking_20251015") }), [H.key("d30a")], { distinct: ["d30a", "d30at"] }),
+    write("D30 Anthropic stream write", "chat", d30a({ stream: true }), [H.key("d30as")], { save: "d30as", stream: { finalOnly: true, save: "d30as" } }),
+    hit("D30 the same Anthropic stream hits", "chat", d30a({ stream: true }), [H.key("d30as")], { same: "d30as", headersMatch: "stream", stream: { finalOnly: true, compare: "d30as" } }),
+    miss("D30 the stream with context_management misses", "chat", d30a({ stream: true, context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("d30as")], { distinct: ["d30as"], stream: { finalOnly: true } }),
     // D31: chat response_format is keyed by the hash of the whole format, so the schema name and body
     // keep entries apart. Before, only the walked value was keyed; the keys changed with the hash.
     write("D31 write with a json_schema response_format", "chat", d31(wordResponseFormat("scw_word")), [H.key("d31")], { save: "d31" }),
     hit("D31 the same response_format hits", "chat", d31(wordResponseFormat("scw_word")), [H.key("d31")], { same: "d31" }),
     miss("D31 another schema name misses", "chat", d31(wordResponseFormat("scw_other")), [H.key("d31")], { distinct: ["d31"] }),
     miss("D31 another schema body misses", "chat", d31(wordResponseFormat("scw_word", "answer")), [H.key("d31")], { distinct: ["d31"] }),
+    write("D31 stream write with a json_schema response_format", "chat", d31(wordResponseFormat("scw_word"), { stream: true }), [H.key("d31s")], { save: "d31s", stream: { finalOnly: true, save: "d31s" } }),
+    hit("D31 the same stream hits", "chat", d31(wordResponseFormat("scw_word"), { stream: true }), [H.key("d31s")], { same: "d31s", headersMatch: "stream", stream: { finalOnly: true, compare: "d31s" } }),
+    miss("D31 the stream with another schema name misses", "chat", d31(wordResponseFormat("scw_other"), { stream: true }), [H.key("d31s")], { distinct: ["d31s"], stream: { finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -776,6 +782,12 @@ function folderX() {
     write("X17 Anthropic responses write", "responses", x17a(), [H.key("x17a")], { save: "x17a" }),
     hit("X17 the same Anthropic request hits", "responses", x17a(), [H.key("x17a")], { same: "x17a" }),
     miss("X17 context_management misses", "responses", x17a({ context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("x17a")], { distinct: ["x17a"] }),
+    write("X17 Gemini responses stream write", "responses", x17g({ stream: true }), [H.key("x17gs")], { save: "x17gs", stream: { finalOnly: true, save: "x17gs" } }),
+    hit("X17 the same Gemini stream replays", "responses", x17g({ stream: true }), [H.key("x17gs")], { same: "x17gs", stream: { finalOnly: true, compare: "x17gs" } }),
+    miss("X17 the Gemini stream with include_server_side_tool_invocations true misses", "responses", x17g({ stream: true, include_server_side_tool_invocations: true }), [H.key("x17gs")], { distinct: ["x17gs"], stream: { finalOnly: true } }),
+    write("X17 Anthropic responses stream write", "responses", x17a({ stream: true }), [H.key("x17as")], { save: "x17as", stream: { finalOnly: true, save: "x17as" } }),
+    hit("X17 the same Anthropic stream replays", "responses", x17a({ stream: true }), [H.key("x17as")], { same: "x17as", stream: { finalOnly: true, compare: "x17as" } }),
+    miss("X17 the Anthropic stream with context_management misses", "responses", x17a({ stream: true, context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("x17as")], { distinct: ["x17as"], stream: { finalOnly: true } }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1047,6 +1059,25 @@ function folderS() {
     "You are a medieval historian. Answer every question with a detailed account of fourteenth-century European trade routes, guild politics and maritime law.";
   const NEAR_MISS = "What is the capital city of Germany in modern times?";
   const s38 = (prompt, extra = {}) => chat(prompt, { model: SEARCH_MODEL, max_tokens: 256, ...extra });
+  const s40 = (prompt, extra = {}) => chat(prompt, { model: ANTHROPIC_MODEL, max_tokens: 64, ...extra });
+  const s41 = (prompt, extra = {}) => chat(prompt, { response_format: wordResponseFormat("scw_word"), ...extra });
+  const s42 = (prompt, extra = {}) => responses(prompt, { model: SEARCH_MODEL, max_output_tokens: 256, ...extra });
+  const s43 = (prompt, extra = {}) => responses(prompt, { model: ANTHROPIC_MODEL, max_output_tokens: 64, ...extra });
+  const semParam = (id, label, route, build, changed, pair) =>
+    [false, true].flatMap((stream) => {
+      const sid = stream ? `${id}s` : id;
+      const tail = stream ? " stream" : "";
+      const body = (prompt, extra = {}) => build(prompt, { ...(stream ? { stream: true } : {}), ...extra });
+      const streamSpec = (extra = {}) => (stream ? { stream: { finalOnly: true, ...extra } } : {});
+      const headers = stream ? { headersMatch: "stream" } : {};
+      return [
+        write(`${id}${tail} ${label} write`, route, body(pair.canonical), [H.key(sid)], { save: sid, ...embedded, ...streamSpec({ save: sid }) }),
+        hit(`${id}${tail} the exact repeat is a direct hit`, route, body(pair.canonical), [H.key(sid)], { same: sid, ...headers, ...streamSpec({ compare: sid }) }),
+        hit(`${id}${tail} the paraphrase with the same param is a semantic hit`, route, body(pair.paraphrase), [H.key(sid)], { ...semanticHit(sid, headers), ...streamSpec({ compare: sid }) }),
+        miss(`${id}${tail} the exact prompt with the param changed misses`, route, body(pair.canonical, changed), [H.key(sid)], { distinct: [sid], ...embedded, ...streamSpec() }),
+        miss(`${id}${tail} the paraphrase with the param changed misses`, route, body(pair.paraphrase, changed), [H.key(sid)], { distinct: [sid], ...embedded, ...streamSpec() }),
+      ];
+    });
   return folder("S: semantic mode", [
     putPlugin("S0 semantic baseline", SEMANTIC()),
     getPlugin("S0 config is echoed", [
@@ -1402,14 +1433,15 @@ function folderS() {
       ...embedded,
       stream: { done: true, finalOnly: true },
     }),
-    // S38: a chat param only Gemini reads, in semantic mode. The exact repeat is a direct hit, the
-    // paraphrase with the same param is a semantic hit, and either with the param changed misses.
-    write("S38 Gemini write", "chat", s38(p1.canonical), [H.key("s38")], { save: "s38", ...embedded }),
-    hit("S38 the exact repeat is a direct hit", "chat", s38(p1.canonical), [H.key("s38")], { same: "s38" }),
-    hit("S38 the paraphrase is a semantic hit", "chat", s38(p1.paraphrase), [H.key("s38")], semanticHit("s38")),
-    miss("S38 the exact prompt with include_server_side_tool_invocations true misses", "chat", s38(p1.canonical, { include_server_side_tool_invocations: true }), [H.key("s38")], { distinct: ["s38"], ...embedded }),
-    miss("S38 the paraphrase with include_server_side_tool_invocations true misses", "chat", s38(p1.paraphrase, { include_server_side_tool_invocations: true }), [H.key("s38")], { distinct: ["s38"], ...embedded }),
-    // S39: image aspect_ratio in semantic mode. Speech and transcription in semantic mode are not
+    // S38 to S43: request params only some providers read, in semantic mode, streamed and not. Per
+    // param: the exact repeat is a direct hit, the paraphrase with the same param is a semantic hit,
+    // and the exact prompt and the paraphrase with the param changed both miss.
+    ...semParam("S38", "chat include_server_side_tool_invocations (Gemini)", "chat", s38, { include_server_side_tool_invocations: true }, p1),
+    ...semParam("S40", "chat context_management (Anthropic)", "chat", s40, { context_management: contextEdit("clear_tool_uses_20250919") }, p2),
+    ...semParam("S41", "chat response_format", "chat", s41, { response_format: wordResponseFormat("scw_other") }, p3),
+    ...semParam("S42", "responses include_server_side_tool_invocations (Gemini)", "responses", s42, { include_server_side_tool_invocations: true }, p4),
+    ...semParam("S43", "responses context_management (Anthropic)", "responses", s43, { context_management: contextEdit("clear_tool_uses_20250919") }, p5),
+    // S39: image aspect_ratio and type in semantic mode. Speech and transcription in semantic mode are not
     // covered by the suite today (see the skill), so their params have no semantic row.
     write("S39 Gemini image write", "image", geminiImage(IMAGE_PAIR.canonical), [H.key("s39")], { save: "s39", ...embedded, fingerprint: [{ path: "data.0.b64_json", save: "s39" }] }),
     hit("S39 the same image request hits", "image", geminiImage(IMAGE_PAIR.canonical), [H.key("s39")], { same: "s39" }),
@@ -1419,6 +1451,8 @@ function folderS() {
     }),
     miss("S39 the exact prompt with aspect_ratio 16:9 misses", "image", geminiImage(IMAGE_PAIR.canonical, { aspect_ratio: "16:9" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
     miss("S39 the paraphrase with aspect_ratio 16:9 misses", "image", geminiImage(IMAGE_PAIR.paraphrase, { aspect_ratio: "16:9" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
+    miss("S39 the exact prompt with type vectorize misses", "image", geminiImage(IMAGE_PAIR.canonical, { type: "vectorize" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
+    miss("S39 the paraphrase with type vectorize misses", "image", geminiImage(IMAGE_PAIR.paraphrase, { type: "vectorize" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
