@@ -581,6 +581,11 @@ func sendSubmitJobError(ctx *fasthttp.RequestCtx, err error) {
 		SendError(ctx, fasthttp.StatusUnauthorized, asyncJobCredentialRequiredMessage)
 		return
 	}
+	// The virtual key is unknown, inactive or expired: a credential problem, not a server one.
+	if errors.Is(err, logstore.ErrAsyncJobVirtualKeyNotUsable) {
+		SendError(ctx, fasthttp.StatusUnauthorized, "Failed to create async job: "+err.Error())
+		return
+	}
 	if errors.Is(err, logstore.ErrInvalidWebhookReference) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return

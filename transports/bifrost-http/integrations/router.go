@@ -2014,6 +2014,12 @@ func (g *GenericRouter) handleAsyncCreate(
 				newBifrostErrorWithCode(err, "authentication is required to create an async job", fasthttp.StatusUnauthorized))
 			return
 		}
+		// The virtual key is unknown, inactive or expired.
+		if errors.Is(err, logstore.ErrAsyncJobVirtualKeyNotUsable) {
+			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
+				newBifrostErrorWithCode(err, "failed to create async job", fasthttp.StatusUnauthorized))
+			return
+		}
 		g.sendError(ctx, bifrostCtx, config.ErrorConverter,
 			newBifrostError(err, "failed to create async job"))
 		return

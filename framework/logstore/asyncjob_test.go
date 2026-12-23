@@ -674,7 +674,7 @@ func TestAsyncJobExecutor_InactiveOrExpiredVirtualKeyIsRefused(t *testing.T) {
 			change(govStore.virtualKeys["sk-bf-owner"])
 
 			got, err := executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
-			require.Error(t, err, "the %s key must not be served the stored result", name)
+			require.ErrorIs(t, err, ErrAsyncJobVirtualKeyNotUsable, "the %s key must not be served the stored result", name)
 			assert.Nil(t, got)
 		})
 		t.Run(name+" key cannot submit", func(t *testing.T) {
@@ -688,7 +688,7 @@ func TestAsyncJobExecutor_InactiveOrExpiredVirtualKeyIsRefused(t *testing.T) {
 				ran.Store(true)
 				return nil, nil
 			}, schemas.ChatCompletionRequest)
-			require.Error(t, err, "the %s key must not create a job", name)
+			require.ErrorIs(t, err, ErrAsyncJobVirtualKeyNotUsable, "the %s key must not create a job", name)
 			assert.Nil(t, job)
 			time.Sleep(50 * time.Millisecond)
 			assert.False(t, ran.Load(), "a refused submit runs nothing")

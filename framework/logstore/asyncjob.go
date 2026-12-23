@@ -128,7 +128,7 @@ func (e *AsyncJobExecutor) RetrieveJob(ctx context.Context, jobID string, vkValu
 		}
 		vkID, ok := e.activeVirtualKeyID(ctx, *vkValue)
 		if !ok {
-			return nil, fmt.Errorf("virtual key not found")
+			return nil, ErrAsyncJobVirtualKeyNotUsable
 		}
 		if *job.VirtualKeyID != vkID {
 			return nil, fmt.Errorf("virtual key mismatch")
@@ -170,7 +170,7 @@ func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultT
 	if virtualKeyValue != nil {
 		vkID, ok := e.activeVirtualKeyID(bifrostCtx, *virtualKeyValue)
 		if !ok {
-			return nil, fmt.Errorf("virtual key not found")
+			return nil, ErrAsyncJobVirtualKeyNotUsable
 		}
 		virtualKeyID = &vkID
 	}

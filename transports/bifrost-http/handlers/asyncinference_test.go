@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -26,10 +27,25 @@ func (noVirtualKeys) GetVirtualKey(context.Context, string) (*configtables.Table
 	return nil, false
 }
 
+// knownVirtualKeys is a key lookup over a fixed set of keys, by value.
+type knownVirtualKeys map[string]*configtables.TableVirtualKey
+
+// GetVirtualKey returns the key whose value is value.
+func (k knownVirtualKeys) GetVirtualKey(_ context.Context, value string) (*configtables.TableVirtualKey, bool) {
+	vk, ok := k[value]
+	return vk, ok
+}
+
 // newAsyncTestHandler returns an async handler backed by a real SQLite log store and a
 // gateway with no providers, so a submitted job runs and fails in the background without
 // any network call, plus the store the handler writes jobs to.
 func newAsyncTestHandler(t *testing.T, enforceAuth bool) (*AsyncHandler, logstore.LogStore) {
+	t.Helper()
+	return newAsyncTestHandlerWithKeys(t, enforceAuth, noVirtualKeys{})
+}
+
+// newAsyncTestHandlerWithKeys is newAsyncTestHandler with the given virtual key lookup.
+func newAsyncTestHandlerWithKeys(t *testing.T, enforceAuth bool, keys logstore.GovernanceStore) (*AsyncHandler, logstore.LogStore) {
 	t.Helper()
 	SetLogger(&mockLogger{})
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
@@ -47,7 +63,7 @@ func newAsyncTestHandler(t *testing.T, enforceAuth bool) (*AsyncHandler, logstor
 
 	config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth, AsyncJobResultTTL: 3600}}
 	// The server installs the admission check right after building the executor; do the same.
-	executor := logstore.NewAsyncJobExecutor(store, noVirtualKeys{}, nil, nil, logger)
+	executor := logstore.NewAsyncJobExecutor(store, keys, nil, nil, logger)
 	executor.SetAdmission(AsyncJobAdmission(config))
 	return &AsyncHandler{
 		client:       runtime,
@@ -69,6 +85,54 @@ func submitAsyncChat(h *AsyncHandler) (int, []byte) {
 	ctx.Init(&req, nil, nil)
 	h.asyncChatCompletion(ctx)
 	return ctx.Response.StatusCode(), append([]byte(nil), ctx.Response.Body()...)
+}
+
+// unusableVirtualKeys returns a lookup with an inactive key (sk-bf-inactive) and an expired
+// key (sk-bf-expired).
+func unusableVirtualKeys() knownVirtualKeys {
+	expired := time.Now().Add(-time.Minute)
+	return knownVirtualKeys{
+		"sk-bf-inactive": {ID: "vk-inactive", Value: *schemas.NewSecretVar("sk-bf-inactive"), IsActive: new(false)},
+		"sk-bf-expired":  {ID: "vk-expired", Value: *schemas.NewSecretVar("sk-bf-expired"), IsActive: new(true), ExpiresAt: &expired},
+	}
+}
+
+// A submit with an inactive or expired virtual key is a credential problem: it answers 401,
+// never 500, and no job is created. A read of a job that key started answers 404, as any
+// read the key cannot make does, never 500.
+func TestAsyncJob_UnusableVirtualKeyIsRefusedAsACredential(t *testing.T) {
+	for _, key := range []string{"sk-bf-inactive", "sk-bf-expired"} {
+		t.Run(key, func(t *testing.T) {
+			h, store := newAsyncTestHandlerWithKeys(t, false, unusableVirtualKeys())
+
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.Header.SetContentType("application/json")
+			req.Header.Set("x-bf-vk", key)
+			req.SetRequestURI("/v1/async/chat/completions")
+			req.SetBodyString(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
+			submit := &fasthttp.RequestCtx{}
+			submit.Init(&req, nil, nil)
+			h.asyncChatCompletion(submit)
+			assert.Equal(t, fasthttp.StatusUnauthorized, submit.Response.StatusCode(), string(submit.Response.Body()))
+			assert.NotContains(t, string(submit.Response.Body()), `"status":"pending"`, "no job is returned")
+
+			vkID := unusableVirtualKeys()[key].ID
+			require.NoError(t, store.CreateAsyncJob(context.Background(), &logstore.AsyncJob{
+				ID: "job-" + key, Status: schemas.AsyncJobStatusCompleted, RequestType: schemas.ChatCompletionRequest,
+				VirtualKeyID: &vkID, CreatedAt: time.Now(),
+			}))
+			var get fasthttp.Request
+			get.Header.SetMethod(fasthttp.MethodGet)
+			get.Header.Set("x-bf-vk", key)
+			get.SetRequestURI("/v1/async/chat/completions/job-" + key)
+			read := &fasthttp.RequestCtx{}
+			read.Init(&get, nil, nil)
+			read.SetUserValue("job_id", "job-"+key)
+			h.getJob(schemas.ChatCompletionRequest)(read)
+			assert.Equal(t, fasthttp.StatusNotFound, read.Response.StatusCode(), string(read.Response.Body()))
+		})
+	}
 }
 
 // An async job answers 202 before the request pipeline has run, so when the
@@ -162,10 +226,14 @@ func TestAsyncJobAdmission(t *testing.T) {
 	})
 }
 
+// A submit the admission check refused, and one whose virtual key is unknown, inactive or
+// expired, answer 401: both are the caller's credential, not a server failure.
 func TestSendSubmitJobError_NotAdmittedAnswers401(t *testing.T) {
-	var ctx fasthttp.RequestCtx
-	sendSubmitJobError(&ctx, logstore.ErrAsyncJobNotAdmitted)
-	assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+	for _, err := range []error{logstore.ErrAsyncJobNotAdmitted, logstore.ErrAsyncJobVirtualKeyNotUsable} {
+		var ctx fasthttp.RequestCtx
+		sendSubmitJobError(&ctx, err)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode(), err.Error())
+	}
 }
 
 // A config save replaces ClientConfig under config.Mu. The admission check reads the
@@ -191,6 +259,8 @@ func TestAsyncJobAdmission_ReadsTheSettingUnderTheConfigLock(t *testing.T) {
 	<-done
 }
 
+// BenchmarkAsyncJobAdmission measures the admission check for a submit that carries a
+// virtual key while inference auth is required.
 func BenchmarkAsyncJobAdmission(b *testing.B) {
 	config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}}
 	admission := AsyncJobAdmission(config)

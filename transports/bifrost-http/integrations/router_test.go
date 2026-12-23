@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,6 +29,8 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -3803,6 +3806,52 @@ func BenchmarkHandleStreamingSpeech(b *testing.B) {
 				router.handleStreaming(ctx, nil, config, schemas.SpeechStreamRequest, stream, func() {})
 				_, _ = io.Copy(io.Discard, ctx.Response.BodyStream())
 			}
+		})
+	}
+}
+
+// asyncTestVirtualKeys is a key lookup over a fixed set of keys, by value.
+type asyncTestVirtualKeys map[string]*configstoreTables.TableVirtualKey
+
+// GetVirtualKey returns the key whose value is value.
+func (k asyncTestVirtualKeys) GetVirtualKey(_ context.Context, value string) (*configstoreTables.TableVirtualKey, bool) {
+	vk, ok := k[value]
+	return vk, ok
+}
+
+// An async create on an SDK route with an inactive or expired virtual key is a credential
+// problem: it answers 401, never 500, and no job is created.
+func TestHandleAsyncCreate_UnusableVirtualKeyAnswers401(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	store, err := logstore.NewLogStore(context.Background(), &logstore.Config{
+		Enabled: true,
+		Type:    logstore.LogStoreTypeSQLite,
+		Config:  &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "async.db")},
+	}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	expired := time.Now().Add(-time.Minute)
+	keys := asyncTestVirtualKeys{
+		"sk-bf-inactive": {ID: "vk-inactive", Value: *schemas.NewSecretVar("sk-bf-inactive"), IsActive: new(false)},
+		"sk-bf-expired":  {ID: "vk-expired", Value: *schemas.NewSecretVar("sk-bf-expired"), IsActive: new(true), ExpiresAt: &expired},
+	}
+	executor := logstore.NewAsyncJobExecutor(store, keys, nil, nil, logger)
+	router := NewGenericRouter(nil, &mockHandlerStore{asyncJobExecutor: executor}, nil, nil, nil, nil)
+	config := RouteConfig{
+		GetHTTPRequestType: func(*fasthttp.RequestCtx) schemas.RequestType { return schemas.ChatCompletionRequest },
+		AsyncChatResponseConverter: func(*schemas.BifrostContext, *schemas.AsyncJobResponse, ChatResponseConverter) (interface{}, map[string]string, error) {
+			return nil, nil, nil
+		},
+		ErrorConverter: func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} { return err },
+	}
+	for value := range keys {
+		t.Run(value, func(t *testing.T) {
+			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, value)
+			ctx := &fasthttp.RequestCtx{}
+			bifrostReq := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}}
+			router.handleAsyncCreate(ctx, config, &struct{}{}, bifrostReq, bifrostCtx)
+			assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 		})
 	}
 }

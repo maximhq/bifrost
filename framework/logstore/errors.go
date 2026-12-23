@@ -20,6 +20,9 @@ var (
 	// ErrAsyncJobNotAdmitted marks a submit the executor's admission check
 	// refused. Nothing was written for it; the wrapped error says why.
 	ErrAsyncJobNotAdmitted = fmt.Errorf("async job not admitted")
+	// ErrAsyncJobVirtualKeyNotUsable marks a submit or read whose virtual key is unknown,
+	// inactive or expired: the caller's credential, not the server, is the problem.
+	ErrAsyncJobVirtualKeyNotUsable = fmt.Errorf("virtual key not found, inactive or expired")
 	// ErrPartialLogDelete marks a log delete whose log rows are gone but whose
 	// Warp topic rows could not be removed after them. Only ClickHouse returns
 	// it: it has no transaction to roll the log delete back with.
