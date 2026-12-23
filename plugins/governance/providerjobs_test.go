@@ -2213,6 +2213,20 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 			answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_compact","object":"response.compaction"}`))
 		assert.Empty(t, owner("resp_pass_compact"), "compaction is an operation, not a stored response")
 
+		// One raw create stores one response. Once it is recorded, later chunks of the stream are not
+		// read for a response id, so a later event naming another id records nothing.
+		t.Run("chunks after the recorded response are not read", func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			run(t, ctx, pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+				answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_first\",\"object\":\"response\",\"store\":true}}\n\n"),
+				answer(schemas.PassthroughStreamRequest, 200, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_pass_later\",\"object\":\"response\",\"store\":true}}\n\n"))
+			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_first"))
+			assert.Empty(t, owner("resp_pass_later"), "a chunk after the recorded response was read")
+			// The next request on the same context starts over: its own create is recorded.
+			run(t, ctx, pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+				answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_next\",\"object\":\"response\",\"store\":true}}\n\n"))
+			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_next"), "a reused context kept the earlier request's recorded marker")
+		})
 		// Only the request in hand is a create: a context reused from an earlier passthrough
 		// create does not make a later raw read claim the response it returns.
 		t.Run("a reused context does not claim a passthrough retrieve", func(t *testing.T) {
@@ -2329,6 +2343,37 @@ func TestPostLLMHookRecordsStoredResponsesOnlyWhereTheProviderStoresThem(t *test
 			assert.Equal(t, want, owner(provider, wholeID), "whole create")
 			assert.Equal(t, want, owner(provider, streamID), "streamed create")
 			assert.Equal(t, want, owner(provider, rawID), "raw create")
+		})
+	}
+}
+
+// Requests that cannot record a stored response (chat, embeddings and the rest) leave the
+// stored-response markers off the context; Responses and raw provider requests set them.
+func TestPreLLMHookSetsStoredResponseMarkersOnlyForResponsesAndPassthrough(t *testing.T) {
+	plugin, _ := newProviderJobTestPlugin(t)
+	markers := []schemas.BifrostContextKey{governanceUnstoredResponseContextKey, governanceRecordedResponseContextKey, governancePassthroughResponseCreateContextKey}
+	cases := []struct {
+		name string
+		req  *schemas.BifrostRequest
+		set  bool
+	}{
+		{name: "chat", req: &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "m"}}},
+		{name: "embedding", req: &schemas.BifrostRequest{RequestType: schemas.EmbeddingRequest, EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Provider: schemas.OpenAI, Model: "m"}}},
+		{name: "responses", req: &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m"}}, set: true},
+		{name: "passthrough", req: &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Method: "GET", Path: "/v1/models"}}, set: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			_, _, err := plugin.PreLLMHook(ctx, tc.req)
+			require.NoError(t, err)
+			for _, key := range markers {
+				if tc.set {
+					assert.NotNil(t, ctx.Value(key), "marker %s is not set", key)
+				} else {
+					assert.Nil(t, ctx.Value(key), "marker %s was written for a %s request", key, tc.name)
+				}
+			}
 		})
 	}
 }

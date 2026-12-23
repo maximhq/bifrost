@@ -1208,22 +1208,10 @@ func (p *GovernancePlugin) enforceProviderObjectOwnership(ctx *schemas.BifrostCo
 	if vkID == "" {
 		return nil
 	}
-	// A response the request asked not to store is marked so the post-hook does not record it,
-	// whether or not anything is refused here. Only the request in hand decides: a context reused
-	// from an earlier store: false create must not leave this one unrecorded.
-	ctx.SetValue(governanceUnstoredResponseContextKey, false)
-	if store := responsesCreateStore(ctx, req); store != nil && !*store {
-		ctx.SetValue(governanceUnstoredResponseContextKey, true)
-	}
-	// The same holds for the passthrough create marker: a context reused from an earlier raw
-	// create must not make a later raw read record the response it returns.
-	passthroughCreate := isPassthroughResponseCreate(req)
-	ctx.SetValue(governancePassthroughResponseCreateContextKey, passthroughCreate)
-	if passthroughCreate {
-		// The raw body carries store where the typed request has a field for it.
-		if store := gjson.GetBytes(req.PassthroughRequest.Body, "store"); store.Type == gjson.False {
-			ctx.SetValue(governanceUnstoredResponseContextKey, true)
-		}
+	// Only Responses and raw provider requests can record a stored response, so only they touch
+	// the markers; every other request (chat, embeddings, ...) writes nothing to the context here.
+	if req.ResponsesRequest != nil || req.PassthroughRequest != nil {
+		resetStoredResponseMarkers(ctx, req)
 	}
 	// With client.enforce_vk_object_ownership turned off nothing is refused, but an automatic
 	// container still needs its marker so the post-hook records its creator.
@@ -1597,6 +1585,26 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	}
 }
 
+// resetStoredResponseMarkers sets the stored-response markers for the request in hand. Only that
+// request decides them: a context reused from an earlier request (a store: false create, a raw
+// create, or a stream that already recorded its response) must not leave this one unrecorded or
+// make a raw read record what it returns. A response the request asked not to store is marked so
+// the post-hook does not record it, whether or not anything is refused.
+func resetStoredResponseMarkers(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+	ctx.SetValue(governanceRecordedResponseContextKey, "")
+	unstored := false
+	if store := responsesCreateStore(ctx, req); store != nil && !*store {
+		unstored = true
+	}
+	passthroughCreate := isPassthroughResponseCreate(req)
+	ctx.SetValue(governancePassthroughResponseCreateContextKey, passthroughCreate)
+	// The raw body carries store where the typed request has a field for it.
+	if passthroughCreate && gjson.GetBytes(req.PassthroughRequest.Body, "store").Type == gjson.False {
+		unstored = true
+	}
+	ctx.SetValue(governanceUnstoredResponseContextKey, unstored)
+}
+
 // createdStoredResponseID returns the id of the stored response a Responses create just produced,
 // or empty when the result is not one that needs recording. A create answers whole, or as a stream
 // whose response.created event (and every later event that carries the response) names it; the
@@ -1652,8 +1660,8 @@ func isPassthroughResponseCreate(req *schemas.BifrostRequest) bool {
 // passthroughCreatedStoredResponseID returns the id of the stored response a raw provider create
 // just produced, read from the provider's own body: the response object of a whole answer, or the
 // response carried by a stream event. The rules match createdStoredResponseID: a failed create, a
-// response the provider says it did not store, one the request asked not to store, and one this
-// request already recorded all return "".
+// response the provider says it did not store, one the request asked not to store, and any chunk
+// after this request recorded its response all return "", the last without parsing the chunk.
 func passthroughCreatedStoredResponseID(ctx *schemas.BifrostContext, result *schemas.BifrostResponse) string {
 	resp := result.PassthroughResponse
 	if resp == nil || len(resp.Body) == 0 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1665,14 +1673,11 @@ func passthroughCreatedStoredResponseID(ctx *schemas.BifrostContext, result *sch
 	if unstored, _ := ctx.Value(governanceUnstoredResponseContextKey).(bool); unstored {
 		return ""
 	}
-	id := storedResponseIDFromBody(resp.Body)
-	if id == "" {
+	// One raw create stores one response: once it is recorded, later stream chunks are not parsed.
+	if recorded, _ := ctx.Value(governanceRecordedResponseContextKey).(string); recorded != "" {
 		return ""
 	}
-	if recorded, _ := ctx.Value(governanceRecordedResponseContextKey).(string); recorded == id {
-		return ""
-	}
-	return id
+	return storedResponseIDFromBody(resp.Body)
 }
 
 // storedResponseIDFromBody reads a stored response's id from a provider body. A whole answer is
