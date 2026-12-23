@@ -4,4 +4,5 @@
 - fix: vectorstore - a lost Redis/Valkey semantic-cache index is recreated on the next search
 - fix: vectorstore - valkey-search compatibility: DeleteNamespace without FT.DROPINDEX DD, FT.INFO dimensions, concurrent FT.CREATE, and scan-fallback matching of hex-encoded TAG filters
 - fix: vectorstore - Redis/Valkey DeleteAll no longer reports success with matching entries left behind (index still building, more matches than MAXSEARCHRESULTS, or a cluster), and DeleteNamespace works on clusters without FT.DROPINDEX DD
-- feat: logstore - `MetadataUsageNotCharged` (`usage_not_charged`) metadata key, kept out of the metadata filter
+- feat: logstore - `MetadataUsageNotCharged` (`usage_not_charged`) metadata key, listed in the metadata filter
+- fix: logstore - metadata filter values `true` and `false` match both JSON booleans and strings on SQLite, Postgres and ClickHouse

@@ -262,7 +262,9 @@ With it on, a turn that carries a ChatGPT token is neither checked against nor
 charged to any budget or rate limit: the virtual key's, its team's or
 customer's, the user's, the OpenAI provider's, or a model's. Bifrost still logs
 the request with its cost, and the log shows a **Not charged to limits** badge
-(`"usage_not_charged": true` in the log's metadata). The allowed-model check
+(`"usage_not_charged": true` in the log's metadata). To list only these
+requests on the Logs or Dashboard page, filter on the `usage_not_charged`
+metadata key with the value `true`. The allowed-model check
 still applies. A request on this route without a ChatGPT token runs on your
 stored OpenAI key, so it is checked and charged as usual. The setting applies
 from the next request, with no restart.

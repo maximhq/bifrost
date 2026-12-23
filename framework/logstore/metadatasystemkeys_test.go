@@ -27,9 +27,9 @@ func TestGetDistinctMetadataKeysHidesLoadBalancerKeys(t *testing.T) {
 	require.Equal(t, map[string][]string{"tenant": {"acme"}}, keys)
 }
 
-// TestGetDistinctMetadataKeysHidesUsageNotCharged checks that the usage_not_charged flag the transport
-// sets stays out of the metadata filter: it is a system flag, not a caller label.
-func TestGetDistinctMetadataKeysHidesUsageNotCharged(t *testing.T) {
+// TestGetDistinctMetadataKeysListsUsageNotCharged checks that the usage_not_charged flag reaches the
+// metadata filter with the value "true", so rows paid outside the gateway can be filtered.
+func TestGetDistinctMetadataKeysListsUsageNotCharged(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	defer store.Close(context.Background())
 	insertLogWithMetadata(t, store, "usage-not-charged",
@@ -38,5 +38,5 @@ func TestGetDistinctMetadataKeysHidesUsageNotCharged(t *testing.T) {
 
 	keys, err := store.GetDistinctMetadataKeys(context.Background(), 100, "")
 	require.NoError(t, err)
-	require.Equal(t, map[string][]string{"tenant": {"acme"}}, keys)
+	require.Equal(t, map[string][]string{"tenant": {"acme"}, MetadataUsageNotCharged: {"true"}}, keys)
 }
