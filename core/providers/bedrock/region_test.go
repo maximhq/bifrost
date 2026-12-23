@@ -1,11 +1,16 @@
 package bedrock
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseBedrockRegionAndModel(t *testing.T) {
@@ -254,4 +259,56 @@ func TestResolveBedrockRegion_StampsNonDefaultRegion(t *testing.T) {
 
 	// nil ctx — no panic, no stamp (best-effort).
 	assert.Equal(t, "us-gov-west-1", resolveBedrockRegion(nil, key, "anthropic.claude-3-5-sonnet-20241022-v2:0"))
+}
+
+func TestResolveBedrockRegion_ClearsStaleStampForDefaultRegion(t *testing.T) {
+	key := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{}}
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, "us-gov-west-1")
+
+	got := resolveBedrockRegion(ctx, key, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, "us-east-1", got)
+	_, ok := ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.False(t, ok, "default region must clear a stale stamp so a non-default run cannot leak into a later default-region one")
+}
+
+// TestInvokeURL_StampsGovCloudRegionOnContext verifies that a bare model
+// resolved through invokeURL stamps the resolved GovCloud region onto the
+// request context, so the pricing path (LookupScopes.Region) sees the same
+// region the request went to.
+func TestInvokeURL_StampsGovCloudRegionOnContext(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	provider := &BedrockProvider{}
+	key := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-gov-west-1")}}
+
+	url, region := provider.invokeURL(ctx, key, "anthropic.claude-sonnet-4-5", bedrockInvokeAction)
+	require.Equal(t, "us-gov-west-1", region)
+	require.Contains(t, url, "bedrock-runtime.us-gov-west-1.amazonaws.com")
+	require.Equal(t, "us-gov-west-1", ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string))
+}
+
+// TestMakeStreamingRequest_StampsGovCloudRegionOnContext verifies that the
+// Converse-stream path (makeStreamingRequest) stamps the resolved GovCloud
+// region onto the request context for a fresh bare-model request.
+func TestMakeStreamingRequest_StampsGovCloudRegionOnContext(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+
+	provider := newTestProviderWithServer(t, ts)
+	ctx := testBedrockCtx()
+	key := schemas.Key{
+		Value: *schemas.NewSecretVar("test-api-key"),
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar("us-gov-west-1"),
+		},
+	}
+
+	// The HTTP call will return garbage and fail; the stamp happens before
+	// the request, so the test only checks the ctx side effect.
+	_, _ = provider.makeStreamingRequest(ctx, []byte(`{}`), key, "anthropic.claude-sonnet-4-5", "converse-stream")
+	require.Equal(t, "us-gov-west-1", ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string))
 }

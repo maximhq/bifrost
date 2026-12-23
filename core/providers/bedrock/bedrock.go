@@ -4307,6 +4307,17 @@ func (provider *BedrockProvider) getModelPathAndRegion(ctx *schemas.BifrostConte
 			}
 		}
 	}
+	// Stamp the resolved region on ctx so the pricing path resolves the same
+	// region the request went to. A stale stamp from an earlier resolve on the
+	// same context is cleared for the default region so a non-default run
+	// cannot leak into a later default-region one.
+	if ctx != nil {
+		if r == DefaultBedrockRegion {
+			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
+		} else {
+			ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, r)
+		}
+	}
 	p := fmt.Sprintf("%s/%s", bareModel, basePath)
 	if arn := resolveBedrockARN(ctx, key); arn != "" {
 		encodedModelIdentifier := url.PathEscape(fmt.Sprintf("%s/%s", arn, bareModel))

@@ -8932,3 +8932,62 @@ func TestResolvePricing_RegionalRowIgnoresNonBedrockProvider(t *testing.T) {
 	require.NotNil(t, p)
 	assert.Equal(t, 0.00002, derefF(p.InputCostPerToken))
 }
+
+// TestResolvePricing_RegionalRowWinsOverEarlierBareRow verifies that a regional
+// row for a later candidate beats a bare row for an earlier candidate: the
+// regional lookup runs before the bare loop, so the first candidate's bare row
+// never preempts the regional row for a later one.
+func TestResolvePricing_RegionalRowWinsOverEarlierBareRow(t *testing.T) {
+	regional := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00001),
+		OutputCostPerToken: bifrost.Ptr(0.00005),
+	}
+	bare := configstoreTables.TableModelPricing{
+		Model:              "earlier-bare-model",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00099),
+		OutputCostPerToken: bifrost.Ptr(0.00099),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+		makeKeyNormalized(bare.Model, bare.Provider, bare.Mode):            bare,
+	})
+	info := schemas.RoutingInfo{
+		Provider: "bedrock",
+		Model:    "anthropic.claude-sonnet-5",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{
+			ModelID:   "anthropic.claude-sonnet-5",
+			ModelName: bifrost.Ptr("earlier-bare-model"),
+		},
+	}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken), "regional row for the later candidate must win over the bare row for the earlier candidate")
+	assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
+}
+
+// TestResolvePricing_RegionalModelVendorPrefixInferred verifies that a regional
+// wire model whose model portion lacks the vendor namespace (e.g.
+// "us-gov-west-1/claude-sonnet-5") is priced by the vendor-prefixed regional row
+// ("us-gov-west-1/anthropic.claude-sonnet-5"), with the region preserved.
+func TestResolvePricing_RegionalModelVendorPrefixInferred(t *testing.T) {
+	regional := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00001),
+		OutputCostPerToken: bifrost.Ptr(0.00005),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+	})
+	info := schemas.RoutingInfo{Provider: "bedrock", Model: "us-gov-west-1/claude-sonnet-5"}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken))
+	assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
+}

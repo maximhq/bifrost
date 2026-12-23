@@ -94,9 +94,15 @@ func resolveBedrockRegion(ctx *schemas.BifrostContext, key schemas.Key, model st
 	}
 	// Stamp the resolved region on ctx so the pricing path resolves the same
 	// region the request went to. Default-region requests are left unstamped:
-	// they keep the bare lookup exactly as before.
-	if ctx != nil && region != DefaultBedrockRegion {
-		ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, region)
+	// they keep the bare lookup exactly as before. A stale stamp from an earlier
+	// resolve on the same context is cleared for the default region so a
+	// non-default run cannot leak into a later default-region one.
+	if ctx != nil {
+		if region == DefaultBedrockRegion {
+			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
+		} else {
+			ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, region)
+		}
 	}
 	return region
 }
