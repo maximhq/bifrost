@@ -189,6 +189,10 @@ func TestFetchAndEncodeURL_UsesProviderProxy(t *testing.T) {
 			w.Header().Set("Content-Type", "image/png")
 			w.Header().Set("Content-Encoding", "gzip")
 			_, _ = w.Write(compressed.Bytes())
+		case "/img-gzip-twice.png":
+			// Gzip applied twice, both codings named on one header line.
+			w.Header().Set("Content-Encoding", "gzip, gzip")
+			_, _ = w.Write(doublyGzipped(t, []byte("PNGDATA")))
 		case "/huge-gzip.png":
 			// Small on the wire, larger than the fetch limit once decoded.
 			var compressed bytes.Buffer
@@ -243,6 +247,16 @@ func TestFetchAndEncodeURL_UsesProviderProxy(t *testing.T) {
 		_, encoded, err := FetchAndEncodeURL(proxyCtx(t), "http://203.0.113.10/img-gzip.png")
 		if err != nil {
 			t.Fatalf("fetch of a gzip-coded resource failed: %v", err)
+		}
+		if want := base64.StdEncoding.EncodeToString([]byte("PNGDATA")); encoded != want {
+			t.Errorf("encoded = %q, want the decoded bytes %q", encoded, want)
+		}
+	})
+
+	t.Run("a coding list decodes every layer", func(t *testing.T) {
+		_, encoded, err := FetchAndEncodeURL(proxyCtx(t), "http://203.0.113.10/img-gzip-twice.png")
+		if err != nil {
+			t.Fatalf("fetch of a doubly gzip-coded resource failed: %v", err)
 		}
 		if want := base64.StdEncoding.EncodeToString([]byte("PNGDATA")); encoded != want {
 			t.Errorf("encoded = %q, want the decoded bytes %q", encoded, want)
@@ -437,6 +451,7 @@ type countingReader struct {
 	n int64
 }
 
+// Read reads from the wrapped reader and adds the bytes read to the count.
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
@@ -614,5 +629,54 @@ func BenchmarkDecodeFetchedReader(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// doublyGzipped returns data with gzip applied twice.
+func doublyGzipped(t testing.TB, data []byte) []byte {
+	t.Helper()
+	return gzipOnce(t, gzipOnce(t, data))
+}
+
+// gzipOnce returns data with gzip applied once.
+func gzipOnce(t testing.TB, data []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	gz := gzip.NewWriter(&out)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// TestFetchedContentEncodingJoinsHeaderLines pins that Content-Encoding sent on several header
+// lines is read as the same list as the comma-separated form: both decode the same doubly
+// coded bytes to the resource, and a single line is returned as it is.
+func TestFetchedContentEncodingJoinsHeaderLines(t *testing.T) {
+	wire := doublyGzipped(t, []byte("PNGDATA"))
+	joined := http.Header{}
+	joined.Set("Content-Encoding", "gzip, gzip")
+	lines := http.Header{}
+	lines.Add("Content-Encoding", "gzip")
+	lines.Add("Content-Encoding", "gzip")
+	for name, header := range map[string]http.Header{"joined": joined, "lines": lines} {
+		body, err := decodeFetchedReader(bytes.NewReader(wire), fetchedContentEncoding(header), maxFetchBytes)
+		if err != nil {
+			t.Fatalf("%s: decode failed: %v", name, err)
+		}
+		if string(body) != "PNGDATA" {
+			t.Errorf("%s: decoded %q, want PNGDATA", name, body)
+		}
+	}
+	single := http.Header{}
+	single.Set("Content-Encoding", "br")
+	if got := fetchedContentEncoding(single); got != "br" {
+		t.Errorf("single line = %q, want br", got)
+	}
+	if got := fetchedContentEncoding(http.Header{}); got != "" {
+		t.Errorf("no header = %q, want empty", got)
 	}
 }

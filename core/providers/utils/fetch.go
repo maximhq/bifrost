@@ -121,7 +121,7 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	// A server may apply a content coding even though the request names none. The
 	// caller wants the resource, so the coding is removed as the body is read, with the
 	// same size limit on the encoded body and on the decoded resource.
-	contentEncoding := resp.Header.Get("Content-Encoding")
+	contentEncoding := fetchedContentEncoding(resp.Header)
 	body, err := decodeFetchedReader(resp.Body, contentEncoding, maxBytes)
 	if err != nil {
 		if errors.Is(err, errFetchedBodyTooLarge) {
@@ -140,6 +140,21 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	}
 
 	return mediaType, base64.StdEncoding.EncodeToString(body), nil
+}
+
+// fetchedContentEncoding returns the response's content codings as one comma-separated list.
+// HTTP allows the list on one header line or spread over several; the lines are joined in the
+// order they arrived, which is the order the codings were applied. One line, the common case,
+// is returned as it is with no allocation.
+func fetchedContentEncoding(header http.Header) string {
+	values := header.Values("Content-Encoding")
+	switch len(values) {
+	case 0:
+		return ""
+	case 1:
+		return values[0]
+	}
+	return strings.Join(values, ", ")
 }
 
 // errFetchedBodyTooLarge reports a resource whose decoded form exceeds the fetch limit.
