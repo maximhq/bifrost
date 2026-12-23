@@ -395431,6 +395431,299 @@
           }
         }
       ]
+    },
+    {
+      "name": "601. OpenAI image generation and edit encrypted_edit_state (encrypted edit state) (#11354 / PR #11355)",
+      "description": "OpenAI stable multi-turn image edits under Zero Data Retention return an opaque data[i].encrypted_edit_state on non-streaming generation and edit responses and accept encrypted_edit_state as a JSON string or multipart text field on /v1/images/edits and /openai/v1/images/edits (#11354 / PR #11355). All cases are tagged [PREVIEW] because they require a state-enabled OpenAI project. Run with FEATURE=\"encrypted edit state\" and --env-var include_preview=1.",
+      "item": [
+        {
+          "name": "[PREVIEW] openai/gpt-image-2.6-flare /v1/images/generations returns encrypted_edit_state - encrypted edit state - #11354",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || \"\";",
+                  "pm.test(\"Generation returns image and encrypted_edit_state\", function () {",
+                  "  pm.expect(pm.response.code, \"failed: \" + raw.slice(0, 400)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.data, \"missing data: \" + raw.slice(0, 400)).to.be.an(\"array\").with.lengthOf(1);",
+                  "  pm.expect(json.data[0].b64_json, \"missing b64_json\").to.be.a(\"string\").and.not.empty;",
+                  "  pm.expect(json.data[0].encrypted_edit_state, \"missing encrypted_edit_state\").to.be.a(\"string\").and.not.empty;",
+                  "  pm.collectionVariables.set(\"eesGenB64\", json.data[0].b64_json);",
+                  "  pm.collectionVariables.set(\"eesGenState\", json.data[0].encrypted_edit_state);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-image-2.6-flare\",\n  \"prompt\": \"a simple ceramic mug on a white table\",\n  \"n\": 1,\n  \"quality\": \"low\",\n  \"size\": \"1024x1024\",\n  \"output_format\": \"png\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/generations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "generations"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[PREVIEW] openai/gpt-image-2.6-flare /v1/images/edits JSON forwards encrypted_edit_state and returns next state - encrypted edit state - #11354",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || \"\";",
+                  "pm.test(\"/v1/images/edits JSON forwards encrypted_edit_state and returns next state\", function () {",
+                  "  pm.expect(pm.response.code, \"failed: \" + raw.slice(0, 400)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.data, \"missing data: \" + raw.slice(0, 400)).to.be.an(\"array\").with.lengthOf(1);",
+                  "  pm.expect(json.data[0].b64_json, \"missing b64_json\").to.be.a(\"string\").and.not.empty;",
+                  "  pm.expect(json.data[0].encrypted_edit_state, \"missing encrypted_edit_state\").to.be.a(\"string\").and.not.empty;",
+                  "  pm.collectionVariables.set(\"eesEditB64\", json.data[0].b64_json);",
+                  "  pm.collectionVariables.set(\"eesEditState\", json.data[0].encrypted_edit_state);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-image-2.6-flare\",\n  \"prompt\": \"add a soft shadow under the mug\",\n  \"images\": [{\"image_url\": \"data:image/png;base64,{{eesGenB64}}\"}],\n  \"encrypted_edit_state\": \"{{eesGenState}}\",\n  \"n\": 1,\n  \"quality\": \"low\",\n  \"size\": \"1024x1024\",\n  \"output_format\": \"png\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[PREVIEW] openai/gpt-image-2.6-flare /openai/v1/images/edits JSON forwards encrypted_edit_state and returns next state - encrypted edit state - #11354",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || \"\";",
+                  "pm.test(\"/openai/v1/images/edits JSON forwards encrypted_edit_state and returns next state\", function () {",
+                  "  pm.expect(pm.response.code, \"failed: \" + raw.slice(0, 400)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.data, \"missing data: \" + raw.slice(0, 400)).to.be.an(\"array\").with.lengthOf(1);",
+                  "  pm.expect(json.data[0].b64_json, \"missing b64_json\").to.be.a(\"string\").and.not.empty;",
+                  "  pm.expect(json.data[0].encrypted_edit_state, \"missing encrypted_edit_state\").to.be.a(\"string\").and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-image-2.6-flare\",\n  \"prompt\": \"make the background pale blue\",\n  \"images\": [{\"image_url\": \"data:image/png;base64,{{eesEditB64}}\"}],\n  \"encrypted_edit_state\": \"{{eesEditState}}\",\n  \"n\": 1,\n  \"quality\": \"low\",\n  \"size\": \"1024x1024\",\n  \"output_format\": \"png\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[PREVIEW] [EXPECT-4XX] openai/gpt-image-2.6-flare /v1/images/edits multipart invalid encrypted_edit_state is rejected by OpenAI - encrypted edit state - #11354",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || \"\";",
+                  "pm.test(\"OpenAI received the invalid encrypted_edit_state value on /v1/images/edits and rejected it\", function () {",
+                  "  pm.expect(pm.response.code, \"encrypted_edit_state was not forwarded to OpenAI: \" + raw.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(raw, \"rejection does not name encrypted_edit_state: \" + raw.slice(0, 400)).to.include(\"encrypted_edit_state\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "openai/gpt-image-2.6-flare",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "add a soft shadow",
+                  "type": "text"
+                },
+                {
+                  "key": "n",
+                  "value": "1",
+                  "type": "text"
+                },
+                {
+                  "key": "quality",
+                  "value": "low",
+                  "type": "text"
+                },
+                {
+                  "key": "size",
+                  "value": "1024x1024",
+                  "type": "text"
+                },
+                {
+                  "key": "encrypted_edit_state",
+                  "value": "not-valid-edit-state",
+                  "type": "text"
+                },
+                {
+                  "key": "image",
+                  "src": "tests/e2e/api/fixtures/sample.png",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[PREVIEW] [EXPECT-4XX] openai/gpt-image-2.6-flare /openai/v1/images/edits multipart invalid encrypted_edit_state is rejected by OpenAI - encrypted edit state - #11354",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || \"\";",
+                  "pm.test(\"OpenAI received the invalid encrypted_edit_state value on /openai/v1/images/edits and rejected it\", function () {",
+                  "  pm.expect(pm.response.code, \"encrypted_edit_state was not forwarded to OpenAI: \" + raw.slice(0, 400)).to.equal(400);",
+                  "  pm.expect(raw, \"rejection does not name encrypted_edit_state: \" + raw.slice(0, 400)).to.include(\"encrypted_edit_state\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "openai/gpt-image-2.6-flare",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "add a soft shadow",
+                  "type": "text"
+                },
+                {
+                  "key": "n",
+                  "value": "1",
+                  "type": "text"
+                },
+                {
+                  "key": "quality",
+                  "value": "low",
+                  "type": "text"
+                },
+                {
+                  "key": "size",
+                  "value": "1024x1024",
+                  "type": "text"
+                },
+                {
+                  "key": "encrypted_edit_state",
+                  "value": "not-valid-edit-state",
+                  "type": "text"
+                },
+                {
+                  "key": "image",
+                  "src": "tests/e2e/api/fixtures/sample.png",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/images/edits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "images",
+                "edits"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

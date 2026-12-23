@@ -161,6 +161,9 @@ func ToOpenAIImageEditJSONRequest(openaiReq *OpenAIImageEditRequest) *OpenAIImag
 		User:              openaiReq.User,
 		ExtraParams:       openaiReq.ExtraParams,
 	}
+	if openaiReq.EncryptedEditState != nil && *openaiReq.EncryptedEditState != "" {
+		jsonReq.EncryptedEditState = openaiReq.EncryptedEditState
+	}
 	if len(openaiReq.Mask) > 0 {
 		jsonReq.Mask = &OpenAIImageReference{ImageURL: providerUtils.FileBytesToBase64DataURL(openaiReq.Mask)}
 	}
@@ -171,7 +174,11 @@ func ToOpenAIImageEditJSONRequest(openaiReq *OpenAIImageEditRequest) *OpenAIImag
 // It returns the body and its Content-Type.
 func buildImageEditBody(ctx *schemas.BifrostContext, openaiReq *OpenAIImageEditRequest, providerName schemas.ModelProvider) ([]byte, string, *schemas.BifrostError) {
 	if hasImageURLReference(openaiReq) {
-		jsonBody, err := providerUtils.MarshalProviderRequest(ToOpenAIImageEditJSONRequest(openaiReq))
+		jsonReq := ToOpenAIImageEditJSONRequest(openaiReq)
+		if providerName != schemas.OpenAI {
+			jsonReq.EncryptedEditState = nil
+		}
+		jsonBody, err := providerUtils.MarshalProviderRequest(jsonReq)
 		if err != nil {
 			return nil, "", providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
 		}
@@ -270,11 +277,18 @@ func parseImageEditFormDataBodyFromRequest(writer *multipart.Writer, openaiReq *
 		}
 	}
 
-	if providerName == schemas.OpenAI && len(openaiReq.ExtraParams) > 0 {
-		for _, key := range [2]string{"moderation", "complexity"} {
-			if value, ok := openaiReq.ExtraParams[key].(string); ok && value != "" {
-				if err := writer.WriteField(key, value); err != nil {
-					return providerUtils.NewBifrostOperationError(fmt.Sprintf("failed to write %s field", key), err)
+	if providerName == schemas.OpenAI {
+		if openaiReq.EncryptedEditState != nil && *openaiReq.EncryptedEditState != "" {
+			if err := writer.WriteField("encrypted_edit_state", *openaiReq.EncryptedEditState); err != nil {
+				return providerUtils.NewBifrostOperationError("failed to write encrypted_edit_state field", err)
+			}
+		}
+		if len(openaiReq.ExtraParams) > 0 {
+			for _, key := range [2]string{"moderation", "complexity"} {
+				if value, ok := openaiReq.ExtraParams[key].(string); ok && value != "" {
+					if err := writer.WriteField(key, value); err != nil {
+						return providerUtils.NewBifrostOperationError(fmt.Sprintf("failed to write %s field", key), err)
+					}
 				}
 			}
 		}

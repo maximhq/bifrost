@@ -1481,3 +1481,185 @@ func TestParseOpenAIImageEditRequest_JSONFileIDRefused(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "file_id")
 }
+
+func TestParseOpenAIImageEditRequest_EncryptedEditState(t *testing.T) {
+	const state = "v1:opaque/edit+state== "
+
+	t.Run("json string", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.SetBodyString(`{"model":"gpt-image-2.6-flare","prompt":"add shadow","images":[{"image_url":"data:image/png;base64,aGk="}],"encrypted_edit_state":"` + state + `"}`)
+
+		req := &openai.OpenAIImageEditRequest{}
+		require.NoError(t, parseOpenAIImageEditMultipartRequest(ctx, req))
+		require.NotNil(t, req.EncryptedEditState)
+		assert.Equal(t, state, *req.EncryptedEditState)
+	})
+
+	t.Run("json non-string rejected", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.SetBodyString(`{"model":"gpt-image-2.6-flare","prompt":"add shadow","images":[{"image_url":"data:image/png;base64,aGk="}],"encrypted_edit_state":123}`)
+		err := parseOpenAIImageEditMultipartRequest(ctx, &openai.OpenAIImageEditRequest{})
+		require.Error(t, err)
+	})
+
+	t.Run("multipart text field", func(t *testing.T) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		require.NoError(t, writer.WriteField("model", "gpt-image-2.6-flare"))
+		require.NoError(t, writer.WriteField("prompt", "add shadow"))
+		require.NoError(t, writer.WriteField("encrypted_edit_state", state))
+		part, err := writer.CreateFormFile("image", "input.png")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetContentType(writer.FormDataContentType())
+		ctx.Request.SetBody(body.Bytes())
+
+		req := &openai.OpenAIImageEditRequest{}
+		require.NoError(t, parseOpenAIImageEditMultipartRequest(ctx, req))
+		require.NotNil(t, req.EncryptedEditState)
+		assert.Equal(t, state, *req.EncryptedEditState)
+	})
+
+	t.Run("multipart empty field omitted", func(t *testing.T) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		require.NoError(t, writer.WriteField("model", "gpt-image-2.6-flare"))
+		require.NoError(t, writer.WriteField("prompt", "add shadow"))
+		require.NoError(t, writer.WriteField("encrypted_edit_state", ""))
+		part, err := writer.CreateFormFile("image", "input.png")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetContentType(writer.FormDataContentType())
+		ctx.Request.SetBody(body.Bytes())
+
+		req := &openai.OpenAIImageEditRequest{}
+		require.NoError(t, parseOpenAIImageEditMultipartRequest(ctx, req))
+		assert.Nil(t, req.EncryptedEditState)
+	})
+}
+
+func TestOpenAIImageRoutesEncryptedEditState(t *testing.T) {
+	const genState = "v1:gen/opaque+state=="
+	const editJSONOutState = "v1:edit-json/opaque+state=="
+	const editMultipartOutState = "v1:edit-multipart/opaque+state=="
+
+	var mu sync.Mutex
+	var capturedPath string
+	var capturedContentType string
+	var capturedBody []byte
+	nextResp := ""
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		capturedPath = r.URL.Path
+		capturedContentType = r.Header.Get("Content-Type")
+		capturedBody = raw
+		respBody := nextResp
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer server.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: openAISpeechTestAccount{baseURL: server.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	r := router.New()
+	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	t.Run("generation preserves encrypted_edit_state", func(t *testing.T) {
+		mu.Lock()
+		nextResp = `{"created":1,"data":[{"b64_json":"aGk=","encrypted_edit_state":"` + genState + `"}]}`
+		mu.Unlock()
+
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/openai/v1/images/generations")
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.SetBodyString(`{"model":"openai/gpt-image-2.6-flare","prompt":"a mug"}`)
+		r.Handler(&ctx)
+
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+		assert.Equal(t, genState, gjson.GetBytes(ctx.Response.Body(), "data.0.encrypted_edit_state").String())
+	})
+
+	t.Run("json edit forwards and preserves encrypted_edit_state", func(t *testing.T) {
+		mu.Lock()
+		nextResp = `{"created":1,"data":[{"b64_json":"bG8=","encrypted_edit_state":"` + editJSONOutState + `"}]}`
+		mu.Unlock()
+
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/openai/v1/images/edits")
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.SetBodyString(`{"model":"openai/gpt-image-2.6-flare","prompt":"add shadow","images":[{"image_url":"data:image/png;base64,aGk="}],"encrypted_edit_state":"` + genState + `"}`)
+		r.Handler(&ctx)
+
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+		assert.Equal(t, editJSONOutState, gjson.GetBytes(ctx.Response.Body(), "data.0.encrypted_edit_state").String())
+
+		mu.Lock()
+		gotPath := capturedPath
+		gotCT := capturedContentType
+		gotBody := append([]byte(nil), capturedBody...)
+		mu.Unlock()
+		assert.Equal(t, "/v1/images/edits", gotPath)
+		assert.Contains(t, gotCT, "application/json")
+		assert.Equal(t, genState, gjson.GetBytes(gotBody, "encrypted_edit_state").String())
+	})
+
+	t.Run("multipart edit forwards and preserves encrypted_edit_state", func(t *testing.T) {
+		mu.Lock()
+		nextResp = `{"created":1,"data":[{"b64_json":"bG8=","encrypted_edit_state":"` + editMultipartOutState + `"}]}`
+		mu.Unlock()
+
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		require.NoError(t, writer.WriteField("model", "openai/gpt-image-2.6-flare"))
+		require.NoError(t, writer.WriteField("prompt", "add shadow"))
+		require.NoError(t, writer.WriteField("encrypted_edit_state", editJSONOutState))
+		part, err := writer.CreateFormFile("image", "input.png")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/openai/v1/images/edits")
+		ctx.Request.Header.SetContentType(writer.FormDataContentType())
+		ctx.Request.SetBody(body.Bytes())
+		r.Handler(&ctx)
+
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+		assert.Equal(t, editMultipartOutState, gjson.GetBytes(ctx.Response.Body(), "data.0.encrypted_edit_state").String())
+
+		mu.Lock()
+		gotPath := capturedPath
+		gotCT := capturedContentType
+		gotBody := append([]byte(nil), capturedBody...)
+		mu.Unlock()
+		assert.Equal(t, "/v1/images/edits", gotPath)
+		assert.Contains(t, gotCT, "multipart/form-data")
+		req, err := http.NewRequest(http.MethodPost, "http://example.invalid", bytes.NewReader(gotBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", gotCT)
+		require.NoError(t, req.ParseMultipartForm(1<<20))
+		assert.Equal(t, editJSONOutState, req.MultipartForm.Value["encrypted_edit_state"][0])
+	})
+}
