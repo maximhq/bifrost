@@ -298,23 +298,31 @@ func previousResponseRef(provider schemas.ModelProvider, previousResponseID *str
 // is set. A raw body is what a Go SDK caller hands over to be sent as it is, so an id that is
 // only there reaches the provider without ever being a typed field. Whether the raw body or the
 // typed request is sent is settled per attempt, after this check has run, so all three are read.
+// An id named in more than one place is returned once, so it is looked up once. Time O(1): at
+// most three candidates.
 func continuationRefs(provider schemas.ModelProvider, typed *string, extra map[string]any, rawBody []byte) []providerObjectRef {
 	var refs []providerObjectRef
-	if ref, ok := previousResponseRef(provider, typed); ok {
+	add := func(id *string) {
+		ref, ok := previousResponseRef(provider, id)
+		if !ok {
+			return
+		}
+		for _, seen := range refs {
+			if seen.requestID == ref.requestID {
+				return
+			}
+		}
 		refs = append(refs, ref)
 	}
+	add(typed)
 	if id, ok := extraParamString(extra["previous_response_id"]); ok {
-		if ref, ok := previousResponseRef(provider, &id); ok {
-			refs = append(refs, ref)
-		}
+		add(&id)
 	}
 	// Only the top-level field names the response continued from; a metadata key of the same
 	// name is an annotation.
 	if len(rawBody) > 0 {
 		if id := gjson.GetBytes(rawBody, "previous_response_id"); id.Type == gjson.String {
-			if ref, ok := previousResponseRef(provider, new(id.String())); ok {
-				refs = append(refs, ref)
-			}
+			add(new(id.String()))
 		}
 	}
 	return refs
