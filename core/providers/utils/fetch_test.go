@@ -160,7 +160,7 @@ func TestFetchAndEncodeURL_ErrorsAreRedacted(t *testing.T) {
 
 // TestFetchAndEncodeURL_FailureIsACallerError pins that a resource that cannot be fetched is
 // answered with a 400 naming the cause, through any wrapping a converter adds, while a
-// canceled request and an unreachable proxy, which are not the caller's input, are not.
+// canceled request and an unreachable or stalled proxy, which are not the caller's input, are not.
 func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
 	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/huge.png" {
@@ -183,6 +183,19 @@ func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 
+	// A proxy that accepts the connection and never answers the CONNECT.
+	stalled, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	stalledCtx := proxied("http://" + stalled.Addr().String())
+	stalledClient, err := fetchClientFor(stalledCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalledClient.Timeout = 200 * time.Millisecond
+
 	tests := []struct {
 		name        string
 		ctx         context.Context
@@ -197,6 +210,7 @@ func TestFetchAndEncodeURL_FailureIsACallerError(t *testing.T) {
 		{"host does not resolve", t.Context(), "http://no-such-host.invalid/x.png", "DNS lookup failed"},
 		{"canceled request", canceled, "http://10.0.0.1/x.png", ""},
 		{"unreachable proxy", proxied("http://127.0.0.1:1"), "http://203.0.113.10/x.png", ""},
+		{"stalled proxy", stalledCtx, "http://203.0.113.10/x.png", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

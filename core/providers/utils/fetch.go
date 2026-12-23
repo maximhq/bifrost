@@ -99,13 +99,20 @@ var errFetchProxyDial = errors.New("proxy dial failed")
 // newFetchClient. With no proxy configured the fetch connects directly, as before.
 //
 // Errors: a failed fetch is the caller's input, so inside a request converter it becomes a
-// 400 (see resourceFetchError). A canceled or expired ctx and a proxy that could not be
-// dialed are not, and keep the default.
+// 400 (see resourceFetchError). A canceled or expired ctx, a proxy that could not be dialed
+// and a timeout behind a proxy are not, and keep the default.
 func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType string, encoded string, err error) {
 	defer func() {
-		if err != nil && ctx.Err() == nil && !errors.Is(err, errFetchProxyDial) {
-			err = &resourceFetchError{err: err}
+		if err == nil || ctx.Err() != nil || errors.Is(err, errFetchProxyDial) {
+			return
 		}
+		// Behind a proxy, a timeout does not say whether the proxy or the resource stalled.
+		var netErr net.Error
+		proxyConfig, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig)
+		if namesProxy(proxyConfig) && errors.As(err, &netErr) && netErr.Timeout() {
+			return
+		}
+		err = &resourceFetchError{err: err}
 	}()
 
 	const maxBytes = maxFetchBytes
