@@ -7,6 +7,7 @@ import {
 	DecisionTier,
 	MAX_DECISION_CRITERIA_ITEM_CHARACTERS,
 	MAX_DECISION_EXAMPLES,
+	MAX_DECISION_RELEASED_ITEMS,
 	MAX_DECISION_SIGNALS,
 	maxDecisionListItems,
 	MAX_DECISION_DEFINITION_CHARACTERS,
@@ -298,13 +299,15 @@ const suggestionsSchema = z
 				}
 				for (const field of ["signals", "examples"] as const) {
 					const list = criteria[field];
-					if (list.length > maxDecisionListItems(field)) {
+					// A judge's criteria are stored where earlier gateways read
+					// them, so they keep those gateways' examples bound.
+					if (list.length > maxDecisionListItems(field, true)) {
 						ctx.addIssue({
 							code: "custom",
 							message:
 								field === "signals"
-									? complexityT("criteriaSignalMax", { count: MAX_DECISION_SIGNALS })
-									: complexityT("criteriaExampleMax", { count: MAX_DECISION_EXAMPLES }),
+									? complexityT("criteriaSignalMax", { count: MAX_DECISION_RELEASED_ITEMS })
+									: complexityT("criteriaExampleMax", { count: MAX_DECISION_RELEASED_ITEMS }),
 							path: ["tier_criteria", tier, field],
 						});
 					} else if (list.some((item) => item.length > MAX_DECISION_CRITERIA_ITEM_CHARACTERS)) {
@@ -383,16 +386,18 @@ export function suggestionFirstRunValue(every: string, savedStartAt: string | un
 }
 
 // usesDecision reports whether the Decision block is live: the primary classifier or the
-// semantic fallback. Its controls are hidden and its values are not saved otherwise.
+// semantic classifier's fallback. A fallback left set after another classifier is chosen
+// does not count: it is only the semantic classifier's, and its field is hidden then. The
+// block's controls are hidden and its values are not saved otherwise.
 function usesDecision(values: { classifier: string; semantic: { fallback: string } }): boolean {
-	return values.classifier === "decision" || values.semantic.fallback === "decision";
+	return values.classifier === "decision" || (values.classifier === "semantic" && values.semantic.fallback === "decision");
 }
 
 // usesLLM reports whether the llm block is live: the primary classifier or the semantic
-// fallback. As with the Decision block, its controls are hidden and a half-picked block is
-// not saved otherwise.
+// classifier's fallback, counted as usesDecision counts it. As with the Decision block, its
+// controls are hidden and a half-picked block is not saved otherwise.
 function usesLLM(values: { classifier: string; semantic: { fallback: string } }): boolean {
-	return values.classifier === "llm" || values.semantic.fallback === "llm";
+	return values.classifier === "llm" || (values.classifier === "semantic" && values.semantic.fallback === "llm");
 }
 
 export const analyzerConfigSchema = z
@@ -1068,8 +1073,13 @@ export function toAnalyzerPayload(
 	saved?: AnalyzerConfig,
 	tierDefaults?: SuggestionTierDefaults,
 ): AnalyzerConfig {
-	const semantic = values.semantic.provider && values.semantic.embedding_model ? values.semantic : (saved?.semantic ?? undefined);
 	const llm = values.llm.provider && values.llm.model ? values.llm : (saved?.llm ?? undefined);
+	let semantic = values.semantic.provider && values.semantic.embedding_model ? values.semantic : (saved?.semantic ?? undefined);
+	// The gateway refuses an llm fallback without an llm block, whatever the
+	// classifier. One left set while another classifier is chosen is not
+	// checked here (usesLLM), so with no llm block to go with it, it is sent
+	// as no fallback: it had no model to fall back to.
+	if (semantic?.fallback === "llm" && !llm && !usesLLM(values)) semantic = { ...semantic, fallback: "none" };
 
 	return {
 		classifier: values.classifier,
