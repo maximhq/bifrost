@@ -188,7 +188,6 @@ lockedmap	transports/bifrost-http/handlers	liveMeter.backends	handle: live meter
 lockedmap	transports/bifrost-http/handlers	liveMeter.billedResponses	inflight: billing dedupe for a live session
 lockedmap	transports/bifrost-http/handlers	liveSessionController.callDelegations	inflight: delegations of a live session, until answered
 lockedmap	transports/bifrost-http/handlers	liveSessionController.delegations	inflight: delegations of a live session, until their terminal event
-pkgmap	transports/bifrost-http/handlers	managedByResolvers	registry: resolvers registered at boot
 pkgsyncmap	transports/bifrost-http/handlers	mcpJWTPublicKeys	handle: parsed public keys of the process's immutable signing key
 lockedmap	transports/bifrost-http/handlers	oauth2ClientMetadataResolver.cache	decided: relies on a size cap that livestore.Cache has no option for; fed by unauthenticated callers (CIMD)
 pkgsyncmap	transports/bifrost-http/handlers	periodLocations	handle: parsed time zones

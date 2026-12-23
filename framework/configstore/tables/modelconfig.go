@@ -14,10 +14,11 @@ const (
 	ModelConfigScopeGlobal     = "global"
 	ModelConfigScopeVirtualKey = "virtual_key"
 	ModelConfigScopeProject    = "project"
-	// The scopes the enterprise build writes its per-model limits under: one for the profile a user
+	// The scopes the enterprise build wrote its per-model limits under in v2: one for the profile a user
 	// holds, one for the profile a team, business unit or customer holds. Declared here because the
-	// rows live in this table and the values are persisted in its scope column - they cannot change
-	// without a migration, and the enterprise build resolves limits by reading them back.
+	// rows live in this table and the values are persisted in its scope column. The rows are
+	// deprecated: since v3 nothing writes them or holds a request to them, and they stay until a later
+	// major version removes them.
 	ModelConfigScopeAccessProfile       = "access_profile"
 	ModelConfigScopeEntityAccessProfile = "entity_access_profile"
 )
@@ -54,16 +55,12 @@ func RegisterModelConfigScope(scope string) {
 	validModelConfigScopesMu.Unlock()
 }
 
-// SourceRef identifies what a row came from or is governed by, for API responses
-// where that is not the same thing as the row's own scope. It is non-persisted and
+// SourceRef identifies what a budget or rate limit comes from or is governed by, for
+// API responses that combine limits of more than one origin. It is non-persisted and
 // populated by the HTTP layer on read.
 //
 // Embedded rather than nested so the three fields render flat alongside the row's
-// own, and shared so a model config and a quota budget describe their origin with
-// exactly the same keys. A name alone cannot be navigated to, which is what ID is
-// for — and ID addresses the SOURCE, not the row's ScopeID, which for an
-// access-profile-scoped model config is the user's association row rather than the
-// profile.
+// own. A name alone cannot be navigated to, which is what ID is for.
 type SourceRef struct {
 	// SourceType names the kind of source, e.g. "access_profile".
 	SourceType string `gorm:"-" json:"source_type,omitempty"`
@@ -101,11 +98,6 @@ type TableModelConfig struct {
 	// the scope target (e.g. the virtual key's name) so the UI can render a label
 	// instead of an opaque scope_id. Populated by the HTTP layer on read.
 	ScopeName string `gorm:"-" json:"scope_name,omitempty"`
-	// Identifies what externally manages this config (e.g. the access profile that
-	// materialized it), distinct from ScopeName's "who this applies to". Empty when
-	// nothing manages it or no resolver is registered for the scope. Populated by the
-	// HTTP layer on read.
-	SourceRef
 	// BudgetIDs is a config-file-only field listing pre-declared budget IDs (from
 	// governance.budgets) to link to this model config. Not persisted; used by the
 	// config sync path to set model_config_id on each referenced budget row.

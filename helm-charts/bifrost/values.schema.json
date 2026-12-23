@@ -4612,52 +4612,7 @@
                   "type": "string"
                 }
               },
-              "budgets": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "max_limit": {
-                      "type": "number"
-                    },
-                    "reset_duration": {
-                      "type": "string"
-                    },
-                    "calendar_aligned": {
-                      "type": "boolean",
-                      "description": "Deprecated: set calendar_aligned on the parent access profile instead. The reconciler promotes any true value here to the profile's top-level calendar_aligned at load time.",
-                      "default": false
-                    }
-                  },
-                  "required": ["id", "max_limit", "reset_duration"],
-                  "additionalProperties": false
-                }
-              },
-              "rate_limit": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "token_max_limit": {
-                    "type": "integer"
-                  },
-                  "token_reset_duration": {
-                    "type": "string"
-                  },
-                  "request_max_limit": {
-                    "type": "integer"
-                  },
-                  "request_reset_duration": {
-                    "type": "string"
-                  }
-                },
-                "required": ["id"],
-                "additionalProperties": false
-              },
+              "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use across every provider and model" },
               "provider_configs": {
                 "type": "array",
                 "items": {
@@ -4675,52 +4630,7 @@
                         "type": "string"
                       }
                     },
-                    "budgets": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string"
-                          },
-                          "max_limit": {
-                            "type": "number"
-                          },
-                          "reset_duration": {
-                            "type": "string"
-                          },
-                          "calendar_aligned": {
-                            "type": "boolean",
-                            "description": "Deprecated: set calendar_aligned on the parent access profile instead. The reconciler promotes any true value here to the profile's top-level calendar_aligned at load time.",
-                            "default": false
-                          }
-                        },
-                        "required": ["id", "max_limit", "reset_duration"],
-                        "additionalProperties": false
-                      }
-                    },
-                    "rate_limit": {
-                      "type": "object",
-                      "properties": {
-                        "id": {
-                          "type": "string"
-                        },
-                        "token_max_limit": {
-                          "type": "integer"
-                        },
-                        "token_reset_duration": {
-                          "type": "string"
-                        },
-                        "request_max_limit": {
-                          "type": "integer"
-                        },
-                        "request_reset_duration": {
-                          "type": "string"
-                        }
-                      },
-                      "required": ["id"],
-                      "additionalProperties": false
-                    },
+                    "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use on this provider" },
                     "blacklisted_models": {
                       "type": "array",
                       "description": "Models blocked for this provider even if matched by allowed_models (denylist wins). Use [\"*\"] to block all.",
@@ -4735,58 +4645,14 @@
                     },
                     "model_budgets": {
                       "type": "array",
-                      "description": "Per-model budgets and rate limits scoped to this provider.",
+                      "description": "Limits on single models of this provider.",
                       "items": {
                         "type": "object",
                         "properties": {
                           "model_name": {
                             "type": "string"
                           },
-                          "budgets": {
-                            "type": "array",
-                            "items": {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "string"
-                                },
-                                "max_limit": {
-                                  "type": "number"
-                                },
-                                "reset_duration": {
-                                  "type": "string"
-                                },
-                                "calendar_aligned": {
-                                  "type": "boolean",
-                                  "default": false
-                                }
-                              },
-                              "required": ["id", "max_limit", "reset_duration"],
-                              "additionalProperties": false
-                            }
-                          },
-                          "rate_limit": {
-                            "type": "object",
-                            "properties": {
-                              "id": {
-                                "type": "string"
-                              },
-                              "token_max_limit": {
-                                "type": "integer"
-                              },
-                              "token_reset_duration": {
-                                "type": "string"
-                              },
-                              "request_max_limit": {
-                                "type": "integer"
-                              },
-                              "request_reset_duration": {
-                                "type": "string"
-                              }
-                            },
-                            "required": ["id"],
-                            "additionalProperties": false
-                          }
+                          "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use on this model" }
                         },
                         "required": ["model_name"],
                         "additionalProperties": false
@@ -4899,11 +4765,6 @@
                   "required": ["mcp_client_id", "tool_name", "action"],
                   "additionalProperties": false
                 }
-              },
-              "calendar_aligned": {
-                "type": "boolean",
-                "description": "Snap budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year) for this profile",
-                "default": false
               },
               "allow_all_providers": {
                 "type": "boolean",
@@ -7278,6 +7139,48 @@
     }
   },
   "$defs": {
+    "access_profile_limit": {
+      "type": "object",
+      "description": "Caps that reset together. Each user, team, business unit or customer holding the profile counts its own usage against them.",
+      "properties": {
+        "calendar_aligned": {
+          "type": "boolean",
+          "description": "Reset every window at calendar boundaries instead of rolling from when the holder was given the profile. Applies to windows of one day or longer.",
+          "default": false
+        },
+        "exclude_cached_read_tokens": {
+          "type": "boolean",
+          "description": "Leave tokens the provider served from its prompt cache out of every token cap.",
+          "default": false
+        },
+        "windows": {
+          "type": "array",
+          "maxItems": 100,
+          "description": "One entry per reset period; a period may be listed once",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "description": "Ignored: a window is matched to the stored one by its reset period" },
+              "reset": { "type": "string", "description": "Reset period, e.g. 1h, 1d, 1M, 1Q, or never" },
+              "reset_config": {
+                "type": "object",
+                "properties": {
+                  "quarter_start_month": { "type": "integer", "minimum": 0, "maximum": 12, "description": "First month of Q1 for a quarterly (1Q) reset; omitted or 0 means January" }
+                },
+                "additionalProperties": false
+              },
+              "cost": { "type": "number", "minimum": 0, "description": "Most that may be spent in the period, in USD" },
+              "tokens": { "type": "integer", "minimum": 1, "description": "Most tokens that may be used in the period" },
+              "requests": { "type": "integer", "minimum": 1, "description": "Most requests that may be made in the period" }
+            },
+            "required": ["reset"],
+            "anyOf": [{ "required": ["cost"] }, { "required": ["tokens"] }, { "required": ["requests"] }],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "modelRouter": {
       "type": "object",
       "description": "One model router: an id, a name, a description and a mode; its targets; and the routing that decides which requests it takes. A classifier router carries its own classifier settings (the classifier, its phrases and its semantic, decision or llm block) and has a target list per tier. A conditional router classifies nothing and has one target list. Keys are written as config.json spells them and render verbatim into model_routers.",

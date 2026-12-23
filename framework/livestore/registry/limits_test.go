@@ -341,6 +341,20 @@ func TestLimitsAreReadWithTheirWindows(t *testing.T) {
 // (tests/docker-compose.yml).
 const postgresAdminDSN = "host=localhost user=bifrost password=bifrost_password dbname=bifrost port=5432 sslmode=disable"
 
+// TestAnOwnersLimitsAreFoundByTheirPlace checks the limits of an owner, which each of its writes reads again, are looked up
+// by the index of a limit's place and not among all limits of the scope.
+func TestAnOwnersLimitsAreFoundByTheirPlace(t *testing.T) {
+	db, rec := newProviderDB(t, nil).DB(), &sqlRecorder{Interface: logger.Default.LogMode(logger.Silent)}
+	insert(t, db, &tables.TableLimit{ID: "limit-a", Scope: "virtual_key", ScopeID: ptr("vk-a")}, &tables.TableLimit{ID: "limit-b", Scope: "virtual_key", ScopeID: ptr("vk-b")})
+	recs, err := LimitsByScope(context.Background(), db.Session(&gorm.Session{Logger: rec}), "virtual_key", []string{"vk-a"})
+	require.NoError(t, err)
+	require.Len(t, recs, 1)
+	require.Equal(t, "limit-a", recs[0].ID)
+	var steps []struct{ Detail string }
+	require.NoError(t, db.Raw("EXPLAIN QUERY PLAN "+rec.sqls[0]).Scan(&steps).Error)
+	require.Contains(t, steps[0].Detail, "idx_limit_place (scope=? AND <expr>=?)", rec.sqls[0])
+}
+
 // newPostgresConfigStore migrates a config store into a new, empty database on the local test
 // Postgres and drops the database when the test ends. It skips the test when Postgres is not
 // reachable.

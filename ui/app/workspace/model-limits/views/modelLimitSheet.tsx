@@ -1,4 +1,3 @@
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import BudgetUsageResetDialog from "@/components/ui/budgetUsageResetDialog";
 import { Button } from "@/components/ui/button";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
@@ -11,8 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { DottedSeparator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useBudgetUsageResetPrompt } from "@/hooks/useBudgetUsageResetPrompt";
-import { resetDurationLabels, resetDurationOptions } from "@/lib/constants/governance";
-import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
+import { resetDurationOptions } from "@/lib/constants/governance";
 import { getModelLimitScope, getModelLimitScopes } from "@/lib/registries/modelLimitScopes";
 import { budgetSignature } from "@/lib/utils/governance";
 import { shouldClearModelOnProviderChange } from "./modelLimitSheet.utils";
@@ -20,11 +18,9 @@ import { shouldClearModelOnProviderChange } from "./modelLimitSheet.utils";
 // registers "user" + user picker). The OSS-build fallback is an empty module.
 import { getErrorMessage, useCreateModelConfigMutation, useLazyGetModelsQuery, useUpdateModelConfigMutation } from "@/lib/store";
 import { ModelConfig } from "@/lib/types/governance";
-import { formatCurrency } from "@/lib/utils/governance";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import "@enterprise/lib/registrations/modelLimitScopes";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Lock } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -77,11 +73,6 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 	const allModelsOption = useMemo(() => [{ value: "*", label: tc("modelAccess.allModels") }], [tc]);
 	const [isOpen, setIsOpen] = useState(true);
 	const isEditing = !!modelConfig;
-	// A readOnly-registered scope (e.g. enterprise's access_profile) is
-	// system-generated: no field here is ever user-editable, and it must be
-	// changed by editing its owner instead.
-	const scopeEntry = getModelLimitScope(modelConfig?.scope || "global");
-	const isManagedReadOnly = isEditing && scopeEntry?.readOnly === true;
 
 	const hasCreateAccess = useRbac(RbacResource.Governance, RbacOperation.Create);
 	const hasUpdateAccess = useRbac(RbacResource.Governance, RbacOperation.Update);
@@ -310,130 +301,6 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 		}
 	};
 
-	if (isManagedReadOnly && modelConfig) {
-		const budgets = modelConfig.budgets ?? (modelConfig.budget ? [modelConfig.budget] : []);
-		return (
-			<Sheet open={isOpen} onOpenChange={(open) => !open && handleClose()}>
-				<SheetContent resizeKey="model-limit" className="flex w-full flex-col overflow-x-hidden pt-4" data-testid="model-limit-sheet">
-					<SheetHeader className="flex flex-col items-start p-0 px-4 py-4 md:px-8" headerClassName="mb-0 sticky -top-4 bg-card z-10">
-						<SheetTitle>{t("modelLimits.viewLimit")}</SheetTitle>
-						<SheetDescription>{t("modelLimits.managedDescription")}</SheetDescription>
-					</SheetHeader>
-
-					<div className="grow space-y-4 px-4 md:px-8">
-						<Alert variant="info">
-							<Lock className="h-4 w-4" />
-							<AlertDescription>
-								{scopeEntry?.ReadOnlyNotice ? (
-									<scopeEntry.ReadOnlyNotice modelConfig={modelConfig} />
-								) : (
-									<p>{t("modelLimits.readOnlyFallback")}</p>
-								)}
-							</AlertDescription>
-						</Alert>
-
-						<div className="space-y-1">
-							<Label className="text-muted-foreground text-xs font-normal">{t("modelLimits.provider")}</Label>
-							<p className="text-sm">
-								{modelConfig.provider
-									? ProviderLabels[modelConfig.provider as ProviderName] || modelConfig.provider
-									: t("modelLimits.allProviders")}
-							</p>
-						</div>
-						<div className="space-y-1">
-							<Label className="text-muted-foreground text-xs font-normal">{t("modelLimits.modelName")}</Label>
-							<p className="text-sm">{modelConfig.model_name === "*" ? t("modelLimits.allModels") : modelConfig.model_name}</p>
-						</div>
-						<div className="space-y-1">
-							<Label className="text-muted-foreground text-xs font-normal">{t("modelLimits.scope")}</Label>
-							<p className="text-sm">{scopeEntry?.displayAsScope ?? scopeEntry?.label}</p>
-						</div>
-						{modelConfig.scope_name ? (
-							<div className="space-y-1">
-								<Label className="text-muted-foreground text-xs font-normal">{t("modelLimits.target")}</Label>
-								<p className="text-sm">{modelConfig.scope_name}</p>
-							</div>
-						) : null}
-						{scopeEntry?.ManagedByComponent ? (
-							<div className="space-y-1">
-								<Label className="text-muted-foreground text-xs font-normal">{t("modelLimits.managedBy")}</Label>
-								<scopeEntry.ManagedByComponent modelConfig={modelConfig} labelled />
-							</div>
-						) : null}
-
-						<DottedSeparator />
-
-						<div className="space-y-3">
-							<Label className="text-sm font-medium">{t("modelLimits.budgetSection")}</Label>
-							{budgets.length > 0 ? (
-								<div className="space-y-2">
-									{budgets.map((b) => (
-										<div key={b.id} className="bg-muted/50 rounded-lg p-3 text-sm">
-											<p className="font-medium">
-												{formatCurrency(b.current_usage)} / {formatCurrency(b.max_limit)}
-											</p>
-											<p className="text-muted-foreground text-xs">
-												{t("modelLimits.resets", {
-													period: resetDurationLabels[b.reset_duration] || b.reset_duration,
-												})}
-											</p>
-										</div>
-									))}
-								</div>
-							) : (
-								<p className="text-muted-foreground text-sm">{t("modelLimits.noBudgetConfigured")}</p>
-							)}
-						</div>
-
-						<DottedSeparator />
-
-						<div className="space-y-3">
-							<Label className="text-sm font-medium">{t("modelLimits.rateLimitsSection")}</Label>
-							{modelConfig.rate_limit?.token_max_limit != null || modelConfig.rate_limit?.request_max_limit != null ? (
-								<div className="bg-muted/50 grid grid-cols-1 gap-4 rounded-lg p-4 md:grid-cols-2">
-									{modelConfig.rate_limit?.token_max_limit != null ? (
-										<div className="space-y-1">
-											<p className="text-muted-foreground text-xs">{t("modelLimits.tokens")}</p>
-											<p className="text-sm font-medium">
-												{modelConfig.rate_limit.token_current_usage.toLocaleString(getLocale())} /{" "}
-												{modelConfig.rate_limit.token_max_limit.toLocaleString(getLocale())} (
-												{resetDurationLabels[modelConfig.rate_limit.token_reset_duration || "1h"] ||
-													modelConfig.rate_limit.token_reset_duration}
-												)
-											</p>
-										</div>
-									) : null}
-									{modelConfig.rate_limit?.request_max_limit != null ? (
-										<div className="space-y-1">
-											<p className="text-muted-foreground text-xs">{t("modelLimits.requests")}</p>
-											<p className="text-sm font-medium">
-												{modelConfig.rate_limit.request_current_usage.toLocaleString(getLocale())} /{" "}
-												{modelConfig.rate_limit.request_max_limit.toLocaleString(getLocale())} (
-												{resetDurationLabels[modelConfig.rate_limit.request_reset_duration || "1h"] ||
-													modelConfig.rate_limit.request_reset_duration}
-												)
-											</p>
-										</div>
-									) : null}
-								</div>
-							) : (
-								<p className="text-muted-foreground text-sm">{t("modelLimits.noRateLimitsConfigured")}</p>
-							)}
-						</div>
-					</div>
-
-					<div className="bg-card sticky bottom-0 shrink-0 border-t px-4 py-4 md:px-8">
-						<div className="flex items-center justify-end">
-							<Button type="button" variant="outline" onClick={handleClose}>
-								{tc("close")}
-							</Button>
-						</div>
-					</div>
-				</SheetContent>
-			</Sheet>
-		);
-	}
-
 	return (
 		<Sheet open={isOpen} onOpenChange={(open) => !open && handleClose()}>
 			<SheetContent
@@ -539,10 +406,10 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 											<SelectContent>
 												{getModelLimitScopes()
 													// Always keep the currently selected option in the list, even if it's
-													// readOnly/non-creatable — otherwise editing an existing row whose scope
+													// not creatable — otherwise editing an existing row whose scope
 													// isn't creatable (e.g. a legacy scope=user row) has no matching
 													// SelectItem for its value, and the trigger can render blank.
-													.filter((option) => option.value === field.value || (!option.readOnly && option.creatable !== false))
+													.filter((option) => option.value === field.value || option.creatable !== false)
 													.map((option) => (
 														<SelectItem key={option.value} value={option.value}>
 															{option.label}

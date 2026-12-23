@@ -1267,8 +1267,8 @@ func (s *RDBConfigStore) DeleteProvider(ctx context.Context, provider schemas.Mo
 	if err := s.deleteModelConfigsWhere(ctx, txDB, "provider = ?", string(provider)); err != nil {
 		return err
 	}
-
-	return nil
+	// The limits with windows that name it go too, whoever owns them.
+	return s.deleteProviderLimits(ctx, txDB, string(provider))
 }
 
 // GetProvidersConfig retrieves every provider's configuration from the database, without keys:

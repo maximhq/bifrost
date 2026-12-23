@@ -66,7 +66,13 @@ func TestLimitOverridesFollowTheirLimit(t *testing.T) {
 	live := livestoretest.New(t)
 	require.NoError(t, live.LoadAll(ctx, db))
 	held := func(consumer string) int {
-		return len(live.Collections.LimitOverrides.List(registry.LimitOverrideByConsumer, registry.ConsumerKey("assignment", consumer)))
+		n := 0
+		for _, windowID := range []string{"w-a", "w-b"} {
+			if _, ok := live.Collections.LimitOverrides.Get(key(windowID, "assignment", consumer)); ok {
+				n++
+			}
+		}
+		return n
 	}
 	require.Equal(t, []int{2, 1}, []int{held("1"), held("2")})
 	require.NoError(t, db.Where("window_id = 'w-a' AND consumer_id = '2'").Delete(&tables.TableLimitOverride{}).Error)

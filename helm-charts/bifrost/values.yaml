@@ -1443,7 +1443,7 @@ bifrost:
       #   accounting_mode: "both"          # both | project_only | principal_only
       #   split_policy: "none"             # none (shared caps) | equal (each member gets an equal share); open projects must use none
       #   calendar_aligned: false          # Snap budget and rate-limit windows to calendar boundaries
-      #   allow_all_providers: false       # true grants access to every provider incl. ones added later; a provider with a provider_configs entry keeps its model/key/budget/rate-limit rules; false (default) is deny-by-default via provider_configs
+      #   allow_all_providers: false       # true grants access to every provider incl. ones added later; a provider with a provider_configs entry keeps its model, key and limit rules; false (default) is deny-by-default via provider_configs
       #   # disable_content_logging: true  # Omit to inherit the virtual key's setting (or the client's); true/false override the virtual key for this project's traffic
       #   budgets:
       #     - max_limit: 5000
@@ -1889,38 +1889,36 @@ bifrost:
     # - name: "platform-default"
     #   description: "Default platform profile"
     #   is_active: true
-    #   calendar_aligned: false  # Snap all budget/rate-limit resets to calendar boundaries
     #   allow_all_providers: false  # true grants access to every provider incl. ones added later; a provider with a provider_configs entry keeps its model/key/budget/rate-limit rules; false (default) is deny-by-default via provider_configs
     #   auto_rotation_interval: "30d"  # Rotate the profile's managed virtual keys on a schedule ("30d", "12h"; 1h-365d; 0 or "" disables)
     #   # next_rotation_at: "2026-11-01T00:00:00Z"  # Optional first run; defaults to now + interval
     #   tags: ["platform", "default"]
-    #   budgets:
-    #     - id: "ap-budget-1"
-    #       max_limit: 100
-    #       reset_duration: "1M"
-    #       calendar_aligned: false  # Snap this budget's reset to calendar boundaries
-    #   rate_limit:
-    #     id: "ap-rate-limit-1"
-    #     token_max_limit: 200000
-    #     token_reset_duration: "1h"
+    #   limit:  # What each holder may use: one window per reset period, each with up to three caps
+    #     calendar_aligned: false  # true resets windows of a day or longer at calendar boundaries
+    #     windows:
+    #       - reset: "1M"
+    #         cost: 100
+    #       - reset: "1h"
+    #         tokens: 200000
     #   provider_configs:
     #     - provider_name: "openai"
     #       all_models_allowed: false
     #       allowed_models: ["gpt-4o", "gpt-4o-mini"]
     #       blacklisted_models: ["gpt-4o-realtime-preview"]  # Denylist wins over allowed_models; ["*"] blocks all
     #       weight: 1.0  # Load-balancer seed weight; null/omit opts out of weighted routing
-    #       model_budgets:  # Per-model budgets + rate limits scoped to this provider
+    #       limit:  # On this provider alone
+    #         windows:
+    #           - reset: "1M"
+    #             cost: 80
+    #       model_budgets:  # On single models of this provider
     #         - model_name: "gpt-4o"
-    #           budgets:
-    #             - id: "ap-openai-gpt4o-budget"
-    #               max_limit: 50
-    #               reset_duration: "1M"
-    #           rate_limit:
-    #             id: "ap-openai-gpt4o-rl"
-    #             token_max_limit: 100000
-    #             token_reset_duration: "1h"
-    #             request_max_limit: 500
-    #             request_reset_duration: "1h"
+    #           limit:
+    #             windows:
+    #               - reset: "1M"
+    #                 cost: 50
+    #               - reset: "1h"
+    #                 tokens: 100000
+    #                 requests: 500
     #   virtual_mcps:  # Virtual MCPs this profile grants, by name (as declared under mcp.virtualMcps)
     #     - virtual_mcp_name: "Platform Tools"
     #   mcp_configs:  # Per-client tool allowlists: ["*"] all tools, [] none, named list only those

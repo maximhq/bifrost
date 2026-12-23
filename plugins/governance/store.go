@@ -2454,6 +2454,27 @@ func (gs *LocalGovernanceStore) indexLimit(id string, l *registry.Limit) {
 	gs.limitKeyOf.Put(id, key)
 }
 
+// ScopedLimits returns every limit with windows an owner has: the one on everything, then for each provider,
+// in name order, the one on it and the ones on its models. The records are shared: callers never change them.
+func (gs *LocalGovernanceStore) ScopedLimits(scope, scopeID string) []*registry.Limit {
+	out := slices.Clone(gs.live.Collections.Limits.List(registry.LimitByScope, registry.LimitScopeKey(scope, scopeID)))
+	place := func(l *registry.Limit) (provider, model string) {
+		if l.Provider != nil {
+			provider = *l.Provider
+		}
+		if l.Model != configstoreTables.ModelConfigAllModels {
+			model = l.Model
+		}
+		return provider, model
+	}
+	slices.SortFunc(out, func(a, b *registry.Limit) int {
+		aProvider, aModel := place(a)
+		bProvider, bModel := place(b)
+		return cmp.Or(cmp.Compare(aProvider, bProvider), cmp.Compare(aModel, bModel), cmp.Compare(a.ID, b.ID))
+	})
+	return out
+}
+
 // OwnerLimitsFor returns the limits with windows the owner (scope, scopeID) has that cover the pair, most
 // specific first: the ones on the model, on the provider and on everything. The model matches as it does
 // for model configs (see collectModelConfigsFor), key aliases included. The records are shared: callers
@@ -3849,25 +3870,54 @@ func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
 				gs.removedWindows.Put(row.WindowID, struct{}{})
 				continue
 			}
-			saved := CounterUsage{Cost: row.Cost, Tokens: row.Tokens, Requests: row.Requests}
-			st := CounterState{TotalUsage: saved, LastDBUsage: saved}
-			if row.WindowStart != nil {
-				st.Start = unixNanos(*row.WindowStart)
-			}
-			if row.UsageResetAt != nil {
-				st.ResetAt = unixNanos(*row.UsageResetAt)
-			}
-			if row.PeriodsFrom != nil {
-				st.PeriodsFrom = unixNanos(*row.PeriodsFrom)
-			}
 			key := CounterKey{WindowID: row.WindowID, ConsumerType: row.ConsumerType, ConsumerID: row.ConsumerID}
-			gs.limitCounters.Put(key, &st)
+			gs.limitCounters.Put(key, savedCounter(row))
 		}
 		if len(page) < counterPageSize {
 			return nil
 		}
 		last = page[len(page)-1]
 	}
+}
+
+// savedCounter is the state a saved counter starts from.
+func savedCounter(row *configstoreTables.TableLimitCounter) *CounterState {
+	saved := CounterUsage{Cost: row.Cost, Tokens: row.Tokens, Requests: row.Requests}
+	st := CounterState{TotalUsage: saved, LastDBUsage: saved}
+	if row.WindowStart != nil {
+		st.Start = unixNanos(*row.WindowStart)
+	}
+	if row.UsageResetAt != nil {
+		st.ResetAt = unixNanos(*row.UsageResetAt)
+	}
+	if row.PeriodsFrom != nil {
+		st.PeriodsFrom = unixNanos(*row.PeriodsFrom)
+	}
+	return &st
+}
+
+// LoadLimitCounters reads the saved counters of one consumer on the given windows and keeps those
+// memory holds none for, marked with when they were read (CounterState.LoadedAt). It is for a consumer that begins
+// with usage it was given: a caller loads it before it publishes the consumer, so no request is counted from zero first.
+func (gs *LocalGovernanceStore) LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error {
+	if gs.configStore == nil || len(windowIDs) == 0 {
+		return nil
+	}
+	var rows []configstoreTables.TableLimitCounter
+	db := gs.configStore.DB().WithContext(ctx)
+	if err := db.Where(queryscope.InStrings(db, "window_id", windowIDs)).
+		Where("consumer_type = ? AND consumer_id = ?", consumerType, consumerID).Find(&rows).Error; err != nil {
+		return fmt.Errorf("failed to load the limit counters of %s %s: %w", consumerType, consumerID, err)
+	}
+	for i := range rows {
+		key := CounterKey{WindowID: rows[i].WindowID, ConsumerType: consumerType, ConsumerID: consumerID}
+		loaded := savedCounter(&rows[i])
+		loaded.LoadedAt = time.Now().UnixNano()
+		gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {
+			return *loaded, st == nil
+		})
+	}
+	return nil
 }
 
 // GetLimitCounterDumper captures every counter of a held window, with what remote returns for it added,
@@ -3922,7 +3972,7 @@ func (gs *LocalGovernanceStore) GetLimitCounterDumper(_ context.Context, remote 
 	return func(ctx context.Context) error { return gs.writeLimitCounters(ctx, rows) }
 }
 
-// compareCounterKeys is the order in which the save and the clean-up take the rows of saved counters.
+// compareCounterKeys is the order in which the save and the clean-ups take the rows of saved counters.
 func compareCounterKeys(a, b CounterKey) int {
 	return cmp.Or(strings.Compare(a.WindowID, b.WindowID), strings.Compare(a.ConsumerType, b.ConsumerType), strings.Compare(a.ConsumerID, b.ConsumerID))
 }
@@ -4115,6 +4165,33 @@ func (gs *LocalGovernanceStore) deleteCounterBatch(ctx context.Context, windowID
 		return false, fmt.Errorf("failed to delete the counters of removed window %s: %w", windowID, err)
 	}
 	return deleted == 0 || !full, nil
+}
+
+// DeleteLimitCounters drops these counters, for consumers that are gone: their rows first when saved is set, so that a
+// failure leaves them in memory for the next call, then memory. It sorts keys into the order a save takes its
+// rows, so the two wait for each other instead of deadlocking.
+func (gs *LocalGovernanceStore) DeleteLimitCounters(ctx context.Context, keys []CounterKey, saved bool) error {
+	slices.SortFunc(keys, compareCounterKeys)
+	for batch := range slices.Chunk(keys, cleanUpBatchSize) {
+		if saved && gs.configStore != nil {
+			err := gs.configStore.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				for _, key := range batch {
+					if err := tx.Where("window_id = ? AND consumer_type = ? AND consumer_id = ?", key.WindowID, key.ConsumerType, key.ConsumerID).
+						Delete(&configstoreTables.TableLimitCounter{}).Error; err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("failed to delete the limit counters of removed consumers: %w", err)
+			}
+		}
+		for _, key := range batch {
+			gs.limitCounters.Delete(key)
+		}
+	}
+	return nil
 }
 
 // DATABASE METHODS

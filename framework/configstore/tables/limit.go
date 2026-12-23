@@ -2,8 +2,10 @@ package tables
 
 import (
 	"crypto/md5"
+	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -204,6 +206,69 @@ func (c *LimitConfig) Validate() error {
 		periods[w.Reset] = i
 		if err := validateLimitWindow(w.Reset, w.ResetConfig, w.Cost, w.Tokens, w.Requests); err != nil {
 			return fmt.Errorf("windows[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// Merge returns the limit two declarations of one place make: a window per period of either, with the lower
+// of each cap and the first one's ID, and each switch on when either has it on. An ID both use for windows of different
+// periods stays with the first of them, and the other is a new window.
+func (c LimitConfig) Merge(o LimitConfig) LimitConfig {
+	out := LimitConfig{CalendarAligned: c.CalendarAligned || o.CalendarAligned, ExcludeCachedReadTokens: c.ExcludeCachedReadTokens || o.ExcludeCachedReadTokens, Windows: slices.Clone(c.Windows)}
+	for _, w := range o.Windows {
+		i := slices.IndexFunc(out.Windows, func(held LimitWindowConfig) bool { return held.Reset == w.Reset })
+		if i < 0 {
+			out.Windows = append(out.Windows, w)
+			continue
+		}
+		held := &out.Windows[i]
+		held.Cost, held.Tokens, held.Requests = lowerCap(held.Cost, w.Cost), lowerCap(held.Tokens, w.Tokens), lowerCap(held.Requests, w.Requests)
+		if held.ID == "" {
+			held.ID = w.ID
+		}
+		if held.ResetConfig == nil {
+			held.ResetConfig = w.ResetConfig
+		}
+	}
+	for i := range out.Windows {
+		id := out.Windows[i].ID
+		if slices.ContainsFunc(out.Windows[:i], func(earlier LimitWindowConfig) bool { return id != "" && earlier.ID == id }) {
+			out.Windows[i].ID = ""
+		}
+	}
+	return out
+}
+
+// lowerCap returns the lower of two caps, nil being no cap.
+func lowerCap[N int64 | float64](a, b *N) *N {
+	if a == nil || (b != nil && *b < *a) {
+		return b
+	}
+	return a
+}
+
+// RemovedLimitFieldError says Field no longer sets a limit of Owner. An API answers its text, which tells the caller
+// what to send instead.
+type RemovedLimitFieldError struct{ Field, Owner string }
+
+// Error names the field and what replaced it.
+func (e *RemovedLimitFieldError) Error() string {
+	return fmt.Sprintf("%q is no longer a field of %s: set its caps in \"limit\", one window per reset period", e.Field, e.Owner)
+}
+
+// RefuseV2LimitFields returns a *RemovedLimitFieldError naming the first field of the JSON object data that set a budget or a
+// rate limit before limits had windows, null included. owner says what the object is, for the message. An
+// owner whose limits are a LimitConfig calls it when it is decoded, so an old body or config.json is refused
+// rather than read as an owner without limits.
+func RefuseV2LimitFields(data []byte, owner string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{"budgets", "budget", "rate_limit", "calendar_aligned", "budget_id", "rate_limit_id"} {
+		if _, ok := fields[name]; ok {
+			return &RemovedLimitFieldError{Field: name, Owner: owner}
 		}
 	}
 	return nil

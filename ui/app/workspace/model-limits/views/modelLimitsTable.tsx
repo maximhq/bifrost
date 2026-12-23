@@ -23,7 +23,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
-import { getModelLimitScope, getModelLimitScopeFilterOptions } from "@/lib/registries/modelLimitScopes";
+import { getModelLimitScope, getModelLimitScopes } from "@/lib/registries/modelLimitScopes";
 import { getErrorMessage, useDeleteModelConfigMutation, useGetModelConfigQuery } from "@/lib/store";
 import { ModelConfig } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
@@ -72,10 +72,6 @@ function ModelLimitActionsMenu({
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const [isOpen, setIsOpen] = useState(false);
-	// A readOnly-registered scope (e.g. enterprise's access_profile) can only be
-	// changed by editing its owner — no delete here, and "Edit" just opens the
-	// sheet's read-only view instead of a form.
-	const isManaged = getModelLimitScope(config.scope ?? "global")?.readOnly === true;
 
 	return (
 		<DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
@@ -92,7 +88,7 @@ function ModelLimitActionsMenu({
 			</DropdownMenuTrigger>
 			<DropdownMenuContent align="end">
 				<DisabledReasonMenuItem
-					reason={actionDisabledReason(isManaged || hasUpdateAccess, "edit", "model limits")}
+					reason={actionDisabledReason(hasUpdateAccess, "edit", "model limits")}
 					className="cursor-pointer"
 					data-testid={`model-limit-button-edit-${toTestIdPart(config.model_name)}-${toTestIdPart(config.provider || "all")}`}
 					onSelect={(e) => {
@@ -102,15 +98,10 @@ function ModelLimitActionsMenu({
 					}}
 				>
 					<Edit className="h-4 w-4" />
-					{isManaged ? t("modelLimits.view") : tc("edit")}
+					{tc("edit")}
 				</DisabledReasonMenuItem>
 				<DisabledReasonMenuItem
-					reason={actionDisabledReason(
-						hasDeleteAccess,
-						"delete",
-						"model limits",
-						isManaged ? t("modelLimits.managedCantDelete") : undefined,
-					)}
+					reason={actionDisabledReason(hasDeleteAccess, "delete", "model limits")}
 					variant="destructive"
 					className="cursor-pointer"
 					data-testid={`model-limit-button-delete-${toTestIdPart(config.model_name)}-${toTestIdPart(config.provider || "all")}`}
@@ -310,7 +301,7 @@ export default function ModelLimitsTable({
 						</SelectTrigger>
 						<SelectContent>
 							<SelectItem value="all">{t("modelLimits.allScopes")}</SelectItem>
-							{getModelLimitScopeFilterOptions().map((o) => (
+							{getModelLimitScopes().map((o) => (
 								<SelectItem key={o.value} value={o.value}>
 									{o.label}
 								</SelectItem>
@@ -431,12 +422,7 @@ export default function ModelLimitsTable({
 												)}
 											</TableCell>
 											<TableCell>
-												<Badge variant="secondary">
-													{(() => {
-														const entry = getModelLimitScope(config.scope ?? "global");
-														return entry?.displayAsScope ?? getScopeLabel(config.scope ?? "global");
-													})()}
-												</Badge>
+												<Badge variant="secondary">{getScopeLabel(config.scope ?? "global")}</Badge>
 											</TableCell>
 											<TableCell>
 												<div className="flex flex-col items-start gap-1">
@@ -469,10 +455,6 @@ export default function ModelLimitsTable({
 													) : (
 														<span className="text-muted-foreground text-sm">-</span>
 													)}
-													{(() => {
-														const ManagedBy = getModelLimitScope(config.scope ?? "global")?.ManagedByComponent;
-														return ManagedBy ? <ManagedBy modelConfig={config} /> : null;
-													})()}
 												</div>
 											</TableCell>
 											<TableCell className="min-w-[180px]">
