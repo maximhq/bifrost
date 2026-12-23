@@ -18,6 +18,10 @@ terraform {
 locals {
   service_name = "${var.name_prefix}-service"
 
+  # allowed_cidr as a firewall takes it: * is written as 0.0.0.0/0, a bare
+  # address becomes a /32 or /128, and ::/0 stays the IPv6 range it names.
+  allowed_cidr_block = var.allowed_cidr == "*" ? "0.0.0.0/0" : try(cidrsubnet(var.allowed_cidr, 0, 0), can(cidrnetmask("${var.allowed_cidr}/32")) ? "${var.allowed_cidr}/32" : cidrsubnet("${var.allowed_cidr}/128", 0, 0), null)
+
   # Resolve networking: use existing or created
   vpc_id    = var.existing_vpc_id != null ? var.existing_vpc_id : try(google_compute_network.bifrost[0].self_link, null)
   subnet_id = var.existing_subnet_ids != null ? var.existing_subnet_ids[0] : try(google_compute_subnetwork.bifrost[0].self_link, null)
@@ -87,7 +91,7 @@ resource "google_compute_firewall" "bifrost_allow_ingress" {
     ports    = [tostring(var.container_port)]
   }
 
-  source_ranges = [var.allowed_cidr]
+  source_ranges = [local.allowed_cidr_block]
   target_tags   = ["${var.name_prefix}-node"]
 }
 
@@ -119,12 +123,15 @@ resource "google_service_account" "bifrost" {
   account_id   = "${var.name_prefix}-sa"
   display_name = "Bifrost Service Account"
   project      = var.project_id
-}
 
-resource "google_project_iam_member" "bifrost_secret_accessor" {
-  project = var.project_id
-  role    = "roles/secretmanager.secretAccessor"
-  member  = "serviceAccount:${google_service_account.bifrost.email}"
+  # allowed_cidr reaches no part of a Cloud Run service, so a narrow range
+  # fails here unless the caller states that it enforces the range itself.
+  lifecycle {
+    precondition {
+      condition     = var.service != "cloud-run" || contains(["*", "0.0.0.0/0", "::/0"], var.allowed_cidr) || var.ingress_cidr_enforced_by_caller
+      error_message = "allowed_cidr is narrower than 0.0.0.0/0, but it does not restrict a Cloud Run service: its run.app URL is reached without any network rule the module can write, and neither the service's ingress setting nor the IAM members granted roles/run.invoker filter by source address. Only a load balancer of yours in front that enforces it (for example with a Cloud Armor policy), with the service's ingress limited to internal and Cloud Load Balancing, which blocks direct internet access to the run.app URL (internal sources that setting admits, such as VPC, Shared VPC, VPN or Interconnect networks, can still reach the URL directly and skip the load balancer's policy). Set that up and set ingress_cidr_enforced_by_caller = true, or leave allowed_cidr open."
+    }
+  }
 }
 
 resource "google_project_iam_member" "bifrost_log_writer" {
@@ -143,6 +150,12 @@ module "gke" {
 
   # Narrows the LoadBalancer Service (loadBalancerSourceRanges) to allowed_cidr.
   allowed_cidr = var.allowed_cidr
+
+  # Range allowed to reach the cluster's control-plane endpoint.
+  master_authorized_cidr = var.gke_master_authorized_cidr
+
+  # A narrow allowed_cidr on the GCE Ingress is enforced by the caller.
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 
   # Bifrost
   service_name      = local.service_name
@@ -235,10 +248,16 @@ module "cloud_run" {
   create_load_balancer = var.create_load_balancer
   domain_name          = var.domain_name
 
+  # The first revision reads its secrets and opens the instance as soon as it
+  # starts, so the grants it needs exist before it.
   depends_on = [
     google_sql_database.bifrost,
     google_sql_user.bifrost,
     google_project_iam_member.bifrost_cloudsql_client,
+    google_secret_manager_secret_iam_member.bifrost_config,
+    google_secret_manager_secret_iam_member.database_password,
+    google_secret_manager_secret_iam_member.encryption_key,
+    google_secret_manager_secret_iam_member.setup_token,
     google_secret_manager_secret_version.database_password,
     google_secret_manager_secret_version.encryption_key,
     google_secret_manager_secret_version.setup_token,
@@ -447,12 +466,20 @@ resource "google_sql_user" "bifrost" {
   password = random_password.database[0].result
 }
 
+# The condition limits the binding to the instance this module creates, so the
+# service account cannot open any other instance in the project.
 resource "google_project_iam_member" "bifrost_cloudsql_client" {
   count = local.cloud_run_database ? 1 : 0
 
   project = var.project_id
   role    = "roles/cloudsql.client"
   member  = "serviceAccount:${google_service_account.bifrost.email}"
+
+  condition {
+    title       = "${var.name_prefix}-database-only"
+    description = "Cloud SQL client access to the Bifrost instance only."
+    expression  = "resource.name == \"projects/${var.project_id}/instances/${google_sql_database_instance.bifrost[0].name}\" && resource.service == \"sqladmin.googleapis.com\""
+  }
 }
 
 resource "google_secret_manager_secret" "database_password" {
@@ -510,4 +537,50 @@ resource "google_secret_manager_secret_version" "setup_token" {
 
   secret      = google_secret_manager_secret.setup_token[0].id
   secret_data = random_password.setup_token[0].result
+}
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Secret Manager access (Cloud Run only)
+#
+# The service account can read each secret the Cloud Run service references
+# and nothing else in the project. GKE gets these values through the
+# <name_prefix>-runtime Kubernetes Secret and its config.json through the
+# chart's own Secret, so it gets no Secret Manager grant. A secret the caller
+# owns and references from Cloud Run needs its own grant, made by the caller.
+# ──────────────────────────────────────────────────────────────────────────────
+
+resource "google_secret_manager_secret_iam_member" "bifrost_config" {
+  count = local.is_cloud_run ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.bifrost_config.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.bifrost.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "database_password" {
+  count = local.cloud_run_database ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.database_password[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.bifrost.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "encryption_key" {
+  count = local.cloud_run_secrets ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.encryption_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.bifrost.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "setup_token" {
+  count = local.cloud_run_generate_setup_token ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.setup_token[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.bifrost.email}"
 }

@@ -182,10 +182,22 @@ variable "service_type" {
   }
 }
 
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when allowed_cidr is narrow and you enforce it yourself: the module writes no ingress-nginx allowlist (for a controller that sees node addresses, or one other than ingress-nginx) and accepts a service tag on the Ingress."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "allowed_cidr" {
-  description = "CIDR allowed to reach a LoadBalancer Service; 0.0.0.0/0 or * leaves loadBalancerSourceRanges unset."
+  description = "Source range allowed to reach a LoadBalancer Service (loadBalancerSourceRanges; a service tag is left to the subnet NSG) and the Ingress (the ingress-nginx allowlist annotation; a service tag fails the plan unless ingress_cidr_enforced_by_caller). * and 0.0.0.0/0 mean no restriction; ::/0 stays an IPv6 source range on the Service and writes no allowlist on the Ingress; a bare address is written as a /32 or /128."
   type        = string
   default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = var.allowed_cidr == "*" || can(cidrhost(var.allowed_cidr, 0)) || can(cidrhost("${var.allowed_cidr}/32", 0)) || can(cidrhost("${var.allowed_cidr}/128", 0)) || can(regex("^[A-Za-z][A-Za-z0-9]*([.-][A-Za-z0-9]+)*$", var.allowed_cidr))
+    error_message = "allowed_cidr must be *, an IPv4 or IPv6 CIDR block or address, or (Azure only) a service tag such as Internet."
+  }
 }
 
 variable "network_policy" {

@@ -86,9 +86,21 @@ variable "existing_subnet_ids" {
 }
 
 variable "allowed_cidr" {
-  description = "CIDR block allowed for ingress traffic."
+  description = "Source range allowed to reach the service: the security groups (cidr_ipv4 or cidr_ipv6 by family), and on EKS the LoadBalancer Service's loadBalancerSourceRanges and the ALB's inbound-cidrs (an IPv6 range needs a dualstack ALB). * means every source and is written as 0.0.0.0/0; ::/0 stays the IPv6 range it names; a bare address is written as a /32 or /128. An IPv6 range is refused on ECS (its load balancer and tasks are IPv4) and on the subnets the module creates (IPv4 only). Service tags are refused."
   type        = string
   default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = var.allowed_cidr == "*" || can(cidrhost(var.allowed_cidr, 0)) || can(cidrnetmask("${var.allowed_cidr}/32")) || can(cidrhost("${var.allowed_cidr}/128", 0))
+    error_message = "allowed_cidr must be * or an IPv4 or IPv6 CIDR block or address; a service tag applies only on Azure."
+  }
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "EKS only. Set to true when allowed_cidr is narrow and you enforce it on the ALB yourself (for example with your own security groups in ingress_annotations, which make the controller ignore inbound-cidrs). The module then writes no inbound-cidrs; without it such a plan fails."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "existing_security_group_ids" {
@@ -284,5 +296,12 @@ variable "restrict_load_balancer_egress" {
   description = "ECS only. Scope the egress of the ALB security group the module creates to the task security group on container_port (requests and target health checks) instead of all traffic to anywhere. Has no effect on caller-supplied security groups."
   type        = bool
   default     = false
+  nullable    = false
+}
+
+variable "ingress_annotations" {
+  description = "EKS only. Annotations added to the ALB Ingress (create_load_balancer); see the eks module."
+  type        = map(string)
+  default     = {}
   nullable    = false
 }

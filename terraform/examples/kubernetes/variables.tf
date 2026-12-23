@@ -112,6 +112,18 @@ variable "ingress_annotations" {
   default     = {}
 }
 
+variable "allowed_cidr" {
+  description = "Source range allowed to reach the Ingress. Narrower than 0.0.0.0/0 or *, it becomes the ingress-nginx allowlist on class nginx; another class needs ingress_cidr_enforced_by_caller."
+  type        = string
+  default     = "0.0.0.0/0"
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when ingress_annotations or the controller enforce a narrow allowed_cidr on an Ingress class the module cannot narrow."
+  type        = bool
+  default     = false
+}
+
 variable "domain_name" {
   description = "Custom domain name for the Ingress host rule."
   type        = string

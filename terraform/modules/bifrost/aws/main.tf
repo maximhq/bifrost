@@ -68,6 +68,14 @@ locals {
   load_balancer_security_group_ids = local.create_load_balancer_sg ? [aws_security_group.load_balancer[0].id] : local.security_group_ids
 
   azs = slice(data.aws_availability_zones.available.names, 0, 2)
+
+  # allowed_cidr as a security group rule takes it: * is written as
+  # 0.0.0.0/0, a bare address becomes a /32 or /128, host bits are cleared,
+  # and the family picks cidr_ipv4 or cidr_ipv6 (::/0 stays IPv6).
+  allowed_cidr_block   = var.allowed_cidr == "*" ? "0.0.0.0/0" : try(cidrsubnet(var.allowed_cidr, 0, 0), can(cidrnetmask("${var.allowed_cidr}/32")) ? "${var.allowed_cidr}/32" : cidrsubnet("${var.allowed_cidr}/128", 0, 0), null)
+  allowed_cidr_is_ipv6 = local.allowed_cidr_block != null && !can(cidrnetmask(local.allowed_cidr_block))
+  allowed_cidr_ipv4    = local.allowed_cidr_is_ipv6 ? null : local.allowed_cidr_block
+  allowed_cidr_ipv6    = local.allowed_cidr_is_ipv6 ? local.allowed_cidr_block : null
 }
 
 # =============================================================================
@@ -111,6 +119,15 @@ resource "aws_subnet" "public" {
   tags = merge(var.tags, {
     Name = "${var.name_prefix}-public-${local.azs[count.index]}"
   })
+
+  # These subnets carry IPv4 only, so nothing in an IPv6 allowed_cidr could
+  # reach a service on them. ECS is refused on its security group below.
+  lifecycle {
+    precondition {
+      condition     = local.is_ecs || !local.allowed_cidr_is_ipv6
+      error_message = "allowed_cidr is an IPv6 range, but the subnets this module creates carry IPv4 only, so no client in that range could reach the service. Use an IPv4 range, or pass a dual-stack network in existing_vpc_id and existing_subnet_ids."
+    }
+  }
 }
 
 resource "aws_route_table" "public" {
@@ -149,6 +166,15 @@ resource "aws_security_group" "this" {
   tags = merge(var.tags, {
     Name = "${var.name_prefix}-sg"
   })
+
+  # The ECS load balancer and tasks the module creates are IPv4 only, so an
+  # IPv6 rule in front of them would admit no client.
+  lifecycle {
+    precondition {
+      condition     = !local.is_ecs || !local.allowed_cidr_is_ipv6
+      error_message = "allowed_cidr is an IPv6 range, but ECS here runs behind an IPv4-only load balancer (or IPv4 task addresses), so no client in that range could reach it. Use an IPv4 range."
+    }
+  }
 }
 
 resource "aws_vpc_security_group_ingress_rule" "container_port" {
@@ -156,7 +182,8 @@ resource "aws_vpc_security_group_ingress_rule" "container_port" {
 
   security_group_id            = aws_security_group.this[0].id
   description                  = local.create_load_balancer_sg ? "Allow the load balancer to reach the container port" : "Allow inbound traffic on container port"
-  cidr_ipv4                    = local.create_load_balancer_sg ? null : var.allowed_cidr
+  cidr_ipv4                    = local.create_load_balancer_sg ? null : local.allowed_cidr_ipv4
+  cidr_ipv6                    = local.create_load_balancer_sg ? null : local.allowed_cidr_ipv6
   referenced_security_group_id = local.create_load_balancer_sg ? aws_security_group.load_balancer[0].id : null
   from_port                    = var.container_port
   to_port                      = var.container_port
@@ -182,7 +209,8 @@ resource "aws_vpc_security_group_ingress_rule" "load_balancer_http" {
 
   security_group_id = aws_security_group.load_balancer[0].id
   description       = "Allow inbound HTTP to the load balancer listener"
-  cidr_ipv4         = var.allowed_cidr
+  cidr_ipv4         = local.allowed_cidr_ipv4
+  cidr_ipv6         = local.allowed_cidr_ipv6
   from_port         = 80
   to_port           = 80
   ip_protocol       = "tcp"
@@ -195,7 +223,8 @@ resource "aws_vpc_security_group_ingress_rule" "load_balancer_https" {
 
   security_group_id = aws_security_group.load_balancer[0].id
   description       = "Allow inbound HTTPS to the load balancer listener"
-  cidr_ipv4         = var.allowed_cidr
+  cidr_ipv4         = local.allowed_cidr_ipv4
+  cidr_ipv6         = local.allowed_cidr_ipv6
   from_port         = 443
   to_port           = 443
   ip_protocol       = "tcp"
@@ -412,7 +441,10 @@ module "eks" {
   count  = var.service == "eks" ? 1 : 0
 
   # Narrows the LoadBalancer Service (loadBalancerSourceRanges) to allowed_cidr.
-  allowed_cidr = var.allowed_cidr
+  allowed_cidr        = var.allowed_cidr
+  ingress_annotations = var.ingress_annotations
+  # A narrow allowed_cidr on the ALB Ingress is enforced by the caller.
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
 
   # Container
   image             = var.image
@@ -540,23 +572,14 @@ locals {
   managed_secret_map      = local.is_eks ? local.runtime_secret_payload : {}
 }
 
-# When this module creates subnets inside an existing VPC (create_subnets &&
-# !create_vpc), neither the per-subnet data lookup (IDs are unknown at plan)
-# nor the aws_vpc.this[0] CIDR (the resource has count=0) can supply the
-# security group rule.  The existing VPC's own CIDR covers the created subnets.
-data "aws_vpc" "existing" {
-  count = local.manage_database && local.is_eks && local.create_subnets && !local.create_vpc ? 1 : 0
-  id    = var.existing_vpc_id
-}
-
 # EKS nodes carry the cluster security group, not the service groups, so the
 # database admits each subnet CIDR individually. Using the VPC cidr_block
 # would only cover the primary IPv4 CIDR and miss nodes on secondary ranges.
 data "aws_subnet" "selected" {
   # Only look up subnet CIDRs when subnets already exist (IDs are known at plan).
   # When this module creates the subnets their IDs are unknown until apply, and
-  # Terraform rejects an unknown for_each key.  The VPC CIDR fallback below covers
-  # that case.
+  # Terraform rejects an unknown for_each key; database_from_module_subnet below
+  # covers that case with the CIDRs the module assigns.
   for_each = local.manage_database && local.is_eks && !local.create_subnets ? toset(local.subnet_ids) : toset([])
 
   id = each.value
@@ -575,32 +598,15 @@ resource "aws_vpc_security_group_ingress_rule" "database_from_subnet" {
   tags = var.tags
 }
 
-resource "aws_vpc_security_group_ingress_rule" "database_from_vpc" {
-  # When this module creates both VPC and subnets (IDs unknown at plan), use the
-  # VPC CIDR so a single rule covers all pods.  Guarding on create_vpc prevents a
-  # plan-time index error when an existing VPC is supplied (aws_vpc.this[0] would
-  # not exist).  For pre-existing subnets, per-subnet rules above are preferred.
-  count = local.manage_database && local.is_eks && local.create_subnets && local.create_vpc ? 1 : 0
+# When this module creates the subnets (in its own VPC or in the caller's), the
+# database admits each of their CIDR blocks, which are known at plan, and not
+# the whole VPC.
+resource "aws_vpc_security_group_ingress_rule" "database_from_module_subnet" {
+  count = local.manage_database && local.is_eks && local.create_subnets ? length(local.azs) : 0
 
   security_group_id = aws_security_group.database[0].id
-  description       = "PostgreSQL from VPC CIDR (EKS with module-managed subnets)"
-  cidr_ipv4         = aws_vpc.this[0].cidr_block
-  from_port         = 5432
-  to_port           = 5432
-  ip_protocol       = "tcp"
-
-  tags = var.tags
-}
-
-resource "aws_vpc_security_group_ingress_rule" "database_from_existing_vpc" {
-  # Covers the case where the caller supplies an existing VPC (create_vpc=false)
-  # but lets the module create subnets (create_subnets=true).  The subnet IDs
-  # are unknown at plan so individual lookups are not possible; use the VPC CIDR.
-  count = local.manage_database && local.is_eks && local.create_subnets && !local.create_vpc ? 1 : 0
-
-  security_group_id = aws_security_group.database[0].id
-  description       = "PostgreSQL from existing VPC CIDR (EKS with module-managed subnets)"
-  cidr_ipv4         = data.aws_vpc.existing[0].cidr_block
+  description       = "PostgreSQL from EKS subnet ${aws_subnet.public[count.index].cidr_block}"
+  cidr_ipv4         = aws_subnet.public[count.index].cidr_block
   from_port         = 5432
   to_port           = 5432
   ip_protocol       = "tcp"

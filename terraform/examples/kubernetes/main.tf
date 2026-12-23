@@ -41,7 +41,10 @@ module "bifrost" {
   create_load_balancer = var.create_load_balancer
   ingress_class_name   = var.ingress_class_name
   ingress_annotations  = var.ingress_annotations
-  domain_name          = var.domain_name
+
+  allowed_cidr                    = var.allowed_cidr
+  ingress_cidr_enforced_by_caller = var.ingress_cidr_enforced_by_caller
+  domain_name                     = var.domain_name
 
   # Autoscaling
   enable_autoscaling = var.enable_autoscaling
