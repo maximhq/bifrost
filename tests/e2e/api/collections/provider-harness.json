@@ -328668,6 +328668,240 @@
           }
         },
         {
+          "name": "[EXPECT-404] openai responses delete with key B is refused - stored-response-owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('storedRespOwnerRespId');",
+                  "pm.test('prerequisite storedRespOwnerRespId exists - stored-response-owner', function () { pm.expect(ready, 'an earlier step did not set storedRespOwnerRespId').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('delete with another key exact response status - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(404);",
+                  "});",
+                  "pm.test('delete with another key is refused as not found - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('not found');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{storedRespOwnerVkBValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{storedRespOwnerRespId}}?provider=openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{storedRespOwnerRespId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai responses input_items with key B is refused - stored-response-owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('storedRespOwnerRespId');",
+                  "pm.test('prerequisite storedRespOwnerRespId exists - stored-response-owner', function () { pm.expect(ready, 'an earlier step did not set storedRespOwnerRespId').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('input_items with another key exact response status - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(404);",
+                  "});",
+                  "pm.test('input_items with another key is refused as not found - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('not found');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{storedRespOwnerVkBValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{storedRespOwnerRespId}}/input_items?provider=openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{storedRespOwnerRespId}}",
+                "input_items"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai passthrough responses retrieve with key B is refused (GET /openai_passthrough/v1/responses/{id}) - stored-response-owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('storedRespOwnerRespId');",
+                  "pm.test('prerequisite storedRespOwnerRespId exists - stored-response-owner', function () { pm.expect(ready, 'an earlier step did not set storedRespOwnerRespId').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough retrieve with another key exact response status - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(404);",
+                  "});",
+                  "pm.test('passthrough retrieve with another key is refused as not found - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('not found');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{storedRespOwnerVkBValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai_passthrough/v1/responses/{{storedRespOwnerRespId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai_passthrough",
+                "v1",
+                "responses",
+                "{{storedRespOwnerRespId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai passthrough responses create with key B continuing from key A's response is refused (POST /openai_passthrough/v1/responses) - stored-response-owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('storedRespOwnerRespId');",
+                  "pm.test('prerequisite storedRespOwnerRespId exists - stored-response-owner', function () { pm.expect(ready, 'an earlier step did not set storedRespOwnerRespId').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough previous_response_id with another key exact response status - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(404);",
+                  "});",
+                  "pm.test('passthrough previous_response_id with another key is refused as not found - stored-response-owner', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('not found');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{storedRespOwnerVkBValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai_passthrough/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai_passthrough",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-4o-mini\",\n  \"input\": \"Continue\",\n  \"max_output_tokens\": 16,\n  \"store\": false,\n  \"previous_response_id\": \"{{storedRespOwnerRespId}}\"\n}"
+            }
+          }
+        },
+        {
           "name": "cleanup: openai responses delete with key A - stored-response-owner",
           "event": [
             {
