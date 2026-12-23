@@ -115,6 +115,8 @@ func TestObjectMirrorCopyHoldsEveryStoredColumn(t *testing.T) {
 			f.SetBool(true)
 		case time.Time:
 			f.Set(reflect.ValueOf(at))
+		case schemas.LimitRefs:
+			f.Set(reflect.ValueOf(schemas.LimitRefs{{ID: "l", ConsumerType: "consumer", ConsumerID: "h"}}))
 		}
 	}
 	l.ID = "log-all"
@@ -142,6 +144,7 @@ func TestObjectMirrorCopyHoldsEveryStoredColumn(t *testing.T) {
 		}
 		assert.NotEmpty(t, payload[field.DBName], "column %s is missing from the route copy", field.DBName)
 	}
+	assert.JSONEq(t, `[{"limit_id":"l","consumer_type":"consumer","consumer_id":"h"}]`, payload["limit_refs"])
 	assert.Equal(t, "7", payload["number_of_retries"])
 	assert.Equal(t, "7", payload["fallback_index"])
 	assert.Equal(t, "1.5", payload["overhead_latency"])

@@ -3963,6 +3963,41 @@ func TestMigrationAddBatchJobsAttributionColumns(t *testing.T) {
 	require.NoError(t, migrationAddBatchJobsAttributionColumns(ctx, db, logger))
 }
 
+// TestMigrationAddBatchJobsLimitRefsColumn pins that a batch_jobs table without limit_refs gains it, a job
+// written before it reads with no refs, a job written after it keeps its refs through later updates, and a
+// rerun changes nothing.
+func TestMigrationAddBatchJobsLimitRefsColumn(t *testing.T) {
+	check := func(t *testing.T, store *RDBConfigStore) {
+		ctx, db := context.Background(), store.DB()
+		require.True(t, db.Migrator().HasColumn(&tables.TableProviderJob{}, "limit_refs"), "a fresh database has the column")
+		require.NoError(t, db.Migrator().DropColumn(&tables.TableProviderJob{}, "limit_refs"))
+		older := &tables.TableProviderJob{ID: "older", Kind: tables.ProviderJobKindBatch, Provider: "openai", JobID: "b-older",
+			AccountingStatus: tables.ProviderJobAccountingStatusPending, BudgetIDs: new(`["b1"]`), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+		require.NoError(t, db.Omit("limit_refs").Create(older).Error)
+		for range 2 {
+			require.NoError(t, db.Table("migrations").Where("id = ?", "add_batch_jobs_limit_refs_column").Delete(map[string]any{}).Error)
+			require.NoError(t, migrationAddBatchJobsLimitRefsColumn(ctx, db, testMigrationLogger))
+		}
+		job, err := store.GetProviderJob(ctx, "older")
+		require.NoError(t, err)
+		assert.Nil(t, job.LimitRefs)
+		assert.Equal(t, `["b1"]`, *job.BudgetIDs)
+
+		refs := schemas.LimitRefs{{ID: "l"}, {ID: "l", ConsumerType: "consumer", ConsumerID: "a"}}
+		for _, held := range []schemas.LimitRefs{refs, nil} { // the second write is a poll, which names none
+			require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{ID: "newer", Provider: "openai", JobID: "b-newer", LimitRefs: held}))
+		}
+		job, err = store.GetProviderJob(ctx, "newer")
+		require.NoError(t, err)
+		assert.Equal(t, refs, job.LimitRefs)
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		store, _ := setupFullMigrationDB(t)
+		check(t, store)
+	})
+	t.Run("postgres", func(t *testing.T) { check(t, setupPostgresDeadlockStore(t)) })
+}
+
 // TestMigrationAddVideoResolutionPricingColumns exercises the upgrade path the
 // fresh-DB migration tests cannot: on a fresh database the pricing table is
 // created complete, so addColumnIfNotExists no-ops and never proves it can add

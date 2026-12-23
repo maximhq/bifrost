@@ -354,6 +354,7 @@ func mergeJobHints(dst *cstables.TableProviderJob, src *cstables.TableProviderJo
 	dst.CustomerID = src.CustomerID
 	dst.BudgetIDs = src.BudgetIDs
 	dst.RateLimitIDs = src.RateLimitIDs
+	dst.LimitRefs = src.LimitRefs
 	dst.SourceLogID = src.SourceLogID
 }
 
@@ -411,6 +412,7 @@ func usageReportFor(provider schemas.ModelProvider, entry *logstore.Log, out *Ou
 		CachedReadTokens: cachedReadTokensOf(&out.Usage),
 		BudgetIDs:        stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
 		RateLimitIDs:     stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
+		LimitRefs:        entry.LimitRefs,
 	}
 	if entry.UserID != nil {
 		report.UserID = *entry.UserID
@@ -635,7 +637,7 @@ func hasJobAttribution(job *cstables.TableProviderJob) bool {
 	if job.SelectedKeyID != "" || (job.VirtualKeyID != nil && *job.VirtualKeyID != "") {
 		return true
 	}
-	return (job.BudgetIDs != nil && *job.BudgetIDs != "") || (job.RateLimitIDs != nil && *job.RateLimitIDs != "")
+	return (job.BudgetIDs != nil && *job.BudgetIDs != "") || (job.RateLimitIDs != nil && *job.RateLimitIDs != "") || len(job.LimitRefs) > 0
 }
 
 func applyLogAttribution(entry *logstore.Log, source *logstore.Log) {
@@ -646,12 +648,13 @@ func applyLogAttribution(entry *logstore.Log, source *logstore.Log) {
 	entry.VirtualKeyID = source.VirtualKeyID
 	entry.BudgetIDsParsed = source.BudgetIDsParsed
 	entry.RateLimitIDsParsed = source.RateLimitIDsParsed
+	entry.LimitRefs = source.LimitRefs
 	applyLogDenormalizations(entry, source)
 }
 
 // applyLogDenormalizations copies the display and grouping fields a log row
 // carries but the coordination row does not persist. Deliberately excludes the ids
-// the job owns (selected key, virtual key, budgets, rate limits): those decide who
+// the job owns (selected key, virtual key, budgets, rate limits, limit refs): those decide who
 // is billed, and mixing them with another request's would reintroduce exactly the
 // attribution race this split exists to remove.
 func applyLogDenormalizations(entry *logstore.Log, source *logstore.Log) {
@@ -684,6 +687,7 @@ func applyJobAttribution(entry *logstore.Log, job *cstables.TableProviderJob) {
 	entry.VirtualKeyID = job.VirtualKeyID
 	entry.BudgetIDs = job.BudgetIDs
 	entry.RateLimitIDs = job.RateLimitIDs
+	entry.LimitRefs = job.LimitRefs
 	if job.UserID != nil {
 		entry.UserID = job.UserID
 	}

@@ -549,9 +549,10 @@ type Log struct {
 
 	// Cluster governance fields - attached by the logging plugin when running in a cluster
 	// so that leaders can recover disconnected node usage from the logs table.
-	ClusterNodeID *string `gorm:"type:varchar(255)" json:"cluster_node_id,omitempty"`
-	BudgetIDs     *string `gorm:"type:text" json:"-"` // JSON serialized []string of budget IDs applicable to this request
-	RateLimitIDs  *string `gorm:"type:text" json:"-"` // JSON serialized []string of rate limit IDs applicable to this request
+	ClusterNodeID *string           `gorm:"type:varchar(255)" json:"cluster_node_id,omitempty"`
+	BudgetIDs     *string           `gorm:"type:text" json:"-"` // JSON serialized []string of budget IDs applicable to this request
+	RateLimitIDs  *string           `gorm:"type:text" json:"-"` // JSON serialized []string of rate limit IDs applicable to this request
+	LimitRefs     schemas.LimitRefs `gorm:"type:text" json:"-"` // counters of limits with windows this row was charged to
 
 	// Denormalized token fields for easier querying. cached_read_tokens earns its
 	// place because the matviews and token histograms SUM it (see matviews.go and
@@ -1890,28 +1891,29 @@ type AgentLog struct {
 	Status     string `gorm:"type:varchar(50);index:idx_agent_logs_status;not null" json:"status"`
 	AgentName  string `gorm:"type:varchar(255);index:idx_agent_logs_agent_name;not null" json:"agent_name"`
 
-	UserID            *string `gorm:"type:varchar(255);index:idx_agent_logs_user_id" json:"user_id,omitempty"`
-	UserName          *string `gorm:"type:varchar(255)" json:"user_name,omitempty"`
-	VirtualKeyID      *string `gorm:"type:varchar(255);index:idx_agent_logs_virtual_key_id" json:"virtual_key_id,omitempty"`
-	VirtualKeyName    *string `gorm:"type:varchar(255)" json:"virtual_key_name,omitempty"`
-	TeamID            *string `gorm:"type:varchar(255);index:idx_agent_logs_team_id" json:"team_id,omitempty"`
-	TeamName          *string `gorm:"type:varchar(255)" json:"team_name,omitempty"`
-	CustomerID        *string `gorm:"type:varchar(255);index:idx_agent_logs_customer_id" json:"customer_id,omitempty"`
-	CustomerName      *string `gorm:"type:varchar(255)" json:"customer_name,omitempty"`
-	BusinessUnitID    *string `gorm:"type:varchar(255);index:idx_agent_logs_business_unit_id" json:"business_unit_id,omitempty"`
-	BusinessUnitName  *string `gorm:"type:varchar(255)" json:"business_unit_name,omitempty"`
-	ProjectID         *string `gorm:"type:varchar(255);index:idx_agent_logs_project_id" json:"project_id,omitempty"`
-	ProjectName       *string `gorm:"type:varchar(255)" json:"project_name,omitempty"`
-	TeamIDs           *string `gorm:"type:text" json:"-"`
-	TeamNames         *string `gorm:"type:text" json:"-"`
-	CustomerIDs       *string `gorm:"type:text" json:"-"`
-	CustomerNames     *string `gorm:"type:text" json:"-"`
-	BusinessUnitIDs   *string `gorm:"type:text" json:"-"`
-	BusinessUnitNames *string `gorm:"type:text" json:"-"`
-	BudgetIDs         *string `gorm:"type:text" json:"-"`
-	RateLimitIDs      *string `gorm:"type:text" json:"-"`
-	RequestID         string  `gorm:"type:varchar(255);index:idx_agent_logs_request_id;not null" json:"request_id"`
-	TraceID           *string `gorm:"type:varchar(255);index:idx_agent_logs_trace_id" json:"trace_id,omitempty"`
+	UserID            *string           `gorm:"type:varchar(255);index:idx_agent_logs_user_id" json:"user_id,omitempty"`
+	UserName          *string           `gorm:"type:varchar(255)" json:"user_name,omitempty"`
+	VirtualKeyID      *string           `gorm:"type:varchar(255);index:idx_agent_logs_virtual_key_id" json:"virtual_key_id,omitempty"`
+	VirtualKeyName    *string           `gorm:"type:varchar(255)" json:"virtual_key_name,omitempty"`
+	TeamID            *string           `gorm:"type:varchar(255);index:idx_agent_logs_team_id" json:"team_id,omitempty"`
+	TeamName          *string           `gorm:"type:varchar(255)" json:"team_name,omitempty"`
+	CustomerID        *string           `gorm:"type:varchar(255);index:idx_agent_logs_customer_id" json:"customer_id,omitempty"`
+	CustomerName      *string           `gorm:"type:varchar(255)" json:"customer_name,omitempty"`
+	BusinessUnitID    *string           `gorm:"type:varchar(255);index:idx_agent_logs_business_unit_id" json:"business_unit_id,omitempty"`
+	BusinessUnitName  *string           `gorm:"type:varchar(255)" json:"business_unit_name,omitempty"`
+	ProjectID         *string           `gorm:"type:varchar(255);index:idx_agent_logs_project_id" json:"project_id,omitempty"`
+	ProjectName       *string           `gorm:"type:varchar(255)" json:"project_name,omitempty"`
+	TeamIDs           *string           `gorm:"type:text" json:"-"`
+	TeamNames         *string           `gorm:"type:text" json:"-"`
+	CustomerIDs       *string           `gorm:"type:text" json:"-"`
+	CustomerNames     *string           `gorm:"type:text" json:"-"`
+	BusinessUnitIDs   *string           `gorm:"type:text" json:"-"`
+	BusinessUnitNames *string           `gorm:"type:text" json:"-"`
+	BudgetIDs         *string           `gorm:"type:text" json:"-"`
+	RateLimitIDs      *string           `gorm:"type:text" json:"-"`
+	LimitRefs         schemas.LimitRefs `gorm:"type:text" json:"-"` // counters of limits with windows this row was charged to
+	RequestID         string            `gorm:"type:varchar(255);index:idx_agent_logs_request_id;not null" json:"request_id"`
+	TraceID           *string           `gorm:"type:varchar(255);index:idx_agent_logs_trace_id" json:"trace_id,omitempty"`
 
 	TaskID            *string `gorm:"type:varchar(255);index:idx_agent_logs_task_id" json:"task_id,omitempty"`
 	ContextID         *string `gorm:"type:varchar(255);index:idx_agent_logs_context_id" json:"context_id,omitempty"`
@@ -2073,14 +2075,15 @@ type MCPToolLog struct {
 	// lets a reader filter the two together; they are always written as a pair.
 	// Budgets and rate limits are ids only here, as they are on logs: neither
 	// carries a display name.
-	TeamIDs           *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	TeamNames         *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	CustomerIDs       *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	CustomerNames     *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	BusinessUnitIDs   *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	BusinessUnitNames *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	BudgetIDs         *string `gorm:"type:text" json:"-"` // JSON serialized []string
-	RateLimitIDs      *string `gorm:"type:text" json:"-"` // JSON serialized []string
+	TeamIDs           *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	TeamNames         *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	CustomerIDs       *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	CustomerNames     *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	BusinessUnitIDs   *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	BusinessUnitNames *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	BudgetIDs         *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	RateLimitIDs      *string           `gorm:"type:text" json:"-"` // JSON serialized []string
+	LimitRefs         schemas.LimitRefs `gorm:"type:text" json:"-"` // counters of limits with windows this row was charged to
 
 	ID                 string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	IncNumber          *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"`                                       // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed

@@ -1206,6 +1206,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		if len(rateLimitIDs) > 0 {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 		}
+		recordLimitRefs(ctx, accountedLimits)
 
 		// Attempt number distinguishes physical provider calls within one
 		// logical request so each token-consuming attempt bills exactly once.
@@ -1404,6 +1405,7 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	if len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
+	recordLimitRefs(ctx, windowed)
 	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyMCPRequestStartTime).(time.Time)
 	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
 	usageticket.Attach(ctx, ticket)
@@ -1765,12 +1767,12 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 
 	if usage.Cost > 0 {
 		for _, budgetID := range usage.BudgetIDs {
-			billingKey := fmt.Sprintf("%s:budget:%s", usage.RequestID, budgetID)
-			if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+			claim := settlementClaim{requestID: usage.RequestID, target: "budget", ref: schemas.LimitRef{ID: budgetID}}
+			if !p.tracker.tryClaimBatchBilling(claim) {
 				continue
 			}
 			if err := p.store.BumpBudgetUsage(ctx, budgetID, usage.Cost); err != nil {
-				p.tracker.releaseBatchBilling(billingKey)
+				p.tracker.releaseBatchBilling(claim)
 				errs = append(errs, err)
 			}
 		}
@@ -1780,8 +1782,8 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 	// charge below derives its own count from ctx, never from this one.
 	rateLimitCtx := withCachedReadTokens(ctx, usage.CachedReadTokens)
 	for _, rateLimitID := range usage.RateLimitIDs {
-		billingKey := fmt.Sprintf("%s:rate-limit:%s", usage.RequestID, rateLimitID)
-		if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+		claim := settlementClaim{requestID: usage.RequestID, target: "rate-limit", ref: schemas.LimitRef{ID: rateLimitID}}
+		if !p.tracker.tryClaimBatchBilling(claim) {
 			continue
 		}
 		// BumpRateLimitUsage (not ...UsageBy) because it resets an expired window
@@ -1792,10 +1794,12 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 		// which is exactly what a settled batch contributes. A job whose create
 		// already counted as a request (an interaction run) adds tokens only.
 		if err := p.store.BumpRateLimitUsage(rateLimitCtx, rateLimitID, usage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
-			p.tracker.releaseBatchBilling(billingKey)
+			p.tracker.releaseBatchBilling(claim)
 			errs = append(errs, err)
 		}
 	}
+
+	p.settleLimits(rateLimitCtx, usage.RequestID, usage.LimitRefs, CounterUsage{Cost: usage.Cost, Tokens: usage.TokensUsed, Requests: requestsOf(usage)})
 
 	// The user's own limits are not a tier of their own here. What funds the user was gathered onto
 	// the request's grant when the batch was created, alongside every other co-payer, so its ids are
@@ -1804,6 +1808,24 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 	errs = append(errs, p.reportBatchModelUsage(ctx, usage)...)
 
 	return errors.Join(errs...)
+}
+
+// requestsOf is how many requests a settled job counts: none when its create already counted as one.
+func requestsOf(usage jobaccounting.UsageReport) int64 {
+	if usage.SkipRequestCount {
+		return 0
+	}
+	return 1
+}
+
+// settleLimits charges a settled job's usage to the counters of limits with windows its start call was
+// charged to, each once per request ID.
+func (p *GovernancePlugin) settleLimits(ctx context.Context, requestID string, refs schemas.LimitRefs, usage CounterUsage) {
+	for _, ref := range refs {
+		if p.tracker.tryClaimBatchBilling(settlementClaim{requestID: requestID, target: "limit", ref: ref}) {
+			p.store.ChargeLimits(ctx, []schemas.Limit{{ID: ref.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}}, usage)
+		}
+	}
 }
 
 // reportBatchModelUsage charges the budgets and rate limits that are scoped to one
@@ -1846,12 +1868,12 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 					continue
 				}
 				// Keyed per model: one budget reached by two models must take both shares.
-				billingKey := fmt.Sprintf("%s:model-budget:%s:%s", usage.RequestID, modelUsage.Model, budgetID)
-				if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+				claim := settlementClaim{requestID: usage.RequestID, target: "budget", model: modelUsage.Model, ref: schemas.LimitRef{ID: budgetID}}
+				if !p.tracker.tryClaimBatchBilling(claim) {
 					continue
 				}
 				if err := p.store.BumpBudgetUsage(ctx, budgetID, modelUsage.Cost); err != nil {
-					p.tracker.releaseBatchBilling(billingKey)
+					p.tracker.releaseBatchBilling(claim)
 					errs = append(errs, err)
 				}
 			}
@@ -1861,12 +1883,12 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 			if alreadyCharged["rate-limit:"+rateLimitID] {
 				continue
 			}
-			billingKey := fmt.Sprintf("%s:model-rate-limit:%s:%s", usage.RequestID, modelUsage.Model, rateLimitID)
-			if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+			claim := settlementClaim{requestID: usage.RequestID, target: "rate-limit", model: modelUsage.Model, ref: schemas.LimitRef{ID: rateLimitID}}
+			if !p.tracker.tryClaimBatchBilling(claim) {
 				continue
 			}
 			if err := p.store.BumpRateLimitUsage(modelCtx, rateLimitID, modelUsage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
-				p.tracker.releaseBatchBilling(billingKey)
+				p.tracker.releaseBatchBilling(claim)
 				errs = append(errs, err)
 			}
 		}

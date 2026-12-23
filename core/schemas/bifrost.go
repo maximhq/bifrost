@@ -692,6 +692,10 @@ const (
 	// must apply the same filter (grant.LimitsFrom).
 	BifrostContextKeyGovernanceRateLimitIDs BifrostContextKey = "bifrost-governance-rate-limit-ids"
 
+	// LimitRefs (the counters of limits with windows this request was charged to - set by governance plugin).
+	// Unlike ctx.Grant().Limits().Limits(), it leaves out the owners' limits when their usage is not tracked.
+	BifrostContextKeyGovernanceLimitRefs BifrostContextKey = "bifrost-governance-limit-refs"
+
 	// string (the user the request is attributed to (set by the layer that resolves the user - DO NOT SET THIS MANUALLY))
 	//
 	// Deprecated: use ctx.Grant().Identity().User().ID instead, checking Grant(), Identity() and

@@ -1,6 +1,10 @@
 package schemas
 
-import "slices"
+import (
+	"database/sql/driver"
+	"fmt"
+	"slices"
+)
 
 // What a request has been granted: who it is made by, what it may reach, and what pays for it.
 //
@@ -387,6 +391,38 @@ type LimitRef struct {
 	ID           string `json:"limit_id"`
 	ConsumerType string `json:"consumer_type,omitempty"`
 	ConsumerID   string `json:"consumer_id,omitempty"`
+}
+
+// LimitRefs lists the counters a request was charged to. A database column holds it as the JSON of its
+// refs, NULL (or empty text where a column cannot be NULL) when there are none.
+type LimitRefs []LimitRef
+
+// Value implements driver.Valuer.
+func (r LimitRefs) Value() (driver.Value, error) {
+	if len(r) == 0 {
+		return nil, nil
+	}
+	data, err := MarshalSorted([]LimitRef(r))
+	return string(data), err
+}
+
+// Scan implements sql.Scanner.
+func (r *LimitRefs) Scan(value any) error {
+	*r = nil
+	var data []byte
+	switch v := value.(type) {
+	case nil:
+	case string:
+		data = []byte(v)
+	case []byte:
+		data = v
+	default:
+		return fmt.Errorf("limit refs cannot be read from %T", value)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return Unmarshal(data, (*[]LimitRef)(r))
 }
 
 // Credential is what the request presented to say who it is. Kind names what it was, in the

@@ -63,6 +63,7 @@ type RelayUsageReport struct {
 	Cost         float64
 	BudgetIDs    []string
 	RateLimitIDs []string
+	LimitRefs    schemas.LimitRefs // counters of limits with windows
 	VirtualKeyID string
 	UserID       string
 }
@@ -617,6 +618,7 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 		CustomerID:         job.CustomerID,
 		BudgetIDsParsed:    decodeIDs(job.BudgetIDs),
 		RateLimitIDsParsed: decodeIDs(job.RateLimitIDs),
+		LimitRefs:          job.LimitRefs,
 		Cost:               schemas.Ptr(usage.Cost),
 		CostPerRequest:     schemas.Ptr(usage.CostPerRequest),
 		CostPerUnit:        schemas.Ptr(usage.CostPerUnit),
@@ -769,7 +771,7 @@ func (e *relayLogsRecord) Report(ctx context.Context) error {
 	}
 	return e.reporter.ReportRelayUsage(ctx, RelayUsageReport{
 		RequestID: row.ID, RelayName: e.job.Provider, Cost: cost,
-		BudgetIDs: decodeIDs(e.job.BudgetIDs), RateLimitIDs: decodeIDs(e.job.RateLimitIDs),
+		BudgetIDs: decodeIDs(e.job.BudgetIDs), RateLimitIDs: decodeIDs(e.job.RateLimitIDs), LimitRefs: e.job.LimitRefs,
 		VirtualKeyID: deref(e.job.VirtualKeyID), UserID: deref(e.job.UserID),
 	})
 }

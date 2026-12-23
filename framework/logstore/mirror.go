@@ -153,6 +153,9 @@ func putRowFields(payload map[string]string, l *Log) {
 	putIfPresent(payload, "cluster_node_id", l.ClusterNodeID)
 	putIfPresent(payload, "budget_ids", l.BudgetIDs)
 	putIfPresent(payload, "rate_limit_ids", l.RateLimitIDs)
+	if refs, err := l.LimitRefs.Value(); err == nil && refs != nil {
+		payload["limit_refs"], _ = refs.(string)
+	}
 	putIfPresent(payload, "service_tier", l.ServiceTier)
 	putIfPresent(payload, "speed", l.Speed)
 	putIfPresent(payload, "inference_geo", l.InferenceGeo)

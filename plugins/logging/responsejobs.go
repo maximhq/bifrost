@@ -101,6 +101,7 @@ func (p *LoggerPlugin) recordResponseJob(entry *logstore.Log, responseID, status
 		CustomerID:       entry.CustomerID,
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
+		LimitRefs:        entry.LimitRefs,
 		NextCheckAt:      &next,
 	}
 	if entry.ID != "" {

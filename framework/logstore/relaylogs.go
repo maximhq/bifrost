@@ -87,6 +87,7 @@ type RelayLog struct {
 	BusinessUnitNames       *string               `gorm:"type:text" json:"-"` // JSON serialized []string
 	BudgetIDs               *string               `gorm:"type:text" json:"-"`
 	RateLimitIDs            *string               `gorm:"type:text" json:"-"`
+	LimitRefs               schemas.LimitRefs     `gorm:"type:text" json:"-"` // counters of limits with windows the call was charged to
 	RequestID               string                `gorm:"type:varchar(255);index:idx_relay_logs_request_id;not null" json:"request_id"`
 	Metadata                *string               `gorm:"type:text" json:"-"` // JSON map: logging headers, x-bf-lh-* labels, x-bf-dim-* dimensions and the key's metadata, as on LLM and MCP rows
 	RequestHeaders          *string               `gorm:"type:text" json:"-"`

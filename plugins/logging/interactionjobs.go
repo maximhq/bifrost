@@ -140,6 +140,7 @@ func (p *LoggerPlugin) recordInteractionJob(entry *logstore.Log, run *schemas.Bi
 		CustomerID:       entry.CustomerID,
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
+		LimitRefs:        entry.LimitRefs,
 	}
 	if run.Created {
 		if entry.ID != "" {

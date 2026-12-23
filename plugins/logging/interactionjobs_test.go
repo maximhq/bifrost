@@ -12,6 +12,7 @@ import (
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet/datasheettest"
@@ -337,6 +338,7 @@ func sendResponsesCallWith(t *testing.T, plugin *LoggerPlugin, requestID string,
 		extra.OriginalModelRequested = testBackgroundModel
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-" + requestID})
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, []string{"rl-" + requestID})
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, testLimitRefs)
 	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest:
 		req.ResponsesRetrieveRequest = &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: *resp.ID}
 	case schemas.ResponsesCancelRequest:
@@ -401,6 +403,7 @@ func TestPostLLMHookChargesABackgroundResponseOnceWhenItFinishes(t *testing.T) {
 	assert.JSONEq(t, `["budget-req-bg-create"]`, *job.BudgetIDs)
 	require.NotNil(t, job.RateLimitIDs)
 	assert.JSONEq(t, `["rl-req-bg-create"]`, *job.RateLimitIDs)
+	assert.Equal(t, testLimitRefs, job.LimitRefs)
 	require.NotNil(t, job.SourceLogID)
 	assert.Equal(t, "req-bg-create", *job.SourceLogID)
 	require.NotNil(t, job.NextCheckAt, "an unfinished response is left due for the sweeper")
@@ -420,6 +423,7 @@ func TestPostLLMHookChargesABackgroundResponseOnceWhenItFinishes(t *testing.T) {
 	assert.InDelta(t, backgroundCost(42000, 9000), reports[0].Cost, 1e-9)
 	assert.Equal(t, []string{"budget-req-bg-create"}, reports[0].BudgetIDs, "the create's budgets are charged, not the poller's")
 	assert.Equal(t, []string{"rl-req-bg-create"}, reports[0].RateLimitIDs)
+	assert.Equal(t, testLimitRefs, reports[0].LimitRefs)
 	assert.Equal(t, "vk-req-bg-create", reports[0].VirtualKeyID)
 	assert.True(t, reports[0].SkipRequestCount, "the create already counted as the request")
 
@@ -901,4 +905,17 @@ func TestPostLLMHookSavesTheResolvedAliasOfABackgroundResponse(t *testing.T) {
 	require.NotNil(t, both.Params)
 	assert.JSONEq(t, `{"tools":[{"type":"image_generation","model":"gpt-image-1-mini"}],"routing":{"model":"team-default","resolved_key_alias":{"model_id":"deployment-7f3a","model_name":"gpt-4o-mini"}}}`, *both.Params)
 	require.NoError(t, plugin.Cleanup())
+}
+
+// The job rows a video and an interaction leave behind name the counters their create was charged to.
+func TestVideoAndInteractionJobsNameTheCountersTheirCreateCharged(t *testing.T) {
+	plugin, bs := newVideoLifecyclePlugin(t)
+	entry := &logstore.Log{ID: "req", Provider: string(schemas.OpenAI), Model: "m", LimitRefs: testLimitRefs}
+	plugin.recordVideoJobLifecycle(entry, &schemas.BifrostResponse{VideoGenerationResponse: &schemas.BifrostVideoGenerationResponse{ID: "v", Status: schemas.VideoStatusQueued}}, schemas.VideoGenerationRequest)
+	plugin.recordInteractionJob(entry, &schemas.BifrostPassthroughJob{ID: "i", Status: "in_progress", Created: true})
+	for kind, id := range map[string]string{cstables.ProviderJobKindVideo: "v", cstables.ProviderJobKindInteraction: "i"} {
+		job, err := bs.GetProviderJob(t.Context(), cstables.ProviderJobID(kind, "openai", id))
+		require.NoError(t, err)
+		require.Equal(t, testLimitRefs, job.LimitRefs, kind)
+	}
 }

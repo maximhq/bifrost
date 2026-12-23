@@ -92,13 +92,14 @@ type TableProviderJob struct {
 	AggregateLogWrittenAt *time.Time `json:"aggregate_log_written_at,omitempty"`
 	GovernanceReportedAt  *time.Time `json:"governance_reported_at,omitempty"`
 
-	SelectedKeyID string  `gorm:"type:varchar(255)" json:"selected_key_id,omitempty"`
-	VirtualKeyID  *string `gorm:"type:varchar(255)" json:"virtual_key_id,omitempty"`
-	UserID        *string `gorm:"type:varchar(255);index" json:"user_id,omitempty"`
-	TeamID        *string `gorm:"type:varchar(255)" json:"team_id,omitempty"`
-	CustomerID    *string `gorm:"type:varchar(255)" json:"customer_id,omitempty"`
-	BudgetIDs     *string `gorm:"type:text" json:"-"`
-	RateLimitIDs  *string `gorm:"type:text" json:"-"`
+	SelectedKeyID string            `gorm:"type:varchar(255)" json:"selected_key_id,omitempty"`
+	VirtualKeyID  *string           `gorm:"type:varchar(255)" json:"virtual_key_id,omitempty"`
+	UserID        *string           `gorm:"type:varchar(255);index" json:"user_id,omitempty"`
+	TeamID        *string           `gorm:"type:varchar(255)" json:"team_id,omitempty"`
+	CustomerID    *string           `gorm:"type:varchar(255)" json:"customer_id,omitempty"`
+	BudgetIDs     *string           `gorm:"type:text" json:"-"`
+	RateLimitIDs  *string           `gorm:"type:text" json:"-"`
+	LimitRefs     schemas.LimitRefs `gorm:"type:text" json:"-"` // counters of limits with windows the start call was charged to
 
 	SourceLogID *string `gorm:"type:varchar(255)" json:"source_log_id,omitempty"`
 

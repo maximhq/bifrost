@@ -984,6 +984,7 @@ func (p *LoggerPlugin) recordVideoJobLifecycle(entry *logstore.Log, result *sche
 		CustomerID:       entry.CustomerID,
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
+		LimitRefs:        entry.LimitRefs,
 	}
 	job.ID = tables.ProviderJobID(tables.ProviderJobKindVideo, job.Provider, job.JobID)
 
@@ -1130,6 +1131,7 @@ func batchJobFromEntry(entry *logstore.Log, batchID string, endpoint string, sta
 		CustomerID:       entry.CustomerID,
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
+		LimitRefs:        entry.LimitRefs,
 	}
 	if entry.Alias != nil && *entry.Alias != "" && *entry.Alias != entry.Model {
 		target := entry.Model
@@ -2660,6 +2662,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	}
 	if rateLimitIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string); ok && len(rateLimitIDs) > 0 {
 		entry.RateLimitIDsParsed = rateLimitIDs
+	}
+	if refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs); len(refs) > 0 {
+		entry.LimitRefs = refs
 	}
 	if teamIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceTeamIDs).([]string); ok && len(teamIDs) > 0 {
 		entry.TeamIDsParsed = teamIDs

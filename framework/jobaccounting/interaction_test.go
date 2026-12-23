@@ -7,6 +7,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -323,6 +324,9 @@ func (f *fakeResponsePoller) RetrieveResponse(ctx context.Context, job *cstables
 	return f.resp, nil
 }
 
+// testLimitRefs is one limit counted for its owner and for a consumer.
+var testLimitRefs = schemas.LimitRefs{{ID: "l"}, {ID: "l", ConsumerType: "consumer", ConsumerID: "a"}}
+
 // responseJob builds the row a background create leaves behind: the response, the model it named,
 // and who created it.
 func responseJob(id string) *cstables.TableProviderJob {
@@ -342,6 +346,7 @@ func responseJob(id string) *cstables.TableProviderJob {
 		VirtualKeyID:     &vk,
 		BudgetIDs:        &budgets,
 		RateLimitIDs:     &rateLimits,
+		LimitRefs:        testLimitRefs,
 		SourceLogID:      &source,
 	}
 }
@@ -410,6 +415,8 @@ func TestAccountResponseJob_ChargesABackgroundResponseOnceAcrossPollsAndNodes(t 
 	assert.InDelta(t, responseCost(42000, 9000), report.Cost, 1e-12)
 	assert.Equal(t, []string{"budget-creator"}, report.BudgetIDs)
 	assert.Equal(t, []string{"rl-creator"}, report.RateLimitIDs)
+	assert.Equal(t, testLimitRefs, report.LimitRefs)
+	assert.Equal(t, testLimitRefs, entry.LimitRefs, "the cost row names them too")
 	assert.Equal(t, "vk-creator", report.VirtualKeyID)
 	assert.True(t, report.SkipRequestCount, "the create already counted as the request")
 	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, store.jobs[job.ID].AccountingStatus)
@@ -936,4 +943,19 @@ func TestSettledResponsesAndInteractionsReportTheirCachedReads(t *testing.T) {
 		assert.Equal(t, int64(361700+33400), reporter.reports[0].TokensUsed)
 		assert.Equal(t, int64(300000), reporter.reports[0].CachedReadTokens, "the run's cached prompt tokens are reported as cached reads")
 	})
+}
+
+// A settlement row names the counters its job was charged to at create; one whose job names nobody takes
+// the settling request's.
+func TestASettlementRowNamesTheCountersOfWhoeverIsBilled(t *testing.T) {
+	merged := &cstables.TableProviderJob{}
+	mergeJobHints(merged, &cstables.TableProviderJob{LimitRefs: testLimitRefs})
+	assert.Equal(t, testLimitRefs, merged.LimitRefs, "a settling caller's job takes the stored refs")
+
+	settling := &logstore.Log{ID: "poll", LimitRefs: schemas.LimitRefs{{ID: "other"}}}
+	row := func(job *cstables.TableProviderJob) *logstore.Log {
+		return buildAggregateLog(JobRequest{Provider: schemas.OpenAI, Job: job, BaseLog: settling}, &Settlement{}, &Outcome{LogID: "row"}, time.Now(), "")
+	}
+	assert.Equal(t, testLimitRefs, row(merged).LimitRefs, "refs alone make the job the one billed")
+	assert.Equal(t, settling.LimitRefs, row(&cstables.TableProviderJob{}).LimitRefs)
 }
