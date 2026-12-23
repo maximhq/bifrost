@@ -375,3 +375,19 @@ func TestCompleteAgentRuntimeRequestRegionStamping(t *testing.T) {
 		t.Errorf("default region should clear stale stamp: got %v, want nil", got)
 	}
 }
+
+// TestInvokeURL_NonGovCloudRegionStampsOnContext is a provider-harness
+// regression through the real request path: a non-default, non-GovCloud
+// region (e.g. eu-west-1) is stamped on the request context so the pricing
+// path resolves the same region the request went to. The change is not
+// GovCloud-specific.
+func TestInvokeURL_NonGovCloudRegionStampsOnContext(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	provider := &BedrockProvider{}
+	key := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("eu-west-1")}}
+
+	url, region := provider.invokeURL(ctx, key, "anthropic.claude-sonnet-4-5", bedrockInvokeAction)
+	require.Equal(t, "eu-west-1", region)
+	require.Contains(t, url, "bedrock-runtime.eu-west-1.amazonaws.com")
+	require.Equal(t, "eu-west-1", ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string))
+}

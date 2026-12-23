@@ -51,3 +51,20 @@ func TestResolveRegion_StampsNonDefaultRegion(t *testing.T) {
 		t.Fatalf("ctx not stamped with model-prefix region: v=%q ok=%v", v, ok)
 	}
 }
+
+// TestResolveRegion_StampsNonGovCloudRegion verifies the non-GovCloud case
+// too: an explicitly configured non-default region (e.g. eu-west-1) is
+// stamped on ctx so the pricing path resolves the same region.
+func TestResolveRegion_StampsNonGovCloudRegion(t *testing.T) {
+	provider := &BedrockMantleProvider{}
+	key := schemas.Key{BedrockMantleKeyConfig: &schemas.BedrockMantleKeyConfig{Region: schemas.NewSecretVar("eu-west-1")}}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	if got := provider.resolveRegion(ctx, key, "chirp"); got != "eu-west-1" {
+		t.Fatalf("resolveRegion = %q, want eu-west-1", got)
+	}
+	if v, ok := ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string); !ok || v != "eu-west-1" {
+		t.Fatalf("ctx not stamped with key-level region: v=%q ok=%v", v, ok)
+	}
+}
