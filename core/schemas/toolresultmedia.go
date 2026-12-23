@@ -182,8 +182,9 @@ func ResponsesToolResultMediaPlaceholder(block ResponsesMessageContentBlock) (st
 	switch {
 	case block.HasFlatAudio() && block.Audio == nil:
 		if block.AudioURL != nil {
-			if mimeType, base64, payload, ok := ParseDataURL(*block.AudioURL); ok && base64 {
-				return MediaPlaceholder(mimeType, len(payload)), true
+			if mimeType, isBase64, payload, ok := ParseDataURL(*block.AudioURL); ok && isBase64 {
+				size := base64.RawStdEncoding.DecodedLen(len(strings.TrimRight(payload, "=")))
+				return fmt.Sprintf("[%s, %s returned by the tool, not shown]", mimeType, byteSize(size)), true
 			}
 		}
 		return MediaPlaceholder("audio", 0), true

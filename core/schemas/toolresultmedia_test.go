@@ -285,3 +285,13 @@ func TestPromptAndResourceForLog(t *testing.T) {
 	assert.Equal(t, placeholder, blobs[1].(mcp.BlobResourceContents).Blob)
 	assert.Equal(t, MediaPlaceholder(MCPAppsMimeType, len("not base64!")), blobs[2].(mcp.BlobResourceContents).Blob)
 }
+
+func TestFlatToolAudioPlaceholderExcludesPadding(t *testing.T) {
+	block := ResponsesMessageContentBlock{
+		Type:     ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL: Ptr("data:audio/wav;base64,UklGRg=="),
+	}
+	got, ok := ResponsesToolResultMediaPlaceholder(block)
+	require.True(t, ok)
+	assert.Equal(t, "[audio/wav, 4 bytes returned by the tool, not shown]", got)
+}
