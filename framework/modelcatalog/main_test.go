@@ -107,11 +107,13 @@ func TestPricingSyncDisabled(t *testing.T) {
 	mc = start(nil)
 	checkFetches(2)
 	require.Nil(t, mc.syncTicker)
-	cfg.PricingSyncInterval = new(MinimumPricingSyncIntervalSec - 1)
-	require.ErrorContains(t, mc.UpdateSyncConfig(ctx, cfg), "pricing_sync_interval")
-	require.Zero(t, mc.datasheet.SyncInterval())
-	require.Nil(t, mc.syncTicker)
-	checkFetches(2)
+	for _, seconds := range []int64{-1, MinimumPricingSyncIntervalSec - 1} {
+		cfg.PricingSyncInterval = &seconds
+		require.ErrorContains(t, mc.UpdateSyncConfig(ctx, cfg), "pricing_sync_interval")
+		require.Zero(t, mc.datasheet.SyncInterval())
+		require.Nil(t, mc.syncTicker)
+		checkFetches(2)
+	}
 	cfg.PricingSyncInterval = nil
 	require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
 	require.Equal(t, DefaultSyncInterval, mc.datasheet.SyncInterval())
@@ -128,7 +130,7 @@ func TestPricingSyncDisabled(t *testing.T) {
 }
 
 func TestPricingSyncIntervalBounds(t *testing.T) {
-	for _, seconds := range []int64{1, MinimumPricingSyncIntervalSec - 1, MaximumPricingSyncIntervalSec + 1, 1 << 55} {
+	for _, seconds := range []int64{-1, 1, MinimumPricingSyncIntervalSec - 1, MaximumPricingSyncIntervalSec + 1, 1 << 55} {
 		cfg := &Config{
 			PricingSyncInterval: &seconds,
 			PricingURL:          new("file:///missing-pricing"), ModelParametersURL: new("file:///missing-parameters"),
@@ -144,9 +146,11 @@ func TestPricingSyncIntervalBounds(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, time.Duration(seconds)*time.Second, interval)
 	}
-	interval, err := resolvePricingSyncInterval(&Config{PricingSyncInterval: new(int64(-1))})
-	require.NoError(t, err)
-	require.Equal(t, DefaultSyncInterval, interval)
+	for _, cfg := range []*Config{nil, {}} {
+		interval, err := resolvePricingSyncInterval(cfg)
+		require.NoError(t, err)
+		require.Equal(t, DefaultSyncInterval, interval)
+	}
 }
 
 func TestStartupSyncTracksOnlyCompleteUpdates(t *testing.T) {

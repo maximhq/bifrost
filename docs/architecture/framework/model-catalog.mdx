@@ -100,7 +100,7 @@ type Config struct {
 ```
 
 - **`PricingURL`**: Overrides the default URL (`https://getbifrost.ai/datasheet`) for downloading the pricing sheet.
-- `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer or a negative value uses the 24-hour default. Set it to zero for manual syncs. For positive intervals, the Go APIs `Init` and `UpdateSyncConfig` accept 3600 through 9223372036 seconds. An invalid update leaves the current schedule unchanged.
+- `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer uses the 24-hour default. Set it to zero for manual syncs or to 3600 through 9223372036 seconds for automatic syncs. The Go APIs `Init` and `UpdateSyncConfig` reject all other values, including negative intervals. An invalid update leaves the current schedule unchanged.
 
 Pass the configuration and a context that lasts for the lifetime of the catalog to `Init`.
 

@@ -90,7 +90,7 @@ type ModelCatalog struct {
 // resolvePricingSyncInterval checks the seconds before converting so only an
 // explicit zero can turn off automatic updates.
 func resolvePricingSyncInterval(config *Config) (time.Duration, error) {
-	if config == nil || config.PricingSyncInterval == nil || *config.PricingSyncInterval < 0 {
+	if config == nil || config.PricingSyncInterval == nil {
 		return DefaultSyncInterval, nil
 	}
 	seconds := *config.PricingSyncInterval
