@@ -9037,3 +9037,40 @@ func TestResolvePricing_RegionalModelVendorPrefixInferred(t *testing.T) {
 	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken))
 	assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
 }
+
+// TestResolvePricing_RegionalRowAlreadyPrefixedModelName verifies that an
+// already-region-prefixed ModelName (e.g. "us-gov-west-1/canonical") is probed
+// unchanged in the regional pass and wins over the later ModelID row — the
+// candidate order must be preserved.
+func TestResolvePricing_RegionalRowAlreadyPrefixedModelName(t *testing.T) {
+	modelNameRow := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/canonical",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00001),
+		OutputCostPerToken: bifrost.Ptr(0.00005),
+	}
+	modelIDRow := configstoreTables.TableModelPricing{
+		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00002),
+		OutputCostPerToken: bifrost.Ptr(0.00006),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(modelNameRow.Model, modelNameRow.Provider, modelNameRow.Mode): modelNameRow,
+		makeKeyNormalized(modelIDRow.Model, modelIDRow.Provider, modelIDRow.Mode):   modelIDRow,
+	})
+	info := schemas.RoutingInfo{
+		Provider: "bedrock",
+		Model:    "anthropic.claude-sonnet-5",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{
+			ModelID:   "anthropic.claude-sonnet-5",
+			ModelName: bifrost.Ptr("us-gov-west-1/canonical"),
+		},
+	}
+	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
+	require.NotNil(t, p)
+	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken), "already-prefixed ModelName regional row must win over the later ModelID row")
+	assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
+}
