@@ -345,15 +345,18 @@ func extraParamValue(value any) (reflect.Value, []byte, bool) {
 // has passthrough extra params on (BifrostContextKeyPassthroughExtraParams), as
 // marshalConvertedRequestBody does. Then a store in extra_params wins either way; otherwise the
 // typed field is what the provider sees; an extra_params store that is present but not a boolean
-// counts as stored. A raw request body may be what is sent, and it stores the response unless its
-// store is the literal false (see rawBodyStoresResponse): recording a response that was not stored
-// is harmless, while missing one that was leaves it open to every key.
+// counts as stored. When the request sends its raw body (BifrostContextKeyUseRawRequestBody, as
+// CheckAndGetRawRequestBody reads it), that body is what the provider sees: it stores the response
+// unless its store is the literal false (see rawBodyStoresResponse), whatever the typed fields say.
 func responsesCreateStore(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *bool {
 	if req == nil || req.ResponsesRequest == nil {
 		return nil
 	}
-	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 && rawBodyStoresResponse(raw) {
-		return new(true)
+	// The raw body is what is sent when the request asks for it; then its store decides alone.
+	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 {
+		if useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); useRaw {
+			return new(rawBodyStoresResponse(raw))
+		}
 	}
 	if req.ResponsesRequest.Params == nil {
 		return nil

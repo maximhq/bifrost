@@ -2101,19 +2101,37 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 	// A Go SDK caller can hand over the body to send as raw bytes, and that body is what the
 	// provider stores by. A typed store of false does not speak for it: a raw body that says true,
 	// or says nothing (the provider's default is to store), still stores the response.
+	// A request that sends its raw body (BifrostContextKeyUseRawRequestBody) is read by that body
+	// alone; one that does not is read by its typed fields, whatever a raw body beside them says.
+	rawCtx := func() *schemas.BifrostContext {
+		ctx := presentCtx(mcpTestVKValue)
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		return ctx
+	}
 	t.Run("store decided by a raw request body", func(t *testing.T) {
 		raw := func(body string) *schemas.BifrostRequest {
 			req := create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)})
 			req.ResponsesRequest.RawRequestBody = []byte(body)
 			return req
 		}
-		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":true}`), whole("resp_raw_stored", nil))
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":true}`), whole("resp_raw_stored", nil))
 		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_stored"), "the raw body stores the response")
-		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x"}`), whole("resp_raw_default", nil))
+		run(t, rawCtx(), raw(`{"model":"m","input":"x"}`), whole("resp_raw_default", nil))
 		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_default"), "a raw body with no store is stored by default")
 		// The raw body agrees that nothing is stored.
-		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":false}`), whole("resp_raw_unstored", nil))
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":false}`), whole("resp_raw_unstored", nil))
 		assert.Empty(t, owner("resp_raw_unstored"))
+		// A raw-only request: no typed Params, a raw body with store false, a response that does
+		// not say. The raw body is what was sent, so nothing was stored.
+		rawOnly := create(schemas.ResponsesRequest, nil)
+		rawOnly.ResponsesRequest.RawRequestBody = []byte(`{"model":"m","input":"x","store":false}`)
+		run(t, rawCtx(), rawOnly, whole("resp_raw_only_unstored", nil))
+		assert.Empty(t, owner("resp_raw_only_unstored"), "the sent raw body asked not to store")
+		// The same raw body beside a typed request that is sent instead: the typed fields decide.
+		typedSent := create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(true)})
+		typedSent.ResponsesRequest.RawRequestBody = []byte(`{"model":"m","input":"x","store":false}`)
+		run(t, presentCtx(mcpTestVKValue), typedSent, whole("resp_typed_sent_stored", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_typed_sent_stored"), "the typed request was sent and stores")
 	})
 	// Only a literal false turns storing off. A raw body that names store twice follows the last
 	// one, and an extra_params store that is sent but is not a boolean stores the response.
@@ -2123,11 +2141,11 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 			req.ResponsesRequest.RawRequestBody = []byte(body)
 			return req
 		}
-		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":false,"store":true}`), whole("resp_raw_dup_stored", nil))
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":false,"store":true}`), whole("resp_raw_dup_stored", nil))
 		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_dup_stored"), "the last store in the raw body is true")
-		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":true,"store":false}`), whole("resp_raw_dup_unstored", nil))
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":true,"store":false}`), whole("resp_raw_dup_unstored", nil))
 		assert.Empty(t, owner("resp_raw_dup_unstored"), "the last store in the raw body is false")
-		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":"false"}`), whole("resp_raw_string", nil))
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":"false"}`), whole("resp_raw_string", nil))
 		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_string"), "a string store is not false")
 
 		for name, value := range map[string]any{"string": "false", "null": nil, "number": 0} {
