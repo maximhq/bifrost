@@ -1401,11 +1401,21 @@ func IsSonnet5Plus(model string) bool {
 	return strings.Contains(strings.ToLower(model), "sonnet-5")
 }
 
-// IsSonnet55Plus returns true for Claude Sonnet 5.5, matching the
+// IsSonnet55Plus returns true for Claude Sonnet 5.5 and later 5.x, matching the
 // Bedrock/Vertex/date-suffixed forms.
 func IsSonnet55Plus(model string) bool {
-	m := strings.ToLower(model)
-	return strings.Contains(m, "sonnet-5-5") || strings.Contains(m, "sonnet-5.5")
+	return schemas.Claude5Minor(model, "sonnet") >= 5
+}
+
+// isSonnet55 returns true for Claude Sonnet 5.5 alone: Sonnet 5.6 dropped part
+// of its request surface, thinking:{type:"between_tools"} included.
+func isSonnet55(model string) bool {
+	return schemas.Claude5Minor(model, "sonnet") == 5
+}
+
+// isOpusOrSonnet56Plus returns true for Claude Opus 5.6 and Sonnet 5.6, and later 5.x.
+func isOpusOrSonnet56Plus(model string) bool {
+	return schemas.Claude5Minor(model, "opus") >= 6 || schemas.Claude5Minor(model, "sonnet") >= 6
 }
 
 // IsHaiku5Plus returns true for Claude Haiku 5.5 (and later Haiku 5.x). It shares
@@ -1546,8 +1556,7 @@ func DefaultSupportsFastMode(provider schemas.ModelProvider, model string) bool 
 // isFable52 matches Claude Fable 5.2 in its plain, dotted, Vertex "@date" and
 // date-suffixed forms.
 func isFable52(model string) bool {
-	m := strings.ToLower(model)
-	return strings.Contains(m, "fable") && (strings.Contains(m, "5-2") || strings.Contains(m, "5.2"))
+	return schemas.Claude5Minor(model, "fable") == 2
 }
 
 // SupportsNativeSafeguards checks the serving surface and its model capability.
@@ -1760,7 +1769,7 @@ func DefaultAdaptiveOnlyThinking(model string) bool {
 	return IsOpus47Plus(model) || IsSonnet5Plus(model) || IsHaiku5Plus(model) || IsFableFamily(model)
 }
 
-// DefaultCanDisableReasoning: the Fable/Mythos family, Opus 5.5 and Sonnet 5.5
+// DefaultCanDisableReasoning: the Fable/Mythos family, Opus 5.5+ and Sonnet 5.5+
 // reject thinking:{type:"disabled"} — adaptive thinking is always on, so the
 // param must be omitted entirely rather than sent as disabled.
 func DefaultCanDisableReasoning(model string) bool {
@@ -1901,11 +1910,11 @@ func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, 
 }
 
 // DefaultSupportsBetweenToolsThinking: Sonnet 5.5 accepts thinking:{type:"between_tools"}
-// as its lowest setting (it rejects "disabled").
+// as its lowest setting (it rejects "disabled"). Every other model rejects it, Sonnet 5.6 included.
 //
 // Source: https://platform.claude.com/docs/en/build-with-claude/thinking
 func DefaultSupportsBetweenToolsThinking(model string) bool {
-	return IsSonnet55Plus(model)
+	return isSonnet55(model)
 }
 
 // PreservesCallerRequestSurface reports whether this provider forwards the
@@ -1932,7 +1941,7 @@ func DefaultSupportsBetweenToolsThinking(model string) bool {
 // ever reached with a body that already is one. So an OpenAI-shaped inbound
 // dialect routed to this same model is unaffected either way.
 func PreservesCallerRequestSurface(model string) bool {
-	return IsSonnet55Plus(model)
+	return isSonnet55(model)
 }
 
 // BetweenToolsThinking returns the thinking config for a requested
@@ -2235,9 +2244,9 @@ func trimUserTurnTail(msgs []AnthropicMessage) {
 
 // SupportsMidConversationSystem returns true if the provider+model combination
 // supports role:"system" entries inside the messages array (mid-conversation
-// system messages). Anthropic API: Opus 4.8+, Sonnet 5.5 (not Sonnet 5), Haiku 5.5
+// system messages). Anthropic API: Opus 4.8+, Sonnet 5.5+ (not Sonnet 5), Haiku 5.5
 // and Fable/Mythos. Vertex, Bedrock InvokeModel, Mantle and Azure: Claude 5 Opus,
-// Sonnet 5.5, Haiku 5.5 and Fable. Fallback only; the datasheet's
+// Sonnet 5.5+, Haiku 5.5 and Fable. Fallback only; the datasheet's
 // supports_native_mid_conversation_system wins when set (midConversationSystemSupported).
 //
 // Source: https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
@@ -2270,8 +2279,8 @@ func midConversationSystemSupported(caps schemas.ModelCaps) bool {
 // accepts output_config.effort on a role:"system" message inside messages (per-message
 // effort, beta mid-conversation-output-config-2026-07-01), per the docs' availability table:
 // the Claude API, Vertex and Foundry on Claude Fable 5.1 / 5.2, Mythos 5.1 / 5.2, Opus 5 and
-// 5.5, Sonnet 5.5 and Haiku 5.5; Bedrock Mantle on Fable 5.1, Mythos 5.1 and Opus 5.5; Bedrock
-// InvokeModel on Fable 5.1 / 5.2, Mythos 5.2 and Opus 5.5. Other pairs return 400 ("requires a
+// later, Sonnet 5.5+ and Haiku 5.5; Bedrock Mantle on Fable 5.1, Mythos 5.1 and Opus 5.5; Bedrock
+// InvokeModel on Fable 5.1 / 5.2, Mythos 5.2, Opus 5.5+ and Sonnet 5.6+. Other pairs return 400 ("requires a
 // model that supports per-turn effort", or "Extra inputs are not permitted" on Bedrock), so
 // callers drop the override when this is false and run the reply at the effort in effect.
 //
@@ -2282,18 +2291,16 @@ func DefaultSupportsMidConversationOutputConfig(provider schemas.ModelProvider, 
 	case schemas.Anthropic, schemas.Vertex, schemas.Azure:
 		return schemas.IsFable51(m) || isFableOrMythos52(m) || IsOpus5Plus(m) || IsSonnet55Plus(m) || IsHaiku5Plus(m)
 	case schemas.BedrockMantle:
-		return schemas.IsFable51(m) || schemas.IsOpus55Plus(m)
+		return schemas.IsFable51(m) || schemas.Claude5Minor(m, "opus") == 5
 	case schemas.Bedrock:
-		return (schemas.IsFable51(m) && !strings.Contains(m, "mythos")) || isFableOrMythos52(m) || schemas.IsOpus55Plus(m)
+		return (schemas.IsFable51(m) && !strings.Contains(m, "mythos")) || isFableOrMythos52(m) || schemas.IsOpus55Plus(m) || schemas.Claude5Minor(m, "sonnet") >= 6
 	}
 	return false
 }
 
 // isFableOrMythos52 matches Claude Fable 5.2 and Claude Mythos 5.2.
 func isFableOrMythos52(model string) bool {
-	m := strings.ToLower(model)
-	return (strings.Contains(m, "fable") || strings.Contains(m, "mythos")) &&
-		(strings.Contains(m, "5-2") || strings.Contains(m, "5.2"))
+	return isFable52(model) || schemas.Claude5Minor(model, "mythos") == 2
 }
 
 // SupportsFastMode reports fast-mode support for a single (provider, model)
@@ -2308,7 +2315,8 @@ const (
 )
 
 // Computer-use tool generations.
-//   - "20260801" — the client toolset, the only form Opus 5.5 and Haiku 5.5 accept on the Claude API
+//   - "20260801" — the client toolset, the only form Fable/Mythos 5.2+, Opus 5.5+, Sonnet 5.5+ and
+//     Haiku 5.5 accept on the Claude API
 //   - "20251124" — Opus 4.8, Opus 4.7, Opus 4.6, Sonnet 5, Sonnet 4.6, Opus 4.5
 //   - "20250124" — everything else (Sonnet 4.5, Haiku 4.5, Opus 4.1, Sonnet 4, Opus 4, Sonnet 3.7)
 //
@@ -2330,10 +2338,10 @@ const (
 // tool type, falling back to substring detection.
 //
 // The fallback only moves a model to the toolset when the dated tools are
-// actually rejected, which today is Opus 5.5 and Haiku 5.5 and only on the
-// surfaces that dropped them (the Claude API and Google Cloud; AWS and Foundry
-// still serve computer_20251124). Haiku 5.5 takes computer_20250124 on no
-// surface. Opus 4.8 through Fable 5.1 accept both forms, so they stay on
+// actually rejected: Fable/Mythos 5.2+, Opus 5.5, Sonnet 5.5 and Haiku 5.5 on the
+// Claude API and Google Cloud (AWS and Foundry still serve computer_20251124), and
+// Opus 5.6+ and Sonnet 5.6+ on Bedrock too. Haiku 5.5 takes computer_20250124 on
+// no surface. Opus 4.8 through Fable 5.1 accept both forms, so they stay on
 // computer_20251124 and a row moves them when their surface is ready.
 func ComputerUseGeneration(caps schemas.ModelCaps) string {
 	if computerUse, ok := caps.ServerTool(ServerToolComputerUse); ok {
@@ -2347,7 +2355,12 @@ func ComputerUseGeneration(caps schemas.ModelCaps) string {
 		}
 	}
 	m := strings.ToLower(caps.Model())
-	if (schemas.IsOpus55Plus(m) || isHaiku55(m)) && toolsetOnlyComputerUseProvider(caps.Provider()) {
+	if toolsetOnlyComputerUseProvider(caps.Provider()) &&
+		(schemas.Claude5Minor(m, "fable") >= 2 || schemas.Claude5Minor(m, "mythos") >= 2 ||
+			schemas.IsOpus55Plus(m) || IsSonnet55Plus(m) || isHaiku55(m)) {
+		return ComputerUseGenToolset20260801
+	}
+	if caps.Provider() == schemas.Bedrock && isOpusOrSonnet56Plus(m) {
 		return ComputerUseGenToolset20260801
 	}
 	// Opus 4.7+, Sonnet 5+, Haiku 5.5 and the Fable/Mythos family use the new generation.
@@ -2381,9 +2394,9 @@ func toolsetOnlyComputerUseProvider(provider schemas.ModelProvider) bool {
 
 // AcceptsComputerToolset reports whether the (provider, model) pair takes a
 // computer_toolset_20260801 entry on the wire. Wider than ComputerUseGeneration,
-// which answers what to *convert* to: every model here except Opus 5.5 and Haiku 5.5
-// also accepts the dated computer_* tools, so a caller that already sent the toolset
-// must have it forwarded rather than converted into a form it never asked for.
+// which answers what to *convert* to: most models here also accept the dated
+// computer_* tools, so a caller that already sent the toolset must have it forwarded
+// rather than converted into a form it never asked for.
 //
 // Override-aware: the datasheet's supports_computer_toolset decides when set, so
 // a model gaining the toolset is a catalog change. The provider gate stays in
