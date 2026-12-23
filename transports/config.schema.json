@@ -1072,6 +1072,9 @@
         "alchemy": {
           "$ref": "#/$defs/provider"
         },
+        "gmi": {
+          "$ref": "#/$defs/provider"
+        },
         "cloudflare": {
           "$ref": "#/$defs/provider_with_cloudflare_config"
         },

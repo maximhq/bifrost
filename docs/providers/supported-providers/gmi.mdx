@@ -1,0 +1,188 @@
+---
+title: "GMI Cloud"
+description: "GMI Cloud API conversion guide - OpenAI-compatible format, streaming, tool calling, reasoning, and namespaced model IDs"
+icon: "g"
+---
+
+## Overview
+
+[GMI Cloud](https://www.gmicloud.ai) is an **OpenAI-compatible provider** whose inference engine serves open-weight models such as DeepSeek, Qwen, GLM, Kimi and MiniMax, alongside hosted proprietary models. Bifrost delegates to the OpenAI implementation with standard parameter handling. Key characteristics:
+- **OpenAI API compatibility** - Same request and response format as OpenAI
+- **Full streaming support** - Server-Sent Events with usage in the final chunk
+- **Tool calling** - Function definitions and tool choice in the OpenAI schema
+- **Reasoning** - When a model returns `reasoning_content`, Bifrost maps it to the message's `reasoning`
+- **Responses API** - Converted to Chat Completions
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| List Models | ✅ | - | `/v1/models` |
+| Embeddings | ❌ | - | - |
+| Text Completions | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌): Embeddings, Text Completions, Image Generation, Speech, Transcriptions, Files, and Batch return `UnsupportedOperationError`. GMI Cloud's [LLM API reference](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) documents chat completions and model listing only.
+</Note>
+
+## Setup & Configuration
+
+Bifrost calls `https://api.gmi-serving.com` by default and sends the GMI Cloud API key as a bearer token. Bifrost appends the `/v1/...` paths itself. Create an API key in the [GMI Cloud console](https://console.gmicloud.ai).
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **GMI Cloud** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **GMI Cloud**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.GMI_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "gmi": {
+      "keys": [
+        {
+          "name": "gmi-key-1",
+          "value": "env.GMI_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.GMI:
+    return []schemas.Key{{
+        Name:   "gmi-key-1",
+        Value:  *schemas.NewSecretVar("env.GMI_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+### Organizations
+
+GMI Cloud scopes requests to an organization with the `X-Organization-ID` header. To send it on every request, set it in the provider's network configuration:
+
+```json
+{
+  "providers": {
+    "gmi": {
+      "network_config": {
+        "extra_headers": {
+          "X-Organization-ID": "your_org_id"
+        }
+      }
+    }
+  }
+}
+```
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+GMI Cloud supports the standard OpenAI chat completion parameters. For the full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+GMI Cloud model IDs include the publisher namespace. Prefix them with `gmi/`, and Bifrost sends the rest of the ID upstream unchanged:
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gmi/deepseek-ai/DeepSeek-V4-Flash",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+### Filtered Parameters
+
+Removed before the request is sent, as for other OpenAI-compatible providers:
+- `prediction`
+- `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`
+- `verbosity`
+- `store`
+- `web_search_options`
+
+### Reasoning
+
+When a reasoning model returns its thinking in `reasoning_content`, in full responses or in stream deltas, Bifrost maps it to the message's `reasoning` field and returns it under both `reasoning` and `reasoning_content`.
+
+---
+
+# 2. Responses API
+
+Converted internally to Chat Completions:
+
+```
+ResponsesRequest → ChatRequest → ChatCompletion → ResponsesResponse
+```
+
+Same parameter support as Chat Completions. `previous_response_id` and `conversation` are not carried over to the chat request, so send the full conversation history in `input`. Reasoning from chat responses becomes a `reasoning` output item.
+
+---
+
+# 3. List Models
+
+Lists the models your key can use from GMI Cloud's `/v1/models`, prefixed with `gmi/` (for example `gmi/deepseek-ai/DeepSeek-V4-Flash`). Context length and token limits come from Bifrost's model catalog when it has an entry for the model.
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Embeddings | Not documented by the GMI Cloud API |
+| Text Completions | Not documented by the GMI Cloud API |
+| Image Generation | Not supported by the GMI Cloud provider |
+| Speech/TTS | Not supported by the GMI Cloud provider |
+| Transcription/STT | Not supported by the GMI Cloud provider |
+| Batch Operations | Not supported by the GMI Cloud provider |
+| File Management | Not supported by the GMI Cloud provider |
+
+---
+
+## Caveats
+
+<Accordion title="Pricing">
+**Severity**: Low
+**Behavior**: Costs are computed from Bifrost's model catalog, which lists GMI Cloud models under `gmi/<model>`
+**Impact**: A GMI Cloud model without a catalog price is not costed
+**Fix**: Add the model's price as a [pricing override](/providers/custom-pricing)
+</Accordion>
+
+<Accordion title="Parameter Filtering">
+**Severity**: Low
+**Behavior**: OpenAI-specific parameters filtered out
+**Impact**: prompt_cache_key, verbosity, store and the other fields listed above are removed
+**Code**: filterOpenAISpecificParameters
+</Accordion>
