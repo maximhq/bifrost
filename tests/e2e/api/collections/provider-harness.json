@@ -182845,7 +182845,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Claude thinking blocks carry their signature in content[].signature; encrypted_content is only set for redacted_thinking.",
+                  "  // A Claude thinking item carries its signature in encrypted_content (labelled), as redacted_thinking does; a host answering in its own Responses shape may keep it on a content block.",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type !== 'reasoning') { return false; }",
                   "    if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
@@ -183042,7 +183042,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Claude thinking blocks carry their signature in content[].signature; encrypted_content is only set for redacted_thinking.",
+                  "  // A Claude thinking item carries its signature in encrypted_content (labelled), as redacted_thinking does; a host answering in its own Responses shape may keep it on a content block.",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type !== 'reasoning') { return false; }",
                   "    if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
@@ -183239,7 +183239,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Claude thinking blocks carry their signature in content[].signature; encrypted_content is only set for redacted_thinking.",
+                  "  // A Claude thinking item carries its signature in encrypted_content (labelled), as redacted_thinking does; a host answering in its own Responses shape may keep it on a content block.",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type !== 'reasoning') { return false; }",
                   "    if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
@@ -183436,7 +183436,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Claude thinking blocks carry their signature in content[].signature; encrypted_content is only set for redacted_thinking.",
+                  "  // A Claude thinking item carries its signature in encrypted_content (labelled), as redacted_thinking does; a host answering in its own Responses shape may keep it on a content block.",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type !== 'reasoning') { return false; }",
                   "    if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
@@ -183633,7 +183633,7 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Claude thinking blocks carry their signature in content[].signature; encrypted_content is only set for redacted_thinking.",
+                  "  // A Claude thinking item carries its signature in encrypted_content (labelled), as redacted_thinking does; a host answering in its own Responses shape may keep it on a content block.",
                   "  var reasoning = response.output.filter(function (item) {",
                   "    if (item.type !== 'reasoning') { return false; }",
                   "    if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
@@ -291212,6 +291212,8 @@
                   "  frames.forEach(function (f) {",
                   "    if (!f || f.type !== 'response.output_item.done' || !f.item || f.item.type !== 'reasoning') { return; }",
                   "    var sig = f.item.encrypted_content || '';",
+                  "    var label = /^bifrost:rt1:signature:[^:]*:[^:]*:(.+)$/.exec(sig);",
+                  "    if (label) { sig = label[1]; }",
                   "    if (!sig && Array.isArray(f.item.content)) {",
                   "      f.item.content.forEach(function (c) { if (c && typeof c.signature === 'string') { sig += c.signature; } });",
                   "    }",
@@ -291301,6 +291303,8 @@
                   "  frames.forEach(function (f) {",
                   "    if (!f || f.type !== 'response.output_item.done' || !f.item || f.item.type !== 'reasoning') { return; }",
                   "    var sig = f.item.encrypted_content || '';",
+                  "    var label = /^bifrost:rt1:signature:[^:]*:[^:]*:(.+)$/.exec(sig);",
+                  "    if (label) { sig = label[1]; }",
                   "    if (!sig && Array.isArray(f.item.content)) {",
                   "      f.item.content.forEach(function (c) { if (c && typeof c.signature === 'string') { sig += c.signature; } });",
                   "    }",
@@ -291391,6 +291395,8 @@
                   "  frames.forEach(function (f) {",
                   "    if (!f || f.type !== 'response.output_item.done' || !f.item || f.item.type !== 'reasoning') { return; }",
                   "    var sig = f.item.encrypted_content || '';",
+                  "    var label = /^bifrost:rt1:signature:[^:]*:[^:]*:(.+)$/.exec(sig);",
+                  "    if (label) { sig = label[1]; }",
                   "    if (!sig && Array.isArray(f.item.content)) {",
                   "      f.item.content.forEach(function (c) { if (c && typeof c.signature === 'string') { sig += c.signature; } });",
                   "    }",
@@ -291480,6 +291486,8 @@
                   "  frames.forEach(function (f) {",
                   "    if (!f || f.type !== 'response.output_item.done' || !f.item || f.item.type !== 'reasoning') { return; }",
                   "    var sig = f.item.encrypted_content || '';",
+                  "    var label = /^bifrost:rt1:signature:[^:]*:[^:]*:(.+)$/.exec(sig);",
+                  "    if (label) { sig = label[1]; }",
                   "    if (!sig && Array.isArray(f.item.content)) {",
                   "      f.item.content.forEach(function (c) { if (c && typeof c.signature === 'string') { sig += c.signature; } });",
                   "    }",
@@ -349093,7 +349101,11 @@
                   "  var j = pm.response.json();",
                   "  var parts = [];",
                   "  (j.output || []).forEach(function (o) {",
-                  "    if (o.type === 'reasoning') { ((o.content || [])).forEach(function (c) { if (c.signature) { parts.push(c); } }); }",
+                  "    if (o.type !== 'reasoning') { return; }",
+                  "    ((o.content || [])).forEach(function (c) { if (c.signature) { parts.push({ signature: c.signature, text: c.text || '' }); } });",
+                  "    // A Claude thinking item carries its signature labelled in encrypted_content and its text in summary.",
+                  "    var label = /^bifrost:rt1:signature:anthropic-claude-v1:[^:]*:(.+)$/.exec(o.encrypted_content || '');",
+                  "    if (label) { parts.push({ signature: label[1], text: (o.summary || []).map(function (s) { return s.text || ''; }).join('') }); }",
                   "  });",
                   "  pm.expect(parts, 'no signed reasoning content came back, so turn 2 has nothing to replay: ' + pm.response.text().slice(0, 400)).to.not.be.empty;",
                   "  pm.expect(parts[0].text || '', 'summary none was not mapped to display omitted, so this chain would not exercise an empty-text block').to.equal('');",
@@ -397471,7 +397483,7 @@
     },
     {
       "name": "482. Claude reasoning tokens keep their block type across hosts (reasoning token labels)",
-      "description": "Claude returns two opaque reasoning tokens: a thinking block's signature and a redacted_thinking block's data (on Converse, reasoningContent.redactedContent is that data base64-encoded once). Where Bifrost carries them in a field that does not say which kind they are (a Responses item's encrypted_content, a Chat reasoning.encrypted detail's data) it labels them: bifrost:rt1:<kind>:anthropic-claude-v1:<id>:<payload>. Converters read the label instead of guessing from the target model, and no label ever reaches an upstream or a native-route client. These rows pin the fixes that needed it, each red before it: Anthropic redacted thinking continued on Converse went out as a reasoningText signature (Responses) or was dropped (Chat); a Converse stream's signature continued on Anthropic's API went out as redacted_thinking data; /anthropic on Bedrock returned a tagged value Anthropic's own API would reject. Producer rows pin the labelled wire format. Turn-2 rows send x-bf-send-back-raw-request and read their own log row, because a strip-and-retry also answers 200.",
+      "description": "Claude returns two opaque reasoning tokens: a thinking block's signature and a redacted_thinking block's data (on Converse, reasoningContent.redactedContent is that data base64-encoded once). Where Bifrost carries them in a field that does not say which kind they are (a Responses item's encrypted_content, a Chat reasoning.encrypted detail's data) it labels them: bifrost:rt1:<kind>:anthropic-claude-v1:<id>:<payload>. Converters read the label instead of guessing from the target model, and no label ever reaches an upstream or a native-route client. These rows pin the fixes that needed it, each red before it: Anthropic redacted thinking continued on Converse went out as a reasoningText signature (Responses) or was dropped (Chat); a Converse stream's signature continued on Anthropic's API went out as redacted_thinking data; /anthropic on Bedrock returned a tagged value Anthropic's own API would reject. Producer rows pin the labelled wire format. Turn-2 rows send x-bf-send-back-raw-request and read their own log row, because a strip-and-retry also answers 200. The rows after them pin the one item shape every Claude host returns on /v1/responses, stream or not: the text only in summary (Claude returns a summary of its reasoning, not the raw chain of thought that reasoning_text content is for), the signature only in encrypted_content (labelled), one item per thinking block. Clients that keep only spec fields (Codex, the AI SDK) replay it signed, a Claude item is not sent to another model family, and when Claude refuses a replayed item the strip-and-retry deletes it whole and still answers.",
       "item": [
         {
           "name": "anthropic/claude-sonnet-5-5 /v1/responses labels redacted thinking in encrypted_content - reasoning token labels",
@@ -397491,7 +397503,10 @@
                   "pm.test('anthropic/claude-sonnet-5-5 /v1/responses labels redacted thinking in encrypted_content - reasoning token labels: redacted thinking rides labelled as Claude redacted thinking', function () {",
                   "  pm.expect(labelled.length, 'no labelled redacted item: ' + txt.slice(0, 600)).to.be.above(0);",
                   "});",
-                  "pm.collectionVariables.set('tokenLabelsAnthropicResponses', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }].concat(output).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));"
+                  "pm.collectionVariables.set('tokenLabelsAnthropicResponses', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }].concat(output).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "// The same turn as an older Bifrost (v2.9.2) returned it: redacted thinking unlabelled in encrypted_content, signed thinking with its text and signature in content.",
+                  "var olderRelease = output.map(function (o) { var m = o.type === 'reasoning' && /^bifrost:rt1:(signature|redacted):anthropic-claude-v1:[^:]*:(.+)$/.exec(o.encrypted_content || ''); if (!m) { return o; } return m[1] === 'redacted' ? { type: 'reasoning', id: o.id, summary: [], encrypted_content: m[2] } : { type: 'reasoning', id: o.id, summary: [], content: [{ type: 'reasoning_text', text: (o.summary || []).map(function (s) { return s.text || ''; }).join(''), signature: m[2] }] }; });",
+                  "pm.collectionVariables.set('tokenLabelsAnthropicRedactedOlderRelease', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }].concat(olderRelease).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));"
                 ]
               }
             }
@@ -397785,8 +397800,12 @@
                   "// Save the turn only once the stream completed, so a partial turn is never replayed.",
                   "if (completed && !failures.length) {",
                   "  pm.collectionVariables.set('tokenLabelsBedrockStream', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(done).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "  // An older Bifrost (v2.9.2) streamed this turn as summary plus the bare signature in encrypted_content.",
+                  "  var olderRelease = done.map(function (o) { var m = o.type === 'reasoning' && /^bifrost:rt1:signature:anthropic-claude-v1:[^:]*:(.+)$/.exec(o.encrypted_content || ''); return m ? { type: 'reasoning', id: o.id, summary: o.summary || [], encrypted_content: m[1] } : o; });",
+                  "  pm.collectionVariables.set('tokenLabelsBedrockStreamOlderRelease', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(olderRelease).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
                   "} else {",
                   "  pm.collectionVariables.unset('tokenLabelsBedrockStream');",
+                  "  pm.collectionVariables.unset('tokenLabelsBedrockStreamOlderRelease');",
                   "}"
                 ]
               }
@@ -398153,6 +398172,1269 @@
                 "anthropic",
                 "v1",
                 "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var output = [];",
+                  "try { output = pm.response.json().output || []; } catch (e) { output = []; }",
+                  "var reasoning = output.filter(function (o) { return o.type === 'reasoning'; });",
+                  "var SIG = 'bifrost:rt1:signature:anthropic-claude-v1::';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: every reasoning item has a summary array and no string content', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "  reasoning.forEach(function (o) {",
+                  "    pm.expect(Array.isArray(o.summary), 'summary must be an array: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "    pm.expect(o.content === undefined || Array.isArray(o.content), 'content must be omitted or an array: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: every reasoning token is labelled', function () {",
+                  "  reasoning.forEach(function (o) {",
+                  "    if (o.encrypted_content === undefined || o.encrypted_content === null) { return; }",
+                  "    pm.expect(typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bifrost:rt1:') === 0, 'a reasoning item carries an unlabelled token: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "});",
+                  "var signed = reasoning.filter(function (o) { return typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf(SIG) === 0; });",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: a signed thinking item carries its signature only in encrypted_content and its text only in summary', function () {",
+                  "  pm.expect(signed.length, 'no signed thinking item: ' + JSON.stringify(reasoning).slice(0, 600)).to.be.above(0);",
+                  "  signed.forEach(function (o) {",
+                  "    pm.expect(o.content, 'the thinking text is a summary of the reasoning, so it is only in summary, not in content: ' + JSON.stringify(o).slice(0, 400)).to.equal(undefined);",
+                  "    pm.expect(o.encrypted_content.length, 'encrypted_content carries no signature after its label: ' + JSON.stringify(o).slice(0, 400)).to.be.above(SIG.length);",
+                  "    pm.expect(o.summary.length <= 1, 'one thinking block per item: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "    o.summary.forEach(function (p) { pm.expect(p.type === 'summary_text' && typeof p.text === 'string' && p.text.length > 0, 'a summary part holds the thinking text: ' + JSON.stringify(o).slice(0, 400)).to.equal(true); });",
+                  "  });",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: summary \"auto\" returns the thinking text in summary', function () {",
+                  "  pm.expect(signed.filter(function (o) { return o.summary.length === 1; }).length, 'reasoning.summary \"auto\" asks Claude for summarized thinking, so a signed item carries its text: ' + JSON.stringify(signed).slice(0, 600)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": \"How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.\",\n  \"reasoning\": {\n    \"effort\": \"high\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 4096\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var events = [], failures = [], completed = false;",
+                  "txt.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  try { var ev = JSON.parse(line.slice(5)); events.push(ev); if (ev.error || ev.type === 'error' || ev.type === 'response.failed') { failures.push(ev); } if (ev.type === 'response.completed') { completed = true; } } catch (e) {}",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: the stream completed', function () {",
+                  "  pm.expect(failures, 'the stream reported an error: ' + JSON.stringify(failures).slice(0, 400)).to.be.empty;",
+                  "  pm.expect(completed, 'no response.completed event, so the captured turn may be partial: ' + txt.slice(-400)).to.equal(true);",
+                  "});",
+                  "// The OpenAI SDKs' stream helpers (openai-node responses.stream()) reject a summary delta whose part was never added.",
+                  "var reasoningIds = {}, opened = {}, outOfOrder = [], reasoningContentParts = [], streamedSummary = {};",
+                  "events.forEach(function (ev) {",
+                  "  if (ev.type === 'response.output_item.added' && ev.item && ev.item.type === 'reasoning') { reasoningIds[ev.item.id] = true; if (!Array.isArray(ev.item.summary)) { outOfOrder.push(ev); } }",
+                  "  if (ev.type === 'response.reasoning_summary_part.added') { opened[ev.item_id + ':' + ev.summary_index] = true; }",
+                  "  if ((ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_summary_text.done' || ev.type === 'response.reasoning_summary_part.done') && !opened[ev.item_id + ':' + ev.summary_index]) { outOfOrder.push(ev); }",
+                  "  if (ev.type === 'response.content_part.added' && ev.part && ev.part.type === 'reasoning_text' && reasoningIds[ev.item_id]) { reasoningContentParts.push(ev); }",
+                  "  if (ev.type === 'response.reasoning_summary_text.delta' && typeof ev.delta !== 'string') { outOfOrder.push(ev); }",
+                  "  if (ev.type === 'response.reasoning_summary_text.delta' && typeof ev.delta === 'string') { streamedSummary[ev.item_id] = (streamedSummary[ev.item_id] || '') + ev.delta; }",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: reasoning streams as summary-part events a client SDK can accumulate', function () {",
+                  "  pm.expect(Object.keys(reasoningIds).length, 'no reasoning item streamed: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(outOfOrder, 'an event an SDK stream helper would reject: ' + JSON.stringify(outOfOrder).slice(0, 600)).to.be.empty;",
+                  "  pm.expect(reasoningContentParts, 'thinking streams into a summary part, not a reasoning_text content part: ' + JSON.stringify(reasoningContentParts).slice(0, 400)).to.be.empty;",
+                  "});",
+                  "var done = events.filter(function (ev) { return ev.type === 'response.output_item.done' && ev.item; }).map(function (ev) { return ev.item; });",
+                  "var reasoning = done.filter(function (o) { return o.type === 'reasoning'; });",
+                  "var SIG = 'bifrost:rt1:signature:anthropic-claude-v1::';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: every reasoning item has a summary array and no string content', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "  reasoning.forEach(function (o) {",
+                  "    pm.expect(Array.isArray(o.summary), 'summary must be an array: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "    pm.expect(o.content === undefined || Array.isArray(o.content), 'content must be omitted or an array: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: every reasoning token is labelled', function () {",
+                  "  reasoning.forEach(function (o) {",
+                  "    if (o.encrypted_content === undefined || o.encrypted_content === null) { return; }",
+                  "    pm.expect(typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bifrost:rt1:') === 0, 'a reasoning item carries an unlabelled token: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "});",
+                  "var signed = reasoning.filter(function (o) { return typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf(SIG) === 0; });",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: a signed thinking item carries its signature only in encrypted_content and its text only in summary', function () {",
+                  "  pm.expect(signed.length, 'no signed thinking item: ' + JSON.stringify(reasoning).slice(0, 600)).to.be.above(0);",
+                  "  signed.forEach(function (o) {",
+                  "    pm.expect(o.content, 'the thinking text is a summary of the reasoning, so it is only in summary, not in content: ' + JSON.stringify(o).slice(0, 400)).to.equal(undefined);",
+                  "    pm.expect(o.encrypted_content.length, 'encrypted_content carries no signature after its label: ' + JSON.stringify(o).slice(0, 400)).to.be.above(SIG.length);",
+                  "    pm.expect(o.summary.length <= 1, 'one thinking block per item: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "    o.summary.forEach(function (p) { pm.expect(p.type === 'summary_text' && typeof p.text === 'string' && p.text.length > 0, 'a summary part holds the thinking text: ' + JSON.stringify(o).slice(0, 400)).to.equal(true); });",
+                  "  });",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream opens a summary part before the thinking deltas and ends with every replay field - reasoning token labels: a signed thinking item streams its text as summary deltas', function () {",
+                  "  var withText = signed.filter(function (o) { return o.summary.length === 1; });",
+                  "  pm.expect(withText.length, 'reasoning.summary \"auto\" asks Claude for summarized thinking, so a signed item carries its text: ' + JSON.stringify(signed).slice(0, 600)).to.be.above(0);",
+                  "  withText.forEach(function (o) {",
+                  "    pm.expect(opened[o.id + ':0'], 'no reasoning_summary_part.added for ' + o.id + ': ' + txt.slice(0, 600)).to.equal(true);",
+                  "    pm.expect(streamedSummary[o.id] || '', 'the summary deltas carry the item text: ' + JSON.stringify(o).slice(0, 400)).to.equal(o.summary[0].text);",
+                  "  });",
+                  "});",
+                  "// Codex rebuilds each reasoning item from output_item.done with content null: only summary and encrypted_content survive.",
+                  "if (completed && !failures.length) {",
+                  "  var codex = done.map(function (o) { return o.type === 'reasoning' ? { type: 'reasoning', id: o.id, summary: o.summary, content: null, encrypted_content: o.encrypted_content } : o; });",
+                  "  pm.collectionVariables.set('tokenLabelsAnthropicCodex', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(codex).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "  // An older Bifrost (v2.9.2) returned Claude thinking with its text and signature in content; a client that upgraded mid-session sends that shape back.",
+                  "  var olderRelease = done.map(function (o) { var m = o.type === 'reasoning' && /^bifrost:rt1:(signature|redacted):anthropic-claude-v1:[^:]*:(.+)$/.exec(o.encrypted_content || ''); if (!m) { return o; } return m[1] === 'redacted' ? { type: 'reasoning', id: o.id, summary: [], encrypted_content: m[2] } : { type: 'reasoning', id: o.id, summary: [], content: [{ type: 'reasoning_text', text: (o.summary || []).map(function (s) { return s.text || ''; }).join(''), signature: m[2] }] }; });",
+                  "  pm.collectionVariables.set('tokenLabelsAnthropicOlderRelease', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(olderRelease).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "} else {",
+                  "  pm.collectionVariables.unset('tokenLabelsAnthropicCodex');",
+                  "  pm.collectionVariables.unset('tokenLabelsAnthropicOlderRelease');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": \"How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.\",\n  \"reasoning\": {\n    \"effort\": \"high\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 4096,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (Codex) as a signed thinking block - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR12', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (Codex) as a signed thinking block - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var SIG = 'bifrost:rt1:signature:anthropic-claude-v1::';",
+                  "// The Claude signatures the client replayed, read from its labelled encrypted_content.",
+                  "var sigs = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicCodex')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf(SIG) === 0) { sigs.push(ec.slice(SIG.length)); } }); } catch (e) { sigs = []; }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (Codex) as a signed thinking block - reasoning token labels: the upstream got each signature on a thinking block', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(sigs.length, 'the captured turn carried no labelled signature').to.be.above(0);",
+                  "  sigs.forEach(function (sig) {",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'thinking' && b.signature === sig; }).length, 'a replayed signature did not reach Anthropic on exactly one thinking block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === sig; }).length, 'a signature went upstream as redacted_thinking: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR12');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (Codex) as a signed thinking block - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (Codex) as a signed thinking block - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR12}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsAnthropicCodex}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var output = [];",
+                  "try { output = pm.response.json().output || []; } catch (e) { output = []; }",
+                  "var reasoning = output.filter(function (o) { return o.type === 'reasoning'; });",
+                  "var SIG = 'bifrost:rt1:signature:anthropic-claude-v1::';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: every reasoning item has a summary array and no string content', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "  reasoning.forEach(function (o) {",
+                  "    pm.expect(Array.isArray(o.summary), 'summary must be an array: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "    pm.expect(o.content === undefined || Array.isArray(o.content), 'content must be omitted or an array: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: every reasoning token is labelled', function () {",
+                  "  reasoning.forEach(function (o) {",
+                  "    if (o.encrypted_content === undefined || o.encrypted_content === null) { return; }",
+                  "    pm.expect(typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bifrost:rt1:') === 0, 'a reasoning item carries an unlabelled token: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "});",
+                  "var signed = reasoning.filter(function (o) { return typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf(SIG) === 0; });",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: a signed thinking item carries its signature only in encrypted_content and its text only in summary', function () {",
+                  "  pm.expect(signed.length, 'no signed thinking item: ' + JSON.stringify(reasoning).slice(0, 600)).to.be.above(0);",
+                  "  signed.forEach(function (o) {",
+                  "    pm.expect(o.content, 'the thinking text is a summary of the reasoning, so it is only in summary, not in content: ' + JSON.stringify(o).slice(0, 400)).to.equal(undefined);",
+                  "    pm.expect(o.encrypted_content.length, 'encrypted_content carries no signature after its label: ' + JSON.stringify(o).slice(0, 400)).to.be.above(SIG.length);",
+                  "    pm.expect(o.summary.length <= 1, 'one thinking block per item: ' + JSON.stringify(o).slice(0, 400)).to.equal(true);",
+                  "    o.summary.forEach(function (p) { pm.expect(p.type === 'summary_text' && typeof p.text === 'string' && p.text.length > 0, 'a summary part holds the thinking text: ' + JSON.stringify(o).slice(0, 400)).to.equal(true); });",
+                  "  });",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns thinking with its signature only in encrypted_content and its text only in summary - reasoning token labels: summary \"auto\" returns the thinking text in summary', function () {",
+                  "  pm.expect(signed.filter(function (o) { return o.summary.length === 1; }).length, 'reasoning.summary \"auto\" asks Claude for summarized thinking, so a signed item carries its text: ' + JSON.stringify(signed).slice(0, 600)).to.be.above(0);",
+                  "});",
+                  "// The AI SDK with store:false sends a reasoning item back as id, summary and encrypted_content only.",
+                  "var kept = output.map(function (o) { return o.type === 'reasoning' ? { type: 'reasoning', id: o.id, summary: o.summary, encrypted_content: o.encrypted_content } : o; });",
+                  "pm.collectionVariables.set('tokenLabelsBedrockSummaryOnly', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(kept).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "// The same turn as an older Bifrost (v2.9.2) returned it: the thinking text and signature in content.",
+                  "var olderRelease = output.map(function (o) { var m = o.type === 'reasoning' && /^bifrost:rt1:(signature|redacted):anthropic-claude-v1:[^:]*:(.+)$/.exec(o.encrypted_content || ''); if (!m) { return o; } return m[1] === 'redacted' ? { type: 'reasoning', id: o.id, summary: [], encrypted_content: m[2] } : { type: 'reasoning', id: o.id, summary: [], content: [{ type: 'reasoning_text', text: (o.summary || []).map(function (s) { return s.text || ''; }).join(''), signature: m[2] }] }; });",
+                  "pm.collectionVariables.set('tokenLabelsBedrockOlderRelease', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(olderRelease).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": \"How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.\",\n  \"reasoning\": {\n    \"effort\": \"high\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 4096\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (AI SDK) as a signed reasoningText block - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR14', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (AI SDK) as a signed reasoningText block - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var SIG = 'bifrost:rt1:signature:anthropic-claude-v1::';",
+                  "// The Claude signatures the client replayed, read from its labelled encrypted_content.",
+                  "var sigs = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsBedrockSummaryOnly')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf(SIG) === 0) { sigs.push(ec.slice(SIG.length)); } }); } catch (e) { sigs = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (AI SDK) as a signed reasoningText block - reasoning token labels: the upstream got each signature on a reasoningText block', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(sigs.length, 'the captured turn carried no labelled signature').to.be.above(0);",
+                  "  sigs.forEach(function (sig) {",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && t.signature === sig; }).length, 'a replayed signature did not reach Converse on exactly one reasoningText block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === sig; }).length, 'a signature went upstream as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR14');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (AI SDK) as a signed reasoningText block - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn replayed as summary and encrypted_content only (AI SDK) as a signed reasoningText block - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR14}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsBedrockSummaryOnly}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-5.4-mini /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR15', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('openai/gpt-5.4-mini /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// Every Claude token the replayed turn carried, signatures and redacted data alike.",
+                  "var tokens = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsBedrockStream')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf('bifrost:rt1:') === 0 && ec.indexOf(':anthropic-claude-v1:') > 0) { tokens.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { tokens = []; }",
+                  "pm.test('openai/gpt-5.4-mini /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: no Claude reasoning token reached OpenAI', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  pm.expect(wire.indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  pm.expect(tokens.length, 'the captured Claude turn carried no labelled token').to.be.above(0);",
+                  "  tokens.forEach(function (t) { pm.expect(wire.indexOf(t), 'a Claude token reached OpenAI: ' + wire.slice(0, 600)).to.equal(-1); });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR15');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('openai/gpt-5.4-mini /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('openai/gpt-5.4-mini /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR15}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"input\": {{tokenLabelsBedrockStream}},\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-3.8-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR15g', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('gemini/gemini-3.8-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// Every Claude token the replayed turn carried, signatures and redacted data alike.",
+                  "var tokens = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicResponses')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf('bifrost:rt1:') === 0 && ec.indexOf(':anthropic-claude-v1:') > 0) { tokens.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { tokens = []; }",
+                  "pm.test('gemini/gemini-3.8-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: no Claude reasoning token reached Gemini', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  pm.expect(wire.indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  pm.expect(tokens.length, 'the captured Claude turn carried no labelled token').to.be.above(0);",
+                  "  tokens.forEach(function (t) { pm.expect(wire.indexOf(t), 'a Claude token reached Gemini: ' + wire.slice(0, 600)).to.equal(-1); });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR15g');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('gemini/gemini-3.8-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('gemini/gemini-3.8-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR15g}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.8-flash\",\n  \"input\": {{tokenLabelsAnthropicResponses}},\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR15v', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('vertex/gemini-3.7-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// Every Claude token the replayed turn carried, signatures and redacted data alike.",
+                  "var tokens = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicCodex')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf('bifrost:rt1:') === 0 && ec.indexOf(':anthropic-claude-v1:') > 0) { tokens.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { tokens = []; }",
+                  "pm.test('vertex/gemini-3.7-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: no Claude reasoning token reached Vertex Gemini', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  pm.expect(wire.indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  pm.expect(tokens.length, 'the captured Claude turn carried no labelled token').to.be.above(0);",
+                  "  tokens.forEach(function (t) { pm.expect(wire.indexOf(t), 'a Claude token reached Vertex Gemini: ' + wire.slice(0, 600)).to.equal(-1); });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR15v');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('vertex/gemini-3.7-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('vertex/gemini-3.7-flash /v1/responses continues a Claude turn without sending Claude reasoning upstream (model switch) - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR15v}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-3.7-flash\",\n  \"input\": {{tokenLabelsAnthropicCodex}},\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (text in content and summary) - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR16', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic/claude-haiku-4-5 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (text in content and summary) - reasoning token labels: the turn still answers', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'the refused reasoning reached the client: ' + body.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(body, 'Claude refused the replayed signature and the retry did not heal it').to.not.include('Invalid `signature`');",
+                  "  pm.expect(pm.response.json().output, 'no output returned: ' + body.slice(0, 600)).to.be.an('array').that.is.not.empty;",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR16');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-haiku-4-5 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (text in content and summary) - reasoning token labels: served by at most one strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        // One retry when Claude refuses the signature and Bifrost deletes the item; none when the model drops an unusable block itself.",
+                  "        pm.expect(row.number_of_retries, JSON.stringify(row).slice(0, 400)).to.be.at.most(1);",
+                  "      });",
+                  "      if (row.number_of_retries === 1) {",
+                  "        pm.test('anthropic/claude-haiku-4-5 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (text in content and summary) - reasoning token labels: the retry sends no part of the refused item upstream', function () {",
+                  "          var rr = null;",
+                  "          try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "          if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "          pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "          var wire = JSON.stringify(rr);",
+                  "          pm.expect(wire.indexOf('bifrostharnessrefusedsignature'), 'the refused signature reached the retry: ' + wire.slice(0, 600)).to.equal(-1);",
+                  "          pm.expect(wire.indexOf('I double 391'), 'the refused thinking text reached the retry as thinking or text: ' + wire.slice(0, 600)).to.equal(-1);",
+                  "          pm.expect(wire.indexOf('\"type\":\"thinking\"') === -1 && wire.indexOf('\"reasoningContent\"') === -1, 'a thinking block reached the retry: ' + wire.slice(0, 600)).to.equal(true);",
+                  "        });",
+                  "      }",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-haiku-4-5 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (text in content and summary) - reasoning token labels: log row appeared', function () { pm.expect.fail((err ? String(err) : ' lookup answered ' + res.code + ': ') + (res ? res.text() : '')); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR16}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 391 doubled?\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_bfharness_rtl16\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"I double 391: 391 + 391 = 782.\"\n        }\n      ],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"I double 391: 391 + 391 = 782.\"\n        }\n      ],\n      \"encrypted_content\": \"bifrost:rt1:signature:anthropic-claude-v1::EqQBCkYIBxgCKkBbifrostharnessrefusedsignature00000000000000000000000000000000AAAA\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_bfharness_rtl\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"782\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the number 1564.\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (Codex item shape) - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR17', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (Codex item shape) - reasoning token labels: the turn still answers', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'the refused reasoning reached the client: ' + body.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(body, 'Claude refused the replayed signature and the retry did not heal it').to.not.include('Invalid `signature`');",
+                  "  pm.expect(pm.response.json().output, 'no output returned: ' + body.slice(0, 600)).to.be.an('array').that.is.not.empty;",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR17');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (Codex item shape) - reasoning token labels: served by at most one strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        // One retry when Claude refuses the signature and Bifrost deletes the item; none when the model drops an unusable block itself.",
+                  "        pm.expect(row.number_of_retries, JSON.stringify(row).slice(0, 400)).to.be.at.most(1);",
+                  "      });",
+                  "      if (row.number_of_retries === 1) {",
+                  "        pm.test('bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (Codex item shape) - reasoning token labels: the retry sends no part of the refused item upstream', function () {",
+                  "          var rr = null;",
+                  "          try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "          if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "          pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "          var wire = JSON.stringify(rr);",
+                  "          pm.expect(wire.indexOf('bifrostharnessrefusedsignature'), 'the refused signature reached the retry: ' + wire.slice(0, 600)).to.equal(-1);",
+                  "          pm.expect(wire.indexOf('I double 391'), 'the refused thinking text reached the retry as thinking or text: ' + wire.slice(0, 600)).to.equal(-1);",
+                  "          pm.expect(wire.indexOf('\"type\":\"thinking\"') === -1 && wire.indexOf('\"reasoningContent\"') === -1, 'a thinking block reached the retry: ' + wire.slice(0, 600)).to.equal(true);",
+                  "        });",
+                  "      }",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses deletes a refused Claude item whose signature is only in its label and still answers (Codex item shape) - reasoning token labels: log row appeared', function () { pm.expect.fail((err ? String(err) : ' lookup answered ' + res.code + ': ') + (res ? res.text() : '')); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR17}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 391 doubled?\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_bfharness_rtl17\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"I double 391: 391 + 391 = 782.\"\n        }\n      ],\n      \"content\": null,\n      \"encrypted_content\": \"bifrost:rt1:signature:anthropic-claude-v1::EqQBCkYIBxgCKkBbifrostharnessrefusedsignature00000000000000000000000000000000AAAA\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_bfharness_rtl\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"782\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with just the number 1564.\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed thinking block - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdOlderAnthropic', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed thinking block - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The thinking the client replayed in the shape an older Bifrost (v2.9.2) returned: its text and signature in content.",
+                  "var signed = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicOlderRelease')).forEach(function (i) { ((i && i.type === 'reasoning' && i.content) || []).forEach(function (c) { if (c.signature) { signed.push({ signature: c.signature, text: c.text || '' }); } }); }); } catch (e) { signed = []; }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed thinking block - reasoning token labels: the upstream got each signature on a thinking block with its text', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant' && Array.isArray(m.content)) { blocks = blocks.concat(m.content); } });",
+                  "  pm.expect(signed.length, 'the captured turn carried no signed thinking').to.be.above(0);",
+                  "  signed.forEach(function (s) {",
+                  "    var hits = blocks.filter(function (b) { return b.type === 'thinking' && b.signature === s.signature; });",
+                  "    pm.expect(hits.length, 'a replayed signature did not reach Anthropic on exactly one thinking block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "    pm.expect(hits[0].thinking, 'the thinking block lost the text its signature signs').to.equal(s.text);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdOlderAnthropic');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed thinking block - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed thinking block - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdOlderAnthropic}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsAnthropicOlderRelease}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses continues redacted thinking an older Bifrost returned unlabelled in encrypted_content as redacted_thinking - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdOlderAnthropicRedacted', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues redacted thinking an older Bifrost returned unlabelled in encrypted_content as redacted_thinking - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The thinking the client replayed in the shape an older Bifrost (v2.9.2) returned: its text and signature in content.",
+                  "var signed = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicRedactedOlderRelease')).forEach(function (i) { ((i && i.type === 'reasoning' && i.content) || []).forEach(function (c) { if (c.signature) { signed.push({ signature: c.signature, text: c.text || '' }); } }); }); } catch (e) { signed = []; }",
+                  "// Redacted thinking came back as an item with only encrypted_content, unlabelled.",
+                  "var redacted = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicRedactedOlderRelease')).forEach(function (i) { if (i && i.type === 'reasoning' && !i.content && typeof i.encrypted_content === 'string' && i.encrypted_content) { redacted.push(i.encrypted_content); } }); } catch (e) { redacted = []; }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues redacted thinking an older Bifrost returned unlabelled in encrypted_content as redacted_thinking - reasoning token labels: the upstream got each redacted payload as redacted_thinking data', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant' && Array.isArray(m.content)) { blocks = blocks.concat(m.content); } });",
+                  "  pm.expect(redacted.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  redacted.forEach(function (d) {",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === d; }).length, 'a replayed redacted payload did not reach Anthropic as exactly one redacted_thinking block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "  });",
+                  "  signed.forEach(function (s) {",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'thinking' && b.signature === s.signature; }).length, 'a replayed signature did not reach Anthropic on exactly one thinking block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdOlderAnthropicRedacted');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues redacted thinking an older Bifrost returned unlabelled in encrypted_content as redacted_thinking - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues redacted thinking an older Bifrost returned unlabelled in encrypted_content as redacted_thinking - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdOlderAnthropicRedacted}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsAnthropicRedactedOlderRelease}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed reasoningText block - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdOlderBedrock', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed reasoningText block - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The thinking the client replayed in the shape an older Bifrost (v2.9.2) returned: its text and signature in content.",
+                  "var signed = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsBedrockOlderRelease')).forEach(function (i) { ((i && i.type === 'reasoning' && i.content) || []).forEach(function (c) { if (c.signature) { signed.push({ signature: c.signature, text: c.text || '' }); } }); }); } catch (e) { signed = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed reasoningText block - reasoning token labels: the upstream got each signature on a reasoningText block with its text', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant' && Array.isArray(m.content)) { blocks = blocks.concat(m.content); } });",
+                  "  pm.expect(signed.length, 'the captured turn carried no signed thinking').to.be.above(0);",
+                  "  signed.forEach(function (s) {",
+                  "    var hits = blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && t.signature === s.signature; });",
+                  "    pm.expect(hits.length, 'a replayed signature did not reach Converse on exactly one reasoningText block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "    pm.expect(hits[0].reasoningContent.reasoningText.text, 'the reasoningText block lost the text its signature signs').to.equal(s.text);",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === s.signature; }).length, 'a signature went upstream as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdOlderBedrock');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed reasoningText block - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a turn an older Bifrost returned with its signature in content as a signed reasoningText block - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdOlderBedrock}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsBedrockOlderRelease}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn an older Bifrost returned with a bare signature in encrypted_content as a signed reasoningText block - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdOlderBedrockStream', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn an older Bifrost returned with a bare signature in encrypted_content as a signed reasoningText block - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The thinking the client replayed as an older Bifrost (v2.9.2) streamed it: summary text plus the bare signature in encrypted_content.",
+                  "var signed = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsBedrockStreamOlderRelease')).forEach(function (i) { if (i && i.type === 'reasoning' && typeof i.encrypted_content === 'string' && i.encrypted_content && (i.summary || []).length) { signed.push({ signature: i.encrypted_content, text: i.summary.map(function (s) { return s.text || ''; }).join('') }); } }); } catch (e) { signed = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn an older Bifrost returned with a bare signature in encrypted_content as a signed reasoningText block - reasoning token labels: the upstream got each signature on a reasoningText block with its text', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant' && Array.isArray(m.content)) { blocks = blocks.concat(m.content); } });",
+                  "  pm.expect(signed.length, 'the captured turn carried no signed thinking').to.be.above(0);",
+                  "  signed.forEach(function (s) {",
+                  "    var hits = blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && t.signature === s.signature; });",
+                  "    pm.expect(hits.length, 'a replayed signature did not reach Converse on exactly one reasoningText block: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(1);",
+                  "    pm.expect(hits[0].reasoningContent.reasoningText.text, 'the reasoningText block lost the text its signature signs').to.equal(s.text);",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === s.signature; }).length, 'a signature went upstream as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdOlderBedrockStream');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn an older Bifrost returned with a bare signature in encrypted_content as a signed reasoningText block - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn an older Bifrost returned with a bare signature in encrypted_content as a signed reasoningText block - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdOlderBedrockStream}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsBedrockStreamOlderRelease}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }
