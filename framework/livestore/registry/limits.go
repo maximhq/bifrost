@@ -403,11 +403,13 @@ type Limit struct {
 // LimitWindow is one window of a limit record: the governance_limit_windows row's columns, embedded,
 // and ParsedResetPeriod, ResetPeriod's window length as tables.ResetLength reads it, which the loader
 // fills so the governance store reads the length rather than parse the period. A length of 0 or below
-// is a window that never resets. The row's Limit field is never filled: the window's limit is the
-// record holding it.
+// is a window that never resets. Override is the raised cap the limit's owner has on the window, nil
+// for none; a consumer's override belongs to the consumer and is not read here. The Limit field of
+// the row and the Window field of the override are never filled: the record holding them says both.
 type LimitWindow struct {
 	tables.TableLimitWindow
 	ParsedResetPeriod time.Duration
+	Override          *tables.TableLimitOverride
 }
 
 // LimitID is a limit record's primary key.
@@ -445,7 +447,7 @@ func LimitsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Limit, error
 }
 
 // readLimits reads the limit rows where selects, then the windows of all of them in one query, in
-// limit and ID order, each with its reset period's length. A window whose stored quarter definition
+// limit and ID order, each with its reset period's length, then the owners' overrides of those windows. A window whose stored quarter definition
 // does not decode fails the read naming its limit, with configstore.ErrConfigUnreadable, rather than
 // with the bare error the read gives.
 func readLimits(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Limit, error) {
@@ -469,9 +471,26 @@ func readLimits(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB)
 	if err := q.Where(queryscope.InStrings(q, "limit_id", ids)).Order("limit_id").Order("id").Find(&windows).Error; err != nil {
 		return nil, undecodableLimit(ctx, db, ids, err)
 	}
+	if len(windows) == 0 {
+		return out, nil
+	}
+	windowIDs := make([]string, len(windows))
+	for i := range windows {
+		windowIDs[i] = windows[i].ID
+	}
+	var overrides []tables.TableLimitOverride
+	q = db.WithContext(ctx)
+	if err := q.Where(queryscope.InStrings(q, "window_id", windowIDs)).
+		Where("consumer_type = '' AND consumer_id = ''").Find(&overrides).Error; err != nil {
+		return nil, err
+	}
+	overrideOf := make(map[string]*tables.TableLimitOverride, len(overrides))
+	for i := range overrides {
+		overrideOf[overrides[i].WindowID] = &overrides[i]
+	}
 	for _, w := range windows {
 		if l := byID[w.LimitID]; l != nil {
-			l.Windows = append(l.Windows, LimitWindow{TableLimitWindow: w, ParsedResetPeriod: tables.ResetLength(w.ResetPeriod)})
+			l.Windows = append(l.Windows, LimitWindow{TableLimitWindow: w, ParsedResetPeriod: tables.ResetLength(w.ResetPeriod), Override: overrideOf[w.ID]})
 		}
 	}
 	return out, nil

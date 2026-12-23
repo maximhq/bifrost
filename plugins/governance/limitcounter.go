@@ -166,6 +166,46 @@ func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, 
 	return cur
 }
 
+// costCap is w's cost cap for key's consumer in the period that began at start: the window's cap, plus the
+// consumer's override while it is active. ok is false for a window that caps no cost.
+func costCap(limit *registry.Limit, w *registry.LimitWindow, key CounterKey, start int64) (limitTo float64, ok bool) {
+	if w.MaxCost == nil {
+		return 0, false
+	}
+	if w.Override == nil || !schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
+		return *w.MaxCost, true
+	}
+	return *w.MaxCost + overrideAmount(limit, w, w.Override, timeOfNanos(start, time.UTC)), true
+}
+
+// overrideAmount is what o adds to w's cost cap in the period that began at start, 0 when it is not
+// active. An override for a number of periods is counted from the period it was granted in, so every node
+// finds the same one without storing a remaining count. The slack absorbs the rounding of instants that
+// have crossed the cluster, which would otherwise count a period too few.
+func overrideAmount(limit *registry.Limit, w *registry.LimitWindow, o *configstoreTables.TableLimitOverride, start time.Time) float64 {
+	const slack = time.Millisecond
+	switch o.Mode {
+	case configstoreTables.BudgetOverrideModeForever:
+		return max(o.Amount, 0)
+	case configstoreTables.BudgetOverrideModeCycles:
+		if o.AnchorReset == nil {
+			return 0
+		}
+		anchor, now, spent := o.AnchorReset.Add(slack), start.Add(slack), 0
+		switch {
+		case !start.After(anchor):
+		case limit.CalendarAligned && configstoreTables.IsCalendarAlignableDuration(w.ResetPeriod):
+			spent = configstoreTables.CountCalendarPeriods(w.ResetPeriod, anchor, now, w.ResetConfig.QuarterStart())
+		case w.ParsedResetPeriod > 0:
+			spent = int(now.Sub(*o.AnchorReset) / w.ParsedResetPeriod)
+		}
+		if spent < o.CyclesTotal {
+			return max(o.Amount, 0)
+		}
+	}
+	return 0
+}
+
 // CheckLimits reports whether any window of the given limits has reached one of its caps. Each limit is
 // read once, in the order given, on its consumer's counter with what remote returns for it added, and
 // refused in its owner's name. The first limit over a token or request cap is reported at once, naming
@@ -201,8 +241,8 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 			if remote != nil {
 				used.TotalUsage.add(remote(key))
 			}
-			if costSpent == nil && w.MaxCost != nil && used.TotalUsage.Cost >= *w.MaxCost {
-				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, *w.MaxCost)
+			if limitTo, ok := costCap(limit, w, key, used.Start); ok && used.TotalUsage.Cost >= limitTo && costSpent == nil {
+				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, limitTo)
 			}
 			if w.MaxTokens != nil && used.TotalUsage.Tokens >= *w.MaxTokens {
 				tokens = true
@@ -290,12 +330,13 @@ func (gs *LocalGovernanceStore) AddLimitStatus(status *BudgetAndRateLimitStatus,
 				continue
 			}
 			st, _ := gs.limitCounters.Get(key)
-			used := counterAt(limit, w, began, st, now).TotalUsage
+			cur := counterAt(limit, w, began, st, now)
+			used := cur.TotalUsage
 			if remote != nil {
 				used.add(remote(key))
 			}
-			if w.MaxCost != nil && *w.MaxCost > 0 {
-				status.BudgetPercentUsed = max(status.BudgetPercentUsed, used.Cost / *w.MaxCost * 100)
+			if limitTo, ok := costCap(limit, w, key, cur.Start); ok && limitTo > 0 {
+				status.BudgetPercentUsed = max(status.BudgetPercentUsed, used.Cost/limitTo*100)
 			}
 			if w.MaxTokens != nil && *w.MaxTokens > 0 {
 				status.RateLimitTokenPercentUsed = max(status.RateLimitTokenPercentUsed, float64(used.Tokens)/float64(*w.MaxTokens)*100)

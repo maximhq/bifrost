@@ -440,6 +440,9 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		ID: "window-1", LimitID: "limit-1", ResetPeriod: "1Q", MaxCost: ptr(10.0), MaxTokens: ptr(int64(1000)), MaxRequests: ptr(int64(5)),
 		ResetConfig: &tables.BudgetResetConfig{QuarterStartMonth: 4}, UsageResetAt: &now, CalendarAlignedAt: &now, AlignedFromPeriod: ptr("1M"),
 	})
+	insert(t, db, &tables.TableLimitOverride{
+		WindowID: "window-1", Amount: 5, Mode: tables.BudgetOverrideModeCycles, CyclesRemaining: 1, CyclesTotal: 2, AnchorReset: &now,
+	})
 	limits, err := LimitsByID(ctx, db, []string{"limit-1"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "limit", limits, map[string]string{

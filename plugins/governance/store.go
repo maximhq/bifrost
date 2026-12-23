@@ -64,6 +64,8 @@ type LocalGovernanceStore struct {
 	// consumerStart is what SetConsumerStart set, nil until then.
 	limitCounters *livestore.Table[CounterKey, *CounterState]
 	consumerStart atomic.Pointer[ConsumerStart]
+	// removedWindows queues the IDs of removed windows whose counters CleanUpLimitCounters has yet to drop.
+	removedWindows *livestore.Table[string, struct{}]
 	// budgetIncarnations numbers the budget states this store seeds; see LimitState.ResetGen.
 	budgetIncarnations atomic.Uint64
 
@@ -298,6 +300,8 @@ type GovernanceStore interface {
 	GetRateLimitDumper(ctx context.Context, tokenBaselines map[string]int64, requestBaselines map[string]int64) func(context.Context) error
 	GetBudgetDumper(ctx context.Context, baselines map[string]float64) func(context.Context) error
 	GetLimitCounterDumper(ctx context.Context, remote RemoteUsage) func(context.Context) error
+	// CleanUpLimitCounters drops the counters of removed windows, and their rows when saved is set.
+	CleanUpLimitCounters(ctx context.Context, saved bool) error
 	// Budget and rate limit status queries for routing with baseline support
 	// GetBudgetAndRateLimitStatus reports how close the request is to what it answers to for a
 	// provider and model pair, read from the access on its grant. Routing asks this before an attempt's
@@ -320,6 +324,7 @@ const (
 	budgetUsageTable      = "governance_budget_usage"
 	rateLimitUsageTable   = "governance_rate_limit_usage"
 	limitCountersTable    = "governance_limit_counters"
+	removedWindowsTable   = "governance_removed_limit_windows"
 	permitViewsTable      = "governance_permit_views"
 )
 
@@ -372,6 +377,9 @@ func (gs *LocalGovernanceStore) createTables(ctx context.Context) error {
 	if gs.limitCounters, err = gs.live.NewTable[CounterKey, *CounterState](ctx, limitCountersTable); err != nil {
 		return err
 	}
+	if gs.removedWindows, err = gs.live.NewTable[string, struct{}](ctx, removedWindowsTable); err != nil {
+		return err
+	}
 	if gs.permitViews, err = gs.live.NewTable[livestore.Hash, *permitView](ctx, permitViewsTable, livestore.WithGeneration(gs.permitGen.Load)); err != nil {
 		return err
 	}
@@ -394,6 +402,9 @@ func (gs *LocalGovernanceStore) dropTables() {
 	}
 	if gs.limitCounters != nil {
 		_ = gs.live.DropTable(context.Background(), gs.limitCounters.Name())
+	}
+	if gs.removedWindows != nil {
+		_ = gs.live.DropTable(context.Background(), gs.removedWindows.Name())
 	}
 	if gs.permitViews != nil {
 		_ = gs.live.DropTable(context.Background(), gs.permitViews.Name())
@@ -455,6 +466,11 @@ func (gs *LocalGovernanceStore) follow() {
 				}
 			}
 			gs.limitsRemoved(ctx, nil, removed)
+		}),
+		gs.live.Collections.Limits.Subscribe(func(_ context.Context, changes []livestore.Change[registry.Limit]) {
+			for _, c := range changes {
+				gs.queueRemovedWindows(c.Old, c.New)
+			}
 		}),
 		// A permit view reads the providers, MCP clients and virtual MCPs as well as its grant set.
 		gs.live.Collections.Providers.Subscribe(func(context.Context, []livestore.Change[registry.Provider]) {
@@ -3670,7 +3686,7 @@ const counterPageSize = 5000
 const limitCounterKeyColumns = "window_id, consumer_type, consumer_id"
 
 // loadLimitCounters reads the saved counters of the windows the live store holds, page by page in key
-// order. It fails rather than start a counter it could not read at zero, since the next save would then
+// order, and queues the others' for CleanUpLimitCounters. It fails rather than start a counter it could not read at zero, since the next save would then
 // write that zero over the usage already spent.
 func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
 	if gs.configStore == nil {
@@ -3687,6 +3703,7 @@ func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
 		for i := range page {
 			row := &page[i]
 			if _, _, ok := gs.limitOfWindow(row.WindowID); !ok {
+				gs.removedWindows.Put(row.WindowID, struct{}{})
 				continue
 			}
 			st := CounterState{TotalUsage: CounterUsage{Cost: row.Cost, Tokens: row.Tokens, Requests: row.Requests}}
@@ -3740,7 +3757,7 @@ func (gs *LocalGovernanceStore) GetLimitCounterDumper(_ context.Context, remote 
 	return func(ctx context.Context) error { return gs.writeLimitCounters(ctx, rows) }
 }
 
-// compareCounterKeys is the order in which a save takes the rows of saved counters.
+// compareCounterKeys is the order in which the save and the clean-up take the rows of saved counters.
 func compareCounterKeys(a, b CounterKey) int {
 	return cmp.Or(strings.Compare(a.WindowID, b.WindowID), strings.Compare(a.ConsumerType, b.ConsumerType), strings.Compare(a.ConsumerID, b.ConsumerID))
 }
@@ -3848,6 +3865,91 @@ func sameSavedInstant(row, counter *time.Time) bool {
 		return row == counter
 	}
 	return row.Sub(*counter).Abs() < time.Microsecond
+}
+
+// cleanUpBatchSize and cleanUpBatches bound how many rows one clean-up deletes: what is left waits for the
+// next, so a window many consumers counted on never delays the resets that share its worker.
+const (
+	cleanUpBatchSize = 1000
+	cleanUpBatches   = 20
+)
+
+// queueRemovedWindows queues for CleanUpLimitCounters the windows a change of a limit's record removed.
+func (gs *LocalGovernanceStore) queueRemovedWindows(before, after *registry.Limit) {
+	if before == nil {
+		return
+	}
+	for i := range before.Windows {
+		id := before.Windows[i].ID
+		if after == nil || !slices.Contains(registry.LimitWindowIDs(after), id) {
+			gs.removedWindows.Put(id, struct{}{})
+		}
+	}
+}
+
+// CleanUpLimitCounters drops the counters of removed windows from memory and, when saved is set, deletes
+// their rows in batches. Removing a window cannot delete them itself, since every consumer of its limit has
+// one. A window the database still holds keeps its rows: this node may not have read its record yet.
+func (gs *LocalGovernanceStore) CleanUpLimitCounters(ctx context.Context, saved bool) error {
+	if gs.removedWindows.Len() == 0 {
+		return nil
+	}
+	gs.limitCounters.Range(func(key CounterKey, _ *CounterState) bool {
+		if _, removed := gs.removedWindows.Get(key.WindowID); removed {
+			if _, _, held := gs.limitOfWindow(key.WindowID); !held {
+				gs.limitCounters.Delete(key)
+			}
+		}
+		return true
+	})
+	var err error
+	batches := cleanUpBatches
+	gs.removedWindows.Range(func(id string, _ struct{}) bool {
+		done := !saved || gs.configStore == nil
+		for !done && batches > 0 && err == nil {
+			batches--
+			done, err = gs.deleteCounterBatch(ctx, id)
+		}
+		if done {
+			gs.removedWindows.Delete(id)
+		}
+		return batches > 0 && err == nil
+	})
+	return err
+}
+
+// deleteCounterBatch deletes up to cleanUpBatchSize saved counters of a window no limit has, and reports
+// whether none is left to delete. It locks them first in the order a save takes its rows, which a DELETE does
+// not promise, so the two wait for each other instead of deadlocking.
+func (gs *LocalGovernanceStore) deleteCounterBatch(ctx context.Context, windowID string) (done bool, err error) {
+	db := gs.configStore.DB().WithContext(ctx)
+	var page []configstoreTables.TableLimitCounter
+	if err := db.Select(limitCounterKeyColumns).Where("window_id = ?", windowID).
+		Order(limitCounterKeyColumns).Limit(cleanUpBatchSize).Find(&page).Error; err != nil {
+		return false, fmt.Errorf("failed to read the counters of removed window %s: %w", windowID, err)
+	}
+	if len(page) == 0 {
+		return true, nil
+	}
+	last, full := page[len(page)-1], len(page) == cleanUpBatchSize
+	var deleted int64
+	err = db.Transaction(func(tx *gorm.DB) error {
+		removed := tx.Where("window_id = ? AND (consumer_type, consumer_id) <= (?, ?)", windowID, last.ConsumerType, last.ConsumerID).
+			Where("NOT EXISTS (?)", tx.Model(&configstoreTables.TableLimitWindow{}).Select("1").Where("id = ?", windowID)).Session(&gorm.Session{})
+		if tx.Dialector.Name() == "postgres" {
+			if err := removed.Select("consumer_id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+				Order(`consumer_type COLLATE "C", consumer_id COLLATE "C"`).Find(&page).Error; err != nil {
+				return err
+			}
+		}
+		result := removed.Delete(&configstoreTables.TableLimitCounter{})
+		deleted = result.RowsAffected
+		return result.Error
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to delete the counters of removed window %s: %w", windowID, err)
+	}
+	return deleted == 0 || !full, nil
 }
 
 // DATABASE METHODS
