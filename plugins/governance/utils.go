@@ -236,12 +236,6 @@ func callerCredentialServes(ctx *schemas.BifrostContext, store InMemoryStore, pr
 		config, ok := configuredProvider(store, provider)
 		return !ok || config.CustomProviderConfig == nil || !config.CustomProviderConfig.IsKeyLess
 	}
-	return skippedKeySelectionServes(ctx, store, provider, requestType)
-}
-
-// skippedKeySelectionServes is callerCredentialServes for the token alone, which is all a fallback
-// still carries.
-func skippedKeySelectionServes(ctx *schemas.BifrostContext, store InMemoryStore, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
 	return bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) &&
 		bifrost.IsKeySkippingAllowed(configuredBaseProvider(store, provider), requestType)
 }

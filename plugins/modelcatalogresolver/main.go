@@ -165,8 +165,8 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 // A key-selection-bypass request (BifrostContextKeySkipKeySelection, or a caller's own
 // BifrostContextKeyDirectKey) that the catalog leaves unresolved is pinned to the integration's
 // canonical provider, with no candidates. A zero-key OAuth-passthrough provider (`anthropic` with
-// `"keys": []` for Claude Code Max mode) contributes
-// nothing to the catalog, so without this its bare-model requests fail provider validation.
+// `"keys": []` for Claude Code Max mode) contributes nothing to the catalog, so without this its
+// bare-model requests fail provider validation.
 // Whenever the catalog does resolve, its pick, candidates and fallbacks stand unchanged:
 // IsKeySkippingAllowed gates the flag per attempt, so a non-Anthropic fallback uses its own
 // stored keys. The pin also respects the routing allowlist; governance would refuse a provider

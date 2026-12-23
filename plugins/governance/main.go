@@ -1111,7 +1111,7 @@ func (p *GovernancePlugin) ResolveFallbackAccess(ctx *schemas.BifrostContext, pr
 		return access, err
 	}
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
-		return literalAccessFor(access, p.modelCatalog, p.inMemoryStore, skippedKeySelectionServes(ctx, p.inMemoryStore, provider, requestType)), nil
+		return literalAccessFor(access, p.modelCatalog, p.inMemoryStore, bifrost.IsKeySkippingAllowed(configuredBaseProvider(p.inMemoryStore, provider), requestType)), nil
 	}
 	full, ok := access.(*grant.Access)
 	if !ok {
