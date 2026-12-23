@@ -80,7 +80,7 @@ func (provider *ElevenlabsProvider) soundGeneration(ctx *schemas.BifrostContext,
 	// Reuses the speech URL builder for base URL + output_format query handling;
 	// only the path differs. enable_logging / optimize_streaming_latency are not
 	// set for sound requests, so no TTS-only query params leak in.
-	requestURL := provider.buildBaseSpeechRequestURL(ctx, "/v1/sound-generation", schemas.SpeechRequest, request)
+	requestURL, _ := provider.buildBaseSpeechRequestURL(ctx, "/v1/sound-generation", nil, schemas.SpeechRequest, request) // no voice in the path, never refused
 	req.SetRequestURI(requestURL)
 
 	req.Header.SetMethod(http.MethodPost)
@@ -143,8 +143,10 @@ func (provider *ElevenlabsProvider) soundGeneration(ctx *schemas.BifrostContext,
 	// (OutputCostPerSecond) can bill accurately; auto-duration requests carry no
 	// known length and fall back to whatever token/char pricing is configured.
 	if soundReq != nil && soundReq.DurationSeconds != nil {
+		exact := *soundReq.DurationSeconds
 		bifrostResponse.Usage = &schemas.SpeechUsage{
-			AudioSeconds: int(math.Round(*soundReq.DurationSeconds)),
+			AudioSeconds:      int(math.Round(exact)),
+			AudioSecondsExact: &exact,
 		}
 	}
 

@@ -44,14 +44,17 @@ type BytePlusMultimodalEmbeddingResponse struct {
 	Data  struct {
 		Embedding []float64 `json:"embedding"`
 	} `json:"data"`
-	Usage struct {
-		PromptTokens        int `json:"prompt_tokens"`
-		TotalTokens         int `json:"total_tokens"`
-		PromptTokensDetails struct {
-			TextTokens  int `json:"text_tokens"`
-			ImageTokens int `json:"image_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage BytePlusMultimodalEmbeddingUsage `json:"usage"`
+}
+
+// BytePlusMultimodalEmbeddingUsage is the usage one /embeddings/multimodal call reports.
+type BytePlusMultimodalEmbeddingUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	TotalTokens         int `json:"total_tokens"`
+	PromptTokensDetails struct {
+		TextTokens  int `json:"text_tokens"`
+		ImageTokens int `json:"image_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
 // ToBytePlusMultimodalEmbeddingRequest converts one Bifrost embedding input item to an /embeddings/multimodal body.
@@ -183,23 +186,38 @@ func (provider *BytePlusProvider) Embedding(ctx *schemas.BifrostContext, key sch
 	}
 	wg.Wait()
 
+	// Usage is summed over every call that answered, one that returned no vector included, before
+	// any failure is reported: the upstream charged those calls, so a failed request still bills them.
+	usage := &schemas.BifrostLLMUsage{}
+	var latency time.Duration
+	for i := range results {
+		latency = max(latency, results[i].latency)
+		if results[i].err == nil {
+			addBytePlusEmbeddingUsage(usage, results[i].resp.Usage)
+		}
+	}
+	failed := func(bifrostErr *schemas.BifrostError) *schemas.BifrostError {
+		if usage.PromptTokens > 0 || usage.TotalTokens > 0 || usage.PromptTokensDetails != nil {
+			bifrostErr.ExtraFields.BilledUsage = usage
+		}
+		return providerUtils.SetErrorLatency(bifrostErr, latency)
+	}
+
 	bifrostResp := &schemas.BifrostEmbeddingResponse{
 		Object: "list",
 		Model:  request.Model,
 		Data:   make([]schemas.EmbeddingData, 0, len(results)),
-		Usage:  &schemas.BifrostLLMUsage{},
+		Usage:  usage,
 	}
-	var latency time.Duration
 	rawRequests := make([]interface{}, 0, len(results))
 	rawResponses := make([]interface{}, 0, len(results))
 	for i := range results {
 		result := &results[i]
-		latency = max(latency, result.latency)
 		if result.err != nil {
-			return nil, providerUtils.SetErrorLatency(result.err, latency)
+			return nil, failed(result.err)
 		}
 		if len(result.resp.Data.Embedding) == 0 {
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(fmt.Sprintf("byteplus returned no embedding for input %d", i), nil), latency)
+			return nil, failed(providerUtils.NewBifrostOperationError(fmt.Sprintf("byteplus returned no embedding for input %d", i), nil))
 		}
 		if result.resp.Model != "" {
 			bifrostResp.Model = result.resp.Model
@@ -209,16 +227,6 @@ func (provider *BytePlusProvider) Embedding(ctx *schemas.BifrostContext, key sch
 			Object:    "embedding",
 			Embedding: schemas.EmbeddingStruct{EmbeddingArray: result.resp.Data.Embedding},
 		})
-		usage := result.resp.Usage
-		bifrostResp.Usage.PromptTokens += usage.PromptTokens
-		bifrostResp.Usage.TotalTokens += usage.TotalTokens
-		if usage.PromptTokensDetails.TextTokens > 0 || usage.PromptTokensDetails.ImageTokens > 0 {
-			if bifrostResp.Usage.PromptTokensDetails == nil {
-				bifrostResp.Usage.PromptTokensDetails = &schemas.ChatPromptTokensDetails{}
-			}
-			bifrostResp.Usage.PromptTokensDetails.TextTokens += usage.PromptTokensDetails.TextTokens
-			bifrostResp.Usage.PromptTokensDetails.ImageTokens += usage.PromptTokensDetails.ImageTokens
-		}
 		rawRequests = append(rawRequests, result.rawRequest)
 		rawResponses = append(rawResponses, result.rawResponse)
 	}
@@ -231,6 +239,19 @@ func (provider *BytePlusProvider) Embedding(ctx *schemas.BifrostContext, key sch
 		bifrostResp.ExtraFields.RawResponse = singleOrList(rawResponses)
 	}
 	return bifrostResp, nil
+}
+
+// addBytePlusEmbeddingUsage adds one call's reported usage to the request's total.
+func addBytePlusEmbeddingUsage(total *schemas.BifrostLLMUsage, usage BytePlusMultimodalEmbeddingUsage) {
+	total.PromptTokens += usage.PromptTokens
+	total.TotalTokens += usage.TotalTokens
+	if usage.PromptTokensDetails.TextTokens > 0 || usage.PromptTokensDetails.ImageTokens > 0 {
+		if total.PromptTokensDetails == nil {
+			total.PromptTokensDetails = &schemas.ChatPromptTokensDetails{}
+		}
+		total.PromptTokensDetails.TextTokens += usage.PromptTokensDetails.TextTokens
+		total.PromptTokensDetails.ImageTokens += usage.PromptTokensDetails.ImageTokens
+	}
 }
 
 // singleOrList keeps the raw payload of a one-call request in its natural shape.

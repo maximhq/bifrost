@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1062,5 +1063,91 @@ func BenchmarkToBytePlusVideoGenerationRequest(b *testing.B) {
 		if _, err := byteplus.ToBytePlusVideoGenerationRequest(req); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// embeddingByText answers each embedding call with the reply registered for
+// its input text.
+func embeddingByText(replies map[string]func(w http.ResponseWriter, r *http.Request)) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		replies[gjson.GetBytes(body, "input.0.text").String()](w, r)
+	}
+}
+
+// embeddingReply is a successful multimodal embedding reply with the given
+// vector and prompt tokens.
+func embeddingReply(vector string, tokens int) func(w http.ResponseWriter, r *http.Request) {
+	return jsonResponse(http.StatusOK, fmt.Sprintf(`{"id":"e1","model":"skylark-embedding-vision-250615","object":"list","data":{"embedding":%s,"object":"embedding"},"usage":{"prompt_tokens":%d,"total_tokens":%d,"prompt_tokens_details":{"text_tokens":%d,"image_tokens":0}}}`, vector, tokens, tokens, tokens))
+}
+
+// TestBytePlusEmbeddingPartialFailureCarriesBilledUsage: when one item of a
+// multi-item embedding fails, the error still carries the usage every other
+// upstream call reported, a call that returned no vector included.
+func TestBytePlusEmbeddingPartialFailureCarriesBilledUsage(t *testing.T) {
+	provider, _, _ := newMockBytePlus(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /api/v3/embeddings/multimodal": embeddingByText(map[string]func(http.ResponseWriter, *http.Request){
+			"first":  embeddingReply(`[0.1,0.2]`, 4),
+			"second": jsonResponse(http.StatusInternalServerError, `{"error":{"code":"InternalServiceError","message":"boom"}}`),
+			"third":  embeddingReply(`[]`, 5),
+		}),
+	})
+	_, bifrostErr := provider.Embedding(testContext(t), testKey(), embeddingRequest(textItem("first"), textItem("second"), textItem("third")))
+	if bifrostErr == nil {
+		t.Fatal("a failed item must fail the request")
+	}
+	billed := bifrostErr.ExtraFields.BilledUsage
+	if billed == nil {
+		t.Fatal("the error carries no billed usage although two upstream calls reported 9 prompt tokens")
+	}
+	if billed.PromptTokens != 9 || billed.TotalTokens != 9 {
+		t.Errorf("billed usage = %d prompt / %d total tokens, want 9 / 9", billed.PromptTokens, billed.TotalTokens)
+	}
+}
+
+// TestBytePlusEmbeddingPartialFailureCarriesDetailOnlyUsage: a call that
+// reports only the token breakdown, without totals, is still billed on the
+// error of a request another item failed.
+func TestBytePlusEmbeddingPartialFailureCarriesDetailOnlyUsage(t *testing.T) {
+	provider, _, _ := newMockBytePlus(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /api/v3/embeddings/multimodal": embeddingByText(map[string]func(http.ResponseWriter, *http.Request){
+			"first":  jsonResponse(http.StatusOK, `{"id":"e1","model":"skylark-embedding-vision-250615","object":"list","data":{"embedding":[0.1],"object":"embedding"},"usage":{"prompt_tokens":0,"total_tokens":0,"prompt_tokens_details":{"text_tokens":0,"image_tokens":7}}}`),
+			"second": jsonResponse(http.StatusInternalServerError, `{"error":{"code":"InternalServiceError","message":"boom"}}`),
+		}),
+	})
+	_, bifrostErr := provider.Embedding(testContext(t), testKey(), embeddingRequest(textItem("first"), textItem("second")))
+	if bifrostErr == nil {
+		t.Fatal("a failed item must fail the request")
+	}
+	billed := bifrostErr.ExtraFields.BilledUsage
+	if billed == nil || billed.PromptTokensDetails == nil || billed.PromptTokensDetails.ImageTokens != 7 {
+		t.Fatalf("billed usage = %+v, want the 7 image tokens the first call reported", billed)
+	}
+}
+
+// TestBytePlusEmbeddingUsageWithoutPartialFailure: a request whose every item
+// fails carries no billed usage, and one whose every item succeeds sums usage
+// on the response as before.
+func TestBytePlusEmbeddingUsageWithoutPartialFailure(t *testing.T) {
+	failing, _, _ := newMockBytePlus(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /api/v3/embeddings/multimodal": jsonResponse(http.StatusInternalServerError, `{"error":{"code":"InternalServiceError","message":"boom"}}`),
+	})
+	_, bifrostErr := failing.Embedding(testContext(t), testKey(), embeddingRequest(textItem("first"), textItem("second")))
+	if bifrostErr == nil {
+		t.Fatal("expected an error")
+	}
+	if bifrostErr.ExtraFields.BilledUsage != nil {
+		t.Errorf("billed usage = %+v, want none when no call reported usage", bifrostErr.ExtraFields.BilledUsage)
+	}
+
+	succeeding, _, _ := newMockBytePlus(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /api/v3/embeddings/multimodal": embeddingReply(`[0.1,0.2]`, 4),
+	})
+	resp, bifrostErr := succeeding.Embedding(testContext(t), testKey(), embeddingRequest(textItem("first"), textItem("second"), textItem("third")))
+	if bifrostErr != nil {
+		t.Fatalf("Embedding error: %+v", bifrostErr.Error)
+	}
+	if resp.Usage == nil || resp.Usage.PromptTokens != 12 || len(resp.Data) != 3 {
+		t.Errorf("usage = %+v, vectors = %d, want 12 prompt tokens over 3 vectors", resp.Usage, len(resp.Data))
 	}
 }

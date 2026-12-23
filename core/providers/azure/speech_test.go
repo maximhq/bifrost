@@ -1137,3 +1137,128 @@ func TestAzureListModelsSpeechVoicesTiming(t *testing.T) {
 		})
 	}
 }
+
+// azureMultiVoiceSSML is an SSML document with one <voice> element per name.
+func azureMultiVoiceSSML(names ...string) string {
+	var b strings.Builder
+	b.WriteString(`<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">`)
+	for _, name := range names {
+		b.WriteString(`<voice name="` + name + `">Hello there.</voice>`)
+	}
+	b.WriteString(`</speak>`)
+	return b.String()
+}
+
+// runAzureSpeechBoth runs ssml through Speech and SpeechStream under model and
+// returns each call's error and the upstream paths each reached.
+func runAzureSpeechBoth(t *testing.T, model, ssml string) map[string]*schemas.BifrostError {
+	t.Helper()
+	out := map[string]*schemas.BifrostError{}
+	request := &schemas.BifrostSpeechRequest{Provider: schemas.Azure, Model: model, Input: &schemas.SpeechInput{Input: ssml}, Params: &schemas.SpeechParameters{}}
+
+	upstream := newAzureSpeechUpstream(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	_, out["Speech"] = newAzureSpeechTestProvider(t).Speech(ctx, newAzureSpeechTestKey(upstream.URL), request)
+	if path, _, _, _ := upstream.last(); path != "" && out["Speech"] != nil && out["Speech"].StatusCode != nil && *out["Speech"].StatusCode == 400 {
+		t.Errorf("Speech refused the document after dialing %s", path)
+	}
+
+	streamUpstream := newAzureSpeechUpstream(t)
+	sctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	postHook := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return resp, err
+	}
+	stream, bifrostErr := newAzureSpeechTestProvider(t).SpeechStream(sctx, postHook, nil, newAzureSpeechTestKey(streamUpstream.URL), request)
+	if bifrostErr == nil {
+		for chunk := range stream {
+			if chunk.BifrostError != nil && bifrostErr == nil {
+				bifrostErr = chunk.BifrostError
+			}
+		}
+	}
+	out["SpeechStream"] = bifrostErr
+	if path, _, _, _ := streamUpstream.last(); path != "" && bifrostErr != nil && bifrostErr.StatusCode != nil && *bifrostErr.StatusCode == 400 {
+		t.Errorf("SpeechStream refused the document after dialing %s", path)
+	}
+	return out
+}
+
+// TestAzureSpeechRefusesSSMLMixingBillingTiers: an SSML document whose voices
+// are billed under different models is refused as a bad request before Azure
+// is dialed, since its characters would all be billed under the first voice.
+func TestAzureSpeechRefusesSSMLMixingBillingTiers(t *testing.T) {
+	t.Parallel()
+	ssml := azureMultiVoiceSSML("en-US-AvaNeural", "en-US-Andrew:DragonHDLatestNeural")
+	for call, bifrostErr := range runAzureSpeechBoth(t, "neural", ssml) {
+		if bifrostErr == nil {
+			t.Errorf("%s: a document mixing a standard and an HD voice was synthesized", call)
+			continue
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+			t.Errorf("%s: status = %v, want 400", call, bifrostErr.StatusCode)
+		}
+	}
+}
+
+// TestAzureSpeechAcceptsSSMLWithVoicesOfOneTier: several voices billed under
+// the same model are synthesized as one document, as before.
+func TestAzureSpeechAcceptsSSMLWithVoicesOfOneTier(t *testing.T) {
+	t.Parallel()
+	for name, ssml := range map[string]string{
+		"standard voices": azureMultiVoiceSSML("en-US-AvaNeural", "en-US-AndrewNeural"),
+		"HD voices":       azureMultiVoiceSSML("en-US-Ava:DragonHDLatestNeural", "en-US-Andrew:DragonHDLatestNeural"),
+		"one voice":       azureMultiVoiceSSML("en-US-AvaNeural"),
+	} {
+		for call, bifrostErr := range runAzureSpeechBoth(t, "neural", ssml) {
+			if bifrostErr != nil {
+				t.Errorf("%s %s: %+v", name, call, bifrostErr.Error)
+			}
+		}
+	}
+}
+
+// TestAzureSpeechRefusesSSMLItCannotReadToTheEnd: caller SSML is priced only
+// when it was read to its end and names a voice, so a document the decoder
+// stops on (an encoding declaration other than UTF-8, or a construct it
+// rejects after a first voice) and a document that names no voice are refused
+// as bad requests before Azure is dialed.
+func TestAzureSpeechRefusesSSMLItCannotReadToTheEnd(t *testing.T) {
+	t.Parallel()
+	for name, ssml := range map[string]string{
+		"non-UTF-8 declaration with an HD voice":  `<?xml version="1.0" encoding="ISO-8859-1"?><speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US"><voice name="en-US-Andrew:DragonHDLatestNeural">Hi</voice></speak>`,
+		"undefined entity after a standard voice": `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US"><voice name="en-US-AvaNeural">Hi&nbsp;there</voice><voice name="en-US-Andrew:DragonHDLatestNeural">There</voice></speak>`,
+		"bare ampersand after a standard voice":   `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US"><voice name="en-US-AvaNeural">Tom & Jerry</voice><voice name="en-US-Andrew:DragonHDLatestNeural">There</voice></speak>`,
+		"no voice":                                `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">Hi</speak>`,
+	} {
+		for call, bifrostErr := range runAzureSpeechBoth(t, "neural", ssml) {
+			if bifrostErr == nil {
+				t.Errorf("%s %s: a document the gateway could not read was synthesized", name, call)
+				continue
+			}
+			if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+				t.Errorf("%s %s: status = %v, want 400", name, call, bifrostErr.StatusCode)
+			}
+		}
+	}
+}
+
+// TestAzureSSMLLanguageAndVoiceReadsTheWholeDocument: a valid document is
+// read to its end, with its first voice, its language and whether its voices
+// mix billing models; a document the decoder stops on reports the error.
+func TestAzureSSMLLanguageAndVoiceReadsTheWholeDocument(t *testing.T) {
+	t.Parallel()
+	mixedDoc := azureMultiVoiceSSML("en-US-AvaNeural", "en-US-Andrew:DragonHDLatestNeural")
+	language, voice, mixed, err := azureSSMLLanguageAndVoice(mixedDoc)
+	if err != nil || voice != "en-US-AvaNeural" || !mixed || language == "" {
+		t.Errorf("mixed document: language %q, voice %q, mixed %v, err %v", language, voice, mixed, err)
+	}
+	single := azureMultiVoiceSSML("en-US-Ava:DragonHDLatestNeural")
+	_, voice, mixed, err = azureSSMLLanguageAndVoice(single)
+	if err != nil || voice != "en-US-Ava:DragonHDLatestNeural" || mixed {
+		t.Errorf("single-voice document: voice %q, mixed %v, err %v", voice, mixed, err)
+	}
+	if _, _, _, err := azureSSMLLanguageAndVoice(`<?xml version="1.0" encoding="ISO-8859-1"?><speak><voice name="en-US-AvaNeural">Hi</voice></speak>`); err == nil {
+		t.Error("a document the decoder cannot decode reported no error")
+	}
+}
