@@ -138,6 +138,14 @@ type sessionHeaders struct {
 	headers       map[string][]string
 	query         map[string]string // lowercased query params of the upgrade request
 	clientIP      string            // forwarded client IP, else the TCP peer; stored only when capture_client_ip is on
+
+	// Who the auth middleware resolved the upgrade request to, such as the user behind an
+	// identity-provider bearer token. A token like that is not a credential the headers alone
+	// can name, so without these the connection would settle as anonymous.
+	userID         string
+	userName       string
+	userEmail      string
+	authCredential schemas.Credential
 }
 
 // captureSessionHeaders copies all request headers for use after the setup request ends.
@@ -168,6 +176,10 @@ func captureSessionHeaders(ctx *fasthttp.RequestCtx) *sessionHeaders {
 	} else if ip := ctx.RemoteIP(); ip != nil && !ip.IsUnspecified() {
 		capturedHeaders.clientIP = ip.String()
 	}
+	capturedHeaders.userID, _ = ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
+	capturedHeaders.userName, _ = ctx.UserValue(schemas.BifrostContextKeyUserName).(string)
+	capturedHeaders.userEmail, _ = ctx.UserValue(schemas.BifrostContextKeyUserEmail).(string)
+	capturedHeaders.authCredential, _ = ctx.UserValue(schemas.BifrostContextKeyAuthCredential).(schemas.Credential)
 	return capturedHeaders
 }
 
@@ -931,6 +943,21 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 	}
 	if key, ok := lib.DirectKeyFromHeaders(handlerStore, directKey, setupHeaders.authorization, setupHeaders.apiKey, setupHeaders.googAPIKey); ok {
 		ctx.SetValue(schemas.BifrostContextKeyDirectKey, key)
+	}
+	// What the auth middleware resolved at upgrade is part of what the connection presented, and
+	// it must be on the context before the identity settles: realtime admission reads that identity
+	// before the session starts.
+	if setupHeaders.userID != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserID, setupHeaders.userID)
+	}
+	if setupHeaders.userName != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserName, setupHeaders.userName)
+	}
+	if setupHeaders.userEmail != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserEmail, setupHeaders.userEmail)
+	}
+	if setupHeaders.authCredential.Kind != "" {
+		ctx.SetValue(schemas.BifrostContextKeyAuthCredential, setupHeaders.authCredential)
 	}
 	// The headers captured at upgrade are all this connection will ever present, so the identity is
 	// settled here the way the HTTP path settles it, a connection that presented nothing included:
