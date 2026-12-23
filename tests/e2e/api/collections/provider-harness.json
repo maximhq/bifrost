@@ -49853,7 +49853,7 @@
                   "  var body = pm.response.json();",
                   "  var hasReasoning = (body.output || []).some(function (o) { return o.type === 'reasoning'; });",
                   "  if (hasReasoning) {",
-                  "    var input = [{ type: 'message', role: 'user', content: \"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\" }]",
+                  "    var input = [{ type: 'message', role: 'user', content: \"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English names have the same number of letters? Just name them.\" }]",
                   "      .concat(body.output)",
                   "      .concat([{ type: 'message', role: 'user', content: 'Good. Now explain briefly why the other two pairs do not qualify.' }]);",
                   "    pm.collectionVariables.set('anthropicReasoningReplayInput39', JSON.stringify(input));",
@@ -49873,7 +49873,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English names have the same number of letters? Just name them.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":16000}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -49916,7 +49916,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":{{anthropicReasoningReplayInput39}},\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":{{anthropicReasoningReplayInput39}},\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":16000}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -49959,7 +49959,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\",\"reasoning\":{\"effort\":\"medium\"},\"max_output_tokens\":16000,\"stream\":true}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English names have the same number of letters? Just name them.\",\"reasoning\":{\"effort\":\"medium\"},\"max_output_tokens\":16000,\"stream\":true}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -196112,7 +196112,7 @@
     },
     {
       "name": "148. Deployment routes and credential-stripping pins (route and credential pins)",
-      "description": "Azure parallel tools, the deployment-scoped embeddings/images/speech/responses routes (previously reached only through provider/model prefix routing), an On Your Data probe that checks data_sources reaches Azure (Azure now ignores an unreachable index instead of rejecting it), and passthrough rows: bogus client credentials per route must be dropped (a forwarded key would 401 upstream) and never echoed, web_search_20260209, a cold-write then warm-read prompt-cache pair (12a/12b share a pcNonce prefix and must run in order), and extended thinking unary + streaming. Passthrough responses carry no extra_fields, so status plus body is the only observable signal.",
+      "description": "Azure parallel tools, the deployment-scoped embeddings/images/speech/responses routes (previously reached only through provider/model prefix routing), an [EXPECT-400] On Your Data probe (Azure has retired On Your Data and refuses data_sources; the probe checks the refusal is Azure's and the field was forwarded), and passthrough rows: bogus client credentials per route must be dropped (a forwarded key would 401 upstream) and never echoed, web_search_20260209, a cold-write then warm-read prompt-cache pair (12a/12b share a pcNonce prefix and must run in order), and extended thinking unary + streaming. Passthrough responses carry no extra_fields, so status plus body is the only observable signal.",
       "item": [
         {
           "name": "148.1 azure gpt-4o deployment parallel_tool_calls=true returns two tool calls (azure tools)",
@@ -196348,7 +196348,7 @@
           ]
         },
         {
-          "name": "148.6 azure On Your Data with an unreachable search endpoint is forwarded to Azure (on your data)",
+          "name": "[EXPECT-400] 148.6 azure On Your Data is refused by Azure as retired, with data_sources forwarded unchanged (on your data)",
           "request": {
             "method": "POST",
             "header": [
@@ -196391,9 +196391,13 @@
                 "type": "text/javascript",
                 "exec": [
                   "var txt = pm.response.text();",
-                  "pm.test('status is 200 (Azure ignores an unreachable On Your Data index)', function () { pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200); });",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) {}",
+                  "pm.test('status is 400 (Azure has retired On Your Data and refuses data_sources)', function () { pm.expect(pm.response.code, 'want 400: ' + txt.slice(0, 600)).to.eql(400); });",
+                  "pm.test('the refusal comes from Azure and names data_sources', function () {",
+                  "  pm.expect(j.is_bifrost_error, 'Bifrost refused it instead of Azure: ' + txt.slice(0, 600)).to.eql(false);",
+                  "  pm.expect(JSON.stringify(j.error || {}), 'refusal does not name data_sources: ' + txt.slice(0, 600)).to.include('data_sources');",
+                  "});",
                   "pm.test('data_sources reaches Azure unchanged', function () {",
-                  "  var j = {}; try { j = pm.response.json(); } catch (e) {}",
                   "  var rr = (j.extra_fields || {}).raw_request;",
                   "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) {} }",
                   "  var ds = rr && rr.data_sources;",
@@ -196407,7 +196411,7 @@
           ]
         },
         {
-          "name": "148.6b azure On Your Data streaming with an unreachable search endpoint is forwarded to Azure (on your data)",
+          "name": "[EXPECT-400] 148.6b azure On Your Data streaming is refused by Azure as retired, with data_sources forwarded unchanged (on your data)",
           "request": {
             "method": "POST",
             "header": [
@@ -196450,18 +196454,20 @@
                 "type": "text/javascript",
                 "exec": [
                   "var txt = pm.response.text();",
-                  "pm.test('status is 200 (Azure ignores an unreachable On Your Data index)', function () { pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200); });",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) {}",
+                  "pm.test('status is 400 (Azure has retired On Your Data and refuses data_sources)', function () { pm.expect(pm.response.code, 'want 400: ' + txt.slice(0, 600)).to.eql(400); });",
+                  "pm.test('the refusal comes from Azure and names data_sources', function () {",
+                  "  pm.expect(j.is_bifrost_error, 'Bifrost refused it instead of Azure: ' + txt.slice(0, 600)).to.eql(false);",
+                  "  pm.expect(JSON.stringify(j.error || {}), 'refusal does not name data_sources: ' + txt.slice(0, 600)).to.include('data_sources');",
+                  "});",
                   "pm.test('data_sources reaches Azure unchanged', function () {",
-                  "  var rr = null;",
-                  "  txt.split('\\n').forEach(function (l) {",
-                  "    l = l.trim(); if (l.indexOf('data:') !== 0 || l === 'data: [DONE]') return;",
-                  "    try { var c = JSON.parse(l.slice(5)); if (c.extra_fields && c.extra_fields.raw_request) rr = c.extra_fields.raw_request; } catch (e) {}",
-                  "  });",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
                   "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) {} }",
                   "  var ds = rr && rr.data_sources;",
                   "  pm.expect(ds, 'data_sources missing from the request sent to Azure: ' + JSON.stringify(rr || null).slice(0, 600)).to.be.an('array').with.lengthOf(1);",
                   "  pm.expect(ds[0].type, 'data source type changed').to.eql('azure_search');",
                   "  pm.expect(ds[0].parameters && ds[0].parameters.endpoint, 'search endpoint changed').to.eql('https://does-not-exist-h146.search.windows.net');",
+                  "  pm.expect(rr.stream, 'request was not sent to Azure as a stream').to.eql(true);",
                   "});"
                 ]
               }
@@ -210555,7 +210561,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"input\": \"Hello\",\n  \"max_output_tokens\": 16\n}"
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"input\": \"Hello\",\n  \"max_output_tokens\": 1024\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -394470,7 +394476,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Say hi.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"topK\": 5.0,\n    \"maxOutputTokens\": 50\n  }\n}"
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Say hi.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"topK\": 5.0,\n    \"maxOutputTokens\": 2048\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:generateContent",
