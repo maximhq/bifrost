@@ -415,6 +415,9 @@ func TestPassthroughStreamUsageFollowsAPIVersion(t *testing.T) {
 		{name: "2024-08-01-preview is sent as written", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=2024-08-01-preview", body: streamedChat, wantBody: streamedChat},
 		{name: "2024-02-01 text completion is sent as written", path: "/openai/deployments/x/completions", rawQuery: "api-version=2024-02-01", body: `{"prompt":"hi","stream":true}`, wantBody: `{"prompt":"hi","stream":true}`},
 		{name: "unparsable api-version is sent as written", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=garbage", body: streamedChat, wantBody: streamedChat},
+		{name: "dated api-version with an unknown suffix is sent as written", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=2024-10-21-beta", body: streamedChat, wantBody: streamedChat},
+		{name: "dated api-version with trailing characters is sent as written", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=2024-10-21x", body: streamedChat, wantBody: streamedChat},
+		{name: "preview suffix on a supported date asks for usage", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=2025-04-01-preview", body: streamedChat, wantInject: true},
 		{name: "2024-09-01-preview asks for usage", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=2024-09-01-preview", body: streamedChat, wantInject: true},
 		{name: "2024-10-21 asks for usage", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=2024-10-21", body: streamedChat, wantInject: true},
 		{name: "preview asks for usage", path: "/openai/deployments/x/chat/completions", rawQuery: "api-version=preview", body: streamedChat, wantInject: true},
@@ -508,6 +511,27 @@ func TestPassthroughStreamUsageFollowsAPIVersion(t *testing.T) {
 			injected := gjson.GetBytes(gotBody, "stream_options.include_usage").Type == gjson.True
 			if tt.wantBody == "" && injected != tt.wantInject {
 				t.Errorf("stream_options.include_usage injected = %v, want %v; upstream body: %s", injected, tt.wantInject, gotBody)
+			}
+		})
+	}
+}
+
+// BenchmarkAzurePassthroughStreamRequest measures the step that decides whether a streamed
+// passthrough asks for usage: for a route that does not (embeddings on a dated api-version) it
+// must cost nothing, and for a streamed chat on such a version it copies the body once.
+func BenchmarkAzurePassthroughStreamRequest(b *testing.B) {
+	const base = "https://example.openai.azure.com/openai/deployments/x/"
+	for _, tc := range []struct {
+		name, path, url, body string
+	}{
+		{"unrelated dated route", "/openai/deployments/x/embeddings", base + "embeddings?api-version=2024-10-21", `{"input":"hi"}`},
+		{"streamed chat on a dated route", "/openai/deployments/x/chat/completions", base + "chat/completions?api-version=2024-10-21", `{"messages":[],"stream":true}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: tc.path, Body: []byte(tc.body)}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = azurePassthroughStreamRequest(req, tc.url)
 			}
 		})
 	}

@@ -3910,9 +3910,7 @@ func (provider *AzureProvider) PassthroughStream(
 		fasthttpReq.Header.Set(k, v)
 	}
 
-	if azurePassthroughAcceptsStreamOptions(url) {
-		req = openai.WithPassthroughStreamUsage(req)
-	}
+	req = azurePassthroughStreamRequest(req, url)
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}
@@ -3986,6 +3984,18 @@ func (provider *AzureProvider) PassthroughStream(
 	), nil
 }
 
+// azurePassthroughStreamRequest returns the request to send upstream for a streamed passthrough
+// call: with stream_options.include_usage asked for when the route is a chat or text completion
+// and the upstream surface accepts stream_options, else req as it is. The method and path are
+// checked first, so every other route returns without parsing the URL or its query. Time O(1) and
+// no allocation for every other route.
+func azurePassthroughStreamRequest(req *schemas.BifrostPassthroughRequest, upstreamURL string) *schemas.BifrostPassthroughRequest {
+	if req == nil || !openai.PassthroughStreamUsageRoute(req.Method, req.Path) || !azurePassthroughAcceptsStreamOptions(upstreamURL) {
+		return req
+	}
+	return openai.WithPassthroughStreamUsage(req)
+}
+
 // azurePassthroughAcceptsStreamOptions reports whether the built upstream URL addresses an Azure
 // surface that accepts stream_options. The versionless /openai/v1/ route does; a dated route
 // does only from the api-version that added it (see azureSupportsStreamOptions). Older versions
@@ -4003,17 +4013,19 @@ func azurePassthroughAcceptsStreamOptions(upstreamURL string) bool {
 
 // azureSupportsStreamOptions reports whether an Azure OpenAI api-version accepts stream_options.
 // Azure's REST specs add it in 2024-09-01-preview and the 2024-10-21 GA; 2024-02-01, 2024-06-01
-// and 2024-08-01-preview lack it. "preview" and "latest" track the newest surface. An empty or
-// unparsable version is treated as unsupported.
+// and 2024-08-01-preview lack it. "preview" and "latest" track the newest surface. A dated version
+// is YYYY-MM-DD or YYYY-MM-DD-preview as a whole; an empty, unparsable or otherwise suffixed
+// version is treated as unsupported.
 func azureSupportsStreamOptions(apiVersion string) bool {
 	switch apiVersion {
 	case "preview", "latest":
 		return true
 	}
-	if len(apiVersion) < len(time.DateOnly) {
+	dated, _ := strings.CutSuffix(apiVersion, "-preview")
+	if len(dated) != len(time.DateOnly) {
 		return false
 	}
-	date, err := time.Parse(time.DateOnly, apiVersion[:len(time.DateOnly)])
+	date, err := time.Parse(time.DateOnly, dated)
 	if err != nil {
 		return false
 	}
