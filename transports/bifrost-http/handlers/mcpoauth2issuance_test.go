@@ -1879,12 +1879,6 @@ func TestHandleRegister_HandlerWithNoLimitStoresEveryValidRegistration(t *testin
 	require.EqualValues(t, 5, storedClients())
 }
 
-// Needs, in handlers/mcpoauth2issuance.go: the field OAuth2IssuanceHandler.registerLimiter *ipRateLimiter,
-// the constants oauth2RegisterLimit (60) and oauth2RegisterLimitWindow (time.Hour), and the method
-// (h *OAuth2IssuanceHandler) LimitRegistrations() (no argument, builds
-// newIPRateLimiter(oauth2RegisterLimit, oauth2RegisterLimitWindow)). Adapted from dev 25249b3b77:
-// no live store on v2.10.0, so the limiter is the in-memory one in clientgateway.go.
-
 // The registration limit is attached to the one handler that serves /oauth2/register rather than
 // made by every handler. A new handler carries no limit until it is attached.
 func TestLimitRegistrationsAttachesTheLimit(t *testing.T) {
