@@ -120,7 +120,7 @@ func TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID(t *te
 	if msg.ID == nil || !hasPrefix(*msg.ID, "rs_") {
 		t.Errorf("fallback id = %v, want a fresh rs_-prefixed random id", msg.ID)
 	}
-	if want := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, genuineData); msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != want {
+	if want := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, genuineData); msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != want {
 		t.Errorf("genuine data must pass through byte-for-byte, labelled as Claude's redacted thinking, got %v", msg.ResponsesReasoning)
 	}
 }
@@ -438,7 +438,7 @@ func TestToBifrostResponsesRequestBareClaudeKeepsRedactedThinkingOrder(t *testin
 		switch *m.Type {
 		case schemas.ResponsesMessageTypeReasoning:
 			if m.ResponsesReasoning != nil && m.ResponsesReasoning.EncryptedContent != nil {
-				got = append(got, "redacted:"+providerUtils.ReasoningTokenPayload(*m.ResponsesReasoning.EncryptedContent))
+				got = append(got, "redacted:"+schemas.ReasoningTokenPayload(*m.ResponsesReasoning.EncryptedContent))
 			} else {
 				got = append(got, "thinking:"+*m.Content.ContentBlocks[0].Signature)
 			}

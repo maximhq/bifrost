@@ -2352,14 +2352,14 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 			// A signature (a Bedrock stream's, bridged from Responses) signs an empty
 			// reasoningText for Claude; any other model gets the bare token, as before.
 			if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && detail.Data != nil {
-				if kind, payload, ok := providerUtils.ClaudeReasoningToken(*detail.Data); ok {
-					if kind == providerUtils.ReasoningTokenKindRedacted {
+				if kind, payload, ok := schemas.ClaudeReasoningToken(*detail.Data); ok {
+					if kind == schemas.ReasoningTokenKindRedacted {
 						contentBlocks = append(contentBlocks, BedrockContentBlock{
 							ReasoningContent: &BedrockReasoningContent{RedactedContent: new(providerUtils.ConverseRedactedContentFromClaudeData(payload))},
 						})
 						continue
 					}
-					if shape == schemas.BedrockReasoningShapeText && converseRequiresSignedReasoning(model) {
+					if shape == schemas.BedrockReasoningShapeText && converseKeepsReasoningSignature(ctx, model, converseRequiresSignedReasoning(ctx, model)) {
 						contentBlocks = append(contentBlocks, BedrockContentBlock{
 							ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new(""), Signature: new(payload)}},
 						})
@@ -2378,7 +2378,7 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 					})
 					continue
 				}
-				if !converseRequiresSignedReasoning(model) {
+				if !converseRequiresSignedReasoning(ctx, model) {
 					continue
 				}
 			}
@@ -2388,7 +2388,7 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 				// (#6624), so the block cannot be replayed at all; the turn's
 				// text and tool calls still go through. Nova keeps receiving
 				// unsigned blocks with the field omitted, as before.
-				if reasoningSignatureForBedrock(detail.Signature) == nil && converseRequiresSignedReasoning(model) {
+				if reasoningSignatureForBedrock(detail.Signature) == nil && converseRequiresSignedReasoning(ctx, model) {
 					continue
 				}
 				// Text must never reach Bedrock as nil. It is
@@ -3685,7 +3685,7 @@ func converseReasoningShape(model string) schemas.BedrockReasoningShape {
 }
 
 // converseLabelsReasoningTokens reports whether model's Converse reasoning tokens are
-// Claude's, which Bifrost labels (providerUtils.ReasoningTokenLabelPrefix) wherever it
+// Claude's, which Bifrost labels (schemas.ReasoningTokenLabelPrefix) wherever it
 // carries them in a field with no block type. The reasoningText models are the ones that
 // return Claude's signature and redacted thinking; the redactedContent models (OpenAI, xAI)
 // mint their own tokens, which stay as they are.
@@ -3700,8 +3700,8 @@ func converseRedactedThinkingItemBlob(item *schemas.ResponsesMessage) (string, b
 		item.ResponsesReasoning == nil || item.ResponsesReasoning.EncryptedContent == nil {
 		return "", false
 	}
-	kind, payload, ok := providerUtils.ClaudeReasoningToken(*item.ResponsesReasoning.EncryptedContent)
-	if !ok || kind != providerUtils.ReasoningTokenKindRedacted {
+	kind, payload, ok := schemas.ClaudeReasoningToken(*item.ResponsesReasoning.EncryptedContent)
+	if !ok || kind != schemas.ReasoningTokenKindRedacted {
 		return "", false
 	}
 	return providerUtils.ConverseRedactedContentFromClaudeData(payload), true
@@ -3712,7 +3712,7 @@ func converseRedactedThinkingItemBlob(item *schemas.ResponsesMessage) (string, b
 func converseRedactedThinkingToken(model string, blob string) string {
 	if converseLabelsReasoningTokens(model) {
 		if data, ok := providerUtils.ClaudeRedactedDataFromConverse(blob); ok {
-			return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
+			return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, data)
 		}
 	}
 	return blob
@@ -3722,7 +3722,7 @@ func converseRedactedThinkingToken(model string, blob string) string {
 // a field with no block type: Claude's labelled, every other signature as it is.
 func converseSignatureToken(model string, signature string) string {
 	if converseLabelsReasoningTokens(model) {
-		return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
+		return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)
 	}
 	return signature
 }
@@ -3731,13 +3731,13 @@ func converseSignatureToken(model string, signature string) string {
 // thinking as its redactedContent blob (redacted is true), a labelled signature as the bare
 // signature, and any other value as the token it carries.
 func converseWireToken(value string) (token string, redacted bool) {
-	if kind, payload, ok := providerUtils.ClaudeReasoningToken(value); ok {
-		if kind == providerUtils.ReasoningTokenKindRedacted {
+	if kind, payload, ok := schemas.ClaudeReasoningToken(value); ok {
+		if kind == schemas.ReasoningTokenKindRedacted {
 			return providerUtils.ConverseRedactedContentFromClaudeData(payload), true
 		}
 		return payload, false
 	}
-	return providerUtils.ReasoningTokenPayload(value), false
+	return schemas.ReasoningTokenPayload(value), false
 }
 
 // converseRequiresSignedReasoning reports whether the model verifies reasoning
@@ -3749,10 +3749,48 @@ func converseWireToken(value string) (token string, redacted bool) {
 // DeepSeek accept an unsigned block with the field omitted, and Bedrock's OpenAI
 // models accept unsigned text.
 //
-// Same resolution as converseReasoningShape: the datasheet row wins when it
-// says anything, the model family answers otherwise.
-func converseRequiresSignedReasoning(model string) bool {
-	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockRequiresSignedReasoning(schemas.IsAnthropicModel(model) || schemas.IsGrokModel(model))
+// The datasheet row wins when it says anything, the model family answers otherwise. The
+// family resolves through the request's alias (schemas.ResolveFamily) when one matched, so
+// Claude behind an inference profile ARN counts as Claude when its alias names the family
+// or the model; without an alias the name alone decides, as it always has.
+func converseRequiresSignedReasoning(ctx context.Context, model string) bool {
+	claude := schemas.IsAnthropicModel(model)
+	if !claude {
+		if bifrostCtx, ok := ctx.(*schemas.BifrostContext); ok && schemas.GetResolvedAlias(bifrostCtx) != nil {
+			claude = schemas.ResolveFamily(bifrostCtx, model) == schemas.ModelFamilyAnthropic
+		}
+	}
+	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockRequiresSignedReasoning(claude || schemas.IsGrokModel(model))
+}
+
+// converseKeepsReasoningSignature reports whether a replayed reasoning signature goes back
+// to model, given whether model verifies signatures (converseRequiresSignedReasoning): when
+// it does, and when model is opaque and nothing says what it is. On Converse only Claude
+// and Grok return signed reasoning, so a signature in an opaque model's history is theirs,
+// replayed to what is most often Claude behind an inference profile. A model that turns it
+// down answers 400, and the fail-soft retry replays the turn without it.
+func converseKeepsReasoningSignature(ctx context.Context, model string, requireSigned bool) bool {
+	if requireSigned {
+		return true
+	}
+	if !converseModelIsOpaque(model) {
+		return false
+	}
+	bifrostCtx, _ := ctx.(*schemas.BifrostContext)
+	return schemas.ResolveFamily(bifrostCtx, model) == ""
+}
+
+// converseModelIsOpaque reports whether model names no model: an application inference
+// profile, by ARN or by its bare resource id, or the ARN of a provisioned, custom, imported
+// or routed model. Only an alias can say what such a model is.
+func converseModelIsOpaque(model string) bool {
+	switch bedrockARNResourceType(model) {
+	case bedrockApplicationInferenceProfileResource, "provisioned-model", "custom-model", "custom-model-deployment", "imported-model", "prompt-router", "default-prompt-router":
+		return true
+	case "":
+		return isAIPResourceID(model)
+	}
+	return false
 }
 
 // converseAcceptsStopSequences reports whether Converse accepts inferenceConfig.stopSequences for model

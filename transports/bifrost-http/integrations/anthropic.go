@@ -193,8 +193,9 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 					soToolName, _ := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string)
 					if soToolName == "" && responsePassthroughActive(ctx, resp.ExtraFields.Provider, resp.ExtraFields.OriginalModelRequested, resp.ExtraFields.ResolvedModelUsed) {
 						anthropic.SetResponsesStreamPassthrough(ctx)
-						// Skip passthrough for ContentPartAdded: it's a synthetic bifrost event whose
-						// RawResponse carries the parent content_block_start already emitted by OutputItemAdded.
+						// Skip passthrough for ContentPartAdded and ReasoningSummaryPartAdded: they are synthetic
+						// bifrost events whose RawResponse carries the parent content_block_start already emitted
+						// by OutputItemAdded.
 						// Passing through here would produce a duplicate content_block_start that causes
 						// the Anthropic SDK to error and drop all subsequent content_block_delta events.
 						//
@@ -205,6 +206,7 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 						// the client never opened ("Content block not found" on strict clients).
 						if resp.ExtraFields.RawResponse != nil &&
 							resp.Type != schemas.ResponsesStreamResponseTypeContentPartAdded &&
+							resp.Type != schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded &&
 							!mustConvertInPassthrough(resp) {
 							raw, ok := resp.ExtraFields.RawResponse.(string)
 							if !ok {

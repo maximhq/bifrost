@@ -305,7 +305,7 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 		}
 		// Converse carries the same block as a blob: Anthropic's data, base64-encoded once.
 		data := *aux.Data
-		if kind, payload, ok := providerUtils.ClaudeReasoningToken(data); ok && kind == providerUtils.ReasoningTokenKindRedacted {
+		if kind, payload, ok := schemas.ClaudeReasoningToken(data); ok && kind == schemas.ReasoningTokenKindRedacted {
 			data = payload
 		}
 		b.ReasoningContent = &BedrockReasoningContent{RedactedContent: new(providerUtils.ConverseRedactedContentFromClaudeData(data))}
@@ -1836,8 +1836,8 @@ func invokeRedactedThinkingData(item *schemas.ResponsesMessage, model string) (s
 		return "", false
 	}
 	encrypted := *item.ResponsesReasoning.EncryptedContent
-	if kind, payload, ok := providerUtils.ClaudeReasoningToken(encrypted); ok {
-		return payload, kind == providerUtils.ReasoningTokenKindRedacted
+	if kind, payload, ok := schemas.ClaudeReasoningToken(encrypted); ok {
+		return payload, kind == schemas.ReasoningTokenKindRedacted
 	}
 	if converseReasoningShape(model) == schemas.BedrockReasoningShapeRedacted {
 		return "", false
@@ -1955,6 +1955,12 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 		}
 		// Reasoning content
 		if item.ResponsesReasoning != nil {
+			// A Claude item's label signs its thinking text when no content block carries a
+			// signature of its own: the item every Claude host returns (ClaudeThinkingItem).
+			if signature, ok := claudeItemSignature(&item); ok {
+				result.Content = append(result.Content, BedrockInvokeMessagesContentBlock{Type: "thinking", Thinking: claudeItemThinkingText(&item), Signature: signature})
+				continue
+			}
 			// Bedrock-origin reasoning lives in Content.ContentBlocks (see
 			// convertSingleBedrockMessageToBifrostMessages); the streaming path instead
 			// closes its reasoning items with a Summary. Fall back
@@ -1989,11 +1995,11 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 				signature := reasoningSignatureForBedrock(item.ResponsesReasoning.EncryptedContent)
 				signatureLabelled := false
 				if signature != nil {
-					if kind, payload, ok := providerUtils.ClaudeReasoningToken(*signature); ok {
+					if kind, payload, ok := schemas.ClaudeReasoningToken(*signature); ok {
 						// A labelled token says what it is: redacted thinking goes out below as
 						// its own block, and a signature signs the thinking.
 						signature = nil
-						if kind == providerUtils.ReasoningTokenKindSignature {
+						if kind == schemas.ReasoningTokenKindSignature {
 							signature = new(payload)
 							signatureLabelled = true
 						}
@@ -2334,6 +2340,26 @@ func (s *bedrockInvokeStreamState) openedAsRedacted(index int) bool {
 	return s.redacted[index]
 }
 
+// invokeThinkingBlockStart is the content_block_start of a thinking block at idx, or nil
+// when the item already opened idx as redacted_thinking: a Converse-served item follows
+// its redacted block with a part too, and opening the index twice would leave the client
+// a block it never closes.
+func invokeThinkingBlockStart(ctx *schemas.BifrostContext, idx int) map[string]interface{} {
+	state := lookupBedrockInvokeStreamState(ctx)
+	if state.openedAsRedacted(idx) {
+		return nil
+	}
+	state.takePendingRedacted(idx) // a signature Converse served: the block is thinking, as before
+	return map[string]interface{}{
+		"type":  "content_block_start",
+		"index": idx,
+		"content_block": map[string]interface{}{
+			"type":     "thinking",
+			"thinking": "",
+		},
+	}
+}
+
 // invokeStreamModel is the model a stream chunk belongs to; core sets it on every chunk.
 func invokeStreamModel(resp *schemas.BifrostResponsesStreamResponse) string {
 	if resp.ExtraFields.ResolvedModelUsed != "" {
@@ -2552,21 +2578,11 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		}
 		// Check if this is a reasoning/thinking block
 		if resp.Part != nil && resp.Part.Type == schemas.ResponsesOutputMessageContentTypeReasoning {
-			// A Converse-served item also sends a content part for a block already opened as
-			// redacted_thinking; opening the index twice would leave the client a block it never closes.
-			state := lookupBedrockInvokeStreamState(ctx)
-			if state.openedAsRedacted(idx) {
+			start := invokeThinkingBlockStart(ctx, idx)
+			if start == nil {
 				return nil, nil
 			}
-			state.takePendingRedacted(idx) // a signature Converse served: the block is thinking, as before
-			event = map[string]interface{}{
-				"type":  "content_block_start",
-				"index": idx,
-				"content_block": map[string]interface{}{
-					"type":     "thinking",
-					"thinking": "",
-				},
-			}
+			event = start
 		} else {
 			// text content block
 			event = map[string]interface{}{
@@ -2578,6 +2594,18 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 				},
 			}
 		}
+
+	case schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded:
+		// The Anthropic and Converse converters open a thinking block with its summary part,
+		// carrying the block's index; a second summary part of the same item opens nothing.
+		if resp.ContentIndex == nil || (resp.SummaryIndex != nil && *resp.SummaryIndex != 0) {
+			return nil, nil
+		}
+		start := invokeThinkingBlockStart(ctx, *resp.ContentIndex)
+		if start == nil {
+			return nil, nil
+		}
+		event = start
 
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
 		if resp.Delta != nil && *resp.Delta != "" {

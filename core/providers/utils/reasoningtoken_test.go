@@ -7,86 +7,17 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-func TestReasoningTokenLabelRoundTrip(t *testing.T) {
-	for name, tc := range map[string]struct {
-		kind    ReasoningTokenKind
-		id      string
-		payload string
-	}{
-		"claude signature":            {ReasoningTokenKindSignature, "", "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIM"},
-		"claude redacted, base64 pad": {ReasoningTokenKindRedacted, "", "EtADCnwIFBgCKkD+/redacted=="},
-		"an id":                       {ReasoningTokenKindRedacted, "rs_014cb1034b98", "gAAAAABo-_token"},
-		"an id holding colons":        {ReasoningTokenKindSignature, "functions.get_weather:0", "EqsBCqgB"},
-		"an empty payload":            {ReasoningTokenKindSignature, "", ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			label := LabelReasoningToken(tc.kind, ReasoningTokenFormatAnthropicClaude, tc.id, tc.payload)
-			got, ok := ParseReasoningToken(label)
-			want := ReasoningToken{Kind: tc.kind, Format: ReasoningTokenFormatAnthropicClaude, ID: tc.id, Payload: tc.payload}
-			if !ok || got != want {
-				t.Fatalf("ParseReasoningToken(%q) = %+v, %v; want %+v", label, got, ok, want)
-			}
-			if p := ReasoningTokenPayload(label); p != tc.payload {
-				t.Errorf("ReasoningTokenPayload(%q) = %q, want %q", label, p, tc.payload)
-			}
-		})
-	}
-}
-
-// Raw tokens, the older markers and anything not shaped like a label are not labels: they
-// keep the handling they had before labels existed.
-func TestParseReasoningTokenRejectsNonLabels(t *testing.T) {
-	for _, value := range []string{
-		"",
-		"CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIM",     // a Claude signature
-		"gAAAAABo_openai_encrypted_reasoning",      // an OpenAI token
-		"brid_rs_1:gAAAAABo",                       // ReasoningItemIDMarker
-		"bfts_call_1:EqsBCqgB",                     // ThoughtSignatureCallMarker
-		"bifrost:converse_redacted:v1:Q0FRUw==",    // a prefix that is not this one
-		"bifrost:rt1:",                             // no fields
-		"bifrost:rt1:redacted",                     // no format
-		"bifrost:rt1:redacted:anthropic-claude-v1", // no id or payload
-		"bifrost:rt1::anthropic-claude-v1::x",      // empty kind
-		"bifrost:rt1:redacted:::x",                 // empty format
-		"x" + LabelClaudeReasoningToken(ReasoningTokenKindRedacted, "data"), // only at offset zero
-	} {
-		if got, ok := ParseReasoningToken(value); ok {
-			t.Errorf("ParseReasoningToken(%q) = %+v, want no label", value, got)
-		}
-		if got := ReasoningTokenPayload(value); got != value {
-			t.Errorf("ReasoningTokenPayload(%q) = %q, want it unchanged", value, got)
-		}
-		if _, _, ok := ClaudeReasoningToken(value); ok {
-			t.Errorf("ClaudeReasoningToken(%q) ok, want false", value)
-		}
-	}
-}
-
-func TestClaudeReasoningTokenReadsOnlyClaudeLabels(t *testing.T) {
-	kind, payload, ok := ClaudeReasoningToken(LabelClaudeReasoningToken(ReasoningTokenKindSignature, "sig"))
-	if !ok || kind != ReasoningTokenKindSignature || payload != "sig" {
-		t.Fatalf("ClaudeReasoningToken(signature label) = %q, %q, %v", kind, payload, ok)
-	}
-	other := LabelReasoningToken(ReasoningTokenKindRedacted, "openai-responses-v1", "rs_1", "gAAAA")
-	if _, _, ok := ClaudeReasoningToken(other); ok {
-		t.Errorf("ClaudeReasoningToken(%q) ok, want false for another format", other)
-	}
-	if got := ReasoningTokenPayload(other); got != "gAAAA" {
-		t.Errorf("ReasoningTokenPayload(%q) = %q, want the payload of any label", other, got)
-	}
-}
-
 // Data on an Anthropic-format surface is Claude's unless Bifrost marked it as another
 // provider's token, or already labelled it.
 func TestLabelClaudeRedactedData(t *testing.T) {
-	if got, want := LabelClaudeRedactedData("CAQSpgcK"), LabelClaudeReasoningToken(ReasoningTokenKindRedacted, "CAQSpgcK"); got != want {
+	if got, want := LabelClaudeRedactedData("CAQSpgcK"), schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, "CAQSpgcK"); got != want {
 		t.Errorf("LabelClaudeRedactedData(plain) = %q, want %q", got, want)
 	}
 	for _, value := range []string{
 		"",
 		"brid_rs_1:gAAAAABo",
 		"bfts_call_1:EqsBCqgB",
-		LabelClaudeReasoningToken(ReasoningTokenKindRedacted, "CAQSpgcK"),
+		schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, "CAQSpgcK"),
 	} {
 		if got := LabelClaudeRedactedData(value); got != value {
 			t.Errorf("LabelClaudeRedactedData(%q) = %q, want it unchanged", value, got)
@@ -128,7 +59,7 @@ func TestReasoningDetailsWithTokenPayloads(t *testing.T) {
 		t.Error("details without labels must come back as the same slice")
 	}
 
-	label := LabelClaudeReasoningToken(ReasoningTokenKindRedacted, "CAQSpgcK")
+	label := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, "CAQSpgcK")
 	labelled := []schemas.ChatReasoningDetails{plain[0], {Index: 1, Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: &label}}
 	got := ReasoningDetailsWithTokenPayloads(labelled)
 	if *got[1].Data != "CAQSpgcK" {
@@ -142,17 +73,121 @@ func TestReasoningDetailsWithTokenPayloads(t *testing.T) {
 	}
 }
 
-// Every Claude token in a replayed conversation goes through ParseReasoningToken; an
-// unlabelled one must cost nothing.
-func BenchmarkParseReasoningToken(b *testing.B) {
-	for name, value := range map[string]string{
-		"unlabelled": "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMCAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIM",
-		"labelled":   LabelClaudeReasoningToken(ReasoningTokenKindRedacted, "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIM"),
+func TestClaudeThinkingOutputItems(t *testing.T) {
+	thinking := func(text, signature string) schemas.ResponsesMessageContentBlock {
+		block := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: new(text)}
+		if signature != "" {
+			block.Signature = new(signature)
+		}
+		return block
+	}
+	item := func(id string, blocks ...schemas.ResponsesMessageContentBlock) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: new(id), Type: new(schemas.ResponsesMessageTypeReasoning),
+			Content:            &schemas.ResponsesMessageContent{ContentBlocks: blocks},
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}}
+	}
+	message := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage)}
+
+	t.Run("a signed block gets its text only in summary and its signature only in encrypted_content", func(t *testing.T) {
+		output := []schemas.ResponsesMessage{item("rs_1", thinking("plan", "sig")), message}
+		got := ClaudeThinkingOutputItems(output)
+		if &got[0] != &output[0] {
+			t.Error("output that does not split comes back as the same slice")
+		}
+		if r := got[0].ResponsesReasoning; len(r.Summary) != 1 || r.Summary[0].Text != "plan" || r.EncryptedContent == nil ||
+			*r.EncryptedContent != schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "sig") {
+			t.Errorf("reasoning = %+v", r)
+		}
+		if got[0].Content != nil {
+			t.Errorf("content = %+v, want none: the text is in summary", got[0].Content)
+		}
+	})
+	t.Run("an empty text has an empty summary", func(t *testing.T) {
+		got := ClaudeThinkingOutputItems([]schemas.ResponsesMessage{item("rs_1", thinking("", "sig"))})
+		if r := got[0].ResponsesReasoning; len(r.Summary) != 0 || r.Summary == nil || r.EncryptedContent == nil {
+			t.Errorf("reasoning = %+v", r)
+		}
+	})
+	t.Run("several signed blocks split into an item each", func(t *testing.T) {
+		got := ClaudeThinkingOutputItems([]schemas.ResponsesMessage{message, item("rs_1", thinking("a", "sig-a"), thinking("b", "sig-b")), message})
+		if len(got) != 4 {
+			t.Fatalf("got %d items, want 4", len(got))
+		}
+		for i, want := range []struct{ id, text, signature string }{{"rs_1", "a", "sig-a"}, {"rs_1_1", "b", "sig-b"}} {
+			split := got[i+1]
+			if *split.ID != want.id || split.Content != nil || len(split.ResponsesReasoning.Summary) != 1 || split.ResponsesReasoning.Summary[0].Text != want.text ||
+				*split.ResponsesReasoning.EncryptedContent != schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, want.signature) {
+				t.Errorf("item %d = %+v", i, split)
+			}
+		}
+		if *got[3].Type != schemas.ResponsesMessageTypeMessage {
+			t.Error("items after the split keep their place")
+		}
+	})
+	t.Run("other items are left alone", func(t *testing.T) {
+		withToken := item("rs_1", thinking("plan", "sig"))
+		withToken.ResponsesReasoning.EncryptedContent = new("gAAAA")
+		for name, other := range map[string]schemas.ResponsesMessage{
+			"unsigned":             item("rs_1", thinking("plan", "")),
+			"one block unsigned":   item("rs_1", thinking("a", "sig"), thinking("b", "")),
+			"encrypted already":    withToken,
+			"not reasoning":        message,
+			"reasoning no content": {Type: new(schemas.ResponsesMessageTypeReasoning)},
+		} {
+			before := other.ResponsesReasoning
+			got := ClaudeThinkingOutputItems([]schemas.ResponsesMessage{other})
+			if len(got) != 1 || got[0].ResponsesReasoning != before {
+				t.Errorf("%s: changed to %+v", name, got[0])
+			}
+		}
+	})
+}
+
+func TestWithoutClaudeReasoningItems(t *testing.T) {
+	reasoning := func(token string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{
+			Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: new(token)}}
+	}
+	message := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage)}
+	claude := []schemas.ResponsesMessage{
+		message,
+		reasoning(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "sig")),
+		reasoning("gAAAA"),
+		reasoning(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, "data")),
+		message,
+	}
+	if got := WithoutClaudeReasoningItems(nil, "gpt-5.4-mini", claude); len(got) != 3 || *got[1].ResponsesReasoning.EncryptedContent != "gAAAA" {
+		t.Errorf("a non-Claude model keeps every other item: %+v", got)
+	}
+	if len(claude) != 5 {
+		t.Error("the caller's input must not be changed")
+	}
+	for _, model := range []string{"claude-sonnet-5-5", "anthropic/claude-sonnet-5.5", "global.anthropic.claude-sonnet-5-5"} {
+		if got := WithoutClaudeReasoningItems(nil, model, claude); &got[0] != &claude[0] || len(got) != 5 {
+			t.Errorf("%s: a Claude model keeps Claude's reasoning", model)
+		}
+	}
+	plain := []schemas.ResponsesMessage{message, reasoning("gAAAA")}
+	if got := WithoutClaudeReasoningItems(nil, "gpt-5.4-mini", plain); &got[0] != &plain[0] {
+		t.Error("input without Claude reasoning comes back as the same slice")
+	}
+}
+
+// A request without Claude reasoning must pay nothing for the check.
+func BenchmarkWithoutClaudeReasoningItems(b *testing.B) {
+	reasoning := func(token string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: new(token)}}
+	}
+	message := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage)}
+	for name, input := range map[string][]schemas.ResponsesMessage{
+		"no reasoning":     {message, message, message, message},
+		"OpenAI reasoning": {message, reasoning("gAAAA"), message, reasoning("gAAAA")},
+		"Claude reasoning": {message, reasoning(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "sig")), message},
 	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				ClaudeReasoningToken(value)
+				WithoutClaudeReasoningItems(nil, "gpt-5.4-mini", input)
 			}
 		})
 	}

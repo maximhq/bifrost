@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // The Converse-shaped ingress routes (/bedrock converse and the framework drop-ins
@@ -125,7 +126,7 @@ func TestConverseResponseRendersUpstreamReasoning(t *testing.T) {
 			ResponsesReasoning: &schemas.ResponsesReasoning{
 				Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "simulate night by night"}},
 			},
-		}, converseReasoningShape("xai/grok-4-0709"), converseRequiresSignedReasoning("xai/grok-4-0709"), false)
+		}, converseReasoningShape("xai/grok-4-0709"), converseRequiresSignedReasoning(context.Background(), "xai/grok-4-0709"), false)
 		require.Empty(t, blocks, "a replay to Bedrock must not send a block Bedrock cannot verify")
 	})
 }
@@ -758,5 +759,117 @@ func TestConverseReplayKeepsEachReasoningItem(t *testing.T) {
 				require.Equal(t, want.token, *reasoning[i].ResponsesReasoning.EncryptedContent, "item %d must carry its own token", i)
 			}
 		})
+	}
+}
+
+// requireReplayableClaudeReasoning checks the reasoning items of a Responses output as a
+// client receives them. Pass-through clients replay content as it came; Codex, LangChain
+// streaming and the AI SDK rebuild reasoning items from summary and encrypted_content only.
+// So every reasoning item has a summary array and no string content, and each signed
+// thinking block is an item of its own carrying its text in content and summary and its
+// signature on the block and, labelled, in encrypted_content. thinking maps each signature
+// to its block's text; redacted lists the redacted_thinking data in order.
+func requireReplayableClaudeReasoning(t *testing.T, output []schemas.ResponsesMessage, thinking map[string]string, redacted []string) {
+	t.Helper()
+	raw, err := sonic.Marshal(output)
+	require.NoError(t, err)
+	seenThinking := map[string]bool{}
+	var seenRedacted []string
+	for _, item := range gjson.ParseBytes(raw).Array() {
+		if item.Get("type").String() != "reasoning" {
+			continue
+		}
+		require.True(t, item.Get("summary").IsArray(), "summary must be an array: %s", item.Raw)
+		if content := item.Get("content"); content.Exists() {
+			require.True(t, content.IsArray(), "content must be omitted or an array: %s", item.Raw)
+		}
+		kind, payload, ok := schemas.ClaudeReasoningToken(item.Get("encrypted_content").String())
+		require.True(t, ok, "encrypted_content must carry the labelled Claude token: %s", item.Raw)
+		if kind == schemas.ReasoningTokenKindRedacted {
+			require.False(t, item.Get("content").Exists(), "redacted thinking has no content: %s", item.Raw)
+			require.Empty(t, item.Get("summary").Array(), "%s", item.Raw)
+			seenRedacted = append(seenRedacted, payload)
+			continue
+		}
+		text, want := thinking[payload]
+		require.True(t, want, "unexpected signature %q: %s", payload, item.Raw)
+		// Claude's thinking text is a summary of its reasoning, never the raw chain of thought
+		// that OpenAI's reasoning_text content carries: it goes in summary only.
+		require.False(t, item.Get("content").Exists(), "signed thinking carries its text in summary only: %s", item.Raw)
+		summary := item.Get("summary").Array()
+		if text == "" {
+			require.Empty(t, summary, "%s", item.Raw)
+		} else {
+			require.Len(t, summary, 1, "%s", item.Raw)
+			require.Equal(t, "summary_text", summary[0].Get("type").String(), "%s", item.Raw)
+			require.Equal(t, text, summary[0].Get("text").String(), "%s", item.Raw)
+		}
+		seenThinking[payload] = true
+	}
+	require.Len(t, seenThinking, len(thinking), "every signed thinking block needs its own item: %s", raw)
+	require.Equal(t, redacted, seenRedacted, "%s", raw)
+}
+
+func TestConverseResponseClaudeThinkingCarriesEveryReplayField(t *testing.T) {
+	resp := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+		Role: BedrockMessageRoleAssistant,
+		Content: []BedrockContentBlock{
+			{ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new("plan"), Signature: new("sig-a")}}},
+			{ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new("more"), Signature: new("sig-b")}}},
+			{ReasoningContent: &BedrockReasoningContent{RedactedContent: new(claudeRedactedBlob1)}},
+			{Text: new("Hi")},
+		},
+	}}}
+	out, err := resp.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), claudeConverseModel)
+	require.NoError(t, err)
+	requireReplayableClaudeReasoning(t, out.Output, map[string]string{"sig-a": "plan", "sig-b": "more"}, []string{claudeRedactedData1})
+}
+
+// A Claude thinking item carries its signature on the content block and, labelled, in
+// encrypted_content. A Converse client gets it once, as the signed reasoningText block, from
+// a Claude turn served by any host.
+func TestConverseResponseRendersClaudeThinkingOnce(t *testing.T) {
+	summary := func(text string) []schemas.ResponsesReasoningSummary {
+		if text == "" {
+			return []schemas.ResponsesReasoningSummary{}
+		}
+		return []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: text}}
+	}
+	item := func(text string, contentSignature *string, withContent bool, label bool) *schemas.ResponsesMessage {
+		msg := &schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary(text)}}
+		if withContent {
+			msg.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{reasoningTextBlock(text, contentSignature)}}
+		}
+		if label {
+			msg.ResponsesReasoning.EncryptedContent = new(claudeSignatureLabel(claudeThinkingSig))
+		}
+		return msg
+	}
+	// Every shape a client holds a Claude thinking item in: what Bifrost returns, what each
+	// kind of client sends back, and what earlier Bifrost versions returned.
+	for name, tc := range map[string]struct {
+		msg  *schemas.ResponsesMessage
+		text string
+	}{
+		"Bifrost's item (signature only in the label)":    {item("plan", nil, true, true), "plan"},
+		"signature on the content block and in the label": {item("plan", new(claudeThinkingSig), true, true), "plan"},
+		"text and label, no summary (Codex, pydantic-ai)": {func() *schemas.ResponsesMessage {
+			m := item("plan", nil, true, true)
+			m.ResponsesReasoning.Summary = summary("")
+			return m
+		}(), "plan"},
+		"summary and label only (AI SDK, LangChain streams)": {item("plan", nil, false, true), "plan"},
+		"thinking display omitted (empty text)":              {item("", nil, true, true), ""},
+		"signature on the content block only (v2.10)":        {item("plan", new(claudeThinkingSig), true, false), "plan"},
+	} {
+		for _, foreign := range []bool{false, true} {
+			blocks := convertBifrostReasoningToConverseResponseReasoning(tc.msg, foreign, false)
+			require.Len(t, blocks, 1, "%s, foreign=%v: %+v", name, foreign, blocks)
+			require.NotNil(t, blocks[0].ReasoningContent.ReasoningText, "%s, foreign=%v", name, foreign)
+			require.NotNil(t, blocks[0].ReasoningContent.ReasoningText.Signature, "%s, foreign=%v: signature lost", name, foreign)
+			require.Equal(t, claudeThinkingSig, *blocks[0].ReasoningContent.ReasoningText.Signature, "%s, foreign=%v", name, foreign)
+			require.Equal(t, tc.text, *blocks[0].ReasoningContent.ReasoningText.Text, "%s, foreign=%v", name, foreign)
+		}
 	}
 }

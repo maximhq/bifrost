@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -47,7 +46,7 @@ func TestToBifrostChatResponse_PreservesRedactedThinking(t *testing.T) {
 	if details[0].Type != schemas.BifrostReasoningDetailsTypeEncrypted {
 		t.Errorf("details[0].Type = %q, want %q", details[0].Type, schemas.BifrostReasoningDetailsTypeEncrypted)
 	}
-	if want := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, "ENCRYPTED_PAYLOAD"); details[0].Data == nil || *details[0].Data != want {
+	if want := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, "ENCRYPTED_PAYLOAD"); details[0].Data == nil || *details[0].Data != want {
 		t.Errorf("details[0].Data = %v, want %s", details[0].Data, want)
 	}
 	if details[0].Index != 0 || details[1].Index != 1 {
@@ -220,7 +219,7 @@ func TestToBifrostChatCompletionStream_RedactedThinkingStart(t *testing.T) {
 	if delta.ReasoningDetails[0].Type != schemas.BifrostReasoningDetailsTypeEncrypted {
 		t.Errorf("detail type = %q, want %q", delta.ReasoningDetails[0].Type, schemas.BifrostReasoningDetailsTypeEncrypted)
 	}
-	if want := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, "ENCRYPTED_PAYLOAD"); delta.ReasoningDetails[0].Data == nil || *delta.ReasoningDetails[0].Data != want {
+	if want := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, "ENCRYPTED_PAYLOAD"); delta.ReasoningDetails[0].Data == nil || *delta.ReasoningDetails[0].Data != want {
 		t.Errorf("detail data = %v, want %s", delta.ReasoningDetails[0].Data, want)
 	}
 
@@ -311,11 +310,11 @@ func TestToAnthropicChatRequest_ReadsLabelledClaudeTokens(t *testing.T) {
 		want   AnthropicContentBlock
 	}{
 		"labelled redacted data": {
-			providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data),
+			schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, data),
 			AnthropicContentBlock{Type: AnthropicContentBlockTypeRedactedThinking, Data: new(data)},
 		},
 		"labelled signature": {
-			providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature),
+			schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature),
 			AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: new(""), Signature: new(signature)},
 		},
 		"unlabelled data": {

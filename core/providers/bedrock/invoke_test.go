@@ -4917,3 +4917,124 @@ func BenchmarkToBedrockInvokeAnthropicResponseReasoning(b *testing.B) {
 		})
 	}
 }
+
+// invokeStreamFrames renders a Bifrost Responses stream for an InvokeModel stream client and
+// checks it the way an Anthropic SDK assembles one: every delta and stop lands on a block a
+// content_block_start opened, and no index opens twice. It returns the opened blocks' types
+// and every delta type, in order.
+func invokeStreamFrames(t *testing.T, responses []*schemas.BifrostResponsesStreamResponse) (starts, deltas []string) {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	open := map[int64]bool{}
+	for _, response := range responses {
+		frames, err := toAnthropicInvokeStreamBytes(ctx, response)
+		require.NoError(t, err)
+		for _, frame := range frames {
+			event := gjson.ParseBytes(frame)
+			index := event.Get("index").Int()
+			switch event.Get("type").String() {
+			case "content_block_start":
+				require.False(t, open[index], "index %d opened twice: %s", index, frame)
+				open[index] = true
+				starts = append(starts, event.Get("content_block.type").String())
+			case "content_block_delta":
+				require.True(t, open[index], "delta on a block never opened: %s", frame)
+				deltas = append(deltas, event.Get("delta.type").String())
+			case "content_block_stop":
+				require.True(t, open[index], "stop on a block never opened: %s", frame)
+				open[index] = false
+			}
+		}
+	}
+	return starts, deltas
+}
+
+// An InvokeModel stream client gets Claude's thinking as a thinking block with its text and
+// signature deltas, whichever upstream served the turn: InvokeModel itself (the Anthropic
+// stream converter) or Converse.
+func TestToAnthropicInvokeStreamBytes_ClaudeThinkingFraming(t *testing.T) {
+	t.Run("InvokeModel upstream", func(t *testing.T) {
+		state := anthropic.AcquireAnthropicResponsesStreamState()
+		defer anthropic.ReleaseAnthropicResponsesStreamState(state)
+		var responses []*schemas.BifrostResponsesStreamResponse
+		for _, raw := range []string{
+			`{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5"}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-a"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"redacted-data"}}`,
+			`{"type":"content_block_stop","index":1}`,
+			`{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Hi"}}`,
+			`{"type":"content_block_stop","index":2}`,
+		} {
+			var event anthropic.AnthropicStreamEvent
+			require.NoError(t, sonic.Unmarshal([]byte(raw), &event))
+			converted, bErr, _ := event.ToBifrostResponsesStream(context.Background(), len(responses), state)
+			require.Nil(t, bErr)
+			responses = append(responses, converted...)
+		}
+		starts, deltas := invokeStreamFrames(t, responses)
+		require.Equal(t, []string{"thinking", "redacted_thinking", "text"}, starts)
+		require.Equal(t, []string{"thinking_delta", "signature_delta", "text_delta"}, deltas)
+	})
+	t.Run("Converse upstream", func(t *testing.T) {
+		for name, first := range map[string]*BedrockReasoningContentText{
+			"text first":       {Text: new("plan")},
+			"signature only":   {Signature: new(claudeThinkingSig)}, // display omitted
+			"text, signed too": {Text: new("plan"), Signature: new(claudeThinkingSig)},
+		} {
+			t.Run(name, func(t *testing.T) {
+				state := NewBedrockResponsesStreamState()
+				state.Model = new(claudeConverseModel)
+				var responses []*schemas.BifrostResponsesStreamResponse
+				chunks := []*BedrockStreamEvent{
+					{Role: new("assistant")},
+					{ContentBlockIndex: new(0), Delta: &BedrockContentBlockDelta{ReasoningContent: first}},
+				}
+				if first.Signature == nil {
+					chunks = append(chunks, &BedrockStreamEvent{ContentBlockIndex: new(0), Delta: &BedrockContentBlockDelta{ReasoningContent: &BedrockReasoningContentText{Signature: new(claudeThinkingSig)}}})
+				}
+				chunks = append(chunks,
+					&BedrockStreamEvent{ContentBlockIndex: new(0), ContentBlockStop: true},
+					&BedrockStreamEvent{ContentBlockIndex: new(1), Delta: &BedrockContentBlockDelta{Text: new("Hi")}},
+					&BedrockStreamEvent{ContentBlockIndex: new(1), ContentBlockStop: true},
+				)
+				for _, chunk := range chunks {
+					converted, bErr, _ := chunk.ToBifrostResponsesStream(len(responses), state)
+					require.Nil(t, bErr)
+					responses = append(responses, converted...)
+				}
+				starts, deltas := invokeStreamFrames(t, responses)
+				require.Equal(t, []string{"thinking", "text"}, starts)
+				require.Contains(t, deltas, "signature_delta", "the signature reaches the client: %v", deltas)
+			})
+		}
+	})
+}
+
+// TestToBedrockInvokeAnthropicResponseSignsClaudeThinkingFromItsLabel pins the InvokeModel
+// reply (/bedrock/model/{id}/invoke, Claude Code in Bedrock mode) on the Claude item every
+// host returns: the text in content, the signature only in the labelled encrypted_content.
+// Each thinking block must come back signed, or the client's next turn is refused.
+func TestToBedrockInvokeAnthropicResponseSignsClaudeThinkingFromItsLabel(t *testing.T) {
+	var reply anthropic.AnthropicMessageResponse
+	require.NoError(t, sonic.Unmarshal([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[`+
+		`{"type":"thinking","thinking":"plan it","signature":"sig-a"},{"type":"thinking","thinking":"","signature":"sig-b"},`+
+		`{"type":"redacted_thinking","data":"redacted-data"},{"type":"text","text":"Hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`), &reply))
+	resp := reply.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	out := toBedrockInvokeAnthropicResponse(resp, claudeConverseModel)
+	var got []string
+	for _, block := range out.Content {
+		switch block.Type {
+		case "thinking":
+			got = append(got, "thinking("+block.Thinking+","+block.Signature+")")
+		case "redacted_thinking":
+			got = append(got, "redacted("+block.Data+")")
+		default:
+			got = append(got, block.Type)
+		}
+	}
+	require.Equal(t, []string{"thinking(plan it,sig-a)", "thinking(,sig-b)", "redacted(redacted-data)", "text"}, got)
+}

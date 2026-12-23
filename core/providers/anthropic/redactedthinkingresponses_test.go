@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -95,7 +94,7 @@ func TestToBifrostResponsesStream_RedactedThinkingLifecycle(t *testing.T) {
 	const data = "EmwKAhgBEgy3vaFTgeKrzXhpwEr_TEST_PAYLOAD"
 	responses := driveResponsesStream(t, redactedThinkingLifecycle(data))
 	// encrypted_content carries Claude's data labelled as redacted thinking.
-	encrypted := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
+	encrypted := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, data)
 
 	// output_item.added carries the reasoning item with the encrypted payload
 	added := findReasoningItemsWithEncryptedContent(responses, schemas.ResponsesStreamResponseTypeOutputItemAdded)
@@ -303,7 +302,7 @@ func TestToBifrostResponsesStream_MixedRedactedAndVisibleThinking(t *testing.T) 
 	if len(encryptedAdded) != 1 {
 		t.Fatalf("want exactly 1 added reasoning item with encrypted content, got %d", len(encryptedAdded))
 	}
-	if got, want := *encryptedAdded[0].ResponsesReasoning.EncryptedContent, providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, encrypted); got != want {
+	if got, want := *encryptedAdded[0].ResponsesReasoning.EncryptedContent, schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, encrypted); got != want {
 		t.Errorf("encrypted content = %q, want %q", got, want)
 	}
 
@@ -680,7 +679,7 @@ func BenchmarkHoldTrailingSignature(b *testing.B) {
 }
 
 // Claude tokens travel labelled in encrypted_content (see
-// providerUtils.ReasoningTokenLabelPrefix). A request to Anthropic's API, InvokeModel,
+// schemas.ReasoningTokenLabelPrefix). A request to Anthropic's API, InvokeModel,
 // Vertex or Azure gets each as the block it came from, with Claude's own value; the
 // /anthropic response gives a client Claude's own value too, and the next turn labels it
 // again. Unlabelled values, from histories older than labels, go out byte for byte.
@@ -688,8 +687,8 @@ func TestClaudeTokenLabelsOnAnthropicRequests(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	data := "EtADCnwIFBgCKkDredactedThinkingPayload+/="
 	signature := "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMsignature"
-	redacted := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
-	signed := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
+	redacted := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, data)
+	signed := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)
 	user := func(text string) schemas.ResponsesMessage {
 		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
 			Content: &schemas.ResponsesMessageContent{ContentStr: new(text)}}

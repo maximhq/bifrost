@@ -1020,3 +1020,37 @@ func TestAnthropicMessagesStreamDeclaresItsCleanup(t *testing.T) {
 	}
 	require.NotZero(t, streaming, "expected at least one streaming Anthropic messages route")
 }
+
+// A thinking block's upstream content_block_start rides the last event its batch converts
+// to, reasoning_summary_part.added, while output_item.added already opened the block in the
+// converter. Forwarding that raw frame on the passthrough opened the block twice, and the
+// Anthropic SDK then drops every delta that follows.
+func TestAnthropicPassthroughDoesNotForwardSummaryPartRawFrame(t *testing.T) {
+	var convert func(*schemas.BifrostContext, *schemas.BifrostResponsesStreamResponse) (string, interface{}, error)
+	for _, route := range createAnthropicMessagesRouteConfig("", nil) {
+		if route.Path == "/v1/messages" && route.StreamConfig != nil {
+			convert = route.StreamConfig.ResponsesStreamResponseConverter
+		}
+	}
+	if convert == nil {
+		t.Fatal("no /v1/messages stream converter")
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-cli/2.1.0 (external, cli)")
+	extra := schemas.BifrostResponseExtraFields{
+		Provider: schemas.Anthropic, OriginalModelRequested: "claude-sonnet-4-5",
+		RawResponse: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+	}
+	for _, typ := range []schemas.ResponsesStreamResponseType{
+		schemas.ResponsesStreamResponseTypeContentPartAdded,
+		schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded,
+	} {
+		eventType, payload, err := convert(ctx, &schemas.BifrostResponsesStreamResponse{Type: typ, ItemID: schemas.Ptr("rs_1"), ExtraFields: extra})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eventType != "" || payload != nil {
+			t.Errorf("%s forwarded %q %v, want nothing", typ, eventType, payload)
+		}
+	}
+}

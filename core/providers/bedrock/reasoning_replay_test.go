@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
@@ -430,7 +431,7 @@ func TestConverseRequiresSignedReasoningFamilyFallback(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.model, func(t *testing.T) {
-			require.Equal(t, tc.want, converseRequiresSignedReasoning(tc.model))
+			require.Equal(t, tc.want, converseRequiresSignedReasoning(context.Background(), tc.model))
 		})
 	}
 }
@@ -439,17 +440,17 @@ func TestConverseRequiresSignedReasoningDatasheetWinsOverFamily(t *testing.T) {
 	t.Run("row can turn it off for a claude id", func(t *testing.T) {
 		const model = "global.anthropic.claude-sonnet-4-6"
 		installBedrockCapabilityRecord(t, model, &schemas.ModelCapabilities{BedrockRequiresSignedReasoning: schemas.Ptr(false)})
-		require.False(t, converseRequiresSignedReasoning(model))
+		require.False(t, converseRequiresSignedReasoning(context.Background(), model))
 	})
 	t.Run("row can turn it on for a nova id", func(t *testing.T) {
 		const model = "amazon.nova-pro-v1:0"
 		installBedrockCapabilityRecord(t, model, &schemas.ModelCapabilities{BedrockRequiresSignedReasoning: schemas.Ptr(true)})
-		require.True(t, converseRequiresSignedReasoning(model))
+		require.True(t, converseRequiresSignedReasoning(context.Background(), model))
 	})
 	t.Run("empty row falls back to the family", func(t *testing.T) {
 		const model = "global.anthropic.claude-sonnet-4-6"
 		installBedrockCapabilityRecord(t, model, &schemas.ModelCapabilities{})
-		require.True(t, converseRequiresSignedReasoning(model))
+		require.True(t, converseRequiresSignedReasoning(context.Background(), model))
 	})
 }
 
@@ -811,11 +812,11 @@ var (
 // claudeRedactedLabel is how Bifrost carries Claude's redacted thinking data in a field
 // with no block type, and claudeSignatureLabel how it carries a Claude signature there.
 func claudeRedactedLabel(data string) string {
-	return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
+	return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, data)
 }
 
 func claudeSignatureLabel(signature string) string {
-	return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
+	return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)
 }
 
 // claudeRedactedTurn is a Converse assistant turn mixing redacted and signed thinking,
@@ -923,8 +924,9 @@ func TestConverseRedactedThinkingReplaysAsRedactedContent(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, out.Output, 4, "one reasoning item per thinking block, then the message")
 		require.Equal(t, claudeRedactedLabel(claudeRedactedData1), *out.Output[0].ResponsesReasoning.EncryptedContent)
-		require.Nil(t, out.Output[1].ResponsesReasoning.EncryptedContent, "the signature stays on its content block")
-		require.Equal(t, claudeThinkingSig, *out.Output[1].Content.ContentBlocks[0].Signature)
+		require.Equal(t, claudeSignatureLabel(claudeThinkingSig), *out.Output[1].ResponsesReasoning.EncryptedContent, "the signature is labelled in encrypted_content")
+		require.Nil(t, out.Output[1].Content, "and the text, empty here (display omitted), is in summary only")
+		require.Empty(t, out.Output[1].ResponsesReasoning.Summary)
 		require.Equal(t, claudeRedactedLabel(claudeRedactedData2), *out.Output[2].ResponsesReasoning.EncryptedContent)
 		ids := map[string]bool{}
 		for _, item := range out.Output[:3] {
@@ -948,7 +950,7 @@ func TestConverseRedactedThinkingReplaysAsRedactedContent(t *testing.T) {
 				out.Output[i].Content = nil
 			}
 		}
-		requireClaudeTurnReplayed(t, replayToConverse(t, claudeConverseModel, out.Output), false)
+		requireClaudeTurnReplayed(t, replayToConverse(t, claudeConverseModel, out.Output), true)
 	})
 
 	t.Run("streamed turn replays every block in place", func(t *testing.T) {
@@ -1344,7 +1346,7 @@ func TestAnthropicRouteGetsClaudeDataForConverseRedactedThinking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, claudeRedactedData1, gjson.GetBytes(raw, "0.data").String(), "%s", raw)
 	require.Equal(t, claudeRedactedData2, gjson.GetBytes(raw, "2.data").String(), "%s", raw)
-	require.NotContains(t, string(raw), providerUtils.ReasoningTokenLabelPrefix)
+	require.NotContains(t, string(raw), schemas.ReasoningTokenLabelPrefix)
 
 	next := &anthropic.AnthropicMessageRequest{
 		Model:     "bedrock/" + claudeConverseModel,
@@ -1535,7 +1537,7 @@ func requireNoLabelAndRightBlocks(t *testing.T, body any) {
 	raw, err := sonic.Marshal(body)
 	require.NoError(t, err)
 	wire := string(raw)
-	require.NotContains(t, wire, providerUtils.ReasoningTokenLabelPrefix, "a label left the gateway: %s", wire)
+	require.NotContains(t, wire, schemas.ReasoningTokenLabelPrefix, "a label left the gateway: %s", wire)
 	require.NotContains(t, wire, "bifrost:converse_redacted", "%s", wire)
 	redactedValues := map[string]bool{claudeRedactedData1: true, claudeRedactedData2: true, claudeRedactedBlob1: true, claudeRedactedBlob2: true}
 	walkJSON(gjson.Parse(wire), func(object gjson.Result) {
@@ -1881,5 +1883,498 @@ func BenchmarkClaudeReasoningRoundTrip(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Each form a Claude thinking item comes back in from Responses clients reaches Claude on
+// Bedrock as the one signed thinking block it came from: the stored histories of every
+// earlier release (content only), the clients that rebuild items from summary and
+// encrypted_content (Codex, LangChain streaming, the AI SDK), pass-through clients (every
+// field), and the clients that keep content text but not its signature (Codex, pydantic-ai).
+func TestEveryClaudeThinkingReplayShapeReachesBedrockSigned(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	label := new(claudeSignatureLabel(claudeThinkingSig))
+	for _, text := range []string{"plan", ""} {
+		summary := []schemas.ResponsesReasoningSummary{}
+		if text != "" {
+			summary = []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: text}}
+		}
+		content := func(signature *string) *schemas.ResponsesMessageContent {
+			return &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{reasoningTextBlock(text, signature)}}
+		}
+		shapes := map[string]schemas.ResponsesMessage{
+			"content only":                              {Content: content(new(claudeThinkingSig)), ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}},
+			"summary and encrypted_content":             {ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary, EncryptedContent: label}},
+			"every field":                               {Content: content(new(claudeThinkingSig)), ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary, EncryptedContent: label}},
+			"unsigned content beside encrypted_content": {Content: content(nil), ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary, EncryptedContent: label}},
+			"unsigned content, empty summary":           {Content: content(nil), ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: label}},
+		}
+		for name, item := range shapes {
+			item.ID, item.Type = new("rs_1"), new(schemas.ResponsesMessageTypeReasoning)
+			sinks := map[string]func(t *testing.T) gjson.Result{
+				"converse": func(t *testing.T) gjson.Result {
+					return replayToConverse(t, claudeConverseModel, []schemas.ResponsesMessage{item, {Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+						Content: &schemas.ResponsesMessageContent{ContentStr: new("Hi")}}})
+				},
+				"invoke": func(t *testing.T) gjson.Result {
+					raw, err := sonic.Marshal(item)
+					require.NoError(t, err)
+					var echoed schemas.ResponsesMessage
+					require.NoError(t, json.Unmarshal(raw, &echoed))
+					req := &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "us.anthropic.claude-opus-5-5", Input: []schemas.ResponsesMessage{
+						{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}},
+						echoed,
+						{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("again")}},
+					}}
+					body, bErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, (&BedrockProvider{}).invokeBuildConfig(req.Model, false, true, nil))
+					require.Nil(t, bErr)
+					return gjson.GetBytes(body, "messages.1.content")
+				},
+			}
+			for sinkName, sink := range sinks {
+				t.Run(sinkName+"/"+name+"/text="+text, func(t *testing.T) {
+					var signed []gjson.Result
+					for _, block := range sink(t).Array() {
+						if rt := block.Get("reasoningContent.reasoningText"); rt.Exists() {
+							signed = append(signed, rt)
+						} else if block.Get("type").String() == "thinking" {
+							signed = append(signed, block.Get("@this"))
+						} else {
+							require.False(t, block.Get("reasoningContent.redactedContent").Exists() || block.Get("type").String() == "redacted_thinking",
+								"a signature replayed as redacted thinking: %s", block.Raw)
+						}
+					}
+					require.Len(t, signed, 1, "one signed thinking block: %v", signed)
+					require.Equal(t, claudeThinkingSig, signed[0].Get("signature").String(), "%s", signed[0].Raw)
+					thinking := signed[0].Get("text")
+					if !thinking.Exists() {
+						thinking = signed[0].Get("thinking")
+					}
+					require.Equal(t, text, thinking.String(), "%s", signed[0].Raw)
+				})
+			}
+		}
+	}
+}
+
+// A conversation that moves from Claude to another model family carries Claude's reasoning
+// in its history. The other model can verify none of it, and forwarding the token costs a
+// 400 and the fail-soft strip-and-retry on every such turn, so a non-Claude target gets
+// none of Claude's reasoning items. A Claude model behind an OpenAI-shaped host still gets
+// the token, which is gated by model family and not by host.
+// claudeBase64Sig and claudeBase64Data are a Claude signature and redacted data in the
+// standard base64 Claude returns them in.
+const (
+	claudeBase64Sig  = "EqQBCkYIBxgCKkBjbGF1ZGUtdGhpbmtpbmctc2lnbmF0dXJlLWJ5dGVzAA=="
+	claudeBase64Data = "EmwKAhgBEgxjbGF1ZGUtcmVkYWN0ZWQtdGhpbmtpbmctZGF0YQ=="
+)
+
+func TestClaudeReasoningIsNotSentToOtherModelFamilies(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	anthropicTurn := &anthropic.AnthropicMessageResponse{
+		ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-sonnet-5-5",
+		Content: []anthropic.AnthropicContentBlock{
+			{Type: anthropic.AnthropicContentBlockTypeRedactedThinking, Data: new(claudeRedactedData1)},
+			{Type: anthropic.AnthropicContentBlockTypeThinking, Thinking: new("plan"), Signature: new(claudeThinkingSig)},
+			{Type: anthropic.AnthropicContentBlockTypeText, Text: new("Hi")},
+		},
+	}
+	sources := map[string]func(t *testing.T) []schemas.ResponsesMessage{
+		"Anthropic response": func(t *testing.T) []schemas.ResponsesMessage {
+			return anthropicTurn.ToBifrostResponsesResponse(ctx).Output
+		},
+		"Converse response": func(t *testing.T) []schemas.ResponsesMessage {
+			out, err := (&BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+				Role: BedrockMessageRoleAssistant, Content: claudeRedactedTurn(),
+			}}}).ToBifrostResponsesResponse(ctx, claudeConverseModel)
+			require.NoError(t, err)
+			return out.Output
+		},
+		"Converse stream": func(t *testing.T) []schemas.ResponsesMessage {
+			return streamClaudeRedactedTurn(t, claudeConverseModel)
+		},
+		"Converse stream, summarised thinking": func(t *testing.T) []schemas.ResponsesMessage {
+			return streamConverseReasoning(t, claudeConverseModel,
+				&BedrockReasoningContentText{Text: new("plan")}, &BedrockReasoningContentText{Signature: new(claudeThinkingSig)})
+		},
+		// Claude's real signatures and redacted data are standard base64, which a converter
+		// that decodes a token of its own (Gemini's thought signatures) would accept.
+		"Anthropic response, base64 tokens": func(t *testing.T) []schemas.ResponsesMessage {
+			return (&anthropic.AnthropicMessageResponse{ID: "msg_2", Type: "message", Role: "assistant", Model: "claude-sonnet-5-5",
+				Content: []anthropic.AnthropicContentBlock{
+					{Type: anthropic.AnthropicContentBlockTypeRedactedThinking, Data: new(claudeBase64Data)},
+					{Type: anthropic.AnthropicContentBlockTypeThinking, Thinking: new("plan"), Signature: new(claudeBase64Sig)},
+					{Type: anthropic.AnthropicContentBlockTypeText, Text: new("Hi")},
+				}}).ToBifrostResponsesResponse(ctx).Output
+		},
+		"Converse stream, base64 signature": func(t *testing.T) []schemas.ResponsesMessage {
+			return streamConverseReasoning(t, claudeConverseModel,
+				&BedrockReasoningContentText{Text: new("plan")}, &BedrockReasoningContentText{Signature: new(claudeBase64Sig)})
+		},
+	}
+	request := func(provider schemas.ModelProvider, model string, input []schemas.ResponsesMessage) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: input,
+			Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: new("high")}}}
+	}
+	sinks := map[string]func(t *testing.T, input []schemas.ResponsesMessage) any{
+		"OpenAI": func(t *testing.T, input []schemas.ResponsesMessage) any {
+			return openai.ToOpenAIResponsesRequest(ctx, request(schemas.OpenAI, "gpt-5.4-mini", input))
+		},
+		"Gemini": func(t *testing.T, input []schemas.ResponsesMessage) any {
+			out, err := gemini.ToGeminiResponsesRequest(ctx, request(schemas.Gemini, "gemini-3-flash-preview", input))
+			require.NoError(t, err)
+			return out
+		},
+		"Gemini interactions": func(t *testing.T, input []schemas.ResponsesMessage) any {
+			out, err := gemini.ToGeminiInteractionsRequest(request(schemas.Gemini, "gemini-3-flash-preview", input))
+			require.NoError(t, err)
+			return out
+		},
+		"Cohere": func(t *testing.T, input []schemas.ResponsesMessage) any {
+			out, err := cohere.ToCohereResponsesRequest(request(schemas.Cohere, "command-a-reasoning-08-2025", input))
+			require.NoError(t, err)
+			return out
+		},
+	}
+	claudeTokens := []string{claudeThinkingSig, claudeRedactedData1, claudeRedactedData2, claudeRedactedBlob1, claudeRedactedBlob2, claudeBase64Sig, claudeBase64Data}
+	for sourceName, source := range sources {
+		for sinkName, sink := range sinks {
+			t.Run(sourceName+" -> "+sinkName, func(t *testing.T) {
+				raw, err := sonic.Marshal(sink(t, echoBetweenUserTurns(t, source(t))))
+				require.NoError(t, err)
+				for _, token := range claudeTokens {
+					require.NotContains(t, string(raw), token, "a Claude token reached a %s upstream: %s", sinkName, raw)
+				}
+				require.Contains(t, string(raw), "again", "the rest of the conversation is kept: %s", raw)
+			})
+		}
+		t.Run(sourceName+" -> Claude on OpenRouter", func(t *testing.T) {
+			// OpenAI-shaped hosts already send encrypted_content to OpenAI reasoning models
+			// only; what the family gate keeps here is the item itself.
+			raw, err := sonic.Marshal(openai.ToOpenAIResponsesRequest(ctx, request(schemas.OpenRouter, "anthropic/claude-sonnet-5.5", echoBetweenUserTurns(t, source(t)))))
+			require.NoError(t, err)
+			require.Contains(t, string(raw), `"type":"reasoning"`, "a Claude model keeps its reasoning items on any host: %s", raw)
+		})
+	}
+}
+
+// requireSDKAccumulatesReasoning checks a stream on the wire the way the OpenAI SDKs' stream
+// helpers (openai-node responses.stream()) accumulate it: each event names an item that was
+// added, a summary part is added before any event for it, a reasoning content part is added
+// at the end of its item's content, and every delta is a string.
+func requireSDKAccumulatesReasoning(t *testing.T, responses []*schemas.BifrostResponsesStreamResponse) {
+	t.Helper()
+	items := map[int64]string{}
+	summaryParts := map[int64]int64{}
+	contentParts := map[int64]int64{}
+	for _, response := range responses {
+		wire := response.WithDefaults()
+		if wire == nil {
+			continue
+		}
+		raw, err := sonic.Marshal(wire)
+		require.NoError(t, err)
+		event := gjson.ParseBytes(raw)
+		index := event.Get("output_index").Int()
+		if id := event.Get("item_id"); id.Exists() {
+			require.Equal(t, items[index], id.String(), "event names another item: %s", raw)
+		}
+		switch event.Get("type").String() {
+		case "response.output_item.added":
+			require.Equal(t, int64(len(items)), index, "missing output at index: %s", raw)
+			items[index] = event.Get("item.id").String()
+		case "response.reasoning_summary_part.added":
+			require.Equal(t, summaryParts[index], event.Get("summary_index").Int(), "missing content at index: %s", raw)
+			summaryParts[index]++
+		case "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_summary_part.done":
+			require.Less(t, event.Get("summary_index").Int(), summaryParts[index], "missing content at index: %s", raw)
+			if event.Get("type").String() == "response.reasoning_summary_text.delta" {
+				require.Equal(t, gjson.String, event.Get("delta").Type, "delta must be a string: %s", raw)
+			}
+		case "response.content_part.added":
+			if event.Get("part.type").String() == "reasoning_text" {
+				require.Equal(t, contentParts[index], event.Get("content_index").Int(), "missing content at index: %s", raw)
+				contentParts[index]++
+			}
+		}
+	}
+}
+
+// Converse's Claude thinking streams as the OpenAI Responses events for a summarised
+// reasoning item, and its output_item.done item carries the same replay fields as every
+// other Claude path: content with the signed text, the text in summary, the labelled
+// signature in encrypted_content.
+func TestConverseStreamClaudeThinkingEventsFollowTheSpec(t *testing.T) {
+	for name, deltas := range map[string][]*BedrockReasoningContentText{
+		"text then signature": {{Text: new("plan")}, {Signature: new(claudeThinkingSig)}},
+		"signature with text": {{Text: new("pl")}, {Text: new("an"), Signature: new(claudeThinkingSig)}},
+		"display omitted":     {{Signature: new(claudeThinkingSig)}},
+		"text signed at once": {{Text: new("plan"), Signature: new(claudeThinkingSig)}},
+		"redacted thinking":   {{RedactedContent: new(claudeRedactedBlob1)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := NewBedrockResponsesStreamState()
+			state.Model = new(claudeConverseModel)
+			var responses []*schemas.BifrostResponsesStreamResponse
+			emit := func(chunk *BedrockStreamEvent) {
+				converted, bErr, _ := chunk.ToBifrostResponsesStream(len(responses), state)
+				require.Nil(t, bErr)
+				responses = append(responses, converted...)
+			}
+			emit(&BedrockStreamEvent{Role: new("assistant")})
+			for _, delta := range deltas {
+				emit(&BedrockStreamEvent{ContentBlockIndex: new(0), Delta: &BedrockContentBlockDelta{ReasoningContent: delta}})
+			}
+			emit(&BedrockStreamEvent{ContentBlockIndex: new(1), Delta: &BedrockContentBlockDelta{Text: new("Hi")}})
+			emit(&BedrockStreamEvent{StopReason: new("end_turn")})
+			responses = append(responses, FinalizeBedrockStream(state, len(responses), &schemas.ResponsesResponseUsage{}, nil)...)
+			requireSDKAccumulatesReasoning(t, responses)
+
+			var done []schemas.ResponsesMessage
+			for _, r := range responses {
+				require.False(t, r.Part != nil && r.Part.Type == schemas.ResponsesOutputMessageContentTypeReasoning,
+					"reasoning streams as a summary part, not a content part: %s", r.Type)
+				if r.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && r.Item != nil && *r.Item.Type == schemas.ResponsesMessageTypeReasoning {
+					done = append(done, *r.Item)
+				}
+			}
+			// What a client streams is the thinking text: the summary deltas add up to it.
+			streamed := ""
+			for _, r := range responses {
+				if r.Type == schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta && r.Delta != nil {
+					streamed += *r.Delta
+				}
+			}
+			if deltas[0].RedactedContent != nil {
+				require.Empty(t, streamed, "redacted thinking streams no text")
+				requireReplayableClaudeReasoning(t, done, map[string]string{}, []string{claudeRedactedData1})
+				return
+			}
+			text := ""
+			for _, delta := range deltas {
+				if delta.Text != nil {
+					text += *delta.Text
+				}
+			}
+			require.Equal(t, text, streamed, "the summary deltas build the thinking text")
+			requireReplayableClaudeReasoning(t, done, map[string]string{claudeThinkingSig: text}, nil)
+		})
+	}
+}
+
+// A chat client served through the Responses API (a chat request routed to Responses, the
+// MCP agent) gets Claude's turn bridged by schemas.ToChatMessages, and replays its
+// reasoning_details on the next turn. Each signed thinking block reaches Claude once.
+func TestClaudeResponsesTurnBridgedToChatReplaysOnce(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	turn := &anthropic.AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-sonnet-5-5",
+		Content: []anthropic.AnthropicContentBlock{
+			{Type: anthropic.AnthropicContentBlockTypeThinking, Thinking: new("plan"), Signature: new(claudeThinkingSig)},
+			{Type: anthropic.AnthropicContentBlockTypeText, Text: new("Hi")},
+		}}
+	chat := turn.ToBifrostResponsesResponse(ctx).ToBifrostChatResponse()
+	raw, err := sonic.Marshal(chat.Choices[0].ChatNonStreamResponseChoice.Message)
+	require.NoError(t, err)
+	var echoed schemas.ChatMessage
+	require.NoError(t, json.Unmarshal(raw, &echoed))
+	request := func(provider schemas.ModelProvider, model string) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{Provider: provider, Model: model, Input: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}},
+			echoed,
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("again")}},
+		}, Params: &schemas.ChatParameters{MaxCompletionTokens: new(2048), Reasoning: &schemas.ChatReasoning{Effort: new("high")}}}
+	}
+	t.Run("Anthropic", func(t *testing.T) {
+		out, err := anthropic.ToAnthropicChatRequest(ctx, request(schemas.Anthropic, "claude-sonnet-5-5"))
+		require.NoError(t, err)
+		wire, err := sonic.Marshal(out)
+		require.NoError(t, err)
+		require.Equal(t, 1, strings.Count(string(wire), claudeThinkingSig), "%s", wire)
+	})
+	t.Run("Converse", func(t *testing.T) {
+		out, err := ToBedrockChatCompletionRequest(ctx, request(schemas.Bedrock, claudeConverseModel))
+		require.NoError(t, err)
+		wire, err := sonic.Marshal(out)
+		require.NoError(t, err)
+		require.Equal(t, 1, strings.Count(string(wire), claudeThinkingSig), "%s", wire)
+	})
+}
+
+// TestConverseReplayKeepsClaudeSignatureForAnOpaqueModel covers Claude reached through an
+// application inference profile ARN, which names no model: bare, or through an alias whose
+// model_family says Claude but whose model_name is unset. Claude verifies the signature on
+// every thinking block it is handed back, so the replay must keep it. A model Bifrost does
+// recognise keeps its own rule: Nova gets no signature, and unsigned thinking stays unsigned.
+func TestConverseReplayKeepsClaudeSignatureForAnOpaqueModel(t *testing.T) {
+	const profileARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+	plain := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	}
+	familyAlias := func() *schemas.BifrostContext {
+		ctx := plain()
+		ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "team-model",
+			Config: &schemas.AliasConfig{ModelID: profileARN, ModelFamily: new(schemas.ModelFamilyAnthropic)}})
+		return ctx
+	}
+	user := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: new("q")}}
+	labelled := schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+		Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{reasoningTextBlock("plan", nil)}},
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "plan"}}, EncryptedContent: new(claudeSignatureLabel(claudeThinkingSig))}}
+	onContent := schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+		Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{reasoningTextBlock("plan", new(claudeThinkingSig))}},
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}}
+	unsigned := schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+		Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{reasoningTextBlock("plan", nil)}},
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}}
+	answer := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("Hi")}}}}
+
+	thinkingOf := func(t *testing.T, ctx *schemas.BifrostContext, model string, item schemas.ResponsesMessage) *BedrockReasoningContentText {
+		t.Helper()
+		msgs, _, err := ConvertBifrostMessagesToBedrockMessages(ctx, model, []schemas.ResponsesMessage{user, item, answer, user}, false)
+		require.NoError(t, err)
+		require.Len(t, msgs, 3)
+		for _, block := range msgs[1].Content {
+			if block.ReasoningContent != nil && block.ReasoningContent.ReasoningText != nil {
+				return block.ReasoningContent.ReasoningText
+			}
+		}
+		return nil
+	}
+	for name, tc := range map[string]struct {
+		ctx   *schemas.BifrostContext
+		model string
+	}{
+		"bare inference profile ARN":            {plain(), profileARN},
+		"ARN alias with model_family anthropic": {familyAlias(), profileARN},
+		"Claude model id (unchanged)":           {plain(), claudeConverseModel},
+	} {
+		for shape, item := range map[string]schemas.ResponsesMessage{"signature in the label": labelled, "signature on the content block": onContent} {
+			got := thinkingOf(t, tc.ctx, tc.model, item)
+			require.NotNil(t, got, "%s, %s: thinking dropped", name, shape)
+			require.NotNil(t, got.Signature, "%s, %s: signature dropped", name, shape)
+			require.Equal(t, claudeThinkingSig, *got.Signature, "%s, %s", name, shape)
+			require.Equal(t, "plan", *got.Text, "%s, %s", name, shape)
+		}
+	}
+
+	t.Run("a recognised model keeps its own rule", func(t *testing.T) {
+		if got := thinkingOf(t, plain(), "us.amazon.nova-pro-v1:0", labelled); got != nil {
+			require.Nil(t, got.Signature, "Nova verifies no signature and takes none")
+		}
+		got := thinkingOf(t, plain(), profileARN, unsigned)
+		require.NotNil(t, got, "unsigned thinking still replays to an opaque model")
+		require.Nil(t, got.Signature)
+		require.Equal(t, "plan", *got.Text)
+	})
+
+	t.Run("chat replay", func(t *testing.T) {
+		for name, ctx := range map[string]*schemas.BifrostContext{"bare ARN": plain(), "family alias": familyAlias()} {
+			req := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: profileARN, Params: &schemas.ChatParameters{}, Input: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("q")}},
+				{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("Hi")}, ChatAssistantMessage: &schemas.ChatAssistantMessage{
+					ReasoningDetails: []schemas.ChatReasoningDetails{{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: new(claudeSignatureLabel(claudeThinkingSig))}}}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("q2")}},
+			}}
+			out, err := ToBedrockChatCompletionRequest(ctx, req)
+			require.NoError(t, err)
+			wire, err := sonic.Marshal(out.Messages[1].Content)
+			require.NoError(t, err)
+			require.Contains(t, string(wire), `"signature":"`+claudeThinkingSig+`"`, "%s: %s", name, wire)
+		}
+	})
+}
+
+// TestConverseReplayGivesClaudeSignatureOnlyToModelsThatKeepIt pins that a model which takes
+// no reasoning signature (Nova, DeepSeek) gets Claude's thinking text without Claude's
+// signature, whichever shape the item comes back in. A Claude item carries its signature in
+// its label and its text in summary, and that shape takes the item-token path, which must
+// strip the signature as the content-block path always has.
+func TestConverseReplayGivesClaudeSignatureOnlyToModelsThatKeepIt(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	anthropicTurn := func(thinking string) []schemas.ResponsesMessage {
+		return (&anthropic.AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-sonnet-5-5",
+			Content: []anthropic.AnthropicContentBlock{
+				{Type: anthropic.AnthropicContentBlockTypeThinking, Thinking: new(thinking), Signature: new(claudeThinkingSig)},
+				{Type: anthropic.AnthropicContentBlockTypeText, Text: new("Hi")},
+			}}).ToBifrostResponsesResponse(ctx).Output
+	}
+	converseTurn := func(t *testing.T) []schemas.ResponsesMessage {
+		out, err := (&BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{Role: BedrockMessageRoleAssistant,
+			Content: []BedrockContentBlock{
+				{ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new("plan"), Signature: new(claudeThinkingSig)}}},
+				{Text: new("Hi")},
+			}}}}).ToBifrostResponsesResponse(ctx, claudeConverseModel)
+		require.NoError(t, err)
+		return out.Output
+	}
+	answer := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("Hi")}}}}
+	item := func(content *schemas.ResponsesMessageContent, summary []schemas.ResponsesReasoningSummary, encrypted *string) []schemas.ResponsesMessage {
+		return []schemas.ResponsesMessage{{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning), Content: content,
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary, EncryptedContent: encrypted}}, answer}
+	}
+	text := func(signature *string) *schemas.ResponsesMessageContent {
+		return &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{reasoningTextBlock("plan", signature)}}
+	}
+	sources := map[string]struct {
+		turn     func(t *testing.T) []schemas.ResponsesMessage
+		thinking string
+	}{
+		"Anthropic reply": {func(*testing.T) []schemas.ResponsesMessage { return anthropicTurn("plan") }, "plan"},
+		"Anthropic reply, thinking display omitted": {func(*testing.T) []schemas.ResponsesMessage { return anthropicTurn("") }, ""},
+		"Converse reply": {converseTurn, "plan"},
+		"Converse stream": {func(t *testing.T) []schemas.ResponsesMessage {
+			return streamConverseReasoning(t, claudeConverseModel, &BedrockReasoningContentText{Text: new("plan")}, &BedrockReasoningContentText{Signature: new(claudeThinkingSig)})
+		}, "plan"},
+		"text beside the label (Codex)": {func(*testing.T) []schemas.ResponsesMessage {
+			return item(text(nil), []schemas.ResponsesReasoningSummary{}, new(claudeSignatureLabel(claudeThinkingSig)))
+		}, "plan"},
+		"signature on the content block (v2.10 shape)": {func(*testing.T) []schemas.ResponsesMessage {
+			return item(text(new(claudeThinkingSig)), []schemas.ResponsesReasoningSummary{}, nil)
+		}, "plan"},
+	}
+	for name, source := range sources {
+		for _, model := range []string{"us.amazon.nova-pro-v1:0", "us.deepseek.r1-v1:0"} {
+			content := replayToConverse(t, model, source.turn(t))
+			require.NotContains(t, content.Raw, claudeThinkingSig, "%s -> %s: Claude's signature reached a model that takes none: %s", name, model, content.Raw)
+			if source.thinking != "" {
+				require.Contains(t, content.Raw, `"text":"`+source.thinking+`"`, "%s -> %s: the thinking text is still replayed: %s", name, model, content.Raw)
+			}
+		}
+		content := replayToConverse(t, claudeConverseModel, source.turn(t))
+		require.Contains(t, content.Raw, claudeThinkingSig, "%s -> Claude: the signature still goes to Claude: %s", name, content.Raw)
+	}
+}
+
+// TestConverseClaudeSignatureNeverDependsOnInclude pins that a Claude thinking item carries
+// its labelled signature whether or not the request asked for
+// include: ["reasoning.encrypted_content"]. OpenAI gates encrypted reasoning on it, but the
+// Claude signature is required to replay the turn, and the AI SDK sends no include for a
+// model id it does not know as OpenAI's.
+func TestConverseClaudeSignatureNeverDependsOnInclude(t *testing.T) {
+	body := `{"output":{"message":{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"plan","signature":"` + claudeThinkingSig + `"}}},{"text":"Hi"}]}},"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+	for name, params := range map[string]*schemas.ResponsesParameters{
+		"no parameters":             nil,
+		"no include":                {},
+		"include without reasoning": {Include: []string{"web_search_call.action.sources"}},
+		"include with reasoning":    {Include: []string{"reasoning.encrypted_content"}},
+	} {
+		req := testResponsesRequest()
+		req.Model = claudeConverseModel
+		req.Params = params
+		resp, bErr := newTestProviderWithServer(t, ts).Responses(testBedrockCtx(), testBedrockKey(), req)
+		require.Nil(t, bErr, name)
+		require.NotEmpty(t, resp.Output, name)
+		reasoning := resp.Output[0].ResponsesReasoning
+		require.NotNil(t, reasoning, name)
+		require.NotNil(t, reasoning.EncryptedContent, "%s: the signature must not depend on include", name)
+		require.Equal(t, claudeSignatureLabel(claudeThinkingSig), *reasoning.EncryptedContent, name)
 	}
 }
