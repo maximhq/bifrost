@@ -475,4 +475,9 @@ func TestCommunityMCPLibraryKeenableEntry(t *testing.T) {
 	require.Equal(t, "https://api.keenable.ai/mcp", keenable.ConnectionURL)
 	require.Equal(t, schemas.MCPAuthTypeHeaders, keenable.AuthType)
 	require.Equal(t, []string{"X-API-Key"}, keenable.RequiredHeaderKeys)
+	require.Equal(t, "Search", keenable.Category)
+	require.Equal(t, "Keenable", keenable.Publisher)
+	require.Equal(t, "https://docs.keenable.ai/mcp-server", keenable.DocsURL)
+	require.Equal(t, "https://github.com/keenableai.png", keenable.IconURL)
+	require.Equal(t, []string{"keenable", "search", "web", "content-extraction", "research"}, keenable.Tags)
 }
