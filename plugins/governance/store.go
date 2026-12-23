@@ -5637,7 +5637,10 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 
 func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
 	requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
-	access := requestAccess(ctx, ctx.Grant().Access(), gs.modelCatalog, gs.inMemoryStore, provider, requestType, false)
+	access := ctx.Grant().Access()
+	if access != nil && runsAsWritten(ctx) {
+		access = literalAccessFor(access, gs.modelCatalog, gs.inMemoryStore, callerCredentialServes(ctx, gs.inMemoryStore, provider, requestType))
+	}
 	budgets, rateLimits, _ := gs.GatherLimits(ctx, access, provider, model)
 	status := &BudgetAndRateLimitStatus{}
 

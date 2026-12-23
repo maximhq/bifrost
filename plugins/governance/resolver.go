@@ -171,7 +171,10 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 		// A batch item's model, and any request whose credential bypasses key selection (a direct
 		// key, or a bearer that is the credential itself), reaches the provider as written: no key
 		// alias is resolved for it, so it is held to its literal name.
-		modelAccess := requestAccess(ctx, access, r.modelCatalog, r.governanceInMemoryStore, provider, requestType, evaluationRequest.LiteralModel)
+		modelAccess := access
+		if evaluationRequest.LiteralModel || runsAsWritten(ctx) {
+			modelAccess = literalAccessFor(access, r.modelCatalog, r.governanceInMemoryStore, callerCredentialServes(ctx, r.governanceInMemoryStore, provider, requestType))
+		}
 		if !modelAccess.IsModelAllowed(string(provider), model) {
 			return &EvaluationResult{
 				Decision: DecisionModelBlocked,
@@ -316,17 +319,6 @@ func reasonFromErr(err error, decision Decision) string {
 		return err.Error()
 	}
 	return fmt.Sprintf("policy violation (%s)", decision)
-}
-
-// requestAccess is the access a request's model is matched against: access itself when key selection
-// resolves the model, and its literal form when the model reaches the provider as written (literal, a
-// direct key, or skip key selection). Admission, limit settlement, limit usage for routing and
-// model listings all take it from here, so they answer alike for one request.
-func requestAccess(ctx *schemas.BifrostContext, access schemas.Access, catalog *modelcatalog.ModelCatalog, store InMemoryStore, provider schemas.ModelProvider, requestType schemas.RequestType, literal bool) schemas.Access {
-	if access == nil || (!literal && !runsAsWritten(ctx)) {
-		return access
-	}
-	return literalAccessFor(access, catalog, store, callerCredentialServes(ctx, store, provider, requestType))
 }
 
 // plainModelName reports whether every provider reads model as the name it is. A provider that puts the

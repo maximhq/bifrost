@@ -808,7 +808,10 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 		if g == nil {
 			return nil, nil
 		}
-		access := requestAccess(ctx, g.Access(), p.modelCatalog, p.inMemoryStore, evaluationRequest.Provider, evaluationRequest.RequestType, evaluationRequest.LiteralModel)
+		access := g.Access()
+		if access != nil && runsAsWritten(ctx) {
+			access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, callerCredentialServes(ctx, p.inMemoryStore, evaluationRequest.Provider, evaluationRequest.RequestType))
+		}
 		return resolveLimitsWith(ctx, p.store, access, evaluationRequest.Provider, evaluationRequest.Model)
 	}()
 
@@ -1103,7 +1106,7 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 
 // ResolveFallbackAccess is the access a fallback on provider will be matched against, asked before
 // the chain runs. Core drops the first attempt's direct key and key pins before any fallback, so none
-// of them counts; a token that skips key selection stays (see requestAccess). A key the fallback
+// of them counts; a token that skips key selection stays (see callerCredentialServes). A key the fallback
 // itself pins is not known here, so an alias is judged over every key the permit allows.
 func (p *GovernancePlugin) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
 	access, err := p.ResolveAccess(ctx)
@@ -1168,7 +1171,7 @@ func contextOf(ctx *schemas.BifrostContext) context.Context {
 // no key that can serve the name, and core refuses that request at key selection anyway; so the
 // common alias request reads nothing from the context. A request that runs as written (a direct key,
 // skip key selection) never has an alias resolved, but is admitted on the literal access (see
-// requestAccess), so this access never decides what such a request may use.
+// literalAccessFor), so this access never decides what such a request may use.
 func allowedThroughKeys(ctx context.Context, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, allowed, keyIDs []string) bool {
 	if providerConfig == nil || !modelcatalog.HasKeyAliases(providerConfig.Keys) {
 		return catalog.IsModelAllowedForProvider(provider, model, providerConfig, schemas.WhiteList(allowed))
@@ -1797,17 +1800,20 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// call that has already happened, and resolving now would answer for whatever configuration has
 	// become in the meantime.
 	access := ctx.Grant().Access()
+	if access != nil && (requestType == schemas.ListModelsRequest || requestType == schemas.PassthroughRequest) && runsAsWritten(ctx) {
+		access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, callerCredentialServes(ctx, p.inMemoryStore, provider, requestType))
+	}
 
 	// A request that presented something sees only the models it may use, and a credential that
 	// resolved to nothing lists nothing. A request that presented nothing is unrestricted and its
 	// listing is left alone, as is an ungranted user the caller asked to have admitted.
 	if requestType == schemas.ListModelsRequest && result != nil && result.ListModelsResponse != nil &&
 		((presentedGrantBearingCredential(ctx) && !ungrantedUserAdmitted(ctx)) || access != nil) {
-		result.ListModelsResponse.Data = p.filterModelsForAccess(requestAccess(ctx, access, p.modelCatalog, p.inMemoryStore, provider, requestType, false), result.ListModelsResponse.Data)
+		result.ListModelsResponse.Data = p.filterModelsForAccess(access, result.ListModelsResponse.Data)
 	}
 	if requestType == schemas.PassthroughRequest && result != nil && result.PassthroughResponse != nil &&
 		((presentedGrantBearingCredential(ctx) && !ungrantedUserAdmitted(ctx)) || access != nil) {
-		p.filterPassthroughModelList(ctx, requestAccess(ctx, access, p.modelCatalog, p.inMemoryStore, provider, requestType, false), string(provider), result.PassthroughResponse)
+		p.filterPassthroughModelList(ctx, access, string(provider), result.PassthroughResponse)
 	}
 
 	// Build pricing scopes from context using the governance VK ID (not the raw VK token)

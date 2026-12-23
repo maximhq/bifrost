@@ -2167,9 +2167,9 @@ func BenchmarkLiteralAccessFor(b *testing.B) {
 	}
 }
 
-// BenchmarkRequestAccess is what every model check pays to choose its access: "stored" is a request
+// BenchmarkCallerCredentialAccess is what every model check pays to choose its access: "stored" is a request
 // served by a configured key, "direct" one that brings its own.
-func BenchmarkRequestAccess(b *testing.B) {
+func BenchmarkCallerCredentialAccess(b *testing.B) {
 	plugin := callerCredentialPlugin(b, schemas.Anthropic, nil, nil, buildProviderConfig("anthropic", []string{"*"}))
 	for _, name := range []string{"stored", "direct"} {
 		b.Run(name, func(b *testing.B) {
@@ -2181,7 +2181,9 @@ func BenchmarkRequestAccess(b *testing.B) {
 			require.NoError(b, err)
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = requestAccess(ctx, access, plugin.modelCatalog, plugin.inMemoryStore, schemas.Anthropic, schemas.ChatCompletionRequest, false)
+				if runsAsWritten(ctx) {
+					_ = literalAccessFor(access, plugin.modelCatalog, plugin.inMemoryStore, callerCredentialServes(ctx, plugin.inMemoryStore, schemas.Anthropic, schemas.ChatCompletionRequest))
+				}
 			}
 		})
 	}
