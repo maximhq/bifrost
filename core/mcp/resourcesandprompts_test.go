@@ -1015,3 +1015,56 @@ func TestResourcesAndPrompts_SharedURIReadGoesToTheReachableServer(t *testing.T)
 	assert.Equal(t, "# Handbook", result.Contents[0].(mcpgo.TextResourceContents).Text)
 	assert.Equal(t, "b", pipeline.servedBy, "the response names the server that answered")
 }
+
+// A per-call HTTP client dials on every resource or prompt read. A hung
+// initialize is part of that read, so it must stop at the client's tool
+// execution timeout rather than the longer connection-establish budget.
+func TestResourcesAndPrompts_PerCallHungInitializeStopsAtToolTimeout(t *testing.T) {
+	inner := server.NewStreamableHTTPServer(newResourcesPromptsUpstream())
+	var hang atomic.Bool
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hang.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{
+		ToolManagerConfig: &schemas.MCPToolManagerConfig{ToolExecutionTimeout: schemas.Duration(time.Second)},
+	}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "read-hang-id", Name: "readhang", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone,
+		NeedsSessionStickiness: schemas.Ptr(false),
+		ToolsToExecute:         []string{"*"}, ToolExecutionTimeout: time.Second,
+	}
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.True(t, m.credStore.RequiresPerCallConnection(config), "fixture check: the client must dial per call")
+	hang.Store(true)
+
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelCall()
+	ctx := schemas.NewBifrostContext(callCtx, schemas.NoDeadline)
+
+	start := time.Now()
+	_, bErr := m.ReadResource(ctx, "file:///handbook.md")
+	elapsed := time.Since(start)
+	require.NotNil(t, bErr, "a hung per-call initialize must fail the resource read")
+	assert.Less(t, elapsed, 3*time.Second, "per-call initialize must stop at the 1s tool timeout, took %v: %v", elapsed, bErr)
+
+	start = time.Now()
+	_, bErr = m.GetPrompt(ctx, "readhang-review", map[string]string{"diff": "+1"})
+	elapsed = time.Since(start)
+	require.NotNil(t, bErr, "a hung per-call initialize must fail the prompt read")
+	assert.Less(t, elapsed, 3*time.Second, "per-call initialize must stop at the 1s tool timeout, took %v: %v", elapsed, bErr)
+}
