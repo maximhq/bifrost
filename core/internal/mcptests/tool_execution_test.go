@@ -14,6 +14,7 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1727,6 +1728,90 @@ func TestToolExecution_InputRequiredUpstream(t *testing.T) {
 				require.Nil(t, bErr)
 				assert.Equal(t, "done after retry", text(t, msg))
 			})
+		})
+	}
+}
+
+// emptyIncludeToolsBifrost starts Bifrost against a fake OpenAI server with no provider-supplied
+// tools, an echo tool on the in-process MCP client, automatic MCP tool attachment set by autoAttach
+// (DisableAutoToolInject is its negation), and that
+// client switched to code mode when codeMode is set.
+func emptyIncludeToolsBifrost(t *testing.T, fake *fakeOpenAI, autoAttach, codeMode bool) *bifrost.Bifrost {
+	t.Helper()
+	server := httptest.NewServer(fake)
+	t.Cleanup(server.Close)
+
+	manager := setupMCPManager(t)
+	manager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{MaxAgentDepth: 5, DisableAutoToolInject: !autoAttach})
+	require.NoError(t, RegisterEchoTool(manager))
+	if codeMode {
+		for _, client := range manager.GetClients() {
+			if client.ExecutionConfig.ID == mcp.BifrostMCPClientKey {
+				config := client.ExecutionConfig
+				config.IsCodeModeClient = true
+				require.NoError(t, manager.UpdateClient(config.ID, config))
+			}
+		}
+	}
+
+	b, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: &injectedToolsAccount{provider: schemas.OpenAI, baseURL: server.URL, tools: []schemas.InjectedTool{}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(b.Shutdown)
+	b.SetMCPManager(manager)
+	return b
+}
+
+// TestEmptyIncludeToolsAttachesNoTool pins what an empty MCP include-tools list does to a model
+// request: it attaches no tool and adds no server instructions, both when automatic tool attachment is off
+// (where a set include list is what opts a request in to tools) and when the only client runs in
+// code mode (whose meta tools are listed apart from the client's own tools). The governance plugin
+// stamps this list on a model call admitted on a direct key alone, so the call must go upstream as
+// the caller sent it. Each case has a control without the list showing the deployment does attach
+// tools.
+func TestEmptyIncludeToolsAttachesNoTool(t *testing.T) {
+	cases := []struct {
+		name       string
+		autoAttach bool
+		codeMode   bool
+	}{
+		{name: "automatic tool attachment off", autoAttach: false, codeMode: false},
+		{name: "code-mode client", autoAttach: true, codeMode: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			send := func(include any) map[string]any {
+				fake := &fakeOpenAI{replies: []string{chatCompletionJSON("hi", "stop", "")}}
+				b := emptyIncludeToolsBifrost(t, fake, tc.autoAttach, tc.codeMode)
+				ctx := createTestContext()
+				if include != nil {
+					ctx.SetValue(schemas.MCPContextKeyIncludeTools, include)
+				}
+				_, bifrostErr := b.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o",
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}}},
+				})
+				require.Nil(t, bifrostErr, "%v", bifrostErr)
+				require.Len(t, fake.requests(), 1)
+				return fake.requests()[0]
+			}
+
+			// Control: an include list naming the echo tool attaches tools on this deployment
+			// (with automatic attachment off, a nil list would attach none and prove nothing).
+			control := send([]string{"bifrostInternal-*"})
+			controlTools, _ := control["tools"].([]any)
+			require.NotEmpty(t, controlTools, "the control request must carry tools: %v", control)
+
+			body := send([]string{})
+			_, hasTools := body["tools"]
+			assert.False(t, hasTools, "an empty include list attached tools: %v", body["tools"])
+			messages, _ := body["messages"].([]any)
+			require.Len(t, messages, 1, "only the caller's message goes upstream: %v", messages)
+			first, _ := messages[0].(map[string]any)
+			assert.Equal(t, "user", first["role"], "no instructions message is prepended")
 		})
 	}
 }
