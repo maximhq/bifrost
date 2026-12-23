@@ -203,7 +203,7 @@ func (s *reauthStore) CreateOauthToken(_ context.Context, token *tables.TableMCP
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, existing := range s.oauthTokens {
-		if existing.AuthMode == token.AuthMode && existing.MCPClientID == token.MCPClientID && existing.SessionID == token.SessionID {
+		if existing.AuthMode == token.AuthMode && existing.TargetID == token.TargetID && existing.SessionID == token.SessionID {
 			token.ID = existing.ID
 			break
 		}
@@ -236,7 +236,8 @@ func TestOnTokenWrittenReachesAnotherProcessAfterReauthorization(t *testing.T) {
 
 	store.flow = &tables.TableMCPOauthFlow{
 		ID:            "flow-1",
-		MCPClientID:   "mcp-1",
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      "mcp-1",
 		OauthConfigID: "cfg-1",
 		State:         "state-1",
 		CodeVerifier:  "verifier",

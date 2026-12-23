@@ -2687,7 +2687,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 		h, mgr, log := setup(t, client, false)
 		tools := map[string]schemas.ChatTool{"notes-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "notes-search"}}}
 		require.NoError(t, h.store.ConfigStore.UpdateMCPClientDiscovery(ctx, client.ID, &schemas.MCPDiscovery{Tools: tools}))
-		require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserHeaderCredential(ctx, &configtables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
+		require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserHeaderCredential(ctx, &configtables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
 
 		status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"per_user_discovery":true}`, client.ID, false)
 		require.Equal(t, fasthttp.StatusOK, status, body)
@@ -2758,7 +2758,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 		h, mgr, log := setup(t, client, false)
 		tools := map[string]schemas.ChatTool{"notes-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "notes-search"}}}
 		require.NoError(t, h.store.ConfigStore.UpdateMCPClientDiscovery(ctx, client.ID, &schemas.MCPDiscovery{Tools: tools}))
-		require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserHeaderCredential(ctx, &configtables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
+		require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserHeaderCredential(ctx, &configtables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
 		repair := breaks(h, mgr)
 
 		status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"per_user_discovery":true}`, client.ID, false)
@@ -2889,7 +2889,7 @@ func TestGetMCPClients_APerUserDiscoveryClientListsTheToolNamesItsCallersSee(t *
 		require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserDiscovery(ctx, discovery))
 	}
 	// An admin credential left from before the flag was on is not the client's.
-	require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserHeaderCredential(ctx, &configtables.TableMCPPerUserHeaderCredential{MCPClientID: notes.ID, AuthMode: "admin", Status: "needs_update", HeadersJSON: `{"x-api-key":"old"}`}))
+	require.NoError(t, h.store.ConfigStore.UpsertMCPPerUserHeaderCredential(ctx, &configtables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: notes.ID, AuthMode: "admin", Status: "needs_update", HeadersJSON: `{"x-api-key":"old"}`}))
 
 	status, body := doMCPRequest(t, h.getMCPClients, fasthttp.MethodGet, "", "", false)
 	require.Equal(t, fasthttp.StatusOK, status, body)
@@ -3161,7 +3161,8 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
 			// The admin's sign-in, as the OAuth callback stores it.
 			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
-				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+				TargetKind: schemas.CredentialTargetMCPClient,
+				ID:         "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 			}))
 
 			status, body := doMCPRequest(t, h.completeMCPClientOAuth, fasthttp.MethodPost, "", "oauth-wiki", false)
@@ -3563,7 +3564,8 @@ func TestCompleteMCPClientOAuth_ARepairSignInOfAPerUserDiscoveryClientKeepsNothi
 		OauthConfigID: schemas.Ptr("oauth-wiki"), ToolsToExecute: []string{"*"}, PerUserDiscovery: schemas.Ptr(true),
 	}))
 	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
-		ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 	}))
 
 	status, body := doMCPRequest(t, h.completeMCPClientOAuth, fasthttp.MethodPost, "", "oauth-wiki", false)
@@ -3598,7 +3600,8 @@ func TestCompleteMCPClientOAuth_KeepsADescriptionEditedDuringVerification(t *tes
 		OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
 	}))
 	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
-		ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 	}))
 	recorder.onVerify = func() {
 		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
@@ -3754,7 +3757,7 @@ func TestGetMCPClients_ACallersSignInStandsInForADeadAdminCredential(t *testing.
 	for _, client := range clients {
 		createLastUserCredentialClient(t, store, client)
 		require.NoError(t, store.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
-			ID: "admin-" + client.ID, AuthMode: "admin", MCPClientID: client.ID, OauthConfigID: *client.OauthConfigID,
+			ID: "admin-" + client.ID, AuthMode: "admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, OauthConfigID: *client.OauthConfigID,
 			AccessToken: "dead", TokenType: "Bearer", Status: "needs_reauth",
 		}))
 		// Every client has a caller's sign-in; all but one are recorded as the stand-in.
@@ -3763,7 +3766,7 @@ func TestGetMCPClients_ACallersSignInStandsInForADeadAdminCredential(t *testing.
 			status = "needs_reauth"
 		}
 		require.NoError(t, store.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
-			ID: "vk-" + client.ID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), MCPClientID: client.ID, OauthConfigID: *client.OauthConfigID,
+			ID: "vk-" + client.ID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, OauthConfigID: *client.OauthConfigID,
 			AccessToken: "caller", TokenType: "Bearer", Status: status,
 		}))
 		if client != unrecorded {

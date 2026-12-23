@@ -536,3 +536,36 @@ func TestMCPClientCredentialsConfigResourceFor(t *testing.T) {
 		t.Fatalf("an empty resource is omitted, got %q", got)
 	}
 }
+
+// TestMCPClientConfigCredentialTarget pins the target an MCP client's per-user credentials are
+// held for: keyed by kind mcp_client and the client_id, open to user, virtual key and session
+// identities, and sharing no slice with the config.
+func TestMCPClientConfigCredentialTarget(t *testing.T) {
+	oauthConfigID := "cfg-1"
+	config := &MCPClientConfig{ID: "client-1", Name: "Notes", OauthConfigID: &oauthConfigID, PerUserHeaderKeys: []string{"X-Api-Key"}}
+	target := config.CredentialTarget()
+	if target.Kind != CredentialTargetMCPClient || target.ID != "client-1" || target.Name != "Notes" || target.OauthConfigID != "cfg-1" {
+		t.Fatalf("unexpected target %+v", target)
+	}
+	if !target.IsSet() {
+		t.Fatal("a target with a kind and an id is set")
+	}
+	for _, mode := range []MCPAuthMode{MCPAuthModeUser, MCPAuthModeVK, MCPAuthModeSession} {
+		if !target.AllowsMode(mode) {
+			t.Fatalf("mode %s is allowed on an MCP client", mode)
+		}
+	}
+	if target.AllowsMode(MCPAuthModeAdmin) {
+		t.Fatal("admin is not a per-user identity")
+	}
+	target.PerUserHeaderKeys[0] = "changed"
+	if config.PerUserHeaderKeys[0] != "X-Api-Key" {
+		t.Fatal("the target's header keys alias the config's")
+	}
+	if (CredentialTarget{Kind: CredentialTargetRelay}).IsSet() || (CredentialTarget{ID: "x"}).IsSet() {
+		t.Fatal("a target missing its kind or id is not set")
+	}
+	if bare := MCPClientCredentialTarget("client-2"); bare.Kind != CredentialTargetMCPClient || bare.ID != "client-2" || bare.Name != "" || bare.AllowedModes != nil {
+		t.Fatal("MCPClientCredentialTarget sets only the kind and id")
+	}
+}

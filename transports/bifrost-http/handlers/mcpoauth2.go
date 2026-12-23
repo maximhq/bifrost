@@ -301,7 +301,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 			logger.Error("[oauth] failed to look up oauth flow by state for callback error: err=%v", err)
 		case flow != nil:
 			isAdminTestFlow = flow.FlowMode == "admin"
-			origin, mcpClientID, returnURL = flow.Origin, flow.MCPClientID, flow.ReturnURL
+			origin, mcpClientID, returnURL = flow.Origin, flow.TargetID, flow.ReturnURL
 			if isAdminTestFlow {
 				flow.Status = "failed"
 				if updateErr := h.store.ConfigStore.UpdateOauthUserSession(ctx, flow); updateErr != nil {
@@ -335,7 +335,7 @@ func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mc
 	if flow == nil {
 		return "", "", ""
 	}
-	return flow.Origin, flow.MCPClientID, flow.ReturnURL
+	return flow.Origin, flow.TargetID, flow.ReturnURL
 }
 
 // oauthReturnURLRequest is the optional body of a route that starts an OAuth sign-in.

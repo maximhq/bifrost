@@ -48,15 +48,15 @@ func seedMCPSessionsFixture(t *testing.T, store *RDBConfigStore) {
 	vkID := "vk-alpha"
 	uid := "user-42"
 	tok1 := &tables.TableMCPOauthToken{
-		ID: "tok-active", MCPClientID: "github-prod", VirtualKeyID: &vkID, AuthMode: "vk",
+		ID: "tok-active", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", VirtualKeyID: &vkID, AuthMode: "vk",
 		Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-1",
 	}
 	tok2 := &tables.TableMCPOauthToken{
-		ID: "tok-orphan", MCPClientID: "github-prod", UserID: &uid, AuthMode: "user",
+		ID: "tok-orphan", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", UserID: &uid, AuthMode: "user",
 		Status: "orphaned", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-1",
 	}
 	tok3 := &tables.TableMCPOauthToken{
-		ID: "tok-reauth", MCPClientID: "github-prod", SessionID: "sess-xyz", AuthMode: "session",
+		ID: "tok-reauth", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", SessionID: "sess-xyz", AuthMode: "session",
 		Status: "needs_reauth", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-1",
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(tok1).Error)
@@ -65,7 +65,7 @@ func seedMCPSessionsFixture(t *testing.T, store *RDBConfigStore) {
 
 	// Pending OAuth flow
 	sess := &tables.TableMCPOauthFlow{
-		ID: "sess-pending", State: "state-sess-pending", MCPClientID: "github-prod", OauthConfigID: "cfg-1",
+		ID: "sess-pending", State: "state-sess-pending", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", OauthConfigID: "cfg-1",
 		FlowMode: "user", Status: "pending", UserID: &uid,
 		ExpiresAt: time.Now().Add(time.Hour),
 	}
@@ -73,14 +73,14 @@ func seedMCPSessionsFixture(t *testing.T, store *RDBConfigStore) {
 
 	// Header credential
 	cred := &tables.TableMCPPerUserHeaderCredential{
-		ID: "cred-1", MCPClientID: "github-prod", VirtualKeyID: &vkID, AuthMode: "vk",
+		ID: "cred-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", VirtualKeyID: &vkID, AuthMode: "vk",
 		Status: "active", HeadersJSON: "{}",
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(cred).Error)
 
 	// Pending header flow
 	hf := &tables.TableMCPPerUserHeaderFlow{
-		ID: "hf-1", MCPClientID: "github-prod", FlowMode: "user", Status: "pending",
+		ID: "hf-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", FlowMode: "user", Status: "pending",
 		UserID: &uid, ExpiresAt: time.Now().Add(time.Hour),
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(hf).Error)
@@ -252,7 +252,7 @@ func TestGetOauthUserSessionByID_ExcludesAdminMode(t *testing.T) {
 	// lookup, even by exact ID — this is the same auth_mode discipline
 	// GetOauthUserTokenByID already applies on the token side.
 	adminFlow := &tables.TableMCPOauthFlow{
-		ID: "sess-admin", State: "state-sess-admin", MCPClientID: "github-prod", OauthConfigID: "cfg-1",
+		ID: "sess-admin", State: "state-sess-admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", OauthConfigID: "cfg-1",
 		FlowMode: "admin", Status: "pending",
 		ExpiresAt: time.Now().Add(time.Hour),
 	}
@@ -263,14 +263,14 @@ func TestGetOauthUserSessionByID_ExcludesAdminMode(t *testing.T) {
 	require.Nil(t, got, "admin-mode flow must not be returned by a per-user-facing ID lookup")
 }
 
-// TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode covers the
+// TestGetOauthUserSessionByModeIdentityAndTarget_AdminMode covers the
 // admin branch added alongside MCPAuthModeAdmin: unlike the per-identity
 // modes, an admin-mode flow has no identity column at all, so the lookup is
 // scoped by (flow_mode='admin', mcp_client_id) alone. It also pins that the
 // pre-existing per-identity modes (user/vk/session) keep their original
 // behavior — still rejecting an empty identity, still resolving their own
 // rows by identity.
-func TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode(t *testing.T) {
+func TestGetOauthUserSessionByModeIdentityAndTarget_AdminMode(t *testing.T) {
 	store := setupMCPSessionsTestStore(t)
 	ctx := context.Background()
 
@@ -284,23 +284,23 @@ func TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode(t *testing.T) {
 	uid := "user-1"
 	vkID := "vk-1"
 	adminFlow1 := &tables.TableMCPOauthFlow{
-		ID: "flow-admin-1", State: "state-flow-admin-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1",
+		ID: "flow-admin-1", State: "state-flow-admin-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1",
 		FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
 	}
 	adminFlow2 := &tables.TableMCPOauthFlow{
-		ID: "flow-admin-2", State: "state-flow-admin-2", MCPClientID: "mcp-2", OauthConfigID: "cfg-1",
+		ID: "flow-admin-2", State: "state-flow-admin-2", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-2", OauthConfigID: "cfg-1",
 		FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
 	}
 	userFlow := &tables.TableMCPOauthFlow{
-		ID: "flow-user-1", State: "state-flow-user-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1",
+		ID: "flow-user-1", State: "state-flow-user-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1",
 		FlowMode: "user", Status: "pending", UserID: &uid, ExpiresAt: time.Now().Add(time.Hour),
 	}
 	vkFlow := &tables.TableMCPOauthFlow{
-		ID: "flow-vk-1", State: "state-flow-vk-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1",
+		ID: "flow-vk-1", State: "state-flow-vk-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1",
 		FlowMode: "vk", Status: "pending", VirtualKeyID: &vkID, ExpiresAt: time.Now().Add(time.Hour),
 	}
 	sessionFlow := &tables.TableMCPOauthFlow{
-		ID: "flow-session-1", State: "state-flow-session-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1",
+		ID: "flow-session-1", State: "state-flow-session-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1",
 		FlowMode: "session", Status: "pending", SessionID: "sess-tok-1", ExpiresAt: time.Now().Add(time.Hour),
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(adminFlow1).Error)
@@ -310,50 +310,50 @@ func TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode(t *testing.T) {
 	require.NoError(t, store.DB().WithContext(ctx).Create(sessionFlow).Error)
 
 	// Admin mode is found with an empty identity — admin rows have none.
-	got, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", "mcp-1")
+	got, err := store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-admin-1", got.ID)
 
 	// A different mcp_client_id's admin row is a distinct binding — resolves
 	// to its own row, not mcp-1's.
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", "mcp-2")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("mcp-2"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-admin-2", got.ID)
 
 	// A client with no admin row of its own must not fall through to another
 	// client's admin row.
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", "mcp-3")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("mcp-3"))
 	require.NoError(t, err)
 	require.Nil(t, got)
 
 	// Per-identity modes still require a non-empty identity (unaffected by
 	// the admin branch's identity-optional carve-out).
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, "", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeUser, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.Nil(t, got, "user mode must still require non-empty identity")
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeVK, "", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeVK, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.Nil(t, got, "vk mode must still require non-empty identity")
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeSession, "", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeSession, "", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.Nil(t, got, "session mode must still require non-empty identity")
 
 	// Per-identity modes still resolve their own rows correctly by identity.
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, uid, "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-user-1", got.ID)
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeVK, vkID, "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeVK, vkID, schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-vk-1", got.ID)
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeSession, "sess-tok-1", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeSession, "sess-tok-1", schemas.MCPClientCredentialTarget("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-session-1", got.ID)
@@ -369,16 +369,16 @@ func TestGetOauthFlowByID(t *testing.T) {
 	ctx := context.Background()
 
 	adminFlow := &tables.TableMCPOauthFlow{
-		ID: "flow-admin-x", State: "state-flow-admin-x", MCPClientID: "github-prod", OauthConfigID: "cfg-1",
+		ID: "flow-admin-x", State: "state-flow-admin-x", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", OauthConfigID: "cfg-1",
 		FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
 	}
 	vkID := "vk-alpha"
 	vkFlow := &tables.TableMCPOauthFlow{
-		ID: "flow-vk-x", State: "state-flow-vk-x", MCPClientID: "github-prod", OauthConfigID: "cfg-1",
+		ID: "flow-vk-x", State: "state-flow-vk-x", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", OauthConfigID: "cfg-1",
 		FlowMode: "vk", Status: "pending", VirtualKeyID: &vkID, ExpiresAt: time.Now().Add(time.Hour),
 	}
 	sessionFlow := &tables.TableMCPOauthFlow{
-		ID: "flow-session-x", State: "state-flow-session-x", MCPClientID: "github-prod", OauthConfigID: "cfg-1",
+		ID: "flow-session-x", State: "state-flow-session-x", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", OauthConfigID: "cfg-1",
 		FlowMode: "session", Status: "pending", SessionID: "sess-tok-x", ExpiresAt: time.Now().Add(time.Hour),
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(adminFlow).Error)
@@ -422,7 +422,7 @@ func TestListMCPPerUserHeaderCredentials_ExcludesAdminMode(t *testing.T) {
 	store := setupMCPSessionsTestStore(t)
 	seedMCPSessionsFixture(t, store)
 	require.NoError(t, store.DB().Create(&tables.TableMCPPerUserHeaderCredential{
-		ID: "cred-admin", MCPClientID: "github-prod", AuthMode: "admin",
+		ID: "cred-admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", AuthMode: "admin",
 		Status: "active", HeadersJSON: "{}",
 	}).Error)
 
@@ -448,12 +448,12 @@ func TestCompleteOauthUserSession(t *testing.T) {
 	ctx := context.Background()
 	uid := "user-42"
 	newToken := func() *tables.TableMCPOauthToken {
-		return &tables.TableMCPOauthToken{ID: "tok-new", MCPClientID: "github-prod", UserID: &uid, AuthMode: "user", Status: "active", AccessToken: "fresh", TokenType: "Bearer", OauthConfigID: "cfg-1"}
+		return &tables.TableMCPOauthToken{ID: "tok-new", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", UserID: &uid, AuthMode: "user", Status: "active", AccessToken: "fresh", TokenType: "Bearer", OauthConfigID: "cfg-1"}
 	}
 	storedToken := func(t *testing.T, store *RDBConfigStore) tables.TableMCPOauthToken {
 		t.Helper()
 		var row tables.TableMCPOauthToken
-		require.NoError(t, store.DB().Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ?", "user", uid, "github-prod").First(&row).Error)
+		require.NoError(t, store.DB().Where("auth_mode = ? AND user_id = ? AND target_kind = ? AND target_id = ?", "user", uid, schemas.CredentialTargetMCPClient, "github-prod").First(&row).Error)
 		return row
 	}
 
@@ -479,7 +479,7 @@ func TestCompleteOauthUserSession(t *testing.T) {
 		seedMCPSessionsFixture(t, store)
 		flow, err := store.ClaimOauthUserSessionByState(ctx, "state-sess-pending")
 		require.NoError(t, err)
-		require.NoError(t, store.DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, uid, "github-prod"))
+		require.NoError(t, store.DeleteOauthUserSessionsByModeIdentityAndTarget(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientCredentialTarget("github-prod")))
 
 		require.ErrorIs(t, store.CompleteOauthUserSession(ctx, flow.ID, newToken()), ErrNotFound)
 		require.Equal(t, "orphaned", storedToken(t, store).Status, "the existing row is left as it was")
@@ -501,7 +501,7 @@ func TestCompleteMCPPerUserHeaderFlow(t *testing.T) {
 	ctx := context.Background()
 	uid := "user-42"
 	cred := func(headers string) *tables.TableMCPPerUserHeaderCredential {
-		return &tables.TableMCPPerUserHeaderCredential{MCPClientID: "github-prod", UserID: &uid, AuthMode: "user", Status: "active", HeadersJSON: headers}
+		return &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: "github-prod", UserID: &uid, AuthMode: "user", Status: "active", HeadersJSON: headers}
 	}
 
 	t.Run("pending flow, then a second submit of it", func(t *testing.T) {
@@ -511,7 +511,7 @@ func TestCompleteMCPPerUserHeaderFlow(t *testing.T) {
 		require.NoError(t, store.CompleteMCPPerUserHeaderFlow(ctx, "hf-1", cred(`{"x-api-key":"first"}`)))
 		require.ErrorIs(t, store.CompleteMCPPerUserHeaderFlow(ctx, "hf-1", cred(`{"x-api-key":"second"}`)), ErrNotFound)
 
-		got, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeUser, uid, "github-prod")
+		got, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientCredentialTarget("github-prod"))
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		require.Equal(t, `{"x-api-key":"first"}`, got.HeadersJSON)
@@ -520,11 +520,11 @@ func TestCompleteMCPPerUserHeaderFlow(t *testing.T) {
 	t.Run("flow deleted by a revoke during verification", func(t *testing.T) {
 		store := setupMCPSessionsTestStore(t)
 		seedMCPSessionsFixture(t, store)
-		require.NoError(t, store.DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, uid, "github-prod"))
+		require.NoError(t, store.DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientCredentialTarget("github-prod")))
 
 		require.ErrorIs(t, store.CompleteMCPPerUserHeaderFlow(ctx, "hf-1", cred(`{"x-api-key":"first"}`)), ErrNotFound)
 
-		got, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeUser, uid, "github-prod")
+		got, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientCredentialTarget("github-prod"))
 		require.NoError(t, err)
 		require.Nil(t, got)
 	})

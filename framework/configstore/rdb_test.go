@@ -3004,7 +3004,7 @@ func TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip(t *testing.T) {
 	assert.Equal(t, listedHash, reorderedHash)
 
 	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
-		ID: "flow-return", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-return", FlowMode: "vk",
+		ID: "flow-return", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1", State: "state-return", FlowMode: "vk",
 		Status: "pending", ExpiresAt: time.Now().Add(time.Minute), ReturnURL: "https://app.example.com/done?tenant=acme",
 	}))
 	flow, err := store.GetOauthUserSessionByState(ctx, "state-return")
@@ -4638,8 +4638,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: cost(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    cost(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   cost(0.000055),
-		OutputCostPerAvatarSecond:             cost(0.50 / 60),
-		OutputCostPerCustomAvatarSecond:       cost(0.60 / 60),
+		OutputCostPerAvatarSecond:                      cost(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:                cost(0.60 / 60),
 	}}
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 	pricing[0].InputCostPerTokenVoiceLive = cost(0.00000066)
@@ -6725,7 +6725,8 @@ func TestDeleteAbandonedOauthConfigs(t *testing.T) {
 	}
 	seedFlow := func(id, configID string, expiresAt time.Time) {
 		require.NoError(t, db.Create(&tables.TableMCPOauthFlow{
-			ID: id, State: "state-" + id, OauthConfigID: configID, FlowMode: "admin", Status: "pending", ExpiresAt: expiresAt,
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         id, State: "state-" + id, OauthConfigID: configID, FlowMode: "admin", Status: "pending", ExpiresAt: expiresAt,
 		}).Error)
 	}
 
@@ -6739,7 +6740,8 @@ func TestDeleteAbandonedOauthConfigs(t *testing.T) {
 	seedConfig("authorized", "authorized", old)
 	seedConfig("has-token", "failed", old)
 	require.NoError(t, db.Create(&tables.TableMCPOauthToken{
-		ID: "tok-1", AuthMode: "shared", OauthConfigID: "has-token", Status: "active", AccessToken: "x", TokenType: "Bearer",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-1", AuthMode: "shared", OauthConfigID: "has-token", Status: "active", AccessToken: "x", TokenType: "Bearer",
 	}).Error)
 	seedConfig("linked", "pending", old)
 	linkedID := "linked"
@@ -7041,16 +7043,16 @@ func seedCredentialDiscoveries(t *testing.T) *RDBConfigStore {
 	require.NoError(t, store.DB().WithContext(ctx).Create(&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1")}).Error)
 	alice, vk := "alice", "vk-1"
 	for _, token := range []*tables.TableMCPOauthToken{
-		{ID: "tok-alice", MCPClientID: "notes", UserID: &alice, AuthMode: "user", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
-		{ID: "tok-vk", MCPClientID: "notes", VirtualKeyID: &vk, AuthMode: "vk", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
-		{ID: "tok-wiki", MCPClientID: "wiki", UserID: &alice, AuthMode: "user", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-wiki"},
+		{ID: "tok-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", UserID: &alice, AuthMode: "user", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
+		{ID: "tok-vk", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", VirtualKeyID: &vk, AuthMode: "vk", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
+		{ID: "tok-wiki", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "wiki", UserID: &alice, AuthMode: "user", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-wiki"},
 	} {
 		require.NoError(t, store.DB().WithContext(ctx).Create(token).Error)
 	}
 	for _, cred := range []*tables.TableMCPPerUserHeaderCredential{
-		{ID: "cred-alice", MCPClientID: "notes", UserID: &alice, AuthMode: "user", Status: "active", HeadersJSON: "{}"},
-		{ID: "cred-vk", MCPClientID: "notes", VirtualKeyID: &vk, AuthMode: "vk", Status: "active", HeadersJSON: "{}"},
-		{ID: "cred-wiki", MCPClientID: "wiki", UserID: &alice, AuthMode: "user", Status: "active", HeadersJSON: "{}"},
+		{ID: "cred-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", UserID: &alice, AuthMode: "user", Status: "active", HeadersJSON: "{}"},
+		{ID: "cred-vk", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", VirtualKeyID: &vk, AuthMode: "vk", Status: "active", HeadersJSON: "{}"},
+		{ID: "cred-wiki", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "wiki", UserID: &alice, AuthMode: "user", Status: "active", HeadersJSON: "{}"},
 	} {
 		require.NoError(t, store.DB().WithContext(ctx).Create(cred).Error)
 	}
@@ -7523,14 +7525,14 @@ func TestUpdateMCPClientConfig_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 				}))
 			}
 			for _, token := range []*tables.TableMCPOauthToken{
-				{ID: "tok-admin", MCPClientID: "notes", AuthMode: "admin", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
-				{ID: "tok-alice", MCPClientID: "notes", UserID: &alice, AuthMode: "user", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
+				{ID: "tok-admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", AuthMode: "admin", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
+				{ID: "tok-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", UserID: &alice, AuthMode: "user", Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "cfg-notes"},
 			} {
 				require.NoError(t, store.DB().WithContext(ctx).Create(token).Error)
 			}
 			for _, cred := range []*tables.TableMCPPerUserHeaderCredential{
-				{ID: "cred-admin", MCPClientID: "notes", AuthMode: "admin", Status: "active", HeadersJSON: "{}"},
-				{ID: "cred-alice", MCPClientID: "notes", UserID: &alice, AuthMode: "user", Status: "active", HeadersJSON: "{}"},
+				{ID: "cred-admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", AuthMode: "admin", Status: "active", HeadersJSON: "{}"},
+				{ID: "cred-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "notes", UserID: &alice, AuthMode: "user", Status: "active", HeadersJSON: "{}"},
 			} {
 				require.NoError(t, store.DB().WithContext(ctx).Create(cred).Error)
 			}

@@ -150,7 +150,7 @@ func TestHandleOAuthCallback_ChecksIssuer(t *testing.T) {
 				RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending", Issuer: issuer, IssParameterSupported: true,
 			}))
 			require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
-				ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
+				ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
 				RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
 				Issuer: issuer, IssParameterSupported: true,
 			}))
@@ -466,7 +466,8 @@ func TestOAuthCallback_RedirectsToTheFlowsReturnURL(t *testing.T) {
 			AuthorizeURL: "https://idp.example/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "pending",
 		}))
 		require.NoError(t, store.CreateOauthUserSession(context.Background(), &tables.TableMCPOauthFlow{
-			ID: "flow-admin", OauthConfigID: "cfg-admin", State: "state-1", CodeVerifier: "verifier",
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         "flow-admin", OauthConfigID: "cfg-admin", State: "state-1", CodeVerifier: "verifier",
 			RedirectURI: "http://localhost/api/oauth/callback", FlowMode: "admin", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
 			ReturnURL: returnURL,
 		}))

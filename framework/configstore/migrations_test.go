@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -6346,4 +6347,309 @@ func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger))
 	require.NoError(t, db.Exec(insert, long, long).Error)
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
+}
+
+// legacyHeaderCredential is mcp_per_user_header_credentials as the previous version created it:
+// no target columns, and real foreign keys to config_mcp_clients and governance_virtual_keys.
+type legacyHeaderCredential struct {
+	ID               string                 `gorm:"type:varchar(255);primaryKey"`
+	SessionID        string                 `gorm:"type:varchar(255);index"`
+	VirtualKeyID     *string                `gorm:"type:varchar(255);index"`
+	UserID           *string                `gorm:"type:varchar(255);index"`
+	MCPClientID      string                 `gorm:"type:varchar(255);not null;index"`
+	AuthMode         string                 `gorm:"type:varchar(20);not null"`
+	Status           string                 `gorm:"type:varchar(20);not null;default:'active'"`
+	HeadersJSON      string                 `gorm:"type:text;not null"`
+	EncryptionStatus string                 `gorm:"type:varchar(20);default:'plain_text'"`
+	CreatedAt        time.Time              `gorm:"index;not null"`
+	UpdatedAt        time.Time              `gorm:"index;not null"`
+	MCPClient        *tables.TableMCPClient `gorm:"foreignKey:MCPClientID;references:ClientID"`
+	VirtualKey       *legacyVirtualKey      `gorm:"foreignKey:VirtualKeyID;references:ID"`
+}
+
+// TableName names the table the previous version created.
+func (legacyHeaderCredential) TableName() string { return "mcp_per_user_header_credentials" }
+
+// legacyHeaderFlow is mcp_per_user_header_flows as the previous version created it.
+type legacyHeaderFlow struct {
+	ID           string                 `gorm:"type:varchar(255);primaryKey"`
+	MCPClientID  string                 `gorm:"type:varchar(255);not null;index"`
+	SessionID    string                 `gorm:"type:varchar(255);index"`
+	VirtualKeyID *string                `gorm:"type:varchar(255);index"`
+	UserID       *string                `gorm:"type:varchar(255);index"`
+	FlowMode     string                 `gorm:"type:varchar(20);not null;default:'vk'"`
+	Status       string                 `gorm:"type:varchar(50);not null;index"`
+	ExpiresAt    time.Time              `gorm:"index;not null"`
+	CreatedAt    time.Time              `gorm:"index;not null"`
+	UpdatedAt    time.Time              `gorm:"index;not null"`
+	MCPClient    *tables.TableMCPClient `gorm:"foreignKey:MCPClientID;references:ClientID"`
+	VirtualKey   *legacyVirtualKey      `gorm:"foreignKey:VirtualKeyID;references:ID"`
+}
+
+// TableName names the table the previous version created.
+func (legacyHeaderFlow) TableName() string { return "mcp_per_user_header_flows" }
+
+// legacyVirtualKey stands in for governance_virtual_keys, which the header tables reference.
+type legacyVirtualKey struct {
+	ID string `gorm:"type:varchar(255);primaryKey"`
+}
+
+// TableName names the virtual key table.
+func (legacyVirtualKey) TableName() string { return "governance_virtual_keys" }
+
+// credentialTargetMigrationDBs returns databases holding the four per-user credential tables as the
+// previous version left them, on SQLite and, when it is reachable, on Postgres in a schema of its
+// own: no target columns, the partial unique indexes on mcp_client_id, and the header tables'
+// foreign keys. config_mcp_clients and governance_virtual_keys hold only their keys.
+func credentialTargetMigrationDBs(t *testing.T) []namedDB {
+	t.Helper()
+	config := func() *gorm.Config { return &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)} }
+	setup := func(db *gorm.DB) {
+		require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (client_id varchar(255) PRIMARY KEY)").Error)
+		require.NoError(t, db.Migrator().CreateTable(&legacyVirtualKey{}, &tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}, &legacyHeaderCredential{}, &legacyHeaderFlow{}))
+		for _, model := range []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}} {
+			require.NoError(t, db.Migrator().DropColumn(model, "TargetKind"))
+			require.NoError(t, db.Migrator().DropColumn(model, "TargetID"))
+		}
+		for _, stmt := range []string{
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_oauth_flows_state ON mcp_oauth_flows (state)`,
+			`CREATE UNIQUE INDEX idx_mcp_oauth_tokens_shared_mcp ON mcp_oauth_tokens (mcp_client_id) WHERE auth_mode = 'shared' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_oauth_tokens_admin_mcp ON mcp_oauth_tokens (mcp_client_id) WHERE auth_mode = 'admin' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_oauth_tokens_user_mcp ON mcp_oauth_tokens (user_id, mcp_client_id) WHERE auth_mode = 'user' AND user_id IS NOT NULL AND user_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_oauth_tokens_vk_mcp ON mcp_oauth_tokens (virtual_key_id, mcp_client_id) WHERE auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_oauth_tokens_session_mcp ON mcp_oauth_tokens (session_id, mcp_client_id) WHERE auth_mode = 'session' AND session_id IS NOT NULL AND session_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_admin_mcp ON mcp_per_user_header_credentials (mcp_client_id) WHERE auth_mode = 'admin' AND mcp_client_id IS NOT NULL AND mcp_client_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_user_mcp ON mcp_per_user_header_credentials (user_id, mcp_client_id) WHERE auth_mode = 'user' AND user_id IS NOT NULL AND user_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_vk_mcp ON mcp_per_user_header_credentials (virtual_key_id, mcp_client_id) WHERE auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != ''`,
+			`CREATE UNIQUE INDEX idx_mcp_per_user_header_credentials_session_mcp ON mcp_per_user_header_credentials (session_id, mcp_client_id) WHERE auth_mode = 'session' AND session_id IS NOT NULL AND session_id != ''`,
+		} {
+			require.NoError(t, db.Exec(stmt).Error)
+		}
+	}
+
+	sqliteDB, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "config.db")+"?_foreign_keys=1"), config())
+	require.NoError(t, err)
+	setup(sqliteDB)
+	dbs := []namedDB{{"sqlite", sqliteDB}}
+
+	const schema = pgTestSchema + "_credential_targets"
+	dsn := strings.Replace(postgresDSN, "search_path="+pgTestSchema, "search_path="+schema, 1)
+	pgDB, err := gorm.Open(postgres.Open(dsn), config())
+	if err != nil {
+		return dbs
+	}
+	if sqlDB, err := pgDB.DB(); err != nil || sqlDB.Ping() != nil {
+		return dbs
+	}
+	if pgDB.Exec("DROP SCHEMA IF EXISTS "+schema+" CASCADE").Error != nil || pgDB.Exec("CREATE SCHEMA "+schema).Error != nil {
+		return dbs
+	}
+	t.Cleanup(func() { pgDB.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	setup(pgDB)
+	return append(dbs, namedDB{"postgres", pgDB})
+}
+
+// writeRowAsPreviousVersion inserts row the way a node on the previous version does: encrypted by
+// the row's own BeforeSave, with no target columns, so the table's defaults fill them.
+func writeRowAsPreviousVersion(t *testing.T, db *gorm.DB, row interface{ BeforeSave(*gorm.DB) error }) {
+	t.Helper()
+	require.NoError(t, row.BeforeSave(db))
+	require.NoError(t, db.Session(&gorm.Session{SkipHooks: true}).Omit("target_kind", "target_id").Create(row).Error)
+}
+
+// TestMigrationAddCredentialTargetColumns pins that every row of the four per-user credential
+// tables keeps its data and becomes an mcp_client row whose target_id is its MCP client, that a
+// second run changes nothing, that each table holds one row per target, auth mode and identity with
+// a relay apart from an MCP client of the same id, that the header tables take a row with no MCP
+// client, and that a row a previous-version node writes after the migration is still found.
+func TestMigrationAddCredentialTargetColumns(t *testing.T) {
+	for _, ns := range credentialTargetMigrationDBs(t) {
+		t.Run(ns.name, func(t *testing.T) {
+			db := ns.db
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			expires := now.Add(time.Hour)
+			user, vk := "user-1", "vk-1"
+			require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (client_id) VALUES ('client-a'), ('client-h'), ('client-z')").Error)
+			require.NoError(t, db.Create(&legacyVirtualKey{ID: vk}).Error)
+
+			legacyTokens := []tables.TableMCPOauthToken{
+				{ID: "tok-shared", AuthMode: "shared", MCPClientID: "client-a", OauthConfigID: "cfg-a", Status: "active", AccessToken: "shared-access", RefreshToken: "shared-refresh", ExpiresAt: &expires},
+				{ID: "tok-shared-unlinked", AuthMode: "shared", OauthConfigID: "cfg-b", Status: "active", AccessToken: "unlinked-access"},
+				{ID: "tok-admin", AuthMode: "admin", MCPClientID: "client-a", OauthConfigID: "cfg-a", Status: "needs_reauth", StatusReason: "rotated", AccessToken: "admin-access", StoodInAt: &now},
+				{ID: "tok-user", AuthMode: "user", MCPClientID: "client-a", OauthConfigID: "cfg-a", UserID: &user, Status: "active", AccessToken: "user-access", RefreshToken: "user-refresh", SignedInAt: &now},
+				{ID: "tok-vk", AuthMode: "vk", MCPClientID: "client-a", OauthConfigID: "cfg-a", VirtualKeyID: &vk, Status: "orphaned", AccessToken: "vk-access"},
+				{ID: "tok-session", AuthMode: "session", MCPClientID: "client-a", OauthConfigID: "cfg-a", SessionID: "sess-1", Status: "active", AccessToken: "session-access"},
+			}
+			for i := range legacyTokens {
+				row := legacyTokens[i]
+				writeRowAsPreviousVersion(t, db, &row)
+			}
+			legacyFlows := []tables.TableMCPOauthFlow{
+				{ID: "flow-user", MCPClientID: "client-a", OauthConfigID: "cfg-a", State: "state-user", CodeVerifier: "verifier-user", UserID: &user, FlowMode: "user", Status: "pending", ExpiresAt: expires, Issuer: "https://issuer", IssParameterSupported: true, Origin: "home", ReturnURL: "/workspace/home"},
+				{ID: "flow-admin", MCPClientID: "client-a", OauthConfigID: "cfg-a", State: "state-admin", CodeVerifier: "verifier-admin", FlowMode: "admin", Status: "claiming", ExpiresAt: expires},
+			}
+			for i := range legacyFlows {
+				row := legacyFlows[i]
+				writeRowAsPreviousVersion(t, db, &row)
+			}
+			legacyCreds := []tables.TableMCPPerUserHeaderCredential{
+				{ID: "hdr-user", MCPClientID: "client-h", AuthMode: "user", UserID: &user, Status: "needs_update"},
+				{ID: "hdr-vk", MCPClientID: "client-h", AuthMode: "vk", VirtualKeyID: &vk, Status: "orphaned"},
+				{ID: "hdr-session", MCPClientID: "client-h", AuthMode: "session", SessionID: "sess-1", Status: "active"},
+				{ID: "hdr-admin", MCPClientID: "client-h", AuthMode: "admin", Status: "active"},
+			}
+			for i := range legacyCreds {
+				row := legacyCreds[i]
+				require.NoError(t, row.SetHeaders(map[string]string{"X-Api-Key": "secret-" + row.ID}))
+				writeRowAsPreviousVersion(t, db, &row)
+			}
+			legacyHeaderFlows := []tables.TableMCPPerUserHeaderFlow{
+				{ID: "hflow-vk", MCPClientID: "client-h", VirtualKeyID: &vk, FlowMode: "vk", Status: "pending", ExpiresAt: expires},
+				{ID: "hflow-session", MCPClientID: "client-h", SessionID: "sess-2", FlowMode: "session", Status: "expired", ExpiresAt: expires},
+			}
+			for i := range legacyHeaderFlows {
+				row := legacyHeaderFlows[i]
+				writeRowAsPreviousVersion(t, db, &row)
+			}
+			noClient := tables.TableMCPPerUserHeaderCredential{ID: "hdr-no-client", AuthMode: "vk", VirtualKeyID: &vk, HeadersJSON: "{}"}
+			require.Error(t, db.Session(&gorm.Session{SkipHooks: true}).Omit("target_kind", "target_id").Create(&noClient).Error, "before the migration the header table holds only rows naming an MCP client")
+
+			require.NoError(t, migrationAddCredentialTargetColumns(ctx, db, testMigrationLogger))
+
+			checkRows := func(t *testing.T) {
+				var tokens []tables.TableMCPOauthToken
+				require.NoError(t, db.Order("id").Find(&tokens).Error)
+				require.Len(t, tokens, len(legacyTokens))
+				byID := map[string]tables.TableMCPOauthToken{}
+				for _, tok := range tokens {
+					assert.Equal(t, schemas.CredentialTargetMCPClient, tok.TargetKind, tok.ID)
+					byID[tok.ID] = tok
+				}
+				for _, old := range legacyTokens {
+					got := byID[old.ID]
+					assert.Equal(t, old.MCPClientID, got.TargetID, old.ID)
+					assert.Equal(t, old.MCPClientID, got.MCPClientID, old.ID)
+					assert.Equal(t, old.AuthMode, got.AuthMode, old.ID)
+					assert.Equal(t, old.Status, got.Status, old.ID)
+					assert.Equal(t, old.StatusReason, got.StatusReason, old.ID)
+					assert.Equal(t, old.OauthConfigID, got.OauthConfigID, old.ID)
+					assert.Equal(t, old.SessionID, got.SessionID, old.ID)
+					assert.Equal(t, old.UserID, got.UserID, old.ID)
+					assert.Equal(t, old.VirtualKeyID, got.VirtualKeyID, old.ID)
+					assert.Equal(t, old.SignedInAt != nil, got.SignedInAt != nil, old.ID)
+					assert.Equal(t, old.StoodInAt != nil, got.StoodInAt != nil, old.ID)
+					assert.Equal(t, tables.EncryptionStatusEncrypted, got.EncryptionStatus, old.ID)
+				}
+				assert.Equal(t, "shared-access", byID["tok-shared"].AccessToken, "encrypted access token reads back")
+				assert.Equal(t, "shared-refresh", byID["tok-shared"].RefreshToken, "encrypted refresh token reads back")
+				assert.Equal(t, "user-refresh", byID["tok-user"].RefreshToken)
+				var unlinkedTargetIDs []*string
+				require.NoError(t, db.Table("mcp_oauth_tokens").Where("id = ?", "tok-shared-unlinked").Pluck("target_id", &unlinkedTargetIDs).Error)
+				require.Len(t, unlinkedTargetIDs, 1)
+				assert.True(t, unlinkedTargetIDs[0] == nil || *unlinkedTargetIDs[0] == "", "a shared row with no client keeps no target id")
+
+				var flows []tables.TableMCPOauthFlow
+				require.NoError(t, db.Order("id").Find(&flows).Error)
+				require.Len(t, flows, len(legacyFlows))
+				for _, flow := range flows {
+					assert.Equal(t, schemas.CredentialTargetMCPClient, flow.TargetKind)
+					assert.Equal(t, "client-a", flow.TargetID)
+				}
+				assert.Equal(t, "verifier-admin", flows[0].CodeVerifier, "encrypted code verifier reads back")
+				assert.Equal(t, "claiming", flows[0].Status)
+				assert.Equal(t, "verifier-user", flows[1].CodeVerifier)
+				assert.Equal(t, "state-user", flows[1].State)
+				assert.Equal(t, "https://issuer", flows[1].Issuer)
+				assert.True(t, flows[1].IssParameterSupported)
+				assert.Equal(t, "home", flows[1].Origin)
+				assert.Equal(t, "/workspace/home", flows[1].ReturnURL)
+
+				var creds []tables.TableMCPPerUserHeaderCredential
+				require.NoError(t, db.Where("id IN ?", []string{"hdr-user", "hdr-vk", "hdr-session", "hdr-admin"}).Order("id").Find(&creds).Error)
+				require.Len(t, creds, len(legacyCreds))
+				statuses := map[string]string{}
+				for _, cred := range creds {
+					assert.Equal(t, schemas.CredentialTargetMCPClient, cred.TargetKind)
+					assert.Equal(t, "client-h", cred.TargetID)
+					headers, err := cred.GetHeaders()
+					require.NoError(t, err)
+					assert.Equal(t, map[string]string{"X-Api-Key": "secret-" + cred.ID}, headers, "encrypted header values read back")
+					statuses[cred.ID] = cred.AuthMode + "/" + cred.Status
+				}
+				assert.Equal(t, map[string]string{"hdr-admin": "admin/active", "hdr-session": "session/active", "hdr-user": "user/needs_update", "hdr-vk": "vk/orphaned"}, statuses)
+
+				var headerFlows []tables.TableMCPPerUserHeaderFlow
+				require.NoError(t, db.Order("id").Find(&headerFlows).Error)
+				require.Len(t, headerFlows, len(legacyHeaderFlows))
+				assert.Equal(t, "sess-2", headerFlows[0].SessionID)
+				assert.Equal(t, "expired", headerFlows[0].Status)
+				assert.Equal(t, &vk, headerFlows[1].VirtualKeyID)
+				for _, flow := range headerFlows {
+					assert.Equal(t, schemas.CredentialTargetMCPClient, flow.TargetKind)
+					assert.Equal(t, "client-h", flow.TargetID)
+				}
+			}
+			checkRows(t)
+
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", addCredentialTargetColumnsMigrationID).Error)
+			require.NoError(t, migrationAddCredentialTargetColumns(ctx, db, testMigrationLogger), "a second run succeeds")
+			checkRows(t)
+
+			sameUser := tables.TableMCPOauthToken{ID: "tok-user-dup", AuthMode: "user", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-a", UserID: &user, AccessToken: "x"}
+			assert.Error(t, db.Create(&sameUser).Error, "one user row per MCP client")
+			relayUser := tables.TableMCPOauthToken{ID: "tok-user-relay", AuthMode: "user", TargetKind: schemas.CredentialTargetRelay, TargetID: "client-a", UserID: &user, AccessToken: "x"}
+			require.NoError(t, db.Create(&relayUser).Error, "a relay with an MCP client's id is another target")
+			assert.Empty(t, relayUser.MCPClientID, "a relay row names no MCP client")
+			otherRelayUser := tables.TableMCPOauthToken{ID: "tok-user-relay-2", AuthMode: "user", TargetKind: schemas.CredentialTargetRelay, TargetID: "relay-2", UserID: &user, AccessToken: "x"}
+			assert.NoError(t, db.Create(&otherRelayUser).Error, "one user holds a row for each relay")
+			sameRelayUser := tables.TableMCPOauthToken{ID: "tok-user-relay-dup", AuthMode: "user", TargetKind: schemas.CredentialTargetRelay, TargetID: "client-a", UserID: &user, AccessToken: "x"}
+			assert.Error(t, db.Create(&sameRelayUser).Error, "one user row per relay")
+			relayAdmin := tables.TableMCPOauthToken{ID: "tok-admin-relay", AuthMode: "admin", TargetKind: schemas.CredentialTargetRelay, TargetID: "client-a", AccessToken: "x"}
+			assert.NoError(t, db.Create(&relayAdmin).Error, "an admin row for a relay with an MCP client's id is another target")
+			sameAdmin := tables.TableMCPPerUserHeaderCredential{ID: "hdr-admin-dup", AuthMode: "admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-h"}
+			assert.Error(t, db.Create(&sameAdmin).Error, "one admin row per target")
+			sameSession := tables.TableMCPPerUserHeaderCredential{ID: "hdr-session-dup", AuthMode: "session", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-h", SessionID: "sess-1"}
+			assert.Error(t, db.Create(&sameSession).Error, "one session row per target")
+			relayHeaders := tables.TableMCPPerUserHeaderCredential{ID: "hdr-vk-relay", AuthMode: "vk", TargetKind: schemas.CredentialTargetRelay, TargetID: "client-h", VirtualKeyID: &vk}
+			require.NoError(t, db.Create(&relayHeaders).Error, "the header table takes a row with no MCP client")
+			otherRelayHeaders := tables.TableMCPPerUserHeaderCredential{ID: "hdr-vk-relay-2", AuthMode: "vk", TargetKind: schemas.CredentialTargetRelay, TargetID: "relay-2", VirtualKeyID: &vk}
+			assert.NoError(t, db.Create(&otherRelayHeaders).Error, "one key holds header values for each relay")
+			sameRelayHeaders := tables.TableMCPPerUserHeaderCredential{ID: "hdr-vk-relay-dup", AuthMode: "vk", TargetKind: schemas.CredentialTargetRelay, TargetID: "client-h", VirtualKeyID: &vk}
+			assert.Error(t, db.Create(&sameRelayHeaders).Error, "one key row per relay")
+			relayHeaderFlow := tables.TableMCPPerUserHeaderFlow{ID: "hflow-relay", TargetKind: schemas.CredentialTargetRelay, TargetID: "relay-2", VirtualKeyID: &vk, FlowMode: "vk", ExpiresAt: expires}
+			assert.NoError(t, db.Create(&relayHeaderFlow).Error, "the header flow table takes a row with no MCP client")
+			sameState := tables.TableMCPOauthFlow{ID: "flow-dup", TargetKind: schemas.CredentialTargetRelay, TargetID: "r", OauthConfigID: "cfg-a", State: "state-user", FlowMode: "user", ExpiresAt: expires}
+			assert.Error(t, db.Create(&sameState).Error, "one flow per state")
+
+			store := &RDBConfigStore{logger: testMigrationLogger}
+			store.db.Store(db)
+			lateUser := "user-late"
+			writeRowAsPreviousVersion(t, db, &tables.TableMCPOauthToken{ID: "tok-late", AuthMode: "user", MCPClientID: "client-z", OauthConfigID: "cfg-z", UserID: &lateUser, Status: "active", AccessToken: "late-access"})
+			writeRowAsPreviousVersion(t, db, &tables.TableMCPPerUserHeaderCredential{ID: "hdr-late", AuthMode: "user", MCPClientID: "client-z", UserID: &lateUser, Status: "active", HeadersJSON: `{"X-Api-Key":"late"}`})
+			mcpZ := schemas.MCPClientCredentialTarget("client-z")
+			token, err := store.GetOauthUserTokenByMode(ctx, schemas.MCPAuthModeUser, lateUser, mcpZ)
+			require.NoError(t, err)
+			require.NotNil(t, token, "a token a previous-version node wrote after the migration is found")
+			assert.Equal(t, "late-access", token.AccessToken)
+			assert.Equal(t, mcpZ, token.Target(), "it reads as its MCP client's row")
+			cred, err := store.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeUser, lateUser, mcpZ)
+			require.NoError(t, err)
+			require.NotNil(t, cred, "header values a previous-version node wrote after the migration are found")
+			assert.Equal(t, mcpZ, cred.Target())
+			relayToken, err := store.GetOauthUserTokenByMode(ctx, schemas.MCPAuthModeUser, lateUser, schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "client-z"})
+			require.NoError(t, err)
+			assert.Nil(t, relayToken, "a relay with the same id does not see the MCP client's row")
+
+			require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{AuthMode: "user", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-z", OauthConfigID: "cfg-z", UserID: &lateUser, Status: "active", AccessToken: "late-access-2"}))
+			var lateRows []tables.TableMCPOauthToken
+			require.NoError(t, db.Where("user_id = ?", lateUser).Find(&lateRows).Error)
+			require.Len(t, lateRows, 1, "a new sign-in replaces the previous-version row rather than adding one")
+			assert.Equal(t, "tok-late", lateRows[0].ID)
+			assert.Equal(t, "late-access-2", lateRows[0].AccessToken)
+			var lateTargetIDs []string
+			require.NoError(t, db.Table("mcp_oauth_tokens").Where("id = ?", "tok-late").Pluck("target_id", &lateTargetIDs).Error)
+			assert.Equal(t, []string{"client-z"}, lateTargetIDs, "the rewritten row carries its target id")
+		})
+	}
 }

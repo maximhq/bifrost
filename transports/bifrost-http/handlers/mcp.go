@@ -5298,7 +5298,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			// time a reauth is in flight — token presence/status alone can't
 			// tell a stale credential from a freshly-rotated one. The flow
 			// row can: see isPrematureOAuthCompletion's doc.
-			if pendingFlow, flowErr := h.store.ConfigStore.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", dbClient.ClientID); flowErr != nil {
+			if pendingFlow, flowErr := h.store.ConfigStore.GetOauthUserSessionByModeIdentityAndTarget(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget(dbClient.ClientID)); flowErr != nil {
 				logger.Warn(fmt.Sprintf("failed to check for an in-flight reauth flow for MCP client %s: %v", dbClient.ClientID, flowErr))
 			} else if isPrematureOAuthCompletion(pendingFlow, time.Now()) {
 				SendError(ctx, fasthttp.StatusConflict, "Authorization has not completed yet: the browser flow may still be open, or the upstream provider rejected it before redirecting back. Wait for it to finish, or retry reauthorize.")
@@ -5516,7 +5516,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		// syncer (ClientToolSyncer.performSync) can use it for later
 		// tool-discovery refresh. PromoteSharedOauthTokenToAdmin reconciles
 		// a pre-existing admin row for this client atomically, so it can't
-		// collide with idx_mcp_oauth_tokens_admin_mcp. Deferred until here
+		// collide with idx_mcp_oauth_tokens_admin_target. Deferred until here
 		// (after the client's DB row and runtime registration above have
 		// both succeeded) so a failure in either doesn't leave a promoted
 		// admin credential pointing at a client that was never actually
