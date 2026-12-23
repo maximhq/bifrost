@@ -80,36 +80,41 @@ func sharedTemplate(reps []Member) string {
 }
 
 // pastedFrom reports whether a phrase copies a run of more than
-// pastedRunWords words from the fill of exactly one request in a template
-// cluster: the part after the shared template, which is that request's own
-// material. Outside a template there is no telling a request's material from
-// its type's wording (a phrase is meant to be a minimal edit of one request),
-// so nothing is refused.
+// pastedRunWords words from the own material of exactly one request in a template
+// cluster: its words outside the shared template, the part that changes from one
+// request to the next. Each request is aligned to the template first (ownMaterial),
+// so the template's wording is never a request's own material wherever the request
+// puts it. Outside a template there is no telling a request's material from its
+// type's wording (a phrase is meant to be a minimal edit of one request), so nothing
+// is refused.
 func pastedFrom(phrase, template string, reps []Member) bool {
 	p := words(phrase)
 	if template == "" || len(p) <= pastedRunWords {
 		return false
 	}
-	skip := len(words(template))
+	tw := words(template)
 	seen := map[string]bool{}
-	var fills []string
+	var materials [][]string
 	for _, r := range reps {
-		w := words(r.Text)
-		if len(w) <= skip {
+		segments := ownMaterial(words(r.Text), tw)
+		if len(segments) == 0 {
 			continue
 		}
-		f := " " + strings.Join(w[skip:], " ") + " "
-		if !seen[f] {
-			seen[f] = true
-			fills = append(fills, f)
+		key := strings.Join(segments, "|")
+		if !seen[key] {
+			seen[key] = true
+			materials = append(materials, segments)
 		}
 	}
 	for i := 0; i+pastedRunWords < len(p); i++ {
 		run := " " + strings.Join(p[i:i+pastedRunWords+1], " ") + " "
 		holders := 0
-		for _, f := range fills {
-			if strings.Contains(f, run) {
-				holders++
+		for _, segments := range materials {
+			for _, seg := range segments {
+				if strings.Contains(seg, run) {
+					holders++
+					break
+				}
 			}
 		}
 		if holders == 1 {
@@ -119,17 +124,63 @@ func pastedFrom(phrase, template string, reps []Member) bool {
 	return false
 }
 
+// ownMaterial is a request's words outside the template, as space-padded segments: the
+// words before the template's first occurrence and the words after it, or all of them
+// when the request does not hold the template. Segments are kept apart, so no run
+// spans the place the template was. O(len(w) * len(template)).
+func ownMaterial(w, template []string) []string {
+	at := -1
+	for i := 0; i+len(template) <= len(w); i++ {
+		match := true
+		for j := range template {
+			if w[i+j] != template[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			at = i
+			break
+		}
+	}
+	parts := [][]string{w}
+	if at >= 0 {
+		parts = [][]string{w[:at], w[at+len(template):]}
+	}
+	var segments []string
+	for _, part := range parts {
+		if len(part) > 0 {
+			segments = append(segments, " "+strings.Join(part, " ")+" ")
+		}
+	}
+	return segments
+}
+
+// pastedFromShown is pastedFrom for every request shown so far: shown starts with
+// the reps representatives of the first prompt, then holds the requests coverage
+// retries quoted. A phrase is refused when it copies one request's own material
+// among the representatives or among everything shown, so a later request that
+// shares a copied run never makes a refused phrase acceptable.
+func pastedFromShown(phrase, template string, shown []Member, reps int) bool {
+	reps = min(reps, len(shown))
+	if pastedFrom(phrase, template, shown[:reps]) {
+		return true
+	}
+	return len(shown) > reps && pastedFrom(phrase, template, shown)
+}
+
 // templateNote tells the LLM which part of the requests is fixed.
 func templateNote(template string) string {
 	return "These requests share a fixed template that starts: \"" + template + "\". Write the phrases from the template's fixed wording and what it asks for; do not copy the parts that change from one request to the next."
 }
 
-// withoutPasted moves phrases that copy one request's own material from kept
-// to leaked, so they get the same feedback and fallback as any other leak.
-func withoutPasted(kept, leaked []string, template string, reps []Member) ([]string, []string) {
+// withoutPasted moves phrases that copy one request's own material (see
+// pastedFromShown) from kept to leaked, so they get the same feedback and fallback
+// as any other leak.
+func withoutPasted(kept, leaked []string, template string, shown []Member, reps int) ([]string, []string) {
 	out := kept[:0:0]
 	for _, p := range kept {
-		if pastedFrom(p, template, reps) {
+		if pastedFromShown(p, template, shown, reps) {
 			leaked = append(leaked, p)
 			continue
 		}

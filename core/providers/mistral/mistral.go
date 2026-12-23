@@ -305,7 +305,7 @@ func mistralChatStreamResponseHandler(responseBody []byte, response *schemas.Bif
 
 	normalized, err := normalizeMistralStreamContent(responseBody)
 	if err != nil {
-		return nil, rawResponse, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, rawResponse, providerUtils.NewPayloadUnmarshalError(err, len(responseBody))
 	}
 	rawRequest, _, bifrostErr = providerUtils.HandleProviderResponse(normalized, response, requestBody, sendBackRawRequest, false)
 	return rawRequest, rawResponse, bifrostErr
@@ -542,7 +542,7 @@ func (provider *MistralProvider) Transcription(ctx *schemas.BifrostContext, key 
 				},
 			}
 		}
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr)
+		return nil, providerUtils.NewPayloadUnmarshalError(umErr, len(copiedResponseBody))
 	}
 
 	// Convert to Bifrost format
@@ -787,7 +787,7 @@ func (provider *MistralProvider) processTranscriptionStreamEvent(
 	umErr := sonic.UnmarshalString(jsonData, &eventData)
 	schemas.AddStreamParse(ctx, time.Since(parseStart))
 	if umErr != nil {
-		provider.logger.Warn("Failed to parse stream event data: %v", umErr)
+		provider.logger.Warn("Failed to parse stream event data: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 		return
 	}
 
@@ -925,7 +925,7 @@ func (provider *MistralProvider) OCR(ctx *schemas.BifrostContext, key schemas.Ke
 				},
 			}, requestBody, copiedResponseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), requestBody, copiedResponseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewPayloadUnmarshalError(err, len(copiedResponseBody)), requestBody, copiedResponseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	// Convert to Bifrost format

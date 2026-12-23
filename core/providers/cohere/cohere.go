@@ -651,7 +651,7 @@ func (provider *CohereProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			umErr := sonic.Unmarshal(data, &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				provider.logger.Warn("Failed to parse stream event: %v", umErr)
+				provider.logger.Warn("Failed to parse stream event: %v", providerUtils.PayloadParseError(umErr, len(data)))
 				continue
 			}
 
@@ -953,7 +953,7 @@ func (provider *CohereProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			umErr := sonic.Unmarshal(data, &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				provider.logger.Warn("Failed to parse stream event: %v", umErr)
+				provider.logger.Warn("Failed to parse stream event: %v", providerUtils.PayloadParseError(umErr, len(data)))
 				continue
 			}
 

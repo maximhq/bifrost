@@ -396169,6 +396169,129 @@
       ]
     },
     {
+      "name": "606. Provider payloads that fail to parse are reported without quoting them (provider error fixture)",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs and an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, as for folder 154, and run with providerErrorFixture=1; every case is skipped otherwise. A JSON parser's error text quotes the bytes around the failure, which can be the conversation or a credential, so an error about a provider payload that does not parse names only the parser error's type and the payload's length. 606.1: the fixture model upstream-malformed-json answers 200 with a body that is not JSON; the chat fails with 500 and the error does not quote the body. 606.2: the fixture's Anthropic batch msgbatch_malformed_line has one result line and one line that is not JSON; the results come back with the good line, and extra_fields.parse_errors names line 2 without quoting it.",
+      "item": [
+        {
+          "name": "606.1 [EXPECT-500] openai upstream-malformed-json chat whose response body is not JSON fails without quoting the body (payload parse errors)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('606.1 an unparseable response is a 500', function () {",
+                  "  pm.expect(pm.response.code, 'want 500, got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(500);",
+                  "});",
+                  "pm.test('606.1 the error names the parse failure and quotes no part of the body', function () {",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.error && j.error.message, pm.response.text()).to.equal('failed to unmarshal response from provider API');",
+                  "  pm.expect(j.error && j.error.error, pm.response.text()).to.match(/^failed to parse a provider payload: .+, \\d+ bytes$/);",
+                  "  pm.expect(pm.response.text(), 'the body reached the client').to.not.include('malformed-payload-marker');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-malformed-json\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "606.2 [NO-CONTENT] anthropic batch results with a line that is not JSON report it in parse_errors without quoting it (payload parse errors)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('606.2 the results answer 200', function () {",
+                  "  pm.expect(pm.response.code, 'got ' + pm.response.code + ': ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "});",
+                  "pm.test('606.2 the good line is returned and the bad one is named by line, not quoted', function () {",
+                  "  var j = pm.response.json();",
+                  "  pm.expect((j.results || []).map(function (r) { return r.custom_id; }), pm.response.text()).to.eql(['r1']);",
+                  "  var pe = (j.extra_fields || {}).parse_errors || [];",
+                  "  pm.expect(pe.length, pm.response.text()).to.equal(1);",
+                  "  pm.expect(pe[0].line, pm.response.text()).to.equal(2);",
+                  "  pm.expect(pe[0].message, pm.response.text()).to.match(/^failed to parse a provider payload: .+, \\d+ bytes$/);",
+                  "  pm.expect(pm.response.text(), 'the malformed line reached the client').to.not.include('malformed-line-marker');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/batches/msgbatch_malformed_line/results?provider=anthropic",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "batches",
+                "msgbatch_malformed_line",
+                "results"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "anthropic"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "607. Streamed request error bodies are read up to 512 KiB and within the stream idle timeout (provider error fixture)",
       "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs and an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, as for folder 154, and run with providerErrorFixture=1; every case is skipped otherwise. The fixture's OpenAI-compatible provider idle_fixture has stream_idle_timeout_in_seconds 1. 607.1: upstream-error-stalled answers 502 declaring a 1000-byte error body, sends its start and stops; the gateway gives the body up at the 1 second idle timeout and answers 502 with its fixed message, long before the fixture closes the connection (15 seconds). 607.2: upstream-error-oversized answers 400 with an error body of more than 600 KiB; the gateway reads 512 KiB of it, so the error message carries exactly 524288 bytes of the upstream body.",
       "item": [

@@ -16,7 +16,8 @@
           "name": "local-error-fixture-anthropic",
           "value": "test-key",
           "models": ["upstream-anthropic-error-code"],
-          "weight": 1
+          "weight": 1,
+          "use_for_batch_api": true
         }
       ],
       "network_config": {
@@ -36,6 +37,7 @@
             "upstream-429",
             "upstream-429-ms",
             "upstream-ok",
+            "upstream-malformed-json",
             "upstream-error-encoding",
             "upstream-usage-truncated",
             "upstream-fixed-length-short",

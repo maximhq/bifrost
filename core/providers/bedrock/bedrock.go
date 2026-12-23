@@ -826,7 +826,7 @@ func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, k
 
 	mantleResponse := &openai.OpenAIListModelsResponse{}
 	if err := sonic.Unmarshal(responseBody, mantleResponse); err != nil {
-		provider.logger.Warn("failed to parse mantle list-models response: %v", err)
+		provider.logger.Warn("failed to parse mantle list-models response: %v", providerUtils.PayloadParseError(err, len(responseBody)))
 		return nil
 	}
 	return mantleResponse
@@ -882,7 +882,7 @@ func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostConte
 
 		page := &BedrockListInferenceProfilesResponse{}
 		if err := sonic.Unmarshal(responseBody, page); err != nil {
-			provider.logger.Warn("failed to parse list-inference-profiles response: %v", err)
+			provider.logger.Warn("failed to parse list-inference-profiles response: %v", providerUtils.PayloadParseError(err, len(responseBody)))
 			return nil
 		}
 		merged.InferenceProfileSummaries = append(merged.InferenceProfileSummaries, page.InferenceProfileSummaries...)
@@ -1258,8 +1258,11 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 				umErr := sonic.Unmarshal(message.Payload, &chunkPayload)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					// The parser's error text quotes the payload, which can carry the conversation, so
+					// the log line, the caller's error and the post-hooks get only its type and length.
+					parseErr := providerUtils.PayloadParseError(umErr, len(message.Payload))
+					provider.logger.Debug("Failed to parse JSON from event buffer: %v", parseErr)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, parseErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -1699,8 +1702,11 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				umErr := sonic.Unmarshal(message.Payload, &streamEvent)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					// The parser's error text quotes the payload, which can carry the conversation, so
+					// the log line, the caller's error and the post-hooks get only its type and length.
+					parseErr := providerUtils.PayloadParseError(umErr, len(message.Payload))
+					provider.logger.Debug("Failed to parse JSON from event buffer: %v", parseErr)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, parseErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -2228,8 +2234,11 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 				umErr := sonic.Unmarshal(message.Payload, &streamEvent)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					// The parser's error text quotes the payload, which can carry the conversation, so
+					// the log line, the caller's error and the post-hooks get only its type and length.
+					parseErr := providerUtils.PayloadParseError(umErr, len(message.Payload))
+					provider.logger.Debug("Failed to parse JSON from event buffer: %v", parseErr)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, parseErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -3779,7 +3788,7 @@ func (provider *BedrockProvider) BatchList(ctx *schemas.BifrostContext, keys []s
 
 	var bedrockResp BedrockBatchJobListResponse
 	if err := sonic.Unmarshal(body, &bedrockResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	// Convert batches to Bifrost format
@@ -3895,7 +3904,7 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 
 	var manifest BedrockBatchManifest
 	if err := sonic.Unmarshal(body, &manifest); err != nil {
-		provider.logger.Error("failed to parse manifest: %v", err)
+		provider.logger.Error("failed to parse manifest: %v", providerUtils.PayloadParseError(err, len(body)))
 		return nil
 	}
 

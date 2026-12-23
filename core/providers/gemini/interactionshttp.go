@@ -760,7 +760,7 @@ func streamGeminiInteractions(ctx *schemas.BifrostContext, t *GeminiInteractions
 			event, err := ParseGeminiInteractionsEvent(data)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				logger.Warn("Failed to parse interactions event: %v", err)
+				logger.Warn("Failed to parse interactions event: %v", providerUtils.PayloadParseError(err, len(data)))
 				continue
 			}
 			convStart := time.Now()

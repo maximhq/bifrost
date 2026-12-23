@@ -189,13 +189,13 @@ func (provider *GeminiProvider) completeRequest(ctx *schemas.BifrostContext, mod
 		}
 	}
 	if umErr != nil {
-		return nil, nil, latency, providerResponseHeaders, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr)
+		return nil, nil, latency, providerResponseHeaders, providerUtils.NewPayloadUnmarshalError(umErr, len(body))
 	}
 
 	var rawResponse interface{}
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
 		if err := sonic.Unmarshal(body, &rawResponse); err != nil {
-			return nil, nil, latency, providerResponseHeaders, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+			return nil, nil, latency, providerResponseHeaders, providerUtils.NewPayloadUnmarshalError(err, len(body))
 		}
 	}
 
@@ -681,7 +681,7 @@ func HandleGeminiChatCompletionStream(
 			geminiResponse, err := processGeminiStreamChunk(eventData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
+				if isGeminiStreamAPIError(err) {
 					// Handle API error
 					bifrostErr := toGeminiStreamBifrostError(err)
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -958,7 +958,7 @@ func (provider *GeminiProvider) responsesWithLargeResponseDetection(
 		}
 	}
 	if unmarshalErr != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, unmarshalErr)
+		return nil, providerUtils.NewPayloadUnmarshalError(unmarshalErr, len(responseBody))
 	}
 	if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
 		return nil, providerUtils.EnrichError(ctx, malformedErr, jsonData, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
@@ -1250,7 +1250,7 @@ func HandleGeminiResponsesStream(
 			geminiResponse, err := processGeminiStreamChunk(eventData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
+				if isGeminiStreamAPIError(err) {
 					// Handle API error
 					bifrostErr := toGeminiStreamBifrostError(err)
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -1887,7 +1887,7 @@ func HandleGeminiSpeechStream(
 			geminiResponse, err := processGeminiStreamChunk(jsonData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
+				if isGeminiStreamAPIError(err) {
 					// Handle API error
 					bifrostErr := toGeminiStreamBifrostError(err)
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -2182,7 +2182,7 @@ func (provider *GeminiProvider) TranscriptionStream(ctx *schemas.BifrostContext,
 			geminiResponse, err := processGeminiStreamChunk(jsonData)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if err != nil {
-				if strings.Contains(err.Error(), "gemini api error") {
+				if isGeminiStreamAPIError(err) {
 					bifrostErr := toGeminiStreamBifrostError(err)
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
@@ -3118,7 +3118,7 @@ func (provider *GeminiProvider) batchListByKey(ctx *schemas.BifrostContext, key 
 
 	var geminiResp GeminiBatchListResponse
 	if err := sonic.Unmarshal(body, &geminiResp); err != nil {
-		return nil, latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, latency, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	// Convert to Bifrost format
@@ -3517,14 +3517,15 @@ func processGeminiStreamChunk(jsonData []byte) (*GenerateContentResponse, error)
 		var errorCheck map[string]interface{}
 		if err := sonic.Unmarshal(jsonData, &errorCheck); err == nil {
 			if errValue, hasError := errorCheck["error"]; hasError {
-				return nil, fmt.Errorf("gemini api error: %v", errValue)
+				return nil, &GeminiStreamUnstructuredAPIError{Detail: fmt.Sprint(errValue)}
 			}
 		}
 	}
 
 	var geminiResponse GenerateContentResponse
 	if err := sonic.Unmarshal(jsonData, &geminiResponse); err != nil {
-		return nil, fmt.Errorf("failed to parse Gemini stream response: %v", err)
+		// The parser's text quotes the chunk, so the failure is described by kind and length only.
+		return nil, providerUtils.PayloadParseError(err, len(jsonData))
 	}
 
 	return &geminiResponse, nil
@@ -3680,7 +3681,7 @@ func (provider *GeminiProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 
 	var geminiResp GeminiBatchJobResponse
 	if err := sonic.Unmarshal(body, &geminiResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	if geminiResp.Metadata == nil {
@@ -3882,7 +3883,7 @@ func (provider *GeminiProvider) FileUpload(ctx *schemas.BifrostContext, key sche
 		File GeminiFileResponse `json:"file"`
 	}
 	if err := sonic.Unmarshal(body, &responseWrapper); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	geminiResp := responseWrapper.File
@@ -3970,7 +3971,7 @@ func (provider *GeminiProvider) fileListByKey(ctx *schemas.BifrostContext, key s
 
 	var geminiResp GeminiFileListResponse
 	if err := sonic.Unmarshal(body, &geminiResp); err != nil {
-		return nil, latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, latency, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	// Convert to Bifrost response
@@ -4131,7 +4132,7 @@ func (provider *GeminiProvider) fileRetrieveByKey(ctx *schemas.BifrostContext, k
 
 	var geminiResp GeminiFileResponse
 	if err := sonic.Unmarshal(body, &geminiResp); err != nil {
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+		return nil, providerUtils.NewPayloadUnmarshalError(err, len(body))
 	}
 
 	var sizeBytes int64
