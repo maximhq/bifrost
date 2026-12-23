@@ -865,6 +865,7 @@ append_dynamic_mcp_clients_insert() {
     append_v270_fixtures "$db_type" "$faker_sql"
     append_v280_fixtures "$db_type" "$faker_sql"
     append_v290_fixtures "$db_type" "$faker_sql" "$now"
+    append_v292_fixtures "$db_type" "$faker_sql" "$now"
   else
     now="datetime('now')"
     future="datetime('now', '+1 hour')"
@@ -898,6 +899,7 @@ append_dynamic_mcp_clients_insert() {
     append_v270_fixtures "$db_type" "$faker_sql" "$config_db"
     append_v280_fixtures "$db_type" "$faker_sql" "$config_db"
     append_v290_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v292_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
   fi
 }
 
@@ -1846,6 +1848,40 @@ agent_logs|object_store_id|NULL|id = 'agent-log-migration-001'
 relay_logs|object_store_id|NULL|id = 'relay-log-migration-001'
 config_mcp_clients|description|'Migration test MCP server'|client_id = 'mcp-migration-test-001'
 V290_COLUMNS
+}
+
+# v2.9.2 added the MCP last-user-credential and OAuth return URL columns, native
+# structured output on Vertex keys, the client disconnect policy, deferred-tier
+# pricing, regional uplifts, and inc_number on the remaining log tables.
+append_v292_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2" now="$3"
+  local fixture_config_db="${4:-}" fixture_logs_db="${5:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<V292_COLUMNS
+config_client|mcp_last_user_credential|true|id = 1
+config_client|mcp_oauth_return_url_allowlist_json|'["https://app.example.com"]'|id = 1
+config_keys|vertex_use_native_structured_output|NULL|name = 'migration-test-key-openai'
+config_mcp_clients|last_user_credential|'enabled'|client_id = 'mcp-migration-test-001'
+config_providers|on_client_disconnect_json|'{"unary":"complete","stream":"complete_if_billed"}'|name = 'anthropic'
+governance_model_pricing|input_cost_per_token_deferred|0.000001|id = 1
+governance_model_pricing|output_cost_per_token_deferred|0.000002|id = 1
+governance_model_pricing|input_cost_per_token_above_200k_tokens_deferred|0.000002|id = 1
+governance_model_pricing|output_cost_per_token_above_200k_tokens_deferred|0.000004|id = 1
+governance_model_pricing|cache_read_input_token_cost_deferred|0.0000001|id = 1
+governance_model_pricing|cache_read_input_token_cost_above_200k_tokens_deferred|0.0000002|id = 1
+governance_model_pricing|regional_processing_uplift_multiplier_us|1.1|id = 1
+governance_model_pricing|regional_processing_uplift_multiplier_eu|1.1|id = 1
+mcp_oauth_flows|return_url|'https://app.example.com/mcp/connected'|id = 'mcp-flow-migration-001'
+mcp_oauth_tokens|signed_in_at|$now|id = 'mcp-token-migration-001'
+mcp_oauth_tokens|stood_in_at|$now|id = 'mcp-token-migration-001'
+agent_logs|inc_number|NULL|id = 'agent-log-migration-001'
+mcp_tool_logs|inc_number|NULL|id = 'mcp-log-migration-001'
+relay_logs|inc_number|NULL|id = 'relay-log-migration-001'
+V292_COLUMNS
 }
 
 # v2.6.0 introduced these columns and the model router, routing suggestion and
