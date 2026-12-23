@@ -14,7 +14,7 @@ Bedrock and Bedrock Mantle keys carry a `region` that is used to sign the AWS re
 - `getBasePricing` preserves the region prefix when inferring the vendor namespace (`us-gov-west-1/anthropic.claude-sonnet-5` is reached as `us-gov-west-1/anthropic.<model>`).
 - `invokeURL`/`makeStreamingRequest` stamp the resolved region onto the request context (`schemas.BifrostContextKeyBedrockRegion`) so the pricing path resolves the same region the request went to. An explicitly configured default region is stamped too (the request was made with an explicit region); only an unconfigured default region leaves the context unstamped so a non-default run cannot leak into a later default-region one.
 - Bedrock Mantle (`resolveRegion`) now honors the resolved-alias region like Bedrock, and stamps the region the same way.
-- New tests: regional row precedence (later candidate wins over earlier bare row), vendor-prefix inference with region preserved, `invokeURL`/`makeStreamingRequest` region stamp, stale-stamp clearing for the default region.
+- New tests: regional row precedence (later candidate wins over earlier bare row), vendor-prefix inference with region preserved, `invokeURL`/`makeStreamingRequest` region stamp, stale-stamp clearing for the default region, already-prefixed `ModelName` probe in the regional pass, and provider-harness regression tests for the non-GovCloud region stamp (Bedrock `invokeURL` and Bedrock Mantle `resolveRegion`).
 
 ### Test plan
 
