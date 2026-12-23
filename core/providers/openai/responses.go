@@ -1363,8 +1363,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			req.ResponsesParameters.Reasoning.Effort != nil {
 			effort = *req.ResponsesParameters.Reasoning.Effort
 		}
-		if samplingParamUnsupported(caps, schemas.FieldTopP, capModel, effort) {
+		if samplingParamUnsupported(caps, schemas.FieldTopP, capModel, effort) || samplingFactRejects(caps, schemas.FieldTopP) {
 			req.ResponsesParameters.TopP = nil
+		}
+		if samplingFactRejects(caps, schemas.FieldTemperature) {
+			req.ResponsesParameters.Temperature = nil
 		}
 		// Only OpenAI hosts gate these; third-party gpt-oss hosts accept them.
 		base := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
@@ -1477,6 +1480,13 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	}
 
 	return req
+}
+
+// samplingFactRejects reports whether a false supports_sampling_params rejects field
+// (temperature or top_p). It is a fact about the model, so it holds on every host and
+// at every effort; an unsupported_fields entry naming the field outranks it.
+func samplingFactRejects(caps schemas.ModelCaps, field string) bool {
+	return !caps.SupportsSamplingParams(true) && caps.FieldUnsupported(field, true)
 }
 
 // samplingParamUnsupported reports whether the model rejects a sampling field
