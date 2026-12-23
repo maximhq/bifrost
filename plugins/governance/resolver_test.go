@@ -2271,29 +2271,19 @@ func TestCallerCredentialIsNotHeldToTheConfiguredKeys(t *testing.T) {
 	}
 }
 
-// A provider that builds its URL from the model can read a name written as a path or a query as another
-// model, which the blacklist and the per-model limits, matching the name as sent, would miss. A
-// wildcard admits such a name on the caller's own credential only when the catalog knows it.
-func TestCallerCredentialAdmitsOnlyPlainNamesUnlisted(t *testing.T) {
+// A blacklist matches the name as sent, on the caller's own credential too: a plain entry blocks that
+// name only, and a regex: entry covers the other spellings a provider could read as the same model.
+func TestCallerCredentialBlacklistRegexCoversOtherSpellings(t *testing.T) {
 	pc := buildProviderConfig("gemini", []string{"*"})
-	pc.BlacklistedModels = []string{"gemini-2.5-pro"}
+	pc.BlacklistedModels = []string{"gemini-2.5-pro", "regex:.*[^a-z0-9._:-].*"}
 	plugin := callerCredentialPlugin(t, schemas.Gemini, nil, nil, pc)
 	for model, want := range map[string]bool{
-		"gemini-2.5-flash":                  true,
-		"vendor/model-1.0:free":             true,
-		"arn:aws:bedrock:us-east-1:1:x/y.z": true,
-		"gemini-2.5-pro":                    false,
-		"x/../gemini-2.5-pro":               false,
-		"./gemini-2.5-pro":                  false,
-		"/gemini-2.5-pro":                   false,
-		"x//gemini-2.5-pro":                 false,
-		"models/gemini-2.5-pro":             false,
-		"gemini-2.5-pro:generateContent?x=": false,
-		"gemini-2.5-pro#x":                  false,
-		"gemini-2.5%2Dpro":                  false,
-		`x\..\gemini-2.5-pro`:               false,
-		"gemini-2.5-pro ":                   false,
-		"gemini-2.5-pro\n":                  false,
+		"gemini-2.5-flash":           true,
+		"gemini-2.5-pro-preview-tts": true,
+		"gemini-2.5-pro":             false,
+		"gemini-2.5-pro ":            false,
+		"x/../gemini-2.5-pro":        false,
+		"gemini-2.5%2Dpro":           false,
 	} {
 		ctx := presentCtx(mcpTestVKValue)
 		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})

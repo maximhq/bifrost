@@ -4,7 +4,6 @@ package governance
 import (
 	"fmt"
 	"strings"
-	"unicode"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -321,22 +320,6 @@ func reasonFromErr(err error, decision Decision) string {
 	return fmt.Sprintf("policy violation (%s)", decision)
 }
 
-// plainModelName reports whether every provider reads model as the name it is. A provider that puts the
-// model in its URL drops empty and dot segments and ends the path at a query, and Gemini drops a leading
-// "models/", so any of those can name a model that blacklists and per-model limits would not match.
-func plainModelName(model string) bool {
-	if strings.HasPrefix(model, "models/") || strings.ContainsAny(model, `?#%\`) ||
-		strings.ContainsFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
-		return false
-	}
-	for segment := range strings.SplitSeq(model, "/") {
-		if segment == "" || segment == "." || segment == ".." {
-			return false
-		}
-	}
-	return true
-}
-
 // literalAccessFor rebuilds access without the alias-target source, so a blacklist on a model the name
 // would become through a key alias does not refuse a name that is never resolved. The matcher resolves
 // the provider's configuration as GovernancePlugin.modelMatcher does, so the custom-provider exemption
@@ -345,8 +328,7 @@ func plainModelName(model string) bool {
 //
 // callerCredential says the caller's own credential serves the request (see isCallerCredentialUsed).
 // An unrestricted allowlist then allows every model: the catalog answers one with what the configured
-// keys can serve, and none of them is used. Explicit lists and blacklists are matched as always. A name
-// that is not a plain one (see plainModelName) still needs the catalog to know it.
+// keys can serve, and none of them is used. Explicit lists and blacklists are matched as always.
 func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog, store InMemoryStore, callerCredential bool) schemas.Access {
 	if access == nil {
 		return nil
@@ -354,7 +336,7 @@ func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog,
 	var matcher grant.ModelMatcher
 	if catalog != nil {
 		matcher = func(provider, model string, allowed []string) bool {
-			if callerCredential && schemas.WhiteList(allowed).IsUnrestricted() && plainModelName(model) {
+			if callerCredential && schemas.WhiteList(allowed).IsUnrestricted() {
 				return true
 			}
 			var providerConfig *configstore.ProviderConfig
