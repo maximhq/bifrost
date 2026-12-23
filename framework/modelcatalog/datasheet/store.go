@@ -121,6 +121,7 @@ type Store struct {
 	url                string
 	modelParametersURL string
 	syncInterval       time.Duration
+	syncGeneration     uint64
 	lastPricingAttempt time.Time
 	lastParamsAttempt  time.Time
 	lastSyncedAt       time.Time
@@ -164,6 +165,7 @@ func (s *Store) UpdateSyncConfig(cfg Config) {
 	s.url = cfg.URL
 	s.modelParametersURL = cfg.ModelParametersURL
 	s.syncInterval = cfg.SyncInterval
+	s.syncGeneration++
 	// Each source must complete an attempt under the new settings before
 	// its interval can delay the next scheduled fetch.
 	s.lastPricingAttempt = time.Time{}
@@ -225,17 +227,36 @@ func (s *Store) DueFeeds(now time.Time) (pricing, params bool) {
 	return now.Sub(s.lastPricingAttempt) >= s.syncInterval, now.Sub(s.lastParamsAttempt) >= s.syncInterval
 }
 
-// MarkSyncAttempted starts an interval for each feed that wrote or kept its
+// SyncAttempt ties the timing of a sync to the settings it started with.
+// A late result can still notify peers about committed rows, but it cannot
+// postpone a retry under replacement settings.
+type SyncAttempt struct {
+	store      *Store
+	generation uint64
+}
+
+// BeginSync captures the current settings before either feed starts.
+func (s *Store) BeginSync() SyncAttempt {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return SyncAttempt{store: s, generation: s.syncGeneration}
+}
+
+// MarkAttempted starts an interval for each feed that wrote or kept its
 // stored rows. A feed that failed before its write remains due.
-func (s *Store) MarkSyncAttempted(t time.Time, pricing, params bool) {
+func (a SyncAttempt) MarkAttempted(t time.Time, pricing, params bool) {
+	s := a.store
 	s.syncCfgMu.Lock()
+	defer s.syncCfgMu.Unlock()
+	if s.syncGeneration != a.generation {
+		return
+	}
 	if pricing {
 		s.lastPricingAttempt = t
 	}
 	if params {
 		s.lastParamsAttempt = t
 	}
-	s.syncCfgMu.Unlock()
 }
 
 // LastSyncedAt returns the last time both feeds synced successfully.
@@ -245,13 +266,22 @@ func (s *Store) LastSyncedAt() time.Time {
 	return s.lastSyncedAt
 }
 
-// MarkSynced starts a new interval after a full automatic or manual sync.
+// MarkSynced records a successful sync for the current settings.
 func (s *Store) MarkSynced(t time.Time) {
+	s.BeginSync().MarkSynced(t)
+}
+
+// MarkSynced starts a new interval after a full automatic or manual sync.
+func (a SyncAttempt) MarkSynced(t time.Time) {
+	s := a.store
 	s.syncCfgMu.Lock()
+	defer s.syncCfgMu.Unlock()
+	if s.syncGeneration != a.generation {
+		return
+	}
 	s.lastPricingAttempt = t
 	s.lastParamsAttempt = t
 	s.lastSyncedAt = t
-	s.syncCfgMu.Unlock()
 }
 
 // --- Reads ---

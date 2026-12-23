@@ -237,6 +237,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	logger.Info("initializing model catalog...")
 	// Either startup fetch can finish in the background when stored rows
 	// are available. The second attempt records the outcome of both feeds.
+	startup := mc.datasheet.BeginSync()
 	var startupMu sync.Mutex
 	var finished, written int
 	var startupFailed, pricingDone, paramsDone bool
@@ -255,9 +256,9 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 		notify := finished == 2 && written > 0 && configStore != nil
 		if finished == 2 {
 			if written == 2 && !startupFailed {
-				mc.datasheet.MarkSynced(time.Now())
+				startup.MarkSynced(time.Now())
 			} else {
-				mc.datasheet.MarkSyncAttempted(time.Now(), pricingDone, paramsDone)
+				startup.MarkAttempted(time.Now(), pricingDone, paramsDone)
 			}
 		}
 		startupMu.Unlock()
@@ -556,6 +557,7 @@ func (mc *ModelCatalog) ForceReloadPricingWithCommit(ctx context.Context, onComm
 // Settings changes and manual syncs refresh both feeds and pricing overrides.
 // A periodic sync checks which feeds are still due after acquiring the lock.
 func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMode, periodic bool, onCommit PricingCommitFunc) error {
+	attempt := mc.datasheet.BeginSync()
 	pricingDue, paramsDue := true, true
 	if periodic {
 		pricingDue, paramsDue = mc.datasheet.DueFeeds(time.Now())
@@ -602,11 +604,11 @@ func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMo
 
 	err := errors.Join(pricingErr, paramsErr)
 	if err == nil && pricing.updated && params.updated {
-		mc.datasheet.MarkSynced(time.Now())
+		attempt.MarkSynced(time.Now())
 	} else if mode == datasheet.AutomaticSync {
 		// Leave the cycle due if the gate closed while this node was syncing.
 		if (!pricingDue || pricing.attempted || pricingErr != nil) && (!paramsDue || params.attempted || paramsErr != nil) {
-			mc.datasheet.MarkSyncAttempted(time.Now(), pricing.waitForInterval(pricingErr), params.waitForInterval(paramsErr))
+			attempt.MarkAttempted(time.Now(), pricing.waitForInterval(pricingErr), params.waitForInterval(paramsErr))
 		}
 	} else if mode == datasheet.ManualSync && err == nil {
 		err = fmt.Errorf("manual datasheet sync was skipped on this node")
