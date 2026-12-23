@@ -1122,6 +1122,19 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
       "pm.test('cleanup: HTTP 200 or 204', function () { pm.expect([200, 204], 'got: ' + pm.response.code + ' ' + pm.response.text()).to.include(pm.response.code); });",
     ],
   }),
+  item({
+    name: "cleanup: delete the second run-scoped jobs key",
+    method: "DELETE",
+    url: "{{baseUrl}}/api/governance/virtual-keys/{{relayJobsOtherVkId}}",
+    headers: { "Content-Type": "application/json" },
+    pre: [
+      "if (!pm.collectionVariables.get('relayJobsOtherVkId')) { pm.execution.skipRequest(); }",
+    ],
+    test: [
+      "pm.test('cleanup second key: HTTP 200 or 204', function () { pm.expect([200, 204], 'got: ' + pm.response.code + ' ' + pm.response.text()).to.include(pm.response.code); });",
+      "if (pm.response.code === 200 || pm.response.code === 204) { pm.collectionVariables.unset('relayJobsOtherVkId'); pm.collectionVariables.unset('relayJobsOtherVkValue'); }",
+    ],
+  }),
 ]);
 
 export const jobEdgeCases = folder("Async jobs: untracked starts, start routes edited mid-job, relays deleted mid-job",
