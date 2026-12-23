@@ -44,8 +44,16 @@ See the full list here: https://github.com/maximhq/bifrost/tree/main/helm-charts
 Fastest way to get running. Bifrost deploys as a StatefulSet with a 10Gi PVC for SQLite.
 
 ```bash
-kubectl create secret generic bifrost-encryption-key \
-  --from-literal=encryption-key="$(openssl rand -base64 32)"
+# The generated value goes to a new private file and in with --from-file,
+# so it reaches no command line; the file is removed when the block ends.
+(
+  set -eu
+  umask 077
+  valuefile="$(mktemp)"
+  trap 'rm -f "$valuefile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$valuefile"
+  kubectl create secret generic bifrost-encryption-key --from-file=encryption-key="$valuefile"
+)
 
 helm install bifrost bifrost/bifrost \
   --set image.tag=v1.4.11 \
@@ -59,8 +67,16 @@ helm install bifrost bifrost/bifrost \
 Add your first provider key at install time:
 
 ```bash
-kubectl create secret generic bifrost-encryption-key \
-  --from-literal=encryption-key="$(openssl rand -base64 32)"
+# The generated value goes to a new private file and in with --from-file,
+# so it reaches no command line; the file is removed when the block ends.
+(
+  set -eu
+  umask 077
+  valuefile="$(mktemp)"
+  trap 'rm -f "$valuefile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$valuefile"
+  kubectl create secret generic bifrost-encryption-key --from-file=encryption-key="$valuefile"
+)
 
 kubectl create secret generic provider-keys \
   --from-literal=openai-api-key='sk-your-key'
@@ -84,11 +100,27 @@ High-availability setup - 3 replicas, PostgreSQL, autoscaling, ingress.
 
 ```bash
 # 1. Create secrets
-kubectl create secret generic bifrost-encryption-key \
-  --from-literal=encryption-key="$(openssl rand -base64 32)"
+# The generated value goes to a new private file and in with --from-file,
+# so it reaches no command line; the file is removed when the block ends.
+(
+  set -eu
+  umask 077
+  valuefile="$(mktemp)"
+  trap 'rm -f "$valuefile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$valuefile"
+  kubectl create secret generic bifrost-encryption-key --from-file=encryption-key="$valuefile"
+)
 
-kubectl create secret generic postgres-credentials \
-  --from-literal=password="$(openssl rand -base64 32)"
+# The generated value goes to a new private file and in with --from-file,
+# so it reaches no command line; the file is removed when the block ends.
+(
+  set -eu
+  umask 077
+  valuefile="$(mktemp)"
+  trap 'rm -f "$valuefile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$valuefile"
+  kubectl create secret generic postgres-credentials --from-file=password="$valuefile"
+)
 
 kubectl create secret generic provider-keys \
   --from-literal=openai-api-key='sk-...'
@@ -260,21 +292,57 @@ Create a Kubernetes image pull secret for our private enterprise registry:
 <Tab title="Google Artifact Registry">
 
 ```bash
-kubectl create secret docker-registry enterprise-registry-secret \
-  --docker-server=us-west1-docker.pkg.dev \
-  --docker-username=_json_key \
-  --docker-password="$(cat service-account-key.json)" \
-  --docker-email=your-email@example.com
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='us-west1-docker.pkg.dev'
+  auth="$( { printf '%s:' '_json_key'; cat service-account-key.json; } | base64 | tr -d '\n' )"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  # The auth must hold more than the user name, or the key was empty.
+  [ "$auth" != "$(printf '%s:' '_json_key' | base64 | tr -d '\n')" ] \
+    || { echo "no registry key was read for $server" >&2; exit 1; }
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic enterprise-registry-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson
+)
 ```
 
 </Tab>
 <Tab title="AWS ECR">
 
 ```bash
-kubectl create secret docker-registry enterprise-registry-secret \
-  --docker-server=123456789.dkr.ecr.us-east-1.amazonaws.com \
-  --docker-username=AWS \
-  --docker-password=$(aws ecr get-login-password --region us-east-1)
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='123456789.dkr.ecr.us-east-1.amazonaws.com'
+  user='AWS'
+  # Command substitution drops the final newline and the carriage return is
+  # removed, so the key is encoded without its line terminator.
+  secret="$(aws ecr get-login-password --region us-east-1)"
+  secret="${secret%$'\r'}"
+  [ -n "$secret" ] || { echo "no registry key was read for $server" >&2; exit 1; }
+  auth="$(printf '%s:%s' "$user" "$secret" | base64 | tr -d '\n')"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic enterprise-registry-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson
+)
 ```
 
 <Note>
@@ -285,20 +353,62 @@ ECR tokens expire after 12 hours. Use the [ECR Credential Helper](https://github
 <Tab title="Azure ACR">
 
 ```bash
-kubectl create secret docker-registry enterprise-registry-secret \
-  --docker-server=yourregistry.azurecr.io \
-  --docker-username=<service-principal-id> \
-  --docker-password=<service-principal-password>
+# sp-password.txt holds the service principal password, one line, readable only by you.
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='yourregistry.azurecr.io'
+  user='<service-principal-id>'
+  # Command substitution drops the final newline and the carriage return is
+  # removed, so the key is encoded without its line terminator.
+  secret="$(cat sp-password.txt)"
+  secret="${secret%$'\r'}"
+  [ -n "$secret" ] || { echo "no registry key was read for $server" >&2; exit 1; }
+  auth="$(printf '%s:%s' "$user" "$secret" | base64 | tr -d '\n')"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic enterprise-registry-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson
+)
 ```
 
 </Tab>
 <Tab title="Self-Hosted Registry">
 
 ```bash
-kubectl create secret docker-registry enterprise-registry-secret \
-  --docker-server=registry.yourcompany.com \
-  --docker-username=<username> \
-  --docker-password=<password>
+# registry-password.txt holds the registry password, one line, readable only by you.
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='registry.yourcompany.com'
+  user='<username>'
+  # Command substitution drops the final newline and the carriage return is
+  # removed, so the key is encoded without its line terminator.
+  secret="$(cat registry-password.txt)"
+  secret="${secret%$'\r'}"
+  [ -n "$secret" ] || { echo "no registry key was read for $server" >&2; exit 1; }
+  auth="$(printf '%s:%s' "$user" "$secret" | base64 | tr -d '\n')"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic enterprise-registry-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson
+)
 ```
 
 </Tab>
@@ -308,8 +418,16 @@ kubectl create secret docker-registry enterprise-registry-secret \
 
 ```bash
 # Encryption key
-kubectl create secret generic bifrost-encryption \
-  --from-literal=key="$(openssl rand -base64 32)"
+# The generated value goes to a new private file and in with --from-file,
+# so it reaches no command line; the file is removed when the block ends.
+(
+  set -eu
+  umask 077
+  valuefile="$(mktemp)"
+  trap 'rm -f "$valuefile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$valuefile"
+  kubectl create secret generic bifrost-encryption --from-file=key="$valuefile"
+)
 
 # Provider API keys
 kubectl create secret generic provider-keys \

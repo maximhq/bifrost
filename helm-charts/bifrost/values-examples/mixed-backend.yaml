@@ -1,6 +1,6 @@
-# Configuration: SQLite for config store + PostgreSQL for logs store
+# Configuration: SQLite for config store + an external PostgreSQL for logs store
 # This demonstrates independent backend selection for each store
-# Usage: helm install bifrost ./bifrost -f values-examples/mixed-backend.yaml
+# Usage: helm install bifrost ./bifrost -f values-examples/mixed-backend.yaml --set image.tag=v1.5.2
 
 # Storage configuration with mixed backends
 storage:
@@ -14,25 +14,22 @@ storage:
   logsStore:
     enabled: true
     type: postgres  # Logs store uses PostgreSQL (scalable, queryable)
-
-# Deploy PostgreSQL for logs store
-postgresql:
-  enabled: true
-  auth:
-    username: bifrost
-    password: bifrost_password
-    database: bifrost
-  primary:
-    persistence:
+    # The logs store uses a PostgreSQL you run: the chart deploys its bundled
+    # PostgreSQL only with storage.mode: postgres. Create the Secret first, for
+    # example: kubectl create secret generic bifrost-logs-db --from-file=password=<file holding the password>
+    postgres:
       enabled: true
-      size: 10Gi
-    resources:
-      limits:
-        cpu: 1000m
-        memory: 1Gi
-      requests:
-        cpu: 250m
-        memory: 256Mi
+      host: "logs-db.example.internal"
+      port: 5432
+      user: bifrost
+      database: bifrost_logs
+      sslMode: require
+      existingSecret: "bifrost-logs-db"
+      passwordKey: "password"
+
+# No bundled PostgreSQL: the logs store above has its own database.
+postgresql:
+  enabled: false
 
 # No vector store
 vectorStore:

@@ -2423,6 +2423,7 @@ storage:
     #   host: "logs-db.example.com"
     #   port: 5432          # Integer or env.VAR_NAME string
     #   user: bifrost
+    #   # An inline password is rendered into the gateway ConfigMap; existingSecret keeps it in a Secret.
     #   password: ""        # Or use passwordCommand / existingSecret below
     #   database: bifrost_logs
     #   sslMode: require    # disable, allow, prefer, require, verify-ca, verify-full
@@ -2536,6 +2537,7 @@ postgresql:
     host: ""
     port: 5432
     user: bifrost
+    # An inline password is rendered into the gateway ConfigMap; existingSecret keeps it in a Secret.
     password: ""
     # Command that prints the PostgreSQL password on stdout, for dynamic credentials (e.g. AWS RDS
     # IAM auth tokens). Result is cached for cache_ttl (default 60s); keep it below the token's validity.
@@ -2580,7 +2582,9 @@ postgresql:
   # PostgreSQL subchart configuration (when postgresql.enabled is true)
   auth:
     username: bifrost
-    password: bifrost_password
+    # Required with postgresql.enabled: there is no default password, and the render fails
+    # unless this or existingSecret is set. Generate one, e.g. `openssl rand -base64 32`.
+    password: ""
     database: bifrost
     # Use existing Kubernetes secret for password (takes precedence over password field).
     # The postgres pod and bifrost will both read from this secret.
@@ -2696,6 +2700,7 @@ vectorStore:
       host: ""
       port: 6379
       username: ""
+      # An inline password is rendered into the gateway ConfigMap; existingSecret keeps it in a Secret.
       password: ""
       database: 0
       useTls: false # Enable TLS for Redis connection
@@ -2723,10 +2728,19 @@ vectorStore:
       tag: "7.2.0-v20"
       pullPolicy: IfNotPresent
 
-    # Redis subchart configuration (when redis.enabled is true)
+    # Bundled Redis authentication (when redis.enabled is true). No default
+    # password: with auth enabled the render fails unless password or
+    # existingSecret is set. Give it from a file
+    # (--set-file vectorStore.redis.auth.password=<file>) or name a Secret; the
+    # gateway reads it from that Secret, never from its ConfigMap. The old
+    # default redis_password is refused on a new install and still accepted on
+    # an upgrade.
     auth:
       enabled: true
-      password: "redis_password"
+      password: ""
+      # Existing Kubernetes Secret holding the password (takes precedence over password)
+      # existingSecret: ""
+      # passwordKey: "password"
 
     master:
       persistence:
@@ -2875,6 +2889,7 @@ vectorStore:
       host: ""
       port: 5432
       user: ""
+      # An inline password is rendered into the gateway ConfigMap; existingSecret keeps it in a Secret.
       password: ""
       database: ""
       sslMode: require # disable, allow, prefer, require, verify-ca, verify-full

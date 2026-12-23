@@ -6647,7 +6647,9 @@
               "type": "string"
             },
             "password": {
-              "type": "string"
+              "type": "string",
+              "default": "",
+              "description": "Password of the bundled PostgreSQL user. No default: with postgresql.enabled (and no external database) the render fails unless this or postgresql.auth.existingSecret is set. Ignored when existingSecret is set."
             },
             "database": {
               "type": "string"
@@ -6936,7 +6938,29 @@
               "type": "object"
             },
             "auth": {
-              "type": "object"
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "Require a password on the bundled Redis."
+                },
+                "password": {
+                  "type": "string",
+                  "default": "",
+                  "description": "Password of the bundled Redis. No default: with auth enabled the render fails unless this or vectorStore.redis.auth.existingSecret is set. The old default redis_password is refused on a new install and still accepted on an upgrade. Ignored when existingSecret is set."
+                },
+                "existingSecret": {
+                  "type": "string",
+                  "default": "",
+                  "description": "Existing Kubernetes Secret holding the bundled Redis password; the chart then creates no Secret of its own."
+                },
+                "passwordKey": {
+                  "type": "string",
+                  "default": "password",
+                  "description": "Key inside existingSecret that holds the password."
+                }
+              }
             },
             "master": {
               "type": "object",

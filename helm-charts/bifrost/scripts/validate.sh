@@ -49,7 +49,9 @@ print_success "Helm is installed"
 
 # Lint the chart
 print_info "Linting Helm chart..."
-if helm lint "$CHART_DIR"; then
+# image.tag is required by the chart; a validation-only tag stands in for the
+# release an operator picks in every command below.
+if helm lint "$CHART_DIR" --set image.tag=v1.0.0; then
     print_success "Chart linting passed"
 else
     print_error "Chart linting failed"
@@ -58,7 +60,7 @@ fi
 
 # Template the chart with default values
 print_info "Templating chart with default values..."
-if helm template test-release "$CHART_DIR" > /dev/null; then
+if helm template test-release "$CHART_DIR" --set image.tag=v1.0.0 > /dev/null; then
     print_success "Default values template successful"
 else
     print_error "Default values template failed"
@@ -70,7 +72,9 @@ print_info "Testing example configurations..."
 for config in "$CHART_DIR"/values-examples/*.yaml; do
     config_name=$(basename "$config")
     print_info "  Testing $config_name..."
-    if helm template test-release "$CHART_DIR" -f "$config" > /dev/null; then
+    # The examples carry a password placeholder the chart refuses; a
+    # validation-only password stands in for the one an operator sets.
+    if helm template test-release "$CHART_DIR" -f "$config" --set image.tag=v1.0.0 --set postgresql.auth.password=validate-only-password --set vectorStore.redis.auth.password=validate-only-password > /dev/null; then
         print_success "  $config_name: OK"
     else
         print_error "  $config_name: FAILED"
@@ -80,7 +84,7 @@ done
 
 # Dry run install
 print_info "Performing dry-run installation..."
-if helm install test-release "$CHART_DIR" --dry-run --debug > /dev/null 2>&1; then
+if helm install test-release "$CHART_DIR" --set image.tag=v1.0.0 --dry-run --debug > /dev/null 2>&1; then
     print_success "Dry-run installation successful"
 else
     print_error "Dry-run installation failed"

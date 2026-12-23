@@ -4,18 +4,25 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.54
+**Latest Version:** 2.1.55
 
 ## Changelog
 
 ### Upcoming
 
+- **Breaking:** the bundled PostgreSQL (`postgresql.enabled`) has no default password: `postgresql.auth.password` defaults to `""`, and a render with neither it nor `postgresql.auth.existingSecret` fails with a message naming both; the example placeholders (`REPLACE_ME_WITH_STRONG_PASSWORD`, `CHANGE_ME_SECURE_PASSWORD`) are refused too. An install created with the old default keeps that password in its database, so upgrade it with `helm upgrade <release> bifrost/bifrost --reuse-values --set postgresql.auth.password=bifrost_password`, then rotate it as "Upgrading / Bundled PostgreSQL password" describes (psql `\password`, then `--set-file`).
+- The bundled PostgreSQL password the chart keeps in its own Secret (`postgresql.auth.password`) no longer appears in the gateway ConfigMap: the config store, logs store and bundled pgvector settings read it as `env.BIFROST_POSTGRES_PASSWORD`, which the gateway takes from that Secret, and a `checksum/secrets` pod annotation rolls the gateway when the password changes. The checksum follows only the chart's own Secret: after changing a Secret named in `postgresql.auth.existingSecret` in place (and the database password the same way), restart the Bifrost workload. The first upgrade rolls the gateway pods once.
+- **Breaking:** the bundled Redis (`vectorStore.redis.enabled` with `vectorStore.redis.auth.enabled`) has no default password: `vectorStore.redis.auth.password` defaults to `""`, and a render with neither it nor the new `vectorStore.redis.auth.existingSecret` (with `vectorStore.redis.auth.passwordKey`) fails; the example placeholders are refused too. The gateway reads the password as `env.BIFROST_REDIS_PASSWORD` from the chart's Secret (or the existing one), so it no longer appears in the gateway ConfigMap, and the `checksum/secrets` pod annotation rolls the gateway when it changes. The checksum follows only the chart's own Secret: after changing a Secret named in `vectorStore.redis.auth.existingSecret` in place, restart both Redis and the Bifrost workload. A release created with the old default passes `vectorStore.redis.auth.password=redis_password` on the upgrade; the first upgrade rolls the gateway pods once.
+- A new install refuses the published old defaults `postgresql.auth.password=bifrost_password` and `vectorStore.redis.auth.password=redis_password`; an upgrade still accepts them, with a NOTES warning to rotate. A release deployed by rendering (`helm template`, Argo CD, or any render-then-apply pipeline) counts as an install every time, so it must rotate an old published default password or move it to `existingSecret` before taking this chart version.
+- `values.yaml` and this README state, next to `postgresql.external.password`, `storage.logsStore.postgres.password`, `vectorStore.pgvector.external.password` and `vectorStore.redis.external.password`, that an inline password is rendered into the gateway ConfigMap and that `existingSecret` keeps it in a Secret.
+- `values-examples/mixed-backend.yaml` now points its PostgreSQL logs store at a database you run (`storage.logsStore.postgres`, password from an existing Secret) and deploys no bundled PostgreSQL, which `storage.mode: sqlite` never deployed.
 - Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
 - Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
 - **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
 - Removed `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). `helm upgrade` fails while a values file sets either key, as the gateway refuses them in config.json. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`, which also removes `tier_boundaries` from the routers the file declares.
 - `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
 - Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
+- The image pull Secret steps in this README and the Helm and Enterprise guides write the `.dockerconfigjson` themselves in a private `0600` file (the registry key read on stdin, never a command-line argument), check that it holds an `auth` for the registry, and create the Secret with `kubectl create secret generic --from-file=.dockerconfigjson=... --type=kubernetes.io/dockerconfigjson`. No `docker login` or credential helper is involved, so the Secret authenticates also where Docker keeps credentials in a helper. The in-cluster refresh CronJobs replace the Secret with `kubectl apply`, so it is never absent.
 
 ### 2.1.54
 
@@ -871,14 +878,30 @@ imagePullSecrets:
   - name: my-registry-secret
 ```
 
-Create the secret beforehand:
+Create the secret beforehand. The key is read from `key.json` on standard input, so it never appears in a command line or the shell history; the `.dockerconfigjson` is written to a private directory that is removed when the step ends, also when it fails:
 
 ```bash
-kubectl create secret docker-registry my-registry-secret \
-  --docker-server=us-west1-docker.pkg.dev \
-  --docker-username=_json_key \
-  --docker-password="$(cat key.json)" \
-  --docker-email=your-email@example.com
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='us-west1-docker.pkg.dev'
+  auth="$( { printf '%s:' '_json_key'; cat key.json; } | base64 | tr -d '\n' )"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  # The auth must hold more than the user name, or the key was empty.
+  [ "$auth" != "$(printf '%s:' '_json_key' | base64 | tr -d '\n')" ] \
+    || { echo "no registry key was read for $server" >&2; exit 1; }
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic my-registry-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson
+)
 ```
 
 ### Storage Configuration
@@ -894,6 +917,7 @@ Bifrost supports two storage backends (SQLite and PostgreSQL) that can be config
 | `storage.configStore.type`                     | Config store backend: `sqlite`, `postgres`, or `""`                     | `""` (uses `storage.mode`) |
 | `storage.logsStore.enabled`                    | Enable logs store                                                       | `true`                     |
 | `storage.logsStore.type`                       | Logs store backend: `sqlite`, `postgres`, or `""`                       | `""` (uses `storage.mode`) |
+| `storage.logsStore.postgres.password` | Password of the separate logs-store PostgreSQL. An inline password is rendered into the gateway ConfigMap; `existingSecret` keeps it in a Secret. | `""` |
 | `storage.logsStore.postgres.enabled`           | Point the logs store at a separate external PostgreSQL than the config store (only applies when the logs store is postgres). When `false`, a postgres logs store shares the top-level `postgresql` connection. | `false` |
 | `storage.logsStore.objectStorageExcludeFields` | Payload DB fields to keep in DB instead of offloading to object storage | `[]`                       |
 | `storage.logsStore.objectStorageExcludeRequestTypes` | Request types whose logs stay in the DB and are not offloaded (e.g. `list_models`). Hidden logs are still offloaded | `[]` |
@@ -960,6 +984,8 @@ storage:
 
 postgresql:
   enabled: true
+  auth:
+    password: "<a strong password>"  # required: the chart ships no default
   # ... PostgreSQL configuration for logs store
 ```
 
@@ -1010,12 +1036,13 @@ See `values-examples/separate-logs-postgres.yaml` for a complete example.
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
 | `postgresql.enabled`                 | Deploy PostgreSQL as part of this chart                                                                                                                                                                                                          | `false`            |
 | `postgresql.auth.username`           | Database username                                                                                                                                                                                                                                | `bifrost`          |
-| `postgresql.auth.password`           | Database password (ignored when `existingSecret` is set)                                                                                                                                                                                         | `bifrost_password` |
+| `postgresql.auth.password`           | Database password, required with `postgresql.enabled` unless `existingSecret` is set (the render fails without one; ignored when `existingSecret` is set)                                                                                       | `""`               |
 | `postgresql.auth.database`           | Database name                                                                                                                                                                                                                                    | `bifrost`          |
 | `postgresql.auth.existingSecret`     | Name of an existing Kubernetes secret containing the password. When set, the chart does not create its own secret — both the postgres pod and the bifrost pod read from this secret. Useful with secret managers such as Vault Secrets Operator. | `""`               |
 | `postgresql.auth.passwordKey`        | Key inside `existingSecret` that holds the password                                                                                                                                                                                              | `password`         |
 | `postgresql.external.enabled`        | Use external PostgreSQL (e.g. RDS) instead of deploying a pod                                                                                                                                                                                    | `false`            |
 | `postgresql.external.host`           | External PostgreSQL host                                                                                                                                                                                                                         | `""`               |
+| `postgresql.external.password` | Password of the external PostgreSQL. An inline password is rendered into the gateway ConfigMap; `existingSecret` keeps it in a Secret. | `""` |
 | `postgresql.external.existingSecret` | Name of an existing Kubernetes secret containing the password for the external instance                                                                                                                                                          | `""`               |
 | `postgresql.external.passwordKey`    | Key inside the external `existingSecret` that holds the password                                                                                                                                                                                 | `password`         |
 
@@ -1033,6 +1060,8 @@ storage:
   mode: postgres
 postgresql:
   enabled: true
+  auth:
+    password: "<a strong password>"  # required: the chart ships no default
   primary:
     extraArgs:
       - "-c"
@@ -1128,6 +1157,14 @@ vectorStore:
       #   enabled: false # Prometheus Operator ServiceMonitor
 ```
 
+| Parameter | Description | Default |
+| --------- | ----------- | ------- |
+| `vectorStore.redis.auth.enabled` | Require a password on the bundled Redis | `true` |
+| `vectorStore.redis.auth.password` | Password of the bundled Redis. No default: with auth enabled the render fails unless this or `vectorStore.redis.auth.existingSecret` is set. The old default `redis_password` and the example placeholders are refused on a new install; an upgrade of a release created with `redis_password` still accepts it. The gateway reads the password from the chart's Secret (`BIFROST_REDIS_PASSWORD`), never from its ConfigMap. | `""` |
+| `vectorStore.redis.auth.existingSecret` | Existing Kubernetes Secret holding the bundled Redis password; the chart then creates no Secret of its own. Redis and Bifrost read it when their pods start, so after changing that Secret in place restart both (`kubectl rollout restart deployment/<release>-redis-master` and the Bifrost workload) | `""` |
+| `vectorStore.redis.auth.passwordKey` | Key inside `existingSecret` that holds the password | `password` |
+| `vectorStore.redis.external.password` | Password of an external Redis. An inline password is rendered into the gateway ConfigMap; `existingSecret` keeps it in a Secret. | `""` |
+
 #### Qdrant
 
 ```yaml
@@ -1146,6 +1183,10 @@ vectorStore:
 
 pgvector keeps vectors in a PostgreSQL database, so a deployment that already runs Postgres needs no other service. It opens a connection pool of its own, which adds `vectorStore.pgvector.maxOpenConns` (default 50) to each pod's connections. The database needs the [pgvector](https://github.com/pgvector/pgvector) extension, version 0.8.0 or later. Bifrost runs `CREATE EXTENSION vector` at startup when its database user is allowed to. Otherwise it refuses to start and prints the command an administrator has to run.
 
+| Parameter | Description | Default |
+| --------- | ----------- | ------- |
+| `vectorStore.pgvector.external.password` | Password of an external pgvector database. An inline password is rendered into the gateway ConfigMap; `existingSecret` keeps it in a Secret. | `""` |
+
 By default pgvector connects to the chart's PostgreSQL, the database the config store uses: `postgresql.external` when it is enabled, otherwise the bundled one when `storage.mode` is `postgres` and `postgresql.enabled` is true. The chart refuses to render pgvector with neither. On a fresh install with the bundled database, switch it to the pgvector image as well (see **Bundled PostgreSQL** below):
 
 ```yaml
@@ -1153,6 +1194,8 @@ storage:
   mode: postgres
 postgresql:
   enabled: true
+  auth:
+    password: "<a strong password>"  # required: the chart ships no default
   image:
     repository: pgvector/pgvector
     tag: "0.8.0-pg16"
@@ -1197,6 +1240,8 @@ SELECT default_version, installed_version FROM pg_available_extensions WHERE nam
 ```yaml
 postgresql:
   enabled: true
+  auth:
+    password: "<a strong password>"  # required: the chart ships no default
   image:
     repository: pgvector/pgvector
     tag: "0.8.0-pg16"
@@ -1406,7 +1451,7 @@ The chart includes pre-configured examples in `values-examples/`:
 | ------------------------ | ------------------------------------------------------- |
 | `sqlite-only.yaml`       | Simple setup with SQLite (local development)            |
 | `postgres-only.yaml`     | PostgreSQL for config and logs                          |
-| `mixed-backend.yaml`     | SQLite for config + PostgreSQL for logs (mixed backend) |
+| `mixed-backend.yaml`     | SQLite for config + an external PostgreSQL for logs (password from a Secret) |
 | `separate-logs-postgres.yaml` | Config and logs on separate PostgreSQL databases   |
 | `postgres-weaviate.yaml` | PostgreSQL + Weaviate for semantic caching              |
 | `postgres-redis.yaml`    | PostgreSQL + Redis for semantic caching                 |
@@ -1419,14 +1464,31 @@ The chart includes pre-configured examples in `values-examples/`:
 
 ### Using Example Configurations
 
+The examples that deploy the bundled PostgreSQL carry a password placeholder that the chart refuses, so give the password from a private file (it stays off the command line). Each block writes a generated password to a new file from `mktemp` (readable only by you) and removes it when the block ends; the chart keeps the password in its Secret (`bifrost-postgresql`).
+
 ```bash
 # From Helm repository
-helm install bifrost bifrost/bifrost \
-  -f https://raw.githubusercontent.com/maximhq/bifrost/main/helm-charts/bifrost/values-examples/postgres-only.yaml \
-  --set image.tag=v1.5.2
+(
+  set -eu
+  pwfile="$(mktemp)"
+  trap 'rm -f "$pwfile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$pwfile"
+  helm install bifrost bifrost/bifrost \
+    -f https://raw.githubusercontent.com/maximhq/bifrost/main/helm-charts/bifrost/values-examples/postgres-only.yaml \
+    --set-file postgresql.auth.password="$pwfile" \
+    --set image.tag=v1.5.2
+)
 
 # From local source
-helm install bifrost ./bifrost -f ./bifrost/values-examples/postgres-only.yaml
+(
+  set -eu
+  pwfile="$(mktemp)"
+  trap 'rm -f "$pwfile"' EXIT
+  openssl rand -base64 32 | tr -d '\n' > "$pwfile"
+  helm install bifrost ./bifrost -f ./bifrost/values-examples/postgres-only.yaml \
+    --set-file postgresql.auth.password="$pwfile" \
+    --set image.tag=v1.5.2
+)
 ```
 
 ## Production Deployment
@@ -1510,6 +1572,36 @@ helm upgrade bifrost bifrost/bifrost --set image.tag=v1.5.2
 # Or with custom values
 helm upgrade bifrost bifrost/bifrost -f my-values.yaml
 ```
+
+### Bundled PostgreSQL password
+
+From chart 2.1.55 the bundled PostgreSQL (`postgresql.enabled: true`) has no default password, and the render fails until `postgresql.auth.password` or `postgresql.auth.existingSecret` is set; the example placeholders are refused too. A release installed with the old default `bifrost_password` keeps that password in its database volume, so pass it on the upgrade:
+
+```bash
+helm upgrade bifrost bifrost/bifrost --reuse-values --set postgresql.auth.password=bifrost_password
+```
+
+That password is published in this chart, so rotate it. The new password stays off every command line: psql asks for it, and Helm reads it from a file only you can read.
+
+```bash
+# 1. Change it in the database. In psql, type \password bifrost and enter the
+#    new password twice at the prompts; then \q.
+kubectl exec -it deploy/bifrost-postgresql -- psql -U bifrost -d bifrost
+
+# 2. Give the chart the same value from a new private file (mktemp creates it
+#    readable only by you), removed when the block ends. The prompt works in
+#    bash and zsh and keeps leading and trailing spaces.
+(
+  set -eu
+  pwfile="$(mktemp)"
+  trap 'rm -f "$pwfile"' EXIT
+  printf 'New PostgreSQL password: '; IFS= read -rs pw; echo
+  printf '%s' "$pw" > "$pwfile"
+  helm upgrade bifrost bifrost/bifrost --reuse-values --set-file postgresql.auth.password="$pwfile"
+)
+```
+
+Between step 1 and step 2 the chart's Secret still holds the old password, so Bifrost cannot open new database connections (connections already open keep working); run step 2 right after step 1. To keep the password out of Helm values entirely, create a Kubernetes Secret from the file instead, inside the same kind of block (`kubectl create secret generic bifrost-pg --from-file=password="$pwfile"` in place of the `helm upgrade` line), then upgrade with `--set postgresql.auth.existingSecret=bifrost-pg`.
 
 ## Uninstalling
 

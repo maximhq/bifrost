@@ -20,11 +20,18 @@ spec:
       labels:
         {{- include "bifrost.labels" . | nindent 8 }}
         app.kubernetes.io/component: redis
-      {{- if .Values.vectorStore.redis.metrics.enabled }}
+      {{- $managedSecret := eq (include "bifrost.redis.chartSecret" .) "true" }}
+      {{- if or .Values.vectorStore.redis.metrics.enabled $managedSecret }}
       annotations:
+        {{- if .Values.vectorStore.redis.metrics.enabled }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ include "bifrost.redis.metricsPort" . | quote }}
         prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- if $managedSecret }}
+        {{- /* Redis and the exporter read the password at start, so a new one restarts the pod. */}}
+        checksum/redis-secret: {{ .Values.vectorStore.redis.auth.password | sha256sum }}
+        {{- end }}
       {{- end }}
     spec:
       containers:
@@ -40,13 +47,13 @@ spec:
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "bifrost.fullname" . }}-redis
-                  key: password
+                  name: {{ include "bifrost.redis.secretName" . }}
+                  key: {{ include "bifrost.redis.secretKey" . }}
             - name: REDISCLI_AUTH
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "bifrost.fullname" . }}-redis
-                  key: password
+                  name: {{ include "bifrost.redis.secretName" . }}
+                  key: {{ include "bifrost.redis.secretKey" . }}
             {{- end }}
             {{- with .Values.vectorStore.redis.master.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -127,8 +134,8 @@ spec:
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "bifrost.fullname" $ }}-redis
-                  key: password
+                  name: {{ include "bifrost.redis.secretName" $ }}
+                  key: {{ include "bifrost.redis.secretKey" $ }}
             {{- end }}
             {{- with .extraEnv }}
             {{- toYaml . | nindent 12 }}
