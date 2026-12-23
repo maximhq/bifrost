@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,8 +46,28 @@ type OAuth2IssuanceHandler struct {
 	// then, matching availableModes which keeps offering vk without a resolver.
 	identityResolver OAuth2IdentityResolver
 	// extensions serves grant types the handler does not; nil when none.
-	extensions     OAuth2Extensions
-	clientMetadata *oauth2ClientMetadataResolver // resolves Client ID Metadata Document client_ids
+	extensions      OAuth2Extensions
+	clientMetadata  *oauth2ClientMetadataResolver // resolves Client ID Metadata Document client_ids
+	registerLimiter *ipRateLimiter                // bounds dynamic client registrations per remote address; nil = none
+}
+
+// Dynamic client registration is anonymous and each accepted registration is a
+// stored row that the orphan sweep keeps for a day. An MCP client registers once
+// and caches its client_id, so a real deployment sees a handful of registrations
+// per address. The limit sits far above that and bounds how fast one address can
+// add rows. Like the other limiters here it is keyed by the remote address and
+// kept in this process's memory: each replica counts on its own, and a restart
+// resets the counts.
+const (
+	oauth2RegisterLimit       = 60
+	oauth2RegisterLimitWindow = time.Hour
+)
+
+// LimitRegistrations bounds dynamic client registrations per remote address. It
+// is called once, on the handler whose routes are registered; a handler built
+// only to issue tokens serves no registration and needs none.
+func (h *OAuth2IssuanceHandler) LimitRegistrations() {
+	h.registerLimiter = newIPRateLimiter(oauth2RegisterLimit, oauth2RegisterLimitWindow)
 }
 
 // NewOAuth2IssuanceHandler creates a new issuance handler. identityResolver may
@@ -207,6 +228,16 @@ func (h *OAuth2IssuanceHandler) handleRegister(ctx *fasthttp.RequestCtx) {
 	grantTypes, responseTypes, scope, metadataErr := validateOAuth2ClientMetadata(h.store, req)
 	if metadataErr != nil {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, metadataErr.code, metadataErr.description)
+		return
+	}
+
+	// Counted once the request is a valid registration, so a client retrying a
+	// malformed body does not spend its allowance. A valid attempt counts whether
+	// or not the insert below succeeds: a store that is failing must not become a
+	// way to retry without limit.
+	if h.registerLimiter != nil && !h.registerLimiter.allow(ctx.RemoteIP().String(), time.Now()) {
+		ctx.Response.Header.Set("Retry-After", strconv.Itoa(int(oauth2RegisterLimitWindow.Seconds())))
+		sendOAuthError(ctx, fasthttp.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations from this address; try again later")
 		return
 	}
 
