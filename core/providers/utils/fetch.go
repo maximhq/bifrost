@@ -142,10 +142,13 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	return mediaType, base64.StdEncoding.EncodeToString(body), nil
 }
 
-// fetchedContentEncoding returns the response's content codings as one comma-separated list.
-// HTTP allows the list on one header line or spread over several; the lines are joined in the
-// order they arrived, which is the order the codings were applied. One line, the common case,
-// is returned as it is with no allocation.
+// fetchedContentEncoding returns the content codings in header as one comma-separated list.
+// When header holds several Content-Encoding lines they are joined in the order given, which is
+// the order the codings were applied; one line, the common case, is returned as it is with no
+// allocation. The fetch client parses responses with fasthttp, which keeps only the last
+// Content-Encoding line it reads, so a response that spreads its codings over several lines
+// reaches this helper as that last line alone and is not decoded end to end. The comma form on
+// one line is.
 func fetchedContentEncoding(header http.Header) string {
 	values := header.Values("Content-Encoding")
 	switch len(values) {

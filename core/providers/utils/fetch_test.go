@@ -652,10 +652,11 @@ func gzipOnce(t testing.TB, data []byte) []byte {
 	return out.Bytes()
 }
 
-// TestFetchedContentEncodingJoinsHeaderLines pins that Content-Encoding sent on several header
-// lines is read as the same list as the comma-separated form: both decode the same doubly
-// coded bytes to the resource, and a single line is returned as it is.
-func TestFetchedContentEncodingJoinsHeaderLines(t *testing.T) {
+// TestFetchedContentEncodingJoinsTheLinesItIsGiven pins that the helper reads several
+// Content-Encoding lines in an http.Header as the same list as the comma-separated form: both
+// decode the same doubly coded bytes to the resource, and a single line is returned as it is.
+// It does not cover a fetched response: the fasthttp client hands over only the last line.
+func TestFetchedContentEncodingJoinsTheLinesItIsGiven(t *testing.T) {
 	wire := doublyGzipped(t, []byte("PNGDATA"))
 	joined := http.Header{}
 	joined.Set("Content-Encoding", "gzip, gzip")
