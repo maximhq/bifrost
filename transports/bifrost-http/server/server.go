@@ -1689,7 +1689,7 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCache(ctx context.Context, m
 		return
 	}
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscovery(mode, identity, mcpClientID)
-	s.resyncMCPGatewayPerCallerEntries()
+	s.resyncMCPGatewayPerCallerEntries(mode, identity)
 }
 
 // EvictMCPPerUserDiscoveryCacheByMCPClient drops every caller's cached per-user
@@ -1701,18 +1701,19 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context
 		return
 	}
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(mcpClientID)
-	s.resyncMCPGatewayPerCallerEntries()
+	s.resyncMCPGatewayPerCallerEntries("", "")
 }
 
 // resyncMCPGatewayPerCallerEntries registers on the MCP gateway the names a
 // changed per-user discovery added, and drops those no discovery holds any
-// more, off the caller's path: it reads the config store.
-func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
+// more, off the caller's path: it reads the config store. mode and identity
+// name the caller whose discovery changed; an empty identity means every caller's.
+func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries(mode schemas.MCPAuthMode, identity string) {
 	if s.MCPServerHandler == nil {
 		return
 	}
 	go func() {
-		if err := s.MCPServerHandler.ResyncPerCallerEntries(context.Background()); err != nil {
+		if err := s.MCPServerHandler.ResyncPerCallerEntries(context.Background(), mode, identity); err != nil {
 			logger.Warn("failed to update the MCP gateway after a per-user discovery changed: %v", err)
 		}
 	}()
