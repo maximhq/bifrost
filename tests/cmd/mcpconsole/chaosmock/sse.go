@@ -25,7 +25,7 @@ import (
 // transport, so the endpoint event carries the session id and every POST names
 // it in the query string.
 func (s *Server) ServeSSE(w http.ResponseWriter, r *http.Request) {
-	s.counters.request()
+	s.counters.request(r.Header)
 
 	// The stream carries no JSON-RPC method, so only an unscoped fault set
 	// reaches it.
@@ -108,7 +108,7 @@ func (s *Server) ServeSSE(w http.ResponseWriter, r *http.Request) {
 // transport are genuinely different events. The body is read and counted
 // before any fault or session check answers it, as on streamable HTTP.
 func (s *Server) ServeSSEMessage(w http.ResponseWriter, r *http.Request) {
-	s.counters.request()
+	s.counters.request(r.Header)
 
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
