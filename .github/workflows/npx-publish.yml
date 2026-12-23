@@ -213,6 +213,11 @@ jobs:
         id: extract-version
         run: ./.github/workflows/scripts/read-version-file.sh npx/bifrost-cli/package.json npx/bifrost-cli
 
+      - name: Run tests
+        if: steps.check-cli.outputs.changed == 'true'
+        working-directory: npx/bifrost-cli
+        run: npm test
+
       - name: Publish to npm
         if: steps.check-cli.outputs.changed == 'true'
         working-directory: npx/bifrost-cli

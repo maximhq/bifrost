@@ -1,9 +1,26 @@
 #!/usr/bin/env node
 
-import { createHash } from "crypto";
-import { chmodSync, createWriteStream, existsSync, fsyncSync, mkdirSync, readFileSync, appendFileSync, renameSync, unlinkSync } from "fs";
+import { createHash, randomBytes } from "crypto";
+import {
+	chmodSync,
+	createWriteStream,
+	existsSync,
+	fsyncSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	appendFileSync,
+	renameSync,
+	rmdirSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from "fs";
 import { homedir } from "os";
-import { dirname, join } from "path";
+import { dirname, join, parse, sep } from "path";
 import { Readable } from "stream";
 import { createInterface } from "readline";
 
@@ -94,17 +111,39 @@ function getPlatformArchAndBinary() {
 async function downloadBinary(url, dest) {
 	const res = await fetch(url);
 
+	// A refused download throws, so the caller's cleanup removes the download
+	// directory and the installed binary stays as it was.
 	if (!res.ok) {
-		console.error(`❌ Download failed: ${res.status} ${res.statusText}`);
-		process.exit(1);
+		throw new Error(`Download failed: ${res.status} ${res.statusText}`);
 	}
 
 	const contentLength = res.headers.get("content-length");
 	const totalSize = contentLength ? parseInt(contentLength, 10) : null;
 	let downloadedSize = 0;
 
-	const fileStream = createWriteStream(dest, { flags: "w" });
+	// "wx" creates the file and fails when anything already has its name, so the
+	// download never writes into a file or symlink someone else put there. The
+	// promise settles once the stream has closed its file descriptor; on an error
+	// the stream is destroyed and the rejection waits for that close too.
+	const fileStream = createWriteStream(dest, { flags: "wx", mode: 0o700 });
 	await new Promise((resolve, reject) => {
+		let failure = null;
+		const fail = (error) => {
+			if (failure) {
+				return;
+			}
+			failure = error;
+			fileStream.destroy();
+		};
+		fileStream.on("close", () => {
+			if (failure) {
+				reject(failure);
+			} else if (fileStream.writableFinished) {
+				resolve();
+			} else {
+				reject(new Error(`download of ${url} closed before it finished`));
+			}
+		});
 		try {
 			// Convert the fetch response body to a Node.js readable stream
 			const nodeStream = Readable.fromWeb(res.body);
@@ -130,17 +169,168 @@ async function downloadBinary(url, dest) {
 				} catch (syncError) {
 					// fsync might fail on some systems, ignore
 				}
-
-				resolve();
+				// The stream closes its descriptor after "finish"; the "close" handler resolves.
 			});
-			fileStream.on("error", reject);
-			nodeStream.on("error", reject);
+			fileStream.on("error", fail);
+			nodeStream.on("error", fail);
 		} catch (error) {
-			reject(error);
+			fail(error);
 		}
 	});
 
 	chmodSync(dest, 0o755);
+}
+
+// chainProblem checks every directory from the filesystem root down to base, a
+// path with no symlink in it, and returns a description of the first one that
+// lets another user replace the entry below it, or null. A directory owned by
+// root or the caller and writable by nobody else passes; one others can write
+// passes only with the sticky bit and when the entry below it is the caller's
+// (for base itself, the .bifrost directory, which openInstallDir checks). The
+// gateway launcher (npx/bifrost/bin.js) carries the same function.
+function chainProblem(base) {
+	const uid = process.getuid();
+	const root = parse(base).root;
+	const paths = [root];
+	for (const part of base.slice(root.length).split(sep).filter(Boolean)) {
+		paths.push(join(paths[paths.length - 1], part));
+	}
+	const stats = paths.map((path) => lstatSync(path));
+	for (let i = 0; i < paths.length; i++) {
+		const st = stats[i];
+		if (!st.isDirectory()) {
+			return `${paths[i]} is not a directory`;
+		}
+		if (st.uid !== 0 && st.uid !== uid) {
+			return `${paths[i]} is owned by another user`;
+		}
+		if (st.mode & 0o022) {
+			const below = stats[i + 1];
+			if (!(st.mode & 0o1000) || (below && below.uid !== uid)) {
+				return `${paths[i]} can be written by other users`;
+			}
+		}
+	}
+	return null;
+}
+
+// installDirProblem returns a description of why a directory of the install path
+// (~/.bifrost or ~/.bifrost/bin) cannot be used, from its lstat, or null: it must
+// be a real directory, not a symlink, and owned by the caller.
+function installDirProblem(path, st) {
+	if (st.isSymbolicLink()) {
+		return `${path} is a symlink`;
+	}
+	if (!st.isDirectory()) {
+		return `${path} is not a directory`;
+	}
+	if (st.uid !== process.getuid()) {
+		return `${path} is owned by another user`;
+	}
+	return null;
+}
+
+// openInstallDir creates ~/.bifrost/bin when missing (new directories 0700) and
+// returns { dir } when every directory from the filesystem root down to it can
+// be trusted, or { problem } naming the first that cannot. The home directory is
+// resolved once and checked with chainProblem; .bifrost and bin are each checked
+// with installDirProblem, so neither may be a symlink. One of them that group or
+// others can write to (an umask of 002 gives 0775) has that write access removed
+// before anything is downloaded, with a warning naming it, so from then on nobody
+// else can add, rename or swap an entry in it; other mode bits are kept. On every
+// run, unexpected lists the entries of bin the installer did not put there (see
+// unexpectedEntries), so main can withhold the PATH setup. On Windows the
+// directory is only created.
+function openInstallDir(home, binaryName) {
+	if (process.platform === "win32") {
+		const dir = join(home, ".bifrost", "bin");
+		mkdirSync(dir, { recursive: true });
+		return { dir, unexpected: [] };
+	}
+	const realHome = realpathSync(home);
+	const chained = chainProblem(realHome);
+	if (chained) {
+		return { problem: chained };
+	}
+	let dir = realHome;
+	for (const part of [".bifrost", "bin"]) {
+		dir = join(dir, part);
+		try {
+			mkdirSync(dir, { mode: 0o700 });
+		} catch (error) {
+			if (error.code !== "EEXIST") {
+				throw error;
+			}
+		}
+		const st = lstatSync(dir);
+		const problem = installDirProblem(dir, st);
+		if (problem) {
+			return { problem };
+		}
+		const shared = (st.mode & 0o022) !== 0;
+		if (shared) {
+			chmodSync(dir, st.mode & 0o7755);
+			console.warn(`⚠️ ${dir} could be written by other users; their write access was removed. Check that it holds only what you put there.`);
+		}
+		if (part === "bin") {
+			return { dir, unexpected: unexpectedEntries(dir, binaryName, shared) };
+		}
+	}
+	return { dir, unexpected: [] };
+}
+
+// unexpectedEntries lists, on every run, the entries of the bin directory dir that
+// the installer did not put there: every entry not owned by the caller; when the
+// directory was writable by others on this run, every entry other than binaryName;
+// and every entry an earlier run listed that is still there. Those an earlier run
+// listed are kept in ~/.bifrost/.bin-unexpected (a JSON list of names), so a later
+// run, which finds the directory private, still withholds PATH until the operator
+// removes them (or that file). The record is read only when it is the caller's own
+// regular file; anything else under its name (a symlink, a directory, another
+// user's file) is replaced, never followed. It is written as a new file created
+// exclusively next to it and renamed over it, and removed once none remains.
+function unexpectedEntries(dir, binaryName, shared) {
+	const parent = dirname(dir);
+	const record = join(parent, ".bin-unexpected");
+	let held = null;
+	try {
+		held = lstatSync(record);
+	} catch {
+		// No record.
+	}
+	let earlier = [];
+	if (held && held.isFile() && held.uid === process.getuid()) {
+		try {
+			const parsed = JSON.parse(readFileSync(record, "utf8"));
+			earlier = Array.isArray(parsed) ? parsed.filter((n) => typeof n === "string") : [];
+		} catch {
+			// A record that does not parse holds no earlier list.
+		}
+	}
+	const unexpected = readdirSync(dir).filter(
+		(name) =>
+			lstatSync(join(dir, name)).uid !== process.getuid() ||
+			(shared && name !== binaryName) ||
+			earlier.includes(name),
+	);
+	if (held && held.isDirectory()) {
+		// rename cannot replace a directory: an empty one is removed; with one that
+		// holds anything this run's listing is used without being recorded.
+		try {
+			rmdirSync(record);
+		} catch {
+			console.warn(`⚠️ ${record} is a directory that is not empty; remove it so later runs can keep their list of unexpected entries.`);
+			return unexpected;
+		}
+	}
+	if (unexpected.length > 0) {
+		const fresh = join(parent, `.bin-unexpected.${process.pid}.${randomBytes(6).toString("hex")}`);
+		writeFileSync(fresh, JSON.stringify(unexpected), { mode: 0o600, flag: "wx" });
+		renameSync(fresh, record);
+	} else if (held && !held.isDirectory()) {
+		unlinkSync(record);
+	}
+	return unexpected;
 }
 
 // Check if a specific version exists on the download server
@@ -150,33 +340,46 @@ async function checkVersionExists(version, platformDir, archDir, binaryName) {
 	return res.ok;
 }
 
-// Verify the downloaded binary against its SHA-256 checksum
+// parseChecksumRecord returns the lower-case digest of a checksum file that holds
+// exactly one shasum record, or null. The record is the first line: a 64-digit hex
+// digest, optionally followed by whitespace and one file name (a leading "*" marks
+// binary mode); every later line must be blank. A second digest, a second record
+// or any other text makes the file malformed.
+function parseChecksumRecord(text) {
+	const lines = String(text).split(/\r?\n/);
+	const match = /^([0-9a-fA-F]{64})(?:[ \t]+\*?([^\s*]+))?[ \t]*$/.exec(lines[0] || "");
+	if (!match || (match[2] && /^[0-9a-fA-F]{64}$/.test(match[2]))) {
+		return null;
+	}
+	if (lines.slice(1).some((line) => line.trim() !== "")) {
+		return null;
+	}
+	return match[1].toLowerCase();
+}
+
+// Verify the downloaded binary against its SHA-256 checksum. Every failure throws,
+// so the caller removes the download and keeps any previous install: a checksum
+// file that is missing, unreadable, empty or not a SHA-256, and a hash that does
+// not match. A binary is never installed unverified.
 async function verifyChecksum(binaryPath, checksumUrl) {
 	const res = await fetch(checksumUrl);
 	if (!res.ok) {
-		console.warn(`⚠️ Checksum file not available (${res.status}), skipping verification`);
-		return;
+		throw new Error(`checksum file not available (HTTP ${res.status}); the binary was not installed`);
 	}
 
-	const checksumContent = (await res.text()).trim();
-	// Format: "<hash>  <filename>" (shasum output)
-	const expectedHash = checksumContent.split(/\s+/)[0];
+	const expectedHash = parseChecksumRecord(await res.text());
 	if (!expectedHash) {
-		console.warn("⚠️ Could not parse checksum file, skipping verification");
-		return;
+		throw new Error("checksum file does not hold exactly one SHA-256 record; the binary was not installed");
 	}
 
 	const fileBuffer = readFileSync(binaryPath);
 	const actualHash = createHash("sha256").update(fileBuffer).digest("hex");
 
 	if (actualHash !== expectedHash) {
-		const { unlinkSync } = await import("fs");
-		unlinkSync(binaryPath);
 		console.error(`❌ Checksum verification failed!`);
 		console.error(`   Expected: ${expectedHash}`);
 		console.error(`   Got:      ${actualHash}`);
-		console.error(`   The downloaded binary has been deleted for safety.`);
-		process.exit(1);
+		throw new Error("checksum mismatch; the downloaded binary was deleted and nothing was installed");
 	}
 
 	console.log("✅ Checksum verified");
@@ -290,24 +493,42 @@ async function main() {
 
 	const downloadUrl = `${BASE_URL}/bifrost-cli/${namedVersion}/${platformDir}/${archDir}/${binaryName}`;
 
-	// Install to ~/.bifrost/bin/
-	const installDir = join(homedir(), ".bifrost", "bin");
-	mkdirSync(installDir, { recursive: true });
+	// Install to ~/.bifrost/bin/, once every directory on the way is checked.
+	const opened = openInstallDir(homedir(), binaryName);
+	if (opened.problem) {
+		console.error(`❌ Refusing to install into ~/.bifrost/bin: ${opened.problem}.`);
+		process.exit(1);
+	}
+	const installDir = opened.dir;
 	const binaryPath = join(installDir, binaryName);
 
-	// Download to a temp file, verify, then atomically replace
-	const tempBinaryPath = `${binaryPath}.download-${process.pid}-${Date.now()}`;
+	// Download into a new private directory (0700) of the install directory, verify
+	// the file there, then move it into place: same filesystem, so the rename is
+	// atomic, and nobody else can reach the file between the checksum and the rename.
+	const downloadDir = mkdtempSync(join(installDir, ".download-"));
 	try {
+		const tempBinaryPath = join(downloadDir, binaryName);
 		await downloadBinary(downloadUrl, tempBinaryPath);
 
 		const checksumUrl = `${BASE_URL}/bifrost-cli/${namedVersion}/${platformDir}/${archDir}/${binaryName}.sha256`;
 		await verifyChecksum(tempBinaryPath, checksumUrl);
 		renameSync(tempBinaryPath, binaryPath);
-	} catch (err) {
-		try { unlinkSync(tempBinaryPath); } catch {}
-		throw err;
+	} finally {
+		rmSync(downloadDir, { recursive: true, force: true });
 	}
 	console.log(`✅ Installed bifrost to ${binaryPath}`);
+
+	// A bin directory other users could write to may hold entries they put there;
+	// with any entry besides this binary, or not owned by the caller, the directory
+	// is not offered for PATH until the operator has looked at it.
+	if (opened.unexpected.length > 0) {
+		console.warn(`\n⚠️ ${installDir} could be written by other users and holds entries this installer did not put there:`);
+		for (const name of opened.unexpected) {
+			console.warn(`  ${join(installDir, name)}`);
+		}
+		console.warn(`Inspect or remove them before adding ${installDir} to your PATH; PATH setup was skipped.`);
+		return;
+	}
 
 	// Shell PATH setup
 	const shellConfig = getShellConfig();
