@@ -479,7 +479,7 @@ export class MCPRegistryPage extends BasePage {
         await this.connectionUrlInput.fill(config.connectionUrl)
       }
 
-      // Fill headers when auth_type is 'headers' (required for SSE test; export MCP_SSE_HEADERS in your environment)
+      // Fill headers when auth_type is 'headers' (the SSE test gets its header from the global setup)
       if (config.authType === 'headers' && config.headers && Object.keys(config.headers).length > 0) {
         const headersTable = this.sheet.locator('[data-testid="mcp-headers-table"]')
         await expect(headersTable).toBeVisible({ timeout: 5000 })

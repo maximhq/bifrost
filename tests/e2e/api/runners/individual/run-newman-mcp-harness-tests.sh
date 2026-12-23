@@ -450,15 +450,18 @@ enable_dashboard_auth
 
 ADMIN_AUTH_HEADER="Basic $(printf '%s:%s' "$ADMIN_USERNAME" "$ADMIN_PASSWORD" | base64 | tr -d '\n')"
 
+# Credentials and seeded values reach newman through ../lib/newman-env.mjs exec,
+# which reads them on stdin and hands them over in a private environment file
+# (merged over any -e file), never on a command line any local user can read.
+private_pairs=()
+private_pairs+=("secret:admin_auth_header=$ADMIN_AUTH_HEADER" "secret:setup_token=$SETUP_TOKEN")
 cmd=(newman run "$COLLECTION"
     --env-var "base_url=http://localhost:$PORT"
-    --env-var "admin_auth_header=$ADMIN_AUTH_HEADER"
     --env-var "chaos_url=http://127.0.0.1:$CHAOS_PORT"
     --env-var "chaos_bin=$CHAOS_DIR/mcpchaos"
     --env-var "input_url=http://127.0.0.1:$INPUT_PORT"
     --env-var "apps_url=http://127.0.0.1:$APPS_PORT"
     --env-var "wellknown_as_url=http://127.0.0.1:$WELLKNOWN_AS_PORT"
-    --env-var "setup_token=$SETUP_TOKEN"
     --timeout-script 60000 --timeout-request 120000
     -r "$REPORTERS")
 [ -n "$FOLDER" ] && cmd+=(--folder "$FOLDER")
@@ -468,7 +471,7 @@ cmd=(newman run "$COLLECTION"
 [ -n "$BAIL" ] && cmd+=("$BAIL")
 
 set +e
-"${cmd[@]}"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
 EXIT_CODE=$?
 set -e
 

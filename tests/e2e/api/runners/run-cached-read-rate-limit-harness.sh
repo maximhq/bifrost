@@ -163,13 +163,15 @@ if [ "$owned" != 1 ] || ! kill -0 "$GATEWAY_PID" 2>/dev/null; then
 	fail "port $HARNESS_PORT is not held by the gateway this run started (pid $GATEWAY_PID); refusing to run the collection against it"
 fi
 
-# Newman runs as a child and is waited for, so a signal reaches the trap while it runs.
-newman run tests/e2e/api/collections/provider-harness.json \
+# Newman runs as a child and is waited for, so a signal reaches the trap while it runs. The
+# setup token reaches it on stdin through newman-env.mjs exec, never on its command line; the
+# helper passes a signal on to newman.
+node tests/e2e/api/runners/lib/newman-env.mjs exec -- newman run tests/e2e/api/collections/provider-harness.json \
 	--folder "$FOLDER" \
 	--env-var "baseUrl=http://127.0.0.1:$HARNESS_PORT" \
 	--env-var cachedReadRateLimitFixture=1 \
 	--env-var "cachedReadBedrockControl=http://127.0.0.1:$((FIXTURE_PORT + 4))" \
-	--env-var "setup_token=$SETUP_TOKEN" &
+	< <(printf 'secret:setup_token=%s\0' "$SETUP_TOKEN") &
 NEWMAN_PID=$!
 status=0
 wait "$NEWMAN_PID" || status=$?

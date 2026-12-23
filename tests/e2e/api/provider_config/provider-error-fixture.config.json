@@ -1,6 +1,7 @@
 {
   "client": {
-    "enforce_auth_on_inference": false
+    "enforce_auth_on_inference": false,
+    "allow_per_request_raw_override": true
   },
   "framework": {
     "pricing": {

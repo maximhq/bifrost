@@ -65,10 +65,93 @@ const BODY_SECRET_PATTERNS = [
   /\bxox[abposr]-[A-Za-z0-9-]{8,}/g, // Slack-style token
 ];
 
+// Header names whose values are known to hold no credential: content and transfer
+// metadata, caching, request ids, versions and the rate-limit counters providers
+// send. Only these exact names are shown; every other header's value is masked,
+// whatever its name, prefix or shape. The values of the location headers
+// can carry signed URLs, so they still pass through the body redactor.
+const SAFE_HEADERS = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "access-control-allow-origin",
+  "age",
+  "anthropic-beta",
+  "anthropic-version",
+  "cache-control",
+  "cf-ray",
+  "connection",
+  "content-disposition",
+  "content-encoding",
+  "content-language",
+  "content-length",
+  "content-location",
+  "content-type",
+  "date",
+  "etag",
+  "expires",
+  "host",
+  "keep-alive",
+  "last-modified",
+  "link",
+  "location",
+  "openai-model",
+  "openai-processing-ms",
+  "openai-version",
+  "request-id",
+  "retry-after",
+  "server",
+  "strict-transport-security",
+  "transfer-encoding",
+  "user-agent",
+  "vary",
+  "via",
+  "x-amzn-requestid",
+  "x-content-type-options",
+  "x-request-id",
+  "x-ratelimit-limit-requests",
+  "x-ratelimit-limit-tokens",
+  "x-ratelimit-remaining-requests",
+  "x-ratelimit-remaining-tokens",
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-reset-tokens",
+  "anthropic-ratelimit-requests-limit",
+  "anthropic-ratelimit-requests-remaining",
+  "anthropic-ratelimit-requests-reset",
+  "anthropic-ratelimit-tokens-limit",
+  "anthropic-ratelimit-tokens-remaining",
+  "anthropic-ratelimit-tokens-reset",
+  "anthropic-ratelimit-input-tokens-limit",
+  "anthropic-ratelimit-input-tokens-remaining",
+  "anthropic-ratelimit-input-tokens-reset",
+  "anthropic-ratelimit-output-tokens-limit",
+  "anthropic-ratelimit-output-tokens-remaining",
+  "anthropic-ratelimit-output-tokens-reset",
+]);
+
+// isSafeHeader reports whether a header's value may be shown.
+const isSafeHeader = (name) => {
+  const lower = name.toLowerCase();
+  if (SECRET_HEADERS.has(lower)) return false;
+  return SAFE_HEADERS.has(lower);
+};
+
+// redactHeaders rebuilds each header from its name, its value and, when present,
+// its disabled flag. The value of a header not known to be safe is masked; a safe
+// one goes through the body redactor, which removes signed URLs and
+// credential-shaped runs and keeps the rest legible.
 const redactHeaders = (headers) =>
-  (headers || []).map((h) =>
-    SECRET_HEADERS.has(String(h.key || "").toLowerCase()) ? { ...h, value: REDACTED } : h
-  );
+  (headers || []).map((h) => {
+    const name = String(h.key || "");
+    const out = { key: name };
+    if (!isSafeHeader(name)) {
+      out.value = REDACTED;
+    } else {
+      out.value = typeof h.value === "string" ? redactBody(h.value) : h.value;
+    }
+    if (typeof h.disabled === "boolean") out.disabled = h.disabled;
+    return out;
+  });
 
 // redactUrl blanks credential-bearing query parameters while leaving the path
 // and every other parameter legible, so the report still says which endpoint
@@ -159,14 +242,38 @@ export function redactBody(body) {
   return out;
 }
 
+// Fields of a viewer item that the static page renders and that hold no text a
+// test script or provider wrote, copied as they are. Any other field an item
+// carries (an environment, globals, cursors) is left out of the published copy.
+const PLAIN_ITEM_FIELDS = ["idx", "folder", "method", "respCode", "respStatus", "respTimeMs", "failed"];
+
+// redactText redacts a string the way a body is redacted and leaves null and
+// non-string values as they are.
+const redactText = (value) => (typeof value === "string" ? redactBody(value) : value);
+
 // redactItemsForPublic returns a copy safe to inline into a world-readable page.
+// Each item is rebuilt from the fields the page renders: every header value,
+// body, request name and assertion text goes through the redactors.
 export function redactItemsForPublic(items) {
-  return (items || []).map((item) => ({
-    ...item,
-    url: redactUrl(item.url),
-    reqHeaders: redactHeaders(item.reqHeaders),
-    respHeaders: redactHeaders(item.respHeaders),
-    reqBody: redactBody(item.reqBody),
-    respBody: redactBody(item.respBody),
-  }));
+  return (items || []).map((item) => {
+    const out = {};
+    for (const field of PLAIN_ITEM_FIELDS) {
+      if (field in item) out[field] = item[field];
+    }
+    if ("name" in item) out.name = redactText(item.name);
+    if (typeof out.folder === "string") out.folder = redactBody(out.folder);
+    out.url = redactUrl(item.url);
+    out.reqHeaders = redactHeaders(item.reqHeaders);
+    out.reqBody = redactBody(item.reqBody);
+    out.respHeaders = redactHeaders(item.respHeaders);
+    out.respBody = redactBody(item.respBody);
+    if ("assertions" in item) {
+      out.assertions = (item.assertions || []).map((a) => ({
+        name: redactText(a.name),
+        passed: a.passed,
+        error: redactText(a.error),
+      }));
+    }
+    return out;
+  });
 }

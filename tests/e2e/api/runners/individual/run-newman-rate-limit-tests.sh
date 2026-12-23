@@ -124,12 +124,17 @@ SETUP_TOKEN="${BIFROST_E2E_SETUP_TOKEN:-${BIFROST_SETUP_TOKEN:-bifrost-e2e-setup
 SETUP_COLLECTION="$REPORT_DIR/$(basename "$COLLECTION" .postman_collection.json)-setup-token.postman_collection.json"
 node "$SCRIPT_DIR/../add-setup-token-header.mjs" "$COLLECTION" "$SETUP_COLLECTION"
 
+# Credentials reach newman through ../lib/newman-env.mjs exec, which reads them on
+# stdin and hands them over in a private environment file (merged over any -e
+# file), never on a command line any local user can read, and cleans every report
+# newman exports before publishing it 0600.
+private_pairs=()
 cmd=(newman run "$SETUP_COLLECTION")
 [ -n "$GLOBALS_TMP" ] && [ -f "$GLOBALS_TMP" ] && cmd+=(-g "$GLOBALS_TMP")
 [ -n "$SINGLE_JSON_ENV" ] && [ -f "$SINGLE_JSON_ENV" ] && cmd+=(-e "$SINGLE_JSON_ENV")
 base_url="${BIFROST_BASE_URL:-http://localhost:8080}"
 cmd+=(--env-var "base_url=$base_url")
-cmd+=(--env-var "setup_token=$SETUP_TOKEN")
+private_pairs+=("secret:setup_token=$SETUP_TOKEN")
 cmd+=(--timeout-script 120000 --timeout 900000)
 cmd+=(-r "$REPORTERS")
 [[ "$REPORTERS" == *"html"* ]] && cmd+=(--reporter-html-export "$REPORT_DIR/report.html")
@@ -149,7 +154,7 @@ echo -e "${GREEN}Running tests...${NC}"
 echo ""
 
 set +e
-"${cmd[@]}"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
 EXIT_CODE=$?
 set -e
 

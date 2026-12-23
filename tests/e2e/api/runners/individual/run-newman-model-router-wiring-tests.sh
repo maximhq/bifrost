@@ -257,6 +257,11 @@ if [ -n "$BIFROST_BINARY" ]; then
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi
 
+# Credentials reach newman through ../lib/newman-env.mjs exec, which reads them on
+# stdin and hands them over in a private environment file (merged over any -e
+# file), never on a command line any local user can read, and cleans every report
+# newman exports before publishing it 0600.
+private_pairs=()
 cmd=($NEWMAN run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra --env-var "fixture_url=$FIXTURE_URL")
 if [ -n "${e2e_seed_prefix:-}" ]; then
     cmd+=(--env-var "e2e_seed_prefix=$e2e_seed_prefix")
@@ -270,7 +275,7 @@ if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
 fi
 if [ -n "${BIFROST_SETUP_TOKEN:-}" ]; then
-    cmd+=(--env-var "setup_token=$BIFROST_SETUP_TOKEN")
+    private_pairs+=("secret:setup_token=$BIFROST_SETUP_TOKEN")
 fi
 
 echo -e "Collection: ${YELLOW}$COLLECTION${NC}"
@@ -280,7 +285,7 @@ echo -e "${GREEN}Running tests...${NC}"
 echo ""
 
 set +e
-"${cmd[@]}" --reporter-htmlextra-export "$REPORT_DIR/report.html" --reporter-htmlextra-title "Bifrost Model Router Wiring"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}" --reporter-htmlextra-export "$REPORT_DIR/report.html" --reporter-htmlextra-title "Bifrost Model Router Wiring"
 EXIT_CODE=$?
 set -e
 
