@@ -608,13 +608,19 @@ func TestRunParamsSyncSerializesSharedDatabaseSnapshot(t *testing.T) {
 	secondLockStore := &observedLockStore{ConfigStore: csB, tried: make(chan bool, 1)}
 	second.distributedLockManager = configstore.NewDistributedLockManager(secondLockStore, logger)
 	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
-	go func() { _, err := first.runParamsSync(ctx, datasheet.AutomaticSync, nil); firstDone <- err }()
+	go func() {
+		_, err := first.runParamsSync(ctx, first.datasheet.BeginSync(), datasheet.AutomaticSync, nil)
+		firstDone <- err
+	}()
 	select {
 	case <-paused.paused:
 	case <-ctx.Done():
 		t.Fatal("first gateway did not pause after reading its snapshot")
 	}
-	go func() { _, err := second.runParamsSync(ctx, datasheet.AutomaticSync, nil); secondDone <- err }()
+	go func() {
+		_, err := second.runParamsSync(ctx, second.datasheet.BeginSync(), datasheet.AutomaticSync, nil)
+		secondDone <- err
+	}()
 	select {
 	case acquired := <-secondLockStore.tried:
 		if acquired {
@@ -906,6 +912,86 @@ func TestForceReloadPricingGateClosedSkipsHook(t *testing.T) {
 
 	require.Equal(t, 0, *hookCalls, "after-sync hook fired on a force reload whose sync was gated off")
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+}
+
+func TestForceReloadPricingRejectsReplacedSources(t *testing.T) {
+	for _, backend := range []string{"sqlite", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			logger := bifrost.NewNoOpLogger()
+			live := livestoretest.New(t)
+			var cs configstore.ConfigStore
+			if backend == "sqlite" {
+				var err error
+				cs, err = configstore.NewConfigStore(ctx, &configstore.Config{
+					Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+					Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+				}, logger)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = cs.Close(context.Background()) })
+				require.NoError(t, live.LoadAll(ctx, cs.DB()))
+			}
+			started := make(chan struct{}, 2)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/old/") {
+					started <- struct{}{}
+					<-resume
+				}
+				if strings.HasSuffix(r.URL.Path, "/pricing") {
+					_, _ = w.Write([]byte(`{"model":{"provider":"openai","mode":"chat","input_cost_per_token":0.00001}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"model":{"model_parameters":[{"id":"temperature"}]}}`))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			cfg := &Config{
+				PricingURL: new(srv.URL + "/old/pricing"), ModelParametersURL: new(srv.URL + "/old/params"),
+				PricingSyncInterval: new(int64(0)), MCPLibrarySyncInterval: new(int64(0)),
+			}
+			mc, err := Init(ctx, cfg, cs, live, logger)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = mc.Cleanup() })
+			var commits, hooks atomic.Int32
+			mc.SetAfterSyncHook(func(context.Context) { hooks.Add(1) })
+			done := make(chan error, 1)
+			go func() {
+				done <- mc.ForceReloadPricingWithCommit(ctx, func(bool, bool) { commits.Add(1) })
+			}()
+			for range 2 {
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("manual downloads did not start")
+				}
+			}
+			cfg.PricingURL = new(srv.URL + "/new/pricing")
+			cfg.ModelParametersURL = new(srv.URL + "/new/params")
+			require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
+			release()
+			err = <-done
+			require.Zero(t, commits.Load(), "replaced feeds must not commit")
+			require.ErrorContains(t, err, "sync settings changed")
+			require.Zero(t, hooks.Load())
+			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+			require.Nil(t, mc.GetPricingEntryForModel("model", "openai"))
+			require.Empty(t, mc.GetSupportedParameters("model"))
+			if cs != nil {
+				prices, err := cs.GetModelPrices(ctx)
+				require.NoError(t, err)
+				require.Empty(t, prices)
+				params, err := cs.GetModelParameters(ctx)
+				require.NoError(t, err)
+				require.Empty(t, params)
+			}
+			require.NoError(t, mc.ForceReloadPricing(ctx))
+			require.NotNil(t, mc.GetPricingEntryForModel("model", "openai"))
+			require.Contains(t, mc.GetSupportedParameters("model"), "temperature")
+			require.EqualValues(t, 1, hooks.Load())
+		})
+	}
 }
 
 func TestForceReloadPricingReportsCommitsDuringParallelFetches(t *testing.T) {

@@ -110,13 +110,14 @@ const (
 
 // SyncFromURL refreshes pricing with the automatic sync's database fallback.
 func (s *Store) SyncFromURL(ctx context.Context) error {
-	_, err := s.SyncPricing(ctx, AutomaticSync, nil)
+	_, err := s.BeginSync().SyncPricing(ctx, AutomaticSync, nil)
 	return err
 }
 
 // SyncPricing reports whether it wrote fresh prices. A committed batch counts
 // even if reloading the local cache fails. onCommit runs before that reload.
-func (s *Store) SyncPricing(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
+func (a SyncAttempt) SyncPricing(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
+	s := a.store
 	// Only the fetch is bounded so a hung URL cannot starve the DB fallback below.
 	fetchCtx, cancel := context.WithTimeout(ctx, pricingFetchTimeout)
 	pricingData, err := withRetries(fetchCtx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
@@ -155,7 +156,9 @@ func (s *Store) SyncPricing(ctx context.Context, mode SyncMode, onCommit func())
 		// below issues multi-row ON CONFLICT statements, and PostgreSQL rejects a
 		// statement whose VALUES list hits the same conflict target twice.
 		records := s.resolvePricingRows(pricingData)
-		if err := s.configStore.UpsertModelPricesBatch(ctx, records); err != nil {
+		if err := a.commit(func() error {
+			return s.configStore.UpsertModelPricesBatch(ctx, records)
+		}); err != nil {
 			return false, fmt.Errorf("failed to sync pricing data to database: %w", err)
 		}
 
@@ -170,9 +173,8 @@ func (s *Store) SyncPricing(ctx context.Context, mode SyncMode, onCommit func())
 		if err != nil {
 			return true, fmt.Errorf("failed to reload pricing cache: %w", err)
 		}
-	} else {
-		// No config store — apply the parsed data directly to in-memory state.
-		s.applyPricingData(pricingData)
+	} else if err := a.publishPricing(pricingData); err != nil {
+		return false, err
 	}
 
 	if s.logger != nil {
@@ -323,14 +325,21 @@ func (s *Store) LoadFromDB(ctx context.Context) error {
 // LoadFromURLIntoMemory loads pricing from the URL directly into memory
 // (no DB). Used when the composer was built without a config store.
 func (s *Store) LoadFromURLIntoMemory(ctx context.Context) error {
+	attempt := s.BeginSync()
 	pricingData, err := withRetries(ctx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
 		return s.loadPricingFromURL(ctx)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to load pricing data from URL: %w", err)
 	}
-	s.applyPricingData(pricingData)
-	return nil
+	return attempt.publishPricing(pricingData)
+}
+
+func (a SyncAttempt) publishPricing(data map[string]Entry) error {
+	return a.commit(func() error {
+		a.store.applyPricingData(data)
+		return nil
+	})
 }
 
 // applyPricingData replaces the in-memory pricing cache + datasheet view

@@ -57,14 +57,15 @@ func (s *Store) LoadModelParamsFromDB(ctx context.Context) (int, error) {
 // persists to DB (when configStore != nil), and refreshes the in-memory
 // indexes. On URL failure it falls back to DB records when any exist.
 func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
-	_, err := s.SyncModelParameters(ctx, AutomaticSync, nil)
+	_, err := s.BeginSync().SyncModelParameters(ctx, AutomaticSync, nil)
 	return err
 }
 
 // SyncModelParameters reports whether it wrote fresh parameters. Falling back
 // to stored rows or keeping all existing rows leaves updated false.
 // onCommit runs after a nonempty batch commits, before publication in memory.
-func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
+func (a SyncAttempt) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
+	s := a.store
 	if s.logger != nil {
 		s.logger.Debug("starting model parameters synchronization")
 	}
@@ -144,7 +145,9 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit
 		if mode == ManualSync && len(records) == 0 {
 			return false, fmt.Errorf("no model parameters could be applied without losing provider metadata")
 		}
-		if err := s.configStore.UpsertModelParametersBatch(ctx, records); err != nil {
+		if err := a.commit(func() error {
+			return s.configStore.UpsertModelParametersBatch(ctx, records)
+		}); err != nil {
 			return false, fmt.Errorf("failed to sync model parameters to database: %w", err)
 		}
 		synced = len(records)
@@ -152,8 +155,8 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit
 			onCommit()
 		}
 		s.applyModelParameters(merged)
-	} else {
-		s.applyModelParameters(usableParams)
+	} else if err := a.publishModelParameters(usableParams); err != nil {
+		return false, err
 	}
 	if s.logger != nil {
 		s.logger.Info("successfully synced %d model parameters records", synced)
@@ -164,6 +167,7 @@ func (s *Store) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit
 // LoadModelParamsFromURLIntoMemory fetches model parameters from the URL and
 // applies them in-memory only. Used when there's no config store.
 func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
+	attempt := s.BeginSync()
 	paramsData, err := withRetries(ctx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]json.RawMessage, error) {
 		return s.loadModelParametersFromURL(ctx)
 	})
@@ -172,7 +176,18 @@ func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
 	}
 	s.modelParamsSyncMu.Lock()
 	defer s.modelParamsSyncMu.Unlock()
-	s.applyModelParameters(paramsData)
+	return attempt.publishModelParameters(paramsData)
+}
+
+func (a SyncAttempt) publishModelParameters(data map[string]json.RawMessage) error {
+	var applied int
+	if err := a.commit(func() error {
+		applied = a.store.installModelParameters(data)
+		return nil
+	}); err != nil {
+		return err
+	}
+	a.store.notifyModelParametersApplied(applied)
 	return nil
 }
 
@@ -249,6 +264,12 @@ type responseTypes struct {
 // bootstrap callers can distinguish "DB had rows but all malformed" from
 // "DB had usable rows".
 func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int {
+	applied := s.installModelParameters(paramsData)
+	s.notifyModelParametersApplied(applied)
+	return applied
+}
+
+func (s *Store) installModelParameters(paramsData map[string]json.RawMessage) int {
 	if s.configStore == nil {
 		// No rows to reload from: keep the upstream sheet so an override change
 		// can rebuild the indexes (refreshEntryOverrides).
@@ -331,13 +352,15 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	fillTable(s.paramsOverrideOnly, overrideOnly)
 	s.modelParameterKeys.store(newModelKeys)
 	s.mu.Unlock()
+	return applied
+}
 
+func (s *Store) notifyModelParametersApplied(applied int) {
 	// Anything cached against the previous sheet — records and "no such model"
 	// alike — has to be re-resolved.
-	if s.onModelParametersApplied != nil {
+	if applied > 0 && s.onModelParametersApplied != nil {
 		s.onModelParametersApplied()
 	}
-	return applied
 }
 
 // SetOnModelParametersApplied registers a callback fired after a model-parameters

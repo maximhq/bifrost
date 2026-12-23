@@ -227,7 +227,7 @@ func (s *Store) DueFeeds(now time.Time) (pricing, params bool) {
 	return now.Sub(s.lastPricingAttempt) >= s.syncInterval, now.Sub(s.lastParamsAttempt) >= s.syncInterval
 }
 
-// SyncAttempt ties the timing of a sync to the settings it started with.
+// SyncAttempt ties writes and scheduling to the settings a sync started with.
 // A late result can still notify peers about committed rows, but it cannot
 // postpone a retry under replacement settings.
 type SyncAttempt struct {
@@ -240,6 +240,18 @@ func (s *Store) BeginSync() SyncAttempt {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()
 	return SyncAttempt{store: s, generation: s.syncGeneration}
+}
+
+// commit excludes settings changes from the generation check through the
+// batch write or in-memory publication. Fetches and callbacks run outside it.
+func (a SyncAttempt) commit(write func() error) error {
+	s := a.store
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	if s.syncGeneration != a.generation {
+		return fmt.Errorf("datasheet sync settings changed during download")
+	}
+	return write()
 }
 
 // MarkAttempted starts an interval for each feed that wrote or kept its
