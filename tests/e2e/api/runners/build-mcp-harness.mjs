@@ -13914,6 +13914,96 @@ const PUD92 = folder("PUD-92 Code mode catalogue for a per-user discovery client
   pudVKDelete("PUD-92", "pud92", "a"), pudVKDelete("PUD-92", "pud92", "b"), pudVKDelete("PUD-92", "pud92", "c"),
 ]);
 
+// ================================================================ PUD: who hears a caller's discovery change
+
+// waitStreaming polls driven clients, 250ms apart for up to 10s each, until each one's GET stream has answered 200.
+const waitStreaming = (names) => [
+  "var deadline = Date.now() + 10000, chaos = pm.variables.get('chaos_url');",
+  `var names = ${lit(names)};`,
+  "function poll(i) {",
+  "  if (i >= names.length) { return; }",
+  "  pm.sendRequest({ url: chaos + '/client/' + names[i], method: 'GET' }, function (err, res) {",
+  "    var open = !err && res.code === 200 && (res.json().requests || []).some(function (q) { return q.method === 'GET' && q.status === 200; });",
+  "    if (open || Date.now() >= deadline) { return poll(i + 1); }",
+  "    setTimeout(function () { poll(i); }, 250);",
+  "  });",
+  "}",
+  "poll(0);",
+];
+const sdkStreaming = sdkJSON("a GET answered 200", ["pm.expect((b.requests || []).some(function (q) { return q.method === 'GET' && q.status === 200; }), BODY).to.equal(true);"]);
+// listChangedIs counts the tools/list_changed notifications a driven client has received.
+const listChangedIs = (n) => sdkJSON(`notifications hold exactly ${n} notifications/tools/list_changed`, [`pm.expect((b.notifications || []).filter(function (m) { return m === 'notifications/tools/list_changed'; }).length, BODY).to.equal(${n});`]);
+const sdkNotified = (id, name, title, asserts, wait = 0) => request(id, title, "GET", sdkPath(name, "notifications"), {
+  base: CHAOS, noAuth: true, ...(wait ? { pre: waitNotified(name, wait) } : {}), asserts: [A.status(200), ...asserts],
+});
+
+// waitListChanged polls a driven client, 250ms apart, until it holds n tools/list_changed or seconds pass.
+const waitListChanged = (name, n, seconds) => [
+  `var deadline = Date.now() + ${seconds * 1000};`,
+  "function poll() {",
+  `  pm.sendRequest({ url: pm.variables.get('chaos_url') + '/client/${name}/notifications', method: 'GET' }, function (err, res) {`,
+  "    var got = !err && res.code === 200 ? (res.json().notifications || []) : [];",
+  `    if (got.filter(function (m) { return m === 'notifications/tools/list_changed'; }).length >= ${n} || Date.now() >= deadline) { return; }`,
+  "    setTimeout(poll, 250);",
+  "  });",
+  "}",
+  "poll();",
+];
+// sdkHeard waits up to 10s for a driven client to hold n tools/list_changed, then asserts it holds exactly n.
+const sdkHeard = (id, name, title, n) => request(id, title, "GET", sdkPath(name, "notifications"), { base: CHAOS, noAuth: true, pre: waitListChanged(name, n, 10), asserts: [A.status(200), listChangedIs(n)] });
+
+// Each change is checked on its own: VK-B holds none once VK-A's sign-in has been delivered and re-listed, and one
+// after its own. A stream delivers in order, so VK-A's refresh arriving as its second proves VK-B's change never
+// reached it.
+const PUD93 = folder("PUD-93 A caller's discovery change is announced only on that caller's streams", `Setup: ${HDOOR_TEXT("pud93")}; VK-B signed in with key-b, so pud93's names are already served; VK-A and VK-B each listen through ${SDK_TEXT} pinned to ${LEGACY_V} (the GET stream). Then VK-A signs in with key-a, VK-B's credential is revoked, and VK-A's session is refreshed; then VK-A's session asks for subscriptions/listen, which its protocol does not have, and is refreshed again.`, [
+  ...hdoor("PUD-93", "pud93"),
+  pudVK("PUD-93", "pud93", "a"), pudVK("PUD-93", "pud93", "b"),
+  ...signInH("PUD-93", "pud93", "b"),
+  sdkOpen("PUD-93", "pud93a", `setup: VK-A's client handshakes pinned to ${LEGACY_V}, listening`, { headers: { "x-bf-vk": "{{pud93_a}}" }, version: LEGACY_V, listen: true }, [A.status(200), sdkJSON("a session id is issued", [
+    "pm.expect(b.session_id, BODY).to.be.a('string').and.not.empty;",
+    "pm.collectionVariables.set('pud93_a_sess', b.session_id);",
+  ])]),
+  sdkOpen("PUD-93", "pud93b", `setup: VK-B's client handshakes pinned to ${LEGACY_V}, listening`, { headers: { "x-bf-vk": "{{pud93_b}}" }, version: LEGACY_V, listen: true }, [A.status(200)]),
+  request("PUD-93", "setup: both GET streams are open", "GET", sdkPath("pud93b"), { base: CHAOS, noAuth: true, pre: waitStreaming(["pud93a", "pud93b"]), asserts: [A.status(200), sdkStreaming] }),
+  sdkLog("PUD-93", "pud93a", "setup: VK-A's GET stream is open", [A.status(200), sdkStreaming]),
+  sdkTools("PUD-93", "pud93a", "VK-A's client lists only connect", [A.status(200), sdkNamesAre(["pud93-connect"])]),
+  ...signInH("PUD-93", "pud93", "a"),
+  sdkHeard("PUD-93", "pud93a", "VK-A's client receives one tools/list_changed within 10s", 1),
+  sdkTools("PUD-93", "pud93a", "VK-A's client now lists key-a's tools", [A.status(200), sdkNamesAre(["pud93-add_tool", "pud93-echo_tool"])]),
+  sdkNotified("PUD-93", "pud93b", "VK-B's client was not told of VK-A's sign-in", [listChangedIs(0)]),
+  credentialDelete("PUD-93", "revoke VK-B's credential", "pud93_b_cred", [A.status(204)]),
+  sdkHeard("PUD-93", "pud93b", "VK-B's client receives one tools/list_changed within 10s, for its own change", 1),
+  sdkTools("PUD-93", "pud93b", "VK-B's client lists only connect", [A.status(200), sdkNamesAre(["pud93-connect"])]),
+  rowOf("PUD-93", "setup: find VK-A's session", "pud93-h", "pud93", "a", "VK-A's row can be refreshed", ["pm.expect(row.can_refresh).to.equal(true);"], keepRowId("pud93_a_row")),
+  refreshRow("PUD-93", "refresh VK-A's session", "pud93_a_row", [A.status(200)]),
+  sdkHeard("PUD-93", "pud93a", "VK-A's client holds two tools/list_changed within 10s: its sign-in and its refresh, not VK-B's change", 2),
+  sdkNotified("PUD-93", "pud93b", "VK-B's client was not told of VK-A's refresh", [listChangedIs(1)]),
+  rpc("PUD-93", `VK-A's ${LEGACY_V} session asks for subscriptions/listen and is refused`, rpcMsg("subscriptions/listen", {}), { headers: [MCP_ACCEPT, vkOf("pud93", "a"), MCPSESS("pud93_a_sess")], asserts: [A.status(200), A.custom("the answer carries JSON-RPC error -32601", ["pm.expect(pm.response.text(), 'body: ' + pm.response.text()).to.match(/\"code\":\\s*-32601/);"])] }),
+  refreshRow("PUD-93", "refresh VK-A's session again", "pud93_a_row", [A.status(200)]),
+  sdkHeard("PUD-93", "pud93a", "VK-A's client holds three tools/list_changed within 10s: the refused listen did not stop its notifications", 3),
+  sdkNotified("PUD-93", "pud93b", "at the end VK-B's client still holds one tools/list_changed", [listChangedIs(1)]),
+  sdkNotified("PUD-93", "pud93a", "at the end VK-A's client still holds three", [listChangedIs(3)]),
+  sdkClose("PUD-93", "pud93a"), sdkClose("PUD-93", "pud93b"),
+  deleteClient("PUD-93", "pud93-h"),
+  pudVKDelete("PUD-93", "pud93", "a"), pudVKDelete("PUD-93", "pud93", "b"),
+]);
+
+const PUD94 = folder("PUD-94 A caller listening on 2026-07-28 hears their own sign-in", `Setup: ${HDOOR_TEXT("pud94")}; VK-B signed in with key-b, so pud94's names are already served; VK-A listens through ${SDK_TEXT} (subscriptions/listen on ${MODERN_V}). Then VK-A signs in with key-a.`, [
+  ...hdoor("PUD-94", "pud94"),
+  pudVK("PUD-94", "pud94", "a"), pudVK("PUD-94", "pud94", "b"),
+  ...signInH("PUD-94", "pud94", "b"),
+  sdkOpen("PUD-94", "pud94a", `setup: VK-A's client handshakes on ${MODERN_V}, listening`, { headers: { "x-bf-vk": "{{pud94_a}}" }, listen: true }, [A.status(200)]),
+  request("PUD-94", "setup: the subscription is acknowledged", "GET", sdkPath("pud94a", "notifications"), {
+    base: CHAOS, noAuth: true, pre: waitAcked(["pud94a"]), asserts: [A.status(200), sdkJSON("notifications include notifications/subscriptions/acknowledged", ["pm.expect(b.notifications, BODY).to.include('notifications/subscriptions/acknowledged');"])],
+  }),
+  ...signInH("PUD-94", "pud94", "a"),
+  sdkNotified("PUD-94", "pud94a", "VK-A's client receives tools/list_changed within 10s", [sdkJSON("notifications include notifications/tools/list_changed", ["pm.expect(b.notifications, BODY).to.include('notifications/tools/list_changed');"])], 10),
+  sdkTools("PUD-94", "pud94a", "VK-A's client now lists key-a's tools", [A.status(200), sdkNamesAre(["pud94-add_tool", "pud94-echo_tool"])]),
+  sdkClose("PUD-94", "pud94a"),
+  deleteClient("PUD-94", "pud94-h"),
+  pudVKDelete("PUD-94", "pud94", "a"), pudVKDelete("PUD-94", "pud94", "b"),
+]);
+
 // ================================================================ BMC: Bifrost MCP on /v1/mcp
 
 // The Bifrost MCP serves the gateway's own HTTP API as tools on /v1/mcp, one per operation in its OpenAPI spec,
@@ -14834,7 +14924,7 @@ const collection = {
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
-    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
+    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, PUD93, PUD94, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp on the Bifrost MCP", "Warp's management tools, reached in process through the Bifrost MCP: what the model can be offered, that by default it is reads only, that no offered read hands it a virtual key's value, and that the writes its settings allow run only on Confirm.", [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11]),

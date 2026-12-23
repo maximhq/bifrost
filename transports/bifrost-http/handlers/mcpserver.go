@@ -100,6 +100,7 @@ type MCPServerHandler struct {
 	served          MCPResourcesAndPromptsServer     // nil serves tools only
 	perCaller       atomic.Pointer[perCallerEntries] // placeholders for clients with per_user_discovery on; nil when none (see mcpserverpercaller.go)
 	syncMu          sync.Mutex                       // orders syncs, so the newest read of the server's lists is the one installed
+	callerSessions  perCallerSessions                // each caller's notifiable sessions (see mcpserverpercaller.go)
 	toolIndex       atomic.Pointer[gatewayToolIndex] // MCP Apps facts and server-given names of the installed tools
 	uiResources     atomic.Bool                      // the server installed namespaced ui:// resources or templates
 	// tokenValidator, when set, may refuse a verified Bifrost-issued token.
@@ -439,6 +440,7 @@ func (h *MCPServerHandler) buildServer() *server.MCPServer {
 	hooks.AddAfterInitialize(h.forwardServerInstructions)
 	hooks.AddAfterInitialize(h.capInitializeVersion)
 	hooks.AddAfterDiscover(h.forwardDiscoverInstructions)
+	h.trackCallerSessions(hooks)
 
 	// No WithToolFilter: mcp-go also applies a tool filter to tools/call and answers "not found" before
 	// Bifrost runs, which skips the MCP pre-hooks (governance, logging). tools/list is narrowed by
