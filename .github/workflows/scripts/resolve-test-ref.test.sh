@@ -109,6 +109,29 @@ expect_refused "a PR that does not exist" pr 99
 expect_refused "a non-numeric PR number" pr '12;id'
 expect_refused "a negative PR number" pr '-1'
 
+# --- job summary ----------------------------------------------------------------
+# The resolved commit is written to the job summary, so whoever approves the
+# protected job sees which commit the approval covers.
+expect_summary() {
+  local label="$1" want="$2"; shift 2
+  : > "$WORK/summary"
+  if GITHUB_STEP_SUMMARY="$WORK/summary" run "$@" && grep -q "$want" "$WORK/summary"; then
+    echo "  ok - $label"; passed=$((passed + 1))
+  else
+    echo "FAIL: $label: summary is $(printf '%q' "$(cat "$WORK/summary")")" >&2; failed=$((failed + 1))
+  fi
+}
+expect_summary "a branch's commit is written to the job summary" "$SHA_DEV" branch dev
+expect_summary "a PR's head commit is written to the job summary" "$SHA_PR" pr 1
+expect_summary "the dispatched commit is written to the job summary" "$SHA_RUN" pr ''
+: > "$WORK/summary"
+GITHUB_STEP_SUMMARY="$WORK/summary" run pr 2
+if [[ -s "$WORK/summary" ]] && grep -q "$SHA_PR" "$WORK/summary"; then
+  echo "FAIL: a refused fork PR's commit reached the job summary" >&2; failed=$((failed + 1))
+else
+  echo "  ok - a refused PR writes no commit to the job summary"; passed=$((passed + 1))
+fi
+
 # --- usage ------------------------------------------------------------------------
 expect_refused "an unknown mode" tag v1
 expect_refused "no arguments"

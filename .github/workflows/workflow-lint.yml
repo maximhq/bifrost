@@ -84,6 +84,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       # PyYAML only - deliberately no apt-get here, so this job needs no Ubuntu
       # mirror access and stays outside the very rule it enforces.
@@ -147,6 +149,9 @@ jobs:
 
       - name: Check the E2E API lockfile integrity
         run: bash ./.github/workflows/scripts/e2e-api-lock.test.sh
+
+      - name: Check the approval and scan gates (commit binding, i18n approval, Snyk exit codes)
+        run: bash ./.github/workflows/scripts/ci-approval-gates.test.sh
 
       - name: Check Docker entrypoint config bootstrap
         run: bash ./transports/docker-entrypoint.test.sh
