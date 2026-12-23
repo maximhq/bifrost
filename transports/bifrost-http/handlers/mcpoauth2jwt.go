@@ -44,8 +44,9 @@ func mcpJWTPublicKey(signingKey *configtables.OAuth2SigningKey) (*rsa.PublicKey,
 // jwtMCPClaims are the custom claims embedded in Bifrost-issued /mcp JWTs.
 type jwtMCPClaims struct {
 	jwt.RegisteredClaims
-	BfMode string `json:"bf_mode"` // user | vk | session
-	Scope  string `json:"scope"`
+	BfMode   string `json:"bf_mode"` // user | vk | session
+	Scope    string `json:"scope"`
+	FamilyID string `json:"bf_fid,omitempty"` // refresh-token family of a grant's access token; empty for extension grants and older tokens
 }
 
 // public returns the claims an MCPTokenValidator or VerifyBifrostToken caller
@@ -73,7 +74,7 @@ func extraClaims(rawToken string) map[string]any {
 	if dec.Decode(&all) != nil {
 		return nil
 	}
-	for _, name := range []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "bf_mode", "scope"} {
+	for _, name := range []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "bf_mode", "scope", "bf_fid"} {
 		delete(all, name)
 	}
 	if len(all) == 0 {

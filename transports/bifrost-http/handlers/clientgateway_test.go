@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -828,6 +830,12 @@ func BenchmarkClaudeCodeGatewayBearerMiddleware(b *testing.B) {
 	_, err = h.store.GetOAuth2SigningKey(bgCtx())
 	require.NoError(b, err)
 
+	// The grant behind a signed-in token: one unrevoked refresh token of its family.
+	require.NoError(b, store.(*configstore.RDBConfigStore).DB().Create(&configtables.TableOAuth2RefreshToken{
+		ID: "rt-bench", TokenHash: "hash-bench", FamilyID: "fam-bench", ClientID: "client",
+		BfMode: string(schemas.MCPAuthModeVK), BfSub: vk.ID, Scope: "mcp", Resource: testClaudeCodeResource, CreatedAt: time.Now(),
+	}).Error)
+
 	withTunnelIssuer(cfg)
 	for _, mode := range []struct {
 		name string
@@ -838,6 +846,7 @@ func BenchmarkClaudeCodeGatewayBearerMiddleware(b *testing.B) {
 		{"vk", vk.ID, schemas.MCPAuthModeVK, ""},
 		{"user", "user-bench", schemas.MCPAuthModeUser, ""},
 		{"vk, tunnel token on the primary host", vk.ID, schemas.MCPAuthModeVK, testTunnelIssuer},
+		{"vk, signed-in grant (live family cached)", vk.ID, schemas.MCPAuthModeVK, ""},
 	} {
 		token := "Bearer " + mintTestToken(b, priv, signingKey.KID, func(c jwt.MapClaims) {
 			c["aud"] = jwt.ClaimStrings{testClaudeCodeResource}
@@ -847,6 +856,9 @@ func BenchmarkClaudeCodeGatewayBearerMiddleware(b *testing.B) {
 			}
 			c["bf_mode"] = string(mode.bf)
 			c["sub"] = mode.sub
+			if strings.Contains(mode.name, "signed-in grant") {
+				c["bf_fid"] = "fam-bench"
+			}
 		})
 		b.Run(mode.name, func(b *testing.B) {
 			var req fasthttp.Request
@@ -909,4 +921,304 @@ func TestClaudeCodeUserCode(t *testing.T) {
 	assert.Greater(t, len(seen), 45)
 	assert.Equal(t, "WDJBMJHT", normalizeGatewayUserCode(" wdjb-mjht "))
 	assert.Equal(t, "WDJBMJHT", normalizeGatewayUserCode("WDJB MJHT"))
+}
+
+// signInClaudeCodeWithVK runs a full device sign-in for the virtual key value and returns the
+// access and refresh tokens it issues.
+func signInClaudeCodeWithVK(t *testing.T, h *clientGatewayEndpoint, consent *OAuth2ConsentHandler, vkValue string) (accessToken, refreshToken string) {
+	t.Helper()
+	deviceCode, userCode := startDeviceSignIn(t, h)
+	approveWithVK(t, h, consent, userCode, vkValue)
+	h.polls.forget(hashSHA256Hex(deviceCode))
+	issued := pollDeviceToken(h, deviceCode)
+	require.Equal(t, fasthttp.StatusOK, issued.Response.StatusCode(), string(issued.Response.Body()))
+	accessToken, _ = jsonBody(t, issued)["access_token"].(string)
+	refreshToken, _ = jsonBody(t, issued)["refresh_token"].(string)
+	require.NotEmpty(t, accessToken)
+	require.NotEmpty(t, refreshToken)
+	return accessToken, refreshToken
+}
+
+// gatewayBearerStatus sends token through h's bearer middleware and returns the status: 200 when
+// the request reached the next handler.
+func gatewayBearerStatus(h *clientGatewayEndpoint, token string) int {
+	ctx := bearerCtx(token)
+	h.BearerMiddleware(func(c *fasthttp.RequestCtx) { c.SetStatusCode(fasthttp.StatusOK) })(ctx)
+	return ctx.Response.StatusCode()
+}
+
+// revokeAtGateway posts token to h's sign-out endpoint and requires the RFC 7009 200.
+func revokeAtGateway(t *testing.T, h *clientGatewayEndpoint, token string) {
+	t.Helper()
+	revoke := formPostCtx(url.Values{"token": {token}}.Encode())
+	h.handleRevoke(revoke)
+	require.Equal(t, fasthttp.StatusOK, revoke.Response.StatusCode(), string(revoke.Response.Body()))
+}
+
+// TestClaudeCodeGateway_SignOutEndsTheAccessToken: signing out ends the sign-in, not only its
+// refresh. After a sign-out with either token of the sign-in, the access token it issued is
+// refused with 401 by every gateway instance sharing the store, including one that never saw the
+// sign-out (a second node). Today the access token keeps working until it expires.
+func TestClaudeCodeGateway_SignOutEndsTheAccessToken(t *testing.T) {
+	for _, signOutWith := range []string{"refresh token", "access token"} {
+		t.Run("sign-out with the "+signOutWith, func(t *testing.T) {
+			h, consent, store, cfg := newClaudeCodeGateway(t, true)
+			vk := seedGatewayVK(t, store, "vk-signout", "sk-bf-signout")
+			otherNode := NewClientGatewayHandler(cfg, nil, nil, nil).endpoint("claude-code")
+			accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+			require.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken), "control: the access token works before sign-out")
+
+			token := refreshToken
+			if signOutWith == "access token" {
+				token = accessToken
+			}
+			revokeAtGateway(t, h, token)
+
+			assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(otherNode, accessToken), "another gateway instance must refuse the access token of a signed-out sign-in")
+			afterRevoke := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}}.Encode())
+			h.handleToken(afterRevoke)
+			assert.Equal(t, "invalid_grant", oauthErrorCode(t, afterRevoke), "the refresh token of a signed-out sign-in must stop working")
+		})
+	}
+}
+
+// TestClaudeCodeGateway_SignOutLeavesOtherSignInsAlone pins what sign-out must not touch: another
+// sign-in of the same virtual key, a token the gateway does not know, and an access token minted
+// without a sign-in record behind it (as tokens issued before an upgrade are) all keep working.
+func TestClaudeCodeGateway_SignOutLeavesOtherSignInsAlone(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-two-signins", "sk-bf-two-signins")
+	otherNode := NewClientGatewayHandler(cfg, nil, nil, nil).endpoint("claude-code")
+	firstAccess, firstRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	secondAccess, secondRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+
+	signingKey, err := store.GetOAuth2SigningKey(bgCtx())
+	require.NoError(t, err)
+	priv, err := parseRSAPrivateKeyPEM(signingKey.PrivateKeyPEM)
+	require.NoError(t, err)
+	standalone := mintTestToken(t, priv, signingKey.KID, func(c jwt.MapClaims) {
+		c["aud"] = jwt.ClaimStrings{testClaudeCodeResource}
+		c["sub"] = vk.ID
+	})
+
+	revokeAtGateway(t, h, "not-a-token-this-gateway-issued")
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, firstAccess), "an unknown token's sign-out changes nothing")
+
+	revokeAtGateway(t, h, firstRefresh)
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, secondAccess), "another sign-in of the same key keeps working")
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, standalone), "a token with no sign-in record keeps today's behavior until it expires")
+	refresh := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {secondRefresh}}.Encode())
+	h.handleToken(refresh)
+	assert.Equal(t, fasthttp.StatusOK, refresh.Response.StatusCode(), "the other sign-in still refreshes: %s", refresh.Response.Body())
+}
+
+// TestClaudeCodeGateway_SignOutEndsTheAccessTokenOnTheSameNode: the node that takes the sign-out
+// forgets the sign-in at once, so an access token it confirmed seconds earlier is refused on the
+// next request, not after the confirmation window.
+func TestClaudeCodeGateway_SignOutEndsTheAccessTokenOnTheSameNode(t *testing.T) {
+	h, consent, store, _ := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-same-node", "sk-bf-same-node")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	require.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken), "control: confirmed live on this node")
+
+	revokeAtGateway(t, h, refreshToken)
+	assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(h, accessToken))
+}
+
+// TestClaudeCodeGateway_AccessTokenNamesItsSignIn pins the grant family claim: an access token from
+// a sign-in carries bf_fid equal to its refresh token's family, and the claim is not handed to
+// token validators as an extra claim.
+func TestClaudeCodeGateway_AccessTokenNamesItsSignIn(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-claim", "sk-bf-claim")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	rt, err := store.GetOAuth2RefreshTokenByHash(bgCtx(), hashSHA256Hex(refreshToken))
+	require.NoError(t, err)
+
+	signingKey, err := store.GetOAuth2SigningKey(bgCtx())
+	require.NoError(t, err)
+	claims, err := verifyBifrostJWT(initCtx(&fasthttp.Request{}), accessToken, cfg, signingKey, testClaudeCodeResource)
+	require.NoError(t, err)
+	assert.Equal(t, rt.FamilyID, claims.FamilyID)
+	assert.NotContains(t, claims.public(accessToken).Extra, "bf_fid")
+}
+
+// TestClaudeCodeGateway_ExtensionGrantTokenHasNoSignIn pins that a token signed outside a sign-in
+// (an extension grant's) carries no family, so it keeps today's behavior: valid until it expires,
+// whatever sign-in ends meanwhile.
+func TestClaudeCodeGateway_ExtensionGrantTokenHasNoSignIn(t *testing.T) {
+	h, consent, store, _ := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-extension", "sk-bf-extension")
+	_, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	extensionToken, err := h.issuance.signAccessToken(initCtx(&fasthttp.Request{}), AccessTokenSpec{
+		Mode: string(schemas.MCPAuthModeVK), Subject: vk.ID, Scope: "mcp", Audience: []string{testClaudeCodeResource},
+		ExtraClaims: map[string]any{"ext": "value"},
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, decodeJWTPayload(t, extensionToken), "bf_fid")
+
+	revokeAtGateway(t, h, refreshToken)
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, extensionToken))
+}
+
+// decodeJWTPayload returns the unverified claims of token.
+func decodeJWTPayload(t *testing.T, token string) map[string]any {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	_, _, err := jwt.NewParser().ParseUnverified(token, claims)
+	require.NoError(t, err)
+	return claims
+}
+
+// familyCheckStore answers the grant family liveness read with active, over a real store.
+type familyCheckStore struct {
+	configstore.ConfigStore
+	active func(ctx context.Context, familyID string) (bool, error)
+}
+
+// OAuth2RefreshTokenFamilyActive answers with s.active.
+func (s *familyCheckStore) OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error) {
+	return s.active(ctx, familyID)
+}
+
+// TestClaudeCodeGateway_StoreDownPastTheConfirmationWindow: a sign-in confirmed less than the
+// window ago is trusted without a store read; once the confirmation is older and the store cannot
+// answer, the gateway answers 503, never 200 or 401.
+func TestClaudeCodeGateway_StoreDownPastTheConfirmationWindow(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-store-down", "sk-bf-store-down")
+	accessToken, _ := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	require.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken))
+
+	var reads atomic.Int32
+	cfg.ConfigStore = &familyCheckStore{ConfigStore: store, active: func(context.Context, string) (bool, error) {
+		reads.Add(1)
+		return false, errors.New("store unavailable")
+	}}
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken), "a fresh confirmation needs no store read")
+	assert.Zero(t, reads.Load())
+
+	h.families.now = func() time.Time { return time.Now().Add(clientGatewayFamilyConfirmTTL + time.Second) }
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, gatewayBearerStatus(h, accessToken))
+	assert.Equal(t, int32(1), reads.Load())
+}
+
+// TestClaudeCodeGateway_StoreWithoutTheFamilyCheck pins that a store which cannot say whether a
+// sign-in is live keeps today's behavior: a signed-out sign-in's access token works until it expires.
+func TestClaudeCodeGateway_StoreWithoutTheFamilyCheck(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-no-check", "sk-bf-no-check")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	revokeAtGateway(t, h, refreshToken)
+
+	var plain configstore.ConfigStore = plainConsentStore{ConfigStore: store}
+	_, hasCheck := plain.(grantFamilyLivenessChecker)
+	require.False(t, hasCheck)
+	cfg.ConfigStore = plain
+	otherNode := NewClientGatewayHandler(cfg, nil, nil, nil).endpoint("claude-code")
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, accessToken))
+}
+
+// TestGrantFamilyCache pins the cache's bound and its read coalescing: past max families the oldest
+// confirmation goes and that family is read again on its next use, and concurrent checks of one
+// family that is not cached share a single store read.
+func TestGrantFamilyCache(t *testing.T) {
+	t.Run("bounded, oldest confirmation evicted", func(t *testing.T) {
+		var reads atomic.Int32
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) { reads.Add(1); return true, nil }}
+		c := newGrantFamilyCache(3, time.Minute)
+		for _, f := range []string{"a", "b", "c", "d"} {
+			live, err := c.check(bgCtx(), checker, f)
+			require.NoError(t, err)
+			require.True(t, live)
+		}
+		assert.Len(t, c.confirmed, 3)
+		assert.Equal(t, 3, c.order.Len())
+		assert.NotContains(t, c.confirmed, "a")
+		reads.Store(0)
+		_, _ = c.check(bgCtx(), checker, "d")
+		assert.Zero(t, reads.Load(), "a cached family is not read again")
+		_, _ = c.check(bgCtx(), checker, "a")
+		assert.Equal(t, int32(1), reads.Load(), "the evicted family is read again")
+	})
+
+	t.Run("an ended family is not cached", func(t *testing.T) {
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) { return false, nil }}
+		c := newGrantFamilyCache(3, time.Minute)
+		live, err := c.check(bgCtx(), checker, "gone")
+		require.NoError(t, err)
+		assert.False(t, live)
+		assert.Empty(t, c.confirmed)
+	})
+
+	t.Run("concurrent checks share one read", func(t *testing.T) {
+		var reads atomic.Int32
+		release := make(chan struct{})
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) {
+			reads.Add(1)
+			<-release
+			return true, nil
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		var wg sync.WaitGroup
+		var started sync.WaitGroup
+		for range 50 {
+			wg.Add(1)
+			started.Add(1)
+			go func() {
+				defer wg.Done()
+				started.Done()
+				live, err := c.check(bgCtx(), checker, "shared")
+				assert.NoError(t, err)
+				assert.True(t, live)
+			}()
+		}
+		started.Wait()
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		assert.Equal(t, int32(1), reads.Load())
+	})
+}
+
+// TestClaudeCodeGateway_SignOutRacingKeyRotationAndReplay runs a key rotation, a sign-out and a
+// refresh-token replay of the same sign-in at once. All three revoke under the key's subject lock;
+// each finishes without error or deadlock, and the sign-in ends: every refresh token of its family
+// is revoked and the access token is refused.
+func TestClaudeCodeGateway_SignOutRacingKeyRotationAndReplay(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-race", "sk-bf-race")
+	accessToken, firstRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	refresh := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {firstRefresh}}.Encode())
+	h.handleToken(refresh)
+	require.Equal(t, fasthttp.StatusOK, refresh.Response.StatusCode(), string(refresh.Response.Body()))
+	accessToken = jsonBody(t, refresh)["access_token"].(string)
+	rt, err := store.GetOAuth2RefreshTokenByHash(bgCtx(), hashSHA256Hex(jsonBody(t, refresh)["refresh_token"].(string)))
+	require.NoError(t, err)
+	rotator := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: store})
+
+	var wg sync.WaitGroup
+	var rotateErr error
+	signOut := formPostCtx(url.Values{"token": {accessToken}}.Encode())
+	replay := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {firstRefresh}}.Encode())
+	wg.Add(3)
+	go func() { defer wg.Done(); _, rotateErr = rotator.RotateVirtualKey(bgCtx(), vk.ID) }()
+	go func() { defer wg.Done(); h.handleRevoke(signOut) }()
+	go func() { defer wg.Done(); h.handleToken(replay) }()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotation, sign-out and replay did not all finish")
+	}
+
+	require.NoError(t, rotateErr)
+	assert.Equal(t, fasthttp.StatusOK, signOut.Response.StatusCode(), string(signOut.Response.Body()))
+	assert.Equal(t, "invalid_grant", oauthErrorCode(t, replay))
+	live, err := store.(*configstore.RDBConfigStore).OAuth2RefreshTokenFamilyActive(bgCtx(), rt.FamilyID)
+	require.NoError(t, err)
+	assert.False(t, live, "every refresh token of the sign-in is revoked")
+	otherNode := NewClientGatewayHandler(cfg, nil, nil, nil).endpoint("claude-code")
+	assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(otherNode, accessToken))
 }

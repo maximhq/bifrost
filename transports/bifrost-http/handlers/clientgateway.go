@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/valyala/fasthttp"
+	"golang.org/x/sync/singleflight"
 )
 
 // Client gateway protocol constants, shared by every client profile.
@@ -148,6 +150,7 @@ type ClientGatewayHandler struct {
 	verifyLimiter     *ipRateLimiter
 	polls             *devicePollTracker
 	tokens            *gatewayTokenCache
+	families          *grantFamilyCache
 	telemetry         *telemetryForwarder
 
 	endpoints []*clientGatewayEndpoint
@@ -176,6 +179,7 @@ func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, i
 		verifyLimiter:     newIPRateLimiter(clientGatewayDeviceVerifyLimit, clientGatewayRateLimitWindow),
 		polls:             newDevicePollTracker(),
 		tokens:            newGatewayTokenCache(clientGatewayTokenCacheMaxEntries),
+		families:          newGrantFamilyCache(clientGatewayFamilyCacheMaxEntries, clientGatewayFamilyConfirmTTL),
 		telemetry:         newTelemetryForwarder(telemetryHTTPClient(store.HTTPClientFactory)),
 	}
 	for _, p := range profiles {
@@ -518,10 +522,13 @@ func (ep *clientGatewayEndpoint) handleDeviceCodeGrant(ctx *fasthttp.RequestCtx,
 
 // --- POST {prefix}/oauth/revoke (RFC 7009) ---
 
-// handleRevoke runs on sign-out. A refresh token revokes its whole grant
-// family, which also stops the next refresh; access tokens are stateless JWTs
-// and simply expire. Per RFC 7009 §2.2 an unknown token is not an error, and a
-// token of another client is left alone.
+// handleRevoke runs on sign-out. Either token of a sign-in ends it: a refresh
+// token of this gateway's client, or an access token this gateway issued
+// (signature, issuer and audience verified). The whole grant family is revoked,
+// which stops the next refresh and, through authenticate's family check, the
+// access tokens already issued. This node forgets the family at once; other
+// nodes notice within clientGatewayFamilyConfirmTTL. Per RFC 7009 §2.2 an
+// unknown token is not an error, and a token of another client is left alone.
 func (ep *clientGatewayEndpoint) handleRevoke(ctx *fasthttp.RequestCtx) {
 	if !ep.enabled() {
 		sendOAuthError(ctx, fasthttp.StatusNotFound, "not_found", ep.notEnabledMessage())
@@ -536,22 +543,49 @@ func (ep *clientGatewayEndpoint) handleRevoke(ctx *fasthttp.RequestCtx) {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_request", "token is required")
 		return
 	}
+	var familyID string
 	rt, err := ep.store.ConfigStore.GetOAuth2RefreshTokenByHash(ctx, hashSHA256Hex(token))
 	switch {
 	case errors.Is(err, configstore.ErrNotFound):
-		// An access token or an already-revoked refresh token: nothing to do.
+		// An access token, an already-revoked refresh token, or neither.
+		if familyID, err = ep.accessTokenFamily(ctx, token); err != nil {
+			sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "temporarily_unavailable", "failed to verify token")
+			return
+		}
 	case err != nil:
 		sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "temporarily_unavailable", "failed to look up token")
 		return
 	case rt.ClientID == ep.profile.ClientID():
-		revokedRows, err := ep.store.ConfigStore.RevokeOAuth2RefreshTokensByFamilyID(ctx, rt.FamilyID)
+		familyID = rt.FamilyID
+	}
+	if familyID != "" {
+		revokedRows, err := ep.store.ConfigStore.RevokeOAuth2RefreshTokensByFamilyID(ctx, familyID)
 		if err != nil {
 			sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "temporarily_unavailable", "failed to revoke token")
 			return
 		}
-		logTokenEvent(ctx, "family.revoked", "reason=client_revoked family_id=%s refresh_token_id=%s revoked_rows=%d", rt.FamilyID, rt.ID, revokedRows)
+		ep.families.drop(familyID)
+		logTokenEvent(ctx, "family.revoked", "reason=client_revoked family_id=%s revoked_rows=%d", familyID, revokedRows)
 	}
 	ctx.SetStatusCode(fasthttp.StatusOK)
+}
+
+// accessTokenFamily returns the grant family named by token when it is an
+// access token this gateway issued and still accepts; "" for any other token.
+// The error is set only when the token could not be checked at all.
+func (ep *clientGatewayEndpoint) accessTokenFamily(ctx *fasthttp.RequestCtx, token string) (string, error) {
+	signingKey, err := ep.store.GetOAuth2SigningKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	claims, err := verifyBifrostJWT(ctx, token, ep.store, signingKey, ep.resourceURL(ctx))
+	if errors.Is(err, errOAuth2TokenRejected) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return claims.FamilyID, nil
 }
 
 // --- POST /oauth2/device/verify ---
@@ -712,6 +746,21 @@ func (ep *clientGatewayEndpoint) authenticate(ctx *fasthttp.RequestCtx) (int, st
 	if claims.Subject == "" {
 		return fasthttp.StatusUnauthorized, "the gateway session is invalid; " + hint
 	}
+	// A grant's access token ends with its sign-in: the family it names must still hold an
+	// unrevoked refresh token. Tokens with no family (extension grants, tokens issued before the
+	// claim existed) and stores that cannot answer keep working until they expire.
+	if claims.FamilyID != "" {
+		if checker, ok := ep.store.ConfigStore.(grantFamilyLivenessChecker); ok {
+			live, err := ep.families.check(ctx, checker, claims.FamilyID)
+			if err != nil {
+				logger.Error("%s gateway: failed to check the sign-in behind a token: %v", ep.profile.Name(), err)
+				return fasthttp.StatusServiceUnavailable, "failed to verify the gateway session"
+			}
+			if !live {
+				return fasthttp.StatusUnauthorized, "this gateway session has been signed out; " + hint
+			}
+		}
+	}
 
 	switch schemas.MCPAuthMode(claims.BfMode) {
 	case schemas.MCPAuthModeVK:
@@ -846,8 +895,8 @@ const clientGatewayTokenCacheMaxEntries = 4096
 // expires. An entry only answers for the resource it was verified against, so
 // an issuer_url change (which moves the resource) sends every token back
 // through full verification, which then refuses it; a token from a removed
-// additional issuer is caught by authenticate's issuer re-check. Access tokens have no
-// revocation of their own (refresh tokens do); the identity a token names is
+// additional issuer is caught by authenticate's issuer re-check. A sign-out is
+// caught by authenticate's grant family check, and the identity a token names is
 // re-checked by the caller on every request, cached or not.
 type gatewayTokenCache struct {
 	mu        sync.RWMutex
@@ -1015,4 +1064,114 @@ func (t *devicePollTracker) forget(deviceCodeHash string) {
 	t.mu.Lock()
 	delete(t.last, deviceCodeHash)
 	t.mu.Unlock()
+}
+
+// clientGatewayFamilyCacheMaxEntries caps the grant families a process
+// remembers as live; an entry is a family ID and a time. Past the cap the oldest
+// confirmation is dropped and that family is simply read again on its next use.
+const clientGatewayFamilyCacheMaxEntries = 10000
+
+// clientGatewayFamilyConfirmTTL is how long a confirmed-live family is trusted
+// without reading the store, so a sign-out on another node takes effect here
+// within this window.
+const clientGatewayFamilyConfirmTTL = 30 * time.Second
+
+// grantFamilyLivenessChecker is the store capability that says whether a grant
+// family still holds an unrevoked refresh token. RDBConfigStore implements it;
+// with a store that does not, access tokens stay valid until they expire.
+type grantFamilyLivenessChecker interface {
+	OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error)
+}
+
+// grantFamilyCache remembers when each grant family was last confirmed live.
+// A hit is a read-locked map lookup with no allocation; a miss reads the store
+// once per family however many requests are waiting on it.
+type grantFamilyCache struct {
+	mu        sync.RWMutex
+	max       int
+	ttl       time.Duration
+	confirmed map[string]*list.Element // family ID -> element of order holding a *grantFamilyEntry
+	order     *list.List               // oldest confirmation at the front
+	reads     singleflight.Group
+	now       func() time.Time
+}
+
+// grantFamilyEntry is one confirmed-live family.
+type grantFamilyEntry struct {
+	familyID    string
+	confirmedAt time.Time
+}
+
+// newGrantFamilyCache returns an empty cache of at most max families, each
+// trusted for ttl after it is confirmed.
+func newGrantFamilyCache(max int, ttl time.Duration) *grantFamilyCache {
+	return &grantFamilyCache{max: max, ttl: ttl, confirmed: make(map[string]*list.Element), order: list.New(), now: time.Now}
+}
+
+// check reports whether a token of familyID may be used. A family confirmed
+// less than ttl ago is live without a store read; otherwise the store answers
+// and the result is cached. A nil cache reads the store every time.
+func (c *grantFamilyCache) check(ctx context.Context, checker grantFamilyLivenessChecker, familyID string) (bool, error) {
+	if c == nil {
+		return checker.OAuth2RefreshTokenFamilyActive(ctx, familyID)
+	}
+	if c.fresh(familyID, c.now()) {
+		return true, nil
+	}
+	live, err, _ := c.reads.Do(familyID, func() (any, error) {
+		// The read outlives the request that started it, since other requests share its answer.
+		live, err := checker.OAuth2RefreshTokenFamilyActive(context.WithoutCancel(ctx), familyID)
+		if err != nil {
+			return false, err
+		}
+		if live {
+			c.confirm(familyID, c.now())
+		} else {
+			c.drop(familyID)
+		}
+		return live, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return live.(bool), nil
+}
+
+// fresh reports whether familyID was confirmed live less than ttl before now.
+func (c *grantFamilyCache) fresh(familyID string, now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	el, ok := c.confirmed[familyID]
+	return ok && now.Sub(el.Value.(*grantFamilyEntry).confirmedAt) < c.ttl
+}
+
+// confirm records familyID as live at at, as the newest confirmation, dropping
+// the oldest one when the cache is full.
+func (c *grantFamilyCache) confirm(familyID string, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.confirmed[familyID]; ok {
+		el.Value.(*grantFamilyEntry).confirmedAt = at
+		c.order.MoveToBack(el)
+		return
+	}
+	if c.order.Len() >= c.max {
+		oldest := c.order.Front()
+		c.order.Remove(oldest)
+		delete(c.confirmed, oldest.Value.(*grantFamilyEntry).familyID)
+	}
+	c.confirmed[familyID] = c.order.PushBack(&grantFamilyEntry{familyID: familyID, confirmedAt: at})
+}
+
+// drop forgets familyID, so its next use reads the store. Nil-safe.
+func (c *grantFamilyCache) drop(familyID string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.confirmed[familyID]; ok {
+		c.order.Remove(el)
+		delete(c.confirmed, familyID)
+	}
 }

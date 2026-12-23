@@ -11552,15 +11552,47 @@ func (s *RDBConfigStore) GetOAuth2RefreshTokenByHashAny(ctx context.Context, has
 }
 
 // RevokeOAuth2RefreshTokensByFamilyID revokes all active refresh tokens sharing
-// the same family ID. Called when a revoked token is re-presented, indicating
-// the token family has been compromised (RFC 9700 §2.2.2). Returns the number of rows revoked.
+// the same family ID: on sign-out, and when a revoked token is re-presented,
+// indicating the token family has been compromised (RFC 9700 §2.2.2). It reads
+// the family's identity (bf_mode + bf_sub) from its own rows and holds that
+// identity's subject lock, the one refresh rotation, code exchange and key
+// rotation take, so a refresh racing the revocation cannot commit a token the
+// revocation misses. Returns the number of rows revoked.
 func (s *RDBConfigStore) RevokeOAuth2RefreshTokensByFamilyID(ctx context.Context, familyID string) (int64, error) {
-	now := time.Now()
-	result := s.DB().WithContext(ctx).
-		Model(&tables.TableOAuth2RefreshToken{}).
+	var revoked int64
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var subject tables.TableOAuth2RefreshToken
+		err := tx.Select("bf_mode", "bf_sub").Where("family_id = ?", familyID).Limit(1).Find(&subject).Error
+		if err != nil {
+			return fmt.Errorf("read oauth2 token family: %w", err)
+		}
+		if subject.BfMode == "" && subject.BfSub == "" {
+			return nil
+		}
+		if err := lockOAuth2Subject(tx, subject.BfMode, subject.BfSub); err != nil {
+			return fmt.Errorf("lock oauth2 subject: %w", err)
+		}
+		result := tx.Model(&tables.TableOAuth2RefreshToken{}).
+			Where("family_id = ? AND revoked_at IS NULL", familyID).
+			Update("revoked_at", time.Now())
+		revoked = result.RowsAffected
+		return result.Error
+	})
+	return revoked, err
+}
+
+// OAuth2RefreshTokenFamilyActive reports whether the grant family still has a
+// refresh token that is not revoked. A family with no rows at all has ended.
+// It is one indexed read on family_id.
+func (s *RDBConfigStore) OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error) {
+	var ids []string
+	err := s.DB().WithContext(ctx).Model(&tables.TableOAuth2RefreshToken{}).
 		Where("family_id = ? AND revoked_at IS NULL", familyID).
-		Update("revoked_at", &now)
-	return result.RowsAffected, result.Error
+		Limit(1).Pluck("id", &ids).Error
+	if err != nil {
+		return false, fmt.Errorf("check oauth2 token family: %w", err)
+	}
+	return len(ids) > 0, nil
 }
 
 // RevokeOAuth2RefreshTokensByMode revokes all active refresh tokens for a given

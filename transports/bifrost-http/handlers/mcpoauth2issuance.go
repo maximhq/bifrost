@@ -755,7 +755,7 @@ func (h *OAuth2IssuanceHandler) issueTokenPair(
 	cfg := oauth2ServerCfg(h.store)
 	accessToken, err = h.signAccessToken(ctx, AccessTokenSpec{
 		Mode: bfMode, Subject: bfSub, Scope: scope, Audience: []string{resource}, TTL: cfg.AccessTokenTTL,
-		issuer: oauth2IssuerForResource(ctx, h.store, resource),
+		issuer: oauth2IssuerForResource(ctx, h.store, resource), familyID: familyID,
 	})
 	if err != nil {
 		sendOAuthError(ctx, fasthttp.StatusInternalServerError, "server_error", err.Error())
