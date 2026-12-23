@@ -628,6 +628,97 @@ func BenchmarkAsyncCompletionUsage(b *testing.B) {
 	}
 }
 
+// newKeyStateExecutor returns an executor whose key lookup answers for one active
+// key, sk-bf-owner (vk-owner), and the store it reads, so a test can change the
+// key's state between a submit and a read.
+func newKeyStateExecutor(t *testing.T) (*AsyncJobExecutor, *testGovernanceStore) {
+	t.Helper()
+	executor := newTestAsyncExecutor(t)
+	govStore := &testGovernanceStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{
+		"sk-bf-owner": {ID: "vk-owner", Value: *schemas.NewSecretVar("sk-bf-owner"), IsActive: new(true)},
+	}}
+	executor.governanceStore = govStore
+	return executor, govStore
+}
+
+// submitAsOwner submits a job with the owner key on the context and waits for
+// its operation to run.
+func submitAsOwner(t *testing.T, executor *AsyncJobExecutor) *AsyncJob {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-owner")
+	var done atomic.Bool
+	job, err := executor.SubmitJob(ctx, 3600, func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+		done.Store(true)
+		return map[string]string{"status": "ok"}, nil
+	}, schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	waitForJobCompletion(t, &done)
+	return job
+}
+
+// A stored job result is read with the key that submitted it. Job reads run no
+// governance hook, so the executor's key lookup is the one place that can tell
+// the key is no longer usable: an inactive or expired key is refused the result,
+// and cannot submit a new job either.
+func TestAsyncJobExecutor_InactiveOrExpiredVirtualKeyIsRefused(t *testing.T) {
+	expired := time.Now().Add(-time.Minute)
+	for name, change := range map[string]func(vk *configstoreTables.TableVirtualKey){
+		"inactive": func(vk *configstoreTables.TableVirtualKey) { vk.IsActive = new(false) },
+		"expired":  func(vk *configstoreTables.TableVirtualKey) { vk.ExpiresAt = &expired },
+	} {
+		t.Run(name+" key cannot read its stored result", func(t *testing.T) {
+			executor, govStore := newKeyStateExecutor(t)
+			job := submitAsOwner(t, executor)
+			change(govStore.virtualKeys["sk-bf-owner"])
+
+			got, err := executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
+			require.Error(t, err, "the %s key must not be served the stored result", name)
+			assert.Nil(t, got)
+		})
+		t.Run(name+" key cannot submit", func(t *testing.T) {
+			executor, govStore := newKeyStateExecutor(t)
+			change(govStore.virtualKeys["sk-bf-owner"])
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-owner")
+			var ran atomic.Bool
+			job, err := executor.SubmitJob(ctx, 3600, func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+				ran.Store(true)
+				return nil, nil
+			}, schemas.ChatCompletionRequest)
+			require.Error(t, err, "the %s key must not create a job", name)
+			assert.Nil(t, job)
+			time.Sleep(50 * time.Millisecond)
+			assert.False(t, ran.Load(), "a refused submit runs nothing")
+		})
+	}
+}
+
+// An active key keeps reading its own result, including a key whose expiry is
+// still ahead; a different key is still refused, as before.
+func TestAsyncJobExecutor_ActiveVirtualKeyKeepsReadingItsResult(t *testing.T) {
+	executor, govStore := newKeyStateExecutor(t)
+	job := submitAsOwner(t, executor)
+
+	got, err := executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, job.ID, got.ID)
+
+	future := time.Now().Add(time.Hour)
+	govStore.virtualKeys["sk-bf-owner"].ExpiresAt = &future
+	got, err = executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
+	require.NoError(t, err, "a key whose expiry is ahead still reads its result")
+	require.NotNil(t, got)
+
+	govStore.virtualKeys["sk-bf-other"] = &configstoreTables.TableVirtualKey{ID: "vk-other", Value: *schemas.NewSecretVar("sk-bf-other"), IsActive: new(true)}
+	_, err = executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-other"), schemas.ChatCompletionRequest)
+	require.Error(t, err, "another key is refused")
+	assert.Contains(t, err.Error(), "virtual key mismatch")
+}
+
 // A submit is admitted before anything is written. When the admission check
 // refuses, no job row exists and no webhook endpoint is resolved, so a refused
 // caller learns nothing about which endpoint names are configured.

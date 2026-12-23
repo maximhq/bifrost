@@ -126,11 +126,11 @@ func (e *AsyncJobExecutor) RetrieveJob(ctx context.Context, jobID string, vkValu
 		if vkValue == nil {
 			return nil, fmt.Errorf("virtual key is required")
 		}
-		vk, ok := e.governanceStore.GetVirtualKey(ctx, *vkValue)
+		vkID, ok := e.activeVirtualKeyID(ctx, *vkValue)
 		if !ok {
 			return nil, fmt.Errorf("virtual key not found")
 		}
-		if *job.VirtualKeyID != vk.ID {
+		if *job.VirtualKeyID != vkID {
 			return nil, fmt.Errorf("virtual key mismatch")
 		}
 	}
@@ -138,6 +138,19 @@ func (e *AsyncJobExecutor) RetrieveJob(ctx context.Context, jobID string, vkValu
 		return nil, fmt.Errorf("operation type mismatch")
 	}
 	return job, nil
+}
+
+// activeVirtualKeyID returns the ID of the loaded virtual key whose value is vkValue. It
+// reports false when no loaded key has that value, or the key is inactive or expired. Job
+// submits and job reads both use it: reads run no governance hook, so this lookup is where a
+// deactivated or expired key is refused a stored result. Time O(1) beyond the store lookup;
+// no allocation.
+func (e *AsyncJobExecutor) activeVirtualKeyID(ctx context.Context, vkValue string) (string, bool) {
+	vk, ok := e.governanceStore.GetVirtualKey(ctx, vkValue)
+	if !ok || vk == nil || !vk.IsActiveValue() || vk.IsExpiredAt(time.Now()) {
+		return "", false
+	}
+	return vk.ID, true
 }
 
 // SubmitJob creates a pending job, starts background execution, and returns the job record.
@@ -155,11 +168,11 @@ func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultT
 
 	var virtualKeyID *string
 	if virtualKeyValue != nil {
-		vk, ok := e.governanceStore.GetVirtualKey(bifrostCtx, *virtualKeyValue)
+		vkID, ok := e.activeVirtualKeyID(bifrostCtx, *virtualKeyValue)
 		if !ok {
 			return nil, fmt.Errorf("virtual key not found")
 		}
-		virtualKeyID = &vk.ID
+		virtualKeyID = &vkID
 	}
 
 	endpoint, err := e.getWebhookEndpointIfPresent(bifrostCtx)
