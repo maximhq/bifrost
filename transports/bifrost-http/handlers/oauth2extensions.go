@@ -66,7 +66,7 @@ type OAuth2TokenIssuer interface {
 
 // reservedTokenClaims are the claims SignAccessToken sets itself.
 var reservedTokenClaims = map[string]struct{}{
-	"iss": {}, "aud": {}, "sub": {}, "bf_mode": {}, "scope": {}, "iat": {}, "nbf": {}, "exp": {},
+	"iss": {}, "aud": {}, "sub": {}, "bf_mode": {}, "scope": {}, "iat": {}, "nbf": {}, "exp": {}, "bf_fid": {},
 }
 
 // SignAccessToken implements OAuth2TokenIssuer.

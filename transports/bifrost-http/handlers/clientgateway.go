@@ -571,14 +571,17 @@ func (ep *clientGatewayEndpoint) handleRevoke(ctx *fasthttp.RequestCtx) {
 }
 
 // accessTokenFamily returns the grant family named by token when it is an
-// access token this gateway issued and still accepts; "" for any other token.
-// The error is set only when the token could not be checked at all.
+// access token this gateway issued, expired or not; "" for any other token,
+// including one issued for another client's resource. Expiry is not checked
+// because a client signs out with whatever access token it last held, and an
+// expired one still names the sign-in to end. The error is set only when the
+// token could not be checked at all.
 func (ep *clientGatewayEndpoint) accessTokenFamily(ctx *fasthttp.RequestCtx, token string) (string, error) {
 	signingKey, err := ep.store.GetOAuth2SigningKey(ctx)
 	if err != nil {
 		return "", err
 	}
-	claims, err := verifyBifrostJWT(ctx, token, ep.store, signingKey, ep.resourceURL(ctx))
+	claims, err := verifyBifrostJWTIgnoringExpiry(ctx, token, ep.store, signingKey, ep.resourceURL(ctx))
 	if errors.Is(err, errOAuth2TokenRejected) {
 		return "", nil
 	}
@@ -1067,9 +1070,15 @@ func (t *devicePollTracker) forget(deviceCodeHash string) {
 }
 
 // clientGatewayFamilyCacheMaxEntries caps the grant families a process
-// remembers as live; an entry is a family ID and a time. Past the cap the oldest
-// confirmation is dropped and that family is simply read again on its next use.
+// remembers, live and ended together; an entry is a family ID, a time, a flag and
+// a generation. Past the cap the least recently written entry is dropped and that
+// family is simply read again on its next use.
 const clientGatewayFamilyCacheMaxEntries = 10000
+
+// clientGatewayFamilyReadTimeout bounds one shared liveness read of the store. A
+// read that takes longer answers every waiter with an error (503), and the next
+// request starts a new read.
+const clientGatewayFamilyReadTimeout = 5 * time.Second
 
 // clientGatewayFamilyConfirmTTL is how long a confirmed-live family is trusted
 // without reading the store, so a sign-out on another node takes effect here
@@ -1083,95 +1092,168 @@ type grantFamilyLivenessChecker interface {
 	OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error)
 }
 
-// grantFamilyCache remembers when each grant family was last confirmed live.
-// A hit is a read-locked map lookup with no allocation; a miss reads the store
-// once per family however many requests are waiting on it.
+// grantFamilyCache remembers, per grant family, when it was last confirmed live
+// or that it has ended. A hit (fresh or ended) is a read-locked map lookup with no
+// allocation and no store read; a miss reads the store once per family however
+// many requests are waiting on it. An ended family never becomes live again: a
+// family ID is never reused and its revocation is permanent.
+//
+// Retained memory: at most max entries (10000 in the gateway), each a map slot, a
+// list element and a grantFamilyEntry holding the family ID (a 32-character
+// value), about 200 bytes, so about 2 MB at the cap. The least recently written
+// entry is evicted first; nothing expires on a timer.
 type grantFamilyCache struct {
-	mu        sync.RWMutex
-	max       int
-	ttl       time.Duration
-	confirmed map[string]*list.Element // family ID -> element of order holding a *grantFamilyEntry
-	order     *list.List               // oldest confirmation at the front
-	reads     singleflight.Group
-	now       func() time.Time
+	mu      sync.RWMutex
+	max     int
+	ttl     time.Duration
+	timeout time.Duration
+	entries map[string]*list.Element // family ID -> element of order holding a *grantFamilyEntry
+	order   *list.List               // least recently written entry at the front
+	reads   singleflight.Group
+	now     func() time.Time
 }
 
-// grantFamilyEntry is one confirmed-live family.
+// grantFamilyEntry is what the cache knows about one family. gen counts the
+// times the family was ended here; a read publishes its answer only if gen has
+// not moved since the read began, so an end always wins over a read in flight.
 type grantFamilyEntry struct {
 	familyID    string
 	confirmedAt time.Time
+	ended       bool
+	gen         uint64
 }
 
-// newGrantFamilyCache returns an empty cache of at most max families, each
-// trusted for ttl after it is confirmed.
+// newGrantFamilyCache returns an empty cache of at most max families, each live
+// family trusted for ttl after it is confirmed.
 func newGrantFamilyCache(max int, ttl time.Duration) *grantFamilyCache {
-	return &grantFamilyCache{max: max, ttl: ttl, confirmed: make(map[string]*list.Element), order: list.New(), now: time.Now}
+	return &grantFamilyCache{
+		max: max, ttl: ttl, timeout: clientGatewayFamilyReadTimeout,
+		entries: make(map[string]*list.Element), order: list.New(), now: time.Now,
+	}
 }
 
 // check reports whether a token of familyID may be used. A family confirmed
-// less than ttl ago is live without a store read; otherwise the store answers
-// and the result is cached. A nil cache reads the store every time.
+// less than ttl ago is live and an ended family is not, both without a store
+// read; otherwise one shared store read answers, bounded by the cache timeout,
+// and its answer is cached. A caller whose ctx ends stops waiting and gets
+// ctx's error. A nil cache reads the store every time.
 func (c *grantFamilyCache) check(ctx context.Context, checker grantFamilyLivenessChecker, familyID string) (bool, error) {
 	if c == nil {
 		return checker.OAuth2RefreshTokenFamilyActive(ctx, familyID)
 	}
-	if c.fresh(familyID, c.now()) {
-		return true, nil
+	if live, known := c.known(familyID, c.now()); known {
+		return live, nil
 	}
-	live, err, _ := c.reads.Do(familyID, func() (any, error) {
-		// The read outlives the request that started it, since other requests share its answer.
-		live, err := checker.OAuth2RefreshTokenFamilyActive(context.WithoutCancel(ctx), familyID)
+	ch := c.reads.DoChan(familyID, func() (any, error) {
+		// Another request may have finished a read or an end since this caller looked.
+		if live, known := c.known(familyID, c.now()); known {
+			return live, nil
+		}
+		gen := c.generation(familyID)
+		// The read outlives the request that started it, since other requests share its answer,
+		// but not the timeout.
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout)
+		defer cancel()
+		live, err := checker.OAuth2RefreshTokenFamilyActive(readCtx, familyID)
 		if err != nil {
 			return false, err
 		}
-		if live {
-			c.confirm(familyID, c.now())
-		} else {
-			c.drop(familyID)
-		}
-		return live, nil
+		return c.publish(familyID, live, gen, c.now()), nil
 	})
-	if err != nil {
-		return false, err
+	timer := time.NewTimer(c.timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return false, res.Err
+		}
+		return res.Val.(bool), nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		// A read that ignores its deadline must not hold the family's slot: the next request
+		// starts a new one.
+		c.reads.Forget(familyID)
+		return false, fmt.Errorf("grant family liveness read timed out after %s", c.timeout)
 	}
-	return live.(bool), nil
 }
 
-// fresh reports whether familyID was confirmed live less than ttl before now.
-func (c *grantFamilyCache) fresh(familyID string, now time.Time) bool {
+// known reports what the cache already says about familyID at now: live when it
+// was confirmed less than ttl ago, not live when it has ended. known is false
+// when the store must be read.
+func (c *grantFamilyCache) known(familyID string, now time.Time) (live, known bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	el, ok := c.confirmed[familyID]
-	return ok && now.Sub(el.Value.(*grantFamilyEntry).confirmedAt) < c.ttl
+	el, ok := c.entries[familyID]
+	if !ok {
+		return false, false
+	}
+	e := el.Value.(*grantFamilyEntry)
+	if e.ended {
+		return false, true
+	}
+	return true, now.Sub(e.confirmedAt) < c.ttl
 }
 
-// confirm records familyID as live at at, as the newest confirmation, dropping
-// the oldest one when the cache is full.
-func (c *grantFamilyCache) confirm(familyID string, at time.Time) {
+// generation returns familyID's end count, read before a store read begins.
+func (c *grantFamilyCache) generation(familyID string) uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if el, ok := c.entries[familyID]; ok {
+		return el.Value.(*grantFamilyEntry).gen
+	}
+	return 0
+}
+
+// publish records a store read's answer for familyID and returns the answer to
+// hand out. A family ended here since the read began (its generation moved, or
+// it is marked ended) stays ended and the answer is false, whatever the read saw.
+func (c *grantFamilyCache) publish(familyID string, live bool, gen uint64, at time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if el, ok := c.confirmed[familyID]; ok {
-		el.Value.(*grantFamilyEntry).confirmedAt = at
+	if el, ok := c.entries[familyID]; ok {
+		e := el.Value.(*grantFamilyEntry)
+		if e.ended || e.gen != gen {
+			return false
+		}
+		e.confirmedAt, e.ended = at, !live
 		c.order.MoveToBack(el)
-		return
+		return live
 	}
+	if gen != 0 {
+		// The family was ended here and its entry evicted since: an end still wins.
+		return false
+	}
+	c.insertLocked(&grantFamilyEntry{familyID: familyID, confirmedAt: at, ended: !live})
+	return live
+}
+
+// insertLocked adds e as the newest entry, evicting the oldest when the cache is
+// full. c.mu must be held for writing.
+func (c *grantFamilyCache) insertLocked(e *grantFamilyEntry) {
 	if c.order.Len() >= c.max {
 		oldest := c.order.Front()
 		c.order.Remove(oldest)
-		delete(c.confirmed, oldest.Value.(*grantFamilyEntry).familyID)
+		delete(c.entries, oldest.Value.(*grantFamilyEntry).familyID)
 	}
-	c.confirmed[familyID] = c.order.PushBack(&grantFamilyEntry{familyID: familyID, confirmedAt: at})
+	c.entries[e.familyID] = c.order.PushBack(e)
 }
 
-// drop forgets familyID, so its next use reads the store. Nil-safe.
+// drop records that familyID has ended, so its tokens are refused here at once
+// and with no store read, and bumps its generation so a read already in flight
+// cannot make it live again. Nil-safe.
 func (c *grantFamilyCache) drop(familyID string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if el, ok := c.confirmed[familyID]; ok {
-		c.order.Remove(el)
-		delete(c.confirmed, familyID)
+	if el, ok := c.entries[familyID]; ok {
+		e := el.Value.(*grantFamilyEntry)
+		e.ended = true
+		e.gen++
+		c.order.MoveToBack(el)
+		return
 	}
+	c.insertLocked(&grantFamilyEntry{familyID: familyID, ended: true, gen: 1})
 }

@@ -381,6 +381,16 @@ On an OSS deployment with no admin account yet, or with dashboard authentication
 | `GET /managed/settings` | Managed settings |
 | `POST /v1/metrics`, `/v1/logs`, `/v1/traces` | Telemetry (discarded, or forwarded when `telemetry` is on) |
 
+### Signing out
+
+`POST /oauth/revoke` takes either token of a sign-in: the refresh token, or an access token the gateway issued, including one that has expired (its signature, issuer and audience are still checked). Either one ends the whole sign-in. Its refresh token stops working at once, and so do the access tokens it already issued:
+
+- On the node that receives the sign-out, those access tokens are refused on the next request.
+- Other nodes confirm a sign-in against the config store at most every 30 seconds, so they refuse its access tokens within 30 seconds.
+- When a node needs that confirmation and the config store cannot answer, the request gets `503`, never a pass. A sign-in confirmed less than 30 seconds earlier keeps working without the store.
+
+Rotating the virtual key a sign-in used, revoking its sign-ins in bulk, and detecting a reused refresh token end the sign-in the same way: its refresh token at once, and its access tokens within 30 seconds on every node.
+
 <Note>
 Gateway sign-in always runs the browser flow, so it does not suit unattended CI jobs. Use a virtual key with `ANTHROPIC_AUTH_TOKEN` there.
 </Note>

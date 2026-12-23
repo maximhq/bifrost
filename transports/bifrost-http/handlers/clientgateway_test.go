@@ -1025,6 +1025,61 @@ func TestClaudeCodeGateway_SignOutEndsTheAccessTokenOnTheSameNode(t *testing.T) 
 	assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(h, accessToken))
 }
 
+// TestClaudeCodeGateway_SignOutWithAnExpiredAccessToken: a client signs out with the access token
+// it last held, which may have expired. The token still names its sign-in, so the sign-out ends the
+// grant and its refresh token is refused afterwards. An expired token issued for another client's
+// resource is left alone, and so is that client's sign-in.
+func TestClaudeCodeGateway_SignOutWithAnExpiredAccessToken(t *testing.T) {
+	h, consent, store, _ := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-expired", "sk-bf-expired")
+	_, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	_, otherRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	family := func(refresh string) string {
+		rt, err := store.GetOAuth2RefreshTokenByHash(bgCtx(), hashSHA256Hex(refresh))
+		require.NoError(t, err)
+		return rt.FamilyID
+	}
+	signingKey, err := store.GetOAuth2SigningKey(bgCtx())
+	require.NoError(t, err)
+	priv, err := parseRSAPrivateKeyPEM(signingKey.PrivateKeyPEM)
+	require.NoError(t, err)
+	expired := func(audience, familyID string) string {
+		return mintTestToken(t, priv, signingKey.KID, func(c jwt.MapClaims) {
+			c["aud"] = jwt.ClaimStrings{audience}
+			c["sub"] = vk.ID
+			c["bf_fid"] = familyID
+			c["iat"] = time.Now().Add(-2 * time.Hour).Unix()
+			c["nbf"] = time.Now().Add(-2 * time.Hour).Unix()
+			c["exp"] = time.Now().Add(-time.Hour).Unix()
+		})
+	}
+	ownExpired := expired(testClaudeCodeResource, family(refreshToken))
+	require.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(h, ownExpired), "control: the expired token authorizes nothing")
+
+	revokeAtGateway(t, h, expired("https://other.example.com/mcp", family(otherRefresh)))
+	refresh := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {otherRefresh}}.Encode())
+	h.handleToken(refresh)
+	assert.Equal(t, fasthttp.StatusOK, refresh.Response.StatusCode(), "another client's token signs nothing out: %s", refresh.Response.Body())
+
+	revokeAtGateway(t, h, ownExpired)
+	afterRevoke := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}}.Encode())
+	h.handleToken(afterRevoke)
+	assert.Equal(t, "invalid_grant", oauthErrorCode(t, afterRevoke), "the expired access token ended its sign-in")
+}
+
+// TestSignAccessTokenRefusesTheFamilyClaim: bf_fid names the sign-in a token belongs to and only the
+// server sets it, so an extension grant cannot pass it as an extra claim.
+func TestSignAccessTokenRefusesTheFamilyClaim(t *testing.T) {
+	h, _, store, _ := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, store, "vk-reserved", "sk-bf-reserved")
+	_, err := h.issuance.SignAccessToken(initCtx(&fasthttp.Request{}), AccessTokenSpec{
+		Mode: string(schemas.MCPAuthModeVK), Subject: vk.ID, Scope: "mcp", Audience: []string{testClaudeCodeResource},
+		ExtraClaims: map[string]any{"bf_fid": "family-of-another-sign-in"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bf_fid is reserved")
+}
+
 // TestClaudeCodeGateway_AccessTokenNamesItsSignIn pins the grant family claim: an access token from
 // a sign-in carries bf_fid equal to its refresh token's family, and the claim is not handed to
 // token validators as an extra claim.
@@ -1120,8 +1175,8 @@ func TestClaudeCodeGateway_StoreWithoutTheFamilyCheck(t *testing.T) {
 }
 
 // TestGrantFamilyCache pins the cache's bound and its read coalescing: past max families the oldest
-// confirmation goes and that family is read again on its next use, and concurrent checks of one
-// family that is not cached share a single store read.
+// entry goes and that family is read again on its next use, an ended family is remembered and read
+// no more, and concurrent checks of one family that is not cached share a single store read.
 func TestGrantFamilyCache(t *testing.T) {
 	t.Run("bounded, oldest confirmation evicted", func(t *testing.T) {
 		var reads atomic.Int32
@@ -1132,9 +1187,9 @@ func TestGrantFamilyCache(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, live)
 		}
-		assert.Len(t, c.confirmed, 3)
+		assert.Len(t, c.entries, 3)
 		assert.Equal(t, 3, c.order.Len())
-		assert.NotContains(t, c.confirmed, "a")
+		assert.NotContains(t, c.entries, "a")
 		reads.Store(0)
 		_, _ = c.check(bgCtx(), checker, "d")
 		assert.Zero(t, reads.Load(), "a cached family is not read again")
@@ -1142,13 +1197,106 @@ func TestGrantFamilyCache(t *testing.T) {
 		assert.Equal(t, int32(1), reads.Load(), "the evicted family is read again")
 	})
 
-	t.Run("an ended family is not cached", func(t *testing.T) {
-		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) { return false, nil }}
+	t.Run("an ended family is remembered and read no more", func(t *testing.T) {
+		var reads atomic.Int32
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) { reads.Add(1); return false, nil }}
 		c := newGrantFamilyCache(3, time.Minute)
-		live, err := c.check(bgCtx(), checker, "gone")
+		for range 5 {
+			live, err := c.check(bgCtx(), checker, "gone")
+			require.NoError(t, err)
+			assert.False(t, live)
+		}
+		assert.Equal(t, int32(1), reads.Load(), "only the first check reads the store")
+		assert.Len(t, c.entries, 1)
+
+		c.drop("signed-out")
+		live, err := c.check(bgCtx(), checker, "signed-out")
 		require.NoError(t, err)
 		assert.False(t, live)
-		assert.Empty(t, c.confirmed)
+		assert.Equal(t, int32(1), reads.Load(), "a family signed out here costs no store read")
+	})
+
+	t.Run("a confirmation in flight during a sign-out does not revive the family", func(t *testing.T) {
+		var reads atomic.Int32
+		entered, release := make(chan struct{}), make(chan struct{})
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) {
+			if reads.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return true, nil
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		c.drop("other") // a family that already has an entry must not matter
+		result := make(chan bool, 1)
+		go func() {
+			live, err := c.check(bgCtx(), checker, "racing")
+			assert.NoError(t, err)
+			result <- live
+		}()
+		<-entered
+		c.drop("racing")
+		close(release)
+		assert.False(t, <-result, "the read began before the sign-out, so its answer is not handed out")
+		live, err := c.check(bgCtx(), checker, "racing")
+		require.NoError(t, err)
+		assert.False(t, live, "the family stays ended")
+		assert.Equal(t, int32(1), reads.Load(), "and is read no more")
+	})
+
+	t.Run("a stalled store read times out and the next check recovers", func(t *testing.T) {
+		var stalled atomic.Bool
+		stalled.Store(true)
+		checker := &familyCheckStore{active: func(ctx context.Context, _ string) (bool, error) {
+			if stalled.Load() {
+				<-ctx.Done()
+				return false, ctx.Err()
+			}
+			return true, nil
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		c.timeout = 100 * time.Millisecond
+		start := time.Now()
+		_, err := c.check(bgCtx(), checker, "slow")
+		require.Error(t, err)
+		assert.Less(t, time.Since(start), time.Second, "the read is bounded by the timeout")
+
+		stalled.Store(false)
+		live, err := c.check(bgCtx(), checker, "slow")
+		require.NoError(t, err)
+		assert.True(t, live)
+	})
+
+	t.Run("a read that ignores its deadline does not block waiters or the next check", func(t *testing.T) {
+		var calls atomic.Int32
+		hang := make(chan struct{})
+		defer close(hang)
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) {
+			if calls.Add(1) == 1 {
+				<-hang
+			}
+			return true, nil
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		c.timeout = 100 * time.Millisecond
+		_, err := c.check(bgCtx(), checker, "stuck")
+		require.Error(t, err)
+		live, err := c.check(bgCtx(), checker, "stuck")
+		require.NoError(t, err, "a new read starts instead of waiting on the stuck one")
+		assert.True(t, live)
+	})
+
+	t.Run("a waiter leaves when its own request is cancelled", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) { <-release; return true, nil }}
+		c := newGrantFamilyCache(10, time.Minute)
+		ctx, cancel := context.WithCancel(bgCtx())
+		go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+		start := time.Now()
+		_, err := c.check(ctx, checker, "waiting")
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, time.Since(start), c.timeout)
 	})
 
 	t.Run("concurrent checks share one read", func(t *testing.T) {
@@ -1221,4 +1369,29 @@ func TestClaudeCodeGateway_SignOutRacingKeyRotationAndReplay(t *testing.T) {
 	assert.False(t, live, "every refresh token of the sign-in is revoked")
 	otherNode := NewClientGatewayHandler(cfg, nil, nil, nil).endpoint("claude-code")
 	assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(otherNode, accessToken))
+}
+
+// BenchmarkGrantFamilyCacheCheck measures the per-request family check: a family confirmed live
+// moments ago, and a family that has ended (signed out here, or found ended once). The checker
+// answers at once, so a store read shows only as its call cost.
+func BenchmarkGrantFamilyCacheCheck(b *testing.B) {
+	var reads atomic.Int64
+	checker := &familyCheckStore{active: func(_ context.Context, familyID string) (bool, error) {
+		reads.Add(1)
+		return familyID == "live", nil
+	}}
+	c := newGrantFamilyCache(clientGatewayFamilyCacheMaxEntries, clientGatewayFamilyConfirmTTL)
+	_, _ = c.check(bgCtx(), checker, "live")
+	c.drop("ended")
+	_, _ = c.check(bgCtx(), checker, "ended")
+	for _, family := range []string{"live", "ended"} {
+		b.Run(family, func(b *testing.B) {
+			reads.Store(0)
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = c.check(bgCtx(), checker, family)
+			}
+			b.ReportMetric(float64(reads.Load())/float64(b.N), "reads/op")
+		})
+	}
 }

@@ -128,6 +128,20 @@ func (e oauth2TokenRejection) Unwrap() []error { return []error{e.err, errOAuth2
 // signing key (typically from a process-lifetime cache) so verification need
 // not read it per request.
 func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string) (*jwtMCPClaims, error) {
+	return verifyBifrostJWTFor(ctx, rawToken, store, signingKey, resource, false)
+}
+
+// verifyBifrostJWTIgnoringExpiry is verifyBifrostJWT with the time claims (exp,
+// iat, nbf) not checked: signature, algorithm, key id, issuer and audience still
+// are. Only sign-out uses it, so an access token that has expired still names the
+// sign-in to end; it must never authorize a request.
+func verifyBifrostJWTIgnoringExpiry(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string) (*jwtMCPClaims, error) {
+	return verifyBifrostJWTFor(ctx, rawToken, store, signingKey, resource, true)
+}
+
+// verifyBifrostJWTFor is the shared body of verifyBifrostJWT and
+// verifyBifrostJWTIgnoringExpiry; ignoreExpiry skips the time-claim checks.
+func verifyBifrostJWTFor(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string, ignoreExpiry bool) (*jwtMCPClaims, error) {
 	if signingKey == nil {
 		return nil, fmt.Errorf("signing key unavailable")
 	}
@@ -143,6 +157,15 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 	// token from any of them is honoured on every hostname.
 	selected := oauth2IssuerURL(ctx, store)
 
+	// Accept exactly the algorithm we issue. The SigningMethodRSA type assertion
+	// below admits the whole RS family (RS256/384/512); pin to RS256 so
+	// verification matches issuance.
+	options := []jwt.ParserOption{jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()})}
+	if ignoreExpiry {
+		options = append(options, jwt.WithoutClaimsValidation())
+	} else {
+		options = append(options, jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+	}
 	claims := &jwtMCPClaims{}
 	tok, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
@@ -152,11 +175,7 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 			return nil, fmt.Errorf("unknown key id %q", kid)
 		}
 		return pubKey, nil
-	}, jwt.WithExpirationRequired(), jwt.WithIssuedAt(),
-		// Accept exactly the algorithm we issue. The SigningMethodRSA type
-		// assertion above admits the whole RS family (RS256/384/512); pin to
-		// RS256 so verification matches issuance.
-		jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
+	}, options...)
 	if err != nil {
 		return nil, oauth2TokenRejection{fmt.Errorf("invalid token: %w", err)}
 	}
@@ -165,7 +184,7 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 	}
 	// WithIssuedAt only validates iat when present; require it, since every
 	// token we issue stamps one.
-	if claims.IssuedAt == nil {
+	if claims.IssuedAt == nil && !ignoreExpiry {
 		return nil, oauth2TokenRejection{fmt.Errorf("token missing iat claim")}
 	}
 
